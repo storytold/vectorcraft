@@ -153,10 +153,17 @@ listed. A version that has the arrowhead in the Stroke panel but not in Arrow St
 arrows of such a dimension until it draws the dimension again, and then draws **Filled** arrows. A
 version without the arrowhead does not open the file.
 
+**Arrow Position** places the arrowheads of a linear dimension. **Inside**, the default, draws them
+between the extension lines, pointing out to them. **Outside** draws them outside the extension
+lines, pointing in to them, on a dimension line that runs on past each extension line by twice the
+reach of the arrowhead. **Auto** draws them outside when both arrowheads, and with **Between Line
+and Object** the label's width, do not fit between the extension lines, and inside otherwise. How
+far the line runs on and when Auto goes outside are VectorCraft's own rules. Angular, radius and diameter dimensions draw their arrowheads inside.
+
 Scale means **drawing : real size**, independent of zoom. At **1:10** a 1 in line on the page is
 labelled 10 in; at **10:1**, 0.1 in. It scales lengths, not angles or the size of text and arrows.
 
-**Properties** shows a selected dimension's units, precision, line, arrows, text size, colour,
+**Properties** shows a selected dimension's units, precision, line, arrows, arrow position, text size, colour,
 position and alignment; changing one changes that dimension. **Apply to All** gives every
 dimension in the document its style; **Set as Default** makes it the style of new dimensions.
 

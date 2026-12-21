@@ -4,7 +4,9 @@ use craft_geom::{Affine, BezPath, PathData, Point, Vec2};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::dimension::{Dimension, DimensionMode, DimensionOptions, DimensionSource, LineType, Orientation, TextAlignment, TextPosition};
+use vectorcraft_doc::dimension::{
+    ArrowPosition, Dimension, DimensionMode, DimensionOptions, DimensionSource, LineType, Orientation, TextAlignment, TextPosition,
+};
 use vectorcraft_doc::{Appearance, CharStyle, ColorMode, Dash, Document, Node, NodeId, NodeKind, TextObject};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -14,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Dimension",
             [],
             None,
-            "{mode?: linear|angular|radius|diameter, a?: [x,y], b?: [x,y], vertex?: [x,y], source?: {kind: segment, edge: {node,subpath,segment}}|{kind: angle, first: edge, second: edge}|{kind: circle, node}|{kind: arc, edge}|{kind: extent, node, preview?: bool} (linear only: a whole path between its outermost points, leftmost and rightmost when horizontal or aligned, topmost and bottommost when vertical; preview, default false, moves them out to the outside of the path's strokes, as Use Preview Bounds measures)|{kind: points, a?, b?, vertex?: {node,subpath,anchor}, freeA?, freeB?: a point that is not an anchor, {kind: onSegment, edge: {node,subpath,segment}, t: 0..1 (curve parameter)}|{kind: anchors, node, anchors: [{subpath,anchor,part?: point|in|out (the anchor, default, or its in or out handle),weight}] (2 or 3 points of one path whose weights add up to 1), across?: (2 anchors only: times the first-to-second anchor vector (x,y) turned to (-y,x), which points down when the vector points right)} (an end is an anchor or a free point, not both)}, orientation?: aligned|horizontal|vertical (linear only: the distance between the points, or only its horizontal or vertical part; default aligned), offset?: pt (the line's distance from the first point: along the left normal of a → b when aligned, downward when horizontal, leftward when vertical; negative goes the other way), options?: {units: in|mm|pt|pc|px|cm|m|ft|yd, precision: 0-6, scale: drawing:real, hideUnits, lineWeight, lineType: solid|dashed|dotted, lineColor: [r,g,b], arrowStyle: filled|open|tick|none, arrowHead: null|a built-in stroke.set arrowhead name (Barbed, LineArrow…; drawn at both ends in place of arrowStyle's head; versions that have the stroke arrowhead but do not read arrowHead draw arrowStyle when they draw the dimension again; custom arrowheads are refused), arrowScale: %, extensionWeight, extensionType, extensionColor, extensionOffset, extensionLength, hideExtensions, fontFamily, fontStyle, fontSize, textColor, textPosition: away|between, textAlignment: left|center|right, textOffset}} → {id,label}; linked measurements follow source edits",
+            "{mode?: linear|angular|radius|diameter, a?: [x,y], b?: [x,y], vertex?: [x,y], source?: {kind: segment, edge: {node,subpath,segment}}|{kind: angle, first: edge, second: edge}|{kind: circle, node}|{kind: arc, edge}|{kind: extent, node, preview?: bool} (linear only: a whole path between its outermost points, leftmost and rightmost when horizontal or aligned, topmost and bottommost when vertical; preview, default false, moves them out to the outside of the path's strokes, as Use Preview Bounds measures)|{kind: points, a?, b?, vertex?: {node,subpath,anchor}, freeA?, freeB?: a point that is not an anchor, {kind: onSegment, edge: {node,subpath,segment}, t: 0..1 (curve parameter)}|{kind: anchors, node, anchors: [{subpath,anchor,part?: point|in|out (the anchor, default, or its in or out handle),weight}] (2 or 3 points of one path whose weights add up to 1), across?: (2 anchors only: times the first-to-second anchor vector (x,y) turned to (-y,x), which points down when the vector points right)} (an end is an anchor or a free point, not both)}, orientation?: aligned|horizontal|vertical (linear only: the distance between the points, or only its horizontal or vertical part; default aligned), offset?: pt (the line's distance from the first point: along the left normal of a → b when aligned, downward when horizontal, leftward when vertical; negative goes the other way), options?: {units: in|mm|pt|pc|px|cm|m|ft|yd, precision: 0-6, scale: drawing:real, hideUnits, lineWeight, lineType: solid|dashed|dotted, lineColor: [r,g,b], arrowStyle: filled|open|tick|none, arrowHead: null|a built-in stroke.set arrowhead name (Barbed, LineArrow…; drawn at both ends in place of arrowStyle's head; versions that have the stroke arrowhead but do not read arrowHead draw arrowStyle when they draw the dimension again; custom arrowheads are refused), arrowScale: %, arrowPosition: inside|outside|auto (linear only; default inside; auto puts the arrowheads outside the extension lines when they do not fit between them), extensionWeight, extensionType, extensionColor, extensionOffset, extensionLength, hideExtensions, fontFamily, fontStyle, fontSize, textColor, textPosition: away|between, textAlignment: left|center|right, textOffset}} → {id,label}; linked measurements follow source edits",
             has_doc,
             create
         ),
@@ -612,6 +614,18 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
     let o = &d.options;
     let mode = doc.color_mode;
     let label = d.label().map_err(error)?;
+    let style = CharStyle {
+        font_family: o.font_family.clone(),
+        font_style: o.font_style.clone(),
+        size: o.font_size,
+        fill: paint(o.text_color, mode),
+        ..Default::default()
+    };
+    let mut text = TextObject::point(Point::ZERO, &label, style);
+    text.para.justify = vectorcraft_doc::Justify::Center;
+    text.system_layout = doc.setup.system_layout;
+    super::typecmd::refresh_bounds(&mut text);
+    let bounds = text.cached_bounds.unwrap_or_else(|| text.estimate_bounds());
     let mut paths: Vec<(BezPath, Appearance)> = Vec::new();
     let mut angle = 0.0;
     let text_at;
@@ -678,21 +692,34 @@ fn artwork(doc: &mut Document, d: &Dimension, old: &[NodeId]) -> Result<Vec<Arc<
         }
         let shift = o.text_offset + o.font_size * 0.5;
         text_at = a.lerp(b, along(o)) + outward * if away { shift } else { -shift };
-        paths.push((line(a, b), appearance(o, mode, false, true)));
+        let arrows = appearance(o, mode, false, true);
+        let reach = arrows.stroke().map_or(0.0, |st| st.head_reach(true));
+        let span = (b - a).hypot();
+        // The label runs along the line, so between the line and the object it takes its width.
+        let beside = if away { 0.0 } else { bounds.width() };
+        let outside = d.mode == DimensionMode::Linear
+            && reach > 0.0
+            && match o.arrow_position {
+                ArrowPosition::Inside => false,
+                ArrowPosition::Outside => true,
+                ArrowPosition::Auto => span < 2.0 * reach + beside,
+            };
+        if outside {
+            // The line runs on past each extension line by twice the head's reach, and each head
+            // points in to its extension line from there.
+            let w = if span > 0.0 { (b - a) / span } else { u };
+            paths.push((line(a, b), appearance(o, mode, false, false)));
+            let mut lead = arrows;
+            if let Some(st) = lead.stroke_mut() {
+                st.start_arrow = None;
+            }
+            paths.push((line(a - w * 2.0 * reach, a), lead.clone()));
+            paths.push((line(b + w * 2.0 * reach, b), lead));
+        } else {
+            paths.push((line(a, b), arrows));
+        }
     }
-    let style = CharStyle {
-        font_family: o.font_family.clone(),
-        font_style: o.font_style.clone(),
-        size: o.font_size,
-        fill: paint(o.text_color, mode),
-        ..Default::default()
-    };
-    let mut text = TextObject::point(Point::ZERO, &label, style);
-    text.para.justify = vectorcraft_doc::Justify::Center;
-    text.system_layout = doc.setup.system_layout;
-    super::typecmd::refresh_bounds(&mut text);
     // Centre the label's box on its anchor point, along the line.
-    let bounds = text.cached_bounds.unwrap_or_else(|| text.estimate_bounds());
     let middle = Affine::translate(-bounds.center().to_vec2());
     text.xf = Affine::translate(text_at.to_vec2()) * Affine::rotate(angle) * middle;
     let mut children = Vec::new();

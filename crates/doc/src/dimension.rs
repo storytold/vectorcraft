@@ -183,6 +183,21 @@ pub enum TextPosition {
     Between,
 }
 
+/// Where a linear dimension's arrowheads sit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArrowPosition {
+    /// Between the extension lines, pointing out to them.
+    #[default]
+    Inside,
+    /// Outside the extension lines, pointing in to them, with the dimension line running on past
+    /// each extension line to carry them.
+    Outside,
+    /// Outside when both arrowheads (and the label, when it sits between the line and the object)
+    /// do not fit between the extension lines, inside otherwise.
+    Auto,
+}
+
 /// Where the label sits along the dimension line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -212,6 +227,7 @@ pub struct DimensionOptions {
     #[serde(deserialize_with = "arrow_head::deserialize", skip_serializing_if = "Option::is_none")]
     pub arrow_head: Option<crate::Arrowhead>,
     pub arrow_scale: f64,
+    pub arrow_position: ArrowPosition,
     pub extension_weight: f64,
     pub extension_type: LineType,
     pub extension_color: [u8; 3],
@@ -242,6 +258,7 @@ impl Default for DimensionOptions {
             arrow_style: ArrowStyle::Filled,
             arrow_head: None,
             arrow_scale: 100.0,
+            arrow_position: ArrowPosition::Inside,
             extension_weight: 0.5,
             extension_type: LineType::Solid,
             extension_color: [0, 0, 0],
