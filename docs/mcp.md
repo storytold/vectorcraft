@@ -10754,6 +10754,7 @@ the shapes' size; shapes whose larger side is under 1 pt are scaled up, keeping 
 (default: a quarter of the default cell, even when `extentW` or `extentH` is given),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
 If the default Grid reaches the 100,000-copy limit or runs out of layout work, `object.repeater.make` tries a minimum of 1 pt per cell side and a gap of one quarter of that side.
+When a saved step replays, `object.repeater.make` treats null cell sizes and gaps as omitted.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
 default 0).
 `fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching

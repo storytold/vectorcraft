@@ -30,7 +30,7 @@ use vectorcraft_render::effects::{appearance_graphic_symbols, graphic_symbols, h
 use super::textwrap::WrapRefreshBudget;
 
 use super::patterncmds::{is_repeater, roots, selected_repeats};
-use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, id_param, number_or, switch_or};
+use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, given, has_doc, has_selection, id_param, number_or, switch_or};
 
 mod sources;
 mod stores;
@@ -1060,7 +1060,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let copy_limit = vectorcraft_doc::repeater::MAX_REPEATER_CELLS;
     let mut copies = proposed.repeater_fit_count_with_doc(doc);
-    let default_spacing = ["extentW", "extentH", "spaceX", "spaceY"].iter().all(|&key| p.get(key).is_none());
+    let default_spacing = ["extentW", "extentH", "spaceX", "spaceY"].iter().all(|&key| given(p, key).is_none());
     if grid.geometry == RepeaterGeometry::Grid
         && default_spacing
         && (grid.extent_w < 1.0 || grid.extent_h < 1.0)

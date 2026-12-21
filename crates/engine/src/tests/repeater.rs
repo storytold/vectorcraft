@@ -100,6 +100,16 @@ fn make_enlarges_a_default_grid_that_would_reach_the_copy_limit() {
     assert!((1..vectorcraft_doc::repeater::MAX_REPEATER_CELLS).contains(&copies));
 
     s.execute("edit.undo", &json!({})).unwrap();
+    let saved = json!({"clipped": false, "spaceX": null});
+    assert!(s.execute("object.repeater.make", &saved).is_err());
+    assert_eq!(undo_steps(&s), before);
+    s.replay("object.repeater.make", &saved).unwrap();
+    let replayed = info(&mut s);
+    for key in ["extentW", "extentH", "spaceX", "spaceY", "copies"] {
+        assert_eq!(replayed[key], grid[key], "saved spacing: {key}");
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
     s.execute("object.repeater.make", &json!({"clipped": false, "spaceX": 0})).unwrap();
     let grid = info(&mut s);
     assert_eq!((grid["extentW"].as_f64(), grid["spaceX"].as_f64()), (Some(0.02), Some(0.0)));
