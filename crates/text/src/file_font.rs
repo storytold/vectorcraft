@@ -82,6 +82,8 @@ pub fn build_file_font(info: &FileFontInfo, glyphs: &[FileGlyph]) -> Option<Vec<
 /// The `name` table's first font-specific name id: each other PostScript name of a font built from
 /// several of a file's fonts is stored from it on ([`crate::FontFace::merged_postscript_names`]).
 pub(crate) const MERGED_NAME_ID: u16 = 256;
+/// The first and exclusive last glyph IDs of the empty ligature components.
+pub(crate) const LIGATURE_COMPONENTS_TAG: &[u8; 4] = b"VCLG";
 /// The most other PostScript names stored with a font built from several of a file's fonts.
 pub const MAX_MERGED_NAMES: usize = 16;
 
@@ -102,6 +104,7 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
         seen.insert(g.ch);
         made.push((g.ch, glyph, font_advance(g.advance)));
     }
+    let standalone = made.len();
     let drawn: std::collections::HashSet<char> = glyphs.iter().map(|g| g.ch).collect();
     let ligatures = ligature_glyphs(&mut made, &drawn, ligatures);
     if made.is_empty() {
@@ -254,6 +257,11 @@ pub fn build_merged_file_font(info: &FileFontInfo, others: &[String], glyphs: &[
         // Ligatures that can't be written leave the rest of the font as it would be without them.
         return build_merged_file_font(info, &others, glyphs, &[]);
     }
+    if standalone != made.len() {
+        let first = u16::try_from(standalone + 1).ok()?.to_be_bytes();
+        let end = u16::try_from(made.len() + 1).ok()?.to_be_bytes();
+        b.add_raw(Tag::new(LIGATURE_COMPONENTS_TAG), vec![first[0], first[1], end[0], end[1]]);
+    }
     b.add_raw(Tag::new(b"name"), name);
     Some(b.build())
 }
@@ -301,10 +309,9 @@ fn ligature_glyphs(
 }
 
 /// A `GSUB` table that draws each of `ligatures` (as [`ligature_glyphs`] gives them, numbered after
-/// `made`, the font's other glyphs, and `.notdef`) for its characters. Its one lookup is a standard
-/// ligature (`liga`) in every script, so the type's ligature settings apply to it as to an installed
-/// font's (letterspaced type sets the characters apart). Longer ligatures are tried first. `None`
-/// without ligatures.
+/// `made`, the font's other glyphs, and `.notdef`) for its characters. Standard ligatures (`liga`)
+/// apply by default. A separate discretionary lookup (`dlig`) lets imported text preserve the
+/// boundary between adjacent ligatures. Each lookup tries the longest ligatures first.
 fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u16)]) -> Option<write_fonts::tables::gsub::Gsub> {
     use write_fonts::tables::gsub::{Gsub, Ligature, LigatureSet, LigatureSubstFormat1, SubstitutionLookup, SubstitutionLookupList};
     use write_fonts::tables::layout::{Feature, FeatureList, FeatureRecord, LangSys, Lookup, LookupFlag, Script, ScriptList, ScriptRecord};
@@ -350,17 +357,25 @@ fn ligature_table(made: &[(char, Glyph, u16)], ligatures: &[(Vec<char>, Glyph, u
         })
         .collect();
     let lookup = SubstitutionLookup::Ligature(Lookup::new(LookupFlag::empty(), subtables));
-    let script = Script::new(Some(LangSys::new(vec![0])), vec![]);
+    let script = Script::new(Some(LangSys::new(vec![0, 1])), vec![]);
     Some(Gsub::new(
         ScriptList::new(vec![ScriptRecord::new(Tag::new(b"DFLT"), script)]),
-        FeatureList::new(vec![FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0]))]),
-        SubstitutionLookupList::new(vec![lookup]),
+        FeatureList::new(vec![
+            FeatureRecord::new(Tag::new(b"dlig"), Feature::new(None, vec![1])),
+            FeatureRecord::new(Tag::new(b"liga"), Feature::new(None, vec![0])),
+        ]),
+        SubstitutionLookupList::new(vec![lookup.clone(), lookup]),
     ))
 }
 
 /// The largest coordinate of a glyph outline read from a file, in the file's units (thousandths of
 /// an em). Far past any glyph; a curve control point beyond it leaves the glyph out.
 const MAX_INPUT: f64 = 1e6;
+
+/// Whether the outline can be written into a font built from file glyphs.
+pub fn can_write_file_glyph(outline: &BezPath) -> bool {
+    glyph(outline).is_some()
+}
 
 /// `outline` (thousandths of an em, y up) as a TrueType glyph in font units: its cubic curves as
 /// quadratic ones, its contours that draw nothing (a lone point) left out. `Glyph::Empty` for a

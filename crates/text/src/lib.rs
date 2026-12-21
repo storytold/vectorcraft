@@ -46,11 +46,12 @@ pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, Web
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
 pub use features::{
-    EXTRA_FEATURES, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES, OtFeatures, explicit_ligatures, ligatures_suppressed_by,
+    EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
+    OtFeatures, explicit_ligatures, ligatures_suppressed_by,
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font,
+    build_merged_file_font, can_write_file_glyph,
 };
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,

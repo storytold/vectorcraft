@@ -290,8 +290,8 @@ fn a_line_kept_as_outlines_for_another_glyph_names_the_glyph_conflict() {
 fn serif_glyph(face: &vectorcraft_text::FontFace, text: &str) -> u32 {
     let ch = match text {
         "ff" => '\u{FB00}',
-        "fi" => '\u{FB01}',
-        "ffi" => '\u{FB03}',
+        "fi" | "f i" => '\u{FB01}',
+        "ffi" | "fff" => '\u{FB03}',
         _ => text.chars().next().unwrap(),
     };
     let g = face.glyph_for(ch);
@@ -417,6 +417,53 @@ fn wide_tracking_keeps_the_files_ligature() {
         laid.glyphs.iter().all(|g| db.is_file_font(g.font_id) && !g.outline.elements().is_empty()),
         "every glyph has ink from the font kept with the document"
     );
+}
+
+#[test]
+fn adjacent_file_ligatures_keep_their_boundary() {
+    let db = FontDb::global();
+    let parts = ["ff", "ff", "s"];
+    let lines: [(f32, &[&str]); 2] = [(40.0, &["o", "fff", "e"]), (145.0, &parts)];
+    let report = import(&ligature_pdf(uninstalled_serif(), &lines, 0.0));
+    let text = texts(&report.document);
+    let line = text_of(&text, &parts.concat());
+    same_glyphs(&glyphs_along(db, line), &file_glyphs_along(&parts, 0.0));
+}
+
+#[test]
+fn wide_tracking_preserves_a_space_inside_a_file_ligature() {
+    let db = FontDb::global();
+    let parts = ["o", "x", "f i"];
+    let spacing = 0.1;
+    let report = import(&ligature_pdf(uninstalled_serif(), &[(60.0, &parts)], spacing));
+    let text = texts(&report.document);
+    let line = text_of(&text, &parts.concat());
+    same_glyphs(&glyphs_along(db, line), &file_glyphs_along(&parts, spacing));
+}
+
+#[test]
+fn reordered_file_text_keeps_separate_glyphs() {
+    let db = FontDb::global();
+    let face = db.face("Source Serif 4", "Regular").unwrap();
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(PageSettings::from_wh(400.0, 200.0).unwrap());
+    let mut surface = page.surface();
+    let font = Font::new(uninstalled_serif().into(), 0).unwrap();
+    let glyph = |c, range| {
+        let id = face.glyph_for(c);
+        KrillaGlyph::new(GlyphId::new(id), (face.advance(id) / face.units_per_em()) as f32, 0.0, 0.0, 0.0, range, None)
+    };
+    surface.draw_glyphs(KPoint::from_xy(20.0, 40.0), &[glyph('A', 0..4)], font.clone(), "אב", 30.0, false);
+    surface.draw_glyphs(KPoint::from_xy(20.0, 145.0), &[glyph('C', 0..2), glyph('B', 2..4)], font, "בא", 30.0, false);
+    surface.finish();
+    page.finish();
+
+    let report = import(&pdf.finish().unwrap());
+    let text = texts(&report.document);
+    assert_eq!(text.iter().map(TextObject::plain_text).collect::<Vec<_>>(), ["אב", "אב"]);
+    let glyph_lengths = |text| vectorcraft_text::layout(db, text).glyphs.iter().map(|g| g.len).collect::<Vec<_>>();
+    assert_eq!(glyph_lengths(&text[0]), [4], "the file drew one ligature");
+    assert_eq!(glyph_lengths(&text[1]), [2, 2], "the file drew two separate glyphs");
 }
 
 /// The fi ligature of a font the file carries stays in the type, which stays live: drawn as the

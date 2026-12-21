@@ -65,6 +65,23 @@ struct Gathered {
 }
 
 impl FileFontGlyphs {
+    /// Store the glyph or check that the kept font already holds the same glyph for `text`.
+    pub fn gather_or_match(&mut self, font: usize, text: String, outline: &BezPath, advance: f64) -> bool {
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if self.wants(font, ch) && vectorcraft_text::can_write_file_glyph(outline) {
+                self.add(font, FileGlyph { ch, outline: outline.clone(), advance });
+                return true;
+            }
+            return !self.conflicts(font, ch, outline, advance);
+        }
+        if self.wants_ligature(font, &text) && vectorcraft_text::can_write_file_glyph(outline) {
+            self.add_ligature(font, FileLigature { text, outline: outline.clone(), advance });
+            return true;
+        }
+        self.has_ligature(font, &text) && !self.ligature_conflicts(font, &text, outline, advance)
+    }
+
     /// The font of `family` and `style` (made with `info` the first time): its index.
     pub fn font(&mut self, family: &str, style: &str, info: impl FnOnce() -> FileFontInfo) -> usize {
         if let Some(&i) = self.index.get(&(family.to_string(), style.to_string())) {
@@ -109,6 +126,7 @@ impl FileFontGlyphs {
     pub fn wants_ligature(&self, font: usize, text: &str) -> bool {
         let n = text.chars().count();
         (2..=MAX_LIGATURE_CHARS).contains(&n)
+            && !text.chars().any(char::is_control)
             && self.count < MAX_GLYPHS
             && self.fonts.get(font).is_some_and(|f| {
                 if f.texts.contains_key(text) || !f.room(1) {
@@ -152,14 +170,13 @@ impl FileFontGlyphs {
         }
     }
 
-    /// Does font `font` hold a glyph for `ch` that differs from `outline` or `advance`? A font keeps
-    /// one glyph per character, so a file's other glyph for it (a stylistic alternate that maps to
-    /// the same character) can't go into it: the line it is on is kept as outlines instead.
+    /// Does font `font` lack the standalone glyph for `ch`, or hold a different outline or advance?
+    /// A line with a glyph the kept font cannot draw stays as outlines.
     pub fn conflicts(&self, font: usize, ch: char, outline: &BezPath, advance: f64) -> bool {
         self.fonts
             .get(font)
             .and_then(|f| f.chars.get(&ch).and_then(|&i| f.glyphs.get(i)))
-            .is_some_and(|g| g.outline != *outline || g.advance != advance)
+            .is_none_or(|g| g.outline != *outline || g.advance != advance)
     }
 
     /// Gather `glyph` for font `font`.
@@ -314,8 +331,22 @@ mod tests {
         assert!(g.wants_ligature(font, "ff"));
         g.add_ligature(font, FileLigature { text: "ff".into(), outline: BezPath::new(), advance: 0.0 });
         assert!(!g.wants(font, 'l'));
+        assert!(g.conflicts(font, 'l', &BezPath::new(), 0.0), "a glyph that cannot be kept leaves its line as outlines");
         g.add(font, FileGlyph { ch: 'f', outline: BezPath::new(), advance: 0.0 });
         assert!(g.fonts[font].chars.contains_key(&'f'));
         assert_eq!(g.count, 2);
+    }
+
+    #[test]
+    fn a_glyph_the_font_cannot_write_is_not_gathered() {
+        let mut g = FileFontGlyphs::default();
+        let font = g.font("F", "Regular", FileFontInfo::default);
+        let mut invalid = BezPath::new();
+        invalid.move_to((0.0, 0.0));
+        invalid.line_to((f64::NAN, 10.0));
+        assert!(!g.gather_or_match(font, "fi".to_owned(), &invalid, 600.0));
+        assert!(!g.has_ligature(font, "fi"));
+        assert!(g.gather_or_match(font, "a".to_owned(), &BezPath::new(), 500.0));
+        assert_eq!(g.count, 1);
     }
 }

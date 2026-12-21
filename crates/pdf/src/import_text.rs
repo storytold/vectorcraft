@@ -286,6 +286,7 @@ pub(crate) struct TextLine {
 struct Slot {
     glyph: usize,
     advance: Option<f64>,
+    characters: usize,
 }
 
 /// A glyph filled without a stroke: its font and placement, and where its text is in the line's
@@ -596,9 +597,10 @@ impl TextLine {
         self.record_filled(look, at, content);
         self.text_bytes = self.text_bytes.saturating_add(text.len());
         if !pen {
-            let one = text.chars().count() == 1 && !content.authored();
-            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance) }));
-            self.slots.extend(text.chars().skip(1).map(|_| None));
+            let characters = text.chars().count();
+            let one = characters == 1 && !content.authored();
+            self.slots.push(Some(Slot { glyph, advance: one.then_some(advance), characters }));
+            self.slots.extend(std::iter::repeat_n(None, characters.saturating_sub(1)));
             self.authored.extend(text.chars().map(|_| content.authored()));
         }
         // Pen-only glyphs retain a baseline but no character slot: later text still points
@@ -1022,7 +1024,7 @@ impl TextLine {
         gaps.extend(self.drawn_spaces.iter().map(|&(b, width)| (b + spaces.iter().filter(|s| s.0 < b).count(), width)));
         gaps.sort_by_key(|&(b, _)| b);
         if self.upright.is_none() {
-            to_logical(&mut t, &self.authored);
+            to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots));
         }
         let angle = self.at.dir.atan2();
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
@@ -1122,10 +1124,9 @@ fn space_line(t: &mut TextObject, s: &Spacing) {
     let on_path = !matches!(t.kind, TextKind::Point);
     // Measured as point type: type on a path stops at the path's end, which tracking moves.
     let point = |t: &TextObject| TextObject { kind: TextKind::Point, ..t.clone() };
-    // A font kept with the document draws the file's ligatures, set as the file drew them. Only in
-    // type whose characters are in the file's order, which its slots follow.
+    // The slots also follow reordered text, even when its spacing is measured for the whole line.
     if t.file_fonts.is_some()
-        && s.along.is_some()
+        && !t.vertical
         && let Some(runs) = drawn_ligatures(&point(t), &s.slots)
     {
         t.runs = runs;
@@ -1395,53 +1396,57 @@ fn place_each(t: &TextObject, slots: &[Option<Slot>], along: &[f64], slant: f64,
 
 /// The runs of `t` (characters in the file's order, one of `slots` each) with the ligatures set as
 /// the file drew them. The characters of each glyph the file drew for several characters list
-/// standard ligatures (`liga`), so letterspacing does not turn them off. A character the file drew
-/// as a glyph of its own (it has a [`Slot`]) that the layout sets inside a ligature turns them off
-/// (`-liga`): a ligature forms only where each of its characters takes it, so an `ff` glyph before
-/// a separate `i` stays one glyph. When that character starts a ligature of the file's own after a
-/// glyph of one character, that glyph turns them off instead, so a separate `f` before an `fi`
-/// glyph stays separate. When the character starts a file ligature after another file ligature,
-/// ligatures stay enabled so the longer ligature forms and keeps the line's ink.
+/// standard ligatures (`liga`), so letterspacing does not turn them off. Standalone glyphs and
+/// inserted spaces turn ligatures off. Adjacent file ligatures alternate between standard and discretionary
+/// ligatures. Each lookup can match only the characters of its own file glyph.
 /// `None` when nothing changes, or `t` has inline graphics.
 fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun>> {
     if t.runs.iter().any(|r| r.inline.is_some()) {
         return None;
     }
-    let chars: Vec<usize> = t
-        .runs
+    let db = vectorcraft_text::FontDb::global();
+    let file_fonts = t.file_fonts.as_ref()?;
+    let retained: Vec<_> = file_fonts
+        .fonts
         .iter()
-        .scan(0, |off, r| {
-            let base = *off;
-            *off += r.text.len();
-            Some(r.text.char_indices().map(move |(i, _)| base + i).collect::<Vec<_>>())
+        .filter(|font| {
+            file_fonts.face(&font.key).and_then(|face| db.face_by_id(face.id())).is_some_and(|face| face.has_substitution_feature(*b"liga"))
         })
-        .flatten()
         .collect();
-    if chars.len() != slots.len() {
+    if retained.is_empty() {
         return None;
     }
-    let chars_text: Vec<char> = t.runs.iter().flat_map(|r| r.text.chars()).collect();
-    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    let pens = pens(&laid, &chars);
-    let mut features = vec![None; chars.len()];
-    let mut ligature = false;
-    let mut previous_single = None;
-    for (i, (slot, pen)) in slots.iter().zip(&pens).enumerate() {
+    let file_chars = t.runs.iter().flat_map(|r| {
+        let file_font = retained.iter().any(|font| font.family == r.style.font_family && font.style == r.style.font_style);
+        r.text.chars().map(move |_| file_font)
+    });
+    let characters: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
+    if characters != slots.len() {
+        return None;
+    }
+    use vectorcraft_text::{FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE};
+    let mut features = vec![None; characters];
+    let mut ligature_end = 0;
+    let mut discretionary = false;
+    for (i, (slot, file_font)) in slots.iter().zip(file_chars).enumerate() {
+        if !file_font {
+            ligature_end = 0;
+            discretionary = false;
+            continue;
+        }
         if let Some(slot) = slot {
-            ligature = slot.advance.is_none() && slots.get(i + 1).is_some_and(Option::is_none);
-            if pen.is_none() {
-                if let Some(j) = previous_single.filter(|_| ligature) {
-                    features[j] = Some("-liga");
-                } else if !ligature {
-                    features[i] = Some("-liga");
-                }
-            }
-            previous_single = slot.advance.map(|_| i);
+            let ligature = slot.characters > 1;
+            discretionary = ligature && ligature_end != 0 && i == ligature_end && !discretionary;
+            ligature_end = if ligature { i + slot.characters } else { 0 };
         }
-        // A space read from a gap after a ligature (no slot) is not part of it.
-        if ligature && !chars_text.get(i).is_some_and(|c| c.is_whitespace()) {
-            features[i].get_or_insert("liga");
-        }
+        let feature = if i >= ligature_end {
+            FILE_NO_LIGATURE
+        } else if discretionary {
+            FILE_DISCRETIONARY_LIGATURE
+        } else {
+            FILE_LIGATURE
+        };
+        features[i] = Some(feature);
     }
     if features.iter().all(Option::is_none) {
         return None;
@@ -1451,12 +1456,8 @@ fn drawn_ligatures(t: &TextObject, slots: &[Option<Slot>]) -> Option<Vec<TextRun
     for r in &t.runs {
         for c in r.text.chars() {
             let mut style = r.style.clone();
-            if let Some(feature) = features[k] {
-                let opposite = if feature == "liga" { "-liga" } else { "liga" };
-                style.features.retain(|tag| tag != opposite);
-                if !style.features.iter().any(|tag| tag == feature) {
-                    style.features.push(feature.into());
-                }
+            if let Some(tag) = features[k] {
+                style.features.push(tag.to_owned());
             }
             k += 1;
             match runs.last_mut() {
@@ -1730,7 +1731,7 @@ fn is_style(s: &str) -> bool {
 
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn.
-fn to_logical(t: &mut TextObject, authored: &[bool]) {
+fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>) {
     let Some((mut order, rtl)) = vectorcraft_text::logical_order(&t.plain_text()) else { return };
     let chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
     if authored.contains(&true) {
@@ -1750,6 +1751,12 @@ fn to_logical(t: &mut TextObject, authored: &[bool]) {
             start = end;
         }
     }
+    if let Some(slots) = slots
+        && slots.len() == chars.len()
+        && order.len() == chars.len()
+    {
+        order = reorder_file_glyphs(slots, order);
+    }
     let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
     for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
         match runs.last_mut() {
@@ -1760,4 +1767,41 @@ fn to_logical(t: &mut TextObject, authored: &[bool]) {
     let runs = runs.into_iter().filter_map(|(i, text)| Some(TextRun { text, style: t.runs.get(i)?.style.clone(), inline: None })).collect();
     t.runs = runs;
     t.para.direction = Some(if rtl { ParaDirection::RightToLeft } else { ParaDirection::LeftToRight });
+}
+
+/// Keep each file glyph together while applying the logical order to its characters.
+fn reorder_file_glyphs(slots: &mut Vec<Option<Slot>>, order: Vec<usize>) -> Vec<usize> {
+    let mut glyph_start = vec![None; slots.len()];
+    for (i, slot) in slots.iter().enumerate() {
+        if let Some(slot) = slot
+            && let Some(members) = glyph_start.get_mut(i..i.saturating_add(slot.characters))
+        {
+            members.fill(Some(i));
+        }
+    }
+    let mut logical_position = vec![0; slots.len()];
+    for (position, &i) in order.iter().enumerate() {
+        logical_position[i] = position;
+    }
+    let mut emitted = vec![false; slots.len()];
+    let mut reordered = Vec::with_capacity(slots.len());
+    let mut indices = Vec::with_capacity(slots.len());
+    for i in order {
+        let Some(start) = glyph_start[i] else {
+            reordered.push(None);
+            indices.push(i);
+            continue;
+        };
+        if !std::mem::replace(&mut emitted[start], true)
+            && let Some(slot) = slots[start]
+        {
+            let offset = indices.len();
+            reordered.push(Some(slot));
+            reordered.extend(std::iter::repeat_n(None, slot.characters.saturating_sub(1)));
+            indices.extend(start..start + slot.characters);
+            indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
+        }
+    }
+    *slots = reordered;
+    indices
 }

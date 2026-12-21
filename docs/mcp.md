@@ -2917,6 +2917,12 @@ Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
 
+Editable PDF import preserves ligatures that the retained embedded font can draw. It keeps adjacent glyphs separate
+when the PDF drew them separately, and preserves spaces inside a ligature. If the retained font cannot store a glyph,
+the importer keeps the affected line as outlines and reports a glyph conflict. Editable `.ai` text uses a substitute
+font when a character mapped only as a ligature component remains separate after shaping. SVG export writes text that
+depends on the retained PDF font's glyph boundaries as outlines.
+
 The document then has what the file's page doesn't print: hidden objects and layers, layers that don't print, guides and
 the art outside the artboards, as the app that wrote the file shows them. Exports and `artboard.fitToArt` leave out the
 hidden art, the guides and template layers; an EPS's artboard is the file's artboard, not the page's bounding box. A

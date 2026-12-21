@@ -14,7 +14,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use vectorcraft_text::{FileFontInfo, FileGlyph, FileLigature};
+use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
@@ -1696,23 +1696,9 @@ impl<'p> Builder<'p> {
                 Some(vx) => 2.0 * vx,
                 None => width.map_or(500.0, f64::from),
             };
-            let mut chars = logical.chars();
-            let conflict = if let (Some(ch), None) = (chars.next(), chars.next()) {
-                if self.file_glyphs.wants(font, ch) {
-                    self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                    false
-                } else {
-                    self.file_glyphs.conflicts(font, ch, &outline, advance)
-                }
-            } else if self.file_glyphs.wants_ligature(font, &logical) {
-                // A glyph for several characters (a ligature such as fi): the kept font draws it
-                // for them, so the line stays type drawn with the file's glyph.
-                self.file_glyphs.add_ligature(font, FileLigature { text: logical, outline: outline.clone(), advance });
-                false
-            } else {
-                !self.file_glyphs.has_ligature(font, &logical) || self.file_glyphs.ligature_conflicts(font, &logical, &outline, advance)
-            };
-            if conflict && let Some(line) = &mut self.text {
+            if !self.file_glyphs.gather_or_match(font, logical, &outline, advance)
+                && let Some(line) = &mut self.text
+            {
                 line.file_conflict = true;
             }
         }
