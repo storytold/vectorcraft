@@ -505,6 +505,37 @@ fn an_object_center_takes_priority_over_an_unselected_mesh_point() {
     assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [rect.0]}))]);
 }
 
+/// #13042: with nothing selected, a press on the center point of an unfilled shape that shows it
+/// selects the whole shape to move it, while a press elsewhere in its interior draws a marquee.
+#[test]
+fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_the_whole_shape() {
+    let (d, id) = doc_with_live_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    assert!(matches!(t.state, State::MoveObject { hold, .. } if hold == Point::new(150.0, 150.0)), "{:?}", t.state);
+
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 175.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "{:?}", t.state);
+
+    for mods in [Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+        let mut t = DirectSelectionTool::new(false);
+        let down = PointerEvent { mods, ..PointerEvent::new(PointerKind::Down, 150.0, 150.0) };
+        assert!(t.pointer(&c, &down).is_empty(), "{mods:?}");
+        assert!(matches!(t.state, State::Marquee { .. }), "{mods:?} keeps its marquee: {:?}", t.state);
+    }
+
+    let mut hidden = d.clone();
+    hidden.node_mut(id).unwrap().edit_attrs(|a| a.show_center = Some(false));
+    let c = cx(&hidden, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "no center point is shown: {:?}", t.state);
+}
+
 #[test]
 fn a_type_frame_edge_takes_priority_over_an_unselected_mesh_point() {
     let (mut d, text) = doc_with_area_type();

@@ -1190,7 +1190,8 @@ fn nearby_guide_anchor_label_precedes_unfilled_center_label() {
     assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::Label { text, .. } if text == "center")));
 }
 
-/// An unselected unfilled path shows its center guide without making its interior a press target.
+/// An unselected unfilled path shows its center guide without making the rest of its interior a
+/// press target.
 #[test]
 fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
     let (d, _) = doc_with_live_rect();
@@ -1207,9 +1208,151 @@ fn hovering_labels_an_unselected_unfilled_shapes_center_without_selecting_it() {
     );
     assert!(!tool.overlays(&cx).iter().any(|overlay| matches!(overlay, Overlay::SelectionMarquee { .. })), "hovering only identifies the center");
 
-    let press = tool.pointer(&cx, &ev(PointerKind::Down, center.x, center.y));
-    assert!(press.is_empty(), "the guide label must not turn the interior into a selection hit: {press:?}");
+    let inside = Point::new(125.0, 175.0);
+    let press = tool.pointer(&cx, &ev(PointerKind::Down, inside.x, inside.y));
+    assert!(press.is_empty(), "the interior away from the center is not a selection hit: {press:?}");
     assert!(matches!(tool.overlays(&cx).first(), Some(Overlay::SelectionMarquee { .. })), "the ordinary marquee still starts");
+}
+
+/// #13042: with nothing selected, a press on the center point of an unfilled shape that shows it
+/// selects the shape, and a drag moves it by that point.
+#[test]
+fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_and_drags_it() {
+    let (d, id) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let c = cx(&d, &selection, &p);
+    let mut t = SelectionTool::default();
+    let down = t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(down, vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))]);
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::SelectionMarquee { .. })), "no marquee starts");
+
+    let mut picked = Selection::default();
+    picked.add(id);
+    let c = cx(&d, &picked, &p);
+    let drag = t.pointer(&c, &ev(PointerKind::Drag, 190.0, 170.0));
+    assert!(drag.iter().any(|a| matches!(a, Action::Preview(_, v) if v["matrix"][4] == 40.0 && v["matrix"][5] == 20.0)), "{drag:?}");
+}
+
+/// #13042: a shape whose center point is turned off (Attributes › Don't Show Center) keeps the
+/// marquee at its center, as do a Shift press, a press beyond the center point's reach and a press
+/// by path only or in Outline view.
+#[test]
+fn a_shape_without_a_shown_center_keeps_the_marquee_at_its_center() {
+    let (mut d, id) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let marquee = |d: &vectorcraft_doc::Document, at: Point, mods: Mods| {
+        let c = cx(d, &selection, &p);
+        let mut t = SelectionTool::default();
+        let down = t.pointer(&c, &PointerEvent { mods, ..ev(PointerKind::Down, at.x, at.y) });
+        down.is_empty() && matches!(t.overlays(&c).first(), Some(Overlay::SelectionMarquee { .. }))
+    };
+    let center = Point::new(150.0, 150.0);
+    assert!(marquee(&d, center, Mods { shift: true, ..Mods::default() }), "Shift extends the marquee");
+    let c = cx(&d, &selection, &p);
+    assert!(marquee(&d, Point::new(150.0 + 2.0 * c.point_tol(), 150.0), Mods::default()), "beyond the point's reach");
+    for c in [ToolContext { path_only: true, ..cx(&d, &selection, &p) }, ToolContext { outline: true, ..cx(&d, &selection, &p) }] {
+        let mut t = SelectionTool::default();
+        assert!(t.pointer(&c, &ev(PointerKind::Down, center.x, center.y)).is_empty(), "by path only or in Outline view");
+    }
+    d.node_mut(id).unwrap().edit_attrs(|a| a.show_center = Some(false));
+    assert!(marquee(&d, center, Mods::default()), "no center point is shown");
+}
+
+/// #13042: an unselected unfilled shape is labeled, and pressed, at the center point it shows (the
+/// point a live triangle was drawn about), not at the middle of its bounding box.
+#[test]
+fn an_unselected_triangles_center_point_is_labeled_and_pressed_where_it_is_drawn() {
+    use vectorcraft_doc::{Appearance, LiveShape, Node, NodeKind};
+    let shape = LiveShape::Polygon {
+        radius: 60.0,
+        sides: 3,
+        xf: craft_geom::Affine::translate((200.0, 200.0)),
+        radii: vec![],
+        kinds: vec![],
+        radii_relative: false,
+    };
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    let (layer, id) = (d.layers[0].id, d.alloc_id());
+    let mut n = Node::path(id, shape.to_path(), Appearance::default());
+    if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+        *slot = Some(Box::new(shape));
+    }
+    d.insert(Some(layer), 0, n).unwrap();
+    let selection = Selection::default();
+    let p = paint();
+    let c = cx(&d, &selection, &p);
+    let drawn = Point::new(200.0, 200.0);
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Move, drawn.x, drawn.y + 1.0));
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == drawn && text == "center")), "{:?}", t.overlays(&c));
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, drawn.x, drawn.y)), vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))]);
+    let mut t = SelectionTool::default();
+    assert!(t.pointer(&c, &ev(PointerKind::Down, 200.0, 185.0)).is_empty(), "the bounding box's middle is not the center point");
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Move, 200.0, 185.0));
+    assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "center")), "{:?}", t.overlays(&c));
+}
+
+/// #13042: an unfilled shape above, without a center point of its own there, leaves the press to
+/// the center point of the shape below it.
+#[test]
+fn an_unfilled_shape_above_leaves_the_press_to_the_center_point_below() {
+    let (mut d, id) = doc_with_live_rect();
+    let layer = d.layers[0].id;
+    let above = d.alloc_id();
+    let frame = vectorcraft_doc::Node::path(
+        above,
+        craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 300.0, 300.0)),
+        vectorcraft_doc::Appearance::default(),
+    );
+    d.insert(Some(layer), 1, frame).unwrap();
+    let selection = Selection::default();
+    let p = paint();
+    let c = cx(&d, &selection, &p);
+    let mut t = SelectionTool::default();
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0)), vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))]);
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Move, 151.0, 150.0));
+    let center = Point::new(150.0, 150.0);
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == center && text == "center")), "{:?}", t.overlays(&c));
+}
+
+/// #13042: Smart Guides label the center point a press would take (within the press tolerance)
+/// before an upper shape's center point that is only within the wider hover reach.
+#[test]
+fn hovering_labels_the_pressable_center_below_another_unfilled_shape() {
+    use vectorcraft_doc::{Appearance, LiveShape, Node};
+
+    let (mut d, lower) = doc_with_live_rect();
+    let selection = Selection::default();
+    let p = paint();
+    let c = cx(&d, &selection, &p);
+    let offset = (c.point_tol() + c.tol(HOVER_REACH)) / 2.0;
+    let center = Point::new(150.0, 150.0);
+    let shape = LiveShape::Rectangle {
+        w: 100.0,
+        h: 100.0,
+        radii: [0.0; 4],
+        kinds: Default::default(),
+        radii_relative: false,
+        xf: craft_geom::Affine::translate((center.x - 50.0 + offset, center.y - 50.0)),
+    };
+    let layer = d.layers[0].id;
+    let upper = d.alloc_id();
+    let mut node = Node::path(upper, shape.to_path(), Appearance::default());
+    if let NodeKind::Path { live: slot, .. } = &mut node.kind {
+        *slot = Some(Box::new(shape));
+    }
+    d.insert(Some(layer), 1, node).unwrap();
+
+    let c = cx(&d, &selection, &p);
+    let mut t = SelectionTool::default();
+    t.pointer(&c, &ev(PointerKind::Move, center.x, center.y));
+    assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == center && text == "center")), "{:?}", t.overlays(&c));
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Down, center.x, center.y)), vec![Action::Exec("select.set".into(), json!({ "ids": [lower.0] }))]);
 }
 
 /// [`doc_with_rect`] (100, 100)–(200, 200), selected, and a second rectangle `other`.
