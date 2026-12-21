@@ -4728,17 +4728,44 @@ fn advance(face: &vectorcraft_text::FontFace, c: char) -> f64 {
     face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em()
 }
 
-/// The version of the face that type from the text document of a `.ai` whose font record is
+/// The face that type from the text document of a `.ai` whose font record is
 /// `record` (in place of `/0 (Helvetica)`) is set in, its layers read alone with `widths`, the
 /// widths its PDF part gives the characters of its fonts.
-fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+fn face_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> std::sync::Arc<vectorcraft_text::FontFace> {
     let doc = text_document(&[("Hamburg\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]).replacen("/0 (Helvetica)", record, 1);
     let file = private(&native_with_text(&layer("Art", true, &text_object(0)), &doc));
     let names = crate::NameEncoding::default();
     let Ok((d, notes)) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, widths) else { panic!("{record}: opened with the page") };
     let texts = text_of(&d.layers[0]);
     assert_eq!(texts.len(), 1, "{record}: {notes:?}");
-    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap().version.clone()
+    vectorcraft_text::FontDb::global().style_face(&texts[0].runs[0].style).unwrap()
+}
+
+fn version_on_page(record: &str, widths: vectorcraft_pdf::PageWidths) -> String {
+    face_on_page(record, widths).version.clone()
+}
+
+/// Two installed faces answer to the same spelling and version, but set the text at
+/// different widths. The PDF widths can tell them apart only with a unique match.
+// The cases share the installed test fonts. Each needs a separate import to
+// pair its own font record with the page widths and check the face used for the text.
+#[test]
+fn same_version_aliases_use_the_page_widths_without_displacing_an_exact_name() {
+    install(&[(true, ("Twin Width A", "Regular", "1.0", "Twin-WidthReg")), (false, ("Twin Width B", "Regular", "1.0", "TwinWidth-Reg"))]);
+    let name = "TwinWidthReg";
+    let installed = vectorcraft_text::FontDb::global().postscript_faces(name);
+    let on = |n: &str, widths| face_on_page(&format!("/0 ({n}) /5 (1.0)"), widths).postscript_name();
+    let first = on(name, Default::default());
+    let other = installed.iter().find(|f| f.postscript_name() != first).unwrap();
+    let widths = |n: &str| page_widths(n, "Hamburg", |c| advance(other, c));
+    assert_eq!(on(name, widths(name)), other.postscript_name());
+    assert_eq!(on(&first, widths(&first)), first);
+    assert_eq!(on(name, page_widths(name, "Hamburg", |_| 1.)), first);
+
+    // A second alias with the same advances makes the evidence ambiguous.
+    let inter = other.postscript_name() == "Twin-WidthReg";
+    install(&[(inter, ("Twin Width C", "Regular", "1.0", "Twin-Width-Reg"))]);
+    assert_eq!(on(name, widths(name)), on(name, Default::default()));
 }
 
 /// Two installed copies of one font can share its PostScript name, family and style, and differ

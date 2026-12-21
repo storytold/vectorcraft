@@ -198,10 +198,11 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 /// faces that answer to it ([`FontDb::postscript_faces`]): those of exactly that name when there
 /// are any (PostScript names are case-sensitive, so `SampleSans` isn't the face named
 /// `SAMPLESANS`, and `SampleSerif-Bold` isn't `SampleSerifBold`), and of those the one in
-/// `version` when it is installed. Without a version, copies whose names, family and style are all
-/// one can still set the type at other widths: of those, the first that sets the characters of
-/// `widths` (the file's page's, when it has them) at their widths ([`sets_page_widths`], which
-/// compares the first 512 characters). Else the first. `None` when no installed face has the name.
+/// `version` when it is installed. When only aliases match the name, the page's
+/// `widths` may disambiguate them if exactly one face in that version matches.
+/// Without a version take the first copy that sets the characters of `widths` at
+/// their widths ([`sets_page_widths`] compares up to 512 characters). Otherwise
+/// keep the first copy. `None` when no installed face has the name.
 ///
 /// [`FontDb::postscript_faces`]: vectorcraft_text::FontDb::postscript_faces
 pub(crate) fn postscript_face(
@@ -211,13 +212,24 @@ pub(crate) fn postscript_face(
 ) -> Option<Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
     let found = db.find_postscript(name)?;
-    let widths = widths.filter(|_| version.is_none());
-    let on_page = |f: &vectorcraft_text::FontFace| widths.is_none_or(|w| sets_page_widths(f, w));
+    let on_page = |f: &vectorcraft_text::FontFace| version.is_some() || widths.is_none_or(|w| sets_page_widths(f, w));
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
     let faces = db.postscript_faces(name);
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_name() == name).cloned().collect();
+    if named.is_empty()
+        && let (Some(v), Some(w)) = (version, widths)
+        && !w.is_empty()
+        && faces.iter().filter(|f| f.version == v).nth(1).is_some()
+    {
+        let mut matched = faces.iter().filter(|f| f.version == v && sets_page_widths(f, w));
+        if let Some(only) = matched.next()
+            && matched.next().is_none()
+        {
+            return Some(only.clone());
+        }
+    }
     let pool = if named.is_empty() { faces } else { named };
     let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
     let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
