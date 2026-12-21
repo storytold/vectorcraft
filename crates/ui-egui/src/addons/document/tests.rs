@@ -530,6 +530,53 @@ fn flood_fill_background_color_row_follows_the_working_cmyk_profile() {
     assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(FLOOD_FILL_PICK));
 }
 
+/// Flood Fill Artboards' color row follows a CMYK profile assigned to the drawing it opened on when a command batch brings
+/// that drawing to the front, assigns the profile and sends it back between two frames.
+#[test]
+fn flood_fill_background_color_row_follows_the_owners_assigned_profile() {
+    use crate::panels::color::gamut_of;
+    use crate::tests::panel_harness::previews_of;
+    use craft::theme::Srgba;
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_engine::cmd::colormgmt::doc_cms;
+
+    if !crate::testing::in_own_process("addons::document::tests::flood_fill_background_color_row_follows_the_owners_assigned_profile") {
+        return;
+    }
+    cms::set_active(&Default::default()).unwrap();
+    let (mut panel, id) = flood_fill_color_row("cmyk");
+    assert!(panel.app().session.doc().unwrap().doc.color_profiles.is_empty());
+    {
+        let mut app = panel.app();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    }
+    let printable = |app: &VectorcraftApp| {
+        let doc = &app.session.documents()[0].doc;
+        let [r, g, b] = FLOOD_FILL_PICK;
+        let shown = gamut_of(doc_cms(doc)).nearest(Srgba::rgb(r, g, b)).expect("the picked color is outside the owner's CMYK gamut");
+        Color::from_hex(&shown.to_hex()).unwrap()
+    };
+    panel.frame();
+    panel.frame();
+    let old = printable(&panel.app());
+    assert_eq!(previews_of(&mut panel, old), 1, "the background row uses the owner's original CMYK gamut");
+
+    {
+        let mut app = panel.app();
+        app.run("document.activate", json!({"index": 0})).unwrap();
+        app.run("edit.assignProfile", json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+    }
+    panel.frame();
+    panel.frame();
+    let new = printable(&panel.app());
+    assert_ne!(old, new, "the owner's profiles print the picked color differently");
+    assert_eq!(previews_of(&mut panel, new), 1, "the background row uses the owner's assigned CMYK profile");
+    assert_eq!(previews_of(&mut panel, old), 0, "the original printable color is gone");
+    assert_eq!(host::read(&panel.app(), id, |fields| fields.color("color")), Some(FLOOD_FILL_PICK));
+}
+
 #[test]
 fn flood_fill_layer_name_limit_counts_characters_after_trimming() {
     let mut app = boards();
