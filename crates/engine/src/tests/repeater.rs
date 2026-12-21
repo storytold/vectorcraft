@@ -1044,21 +1044,23 @@ fn proportional_preview_bounds_smaller_than_fixed_stroke_margins_keep_the_repeat
 }
 
 #[test]
-fn proportional_preview_bounds_shrink_an_oversized_repeater_plateau() {
-    let mut s = session();
-    let boundary = rect(&mut s, 0.0, 0.0, 74.0, 74.0);
-    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
-    s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
-    select(&mut s, &[boundary, square]);
-    s.execute("prefs.set", &json!({"values": {"usePreviewBounds": true, "repeaterResizeChangesCount": true}})).unwrap();
-    let repeater = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+fn proportional_set_bounds_shrinks_an_oversized_repeater_plateau() {
+    for preview in [true, false] {
+        let mut s = session();
+        let boundary = rect(&mut s, 0.0, 0.0, 74.0, 74.0);
+        let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+        s.execute("paint.setStroke", &json!({"ids": [square.0], "none": true})).unwrap();
+        select(&mut s, &[boundary, square]);
+        s.execute("prefs.set", &json!({"values": {"usePreviewBounds": preview, "repeaterResizeChangesCount": true}})).unwrap();
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
 
-    // The centered grid draws 60 points across, and each pair of columns added draws 25 more. The
-    // scale of 82 / 60 puts the boundary just above 100 points, where the grid draws 110 points
-    // across; the 85 and 60 point widths are both nearer 82.
-    let target = 82.0;
-    s.execute("object.setBounds", &json!({"width": target, "basis": "page", "proportional": true, "strokes": true})).unwrap();
+        // The centered grid draws 60 points across, and each pair of columns added draws 25 more.
+        // The scale of 82 / 60 puts the boundary just above 100 points, where the grid draws 110
+        // points across; the 85 and 60 point widths are both nearer 82.
+        let target = 82.0;
+        s.execute("object.setBounds", &json!({"width": target, "basis": "page", "proportional": true, "strokes": true})).unwrap();
 
-    let width = vectorcraft_render::effects::preview::bounds_of(&s.doc().unwrap().doc, &[repeater], true).unwrap().width();
-    assert!((width - target).abs() < 110.0 - target, "the drawn width was {width}");
+        let width = vectorcraft_render::effects::preview::bounds_of(&s.doc().unwrap().doc, &[repeater], true).unwrap().width();
+        assert!((width - target).abs() < 110.0 - target, "Use Preview Bounds {preview}: the drawn width was {width}");
+    }
 }
