@@ -8,6 +8,7 @@ use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po,
 };
+use crate::cmd::pathops::is_blend_key;
 use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
@@ -274,6 +275,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`t` must be from 0 to 1"));
     }
     let ids = s.edit("Split Path", |d, sel| {
+        let blend_key = is_blend_key(d, id);
         let path = path_mut(d, id)?;
         let mut sp = path.subpaths.get(si).cloned().ok_or_else(|| EngineError::Other("no such subpath".into()))?;
         let n = sp.anchors.len();
@@ -307,7 +309,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(vec![id]);
         }
         let [left, right] = <[SubPath; 2]>::try_from(pieces).map_err(|_| EngineError::Other("cannot split an open path at its end point".into()))?;
-        if path.subpaths.len() == 1 {
+        if path.subpaths.len() == 1 && !blend_key {
             path.subpaths[0] = left;
             center_strokes(d, id);
             let node = sibling_with(d, id, PathData::single(right))?;

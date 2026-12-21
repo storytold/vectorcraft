@@ -56,6 +56,7 @@ use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, Pl
 use vectorcraft_effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
 use super::paint_owner;
+use crate::meshedit::MeshPointSelection;
 use crate::params::color_json;
 use crate::{Action, Cursor, DrawingSelection, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -72,11 +73,13 @@ pub struct EyedropperTool {
     /// Image Trace > Ignore Color: the panel's opaque document/object/revision binding.
     image_trace_ignore_color: Option<Value>,
     /// The gradient mesh points the tool switched from had picked, each a mesh and a point index.
-    mesh_points: Vec<(NodeId, usize)>,
+    mesh_points: MeshPointSelection,
+    /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
+    given_mesh_points: Vec<(NodeId, usize)>,
 }
 
 /// The point of each of `points` that a selected, editable gradient mesh in `cx` has.
-fn live_points<'a>(cx: &'a ToolContext, points: &'a [(NodeId, usize)]) -> impl Iterator<Item = (NodeId, Point)> + 'a {
+fn live_points<'a>(cx: &'a ToolContext, points: &'a MeshPointSelection) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let editable = cx.doc.editable();
     points.iter().filter(move |(id, _)| cx.selection.contains(*id) && editable(*id)).filter_map(|(id, index)| {
         let Some(NodeKind::Mesh(m)) = cx.doc.node(*id).map(|n| &n.kind) else { return None };
@@ -85,7 +88,7 @@ fn live_points<'a>(cx: &'a ToolContext, points: &'a [(NodeId, usize)]) -> impl I
 }
 
 /// The selected, editable gradient meshes in `cx` with one of `points` picked, in range, each once.
-fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
+fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = vec![];
     for (id, _) in live_points(cx, points) {
         if !ids.contains(&id) {
@@ -1081,11 +1084,20 @@ impl Tool for EyedropperTool {
                 o.insert("imageTraceIgnoreColor".into(), binding.clone());
             }
             if !self.mesh_points.is_empty() {
-                let points: Vec<Value> = self.mesh_points.iter().map(|(id, index)| json!({"id": id.0, "index": index})).collect();
+                let given = self.given_mesh_points.iter().filter(|point| self.mesh_points.contains(point));
+                let points: Vec<Value> = given.map(|(id, index)| json!({"id": id.0, "index": index})).collect();
                 o.insert("meshPoints".into(), Value::Array(points));
             }
         }
         options
+    }
+    fn held_mesh_points(&self) -> Option<&MeshPointSelection> {
+        Some(&self.mesh_points)
+    }
+    fn keep_mesh_points(&mut self, picked: MeshPointSelection) {
+        let given: HashSet<_> = self.given_mesh_points.iter().copied().collect();
+        self.given_mesh_points.extend(picked.iter().filter(|point| !given.contains(*point)).copied());
+        self.mesh_points = picked;
     }
     fn replace_text_reselection(&mut self, before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         self.text_selection.replace_text_reselection(before)
@@ -1109,7 +1121,10 @@ impl Tool for EyedropperTool {
             }
             "brushKeyColor" => self.brush_key_color = value.as_bool().unwrap_or(false),
             "imageTraceIgnoreColor" => self.image_trace_ignore_color = (!value.is_null()).then(|| value.clone()),
-            "meshPoints" => self.mesh_points = crate::meshedit::points_of(value),
+            "meshPoints" => {
+                self.given_mesh_points = crate::meshedit::points_of(value);
+                self.mesh_points = Arc::new(self.given_mesh_points.iter().copied().collect());
+            }
             "textSelection" => self.text_selection.set_option(key, value),
             _ => {}
         }
@@ -1405,11 +1420,22 @@ mod tests {
         let a = t.pointer(&cx(&locked, &s, &p), &PointerEvent::new(PointerKind::Down, 325.0, 125.0));
         assert_eq!(a, copy, "a locked mesh");
         assert!(t.overlays(&cx(&locked, &s, &p)).is_empty());
+        // The points keep the order they were given in, without those that were unpicked since.
+        t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
+        t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
+        assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 1}]));
+        t.keep_mesh_points(Arc::new([(mesh, 0), (mesh, 1), (mesh, 2), (mesh, 3)].into()));
+        assert_eq!(
+            t.options()["meshPoints"],
+            json!([{"id": mesh.0, "index": 3}, {"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 2}])
+        );
         t.set_option("meshPoints", &json!([{"id": mesh.0, "index": 4}]));
         assert_eq!(click(&mut t, &s, Mods::default()), copy, "a point the mesh does not have");
         t.set_option("meshPoints", &json!([]));
         assert!(t.options().get("meshPoints").is_none());
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
+        t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
+        assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
     }
 
     /// On a clip group's mask edge, where the art it clips lies over it, the eyedropper copies the

@@ -1252,8 +1252,10 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let (raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
-    let space = super::colormgmt::ImageSampleSpace::resolve(profile.as_deref(), !layout.is_gray());
+    let (mut raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+    profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Default::default());
+    let space = super::colormgmt::ImageSampleSpace::from_working(profile.uses_working_rgb());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());

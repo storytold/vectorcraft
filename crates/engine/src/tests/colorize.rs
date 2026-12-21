@@ -894,6 +894,40 @@ fn flatten_transparency_keeps_an_overprinting_colorized_image_opaque() {
     assert_eq!(colorized_images(&s.doc().unwrap().doc), [(id, true, false)]);
 }
 
+/// Rediscovering the text in a placed Repeat must retain the planned opacity of an unrelated image.
+#[test]
+fn flatten_repeat_text_keeps_the_planned_opaque_image_sibling() {
+    let mut s = session();
+    let image = overprinting_image(&mut s);
+    s.execute("text.create", &json!({"x": 80, "y": 70, "size": 18, "text": "Hi"})).unwrap();
+    let repeat = s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 8, "vSpacing": 8})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [image.0, repeat]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [group], "textToOutlines": true})).unwrap();
+    assert_eq!(out["rasterized"], 0, "{out}");
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(colorized_images(doc), [(image, true, true)]);
+    doc.node(NodeId(group)).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_))));
+}
+
+/// The planner conservatively rasterizes a colorized image within a Repeat, whose ink coverage
+/// cannot be classified separately from the containing Repeat.
+#[test]
+fn flatten_repeat_text_keeps_the_conservative_image_rasterization() {
+    let mut s = session();
+    let image = overprinting_image(&mut s);
+    let text = s.execute("text.create", &json!({"x": 45, "y": 40, "size": 18, "text": "Hi"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [image.0, text]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let repeat = s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 8, "vSpacing": 8})).unwrap()["id"].as_u64().unwrap();
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [repeat], "textToOutlines": true})).unwrap();
+    assert_eq!(out["rasterized"], 1, "{out}");
+    let doc = &s.doc().unwrap().doc;
+    assert!(colorized_images(doc).is_empty());
+    let result = NodeId(out["ids"][0].as_u64().unwrap());
+    doc.node(result).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_))));
+}
+
 /// The pixels the canvas draws for `s`'s document at 20 px a point, with Overprint Preview `on` or
 /// off.
 fn canvas(s: &Session, on: bool) -> vectorcraft_render::Rendered {

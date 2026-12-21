@@ -123,7 +123,12 @@ struct Raster {
 /// they go). Fails on cancellation, when a stroke in a group it flattens cannot be outlined and
 /// the object reaches an output region (or `regions` is `None`), or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool, regions: Option<&[Rect]>) -> Result<Plan> {
-    plan_noting(src, roots, o, render, regions, regions)
+    plan_noting(src, roots, o, render, regions, regions, false)
+}
+
+/// Plan placed Repeat sources without combining their copies across unselected artwork.
+pub(super) fn plan_placed_sources(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
+    plan_noting(src, roots, o, render, None, None, true)
 }
 
 /// [`plan`], with images that couldn't be decoded noted where they are missing on `note_regions`
@@ -135,6 +140,7 @@ fn plan_noting(
     render: bool,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    preserve_source_order: bool,
 ) -> Result<Plan> {
     // Colorized images Preserve Overprints keeps, found among the objects themselves: art drawn
     // from elsewhere (symbols, placed documents) stays transparency.
@@ -166,8 +172,15 @@ fn plan_noting(
     // are rendered only once the plan stops changing.
     let mut draw = render;
     loop {
-        let (plan, backdrops) =
-            plan_keeping(src, roots, &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() }, draw, regions, note_regions)?;
+        let (plan, backdrops) = plan_keeping(
+            src,
+            roots,
+            &FlattenOptions { overprinting_colorize: kept_colorize.clone(), ..o.clone() },
+            draw,
+            regions,
+            note_regions,
+            preserve_source_order,
+        )?;
         let before = kept_colorize.len();
         for (n, extent) in backdrops.iter().filter_map(|(id, extent)| src.node(*id).map(|n| (n, *extent))) {
             n.walk(&mut |c| {
@@ -193,6 +206,7 @@ fn plan_keeping(
     render: bool,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
@@ -237,16 +251,28 @@ fn plan_keeping(
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
-    let mut queue = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    let groups = groups(src, roots, &plain, &reaches, &see_through, o)?;
+    let mut queue = if preserve_source_order {
+        split_placed_source_groups(src, roots, &reaches, groups)?
+    } else {
+        groups.into_iter().map(|group| (group, false)).collect()
+    };
     queue.reverse();
     let mut backdrops = vec![];
-    while let Some(g) = queue.pop() {
+    while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
+        let layer_options;
+        let o = if keep_layer_alpha && !o.preserve_alpha {
+            layer_options = FlattenOptions { preserve_alpha: true, ..o.clone() };
+            &layer_options
+        } else {
+            o
+        };
         // A group that stays inside the clip groups and clipping layers of its topmost object
         // replaces only the objects inside them, over the others, which are flattened on their own.
         let (g, under) = match inside_and_under(src, roots, &g) {
             Some((inside, under)) => {
-                queue.push(under.clone());
+                queue.push((under.clone(), keep_layer_alpha));
                 (inside, under)
             }
             None => (g, vec![]),
@@ -370,6 +396,125 @@ fn plan_keeping(
     Ok((out, backdrops))
 }
 
+struct LayerBounds {
+    bounds: Rect,
+    first_run: usize,
+    children: Option<Box<[Self; 2]>>,
+}
+
+impl LayerBounds {
+    fn build(entries: &mut [(usize, Rect)]) -> Result<Option<Self>> {
+        vectorcraft_doc::cancel::check()?;
+        let Some(&(first_run, bounds)) = entries.first() else { return Ok(None) };
+        if entries.len() == 1 {
+            return Ok(Some(Self { bounds, first_run, children: None }));
+        }
+
+        let bounds = entries.iter().fold(bounds, |bounds, (_, next)| bounds.union(*next));
+        let x_axis = bounds.width() >= bounds.height();
+        let coordinate = |rect: Rect| if x_axis { rect.center().x } else { rect.center().y };
+        let middle = entries.len() / 2;
+        entries.select_nth_unstable_by(middle, |a, b| coordinate(a.1).total_cmp(&coordinate(b.1)));
+        let (left, right) = entries.split_at_mut(middle);
+        let (Some(left), Some(right)) = (Self::build(left)?, Self::build(right)?) else { return Ok(None) };
+        let first_run = left.first_run.min(right.first_run);
+        Ok(Some(Self { bounds, first_run, children: Some(Box::new([left, right])) }))
+    }
+
+    fn overlaps_earlier(&self, run: usize, extent: Rect) -> Result<bool> {
+        if self.first_run >= run || self.bounds.intersect(extent).area() <= 0.0 {
+            return Ok(false);
+        }
+        let Some(children) = &self.children else { return Ok(true) };
+        vectorcraft_doc::cancel::check()?;
+        Ok(children[0].overlaps_earlier(run, extent)? || children[1].overlaps_earlier(run, extent)?)
+    }
+}
+
+/// Consecutive selected roots can be combined across containers. Unselected artwork in
+/// between them must retain its paint order.
+fn split_placed_source_groups(
+    src: &Document,
+    roots: &[NodeId],
+    reaches: &[Option<Rect>],
+    groups: Vec<Vec<usize>>,
+) -> Result<Vec<(Vec<usize>, bool)>> {
+    #[derive(Clone, Copy, Default)]
+    struct Run {
+        replacement: usize,
+        compositing: usize,
+    }
+
+    let selected: HashMap<_, _> = roots.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+    let ancestors: HashSet<_> = roots.iter().filter_map(|id| src.ancestry(*id)).flatten().collect();
+    let mut runs = vec![Run::default(); roots.len()];
+    fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [Run], run: &mut Run) {
+        if let Some(&index) = selected.get(&n.id) {
+            runs[index] = *run;
+        } else if ancestors.contains(&n.id) {
+            // Layers have independent printability even if their compositing is neutral.
+            let scope = usize::from(!n.passes_knockout_through());
+            let replacement = usize::from(n.is_layer() || scope != 0);
+            run.replacement += replacement;
+            run.compositing += scope;
+            for child in n.children().into_iter().flatten() {
+                visit(child, selected, ancestors, runs, run);
+            }
+            run.replacement += replacement;
+            run.compositing += scope;
+        } else if n.visible && !n.is_ruler_guide() {
+            let empty_neutral = n.passes_knockout_through() && n.children().is_some_and(Vec::is_empty);
+            run.replacement += usize::from(n.is_layer() || !empty_neutral);
+            run.compositing += usize::from(!empty_neutral);
+        }
+    }
+    let mut run = Run::default();
+    for layer in &src.layers {
+        visit(layer, &selected, &ancestors, &mut runs, &mut run);
+    }
+    let mut split = vec![];
+    for group in groups {
+        for compatible in group.chunk_by(|a, b| runs[*a].compositing == runs[*b].compositing) {
+            if runs[compatible[0]].replacement == runs[compatible[compatible.len() - 1]].replacement {
+                split.push((compatible.to_vec(), false));
+                continue;
+            }
+            let mut by_state = HashMap::<_, Vec<_>>::new();
+            let mut replacements = vec![];
+            for (index, run) in compatible.chunk_by(|a, b| runs[*a].replacement == runs[*b].replacement).enumerate() {
+                vectorcraft_doc::cancel::check()?;
+                let top = roots[run[run.len() - 1]];
+                let knockout = own_layers(src, top, None).iter().fold(false, |knockout, n| n.knocks_out(knockout));
+                let state = (!knockout).then(|| layer_state(src, top));
+                if let Some(state) = state {
+                    by_state.entry(state).or_default().extend(run.iter().filter_map(|&i| reaches[i].filter(finite).map(|extent| (index, extent))));
+                }
+                replacements.push((run, state));
+            }
+            let mut indexes = HashMap::with_capacity(by_state.len());
+            for (state, mut entries) in by_state {
+                if let Some(index) = LayerBounds::build(&mut entries)? {
+                    indexes.insert(state, index);
+                }
+            }
+            for (index, (run, state)) in replacements.into_iter().enumerate() {
+                let mut keep_alpha = false;
+                if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
+                    for extent in run.iter().filter_map(|&i| reaches[i].filter(finite)) {
+                        if bounds.overlaps_earlier(index, extent)? {
+                            keep_alpha = true;
+                            break;
+                        }
+                    }
+                }
+                split.push((run.to_vec(), keep_alpha));
+            }
+        }
+    }
+    split.sort_by_key(|(group, _)| group[0]);
+    Ok(split)
+}
+
 /// What the outline and overprint options do to one object without transparency, found in one
 /// walk of it.
 pub(super) struct Kept {
@@ -383,6 +528,10 @@ pub(super) struct Kept {
     /// In paint order: the type the text option outlines and the leaf shapes ([`leaves`]) other
     /// than type that the stroke option outlines.
     steps: Vec<Step>,
+    /// The outer Repeat objects whose source type must be outlined after placing their copies.
+    outline_repeats: Vec<NodeId>,
+    /// Whether outlining any of this root's type can change Repeat placement.
+    outlines_unclipped_text: bool,
     /// The objects with overprints, each with the type or leaf shape that holds it (itself
     /// included) when a step replaces that.
     overprinted: Vec<(NodeId, Option<NodeId>)>,
@@ -409,16 +558,54 @@ struct At {
     leaf: bool,
     /// The type or leaf shape holding the node that a step replaces.
     holder: Option<NodeId>,
+    /// The outer Repeat holding this node, when one is part of the kept object.
+    repeat: Option<NodeId>,
+    /// Whether the type belongs to artwork that serves as a clipping path.
+    clipping: bool,
 }
 
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
     fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
-        let mut k = Kept { id: root, changes: false, shown_text: vec![], shown_strokes: vec![], steps: vec![], overprinted: vec![], opaque: vec![] };
+        let mut k = Kept {
+            id: root,
+            changes: false,
+            shown_text: vec![],
+            shown_strokes: vec![],
+            steps: vec![],
+            outline_repeats: vec![],
+            outlines_unclipped_text: false,
+            overprinted: vec![],
+            opaque: vec![],
+        };
         if let Some(n) = d.node(root) {
-            k.visit(n, o, At { shown: true, leaf: true, holder: None });
+            k.visit(n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false });
         }
         k
+    }
+
+    /// Place geometry-dependent repetitions before outlining their source type. Nested repeats
+    /// receive new IDs when the outer copies are placed, so find the affected IDs again, using
+    /// the same bounded expansion for the whole edit.
+    fn place_outline_repeats(
+        mut self,
+        d: &mut Document,
+        o: &FlattenOptions,
+        expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+    ) -> Result<Self> {
+        // Only the original planner knows which images can become opaque without hiding ink.
+        // Rediscover the text steps after placing copies, retaining that earlier decision.
+        let opaque = std::mem::take(&mut self.opaque);
+        while !self.outline_repeats.is_empty() {
+            for repeat in &self.outline_repeats {
+                // Keep nested repeats live until their own placement is needed. In particular a
+                // clipping Repeat must remain a clipping holder for the outline step.
+                expansion.replace(d, *repeat, false)?;
+            }
+            self = Self::of(d, self.id, o);
+        }
+        self.opaque = opaque;
+        Ok(self)
     }
 
     /// Note what the options `o` do to `n` and to everything under it.
@@ -426,6 +613,14 @@ impl Kept {
         kept_seen(n);
         let shown = at.shown && n.visible;
         let mut holder = at.holder;
+        let clipping = at.clipping || n.is_clipping_path();
+        let repeat = if clipping {
+            None
+        } else {
+            at.repeat.or_else(|| {
+                matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. })).then_some(n.id)
+            })
+        };
         if matches!(n.kind, NodeKind::Text(_)) {
             if o.text_to_outlines {
                 self.changes = true;
@@ -433,6 +628,12 @@ impl Kept {
                     self.shown_text.push(n.id);
                 }
                 self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
+                self.outlines_unclipped_text |= !clipping;
+                if let Some(repeat) = repeat
+                    && self.outline_repeats.last() != Some(&repeat)
+                {
+                    self.outline_repeats.push(repeat);
+                }
                 holder = Some(n.id);
             }
         } else {
@@ -461,10 +662,78 @@ impl Kept {
             shown: shown && !matches!(n.kind, NodeKind::Compound { .. }),
             leaf: at.leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
             holder,
+            repeat,
+            clipping,
         };
         for c in children {
             self.visit(c, o, inside);
         }
+    }
+}
+
+/// The outer geometry-dependent Repeat containing a selected source object, if any. A Mirror
+/// has a fixed axis.
+fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
+    let ancestors = d.ancestry(id)?;
+    ancestors.into_iter().take_while(|ancestor| *ancestor != id).find(|ancestor| {
+        d.node(*ancestor)
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if !matches!(spec.kind, vectorcraft_doc::pattern::RepeatKind::Mirror { .. })))
+    })
+}
+
+/// Whether selected source type must be placed before planning Flatten Transparency.
+pub(super) fn needs_selected_repeat_placement(d: &Document, roots: &[NodeId], o: &FlattenOptions) -> bool {
+    o.text_to_outlines && roots.iter().any(|id| source_repeat(d, *id).is_some() && source_text_changes_repeat(d, *id, o))
+}
+
+fn source_text_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
+    !super::in_clipping_path(d, id) && Kept::of(d, id, o).outlines_unclipped_text
+}
+
+/// Place Repeats holding selected source roots before planning any geometry changes. Selected
+/// roots follow their corresponding copies, including roots that do not need type outlines.
+/// Unselected siblings stay editable. Nested placements use the same generation budget as
+/// the rest of Flatten Transparency.
+pub(super) fn place_selected_repeat_sources(
+    d: &mut Document,
+    mut roots: Vec<NodeId>,
+    o: &FlattenOptions,
+    expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+) -> Result<Vec<NodeId>> {
+    loop {
+        let ancestors: Vec<_> = roots.iter().map(|id| source_repeat(d, *id)).collect();
+        let repeats: HashSet<_> = roots
+            .iter()
+            .zip(&ancestors)
+            .filter(|(id, ancestor)| ancestor.is_some() && source_text_changes_repeat(d, **id, o))
+            .filter_map(|(_, id)| *id)
+            .collect();
+        if repeats.is_empty() {
+            roots.sort_by_key(|id| d.index_path(*id));
+            return Ok(roots);
+        }
+        // Repeating a text frame gives it several copies. A thread cannot refer to those
+        // independent copies as one frame, so do not silently detach or duplicate its story.
+        if d.text_threads.iter().flatten().filter_map(|id| source_repeat(d, *id)).any(|repeat| repeats.contains(&repeat)) {
+            return Err(EngineError::Other("Flatten Transparency: unthread the text in this Repeat before outlining its source".into()));
+        }
+        let mut by_repeat = std::collections::BTreeMap::<NodeId, Vec<NodeId>>::new();
+        let mut remaining = vec![];
+        for (id, ancestor) in roots.into_iter().zip(ancestors) {
+            if let Some(repeat) = ancestor.filter(|repeat| repeats.contains(repeat)) {
+                by_repeat.entry(repeat).or_default().push(id);
+            } else {
+                remaining.push(id);
+            }
+        }
+        for (repeat, group) in by_repeat {
+            let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
+            expansion.replace_tracking(d, repeat, false, &mut tracked)?;
+            for id in group {
+                remaining.extend(tracked.remove(&id).unwrap_or_default());
+            }
+        }
+        roots = remaining;
     }
 }
 
@@ -2082,6 +2351,99 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
 }
 
+/// Whether the visible symbol instances in `doc` draw symbol art with transparency that `o`
+/// flattens, including instances nested in that art. Each instance is checked with its appearance
+/// overrides, stain and Repeater color applied. Unmodified symbol art is checked once per symbol.
+/// The first definition of each name is found through a shared name index. A visible effect that
+/// draws a symbol already counts as transparency of the object it is on.
+pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    if doc.symbols.is_empty() {
+        return false;
+    }
+    let mut scan = SymbolScan::new(doc, o, vectorcraft_doc::MAX_SYMBOL_NODES);
+    doc.layers.iter().any(|l| scan.draws_transparent_symbol(l))
+}
+
+/// The state of one [`symbol_art_shows_transparency`] scan.
+struct SymbolScan<'a> {
+    doc: &'a Document,
+    /// The definitions, looked up by name.
+    symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    o: &'a FlattenOptions,
+    /// Results for unmodified symbol art, by symbol name.
+    as_defined: HashMap<String, bool>,
+    /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
+    path: Vec<String>,
+    /// How much more art the scan inspects on cache misses; art past it counts as possibly
+    /// transparent.
+    nodes_left: u64,
+    /// The shallowest index in `path` whose symbol the current check left out, as a recursive
+    /// instance or past the nesting limit (index 0); `usize::MAX` when it left out nothing. A
+    /// result that left out an enclosing symbol depends on the path and is not cached.
+    cut: usize,
+}
+
+impl<'a> SymbolScan<'a> {
+    fn new(doc: &'a Document, o: &'a FlattenOptions, nodes_left: u64) -> Self {
+        Self { doc, symbols: doc.symbol_boxes(), o, as_defined: HashMap::new(), path: vec![], nodes_left, cut: usize::MAX }
+    }
+
+    /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
+    fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
+        if !n.visible {
+            return false;
+        }
+        if self.path.len() >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            self.cut = 0;
+            return false;
+        }
+        let NodeKind::SymbolInstance { symbol: name, .. } = &n.kind else {
+            return n.children().into_iter().flatten().any(|c| self.draws_transparent_symbol(c));
+        };
+        let Some(s) = self.symbols.symbol(name) else { return false };
+        if let Some(at) = self.path.iter().position(|p| p == name) {
+            self.cut = self.cut.min(at);
+            return false;
+        }
+        let changed =
+            !n.extras().symbol_overrides.is_empty() || vectorcraft_doc::symbol_overrides::stain(n).is_some() || n.extras().repeater_color.is_some();
+        if !changed && let Some(&shows) = self.as_defined.get(name) {
+            return shows;
+        }
+        if self.nodes_left == 0 {
+            return true;
+        }
+        let count = s.art.count_with_masks() as u64;
+        let fits = count <= self.nodes_left;
+        self.nodes_left = self.nodes_left.saturating_sub(count);
+        if !fits {
+            return true;
+        }
+        // An instance draws the definition root regardless of its visibility.
+        let mut drawn = if changed {
+            Some(vectorcraft_render::instance_art(&s.art, n))
+        } else if !s.art.visible {
+            Some((*s.art).clone())
+        } else {
+            None
+        };
+        if let Some(art) = &mut drawn {
+            art.visible = true;
+        }
+        let art = drawn.as_ref().unwrap_or(&s.art);
+        let at = self.path.len();
+        let outer_cut = std::mem::replace(&mut self.cut, usize::MAX);
+        self.path.push(name.clone());
+        let shows = self.o.shows_transparency(self.doc, art) || self.o.draws_see_through_image(art) || self.draws_transparent_symbol(art);
+        self.path.pop();
+        if !changed && self.cut >= at {
+            self.as_defined.insert(name.clone(), shows);
+        }
+        self.cut = self.cut.min(outer_cut);
+        shows
+    }
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 #[cfg(test)]
@@ -2132,7 +2494,8 @@ fn flatten_expanded_with(
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
         })
-        || placed_art_shows_transparency(doc, o);
+        || placed_art_shows_transparency(doc, o)
+        || symbol_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
@@ -2143,7 +2506,7 @@ fn flatten_expanded_with(
         let children = l.children().map_or(&[][..], Vec::as_slice);
         roots.extend(children.iter().skip(usize::from(l.clips())).filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
-    let plan = plan_noting(&d, &roots, o, true, regions, note_regions)?;
+    let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.undecoded = areas().flat_map(|a| &a.undecoded).any(|path| shows_on(path, note_regions));
@@ -2159,7 +2522,7 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o)?;
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new())?;
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -2258,7 +2621,25 @@ fn sanitize_container_transparency(n: &mut Node) {
 
 // ---------- apply ----------
 
-pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan: Plan, o: &FlattenOptions) -> Result<(Vec<NodeId>, usize, usize)> {
+pub(super) fn apply(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    placed: &mut HashSet<NodeId>,
+) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
+    let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion)?;
+    Ok((ids, vector, rasterized, expansion.into_linked()))
+}
+
+pub(super) fn apply_with_repeat_placement(
+    d: &mut Document,
+    sel: &mut vectorcraft_doc::Selection,
+    plan: Plan,
+    o: &FlattenOptions,
+    expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -2334,7 +2715,11 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
         d.insert(Some(layer), usize::MAX, guide)?;
     }
     let brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
+    // Grid, Radial and Repeater place copies using their source geometry. Outlining their
+    // live type changes the geometry the copies depend on. Place affected copies first,
+    // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     for k in plan.work {
+        let k = k.place_outline_repeats(d, o, expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     // One object of a live object in a clipping path can take the place of them all.
@@ -2666,6 +3051,104 @@ mod tests {
     use crate::Session;
 
     #[test]
+    fn symbol_transparency_scan_limits_modified_instances() {
+        // Each level's art is a group of four instances: five nodes.
+        for (levels, budget) in [(1, 128), (1, 4), (12, 128)] {
+            let mut d = Document::new(10.0, 10.0);
+            let leaf = Node::path(
+                d.alloc_id(),
+                shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            d.symbols.push(Symbol { name: "S0".into(), art: Arc::new(leaf), dynamic: false });
+            let instance = |d: &mut Document, level| {
+                let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: format!("S{level}"), xf: Default::default() });
+                n.appearance.set_fill(Paint::solid(Color::BLACK));
+                n
+            };
+            for level in 1..=levels {
+                let children = (0..4).map(|_| Arc::new(instance(&mut d, level - 1))).collect();
+                let art = Node::group(d.alloc_id(), children);
+                d.symbols.push(Symbol { name: format!("S{level}"), art: Arc::new(art), dynamic: false });
+            }
+            let root = instance(&mut d, levels);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, root).unwrap();
+            let o = FlattenOptions::default();
+            // A smaller budget exercises the limit across sibling instances with little work.
+            let mut scan = SymbolScan::new(&d, &o, budget);
+            let shows = scan.draws_transparent_symbol(&d.layers[0]);
+            match (levels, budget) {
+                (1, 128) => {
+                    assert!(!shows);
+                    assert!(!symbol_art_shows_transparency(&d, &o));
+                    assert!(scan.nodes_left > 0);
+                }
+                (1, _) => {
+                    assert!(shows, "symbol art larger than the budget may be transparent");
+                    assert_eq!(scan.nodes_left, 0);
+                }
+                _ => {
+                    assert!(shows, "the remaining symbol art may be transparent");
+                    assert_eq!(scan.nodes_left, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symbol_transparency_scan_draws_hidden_definition_root() {
+        let mut d = Document::new(10.0, 10.0);
+        let mut art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        art.visible = false;
+        art.opacity = 0.5;
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+        let id = instance.id;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        let o = FlattenOptions::default();
+        assert!(symbol_art_shows_transparency(&d, &o), "a hidden symbol root is drawn by its instances");
+
+        d.node_mut(id).unwrap().visible = false;
+        assert!(!symbol_art_shows_transparency(&d, &o), "a hidden instance does not draw symbol art");
+    }
+
+    #[test]
+    fn symbol_transparency_scan_does_not_cache_art_a_cycle_left_out() {
+        // "A" draws "B" and a half-opaque rectangle; "B" draws "A". The first instance of "A" makes
+        // the rectangle opaque, so its check leaves "A" out of "B"; the plain instance of "B" then
+        // draws "A" with its half-opaque rectangle.
+        let mut d = Document::new(10.0, 10.0);
+        let instance =
+            |d: &mut Document, name: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Default::default() });
+        let mut rect = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        rect.opacity = 0.5;
+        let a = Node::group(d.alloc_id(), vec![Arc::new(instance(&mut d, "B")), Arc::new(rect)]);
+        let b = Node::group(d.alloc_id(), vec![Arc::new(instance(&mut d, "A"))]);
+        d.symbols.push(Symbol { name: "A".into(), art: Arc::new(a), dynamic: true });
+        d.symbols.push(Symbol { name: "B".into(), art: Arc::new(b), dynamic: false });
+        let mut opaque = instance(&mut d, "A");
+        opaque.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { path: vec![1], opacity: Some(1.0), ..Default::default() }];
+        let plain = instance(&mut d, "B");
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, opaque).unwrap();
+        d.insert(Some(layer), 1, plain).unwrap();
+        let o = FlattenOptions::default();
+        let mut scan = SymbolScan::new(&d, &o, vectorcraft_doc::MAX_SYMBOL_NODES);
+        assert!(!scan.draws_transparent_symbol(&d.layers[0].children().unwrap()[0]), "the changed instance draws opaque art");
+        assert!(symbol_art_shows_transparency(&d, &o), "the instance of B draws A's half-opaque rectangle");
+    }
+
+    #[test]
     fn flatten_swatch_dependencies_respect_other_retained_sources() {
         let source = Document::new(10.0, 10.0);
         let base = |color| Swatch { name: "Base".into(), paint: Paint::solid(color), global: true, spot: true };
@@ -2884,7 +3367,7 @@ mod tests {
             doc = isolated_doc(&doc, vec![outer]);
             let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
             let p = plan(&doc, &[id], &o, true, None).unwrap();
-            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new()).unwrap();
             let kept = doc.node(id).unwrap().clone();
             for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
                 assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -3611,6 +4094,498 @@ mod tests {
         plain: NodeId,
     }
 
+    /// The repeated text that Flatten Transparency must outline without changing the placement
+    /// of any already visible copy.
+    fn repeated_text_session(kind: &str, scaled: bool) -> (Session, NodeId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 340, "height": 290})).unwrap();
+        let x = if kind == "object.repeat.radial" { 160.0 } else { 25.0 };
+        s.execute("text.create", &json!({"x": x, "y": 65, "text": "Hi", "size": 38})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+        if scaled {
+            s.execute("object.scale", &json!({"sx": 150, "sy": 80})).unwrap();
+        }
+        let params = match kind {
+            "object.repeat.radial" => json!({"instances": 4, "radius": 45}),
+            "object.repeat.mirror" => json!({"angle": 90}),
+            _ => json!({"rows": 3, "cols": 3, "hSpacing": 16, "vSpacing": 12}),
+        };
+        let id = NodeId(s.execute(kind, &params).unwrap()["id"].as_u64().unwrap());
+        if scaled && kind == "object.repeat.grid" {
+            s.execute("object.repeat.options", &json!({"flipCols": true, "flipRows": true, "gridType": "brickByRow"})).unwrap();
+        }
+        (s, id)
+    }
+
+    fn repeat_source_selection(nested: bool, mirror: bool) -> (Session, NodeId, Vec<NodeId>) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 700, "height": 700})).unwrap();
+        let mut selected = vec![];
+        for (x, text) in [(25, "Hi"), (70, "Wo")] {
+            let id = s.execute("text.create", &json!({"x": x, "y": 65, "text": text, "size": 38})).unwrap();
+            selected.push(NodeId(id["id"].as_u64().unwrap()));
+            s.execute("paint.setStroke", &json!({"color": "#d03020", "width": 5})).unwrap();
+        }
+        let sibling = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 8, "height": 8})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut sources: Vec<_> = selected.iter().map(|id| id.0).collect();
+        sources.push(sibling["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": sources})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let params = if mirror { json!({"angle": 90}) } else { json!({"rows": 2, "cols": 2, "hSpacing": 16, "vSpacing": 12}) };
+        let kind = if mirror { "object.repeat.mirror" } else { "object.repeat.grid" };
+        let result = s.execute(kind, &params).unwrap();
+        let mut repeat = NodeId(result["id"].as_u64().unwrap());
+        if nested {
+            s.execute("object.group", &json!({})).unwrap();
+            let result = s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 180})).unwrap();
+            repeat = NodeId(result["id"].as_u64().unwrap());
+        }
+        (s, repeat, selected)
+    }
+
+    fn check_repeat_source_selection(nested: bool, both: bool) {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut actual, repeat, selected) = repeat_source_selection(nested, false);
+        let (mut expected, expected_repeat, _) = repeat_source_selection(nested, false);
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
+        if nested {
+            let mut inner = vec![];
+            expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Repeat(_)) {
+                    inner.push(n.id.0);
+                }
+            });
+            assert_eq!(inner.len(), 3, "the outer radial copy holds three independent grids");
+            expected.execute("object.repeat.expand", &json!({"ids": inner})).unwrap();
+        }
+        let mut expected_ids = vec![];
+        let mut before_siblings = vec![];
+        let root = expected.doc().unwrap().doc.node(expected_repeat).unwrap();
+        root.walk(&mut |node| {
+            if let NodeKind::Text(t) = &node.kind {
+                if both || t.plain_text() == "Hi" {
+                    expected_ids.push(node.id.0);
+                }
+            } else if node.path_data().is_some() {
+                before_siblings.push((node.path_data().cloned(), node.appearance.clone()));
+            }
+        });
+        let selected = if both { &selected[..] } else { &selected[..1] };
+        let picked: Vec<_> = selected.iter().map(|id| id.0).collect();
+        expected.execute("object.flattenTransparency", &json!({"ids": expected_ids, "textToOutlines": true})).unwrap();
+        let output = actual.execute("object.flattenTransparency", &json!({"ids": picked, "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        let count = if nested { 12 } else { 4 };
+        assert_eq!(output["ids"].as_array().unwrap().len(), count * selected.len());
+        let mut remaining_type = 0;
+        let mut unchanged_siblings = 0;
+        doc.node(repeat).unwrap().walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Repeat(_)), "placement must be fixed");
+            if matches!(n.kind, NodeKind::Text(_)) {
+                remaining_type += 1;
+            }
+            if n.path_data().is_some()
+                && before_siblings.iter().any(|(path, appearance)| &n.path_data().cloned() == path && &n.appearance == appearance)
+            {
+                unchanged_siblings += 1;
+            }
+        });
+        assert_eq!(remaining_type, if both { 0 } else { count });
+        assert_eq!(unchanged_siblings, count);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let region = Rect::new(0., 0., 700., 700.);
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "only selected repeated type should be outlined in place");
+    }
+
+    #[test]
+    fn flatten_direct_repeat_source_type_preserves_unselected_siblings() {
+        check_repeat_source_selection(false, false);
+    }
+
+    #[test]
+    fn flatten_nested_repeat_source_type_places_all_affected_levels() {
+        check_repeat_source_selection(true, false);
+    }
+
+    #[test]
+    fn flatten_several_repeat_source_roots_places_their_common_repeat_once() {
+        check_repeat_source_selection(false, true);
+    }
+
+    #[test]
+    fn flatten_selected_repeat_type_and_translucent_sibling_keeps_both_selections() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = |opacity| {
+            let (mut s, repeat, selected) = repeat_source_selection(false, false);
+            let mut sibling = None;
+            s.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
+                if node.path_data().is_some() {
+                    sibling = Some(node.id);
+                }
+            });
+            let sibling = sibling.unwrap();
+            s.edit("Translucent source", |d, _| {
+                d.node_mut(sibling).unwrap().opacity = opacity;
+                Ok(())
+            })
+            .unwrap();
+            (s, repeat, selected[0], sibling)
+        };
+        for opacity in [0.5, 0.] {
+            let (mut actual, repeat, text, sibling) = fixture(opacity);
+            let (mut expected, expected_repeat, _, _) = fixture(opacity);
+            expected.execute("object.repeat.expand", &json!({"ids": [expected_repeat.0]})).unwrap();
+            let mut ids = vec![];
+            expected.doc().unwrap().doc.node(expected_repeat).unwrap().walk(&mut |node| {
+                if matches!(&node.kind, NodeKind::Text(t) if t.plain_text() == "Hi") || node.path_data().is_some() {
+                    ids.push(node.id.0);
+                }
+            });
+            let expected_result = expected.execute("object.flattenTransparency", &json!({"ids": ids, "textToOutlines": true})).unwrap();
+            let result = actual.execute("object.flattenTransparency", &json!({"ids": [text.0, sibling.0], "textToOutlines": true})).unwrap();
+            let doc = &actual.doc().unwrap().doc;
+            assert!(!matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+            let selected = result["ids"].as_array().unwrap();
+            assert_eq!(selected.len(), expected_result["ids"].as_array().unwrap().len());
+            assert!(selected.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()));
+            let region = Rect::new(0., 0., 700., 700.);
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+            let got = renderer.render_region(doc, region, 1.0, false);
+            let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "sibling opacity {opacity}");
+        }
+    }
+
+    #[test]
+    fn flatten_overlapping_repeat_sources_keeps_unselected_paint_order() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let text = NodeId(s.execute("text.create", &json!({"x": 40, "y": 90, "text": "Hi", "size": 48})).unwrap()["id"].as_u64().unwrap());
+            s.edit("Translucent type", |d, _| {
+                d.node_mut(text).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+            let sibling = s.execute("shape.rectangle", &json!({"x": 45, "y": 56, "width": 18, "height": 40})).unwrap();
+            s.execute("paint.setFill", &json!({"color": "#00bd40"})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            s.execute("select.set", &json!({"ids": [text.0, sibling["id"]]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+            let repeat = s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": -24})).unwrap();
+            (s, NodeId(repeat["id"].as_u64().unwrap()), text)
+        };
+        let (mut reference, repeat, _) = fixture();
+        reference.execute("object.repeat.expand", &json!({"ids": [repeat.0]})).unwrap();
+        let mut copies = vec![];
+        reference.doc().unwrap().doc.node(repeat).unwrap().walk(&mut |node| {
+            if matches!(node.kind, NodeKind::Text(_)) {
+                copies.push(node.id.0);
+            }
+        });
+        assert_eq!(copies.len(), 2);
+        for id in copies {
+            reference.execute("object.flattenTransparency", &json!({"ids": [id], "textToOutlines": true})).unwrap();
+        }
+        let (mut actual, _, selected) = fixture();
+        actual.execute("object.flattenTransparency", &json!({"ids": [selected.0], "textToOutlines": true})).unwrap();
+        let region = Rect::new(0., 0., 300., 200.);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
+        let got = renderer.render_region(&actual.doc().unwrap().doc, region, 1., false);
+        assert_eq!(got.pixels, expected.pixels, "each selected copy remains below its unselected sibling");
+    }
+
+    #[test]
+    fn flatten_overlapping_repeat_sources_across_parents_and_preview() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = || {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let text = s.execute("text.create", &json!({"x": 40, "y": 90, "text": "Hi", "size": 48})).unwrap()["id"].as_u64().unwrap();
+            s.edit("Translucent type", |d, _| {
+                d.node_mut(NodeId(text)).unwrap().opacity = 0.5;
+                Ok(())
+            })
+            .unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+            let repeat = s.execute("object.repeat.grid", &json!({"rows": 1, "cols": 2, "hSpacing": -24})).unwrap()["id"].as_u64().unwrap();
+            (s, repeat, text)
+        };
+        let (mut reference, repeat, _) = fixture();
+        reference.execute("object.repeat.expand", &json!({"ids": [repeat]})).unwrap();
+        let mut copies = vec![];
+        reference.doc().unwrap().doc.node(NodeId(repeat)).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                copies.push(n.id.0);
+            }
+        });
+        assert_eq!(copies.len(), 2);
+        let mut independent = reference.doc().unwrap().doc.as_ref().clone();
+        let root_ids: Vec<_> = copies.iter().copied().map(NodeId).collect();
+        let parents: Vec<_> = root_ids
+            .iter()
+            .map(|id| {
+                let ancestors = independent.ancestry(*id).unwrap();
+                ancestors[ancestors.len() - 2]
+            })
+            .collect();
+        assert_ne!(parents[0], parents[1]);
+        let empty_group = Node::group(independent.alloc_id(), vec![]);
+        independent.insert(Some(parents[0]), 1, empty_group).unwrap();
+        assert_eq!(split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(), vec![(vec![0, 1], false)]);
+        for parent in parents {
+            independent.node_mut(parent).unwrap().opacity = 0.5;
+        }
+        assert_eq!(
+            split_placed_source_groups(&independent, &root_ids, &[None, None], vec![vec![0, 1]]).unwrap(),
+            vec![(vec![0], false), (vec![1], false)]
+        );
+        let params = json!({"ids": copies, "textToOutlines": true, "highlight": "outlinedText"});
+        let expected_preview = reference.execute("flattener.preview", &params).unwrap();
+        reference.execute("object.flattenTransparency", &params).unwrap();
+        let (mut actual, _, text) = fixture();
+        let before = actual.doc().unwrap().doc.clone();
+        let params = json!({"ids": [text], "textToOutlines": true, "highlight": "outlinedText"});
+        let preview = actual.execute("flattener.preview", &params).unwrap();
+        assert_eq!(preview["counts"], expected_preview["counts"]);
+        let regions = preview["regions"].as_array().unwrap();
+        let expected_regions = expected_preview["regions"].as_array().unwrap();
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions.len(), expected_regions.len());
+        for (region, expected) in regions.iter().zip(expected_regions) {
+            assert_eq!(region["bounds"], expected["bounds"]);
+            assert!(region.get("id").is_none());
+        }
+        assert_eq!(actual.doc().unwrap().doc, before);
+        actual.execute("object.flattenTransparency", &params).unwrap();
+        let region = Rect::new(0., 0., 300., 200.);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let expected = renderer.render_region(&reference.doc().unwrap().doc, region, 1., false);
+        let got = renderer.render_region(&actual.doc().unwrap().doc, region, 1., false);
+        assert_eq!(got.pixels, expected.pixels);
+    }
+
+    #[test]
+    fn placed_source_flattening_keeps_alpha_over_an_independent_selected_layer() {
+        let mut doc = Document::new(100.0, 100.0);
+        let bottom = doc.default_layer().unwrap();
+        doc.add_layer(None);
+        let top = doc.add_layer(None);
+        let backdrop = doc.alloc_id();
+        let source = doc.alloc_id();
+        let make_rect = |id, bounds, color| Node::path(id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let below = make_rect(backdrop, Rect::new(0.0, 0.0, 40.0, 40.0), Color::rgb(0.0, 0.0, 1.0));
+        let mut above = make_rect(source, Rect::new(20.0, 0.0, 60.0, 40.0), Color::rgb(1.0, 0.0, 0.0));
+        above.opacity = 0.5;
+        doc.insert(Some(bottom), 0, below).unwrap();
+        doc.insert(Some(top), 0, above).unwrap();
+
+        let roots = [backdrop, source];
+        let planned = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
+        assert_eq!(planned.kept, vec![backdrop]);
+        assert_eq!(planned.flat.len(), 1);
+        let flat = &planned.flat[0];
+        assert_eq!(flat.roots, vec![source]);
+        assert_eq!(flat.regions.len(), 1);
+        assert!((flat.regions[0].1.alpha - 0.5).abs() < 1e-5);
+
+        doc.node_mut(source).unwrap().opacity = 0.0;
+        let hidden = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
+        assert!(!hidden.flat.iter().any(|flat| !flat.regions.is_empty() || flat.area.is_some()));
+    }
+
+    #[test]
+    fn flatten_repeat_source_does_not_detach_an_unselected_thread() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        let story = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+        let first =
+            s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 50, "height": 35}})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+        let second = s.execute("shape.rectangle", &json!({"x": 100, "y": 10, "width": 50, "height": 35})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [first, second]})).unwrap();
+        s.execute("text.thread.create", &json!({})).unwrap();
+        let text = s.execute("text.create", &json!({"x": 160, "y": 50, "text": "Selected", "size": 24})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [second, text]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        assert!(before.text_threads.iter().flatten().any(|id| id.0 == second));
+        let error = s.execute("object.flattenTransparency", &json!({"ids": [text], "textToOutlines": true})).unwrap_err();
+        assert!(error.to_string().contains("unthread the text"));
+        assert_eq!(s.doc().unwrap().doc, before, "the unrelated thread and its overset text stay intact");
+    }
+
+    #[test]
+    fn flatten_direct_mirror_source_type_keeps_the_live_mirror() {
+        let (mut s, repeat, selected) = repeat_source_selection(false, true);
+        s.execute("object.flattenTransparency", &json!({"ids": [selected[0].0], "textToOutlines": true})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(matches!(doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+        assert!(matches!(doc.node(selected[1]).unwrap().kind, NodeKind::Text(_)));
+    }
+
+    #[test]
+    fn flatten_direct_repeat_source_rejects_hidden_or_locked_type() {
+        for command in ["object.hide", "object.lock"] {
+            let (mut s, repeat, selected) = repeat_source_selection(false, false);
+            s.execute(command, &json!({"ids": [selected[0].0]})).unwrap();
+            assert!(s.execute("object.flattenTransparency", &json!({"ids": [selected[0].0], "textToOutlines": true})).is_err());
+            assert!(matches!(s.doc().unwrap().doc.node(repeat).unwrap().kind, NodeKind::Repeat(_)));
+        }
+    }
+
+    #[test]
+    fn flatten_repeat_text_outlines_keep_the_original_copy_placements() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        for (kind, scaled) in [("object.repeat.grid", false), ("object.repeat.grid", true), ("object.repeat.radial", false)] {
+            let (mut actual, id) = repeated_text_session(kind, scaled);
+            let (mut expected, expected_id) = repeated_text_session(kind, scaled);
+            expected.execute("select.set", &json!({"ids": [expected_id.0]})).unwrap();
+            expected.execute("object.repeat.expand", &json!({})).unwrap();
+            expected.execute("object.flattenTransparency", &json!({"ids": [expected_id.0], "textToOutlines": true})).unwrap();
+            let output = actual.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+            let id = NodeId(output["ids"][0].as_u64().unwrap());
+            let doc = &actual.doc().unwrap().doc;
+            doc.node(id).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "text must be outlined"));
+            let mut renderer = vectorcraft_render::Renderer::new();
+            let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+            let got = renderer.render_region(doc, region, 1.0, false);
+            let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+            assert_eq!(diff, 0, "{kind}, scaled {scaled}: copy placement changed");
+        }
+    }
+
+    /// An ordinary repeated type and a repeat that serves as a clipping path flatten together:
+    /// the former keeps its placed copies, and the latter becomes the single region that clips.
+    #[test]
+    fn flatten_repeat_text_preserves_placement_and_the_live_clipping_region() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mixed = || {
+            let (mut s, ordinary) = repeated_text_session("object.repeat.grid", false);
+            let id = |value: serde_json::Value| NodeId(value["id"].as_u64().unwrap());
+            let art = id(s.execute("shape.rectangle", &json!({"x": 220, "y": 200, "width": 110, "height": 80})).unwrap());
+            s.execute("paint.setFill", &json!({"ids": [art.0], "color": "#0000ff"})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [art.0], "none": true})).unwrap();
+            s.execute("text.create", &json!({"x": 230, "y": 230, "text": "Hi", "size": 20})).unwrap();
+            let repeat = id(s.execute("object.repeat.grid", &json!({"rows": 2, "cols": 2, "hSpacing": 8, "vSpacing": 8})).unwrap());
+            // The clipping command creates a path for live objects. Install the live repeat as
+            // a clipping path, as it can occur in an imported document.
+            let stub = id(s.execute("shape.rectangle", &json!({"x": 220, "y": 200, "width": 10, "height": 10})).unwrap());
+            let mask = id(s.execute("object.clippingMask.make", &json!({"ids": [art.0, stub.0]})).unwrap());
+            s.edit("Live clipping repeat", |d, _| {
+                let mut node = d.remove(repeat)?;
+                Arc::make_mut(&mut node).set_clipping_path(true);
+                d.node_mut(mask).unwrap().children_mut().unwrap()[0] = node;
+                Ok(())
+            })
+            .unwrap();
+            (s, ordinary, mask)
+        };
+        let (mut actual, ordinary, mask) = mixed();
+        let (mut expected, expected_ordinary, expected_mask) = mixed();
+        expected.execute("select.set", &json!({"ids": [expected_ordinary.0]})).unwrap();
+        expected.execute("object.repeat.expand", &json!({})).unwrap();
+        expected.execute("object.flattenTransparency", &json!({"ids": [expected_ordinary.0, expected_mask.0], "textToOutlines": true})).unwrap();
+        let result = actual.execute("object.flattenTransparency", &json!({"ids": [ordinary.0, mask.0], "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        assert_eq!(result["ids"], json!([ordinary.0, mask.0]));
+        let ordinary = doc.node(ordinary).unwrap();
+        ordinary.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_)), "copies and type are expanded"));
+        let clip = &doc.node(mask).unwrap().children().unwrap()[0];
+        assert!(clip.is_clipping_path() && clip.path_data().is_some(), "the live clipping repeat becomes one marked path");
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "ordinary copy placement and the clipping region both match the explicit placement");
+    }
+
+    #[test]
+    fn flatten_repeat_without_outline_option_stays_live() {
+        let (mut s, id) = repeated_text_session("object.repeat.grid", false);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": false})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Repeat(_)));
+        assert!(matches!(n.children().unwrap()[0].kind, NodeKind::Text(_)));
+    }
+
+    #[test]
+    fn flatten_mirror_outlines_source_without_expanding() {
+        let (mut s, id) = repeated_text_session("object.repeat.mirror", false);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        let n = s.doc().unwrap().doc.node(id).unwrap();
+        assert!(matches!(n.kind, NodeKind::Repeat(_)));
+        n.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Text(_)), "text must be outlined"));
+    }
+
+    #[test]
+    fn flatten_nested_repeat_places_both_levels_before_outlining() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let nested = || {
+            let (mut s, _) = repeated_text_session("object.repeat.grid", false);
+            s.execute("object.group", &json!({})).unwrap();
+            let id = NodeId(s.execute("object.repeat.radial", &json!({"instances": 3, "radius": 35})).unwrap()["id"].as_u64().unwrap());
+            (s, id)
+        };
+        let (mut actual, id) = nested();
+        let (mut expected, expected_id) = nested();
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_id.0]})).unwrap();
+        let mut inner = vec![];
+        expected.doc().unwrap().doc.node(expected_id).unwrap().walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Repeat(_)) {
+                inner.push(n.id.0);
+            }
+        });
+        assert_eq!(inner.len(), 3);
+        expected.execute("object.repeat.expand", &json!({"ids": inner})).unwrap();
+        expected.execute("object.flattenTransparency", &json!({"ids": [expected_id.0], "textToOutlines": true})).unwrap();
+        actual.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        let doc = &actual.doc().unwrap().doc;
+        doc.node(id).unwrap().walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Text(_))));
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "nested Repeat copy placement changed");
+    }
+
+    #[test]
+    fn flatten_repeat_text_keeps_object_effects() {
+        let _lock = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut actual, id) = repeated_text_session("object.repeat.grid", false);
+        let (mut expected, expected_id) = repeated_text_session("object.repeat.grid", false);
+        expected.execute("object.repeat.expand", &json!({"ids": [expected_id.0]})).unwrap();
+        for (session, id) in [(&mut actual, id), (&mut expected, expected_id)] {
+            session
+                .execute("effect.apply", &json!({"ids":[id.0], "item": null, "effect":"distort.transform", "params":{"moveH":40,"moveV":25}}))
+                .unwrap();
+            session.execute("object.flattenTransparency", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        }
+        let doc = &actual.doc().unwrap().doc;
+        let root = doc.node(id).unwrap();
+        assert_eq!(root.appearance.effects.len(), 1);
+        assert_eq!(root.appearance.effects[0].id, "distort.transform");
+        let region = Rect::new(0.0, 0.0, 340.0, 290.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&expected.doc().unwrap().doc, region, 1.0, false);
+        let got = renderer.render_region(doc, region, 1.0, false);
+        let diff = want.pixels.as_chunks::<4>().0.iter().zip(got.pixels.as_chunks::<4>().0).filter(|(a, b)| a != b).count();
+        assert_eq!(diff, 0, "repeat object effect changed");
+    }
+
     /// A document without transparency: `n` groups, then the other objects of [`KeptArt`].
     fn kept_session(n: usize) -> (Session, KeptArt) {
         let mut s = Session::new();
@@ -3762,7 +4737,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new()).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");

@@ -993,3 +993,21 @@ fn rgb_documents_keep_colours_as_given_and_edits_keep_the_source_model() {
     run(&mut s, "edit.colors.blendFrontToBack", json!({}));
     assert!(matches!(fill(&s, c).color(), Some(Color::Rgb { .. })));
 }
+
+#[test]
+fn malformed_swatch_parameters_leave_the_document_unchanged() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name":"Red","color":"#ff0000"}));
+    let before = undo_len(&s);
+    for (command, params, key) in [
+        ("swatch.new", json!({"color":"#f00","mode":5}), "mode"),
+        ("swatch.new", json!({"color":"#f00","group":5}), "group"),
+        ("swatch.edit", json!({"name":"Red","color":"#0f0","mode":5}), "mode"),
+        ("swatch.newGroup", json!({"colors":"#f00"}), "colors"),
+        ("swatch.newGroup", json!({"swatches":["Red", 5]}), "swatches"),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(key), "{command}: {error}");
+        assert_eq!(undo_len(&s), before, "{command}: {params}");
+    }
+}

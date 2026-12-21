@@ -578,9 +578,12 @@ fn cmd_alt_l_opens_new_layer_options() {
     assert_eq!(layers(&app), 1, "nothing is added before OK");
     answer(&mut app, &ctx, false);
     assert_eq!(layers(&app), 1, "Cancel adds none");
+    // The dialog showed in the frame of its key: the next frame draws the window without it.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+Alt+L");
     answer(&mut app, &ctx, true);
     assert_eq!(layers(&app), 2, "OK adds the layer");
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+L");
     assert!(open(&app).is_empty(), "Cmd+L opens no dialog");
     assert_eq!(layers(&app), 3, "and adds a layer");
@@ -868,6 +871,27 @@ fn the_footer_counts_the_layers() {
     panel.app().session.execute("layer.new", &json!({})).unwrap();
     panel.frame();
     assert!(panel.shows("2 Layers") && !panel.shows("1 Layer"));
+}
+
+#[test]
+fn footer_disables_unavailable_actions_and_enables_valid_targets() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(!panel.enabled("Locate Object"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
+    assert!(!panel.enabled("Delete Selection"));
+
+    panel.app().session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Locate Object"));
+    assert!(panel.enabled("Make/Release Clipping Mask"));
+
+    panel.app().session.execute("layer.new", &json!({})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Delete Selection"));
+    assert!(!panel.enabled("Make/Release Clipping Mask"));
 }
 
 /// Names object `id` `name`, so its target circle is "Target {name}".

@@ -307,6 +307,49 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
     }
 }
 
+/// An assistive blank replacement commits in one pass. Required grid numbers must restore the
+/// value from before typing, just as they do when a keyboard edit is canceled.
+#[test]
+fn a_blank_define_grid_accessible_edit_restores_required_numbers() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 3})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "scale", json!([1, 3])).unwrap();
+    panel.frame();
+    let fields = |panel: &Panel| host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+    for name in ["Gridline every:", "Viewing Angle:", "Viewing Distance:", "Horizon Height:", "X:", "Y:"] {
+        let before = fields(&panel);
+        let displayed = panel.value_role(name, Role::SPIN_BUTTON).expect("the spinner reports a value");
+        panel.click_role(name, Role::SPIN_BUTTON);
+        let focused = panel.value_role(name, Role::SPIN_BUTTON).expect("the focused spinner reports a value");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_ne!(fields(&panel), before, "typing into {name} proposes a value");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: panel.node_role(name, Role::SPIN_BUTTON),
+            data: Some(egui::accesskit::ActionData::Value("".into())),
+        };
+        panel.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        assert_eq!(fields(&panel), before, "a blank accessible replacement restores {name}");
+        // The shared text editor may publish the rejected draft in the input pass. The
+        // restored value must be painted by the next requested frame without another action.
+        if panel.value_role(name, Role::SPIN_BUTTON).as_deref() != Some(focused.as_str()) {
+            assert!(panel.next_frame_asked(), "restoring {name} requests its next frame");
+            panel.frame();
+        }
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(focused.as_str()), "the restored {name} is displayed");
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(fields(&panel), before, "leaving {name} after the blank replacement keeps the original value");
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(displayed.as_str()), "leaving {name} displays its original value");
+    }
+}
+
 /// A script may update the ratio while a person is typing in the Custom row. The same field
 /// keeps its caret and continues from the script's value.
 #[test]

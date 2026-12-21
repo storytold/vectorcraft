@@ -7,11 +7,13 @@ use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, 
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::create::anchor_from_json;
 use super::draw2::usize_opt;
-use super::oncanvas::{holding, on_canvas, stored_offset};
-use super::pathops::Beside;
+use super::object::{PlacedAnchors, placed_anchors};
+use super::oncanvas::{holding, on_canvas, stored_move, stored_offset};
+use super::pathops::{Beside, is_blend_key};
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
@@ -115,7 +117,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average…",
             ["Object", "Path"],
             Some("Cmd+Alt+J"),
-            "{axis?: \"horizontal\"|\"vertical\"|\"both\"}",
+            "{axis?: \"horizontal\" (level: only y changes)|\"vertical\" (only x changes)|\"both\" (default)} move the direct-selected anchors, or every anchor of the selected paths, to their average place, their handles with them, as one undo step; anchors of a blend key that the blend turns along its spine are averaged and moved where the canvas shows them, and the key keeps its turn and its other points; anchors that are there already change nothing and record no undo step",
             has_selected_path,
             average
         ),
@@ -124,7 +126,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it) → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: the two direct-selected anchors when they are open path ends, else the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it); the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -169,7 +171,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Path at Selected Anchor Points",
             [],
             None,
-            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece; one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
+            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
             has_anchors,
             cut_at_anchors
         ),
@@ -178,6 +180,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<&mut PathData> {
     let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    CustomShape::anchors_edited(n);
     match &mut n.kind {
         NodeKind::Path { path, live, .. } => {
             *live = None; // editing anchors expands a live shape
@@ -190,8 +193,8 @@ pub(super) fn path_mut(d: &mut vectorcraft_doc::Document, id: NodeId) -> Result<
 /// Transform `anchors` of path `id` by `xf` when the path has cut Live Corners: the anchors of its
 /// uncut outline move (with `interpolate` and a move, as [`move_interpolating_handles`] moves
 /// them) and the corners are cut again with the same radii, so they stay live
-/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns `None`, changing nothing, for a path
-/// without cut corners.
+/// ([`vectorcraft_doc::edit_corner_anchors`]). Returns `None`, changing no outline, for a path
+/// without cut corners, which is then edited through [`path_mut`].
 fn transform_live_corner_anchors(
     d: &mut vectorcraft_doc::Document,
     id: NodeId,
@@ -199,7 +202,9 @@ fn transform_live_corner_anchors(
     xf: craft_geom::Affine,
     interpolate: bool,
 ) -> Option<()> {
-    let NodeKind::Path { path, live, .. } = &mut d.node_mut(id)?.kind else { return None };
+    let n = d.node_mut(id)?;
+    CustomShape::anchors_edited(n);
+    let NodeKind::Path { path, live, .. } = &mut n.kind else { return None };
     let c = xf.as_coeffs();
     vectorcraft_doc::edit_corner_anchors(path, live, anchors, |base, set| {
         if interpolate && c[..4] == [1.0, 0.0, 0.0, 1.0] {
@@ -309,6 +314,12 @@ fn snap_undoes(s: &Session, ids: impl IntoIterator<Item = NodeId>, apply: impl F
         {
             after.clone_from(live);
             after_path.clone_from(path);
+        }
+    }
+    // A live shape put back above has its stored settings again.
+    for &id in st.selection.anchors.keys() {
+        if let (Some(was), Some(n)) = (st.doc.node(id), doc.node_mut(id)) {
+            CustomShape::restore_unchanged(was, n);
         }
     }
     Ok(doc == *st.doc)
@@ -1309,11 +1320,8 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut turned = Vec::new();
     for id in &ids {
-        let path = path_mut(&mut d, *id)?;
-        let flip = flip_of(path);
-        if !flip.contains(&true) {
-            continue;
-        }
+        // A path that keeps its direction keeps its live shape too.
+        let Some(flip) = d.node(*id).and_then(Node::path_data).map(&flip_of).filter(|f| f.contains(&true)) else { continue };
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
@@ -1935,10 +1943,15 @@ fn into_frame(doc: &Document, a: NodeId, b: NodeId) -> Affine {
     if same || !m.is_finite() { Affine::IDENTITY } else { m }
 }
 
-/// The undo step of a join of the paths `ids`. `f` sees them all as the first one is stored, so
-/// their ends meet where the canvas shows them when a blend turns some of them. A path left over
-/// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
+/// [`join_step`] of Join.
 fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
+    join_step(s, "Join", ids, f)
+}
+
+/// The undo step `label` of a join of the paths `ids`. `f` sees them all as the first one is stored,
+/// so their ends meet where the canvas shows them when a blend turns some of them. A path left over
+/// goes back to where it is stored, and the turned keys keep their placement ([`holding`]).
+fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut Selection) -> Result<()>) -> Result<()> {
     let doc = &s.doc()?.doc;
     let mut seen = BTreeSet::new();
     let turned: Vec<(NodeId, Affine)> = match ids.split_first() {
@@ -1948,7 +1961,7 @@ fn join_edit(s: &mut Session, ids: &[NodeId], f: impl FnOnce(&mut Document, &mut
         None => vec![],
     };
     holding(s, ids.iter().copied(), |s| {
-        s.edit("Join", |d, sel| {
+        s.edit(label, |d, sel| {
             for (id, m) in &turned {
                 path_mut(d, *id)?.transform(*m);
             }
@@ -2123,6 +2136,8 @@ pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
     Ok(out)
 }
 
+/// Average: the selected anchors, or every anchor of the paths selected whole, move to the average
+/// of the places the canvas draws them at. A turned blend key keeps its placement ([`holding`]).
 fn average(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let t: AnchorTargets = if st.selection.anchors.is_empty() {
@@ -2138,31 +2153,43 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         anchor_targets(s)?
     };
-    let d0 = &st.doc;
-    let pts: Vec<Point> = t
-        .iter()
-        .flat_map(|(id, v)| v.iter().filter_map(move |(si, ai)| d0.node(*id)?.path_data()?.subpaths.get(*si)?.anchors.get(*ai).map(|a| a.p)))
-        .collect();
+    let paths = placed_anchors(&st.doc, &t);
+    let pts: Vec<Point> = paths.iter().flat_map(|path| path.points.iter().map(|(_, q)| *q)).collect();
     if pts.is_empty() {
         return ok();
     }
     let c = Point::new(pts.iter().map(|p| p.x).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p.y).sum::<f64>() / pts.len() as f64);
-    let axis = str_param(p, "axis").unwrap_or("both").to_string();
-    s.edit("Average", |d, _| {
-        for (id, v) in &t {
-            let path = path_mut(d, *id)?;
-            for &(si, ai) in v {
-                if let Some(a) = path.anchor_mut(si, ai) {
-                    let target = match axis.as_str() {
-                        "horizontal" => Point::new(a.p.x, c.y),
-                        "vertical" => Point::new(c.x, a.p.y),
-                        _ => c,
-                    };
-                    a.translate(target - a.p);
+    let axis = str_param(p, "axis").unwrap_or("both");
+    let offset = |q: Point| match axis {
+        "horizontal" => Vec2::new(0.0, c.y - q.y),
+        "vertical" => Vec2::new(c.x - q.x, 0.0),
+        _ => c - q,
+    };
+    // Anchors that already agree along the axis change nothing. They are compared with each other,
+    // since the sum that gives the average can round away from a shared coordinate.
+    let first = pts[0];
+    let same_x = pts.iter().all(|q| (q.x - first.x).abs() <= 1e-9);
+    let same_y = pts.iter().all(|q| (q.y - first.y).abs() <= 1e-9);
+    let agree = match axis {
+        "horizontal" => same_y,
+        "vertical" => same_x,
+        _ => same_x && same_y,
+    };
+    if agree {
+        return ok();
+    }
+    holding(s, paths.iter().map(|path| path.id), |s| {
+        s.edit("Average", |d, _| {
+            for PlacedAnchors { id, m, points } in &paths {
+                let path = path_mut(d, *id)?;
+                for &((si, ai), q) in points {
+                    if let Some(a) = path.anchor_mut(si, ai) {
+                        a.translate(stored_move(*m, offset(q)));
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     ok()
 }
@@ -2180,13 +2207,12 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ends = average_join_ends(s, p, C)?;
     let [a, b] = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
-    let doc = &s.doc()?.doc;
-    let point = |(id, si, ai): End| doc.node(id)?.path_data()?.subpaths.get(si)?.anchors.get(ai).map(|a| a.p);
-    let (Some(pa), Some(pb)) = (point(a), point(b)) else { return Err(bad(C, "join needs open paths")) };
-    let mid = pa.midpoint(pb);
     // The first end must come last in its subpath, the second first (as `ends` takes them in Join).
     let r = (a.2 == 0, b.2 != 0);
-    s.edit("Average & Join", |d, sel| {
+    join_step(s, "Average & Join", &[a.0, b.0], |d, sel| {
+        let point = |(id, si, ai): End| d.node(id)?.path_data()?.subpaths.get(si)?.anchors.get(ai).map(|a| a.p);
+        let (Some(pa), Some(pb)) = (point(a), point(b)) else { return Err(bad(C, "join needs open paths")) };
+        let mid = pa.midpoint(pb);
         for (id, si, ai) in [a, b] {
             if let Some(anchor) = path_mut(d, id)?.anchor_mut(si, ai) {
                 anchor.translate(mid - anchor.p);
@@ -2239,7 +2265,11 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<[End; 2]>
         match *open.as_slice() {
             [(id, si, sp)] => [(id, si, 0), (id, si, last(sp))],
             [(ia, sa, x), (ib, sb, y)] => {
-                let Some((rx, ry)) = nearest_ends(x, y) else { return Ok(None) };
+                let m = into_frame(doc, ia, ib);
+                // `nearest_ends` compares only the ends, so only they are taken into the frame of `x`.
+                let ends_of_y = [y.anchors.first(), y.anchors.last()].into_iter().flatten().map(|a| a.transform(m)).collect();
+                let y_there = SubPath { anchors: ends_of_y, closed: y.closed };
+                let Some((rx, ry)) = nearest_ends(x, &y_there) else { return Ok(None) };
                 [(ia, sa, if rx { 0 } else { last(x) }), (ib, sb, if ry { last(y) } else { 0 })]
             }
             _ => return Ok(None),
@@ -2266,8 +2296,18 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     if t.is_empty() && blends.is_empty() {
         return Err(bad(C, "select paths or anchor points"));
     }
+    // Without its handles a path or a blend's spine can have other bounds: a turned blend key that
+    // holds it keeps its placement.
+    let edited: Vec<NodeId> = t.iter().map(|(id, _)| *id).chain(blends.iter().copied()).collect();
+    holding(s, edited, |s| convert_points(s, &t, &blends, smooth))?;
+    ok()
+}
+
+/// The undo step of [`convert_anchors`]: the anchors `targets`, and every point of the spines of
+/// `blends`, become smooth points with `smooth` and corners without.
+fn convert_points(s: &mut Session, targets: &AnchorTargets, blends: &[NodeId], smooth: bool) -> Result<()> {
     s.edit("Convert Anchor Points", |d, _| {
-        for (id, v) in &t {
+        for (id, v) in targets {
             let path = path_mut(d, *id)?;
             for &(si, ai) in v {
                 let Some(sp) = path.subpaths.get_mut(si) else { continue };
@@ -2287,7 +2327,7 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         };
-        for id in &blends {
+        for id in blends {
             let Some(NodeKind::Blend { children, spec }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             // A spine from Replace Spine keeps its points and its keys spread along it: only the
             // handles change, and the keys are not pinned to points.
@@ -2308,8 +2348,7 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok(())
-    })?;
-    ok()
+    })
 }
 
 /// Delete direct-selected anchors or segments and whole selected objects in one edit.
@@ -2318,7 +2357,7 @@ fn convert_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// Layers are retained, and an object removed with a selected ancestor is not removed twice.
 /// Returns JSON `null` on success; selection is replaced by the surviving object IDs.
 pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
-    delete_anchors_joined(s, p, false)
+    delete_anchors_joined(s, p, false, &[])
 }
 
 /// [`delete_anchors`], and with `keep_joined` (General › Delete Removes Anchor Points and Keeps
@@ -2328,8 +2367,9 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// path. When no subpath it changed keeps two anchors, the path stays selected whole, as Remove
 /// Anchor Points leaves it. Paths with a selected segment are cut there, as without `keep_joined`
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
-pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool) -> Result<Value> {
-    delete_path_parts(s, p, keep_joined, None)
+/// The top object envelopes `outlines` names lose those anchors of their outlines and stay selected.
+pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, outlines: &[super::edit::OutlinePicks]) -> Result<Value> {
+    delete_path_parts(s, p, keep_joined, None, outlines)
 }
 
 fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2349,17 +2389,19 @@ fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|sp| seg < sp.segment_count())
         .ok_or_else(|| bad(C, "no such segment"))?;
     match str_param(p, "operation") {
-        Some("delete") => delete_path_parts(s, &json!({}), false, Some((id, si, seg))),
+        Some("delete") => delete_path_parts(s, &json!({}), false, Some((id, si, seg)), &[]),
         Some("straighten") => {
             if sp.segment_is_line(seg) {
                 return ok();
             }
             let next = (seg + 1) % sp.anchors.len();
-            s.edit("Straighten Segment", |doc, _| {
-                let sp = &mut path_mut(doc, id)?.subpaths[si];
-                sp.anchors[seg].h_out = sp.anchors[seg].p;
-                sp.anchors[next].h_in = sp.anchors[next].p;
-                Ok(())
+            holding(s, [id], |s| {
+                s.edit("Straighten Segment", |doc, _| {
+                    let sp = &mut path_mut(doc, id)?.subpaths[si];
+                    sp.anchors[seg].h_out = sp.anchors[seg].p;
+                    sp.anchors[next].h_in = sp.anchors[next].p;
+                    Ok(())
+                })
             })?;
             ok()
         }
@@ -2367,17 +2409,31 @@ fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// [`remove_path_parts`], with the rest of a path in a turned blend key left where it is drawn.
-fn delete_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Option<(NodeId, usize, usize)>) -> Result<Value> {
+/// [`remove_path_parts`], with the rest of a path or an envelope's outline in a turned blend key
+/// left where it is drawn.
+fn delete_path_parts(
+    s: &mut Session,
+    p: &Value,
+    keep_joined: bool,
+    target: Option<(NodeId, usize, usize)>,
+    outlines: &[super::edit::OutlinePicks],
+) -> Result<Value> {
     let ids: Vec<NodeId> = match target {
         Some((id, ..)) => vec![id],
-        None => s.doc()?.selection.anchors.keys().copied().collect(),
+        None => s.doc()?.selection.anchors.keys().copied().chain(outlines.iter().map(|(id, _)| *id)).collect(),
     };
-    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target))
+    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, outlines))
 }
 
-/// Deletes the segment `target` of a path, else the selected anchors, segments and whole objects.
-fn remove_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Option<(NodeId, usize, usize)>) -> Result<Value> {
+/// Deletes the segment `target` of a path, else the selected anchors, segments and whole objects,
+/// with the anchors `outlines` names of top object envelopes' outlines.
+fn remove_path_parts(
+    s: &mut Session,
+    p: &Value,
+    keep_joined: bool,
+    target: Option<(NodeId, usize, usize)>,
+    outlines: &[super::edit::OutlinePicks],
+) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
     let with_guides = switch_or(p, "guides", false, "path.deleteAnchors")?;
     let keep_empty = switch_or(p, "keepEmpty", false, "path.deleteAnchors")?;
@@ -2394,7 +2450,9 @@ fn remove_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Opti
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         }
-        let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| d.node(*id).is_some_and(|n| !n.is_layer())).collect();
+        super::edit::remove_outline_picks(d, outlines)?;
+        let reshaped = |id: NodeId| outlines.iter().any(|(o, _)| *o == id);
+        let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| !reshaped(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect();
         let whole_ids: Vec<NodeId> = targets
             .iter()
             .copied()
@@ -2476,6 +2534,7 @@ fn remove_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Opti
             }
         }
         super::edit::release_empty_clips(d, clipped);
+        survivors.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
         selection.set(survivors);
         for (id, next) in following {
             if !next.is_empty() {
@@ -2508,9 +2567,9 @@ pub(super) fn deletion_source(d: &Document, id: NodeId) -> Result<Arc<Node>> {
 
 /// Replace the deleted path in `d` with the nonempty surviving runs in `subpaths`.
 /// `original` must be retained by [`deletion_source`] before taking the working node's geometry.
-/// An ordinary single-contour source becomes siblings; multi-subpath paths and compound members
-/// retain their node. Only actual splits pin unplaced gradients to `original`'s bounds; already
-/// placed gradients and connected remainders retain their placement behavior.
+/// An ordinary single-contour source becomes siblings; multi-subpath paths, compound members and
+/// keys of blends retain their node. Only actual splits pin unplaced gradients to `original`'s
+/// bounds; already placed gradients and connected remainders retain their placement behavior.
 ///
 /// Returns the surviving IDs in `subpaths` order (the first keeps the source ID). The original
 /// node's geometry is updated immediately. Replacements are handed to `beside`, which may defer
@@ -3081,8 +3140,8 @@ fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
             // The paths a cut makes keep the source's appearance with every stroke centered.
             super::draw2::center_strokes(d, id);
             // A path of one subpath becomes one path per piece (the first keeps the id); the
-            // pieces of a compound shape stay subpaths of it.
-            if d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
+            // pieces of a compound shape, and of a key of a blend, stay subpaths of it.
+            if !is_blend_key(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
                 let ids = super::draw2::replace_with_pieces(d, &mut cut, id, subs.into_iter().map(PathData::single).collect())?;
                 picked.extend(ids.iter().zip(&starts).filter(|(_, s)| **s).map(|(id, _)| (*id, (0, 0))));
                 all.extend(ids);

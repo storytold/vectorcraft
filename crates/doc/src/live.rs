@@ -48,6 +48,7 @@ mod envelope;
 pub(crate) use envelope::{envelope_bounds_with, envelope_content_geometry};
 mod expand;
 mod mesh;
+mod outline;
 mod warp;
 
 pub use blend_spec::{
@@ -71,7 +72,14 @@ pub use expand::{
 pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]
 use mesh::grid_eval;
-pub use mesh::{Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds};
+pub use mesh::{
+    Coons, GradientMesh, MeshAppearance, MeshPiece, MeshPoint, MeshQuad, default_fidelity, grid_points, nodes_bounds, top_object_orientation,
+    top_object_subpath,
+};
+pub use outline::{
+    MIN_OUTLINE_ANCHORS, envelope_outline, outline_anchor, outline_anchor_pairs, outline_handles, remove_outline_anchors, reshape_outline,
+    set_outline_handle,
+};
 pub use warp::{
     WARP_NET, WarpNet, WarpStyle, fit_piece, map_handles_within, map_nonlinear, map_nonlinear_within, map_smooth_within, pieces, uses_net,
     warp_point, warp_version,

@@ -352,7 +352,10 @@ impl Renderer {
             {
                 return None;
             }
-            _ => self.kept_bounds(symbols, a).unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
+            _ => self
+                .kept_bounds(symbols, a)
+                .or_else(|| self.measured_fill_effect_bounds(symbols, a))
+                .unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
@@ -515,6 +518,7 @@ impl Renderer {
         self.strokes.clear();
         self.moved_strokes.clear();
         self.char_strokes.clear();
+        self.effect_strokes.clear();
         self.type_edges.clear();
         self.stroke_slices.clear();
         self.moved_slices.clear();

@@ -37,7 +37,7 @@ pub struct PropertiesUi {
     /// The selection whose Transform field should take the focus when the panel shows it.
     focus_selection: Option<SelectionFocus>,
     /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
-    stroke_popover_open: bool,
+    pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
 }
@@ -146,6 +146,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
+        close_paint_popovers(app, ui);
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
         inspector.target("no-document").show(ui, |ui, _| {
             super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
@@ -159,6 +160,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let editing_artboards = app.session.tool_id() == "artboard";
     // Ruler guides selected on their own (a click on one): their position.
     let guides = super::transform::selected_guides(app);
+    if editing_artboards || (first.is_none() && guides.is_some()) {
+        close_paint_popovers(app, ui);
+    }
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
     if app
@@ -210,6 +214,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let _ = panel.measure_in(ui, Proposal::Size(ui.available_size()), &mut sections);
     }
     panel.show(ui, sections);
+}
+
+/// Drop only the Properties paint popovers when their anchor rows disappear.
+fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    super::close_properties_paint_popover(app);
+    app.ui.properties_panel.stroke_popover_open = false;
 }
 
 /// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
@@ -476,7 +489,8 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
     add(is_image, tl!("Concept to Vector"), crate::panels::concept_vector::OPEN);
     add(is_image, tl!("Mask"), "object.maskImage");
     // Remove Background at once with its defaults.
-    add(is_image, tl!("Remove Background"), crate::addons::image::REMOVE_BACKGROUND);
+    let remove_background = crate::addons::image::REMOVE_BACKGROUND;
+    add(is_image && crate::menus::enabled(app, remove_background), tl!("Remove Background"), remove_background);
     let has_type = app
         .session
         .active()
@@ -553,6 +567,12 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
     }
 }
 
+/// Whether a field, a dialog or the font menu previews an edit that can change what a type control outside the panels
+/// shows ([`selection_sections::previewing`]).
+pub(crate) fn previewing_type(app: &VectorcraftApp) -> bool {
+    selection_sections::previewing(app) || crate::font_menu::owns_preview(app)
+}
+
 mod appearance_section;
 mod artboard_sections;
 mod document_sections;
@@ -569,6 +589,7 @@ pub use tool_section::install_tool_draft_input;
 pub(crate) use tool_section::note_routed_text_input;
 pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
+pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;

@@ -786,6 +786,7 @@ impl Session {
             select_behind: self.prefs.ctrl_click_selects_behind,
             behind_armed: self.behind_armed(),
             highlight_anchors: self.prefs.highlight_anchors_on_hover,
+            highlight_nearest_scissors_cut: self.prefs.highlight_nearest_scissors_cut,
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
@@ -2464,6 +2465,8 @@ impl Session {
                             crate::cmd::globaledit::follow_history(st);
                             st.take_freed_svg_source_targets(undone.peek_next_id());
                         }
+                        let uid = st.uid;
+                        self.restore_interaction_mesh_picks(uid);
                         self.sync_front_profiles();
                         crate::cmd::compositefonts::sync(self);
                         self.preview_count += 1;
@@ -2692,6 +2695,8 @@ impl Session {
                 it.preview_selection_changed = interaction_fields.6;
                 it.preview_warn_on_snap = interaction_fields.7;
             }
+            let uid = st.uid;
+            self.restore_interaction_mesh_picks(uid);
         }
         self.pending_paint = paint;
         // A measurement for canvas feedback leaves the preview count as it was.
