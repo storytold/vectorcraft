@@ -2364,9 +2364,9 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
     let RasterImage { key, blob, width, height, ppi, clip, note: _ } = img;
     let (sx, sy) = crate::cmd::place::pt_per_px(ppi);
     let mut d = Document::new(width as f64 * sx, height as f64 * sy);
-    let spots = blob.spot_plates();
     // A freshly opened PSD has no art using the default swatches.
     if blob.is_psd_separated() {
+        let spots = blob.spot_plates();
         for (name, [c, m, y, k]) in &spots {
             if let Some(swatch) = d.swatch_mut(name) {
                 swatch.paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(*c, *m, *y, *k));
@@ -2374,8 +2374,8 @@ fn image_doc(name: &str, img: RasterImage) -> Result<Document> {
                 swatch.global = true;
             }
         }
+        crate::cmd::place::dcs::add_spot_swatches(&mut d, &spots);
     }
-    crate::cmd::place::dcs::add_spot_swatches(&mut d, &spots);
     let layer = d.layers[0].id;
     let id = d.alloc_id();
     let xf = Affine::scale_non_uniform(sx, sy);

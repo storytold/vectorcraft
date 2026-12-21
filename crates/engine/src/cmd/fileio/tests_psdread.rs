@@ -901,6 +901,30 @@ fn a_psd_tiff_keeps_plates_when_its_clipping_path_needs_more_than_sixteen_mib_of
 }
 
 #[test]
+fn only_a_psd_derived_tiff_imports_its_plate_names_as_swatches() {
+    let psd = raster_image(&spot_psd([127, 255])).unwrap().blob;
+    let plates = psd.separated().unwrap();
+    let plain = ImageBlob::separated_tiff(&plates, None, &[]).unwrap();
+    for (blob, from_psd) in [(plain, false), (psd, true)] {
+        let file = json!({"name": "plates.tif", "dataBase64": vectorcraft_format::base64_encode(&blob.bytes)});
+        let mut s = Session::new();
+        s.execute("document.open", &file).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.swatch("TestBlue").map(|w| w.spot), from_psd.then_some(true));
+        assert_eq!(d.images.values().next().unwrap().separated().unwrap().coverage("TestBlue", &|_| true), [128, 0]);
+
+        s.execute("file.new", &json!({"width": 8, "height": 8})).unwrap();
+        s.execute("swatch.new", &json!({"name": "TestBlue", "color": "#ff00ff"})).unwrap();
+        let placed = s.execute("file.place", &file).unwrap();
+        let warnings = placed["warnings"].as_array().unwrap();
+        assert_eq!(warnings.iter().any(|w| w.as_str().unwrap().contains("TestBlue")), from_psd);
+        let d = &s.doc().unwrap().doc;
+        assert!(!d.swatch("TestBlue").unwrap().spot);
+        assert_eq!(d.swatch("TestUnderbase").map(|w| w.spot), from_psd.then_some(true));
+    }
+}
+
+#[test]
 fn a_tiff_with_a_cmyk_profile_at_the_limit_opens_and_places_with_both_spots() {
     use vectorcraft_doc::separated::{InkPlate, Separated};
 

@@ -915,7 +915,10 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
             let (sx, sy) = pt_per_px(img.ppi);
-            dcs::add_spot_swatches(d, &img.blob.spot_plates());
+            // Other separated TIFFs can have plate names without document swatches.
+            if img.blob.is_psd_separated() {
+                dcs::add_spot_swatches(d, &img.blob.spot_plates());
+            }
             super::links::store_image(d, &img.key, img.blob, link.is_some());
             let im = ImageObject {
                 key: img.key,
@@ -1444,7 +1447,9 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     if let Art::Dcs(a) = &loaded.art {
         warnings.extend(dcs::swatch_notes(&st.doc, &a.spots));
     }
-    if let Art::Image(img, _) = &loaded.art {
+    if let Art::Image(img, _) = &loaded.art
+        && img.blob.is_psd_separated()
+    {
         warnings.extend(dcs::swatch_notes(&st.doc, &img.blob.spot_plates()));
     }
     // A PSD file's slices move and scale with its art, through a distorted image's corners when
