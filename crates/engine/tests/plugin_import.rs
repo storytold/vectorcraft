@@ -648,6 +648,28 @@ fn an_importer_area_type_frame_stays_editable_after_save_and_open() {
     check_frame(&s);
 }
 
+#[test]
+fn an_importer_opens_editable_type_on_a_path() {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{NodeKind, TextKind};
+
+    let mut s = Session::new();
+    rich_echo(&mut s, "test.path-type", r#"["type"]"#);
+    let output = json!({"objects": [{
+        "type": "type", "text": "Editable path text", "fontFamily": "No Such Family Q9617", "fontSize": 12,
+        "onPath": {"path": {"subpaths": [{"closed": false, "anchors": [{"p": [0, 0]}, {"p": [200, 0]}]}]},
+                   "start": -0.25, "end": 0.75},
+        "transform": [1, 0, 0, 1, 5, 10]
+    }]});
+    open(&mut s, "Path.trc", output.to_string().as_bytes(), json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let node = &doc.layers[0].children().unwrap()[0];
+    let NodeKind::Text(text) = &node.kind else { panic!("expected editable text") };
+    assert!(matches!(&text.kind, TextKind::OnPath { start, end, .. } if (*start, *end) == (-0.25, Some(0.75))));
+    assert_eq!(text.plain_text(), "Editable path text");
+    assert_eq!(node.geometric_bounds(), Some(Rect::new(5.0, 10.0, 205.0, 10.0)));
+}
+
 /// An importer at API level 4 that lists only some kinds: output with another kind, a malformed
 /// image, a bad layer, or an image or type that reaches past the canvas opens nothing and leaves the open document as it was; a blank document of
 /// artboards alone opens.

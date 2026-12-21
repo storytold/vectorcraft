@@ -1678,6 +1678,11 @@ error names the kind. An importer that lists no kinds is read as before, and the
   baseline starts at the origin of the type's own space for point type. Supply `frame: [x, y, width, height]`
   to create rectangular area type in that same local space. The frame must have positive dimensions and bounded
   endpoints. The existing transform maps the frame into the document. Older hosts refuse the unknown `frame` field.
+  To create type on a path, supply `onPath: {path, start?, end?}`. The baseline uses the native path form with one
+  continuous subpath of positive length, in the type's local space. Brackets are fractions of its length. Start
+  defaults to 0, and an omitted end uses the open path's end or one turn around a closed path. On an open path the
+  start may be negative, with leading glyphs before the start of the baseline hidden. A closed path can wrap when
+  its end fraction is less than its start. Use either `frame` or `onPath` for a text object. Older hosts refuse `onPath`.
   A font that isn't installed keeps its name, and the open
   reports it as missing. All the type of one output holds at most 16,777,216 bytes of text.
 - `"type": "image"` (kind `image`) is an image embedded in the document, stored as a PNG of its pixels: `pixelSize`
@@ -1885,7 +1890,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
   paints itself, importers
-  that make type on a path or linked images (an importer at `api` 4 makes point and rectangular area type,
+  that make linked images (an importer at `api` 4 makes point type, rectangular area type, type on a path,
   embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
   importer files that stay linked to their file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
