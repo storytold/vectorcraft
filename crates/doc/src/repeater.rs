@@ -1064,6 +1064,9 @@ pub(crate) fn measured_repeater_transforms(
 
 pub(crate) struct RepeatInstance {
     pub transform: Affine,
+    /// The point where the layout sampled the backdrop for this copy, also used by backdrop
+    /// source selection. With `None`, source selection samples at the copy's transformed source center.
+    pub center: Option<Point>,
     pub color: Option<[u8; 3]>,
     pub ordinal: u64,
     /// A named Template area draws this source only; other layouts use the source policy.
@@ -1131,7 +1134,7 @@ fn recursion_instances(
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, ordinal: ordinal as u64, source: None });
+        result.push(RepeatInstance { transform, center: Some(center), color, ordinal: ordinal as u64, source: None });
     }
     Some(result)
 }
@@ -1188,7 +1191,8 @@ fn template_instances(
             continue;
         }
         let at = area.center().to_vec2();
-        let (scale, tone_turn, color) = backdrop_at(grid, frame * area.center());
+        let center = frame * area.center();
+        let (scale, tone_turn, color) = backdrop_at(grid, center);
         let adjustment = |copy: Affine| Affine::translate(at) * copy * Affine::rotate(tone_turn) * Affine::scale(scale) * Affine::translate(-at);
         let turned = adjustment(copy);
         let transform = frame * turned * placement.art_transform * source_frame;
@@ -1203,7 +1207,7 @@ fn template_instances(
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, ordinal: 0, source: Some(placement.source) });
+        result.push(RepeatInstance { transform, center: Some(center), color, ordinal: 0, source: Some(placement.source) });
     }
     Some(result)
 }
@@ -1279,7 +1283,7 @@ fn guide_instances(
                 return Some(None);
             }
         }
-        Some(Some(RepeatInstance { transform, color, ordinal: 0, source: None }))
+        Some(Some(RepeatInstance { transform, center: Some(center), color, ordinal: 0, source: None }))
     };
     let mut next_ordinal = 0;
     let visit = |place, work: &mut LayoutWork<'_>| {
@@ -1462,7 +1466,7 @@ pub(crate) fn measured_repeater_instances_with_sources(
                 * Affine::scale(s * scale)
                 * to_origin
                 * unrotate;
-            transform.is_finite().then_some(RepeatInstance { transform, color, ordinal, source: None })
+            transform.is_finite().then_some(RepeatInstance { transform, center: Some(center), color, ordinal, source: None })
         })
         .collect()
 }

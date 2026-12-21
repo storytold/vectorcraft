@@ -1434,8 +1434,11 @@ impl<'a> SourceChoices<'a> {
             return (instance.transform, instance.source);
         }
         let grid = self.grid;
-        let tone =
-            if grid.source_selection == SourceSelection::Backdrop { grid.backdrop_luminance_at(instance.transform * self.anchor) } else { None };
+        let tone = if grid.source_selection == SourceSelection::Backdrop {
+            grid.backdrop_luminance_at(instance.center.unwrap_or_else(|| instance.transform * self.anchor))
+        } else {
+            None
+        };
         let source = grid.source_selection.index(self.boxes.len(), instance.ordinal, u64::from(grid.source_seed), tone);
         let centered = source
             .and_then(|index| self.center(index))
@@ -1905,7 +1908,7 @@ impl RepeatSpec {
                 let kept = copies
                     .into_iter()
                     .enumerate()
-                    .map(|(ordinal, transform)| RepeatInstance { transform, color: None, ordinal: ordinal as u64, source: None })
+                    .map(|(ordinal, transform)| RepeatInstance { transform, center: None, color: None, ordinal: ordinal as u64, source: None })
                     .collect();
                 Some(RepeatPlacements { kept, generated: total, grid_source: None })
             }
@@ -2801,6 +2804,53 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    #[test]
+    fn repeater_backdrop_source_selection_stays_fixed_under_copy_rotation() {
+        let mut first = sq(105.2, -10.0, 20.0);
+        let mut second = sq(110.2, -5.0, 10.0);
+        Arc::make_mut(&mut first).name = Some("First".into());
+        Arc::make_mut(&mut second).name = Some("Second".into());
+        let mut spec = RepeatSpec::repeater(vec![first, second], sq(0.0, 0.0, 100.0));
+        let source = spec.source_bounds().expect("source bounds");
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("missing Repeater") };
+        grid.clipped = false;
+        grid.source_selection = SourceSelection::Backdrop;
+        (grid.extent_w, grid.extent_h, grid.space_x, grid.space_y) = (20.0, 20.0, 20.0, 20.0);
+        // The middle cell is at (50, 50), on the left edge of the black pixel.
+        let to_document = Affine::translate((-14.0, 0.0)) * Affine::scale_non_uniform(64.0, 128.0);
+        grid.backdrop.sample = Some(Arc::new(crate::repeater::BackdropSample::new(2, 1, to_document, vec![[255; 3], [0; 3]]).unwrap()));
+
+        let edge = Point::new(50.0, 50.0);
+        let instances = spec.instances_from(None, Some(source));
+        let middle = instances.iter().position(|copy| copy.center == Some(edge)).expect("a copy on the pixel edge");
+        let names = |spec: &RepeatSpec| {
+            spec.expand(None)
+                .iter()
+                .map(|copy| {
+                    let [art] = copy.children().expect("a copy group").as_slice() else { panic!("one source per copy") };
+                    art.name.clone().expect("a named source")
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = names(&spec);
+        assert_eq!(expected[middle], "First");
+        assert!(expected.iter().any(|name| name == "Second"));
+
+        let mut rounded_into_white = false;
+        for degrees in 1..360 {
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("missing Repeater") };
+            grid.copy_rotation = f64::from(degrees);
+            let instances = spec.instances_from(None, Some(source));
+            let copy = &instances[middle];
+            assert_eq!(copy.center, Some(edge), "{degrees} degrees");
+            let reconstructed = copy.transform * source.center();
+            let RepeatKind::Repeater(grid) = &spec.kind else { panic!("missing Repeater") };
+            rounded_into_white |= reconstructed.x < edge.x && grid.backdrop_luminance_at(reconstructed) > grid.backdrop_luminance_at(edge);
+            assert_eq!(names(&spec), expected, "{degrees} degrees");
+        }
+        assert!(rounded_into_white, "reconstructing the center from a turned copy must sample the white pixel at some angle");
     }
 
     #[test]
