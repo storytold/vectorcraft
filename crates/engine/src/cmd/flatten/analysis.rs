@@ -663,18 +663,51 @@ pub(crate) fn outline_text_in_place(d: &mut Document, id: NodeId, finish: &dyn F
 /// put in pieces by its stored paint, the pieces staying hidden. Art with a random Transform effect
 /// is baked here while it still has the source id that seeds the effect, except characters of type
 /// on a plane (`on_plane`), which the caller outlines through the checked path with that seed. The
-/// other characters of that art stay type for the caller to outline. `None` for other type.
-pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Option<OutlinedInPlace> {
-    let Clips::Holder(holder) = clips_by(d, id) else { return None };
-    let text = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_)))?.clone();
+/// other characters of that art stay type for the caller to outline. Returns `None` for other type
+/// and an error if a piece's geometry cannot be baked in full.
+pub(crate) fn separate_clipping_type(d: &mut Document, id: NodeId, on_plane: bool) -> Result<Option<OutlinedInPlace>, effects::IncompleteEffect> {
+    let Clips::Holder(holder) = clips_by(d, id) else { return Ok(None) };
+    let Some(text) = d.node(id).filter(|n| matches!(n.kind, NodeKind::Text(_))).cloned() else { return Ok(None) };
     let paint = Node { visible: true, ..text.clone() }.clip_paint();
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
-        return None;
+        return Ok(None);
     }
+    let failed = std::cell::Cell::new(None);
     let seeded = |d: &mut Document, n: &Node| {
-        if !(on_plane && matches!(n.kind, NodeKind::Text(_))) && crate::cmd::expand::has_seeded(n) { effects::bake_art(d, n) } else { None }
+        if (on_plane && matches!(n.kind, NodeKind::Text(_))) || !crate::cmd::expand::has_seeded(n) {
+            return None;
+        }
+        let mut painted = n.clone();
+        clear_nonpainting_row_effects(&mut painted);
+        if !crate::cmd::expand::has_seeded(&painted) {
+            return None;
+        }
+        match effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, &painted))) {
+            Ok(Ok(baked)) => baked,
+            _ => {
+                failed.set(Some(effects::IncompleteEffect));
+                None
+            }
+        }
     };
-    separate_in_place(d, holder, &text, &seeded, &|_| {})
+    let outlines = separate_in_place(d, holder, &text, &seeded, &|_| {});
+    failed.into_inner().map_or(Ok(outlines), Err)
+}
+
+/// Clear effects on rows that cannot draw while preserving appearance order and row identities.
+fn clear_nonpainting_row_effects(n: &mut Node) {
+    let symbol = matches!(n.kind, NodeKind::SymbolInstance { .. });
+    for row in n.appearance.items.iter_mut().filter(|row| !row.visible() || (!symbol && row.paint().is_none())) {
+        row.effects_mut().clear();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        clear_nonpainting_row_effects(Arc::make_mut(child));
+    }
+    if n.extras().mask.is_some()
+        && let Some(mask) = n.extras_mut().mask.as_mut()
+    {
+        clear_nonpainting_row_effects(Arc::make_mut(&mut mask.art));
+    }
 }
 
 /// Put `text`, the clipping path of group or layer `holder`, in pieces

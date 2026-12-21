@@ -14,7 +14,7 @@ pub(crate) fn navigation(p: &Prefs) -> NavigationOptions {
     options.zoom_at_pointer_off_document = true;
     options.ctrl_wheel_sideways = p.ctrl_wheel_scrolls_sideways && !p.zoom_with_mouse_wheel;
     options.animated_zoom = crate::canvas::animated_zoom(p);
-    options.eased_wheel_zoom = p.zoom_with_mouse_wheel && options.animated_zoom;
+    options.eased_wheel_zoom = options.animated_zoom;
     options.scrubby_zoom = options.animated_zoom;
     options.trackpad_rotate = p.trackpad_rotate_view;
     options.touch_gestures = p.touch_gestures;
@@ -569,4 +569,17 @@ impl VectorcraftApp {
 thread_local! {
     /// How many times this thread measured a document's content bounds ([`VectorcraftApp::content_bounds_of`]).
     pub(crate) static CONTENT_MEASURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animated_wheel_zoom_is_enabled_when_the_wheel_usually_scrolls() {
+        let mut prefs = Prefs { gpu_performance: true, animated_zoom: true, zoom_with_mouse_wheel: false, ..Default::default() };
+        assert!(navigation(&prefs).eased_wheel_zoom);
+        prefs.animated_zoom = false;
+        assert!(!navigation(&prefs).eased_wheel_zoom);
+    }
 }

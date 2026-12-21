@@ -376,8 +376,17 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
 /// the document, selection and history stay as they were.
 #[test]
 fn creating_outlines_of_projected_clipping_type_with_random_transform_refuses_a_missing_effect() {
+    refuses_incomplete_clipping_outlines(true, "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable");
+}
+
+#[test]
+fn creating_outlines_of_flat_clipping_type_with_random_transform_refuses_a_missing_effect() {
+    refuses_incomplete_clipping_outlines(false, "Create Outlines could not apply all clipping text effects. The text remains editable.");
+}
+
+fn refuses_incomplete_clipping_outlines(on_plane: bool, message: &str) {
     let _fonts = adding_fonts();
-    let (mut s, mask) = type_clip(painted, false, None, true);
+    let (mut s, mask) = type_clip(painted, false, None, on_plane);
     let text = the_type(&s.doc().unwrap().doc);
     s.execute("effect.apply", &json!({"ids": [text.0], "effect": "distort.transform", "params": {"moveH": 60.0, "random": true}})).unwrap();
     s.edit("Add unavailable effect", |d, _| {
@@ -398,7 +407,7 @@ fn creating_outlines_of_projected_clipping_type_with_random_transform_refuses_a_
 
     let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
 
-    assert_eq!(error.to_string(), "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable");
+    assert_eq!(error.to_string(), message);
     assert_eq!(state(&s), before);
 }
 
@@ -430,6 +439,36 @@ fn creating_outlines_of_projected_type_in_a_clipping_repeat_refuses_a_missing_ef
     let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
 
     assert_eq!(error.to_string(), "Create Outlines: Perspective geometry effects could not be applied in full; text was left editable");
+    assert_eq!(state(&s), before);
+}
+
+#[test]
+fn creating_outlines_of_a_clipping_repeat_checks_ruby_on_every_text() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(bars, false, Some("repeat.grid"), false);
+    let text = the_type(&s.doc().unwrap().doc);
+    let ruby_text = s
+        .edit("Add text to the clipping repeat", |d, _| {
+            let repeat = d.parent_of(text).unwrap();
+            let mut other = d.node(text).unwrap().clone();
+            other.id = d.alloc_id();
+            let id = other.id;
+            d.node_mut(repeat).unwrap().children_mut().unwrap().push(Arc::new(other));
+            Ok(id)
+        })
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [ruby_text.0]})).unwrap();
+    s.execute("type.ruby", &json!({"start": 0, "end": 1, "text": "x".repeat(210_000)})).unwrap();
+    s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+    let state = |s: &Session| {
+        let d = s.doc().unwrap();
+        (d.doc.clone(), d.selection.clone(), d.history.undo.len(), d.history.redo.len())
+    };
+    let before = state(&s);
+
+    let error = s.execute("type.createOutlines", &json!({})).unwrap_err();
+
+    assert_eq!(error.to_string(), "Create Outlines: Ruby readings were omitted by bounded layout; text was left editable");
     assert_eq!(state(&s), before);
 }
 
