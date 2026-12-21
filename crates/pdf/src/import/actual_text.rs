@@ -267,7 +267,9 @@ impl Builder<'_> {
             if drawn.is_some() {
                 let mut conflict = false;
                 let mut chars = own.chars();
-                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let first = chars.next();
+                let multi_char = chars.next().is_some();
+                if let (Some(ch), false) = (first, multi_char) {
                     let advance = match vx {
                         Some(vx) => 2.0 * vx,
                         None => width.map_or(500.0, f64::from),
@@ -285,7 +287,8 @@ impl Builder<'_> {
                     // On a later line the glyph's characters are on the line the replacement went
                     // to, so type here can't draw it: its line comes in as outlines.
                     let continued = self.actual.continued();
-                    conflict |= matched.is_none() || continued;
+                    // The kept font stores only standalone glyphs.
+                    conflict |= matched.is_none() || continued || multi_char;
                     // Where the file put the replacement's characters this glyph draws, so its
                     // spacing (a `TJ` adjustment within the span) is kept.
                     if let (Some(index), false, Some(line)) = (matched, continued, &mut self.text) {

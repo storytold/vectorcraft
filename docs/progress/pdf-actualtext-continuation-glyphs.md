@@ -1,0 +1,1 @@
+PDF import keeps the painted outlines of a tagged line when the retained embedded font cannot draw its `ActualText` as shown. This covers ligatures the retained font can draw only as separate letters and glyphs with ink drawn on a later line than their replacement text. The importer reports a glyph conflict when it keeps these outlines.

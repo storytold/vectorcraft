@@ -362,16 +362,20 @@ fn kept_pdf(content: &str) -> Vec<u8> {
 /// A page showing `content` in Source Serif 4 ([`kept_glyph`]) written vertically (a Type 0 font,
 /// Identity-V, glyph ids as CIDs), whose ToUnicode map names the glyphs of `a` and `b` both as `a`.
 fn kept_vertical_pdf(content: &str) -> Vec<u8> {
-    let font = b"<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /Identity-V /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>";
+    let mappings = format!("<{:04X}> <0061> <{:04X}> <0061>", kept_glyph('a').0, kept_glyph('b').0);
+    kept_cid_pdf(content, "Identity-V", 2, &mappings)
+}
+
+fn kept_cid_pdf(content: &str, encoding: &str, mappings_count: usize, mappings: &str) -> Vec<u8> {
+    let font =
+        format!("<< /Type /Font /Subtype /Type0 /BaseFont /SourceSerif9-Regular /Encoding /{encoding} /DescendantFonts [6 0 R] /ToUnicode 9 0 R >>");
     let descendant = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SourceSerif9-Regular /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /CIDToGIDMap /Identity /DW 1000 >>".to_vec();
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 4 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 8 0 R >>".to_vec();
     let map = format!(
-        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <{:04X}> <0061> <{:04X}> <0061> endbfchar endcmap end end",
-        kept_glyph('a').0,
-        kept_glyph('b').0
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {mappings_count} beginbfchar {mappings} endbfchar endcmap end end"
     );
     let extra = [descendant, descriptor, stream("", &crate::tests::live_text::uninstalled_serif()), stream("", map.as_bytes())];
-    custom_pdf(content, font, "", &extra)
+    custom_pdf(content, font.as_bytes(), "", &extra)
 }
 
 /// The union of the bounds of the paths `report` imported.
@@ -405,6 +409,19 @@ fn assert_kept_as_outlines(bytes: &[u8]) {
 #[test]
 fn a_spans_glyph_on_a_later_line_keeps_its_outline_in_a_kept_font() {
     assert_kept_as_outlines(&kept_pdf("/Span << /ActualText (ab) >> BDC (a) Tj 0 -40 Td (b) Tj EMC (c) Tj"));
+}
+
+#[test]
+fn a_tagged_ligature_stays_as_outlines_when_the_kept_font_has_only_its_letters() {
+    let f = kept_glyph('f').0;
+    let i = kept_glyph('i').0;
+    let ligature = kept_glyph('\u{FB01}').0;
+    let mappings = format!("<{f:04X}> <0066> <{i:04X}> <0069> <{ligature:04X}> <00660069>");
+    let content = format!("<{f:04X}{i:04X}> Tj 0 -60 Td /Span << /ActualText (fi) >> BDC <{ligature:04X}> Tj EMC");
+    let report = import_with_report(&kept_cid_pdf(&content, "Identity-H", 3, &mappings), &ImportOptions::default()).unwrap();
+    assert_eq!(plain(&report), "fi", "only the separate letters stay editable");
+    assert!(report.warnings.iter().any(|w| w == crate::CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    assert!(path_ink(&report).is_some(), "the ligature keeps its ink");
 }
 
 /// A span whose ActualText names a letter its glyphs never draw goes on, after a line break, with
