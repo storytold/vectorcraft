@@ -402,15 +402,24 @@ fn creating_outlines_of_projected_clipping_type_with_random_transform_refuses_a_
     assert_eq!(state(&s), before);
 }
 
-/// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask in the
-/// clip. A visible painted mask clips by its letters alone.
+/// A clipping container's geometry effect keeps the bars of a hidden or unpainted mask and the
+/// separate stroke contours of an unevenly scaled hidden mask. A visible painted mask clips by
+/// its letters alone.
 #[test]
 fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
     let _fonts = adding_fonts();
-    for (layer, unpainted, hidden) in
-        [(false, true, false), (true, true, false), (false, false, false), (true, false, false), (false, false, true), (true, false, true)]
-    {
-        let (mut s, mask) = type_clip(if unpainted { bars } else { painted }, false, None, false);
+    let cases: [(bool, &str, Change, bool); 8] = [
+        (false, "bars", bars, false),
+        (true, "bars", bars, false),
+        (false, "painted", painted, false),
+        (true, "painted", painted, false),
+        (false, "painted", painted, true),
+        (true, "painted", painted, true),
+        (false, "uneven", uneven, true),
+        (true, "uneven", uneven, true),
+    ];
+    for (layer, kind, change, hidden) in cases {
+        let (mut s, mask) = type_clip(change, false, None, false);
         let holder = if layer {
             s.edit("Clipping layer", |d, _| {
                 as_clipping_layer(d, mask);
@@ -435,7 +444,7 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
         }
         let doc = &s.doc().unwrap().doc;
         let before = picture(doc);
-        if unpainted || hidden {
+        if kind == "bars" || hidden {
             let mut without_bars = Document::clone(doc);
             let NodeKind::Text(t) = &mut without_bars.node_mut(text).unwrap().kind else { panic!("clipping type") };
             for r in &mut t.runs {
@@ -444,7 +453,7 @@ fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
             t.cached_bounds = None;
             assert!(same_look("bars must reveal clipped art", &before, &picture(&without_bars)).is_err());
         }
-        let name = format!("clipping {} with Transform, unpainted {unpainted}, hidden {hidden}", if layer { "layer" } else { "group" });
+        let name = format!("clipping {} with Transform, {kind}, hidden {hidden}", if layer { "layer" } else { "group" });
         let ids = create_outlines(&mut s, if hidden { holder } else { text }, &name);
         let doc = &s.doc().unwrap().doc;
         if hidden {

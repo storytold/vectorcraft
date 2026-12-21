@@ -935,8 +935,8 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
         let mut selected: HashSet<NodeId> = roots.iter().copied().collect();
         // The pieces of type that clips, which stay hidden or locked as it is.
         let mut pieces: HashSet<NodeId> = HashSet::new();
-        let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id)).collect();
-        while let Some((tid, seed)) = queue.pop_front() {
+        let mut queue: VecDeque<_> = texts.into_iter().map(|id| (id, id, None)).collect();
+        while let Some((tid, seed, preserved_runs)) = queue.pop_front() {
             let Some(n) = d.node_mut(tid) else { continue };
             let on_plane = outline_on_plane(n);
             let mut n = n.clone();
@@ -959,9 +959,12 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
             }
             let clipping = !matches!(clips, Clips::Nothing);
             let reshaped = vectorcraft_render::effects::has_geometry(&n.appearance.effects);
-            // What clipping type paints is no part of the region it clips to: it becomes art of the
-            // group or layer, and the type goes on clipping without it.
+            // Hidden clipping type can contribute separate stroke contours to a container effect.
+            // Check the original ancestors before separating paint can insert a new clip group.
+            let preserve_runs = !reshaped && !n.visible && matches!(clips, Clips::Holder(_)) && clipping_ancestor_reshapes_runs(d, tid);
+            // Separate the frame and character paint from the clipping region.
             if let Some(parts) = super::flatten::separate_clipping_type(d, tid, on_plane) {
+                let mut runs = if preserve_runs { vectorcraft_render::effects::clipping_text_outline(&n) } else { None };
                 if !reshaped {
                     *d.node_mut(parts.id).ok_or(EngineError::NoNode(tid))? = Node { id: parts.id, ..without_paint(&n) };
                 }
@@ -972,7 +975,7 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                     pieces.insert(id);
                     let piece = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
                     if matches!(piece.kind, NodeKind::Text(_)) {
-                        queue.push_front((id, seed));
+                        queue.push_front((id, seed, if id == parts.id { runs.take() } else { None }));
                     } else {
                         // Already outlined, where the plane shows it.
                         piece.extras_mut().perspective = plane_attachment(&n);
@@ -985,13 +988,17 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 continue;
             }
             // Container geometry effects reshape the run paths of hidden or unpainted clipping
-            // type, with letters and bars together. Visible type whose paint became art clips by
-            // its letters alone.
+            // type, including bars and any separate stroke contours. Visible type whose paint
+            // became art clips by its letters alone.
             if clipping
                 && !reshaped
-                && (!n.visible || !pieces.contains(&tid))
-                && clipping_ancestor_reshapes_runs(d, tid)
-                && let Some(runs) = vectorcraft_render::effects::clipping_text_outline(&n)
+                && let Some(runs) = preserved_runs.or_else(|| {
+                    if (!n.visible || !pieces.contains(&tid)) && clipping_ancestor_reshapes_runs(d, tid) {
+                        vectorcraft_render::effects::clipping_text_outline(&n)
+                    } else {
+                        None
+                    }
+                })
                 && runs.children().is_some_and(|children| !children.is_empty())
             {
                 // The group keeps the type's name, transparency, opacity mask and effects.
