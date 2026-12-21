@@ -34,8 +34,8 @@ use craft::theme::Variant;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, CollectionEvent, Entry, Lazy, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
-    TooltipSpec, clicked, request_rename,
+    Bind, CollectionEvent, Entry, Lazy, Pad, PadEdges, Props as _, RowAlign, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _,
+    Sizing, TooltipSpec, clicked, request_rename,
 };
 use craft::ui::dialog::StackDialog as _;
 use craft::ui::display::{Divider, Shade, Text};
@@ -646,11 +646,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .scroll(Scroll::vertical())
                 .show(ui, |ui, _| {
                     let zone = drop_art().sizing(Sizing::Fill).show(ui, |ui, _| {
-                        Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
-                            .title(tl!("No assets"))
-                            .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
-                            .layout(NoticeLayout::Centred)
-                            .show(ui);
+                        Stack::new().fill_width().pad(Pad::Control).pad_edges(PadEdges::Inline).show(ui, |ui, _| {
+                            Notice::new(Tone::Neutral, tl!("Drag art here, or select it and click +. Hold Alt for one asset of several objects."))
+                                .title(tl!("No assets"))
+                                .icon(NoticeIcon::Custom(IconSpec::svg(IconId::new("share-2"))))
+                                .layout(NoticeLayout::Centred)
+                                .show(ui);
+                        });
                     });
                     settings_part(ui);
                     zone
