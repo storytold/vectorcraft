@@ -61,15 +61,14 @@ impl SelectByPathTool {
     }
 
     fn refresh_outlines(&mut self, cx: &ToolContext) {
-        let ids: Vec<NodeId> = if self.live_alt_only {
-            let filtered: Vec<NodeId> = self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)).collect();
-            self.live_alt_ids.clone_from(&filtered);
-            filtered
+        self.live_alt_ids.clear();
+        let ids = if self.live_alt_only {
+            self.live_alt_ids.extend(self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)));
+            &self.live_alt_ids
         } else {
-            self.live_alt_ids.clear();
-            self.live_ids.clone()
+            &self.live_ids
         };
-        self.live_outlines = build_preview_outlines(cx.doc, &ids);
+        self.live_outlines = build_preview_outlines(cx.doc, ids);
         if !self.live_outlines.is_empty() {
             self.live_revision = NEXT_PREVIEW_REVISION.fetch_add(1, Ordering::Relaxed);
         }
