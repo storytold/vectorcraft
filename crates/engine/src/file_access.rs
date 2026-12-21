@@ -1853,7 +1853,9 @@ mod tests {
         };
         let gated = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || check_read_real(path)));
         assert_eq!(gated(&sub), Ok(()));
-        assert_eq!(gated(&inside), Err(format!("Script file access denied: {}", inside.display())), "outside the gate's folder");
+        // The refusal names the path it was given; compared as a `Path`, as Windows writes it with `\\?\`.
+        let refused = gated(&inside).expect_err("outside the gate's folder");
+        assert_eq!(refused.strip_prefix("Script file access denied: ").map(Path::new), Some(inside.as_path()), "{refused}");
         let exempt = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || app_folder_read(|| check_read_real(path))));
         assert_eq!(exempt(&inside), Ok(()), "an app-folder read skips the gate");
         assert!(exempt(&outside).is_err(), "but not the roots");

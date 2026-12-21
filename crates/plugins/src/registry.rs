@@ -1247,7 +1247,13 @@ mod tests {
         std::fs::write(&path, b"\0asm").unwrap();
         std::fs::write(&target, b"\0asm").unwrap();
         let real = std::fs::canonicalize(&target).unwrap();
-        let check = only_inside(&inside);
+        let refuse = only_inside(&inside);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let saw = std::sync::Arc::clone(&seen);
+        let check = move |p: Option<&std::path::Path>| {
+            *saw.lock().unwrap() = p.map(std::path::Path::to_path_buf);
+            refuse(p)
+        };
         let swap = || {
             std::fs::remove_file(&path).unwrap();
             std::fs::remove_dir(&sub).unwrap();
@@ -1257,7 +1263,9 @@ mod tests {
         let read = read_module(&path, &Limits::default(), swap, Some(&check));
         std::fs::remove_dir(&sub).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(matches!(&read, Err(Error::Io(why)) if why == &format!("{} is outside", real.display())), "{read:?}");
+        assert!(matches!(&read, Err(Error::Io(why)) if why.ends_with("x.wasm is outside")), "{read:?}");
+        // The check was given the real path of the file the junction leads to, compared as a `Path`.
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(real.as_path()));
     }
 
     /// A JavaScript plug-in's script that a link to a file elsewhere replaces after its path was
