@@ -1,7 +1,7 @@
 use super::common::{
     PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, samples_param,
-    sibling_with, size_profile, target_paths, usize_opt,
+    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_disk, pressure_region, ranged, replace_cut_pieces,
+    samples_param, sibling_with, size_profile, target_paths, usize_opt,
 };
 use super::freehand::fit_freehand;
 use super::{
@@ -419,7 +419,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let pressed = match (&pressure, round.len() > 1) {
         (Some((prof, v)), true) => Some(pressure_region(&PathData::single(SubPath::polyline(&round, false)), size, *v, prof)?.transformed(stretch))
             .filter(|r| !r.is_empty())
-            .or_else(|| Some(eraser_area(&pts[..1], vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0)), angle, roundness))),
+            .or_else(|| Some(pressure_disk(round[0], vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0))).transformed(stretch))),
         (Some((prof, v)), false) => Some(eraser_area(&pts, vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0)), angle, roundness)),
         (None, _) => None,
     };

@@ -477,6 +477,14 @@ fn push_capsule(bp: &mut kurbo::BezPath, p0: Point, r0: f64, p1: Point, r1: f64)
     bp.close_path();
 }
 
+/// A single clockwise circular disk centered at `center` with diameter `size`, built within
+/// [`SWEEP_TOL`].
+pub(super) fn pressure_disk(center: Point, size: f64) -> PathData {
+    let mut bp = kurbo::BezPath::new();
+    push_disk(&mut bp, center, (size * 0.5).max(0.0));
+    PathData::from_bezpath(&bp)
+}
+
 /// The area a stroke along `spine` covers with Size set to Pressure or Stylus Wheel: the swept-disk
 /// envelope where the disk at each point is as wide as [`vectorcraft_tools::draw2::pressure_size`]
 /// gives for the reading `prof` records there, united into one smooth outline.

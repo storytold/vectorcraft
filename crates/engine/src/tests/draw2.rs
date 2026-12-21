@@ -1252,7 +1252,7 @@ fn blob_brush_pressure_transitions_contain_full_swept_disks() {
     let floor_bp = path(&s, floor_id).to_bezpath();
     assert!(craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 300.8)), "midpoint should contain radius 0.8");
     assert!(!craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 301.2)), "midpoint radius is 1.0, not ~2.5");
-    // Full disks emitted by containment obey SWEEP_TOL (fixed 4-cubic would reach ~1000.27 at 45°).
+    // Full disks emitted by containment obey SWEEP_TOL (fixed 4-cubic reaches ~1000.27 near 19.44°).
     let big_id = NodeId(
         s.execute(
             "path.blob",
@@ -1263,9 +1263,9 @@ fn blob_brush_pressure_transitions_contain_full_swept_disks() {
             .unwrap(),
     );
     let big_bp = path(&s, big_id).to_bezpath();
-    let d45 = std::f64::consts::FRAC_1_SQRT_2;
+    let ang = 19.44_f64.to_radians();
     assert!(
-        !craft_geom::hit::fill_contains(&big_bp, FillRule::NonZero, Point::new(110.0 + 1000.1 * d45, 100.0 + 1000.1 * d45)),
+        !craft_geom::hit::fill_contains(&big_bp, FillRule::NonZero, Point::new(110.0 + 1000.1 * ang.cos(), 100.0 + 1000.1 * ang.sin())),
         "large full disk must stay within SWEEP_TOL of radius 1000"
     );
     // Combined center displacement and radius excess exceeding SWEEP_TOL must keep the station.
