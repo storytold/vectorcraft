@@ -318,6 +318,32 @@ fn a_library_brushs_art_stands_alone() {
     assert_eq!(brush(&s, "Slab"), Some(own), "the document's own brush keeps its links");
 }
 
+/// The swatch colors a Shaper group's recipe gives its faces are unlinked in a library's brush art too.
+#[test]
+fn a_library_brushs_shaper_recipe_stands_alone() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Tone", "color": "#cc3300", "global": true}));
+    for x in [20, 70] {
+        run(&mut s, "shape.rectangle", json!({"x": x, "y": 20, "width": 100, "height": 100}));
+    }
+    let group = run(&mut s, "shaper.scribble", json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]}))["id"].as_u64().unwrap();
+    run(&mut s, "shaper.select", json!({"point": [95, 70]}));
+    run(&mut s, "paint.setFill", json!({"swatch": "Tone"}));
+    let recipe_swatches = |art: &vectorcraft_doc::Node| {
+        let spec = art.extras().shaper.as_deref().unwrap();
+        let looks = spec.faces.iter().filter_map(|f| f.paint.as_ref()).chain(spec.edges.iter().filter_map(|e| e.paint.as_ref()));
+        looks.flat_map(|look| look.items.iter()).filter(|item| matches!(item.paint(), Paint::Solid { swatch: Some(_), .. })).count()
+    };
+    run(&mut s, "brush.new", json!({"type": "art", "name": "Cut", "ids": [group]}));
+    assert!(recipe_swatches(brush(&s, "Cut").unwrap().art()[0]) > 0, "the face takes the swatch");
+    brushed_style(&mut s, "Cut Out", "Cut");
+    let data = saved(&mut s, &["Cut Out"]);
+    let library = loaded(&mut s, &data);
+    let (_, lib) = cmd::stylelib::library(&s, &library).unwrap();
+    let held = Brush::from_json(lib.brushes[0].clone()).unwrap();
+    assert_eq!(recipe_swatches(held.art()[0]), 0);
+}
+
 #[test]
 fn a_library_pattern_brush_keeps_its_tiles_without_their_source_swatches() {
     let mut source = session();
