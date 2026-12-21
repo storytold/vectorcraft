@@ -703,7 +703,10 @@ sorted. A rule the shaper would change is rejected, with the characters to use
 when they form a valid input. The check ignores the `U+17C1` that the shaper adds
 for a Khmer split vowel (`U+17BE`, `U+17BF`, `U+17C0`, `U+17C4` or `U+17C5`).
 Enter the vowel itself, as in `U+1780 U+17BE`. The rest of the rule is still
-checked, including the order of its marks.
+checked, including the order of its marks. An explicit Khmer pre-base vowel
+(`U+17C1`) moves in front of its consonant, so enter `U+17C1 U+1780` for
+typed text `U+1780 U+17C1`. A coeng-ro subscript (`U+17D2 U+179A`) also
+moves ahead of the base; enter it in the resulting glyph order.
 In Indic and some other scripts the shaper puts a dotted circle (`U+25CC`)
 between a vowel and a sign that together look like another vowel, as in
 `U+0905 U+093E`. To substitute such a pair, map a dotted circle glyph and enter
