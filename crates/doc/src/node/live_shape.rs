@@ -524,7 +524,38 @@ pub fn ellipse_arc_with_anchors(r: Rect, start: f64, end: f64, mode: EllipseMode
             kind: if first || last { AnchorKind::Corner } else { AnchorKind::Smooth },
         });
     }
+    if n < 4 {
+        let bounds = r.inflate(r.width() * 1e-12, r.height() * 1e-12);
+        for i in usize::from(mode == EllipseMode::Slice)..anchors.len() - 1 {
+            let (left, right) = anchors.split_at_mut(i + 1);
+            fit_arc_handles(&mut left[i], &mut right[0], bounds);
+        }
+    }
     PathData::single(SubPath::new(anchors, mode != EllipseMode::Arc))
+}
+
+/// Shorten tangent handles on wide arcs whose cubic bounds extend past the ellipse.
+fn fit_arc_handles(a: &mut Anchor, b: &mut Anchor, bounds: Rect) {
+    use craft_geom::kurbo::{CubicBez, ParamCurveExtrema as _};
+
+    let fits = |scale: f64| {
+        let c = CubicBez::new(a.p, a.p.lerp(a.h_out, scale), b.p.lerp(b.h_in, scale), b.p);
+        bounds.contains_rect(c.bounding_box())
+    };
+    if fits(1.0) {
+        return;
+    }
+    let (mut inside, mut outside) = (0.0, 1.0);
+    for _ in 0..24 {
+        let mid = (inside + outside) / 2.0;
+        if fits(mid) {
+            inside = mid;
+        } else {
+            outside = mid;
+        }
+    }
+    a.h_out = a.p.lerp(a.h_out, inside);
+    b.h_in = b.p.lerp(b.h_in, inside);
 }
 
 /// Give a corner list for `old` corners `n` entries: one value all `old` corners shared fills it;

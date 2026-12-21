@@ -342,6 +342,18 @@ fn a_pie_spreads_an_ellipses_anchors_along_its_arc() {
     }
 }
 
+#[test]
+fn a_pie_with_two_anchors_stays_within_the_ellipse_bounds() {
+    use craft_geom::Shape as _;
+
+    for (height, angles) in [(100.0, (45.0, 404.0)), (1e-10, (0.0, 120.0))] {
+        let ellipse = Rect::new(0.0, 0.0, 200.0, height);
+        let pie = LiveShape::Ellipse { w: 200.0, h: height, pie: angles, xf: Affine::IDENTITY, anchors: 2 }.to_path();
+        let bounds = pie.to_bezpath().bounding_box();
+        assert!(ellipse.inflate(1e-9, height * 1e-10).contains_rect(bounds), "{bounds:?} protrudes past {ellipse:?}");
+    }
+}
+
 /// A whole ellipse, whether its angles run all the way around, meet or aren't finite, has its full
 /// count of smooth anchors and no center; as an open arc it closes on itself with both ends.
 #[test]
