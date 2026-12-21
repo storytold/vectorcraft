@@ -12,6 +12,7 @@ use crate::tests_synthetic::key_frame;
 
 mod appearance_flyout;
 mod color_flyout;
+mod font_menu;
 mod stop_popover;
 mod tool_rail;
 mod typing_focus;

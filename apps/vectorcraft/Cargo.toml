@@ -43,7 +43,8 @@ webbrowser = "1.2"
 # A paste's check that the clipboard still holds the offer it captured, and a text field's copy
 # (src/clipboard.rs).
 clipboard-win = { workspace = true }
-# Reads a print queue's Standard TCP/IP RAW port for the direct-PDF transport (src/direct_pdf.rs).
+# Reads a print queue's Standard TCP/IP RAW port for the direct-PDF transport (src/direct_pdf.rs),
+# and writes the setting the Explorer thumbnail handler reads (src/windows_explorer_icons.rs).
 # MIT, already in the build through the update client.
 winreg = "0.55"
 # Which GPU drives which display (EnumDisplayDevices, src/gpu.rs), so the window is drawn on the
@@ -68,7 +69,9 @@ pollster = "1"
 # Win32_System_LibraryLoader `GetProcAddress`, which src/display_profile.rs uses to read the
 # display's color profile for the canvas. Win32_UI_HiDpi has `GetDpiForMonitor`, which
 # src/windows_display_size.rs uses to read a monitor's raw density for Display Print Size.
-windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_WindowsAndMessaging"] }
+# Win32_UI_Shell has `SHChangeNotify`, which src/windows_explorer_icons.rs uses to make Explorer ask
+# for thumbnails again.
+windows = { version = "0.62", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_DirectWrite", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_ColorSystem", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # The renderer's worker count follows those cores (src/windows_cores.rs).
 vectorcraft-render = { workspace = true }
 
@@ -160,3 +163,7 @@ vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
 vectorcraft-text = { workspace = true, features = ["default", "test-fonts"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }
+
+# The file of another crate that this crate compiles, for CI's test selection.
+[package.metadata.craft]
+reads = ["apps/vectorcraft-thumbnail-handler/src/setting.rs"]

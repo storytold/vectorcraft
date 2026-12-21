@@ -3,7 +3,7 @@
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, MAX_COORD, Node, NodeKind, Selection, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
 
 use super::newart::NewArt;
 use super::{
@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Circle Through Points",
             [],
             None,
-            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the canvas, or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
+            "{points?: [[x, y], [x, y]] or [[x, y], [x, y], [x, y]] (two: the ends of a diameter; left out: the two or three selected anchor points, where a path selected whole counts all its anchors and selected segments' ends do not count), center?: [x, y] (the circle's center; `points` then holds the one point its edge passes through, [[x, y]]), diameter?: length (the circle of that diameter from the one point in `points`, or around `center` without `points`), radius?: length (around `center`, without `points`), angle?: deg counterclockwise (with diameter or radius: the direction from that point or from the center to the circle's other point, default 0, to the right), anchors?: \"standard\"|\"points\" (default standard: four anchors at 0°, 90°, 180° and 270°; points: an anchor at each point and more between them so that no curve turns more than a quarter), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius}: a circle with the current paint whose edge passes through the points, not pixel-aligned even while Align New Objects to Pixel Grid is on; two points that are the same, a point on `center`, three on one line, a diameter or radius of 0 or less, both of them, an angle without one, a radius without `center`, a circle reaching past the document's coordinate limit (4,000,000 pt on a standard canvas, 1,000,000,000 pt on an infinite canvas), or one too small for its edges to differ at its coordinates are an error, and nothing is drawn",
             has_doc,
             circle_through_points
         ),
@@ -732,7 +732,8 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The bounds of the path drawn: started where it touches, its cubics reach a little past the
     // circle.
-    if path.bounds().is_none_or(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= MAX_COORD)) {
+    let limit = crate::coord_limit();
+    if path.bounds().is_none_or(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= limit)) {
         return Err(bad(C, "the circle that matches the path there would reach past the canvas"));
     }
     // Not pixel-aligned: the circle stays on the path.

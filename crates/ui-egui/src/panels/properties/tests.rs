@@ -2566,6 +2566,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     assert!(!panel.shows("Guides") && panel.shows("Width"));
 }
 
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
+}
+
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),
 /// with the group selected → the group.
 fn objects_on_path(app: &mut VectorcraftApp, y: f64, rotate: f64) -> Value {

@@ -6,7 +6,7 @@
 //! polygons, stars, spirals and 3D boxes are stored in the object's `vc-shape-tools` attribute
 //! entry (left out of SVG export) while keeping standard `LiveShape` variants synced.
 
-use craft_geom::corners::cut_corners;
+use craft_geom::corners::{cut_corners, path_corners};
 use craft_geom::shapes::{self, CornerKind, EllipseMode};
 use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,9 @@ pub const ID: &str = "box3d";
 /// The `vc-` prefix marks it as internal so SVG export omits it from `data-*` attributes.
 pub const KEY: &str = "vc-shape-tools";
 
+/// The entry of a path whose anchors were edited since its shape was stored.
+const EDITED: &str = "\"edited\"";
+
 /// Maximum stored JSON length read back from a file: room for a 1000-point star's 2000 corner
 /// radii and kinds.
 const MAX_STORED: usize = 128 * 1024;
@@ -34,6 +37,95 @@ fn whole_mode() -> EllipseMode {
 
 fn default_pie() -> (f64, f64) {
     (0.0, 360.0)
+}
+
+/// How far (pt) a point of an outline that a snap to the pixel grid moved may be from where its
+/// stored shape puts it. One snap moves a segment at most half a point each way; the rest allows for
+/// another snap after the object was scaled or its stroke weight changed.
+const SNAP_TOLERANCE: f64 = 1.0;
+
+/// [`SNAP_TOLERANCE`] for an outline that `m` draws: an object scaled up after a snap has the move
+/// of the snap scaled with it.
+fn snap_tolerance(m: Affine) -> f64 {
+    let [a, b, c, d, _, _] = m.as_coeffs();
+    SNAP_TOLERANCE * a.hypot(b).max(c.hypot(d)).max(1.0)
+}
+
+/// The `vc-shape-tools` entry of a path: the shape, and whether a snap to the pixel grid moved the
+/// outline it drew. The note stays when the path is not pixel-aligned itself any more, as in a
+/// pixel-aligned compound path or with the property turned off.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    shape: CustomShape,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    snapped: bool,
+}
+
+fn is_identity(xf: &Affine) -> bool {
+    *xf == Affine::IDENTITY
+}
+
+/// Every anchor of `path` with its two handles (at the anchor when it has none), in order.
+fn control_points(path: &PathData) -> Vec<Point> {
+    path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).collect()
+}
+
+fn centroid(points: &[Point]) -> Vec2 {
+    points.iter().fold(Vec2::ZERO, |sum, p| sum + p.to_vec2()) / points.len().max(1) as f64
+}
+
+/// The distance (pt) within which two outlines are the same: a thousandth of a point, or the
+/// rounding of coordinates far from the origin.
+fn same_tolerance(path: &PathData) -> f64 {
+    let reach = path.anchors().map(|(_, _, a)| a.p.x.abs().max(a.p.y.abs())).fold(0.0, f64::max);
+    (reach * 1e-9).max(1e-3)
+}
+
+/// Whether `drawn` mapped by `m` is `path`: the same subpaths and anchor kinds, with every anchor
+/// and handle within `tolerance`.
+fn same_outline(drawn: &PathData, path: &PathData, m: Affine, tolerance: f64) -> bool {
+    drawn.subpaths.len() == path.subpaths.len()
+        && drawn.subpaths.iter().zip(&path.subpaths).all(|(s, t)| {
+            s.closed == t.closed
+                && s.anchors.len() == t.anchors.len()
+                && s.anchors.iter().zip(&t.anchors).all(|(a, b)| {
+                    let near = |x: Point, y: Point| (m * x).distance(y) <= tolerance;
+                    a.kind == b.kind && near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out)
+                })
+        })
+}
+
+/// The affine map that takes the points `from` nearest to the points `to` (least squares), one for
+/// one. Points on one line do not show a scale across it, so they give a map that only moves.
+/// `None` without points or when a coordinate is not finite.
+fn fit_affine(from: &[Point], to: &[Point]) -> Option<Affine> {
+    if from.is_empty() || from.len() != to.len() {
+        return None;
+    }
+    let (from_center, to_center) = (centroid(from), centroid(to));
+    // Sums of the products of the source (s) and target (t) coordinates about their centers.
+    let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+    let (mut txx, mut txy, mut tyx, mut tyy) = (0.0, 0.0, 0.0, 0.0);
+    for (s, t) in from.iter().zip(to) {
+        let (s, t) = (s.to_vec2() - from_center, t.to_vec2() - to_center);
+        sxx += s.x * s.x;
+        sxy += s.x * s.y;
+        syy += s.y * s.y;
+        txx += t.x * s.x;
+        txy += t.x * s.y;
+        tyx += t.y * s.x;
+        tyy += t.y * s.y;
+    }
+    let det = sxx * syy - sxy * sxy;
+    // Measured against each axis' own spread, so that a long, thin outline is not taken for a line.
+    let [a, b, c, d] = if det > 1e-12 * sxx * syy {
+        [(txx * syy - txy * sxy) / det, (tyx * syy - tyy * sxy) / det, (txy * sxx - txx * sxy) / det, (tyy * sxx - tyx * sxy) / det]
+    } else {
+        [1.0, 0.0, 0.0, 1.0]
+    };
+    let m = Affine::translate(to_center) * Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::translate(-from_center);
+    m.is_finite().then_some(m)
 }
 
 /// A polygon's sides or a star's points read from a file, clamped as the tools clamp them.
@@ -125,6 +217,9 @@ pub enum CustomShape {
         divergence: f64,
         inner_radius: f64,
         clockwise: bool,
+        /// Maps the spiral about `center` into the document; the identity (not written) as drawn.
+        #[serde(default, skip_serializing_if = "is_identity")]
+        xf: Affine,
     },
     Box3d {
         w: f64,
@@ -137,6 +232,14 @@ pub enum CustomShape {
         parallel_z: bool,
         xf: Affine,
     },
+}
+
+/// A `w` by `h` rectangle at the origin with the stored `radii` cut into its corners.
+fn rounded_in_own_space(w: f64, h: f64, radii: &[f64; 4], kinds: [CornerKind; 4], relative: bool) -> PathData {
+    let rect = Rect::new(0.0, 0.0, w, h);
+    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&shapes::rectangle(rect), radii, relative);
+    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
+    shapes::rectangle_with_corners(rect, r, kinds)
 }
 
 impl CustomShape {
@@ -154,10 +257,7 @@ impl CustomShape {
                 let rect_path = if live.sheared_rectangle_outline().is_some() {
                     live.to_path().transformed(xf.inverse())
                 } else {
-                    let base = shapes::rectangle(Rect::new(0.0, 0.0, *w, *h));
-                    let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, *radii_relative);
-                    let r = std::array::from_fn(|i| resolved.get(i).copied().unwrap_or(0.0));
-                    shapes::rectangle_with_corners(Rect::new(0.0, 0.0, *w, *h), r, *kinds)
+                    rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative)
                 };
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
@@ -184,12 +284,81 @@ impl CustomShape {
                 let center = *xf * Point::ZERO;
                 shapes::apply_shape_arc(cornered, center, pie.0, pie.1, *arc_mode)
             }
-            CustomShape::Spiral { center, radius, turns, divergence, inner_radius, clockwise } => {
-                shapes::spiral_configured(*center, *radius, *turns, *divergence, *inner_radius, *clockwise)
+            CustomShape::Spiral { center, radius, turns, divergence, inner_radius, clockwise, xf } => {
+                shapes::spiral_configured(*center, *radius, *turns, *divergence, *inner_radius, *clockwise).transformed(*xf)
             }
             CustomShape::Box3d { w, h, angle_x, angle_y, angle_z, parallel_x, parallel_y, parallel_z, xf } => {
                 shapes::box3d(Rect::new(0.0, 0.0, *w, *h), *angle_x, *angle_y, *angle_z, *parallel_x, *parallel_y, *parallel_z).transformed(*xf)
             }
+        }
+    }
+
+    /// The path an older version drew for a sheared rectangle cut to an arc: its corners were
+    /// rounded before the shear, so they came out elliptical. `None` for any other shape.
+    pub fn elliptical_path(&self) -> Option<PathData> {
+        let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode } = self else { return None };
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+        if *arc_mode == EllipseMode::Whole || live.sheared_rectangle_outline().is_none() {
+            return None;
+        }
+        let rounded = rounded_in_own_space(*w, *h, radii, *kinds, *radii_relative);
+        Some(shapes::apply_shape_arc(rounded, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode).transformed(*xf))
+    }
+
+    /// The largest radius each corner of a rectangle takes whatever the others' radii are
+    /// (`Corner::max_radius`), in the document, and the document length of a stored absolute
+    /// radius of 1 (the transform's mean scale).
+    fn corner_room(&self) -> Option<([f64; 4], f64)> {
+        let CustomShape::Rectangle { w, h, xf, .. } = self else { return None };
+        // A unit radius folds to the scale that moves into the size.
+        let live = LiveShape::Rectangle { w: *w, h: *h, radii: [1.0; 4], kinds: Default::default(), radii_relative: false, xf: *xf }.folded();
+        let LiveShape::Rectangle { w, h, radii: [folded, ..], .. } = live else { return None };
+        let (outline, scale) = live.sheared_rectangle_outline().unwrap_or_else(|| (shapes::rectangle(Rect::new(0.0, 0.0, w, h)), folded));
+        let mut room = [0.0; 4];
+        for c in path_corners(&outline) {
+            if let Some(slot) = room.get_mut(c.index) {
+                *slot = c.max_radius();
+            }
+        }
+        Some((room, scale))
+    }
+
+    /// A rectangle's corner radii ([tl, tr, br, bl]) as document lengths, also where they are stored
+    /// as fractions or the rectangle is sheared. `None` for other shapes.
+    pub fn corner_lengths(&self) -> Option<[f64; 4]> {
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return None };
+        let (room, scale) = self.corner_room()?;
+        Some(std::array::from_fn(|i| if *radii_relative { radii[i].clamp(0.0, 1.0) * room[i] } else { radii[i] * scale }))
+    }
+
+    /// Set a rectangle's corner radii ([tl, tr, br, bl]) from document lengths, each brought
+    /// between 0 and the largest that leaves its neighbors as much room: half the shorter side at
+    /// a right angle. They stay fractions of that radius where the rectangle stores them so. A
+    /// corner given the length it has keeps its stored radius, also one drawn larger beside square
+    /// corners. A scale in the transform moves into the size, so the corners are circular. Other
+    /// shapes stay as they are.
+    pub fn set_corner_lengths(&mut self, lengths: [f64; 4]) {
+        if let CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, .. } = self {
+            let mut live = LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf };
+            if live.fold_scale()
+                && let LiveShape::Rectangle { w: w2, h: h2, radii: radii2, xf: xf2, .. } = live
+            {
+                (*w, *h, *radii, *xf) = (w2, h2, radii2, xf2);
+            }
+        }
+        let (Some((room, scale)), Some(now)) = (self.corner_room(), self.corner_lengths()) else { return };
+        let CustomShape::Rectangle { radii, radii_relative, .. } = self else { return };
+        for (((slot, length), now), room) in radii.iter_mut().zip(lengths).zip(now).zip(room) {
+            // A rounding difference is no change.
+            if (length - now).abs() <= 1e-12 * length.abs() {
+                continue;
+            }
+            let length = length.max(0.0).min(room);
+            *slot = match *radii_relative {
+                true if room > 1e-12 => length / room,
+                true => 0.0,
+                false => length / scale,
+            };
         }
     }
 
@@ -267,34 +436,243 @@ impl CustomShape {
         }
     }
 
+    /// This shape, whose outline is `drawn`, moved by `m`. A rectangle's scale goes into its size,
+    /// and absolute corner radii scale by the mean scale, as [`LiveShape::transform`] does it, while
+    /// that draws the same outline. Otherwise `m` goes into the transform, so that corners it
+    /// stretches stay stretched; a skewed shape's corners are drawn round, as a live shape's are.
+    fn moved(&self, drawn: &PathData, m: Affine) -> Self {
+        let out = self.moved_live(m);
+        if same_outline(drawn, &out.to_path(), m, same_tolerance(drawn)) {
+            return out;
+        }
+        let mut out = self.clone();
+        match &mut out {
+            CustomShape::Rectangle { xf, .. }
+            | CustomShape::Polygon { xf, .. }
+            | CustomShape::Ellipse { xf, .. }
+            | CustomShape::Spiral { xf, .. }
+            | CustomShape::Box3d { xf, .. } => *xf = m * *xf,
+        }
+        out
+    }
+
+    /// This shape moved by `m` as [`LiveShape::transform`] moves a live shape.
+    fn moved_live(&self, m: Affine) -> Self {
+        let mut out = self.clone();
+        match &mut out {
+            CustomShape::Rectangle { w, h, radii, radii_relative, xf, .. } => {
+                let mut live =
+                    LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: Default::default(), radii_relative: *radii_relative, xf: *xf };
+                live.transform(m);
+                if let LiveShape::Rectangle { w: w2, h: h2, radii: radii2, xf: xf2, .. } = live {
+                    (*w, *h, *radii, *xf) = (w2, h2, radii2, xf2);
+                }
+            }
+            CustomShape::Polygon { radius, sides, radii, radii_relative, xf, .. } => {
+                let mut live = LiveShape::Polygon {
+                    radius: *radius,
+                    sides: *sides,
+                    xf: *xf,
+                    radii: std::mem::take(radii),
+                    kinds: vec![],
+                    radii_relative: *radii_relative,
+                };
+                live.transform(m);
+                if let LiveShape::Polygon { radii: radii2, xf: xf2, .. } = live {
+                    (*radii, *xf) = (radii2, xf2);
+                }
+            }
+            CustomShape::Ellipse { xf, .. } | CustomShape::Spiral { xf, .. } | CustomShape::Box3d { xf, .. } => *xf = m * *xf,
+        }
+        out
+    }
+
+    /// This stored shape where `outline` draws it: `outline` is the shape's own outline, or the one
+    /// an older version drew ([`CustomShape::elliptical_path`]), moved, turned, scaled, skewed or
+    /// mirrored ([`fit_affine`]). `None` when an anchor or handle was edited. `snapped` allows for
+    /// the moves of the outline's segments onto the pixel grid.
+    fn placed_on(&self, outline: &PathData, snapped: bool) -> Option<Self> {
+        let drawn = self.to_path();
+        if same_outline(&drawn, outline, Affine::IDENTITY, same_tolerance(outline)) {
+            return Some(self.clone());
+        }
+        let to = control_points(outline);
+        // Each outline with the move alone and the affine map that take it nearest to `outline`.
+        let fits: Vec<(PathData, [Affine; 2])> = [Some(drawn), self.elliptical_path()]
+            .into_iter()
+            .flatten()
+            .filter_map(|drawn| {
+                let from = control_points(&drawn);
+                let fit = fit_affine(&from, &to)?;
+                Some((drawn, [Affine::translate(centroid(&to) - centroid(&from)), fit]))
+            })
+            .collect();
+        for (drawn, [_, fit]) in &fits {
+            if same_outline(drawn, outline, *fit, same_tolerance(outline)) {
+                return Some(self.moved(drawn, *fit));
+            }
+        }
+        if !snapped {
+            return None;
+        }
+        // A move alone first, so that snapping leaves the shape's own angles as they are.
+        fits.iter().find_map(|(drawn, maps)| {
+            let m = maps.iter().find(|m| same_outline(drawn, outline, **m, snap_tolerance(**m)))?;
+            Some(self.moved(drawn, *m))
+        })
+    }
+
+    /// Whether `n`, which this shape was read from, draws a rectangle cut to an arc with stretched
+    /// corners: those an older version drew ([`CustomShape::elliptical_path`]), or the corners of a
+    /// rectangle that was skewed, scaled or made upright again after it was cut.
+    /// [`CustomShape::to_path`] cuts them round.
+    pub fn has_stretched_corners(&self, n: &Node) -> bool {
+        if !matches!(self, CustomShape::Rectangle { arc_mode, .. } if *arc_mode != EllipseMode::Whole) {
+            return false;
+        }
+        let Some(path) = n.path_data() else { return false };
+        // The moves of a snap to the pixel grid are no stretch.
+        let tolerance = if Self::is_snapped(n, Self::stored(n).as_ref()) { SNAP_TOLERANCE } else { same_tolerance(path) };
+        !same_outline(&self.to_path(), path, Affine::IDENTITY, tolerance)
+    }
+
+    /// Whether a snap to the pixel grid can have moved the outline that `stored` drew on `n`. An
+    /// earlier version stored no note of a snap, so a pixel-aligned object counts as snapped.
+    fn is_snapped(n: &Node, stored: Option<&Stored>) -> bool {
+        n.extras().pixel_aligned || stored.is_some_and(|s| s.snapped)
+    }
+
+    /// The outline of `n` that its stored shape drew: its path, or the one its Live Corners are cut
+    /// from. `None` when `n` is not a path or has another live shape, which is read instead.
+    fn drawn_outline(n: &Node) -> Option<&PathData> {
+        match &n.kind {
+            NodeKind::Path { path, live: None, .. } => Some(path),
+            NodeKind::Path { live: Some(live), .. } => match live.as_ref() {
+                LiveShape::Path { base, .. } => Some(base),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Note that a snap to the pixel grid moved segments of `n`, so that its stored shape is read
+    /// from the snapped outline too ([`CustomShape::read`]). A snap that leaves the outline as the
+    /// shape draws it is not noted.
+    pub fn outline_snapped(n: &mut Node) {
+        let Some(stored) = Self::stored(n).filter(|s| !s.snapped) else { return };
+        if Self::drawn_outline(n).is_none_or(|outline| stored.shape.placed_on(outline, false).is_some()) {
+            return;
+        }
+        if let Ok(text) = serde_json::to_string(&Stored { snapped: true, ..stored }) {
+            n.edit_attrs(|a| {
+                if let Some(e) = a.data.iter_mut().find(|(k, _)| k == KEY) {
+                    e.1 = text;
+                }
+            });
+        }
+    }
+
+    /// The stored shape of `n`, when its `vc-shape-tools` entry holds one.
+    fn stored(n: &Node) -> Option<Stored> {
+        Self::entry(n).filter(|text| text.len() <= MAX_STORED).and_then(|text| serde_json::from_str(text).ok())
+    }
+
+    /// The text of `n`'s `vc-shape-tools` entry.
+    fn entry(n: &Node) -> Option<&str> {
+        n.extras().attrs.as_deref().and_then(|a| a.data.iter().find(|(k, _)| k == KEY)).map(|(_, text)| text.as_str())
+    }
+
     /// Read a [`CustomShape`] from `n`: either from its `vc-shape-tools` attribute entry (synced with
     /// `LiveShape` if both exist), from its `LiveShape`, or by detecting a star path when it has neither.
+    /// An entry without a `LiveShape` is read only while the path is still the outline it drew,
+    /// and it gives the shape where that outline is now.
     pub fn read(n: &Node) -> Option<Self> {
         let NodeKind::Path { path, live, guide: false, .. } = &n.kind else { return None };
-        let stored = n
-            .extras()
-            .attrs
-            .as_deref()
-            .and_then(|a| a.data.iter().find(|(k, _)| k == KEY))
-            .filter(|(_, text)| text.len() <= MAX_STORED)
-            .and_then(|(_, text)| serde_json::from_str::<CustomShape>(text).ok());
-        match (stored, live.as_deref()) {
+        let stored = Self::stored(n);
+        let snapped = Self::is_snapped(n, stored.as_ref());
+        match (stored.map(|s| s.shape), live.as_deref()) {
             // A stored shape that has a live shape was written with it, so without one the path
             // was expanded or edited and is not a shape any more, even when it still looks like a star.
             (Some(s), None) if s.to_live_shape().is_some() => None,
-            (Some(s), None) => Some(s),
+            (Some(s), None) => s.placed_on(path, snapped),
+            // Live Corners keep the outline the shape drew, with its corners uncut.
+            (Some(s), Some(LiveShape::Path { base, .. })) if s.to_live_shape().is_none() => s.placed_on(base, snapped),
             (stored_opt, Some(l)) => Self::from_live_shape(l, stored_opt),
+            (None, None) if Self::entry(n) == Some(EDITED) => None,
             (None, None) => Self::detect_star_from_path(path),
         }
     }
 
+    /// Note that the anchors of `n` are edited, before its live shape goes, so that its stored or
+    /// live shape is not read any more. An edit can be as small as a snap to the pixel grid, or
+    /// turn a triangle into its mirror image, which the outline alone does not show
+    /// ([`CustomShape::read`]), and the outline of an edited live shape can still look like a star.
+    pub fn anchors_edited(n: &mut Node) {
+        match Self::entry(n) {
+            Some(EDITED) => {}
+            Some(_) => n.edit_attrs(|a| {
+                if let Some(e) = a.data.iter_mut().find(|(k, _)| k == KEY) {
+                    e.1 = EDITED.into();
+                }
+            }),
+            None if Self::is_live(n) => n.edit_attrs(|a| a.data.push((KEY.into(), EDITED.into()))),
+            None => {}
+        }
+    }
+
+    /// Whether `n` is a live shape whose path is drawn from its numbers. A rectangle is one too: with
+    /// an anchor added on each side, a square looks like a star
+    /// ([`CustomShape::detect_star_from_path`]). Live Corners keep a path's own outline, and a line
+    /// is open.
+    fn is_live(n: &Node) -> bool {
+        n.live_shape().is_some_and(|l| !matches!(l, LiveShape::Path { .. } | LiveShape::Line { .. }))
+    }
+
+    /// Give `n`, which takes the path of `from`, the stored shape of `from` too, or none when `from`
+    /// has none.
+    pub fn copy_stored(from: &Node, n: &mut Node) {
+        let stored = Self::entry(from);
+        if stored == Self::entry(n) {
+            return;
+        }
+        n.edit_attrs(|a| {
+            a.data.retain(|(k, _)| k != KEY);
+            a.data.extend(stored.map(|text| (KEY.into(), text.into())));
+        });
+    }
+
+    /// Whether `n` has the note of [`CustomShape::anchors_edited`] although its path is the one it
+    /// had as `was`, before the edit. An anchor command ends a live shape even when it moves nothing,
+    /// and one with Live Corners can keep the path while it changes the outline they are cut from.
+    pub fn left_unchanged(was: &Node, n: &Node) -> bool {
+        Self::entry(n) == Some(EDITED)
+            && was.path_data() == n.path_data()
+            && match Self::entry(was) {
+                Some(text) => text != EDITED && n.live_shape().is_none_or(|l| was.live_shape() == Some(l)),
+                None => Self::is_live(was),
+            }
+    }
+
+    /// Take back the note on `n`, and the end of its live shape, when its path is
+    /// [left unchanged](CustomShape::left_unchanged).
+    pub fn restore_unchanged(was: &Node, n: &mut Node) {
+        if !Self::left_unchanged(was, n) {
+            return;
+        }
+        n.extras_mut().attrs.clone_from(&was.extras().attrs);
+        if let (NodeKind::Path { live: was_live, .. }, NodeKind::Path { live, .. }) = (&was.kind, &mut n.kind) {
+            live.clone_from(was_live);
+        }
+    }
+
     /// Read a [`CustomShape`] from `n`, or upgrade an open spiral path when spiral parameters are
-    /// being configured.
+    /// being configured. A path with a stored shape it no longer draws was edited and stays as it is.
     pub fn read_for_update(n: &Node, spiral_hint: bool) -> Option<Self> {
         if let Some(cs) = Self::read(n) {
             return Some(cs);
         }
         if spiral_hint
+            && Self::entry(n).is_none()
             && let NodeKind::Path { path, live: None, guide: false, .. } = &n.kind
             && let Some(sp) = path.subpaths.first()
             && !sp.closed
@@ -311,6 +689,7 @@ impl CustomShape {
                 divergence: 1.0,
                 inner_radius: 0.0,
                 clockwise: true,
+                xf: Affine::IDENTITY,
             });
         }
         None
@@ -382,8 +761,8 @@ impl CustomShape {
                     arc_mode,
                 })
             }
-            // A stored shape that has its own live shape was replaced by this one.
-            LiveShape::Line { .. } | LiveShape::Path { .. } => stored.filter(|s| s.to_live_shape().is_none()),
+            // No stored shape draws a line, and `read` places one under Live Corners itself.
+            LiveShape::Line { .. } | LiveShape::Path { .. } => None,
         }
     }
 
@@ -906,6 +1285,57 @@ mod tests {
         assert!(arcs > 0, "the slice retains rounded corners");
     }
 
+    /// A sliced rectangle from a file can keep an uneven scale in its transform: its corners read
+    /// as document lengths, and setting them draws what the rectangle without that scale draws.
+    #[test]
+    fn setting_corner_lengths_on_an_unevenly_scaled_rectangle_rounds_circular_corners() {
+        let rectangle = |w: f64, xf: Affine, relative: bool, r: f64| CustomShape::Rectangle {
+            w,
+            h: 60.0,
+            radii: [r; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf,
+            pie: (0.0, 270.0),
+            arc_mode: EllipseMode::Slice,
+        };
+        for relative in [false, true] {
+            let mut scaled = rectangle(50.0, Affine::new([4.0, 0.0, 0.0, 1.0, 5.0, 6.0]), relative, 0.5);
+            // Half the 60 pt side, or 0.5 times the mean scale.
+            let asked = if relative { 15.0 } else { 1.0 };
+            assert_eq!(scaled.corner_lengths(), Some([asked; 4]), "relative {relative}");
+            scaled.set_corner_lengths([12.0; 4]);
+            let even = rectangle(200.0, Affine::translate((5.0, 6.0)), false, 12.0);
+            assert_eq!(scaled.corner_lengths(), Some([12.0; 4]), "relative {relative}");
+            assert_eq!(scaled.to_path(), even.to_path(), "relative {relative}");
+        }
+    }
+
+    /// A rectangle with no height has no corners to round, and other shapes have no corner lengths.
+    #[test]
+    fn corner_lengths_need_a_rectangle_with_corners() {
+        let flat = |relative: bool| CustomShape::Rectangle {
+            w: 50.0,
+            h: 0.0,
+            radii: [0.0; 4],
+            kinds: Default::default(),
+            radii_relative: relative,
+            xf: Affine::IDENTITY,
+            pie: (0.0, 360.0),
+            arc_mode: EllipseMode::Whole,
+        };
+        for relative in [false, true] {
+            let mut shape = flat(relative);
+            shape.set_corner_lengths([5.0; 4]);
+            assert_eq!(shape, flat(relative));
+        }
+        let mut polygon = read_back(None, 5);
+        let before = polygon.clone();
+        assert_eq!(polygon.corner_lengths(), None);
+        polygon.set_corner_lengths([5.0; 4]);
+        assert_eq!(polygon, before);
+    }
+
     fn read_back(spoke_ratio: Option<f64>, sides: u64) -> CustomShape {
         let shape = CustomShape::Polygon {
             radius: 10.0,
@@ -1015,6 +1445,45 @@ mod tests {
         assert_eq!(radii.len(), 2000);
     }
 
+    /// Any affine map of an outline is found again, also of a long, thin one, and only a move of
+    /// points on a line or in one place.
+    #[test]
+    fn the_map_between_two_outlines_is_found_again() {
+        let pts = |p: &[(f64, f64)]| p.iter().map(|p| Point::from(*p)).collect::<Vec<_>>();
+        let any = Affine::new([1.5, 0.4, -0.8, 2.0, 30.0, -12.0]);
+        let mirror = Affine::translate((5.0, 9.0)) * Affine::rotate(0.6) * Affine::scale_non_uniform(2.0, -2.0);
+        let shift = Affine::translate((7.0, 8.0));
+        let plane = pts(&[(0.0, 0.0), (100.0, 10.0), (40.0, 70.0), (-20.0, 35.0)]);
+        let triangle = pts(&[(0.0, 0.0), (100.0, 0.0), (40.0, 70.0), (40.0, 70.0)]);
+        let line = pts(&[(0.0, 0.0), (10.0, 20.0), (30.0, 60.0)]);
+        let spot = pts(&[(3.0, 4.0), (3.0, 4.0)]);
+        let map = |from: &[Point], m: Affine| {
+            let to: Vec<Point> = from.iter().map(|p| m * *p).collect();
+            let found = fit_affine(from, &to);
+            found.filter(|f| from.iter().zip(&to).all(|(p, t)| (*f * *p).distance(*t) < 1e-9)).is_some()
+        };
+        let thin: Vec<Point> = plane.iter().map(|p| Point::new(p.x * 1e3, p.y * 1e-4)).collect();
+        assert_eq!([any, mirror, shift].map(|m| map(&plane, m)), [true, true, true]);
+        assert!(fit_affine(&thin, &thin.iter().map(|p| mirror * *p).collect::<Vec<_>>()).is_some_and(|m| m.as_coeffs()[1].abs() > 1.0));
+        assert_eq!([any, mirror, shift].map(|m| map(&triangle, m)), [true, true, true]);
+        assert_eq!([any, mirror, shift].map(|m| map(&line, m)), [false, false, true]);
+        assert!(map(&spot, shift));
+        assert_eq!(fit_affine(&plane, &[Point::new(f64::NAN, 0.0); 4]), None);
+        assert_eq!(fit_affine(&[], &[]), None);
+    }
+
+    /// A spiral written before it could be turned reads back as drawn.
+    #[test]
+    fn a_spiral_stored_without_a_map_reads_back() {
+        let v: CustomShape = serde_json::from_value(json!({
+            "shape": "spiral", "center": serde_json::to_value(Point::new(10.0, 20.0)).unwrap_or_default(),
+            "radius": 30.0, "turns": 3.0, "divergence": 1.0, "inner_radius": 0.0, "clockwise": true,
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(v, CustomShape::Spiral { xf, .. } if xf == Affine::IDENTITY), "{v:?}");
+        assert!(!serde_json::to_string(&v).unwrap_or_default().contains("xf"), "the identity is not written");
+    }
+
     /// The longest corner values a 1000-point star can hold still fit in the stored entry.
     #[test]
     fn the_longest_star_entry_fits_the_read_limit() {
@@ -1023,7 +1492,7 @@ mod tests {
         *radius = -f64::MAX;
         *radii = vec![-1.2345678901234567e-300; 2000];
         *kinds = vec![CornerKind::InvertedRound; 2000];
-        let len = serde_json::to_string(&star).map(|s| s.len()).unwrap_or(usize::MAX);
+        let len = serde_json::to_string(&Stored { shape: star, snapped: true }).map(|s| s.len()).unwrap_or(usize::MAX);
         assert!(len <= MAX_STORED, "{len}");
     }
 }

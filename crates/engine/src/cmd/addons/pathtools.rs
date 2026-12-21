@@ -32,9 +32,10 @@ use craft_geom::{PathData, Point, SubPath};
 use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind, Selection};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
-use super::super::draw2::{replace_with_pieces, usize_opt};
-use super::super::pathops::Beside;
+use super::super::draw2::{pieces_in_place, replace_with_pieces, usize_opt};
+use super::super::pathops::{Beside, as_one_key};
 use super::super::{
     CommandSpec, bad, checked_id, checked_ids_or_selection, cmd, finite_numbers, has_doc, has_selection, number_or, switch_or, text_param,
 };
@@ -178,7 +179,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide into Dashes",
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
-            "{dash?: pt 0.01..1000000 (10), gap?: pt 0..1000000 (0: the pieces touch), fit?: bool (false: exact lengths, the last piece of each run what is left; true: fit to corners and ends, every run between corners and ends holding whole dashes, all stretched or squeezed alike so it starts and ends on a dash), removeGaps?: bool (true: the gaps are left empty; false: they stay as pieces too)} cut the selected paths into separate open paths along the curve, each dash long with gap between them and keeping the path's appearance, as one undo step. Only the direct-selected segments (or those between two direct-selected anchors) are divided when there are any, the dash pattern running on across segments that follow one another; the rest of such a path stays, as pieces of its own. The pieces are selected; at most 100000 → {ids, dashes}",
+            "{dash?: pt 0.01..1000000 (10), gap?: pt 0..1000000 (0: the pieces touch), fit?: bool (false: exact lengths, the last piece of each run what is left; true: fit to corners and ends, every run between corners and ends holding whole dashes, all stretched or squeezed alike so it starts and ends on a dash), removeGaps?: bool (true: the gaps are left empty; false: they stay as pieces too)} cut the selected paths into separate open paths along the curve, each dash long with gap between them and keeping the path's appearance, as one undo step. Only the direct-selected segments (or those between two direct-selected anchors) are divided when there are any, the dash pattern running on across segments that follow one another; the rest of such a path stays, as pieces of its own. A key of a blend stays one path, with the pieces as its subpaths. The pieces are selected; at most 100000 → {ids, dashes}",
             has_selection,
             divide_dashes
         ),
@@ -187,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Dashes into Paths",
             ["Object", "Plug-ins", "Path Precision Tools"],
             None,
-            "{ids?: [id…] (default: the selection)} turn the dashed stroke of each path and compound path under the objects into separate open paths, one per dash, laid out as the stroke draws them (its dash pattern, offset and Align Dashes to Corners and Path Ends), each keeping the path's appearance with the dashes off, so the gaps are real gaps: a dash running all the way round a closed path stays closed, and with a round or projecting cap a dash of no length (a dot) becomes a path on its point. The top stroke's dashes are the ones expanded; its arrowheads go, and the path's fills stay on it, below its dashes. Paths without a dashed stroke stay as they are. One undo step; the dashes are selected; at most 100000 → {ids, dashes}",
+            "{ids?: [id…] (default: the selection)} turn the dashed stroke of each path and compound path under the objects into separate open paths, one per dash, laid out as the stroke draws them (its dash pattern, offset and Align Dashes to Corners and Path Ends), each keeping the path's appearance with the dashes off, so the gaps are real gaps: a dash running all the way round a closed path stays closed, and with a round or projecting cap a dash of no length (a dot) becomes a path on its point. The top stroke's dashes are the ones expanded; its arrowheads go, and the path's fills stay on it, below its dashes. A key of a blend stays one object: a path with the dashes as its subpaths, or a group of the fill and the dashes. Paths without a dashed stroke stay as they are. One undo step; the dashes are selected; at most 100000 → {ids, dashes (how many)}",
             has_selection,
             expand_dashes
         ),
@@ -249,7 +250,9 @@ fn paths_under(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 
 /// Put `np` in path `id`'s place; its live shape goes (its anchors are edited).
 fn set_path(d: &mut Document, id: NodeId, np: PathData) {
-    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+    let Some(n) = d.node_mut(id) else { return };
+    CustomShape::anchors_edited(n);
+    if let NodeKind::Path { path, live, .. } = &mut n.kind {
         *path = np;
         *live = None;
     }
@@ -1069,7 +1072,9 @@ fn given(p: &Value, key: &str, range: Option<(f64, f64)>, cmd: &str) -> Result<O
 fn set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.setAnchor";
     const LIMIT: Option<(f64, f64)> = Some((-1e7, 1e7));
-    let (x, y) = (given(p, "x", LIMIT, C)?, given(p, "y", LIMIT, C)?);
+    // A position goes as far out as an infinite canvas allows.
+    let reach = crate::coord_limit().max(1e7);
+    let (x, y) = (given(p, "x", Some((-reach, reach)), C)?, given(p, "y", Some((-reach, reach)), C)?);
     let lengths = [given(p, "inLength", Some((0.0, 1e7)), C)?, given(p, "outLength", Some((0.0, 1e7)), C)?];
     let angles = [given(p, "inAngle", LIMIT, C)?, given(p, "outAngle", LIMIT, C)?];
     if [x, y].iter().chain(&lengths).chain(&angles).all(Option::is_none) {
@@ -1311,9 +1316,11 @@ fn crossings(s: &mut Session, p: &Value) -> Result<Value> {
                 pieces.extend(sp.cut_at(m));
                 from.resize(pieces.len(), si);
             }
-            // A path of one subpath becomes a path per piece; a compound shape's pieces stay its subpaths.
+            // A path of one subpath becomes a path per piece; the pieces of a compound shape, and of
+            // a key of a blend, stay its subpaths.
             let one = subs.len() == 1;
-            let pieces: Vec<PathData> = if one { pieces.into_iter().map(PathData::single).collect() } else { vec![PathData::new(pieces)] };
+            let pieces: Vec<PathData> =
+                if one { pieces_in_place(d, id, pieces.into_iter().map(PathData::single).collect()) } else { vec![PathData::new(pieces)] };
             let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
             sel.select_path_whole(id);
             if one {
@@ -1457,6 +1464,7 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
     if changed.is_empty() {
         return Err(bad(C, "select paths with dashed strokes to expand"));
     }
+    let dashes: usize = changed.iter().map(|(_, pieces)| pieces.len()).sum();
     let ids = s.edit("Expand Dashes into Paths", |d, sel| {
         let mut all = vec![];
         let mut beside = Beside::replacing(d, &changed.iter().map(|(id, _)| *id).collect::<Vec<_>>());
@@ -1483,13 +1491,20 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
                 fill.appearance = look.into();
                 parts.push(fill);
             }
+            let mut dash_ids = vec![];
             for sp in pieces {
                 let mut piece = d.reid(&dash);
                 if let NodeKind::Path { path, .. } = &mut piece.kind {
                     *path = PathData::single(sp);
                 }
-                all.push(piece.id);
+                dash_ids.push(piece.id);
                 parts.push(piece);
+            }
+            let parts = as_one_key(d, id, parts);
+            // The dashes of a key of a blend can be one path, with the key's id.
+            match &parts[..] {
+                [one] if one.id == id => all.push(id),
+                _ => all.extend(dash_ids),
             }
             beside.put(d, id, parts)?;
         }
@@ -1499,5 +1514,5 @@ fn expand_dashes(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(before.into_iter().filter(|id| d.node(*id).is_some()).chain(all.iter().copied()));
         Ok(all)
     })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dashes": ids.len() }))
+    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dashes": dashes }))
 }

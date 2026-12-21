@@ -202,8 +202,33 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     prepare_printed_document(doc, set).0
 }
 
-/// The printed document and whether a placement limit left separation art live.
-fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, bool) {
+/// [`printed_document`], with warnings about what its art lost, which a job that prints the copy
+/// cannot find in it.
+pub fn printed_document_noting<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, Vec<String>) {
+    let (printed, losses) = prepare_printed_document(doc, set);
+    (printed, losses.warnings())
+}
+
+/// What preparing separation art could not print as it draws.
+#[derive(Clone, Copy, Default)]
+struct SeparationLosses {
+    /// A placement limit left art live ([`SEPARATION_PLACEMENT_WARNING`]).
+    placement_limited: bool,
+    /// Placement expanded a distorted Repeater that baking left live, so the PDF writer no longer
+    /// sees it ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
+    undistorted: bool,
+}
+
+impl SeparationLosses {
+    fn warnings(self) -> Vec<String> {
+        let placement = self.placement_limited.then_some(SEPARATION_PLACEMENT_WARNING);
+        let distortion = self.undistorted.then_some(vectorcraft_effects::REPEATER_UNDISTORTED);
+        placement.into_iter().chain(distortion).map(str::to_owned).collect()
+    }
+}
+
+/// The printed document and what its separation art lost.
+fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>, SeparationLosses) {
     // The layers that do not print are left out first, so the art placed for symbols is only
     // the art that prints; the layers kept are shown.
     let mut kept = doc.clone();
@@ -212,8 +237,8 @@ fn prepare_printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
     let mut d = vectorcraft_effects::bake_document_placing_symbols(&kept, true, layers).unwrap_or(kept);
     composite_overprints(&mut d, set);
-    let placement_limited = separation_overprint_black(&mut d, set);
-    (Cow::Owned(d), placement_limited)
+    let losses = separation_overprint_black(&mut d, set);
+    (Cow::Owned(d), losses)
 }
 
 /// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
@@ -232,13 +257,13 @@ pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Documen
 /// knocking out ([`OverprintBlack::default`]). Art that overprints already keeps doing so. A
 /// generated Repeat copy or symbol instance that repaints its art is judged by the paints it prints with
 /// ([`place_repainted_instances`]).
-fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
+fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> SeparationLosses {
     if set.output.mode != OutputMode::Separations {
-        return false;
+        return SeparationLosses::default();
     }
-    let placement_limited = place_repainted_instances(doc, set.output.overprint_black);
+    let losses = place_repainted_instances(doc, set.output.overprint_black);
     if !set.output.overprint_black {
-        return placement_limited;
+        return losses;
     }
     let mut spots = doc.spot_names();
     spots.push(vectorcraft_color::swatch::REGISTRATION.to_string());
@@ -247,7 +272,7 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
     for n in doc.layers.iter_mut().chain(symbols).chain(doc.patterns.iter_mut().flat_map(|p| p.art.iter_mut())) {
         op.apply_deep(n, &spots);
     }
-    placement_limited
+    losses
 }
 
 /// Replace each symbol instance in `doc`'s layers and patterns whose own fill or stroke changes
@@ -260,23 +285,30 @@ fn separation_overprint_black(doc: &mut Document, set: &PrintSettings) -> bool {
 /// Once the layers and patterns, with the art placed for symbols already, hold
 /// [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects, the remaining instances stay as they are, and so
 /// do instances whose art would draw deeper than [`vectorcraft_doc::depth::MAX_DRAWN_DEPTH`].
-/// Returns whether a limit prevented placement.
-fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> bool {
+/// Returns whether a limit prevented placement and whether placement lost a Repeater's distortion.
+fn place_repainted_instances(doc: &mut Document, overprint_black: bool) -> SeparationLosses {
     place_repainted_instances_bounded(doc, overprint_black, vectorcraft_doc::MAX_SYMBOL_NODES as usize)
 }
 
-fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> bool {
+fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, limit: usize) -> SeparationLosses {
     let holders = repainting_symbols(doc, overprint_black);
     let patterns = || doc.patterns.iter().flat_map(|p| p.art.iter());
     if holders.is_empty()
         && !doc.layers.iter().any(|n| holds_repaint(doc, n, &holders, overprint_black))
         && !patterns().any(|n| holds_repaint_in(doc, n, &holders, overprint_black, true, false))
     {
-        return false;
+        return SeparationLosses::default();
     }
     let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
-    let mut placing =
-        Placing { holders, overprint_black, heights: PlacementDepth::of(doc), budget: limit as i128 - held, generation_left: limit, limited: false };
+    let mut placing = Placing {
+        holders,
+        overprint_black,
+        heights: PlacementDepth::of(doc),
+        budget: limit as i128 - held,
+        generation_left: limit,
+        limited: false,
+        undistorted: false,
+    };
     let mut counted_patterns = PatternCharges::default();
     let mut refused_definitions = HashSet::new();
     // Placement can expose new instances, patterns or inline graphics. Revisit the drawing
@@ -318,7 +350,8 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
             break;
         }
     }
-    placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root))
+    let placement_limited = placing.limited || placing.heights.definition_roots().iter().any(|root| refused_definitions.contains(root));
+    SeparationLosses { placement_limited, undistorted: placing.undistorted }
 }
 
 /// Does symbol instance `n` repaint its symbol's art: with its own fill or stroke changes, or with
@@ -394,6 +427,9 @@ struct Placing {
     generation_left: usize,
     /// Whether a limit left any required art live.
     limited: bool,
+    /// Whether an arrangement was expanded with a distorted Repeater that baking left live
+    /// ([`vectorcraft_effects::REPEATER_UNDISTORTED`]).
+    undistorted: bool,
 }
 
 #[derive(Default)]
@@ -641,6 +677,7 @@ impl Placing {
         let left = self.budget - used as i128;
         self.check_limit((left >= 0).then_some(()))?;
         self.check_limit((level.is_none_or(|at| self.heights.deepest(doc, &g, at) <= vectorcraft_doc::depth::MAX_DRAWN_DEPTH)).then_some(()))?;
+        self.undistorted |= vectorcraft_effects::holds_distorted_repeater(doc, n, Default::default());
         g.appearance.effects = n.appearance.effects.clone();
         g.extras_mut().attrs = n.extras().attrs.clone();
         self.budget = left;
@@ -780,15 +817,12 @@ pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
-        let (doc, placement_limited) = prepare_printed_document(doc, set);
-        Self::from_printed_document(doc, placement_limited, set, postscript)
+        let (doc, losses) = prepare_printed_document(doc, set);
+        Self::from_printed_document(doc, losses, set, postscript)
     }
 
-    fn from_printed_document(doc: Cow<'a, Document>, placement_limited: bool, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
-        let (mut warnings, mut setting_notes) = (vec![], vec![]);
-        if placement_limited {
-            warnings.push(SEPARATION_PLACEMENT_WARNING.into());
-        }
+    fn from_printed_document(doc: Cow<'a, Document>, losses: SeparationLosses, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
+        let (mut warnings, mut setting_notes) = (losses.warnings(), vec![]);
         let separations = set.output.mode == OutputMode::Separations;
         if postscript && !separations && !set.color.profile.trim().is_empty() {
             setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".into());
@@ -929,8 +963,8 @@ impl PreviewMarkJob {
             return Ok(None);
         }
         settings.check()?;
-        let (prepared, placement_limited) = prepare_printed_document(doc, settings);
-        let job = Job::from_printed_document(Cow::Owned(prepared.into_owned()), placement_limited, settings, false)?;
+        let (prepared, losses) = prepare_printed_document(doc, settings);
+        let job = Job::from_printed_document(Cow::Owned(prepared.into_owned()), losses, settings, false)?;
         Ok(Some(Self { job, settings: settings.clone() }))
     }
 
@@ -1246,7 +1280,7 @@ mod repeater_review_tests {
             let user_id = user.id;
             doc.insert(doc.default_layer(), usize::MAX, user).unwrap();
 
-            assert!(!place_repainted_instances(&mut doc, false));
+            assert!(!place_repainted_instances(&mut doc, false).placement_limited);
             if use_as == "instance" {
                 let placed = doc.node(user_id).unwrap();
                 let art = &placed.children().expect("printed symbol art")[0];
@@ -1284,13 +1318,14 @@ mod repeater_review_tests {
         let id = printed.id;
         doc.insert(doc.default_layer(), usize::MAX, printed).unwrap();
 
-        assert!(!place_repainted_instances_bounded(&mut doc, false, 2), "unused definitions cannot trigger a placement limit");
+        assert!(!place_repainted_instances_bounded(&mut doc, false, 2).placement_limited, "unused definitions cannot trigger a placement limit");
         assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile));
         assert!(Arc::ptr_eq(&doc.symbols[0].art, &inline_art), "the unused pattern's inline reference cannot require placement");
 
         doc.node_mut(id).unwrap().appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Label"));
-        assert!(place_repainted_instances_bounded(&mut doc, false, 2), "the printed inline art cannot fit the same placement limit");
-        assert!(!place_repainted_instances(&mut doc, false));
+        let losses = place_repainted_instances_bounded(&mut doc, false, 2);
+        assert!(losses.placement_limited, "the printed inline art cannot fit the same placement limit");
+        assert!(!place_repainted_instances(&mut doc, false).placement_limited);
         assert!(matches!(doc.symbols[0].art.kind, NodeKind::Group { .. }), "the printed pattern's inline art must be placed");
         assert!(Arc::ptr_eq(&doc.patterns[0].art[0], &unused_tile), "an unrelated pattern stays live");
     }
@@ -1400,7 +1435,7 @@ mod repeater_review_tests {
 
         let expanded = vectorcraft_effects::expanded_live_group_bounded(Some(&doc), &repeat, 1000).unwrap().0;
         assert!(PlacementDepth::of(&doc).deepest(&doc, &expanded, 1) > MAX_DRAWN_DEPTH, "the fourth inline branch is too deep in isolation");
-        assert!(!place_repainted_instances(&mut doc, true), "the printed layer already used one inline expansion");
+        assert!(!place_repainted_instances(&mut doc, true).placement_limited, "the printed layer already used one inline expansion");
         assert!(matches!(doc.symbols[index].art.kind, NodeKind::Group { .. }), "the Repeater was placed for separations");
     }
 
@@ -1443,6 +1478,7 @@ mod repeater_review_tests {
                 budget: 1000,
                 generation_left: usize::MAX,
                 limited: false,
+                undistorted: false,
             };
             depth::SUMMARIES.with(|count| count.set(0));
             let roots = placing.heights.definition_roots().to_vec();
@@ -1489,6 +1525,7 @@ mod repeater_review_tests {
             budget: cost as i128,
             generation_left: cost,
             limited: false,
+            undistorted: false,
         };
         assert!(!placing.definitions(&mut doc, &[DefinitionRoot::Pattern(0, 0)]));
         assert_eq!(placing.budget, cost as i128, "discarded art does not take retained capacity");
@@ -1570,8 +1607,15 @@ mod repeater_review_tests {
         let heights = PlacementDepth::of(&doc);
         let old_depth = heights.deepest(&doc, &doc.layers[0], 1);
         assert_eq!(old_depth, MAX_DRAWN_DEPTH + usize::from(!fits));
-        let mut placing =
-            Placing { holders: HashSet::new(), overprint_black: true, heights, budget: 1000, generation_left: usize::MAX, limited: false };
+        let mut placing = Placing {
+            holders: HashSet::new(),
+            overprint_black: true,
+            heights,
+            budget: 1000,
+            generation_left: usize::MAX,
+            limited: false,
+            undistorted: false,
+        };
         let place = |placing: &mut Placing, doc: &mut Document| placing.definitions(doc, &test_definition_roots(doc, inline));
         if independent {
             use vectorcraft_color::{Color, Paint};
@@ -1654,6 +1698,7 @@ mod repeater_review_tests {
             budget: 0,
             generation_left: usize::MAX,
             limited: false,
+            undistorted: false,
         };
         assert!(placing.subtree(&doc, &n, Some(1)).is_none());
         assert!(placing.limited, "a sampled Repeater left live must flag the placement limit");
@@ -1697,6 +1742,7 @@ mod repeater_review_tests {
                 budget,
                 generation_left: usize::MAX,
                 limited: false,
+                undistorted: false,
             };
             assert!(placing.subtree(&doc, &outer, Some(1)).is_none());
             assert!(!placing.limited, "a hidden Repeat source cannot require placement");
@@ -1751,6 +1797,7 @@ mod repeater_review_tests {
             budget: i128::from(repeat_cost),
             generation_left: usize::MAX,
             limited: false,
+            undistorted: false,
         };
         let placed = placing.subtree(&doc, &group, Some(1)).unwrap();
         let children = placed.children().unwrap();
@@ -1803,9 +1850,9 @@ mod repeater_review_tests {
         assert!(source_count > held, "a failed first attempt would exhaust generation capacity");
         let limit = held + repeat_cost + source_count;
         let mut short = doc.clone();
-        assert!(place_repainted_instances_bounded(&mut short, true, limit - 1));
+        assert!(place_repainted_instances_bounded(&mut short, true, limit - 1).placement_limited);
         assert!(matches!(short.node(instance_id).unwrap().kind, NodeKind::SymbolInstance { .. }));
-        assert!(!place_repainted_instances_bounded(&mut doc, true, limit));
+        assert!(!place_repainted_instances_bounded(&mut doc, true, limit).placement_limited);
         assert!(matches!(doc.node(instance_id).unwrap().kind, NodeKind::Group { .. }));
         assert!(PlacementDepth::of(&doc).definition_roots().is_empty());
     }
@@ -1838,5 +1885,46 @@ mod repeater_review_tests {
         assert!(warned(&set), "separation preview warns when the arrangement cannot be placed");
         let opts = PrintOptions { settings: set, ..Default::default() };
         assert!(plan(&doc, &opts).unwrap().warnings.iter().any(|w| w == SEPARATION_PLACEMENT_WARNING));
+    }
+
+    /// Separations expand a Repeater with sampled colors before the PDF writer sees it, so the
+    /// print job itself says that it lost its distortion.
+    #[test]
+    fn separations_warn_of_a_sampled_distorted_repeater_that_stays_live() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::repeater::{BackdropMode, BoundaryDistortion};
+        use vectorcraft_doc::{Appearance, Effect, NodeId, RepeatKind, RepeatSpec};
+        use vectorcraft_effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+        let mut doc = Document::new(100.0, 100.0);
+        let square = |id, size| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(901, 10.0)], square(902, 50.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("grid") };
+        grid.distorted = true;
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let effects = vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20}), visible: true }];
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+        let repeater = Node::new(NodeId(900), NodeKind::Repeat(spec));
+        let warned = |doc: &Document, mode| {
+            let mut set = PrintSettings::default();
+            set.output.mode = mode;
+            let opts = PrintOptions { settings: set, ..Default::default() };
+            print(doc, &opts).unwrap().warnings.iter().filter(|w| *w == REPEATER_UNDISTORTED).count()
+        };
+        let mut tiled = doc.clone();
+        let layer = doc.default_layer().unwrap();
+        doc.insert(Some(layer), usize::MAX, repeater.clone()).unwrap();
+        for mode in [OutputMode::Composite, OutputMode::Separations] {
+            assert_eq!(warned(&doc, mode), 0, "{mode:?}: the Repeater fits in the allowance");
+            assert_eq!(with_repeater_allowance(0, || warned(&doc, mode)), 1, "{mode:?}: the Repeater prints undistorted");
+        }
+        // In the art of a pattern that prints, and not in one that no object uses.
+        tiled.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(repeater)]));
+        let mut shape = Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default_art());
+        let layer = tiled.default_layer().unwrap();
+        tiled.insert(Some(layer), usize::MAX, shape.clone()).unwrap();
+        assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 0, "an unused pattern prints nothing");
+        shape.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        *tiled.node_mut(NodeId(910)).unwrap() = shape;
+        assert_eq!(with_repeater_allowance(0, || warned(&tiled, OutputMode::Separations)), 1, "the pattern's Repeater prints undistorted");
     }
 }
