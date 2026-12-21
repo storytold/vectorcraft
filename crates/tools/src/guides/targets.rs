@@ -1385,7 +1385,7 @@ impl Targets {
         if !self.tangent || !finite || r < 0.0 || tol <= 0.0 {
             return None;
         }
-        if self.nearest_point(p, tol).is_some() || self.crossing(p, tol).is_some() {
+        if self.has_point_near(p, tol) || self.crossing(p, tol).is_some() {
             return None;
         }
         // The corner snapped onto a point or a crossing: it lies on one, not merely near.
@@ -1469,15 +1469,19 @@ impl Targets {
     /// The anchor or centre nearest `p`, within `tol`.
     /// Is a target point (an anchor, a centre) within `tol` of `p`?
     pub(crate) fn has_point_near(&self, p: Point, tol: f64) -> bool {
-        self.nearest_point(p, tol).is_some()
+        within(&self.points, |q| q.0.x, p.x, tol).iter().any(|(q, _)| q.distance(p) <= tol)
     }
 
     pub(super) fn nearest_point(&self, p: Point, tol: f64) -> Option<(Point, Kind)> {
         within(&self.points, |q| q.0.x, p.x, tol)
             .iter()
             .copied()
-            .filter(|(q, _)| q.distance(p) <= tol)
-            .min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)))
+            .filter_map(|hit| {
+                let distance = hit.0.distance(p);
+                (distance <= tol).then_some((hit, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(hit, _)| hit)
     }
 
     /// Slide `q`, on the line through `at` along `dir` (beyond `at` only, for a `ray`), to where
@@ -1679,7 +1683,7 @@ impl Targets {
     /// bleed edge beyond it): onto an anchor or centre near the point itself, otherwise into line
     /// with targets, each axis on whichever of them comes nearest.
     pub fn snap_point_with(&self, p: Point, offsets: &[Vec2], tol: f64) -> (Point, Vec<Overlay>) {
-        if self.nearest_point(p, tol).is_some() {
+        if self.has_point_near(p, tol) {
             return self.snap_point(p, tol);
         }
         let rects: Vec<Rect> = std::iter::once(Vec2::ZERO).chain(offsets.iter().copied()).map(|o| Rect::from_points(p + o, p + o)).collect();
