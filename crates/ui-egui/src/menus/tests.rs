@@ -90,7 +90,7 @@ fn view_snapping_submenu_keeps_top_level_commands_and_shortcuts() {
         ("Snap to Glyph", "view.snapToGlyph"),
         ("Pixel Snapping Options…", "view.snapToPixel.options"),
     ];
-    assert_eq!(items.len(), 7);
+    assert_eq!(items.len(), 8);
     assert_eq!(separators(items), [5]);
     let commands: Vec<_> = command_rows(items).into_iter().map(|(label, id, _)| (label, id)).collect();
     assert_eq!(commands, expected);
