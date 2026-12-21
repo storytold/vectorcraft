@@ -844,11 +844,11 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     let want = drawn_on_plane(&s, text);
     let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
     let resources = Clipboard { nodes: vec![], ..clip.clone() };
-    let mut w = super::write::Writer::new(&resources);
+    let mut w = super::write::Writer::new(&resources, usize::MAX);
     let mut lost = vec![];
     let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
     assert!(lost.is_empty(), "{lost:?}");
-    let mut payload = w.payload();
+    let mut payload = w.payload().unwrap();
     payload.nodes = vec![node];
     let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
@@ -1092,4 +1092,21 @@ fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
     assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:"), None);
+}
+
+#[test]
+fn offer_budget_counts_identical_stored_images_once() {
+    let png = fixtures::PNG_2X2;
+    let blob = ImageBlob::png(png.to_vec());
+    let key = "small-png".to_owned();
+    let image = ImageObject { key: key.clone(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image.clone()))), Node::new(NodeId(2), NodeKind::Image(Box::new(image)))],
+        images: [(key, blob)].into_iter().collect(),
+        ..Clipboard::default()
+    };
+    let payload = super::to_objects_with_limit(&clip, png.len()).expect("stored image fits once");
+    assert_eq!(payload.assets.len(), 1);
+    assert_eq!(payload.nodes.len(), 2);
+    assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }

@@ -60,7 +60,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
     let mut parts = vec![
         CopyPart::later(VECTORCRAFT_CLIP.mime, move || Some(private.to_private())),
-        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle()),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(CLIPBOARD_LIMITS.app_bytes)),
     ];
     let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.

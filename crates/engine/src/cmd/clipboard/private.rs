@@ -148,12 +148,16 @@ impl Clipboard {
 #[cfg(feature = "craft-objects")]
 impl Clipboard {
     /// The clipboard as the Craft apps' objects ([`OBJECTS`]): a craft-objects bundle of
-    /// [`objects::to_objects`]. `None` when it can't be encoded, or when a paste would refuse it
+    /// [`objects::to_objects_with_limit`]. `None` when it can't be encoded, or when a paste would refuse it
     /// under the clipboard's limits ([`craft_objects::Limits::DEFAULT`], which the paste decodes under).
     pub fn to_objects_bundle(&self) -> Option<Vec<u8>> {
-        craft_objects::bundle::encode(&objects::to_objects(self), &craft_objects::Limits::DEFAULT)
-            .inspect_err(|e| log::warn!("clipboard craft-objects: {e}"))
-            .ok()
+        self.to_objects_bundle_bounded(usize::MAX)
+    }
+
+    /// Leaves out the bundle when its stored image members already exceed the offer limit.
+    pub fn to_objects_bundle_bounded(&self, offer_limit: usize) -> Option<Vec<u8>> {
+        let payload = objects::to_objects_with_limit(self, offer_limit)?;
+        craft_objects::bundle::encode(&payload, &craft_objects::Limits::DEFAULT).inspect_err(|e| log::warn!("clipboard craft-objects: {e}")).ok()
     }
 
     /// The clipboard a copy of type `mime` (one of [`COPIES`](super::COPIES)) holds, and what the
