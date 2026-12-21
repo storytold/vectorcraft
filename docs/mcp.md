@@ -2689,6 +2689,7 @@ angles and pie widgets work, or a plain path. Left out, 4 anchors are live and a
 `keepEllipseAnchorsLive` preference (off by default: a plain path); a saved step with another count and no `live` draws
 a plain path. A pie of a live ellipse with another count than 4 has that many anchors on its arc, evenly spaced from its
 start angle to its end, besides the one at the center; an arc too wide for the curves of 2 or 3 anchors has one more.
+On a whole live ellipse with 2 or 3 anchors, the pie widgets sit just outside its drawn curve.
 The Ellipse dialog (a click with the Ellipse tool) has an Anchors field that sends `anchors`, as the nearest whole
 number from 2 to 1000 (an empty field, or text that is not a number, sends 4). The count confirmed last is kept as the
 Ellipse tool's `anchors` option (`tool.setOption`): the next Ellipse dialog opens on it, and a drag with the Ellipse
