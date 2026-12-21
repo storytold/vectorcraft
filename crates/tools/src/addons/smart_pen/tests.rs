@@ -35,6 +35,7 @@ fn smart_pen_labels_a_visible_direction_handle() {
     };
     t.pointer(&c, &ev(PointerKind::Move, 181.0, 131.0, NO));
     assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { zoom: 2.0, ..c }));
     assert!(!label(&t, &ToolContext { smart_guides: false, ..cx(&d, &s, &p) }));
     assert!(!label(&t, &ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) }));
     assert!(!label(&t, &ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }));
