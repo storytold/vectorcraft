@@ -226,7 +226,9 @@ fn artwork_from_a_neighbouring_artboard_in_the_bleed_warns() {
     let warn = |warnings: &[String]| warnings.iter().any(|w| w == super::pdf::NEIGHBOURING_BLEED);
     let (_, warnings) = pdf(&mut s, json!({"bleed":{"useDocument":true}}));
     assert!(warn(&warnings), "{warnings:?}");
-    let (_, warnings) = pdf(&mut s, json!({"artboard":2,"bleed":{"useDocument":true}}));
+    let (_, warnings) = pdf(&mut s, json!({"artboard":0,"bleed":{"useDocument":true}}));
+    assert!(warn(&warnings), "{warnings:?}");
+    let (_, warnings) = pdf(&mut s, json!({"artboard":1,"bleed":{"useDocument":true}}));
     assert!(!warn(&warnings), "{warnings:?}");
     let (_, warnings) = pdf(&mut s, json!({"bleed":{"top":0,"bottom":0,"left":0,"right":0}}));
     assert!(!warn(&warnings), "{warnings:?}");
