@@ -18,7 +18,7 @@ use std::time::SystemTime;
 
 use craft::behavior::{EditEvent, EditPolicy, Preview};
 use craft::font_manager::picker::{
-    FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPickerStore, FontPreviewSize, FontScript,
+    FamilySet, FilterLayout, FontFilters, FontPicker, FontPickerSettings, FontPickerStore, FontPreviewSize, FontScript, SampleText,
 };
 use craft::ui::contract::{Bind, Entry, Show as _};
 use craft::ui::fonts::{FaceBytes, FaceState};
@@ -96,6 +96,7 @@ pub(crate) fn picker_settings(app: &VectorcraftApp) -> FontPickerSettings {
     settings.preview = preview;
     settings.names_in_english = prefs.font_names_in_english;
     settings.samples_on_white = prefs.font_samples_on_white;
+    settings.sample_text = app.ui.font_sample_text.clone();
     settings
 }
 
@@ -105,6 +106,9 @@ pub(crate) fn picker_settings(app: &VectorcraftApp) -> FontPickerSettings {
 pub(crate) fn store_picker_settings(app: &mut VectorcraftApp, before: &FontPickerSettings, after: FontPickerSettings) {
     if after.favorites != before.favorites {
         app.ui.favorite_fonts = after.favorites;
+    }
+    if after.sample_text != before.sample_text {
+        app.ui.font_sample_text = after.sample_text;
     }
     if after.preview != before.preview
         && let Some((key, _)) = PREVIEW_SIZES.iter().find(|(_, size)| *size == after.preview)
@@ -241,14 +245,27 @@ fn show_picker(
     let out = {
         let PickerHold { settings, filters, document, recently_added } = &mut hold;
         let sets = family_sets(document.as_deref(), recently_added);
-        let mut picker = family_picker(label, Bind::given(family.to_owned()), Bind::bound(settings), Bind::bound(filters), &sets);
-        if let Some(text) = sample {
-            picker = picker.preview_text(text);
-        }
-        picker.show(ui)
+        let samples = sample_texts(sample);
+        family_picker(label, Bind::given(family.to_owned()), Bind::bound(settings), Bind::bound(filters), &sets)
+            .filter_layout(FilterLayout::Chips)
+            .sample_texts(&samples)
+            .show(ui)
     };
     hold.store(app, &before);
     out
+}
+
+/// Sample text choices for the standalone family dropdown, with the selected text first when available.
+fn sample_texts(selected: Option<&str>) -> Vec<SampleText<'_>> {
+    selected
+        .map(|text| SampleText::new("selected", tl!("Selected Text"), text))
+        .into_iter()
+        .chain([
+            SampleText::new("sample", tl!("Sample"), FALLBACK_SAMPLE),
+            SampleText::new("alphabet", tl!("Alphabet"), "Aa Bb Cc Dd Ee Ff"),
+            SampleText::new("numbers", tl!("Numbers"), "0123456789"),
+        ])
+        .collect()
 }
 
 /// The font family picker and the font style select of the selected text (Character and Properties
