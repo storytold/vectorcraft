@@ -2020,10 +2020,12 @@ pub fn outer_effects(n: &Node) -> &[Effect] {
     }
 }
 
-/// A group with `n`'s id holding `n` without its transparency, opacity mask and effects: the one
-/// piece that `n`'s own geometry effects reshape.
+/// A group with `n`'s id holding `n` without its lock, transparency, opacity mask and effects: the
+/// one piece that `n`'s own geometry effects reshape. The art made of it takes `n`'s lock
+/// ([`dressed`]), so its copies are unlocked.
 fn one_piece(n: &Node) -> Node {
     let mut one = n.clone();
+    one.locked = false;
     one.opacity = 1.0;
     one.blend = Default::default();
     one.isolate = false;

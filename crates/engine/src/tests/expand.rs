@@ -2147,6 +2147,30 @@ fn outlining_empty_clipping_type_keeps_the_art_hidden() {
     }
 }
 
+/// Locked clipping type without glyphs or frame paint stays locked as the empty clipping path that
+/// takes its place.
+#[test]
+fn outlining_locked_empty_clipping_type_keeps_it_locked() {
+    for command in ["object.expand", "type.createOutlines"] {
+        let mut s = session();
+        let art = backdrop(&mut s);
+        let t = type_at(&mut s, 120.0, " ");
+        let g = clip(&mut s, t, art);
+        s.edit("Lock the type", |d, _| {
+            d.node_mut(t).unwrap().locked = true;
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "select.set", json!({"ids": [g.0]}));
+        run(&mut s, command, if command == "object.expand" { json!({"fill": false, "stroke": false}) } else { json!({}) });
+        let inner = first_clip(&node(&s, g)).unwrap();
+        let path = &inner.children().unwrap()[0];
+        assert!(path.path_data().is_some_and(|p| p.is_empty()), "{command}: {}", path.kind_label());
+        assert!(path.locked, "{command}");
+        assert!(!node(&s, art).locked, "{command}");
+    }
+}
+
 /// The outlines of clipping type with a fill and a stroke go on painting them: the fill under the
 /// clipped art, the stroke over it.
 #[test]
