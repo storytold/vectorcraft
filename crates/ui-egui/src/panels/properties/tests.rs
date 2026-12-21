@@ -11,6 +11,26 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();

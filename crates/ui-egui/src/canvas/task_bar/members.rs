@@ -231,7 +231,8 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                 p.picked.send(Picked::Run(cmd, params.clone(), false));
             }
         } else {
-            let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui);
+            let enabled = *cmd != "path.join" || crate::menus::enabled(app, cmd);
+            let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).enabled(enabled).show(ui);
             if button.clicked() {
                 p.picked.send(Picked::Run(cmd, params.clone(), button.mods.alt));
             }
