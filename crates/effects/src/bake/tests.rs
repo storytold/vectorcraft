@@ -1994,3 +1994,33 @@ fn fresh_ids_renumber_only_listed_mask_art() {
     assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
     assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
 }
+
+/// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
+#[test]
+fn fresh_ids_keep_grouped_clipping_paint_excluded() {
+    use vectorcraft_doc::ClipPaintBounds;
+
+    let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+    let clip = path(710, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let paint = path(711, Rect::new(-8.0, -8.0, 18.0, 18.0));
+    let group = Arc::new(Node::group(NodeId(712), vec![paint.clone()]));
+    let mut holder = Node::group(NodeId(713), vec![clip.clone(), group]);
+    holder.extras_mut().clip_paint_bounds = Some(Box::new(ClipPaintBounds { clip: clip.id, paint: vec![paint.id] }));
+    let mut document = doc_with(holder.clone());
+    let mut seen = HashSet::new();
+    holder.walk(&mut |node| {
+        seen.insert(node.id);
+    });
+    fresh_ids(&mut document, &mut holder, &mut seen);
+
+    let children = holder.children().unwrap();
+    let copied_clip = &children[0];
+    let copied_group = &children[1];
+    let copied_paint = &copied_group.children().unwrap()[0];
+    let bounds = holder.clip_paint_bounds().unwrap();
+    assert_eq!(bounds.clip, copied_clip.id);
+    assert_eq!(bounds.paint, vec![copied_paint.id]);
+    assert!(bounds.excludes_node(copied_group));
+    assert!(!bounds.excludes_node(copied_clip));
+    assert!(!bounds.excludes(paint.id));
+}
