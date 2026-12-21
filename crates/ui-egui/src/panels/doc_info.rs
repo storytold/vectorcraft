@@ -193,6 +193,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 Text::new(title).role(TypeRole::Heading).show(ui);
                 if rows.is_empty() {
                     Text::new(tl!("None").to_string()).shade(Shade::Muted).show(ui);
+                    return;
                 }
                 let id = s["id"].as_str().unwrap_or_default();
                 let named = named_rows(id, rows);
