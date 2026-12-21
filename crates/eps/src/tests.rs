@@ -840,6 +840,25 @@ fn a_gradient_of_one_spot_ink_is_a_separation_shading() {
 }
 
 #[test]
+fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    // #12933: 100% Harbor (cyan) to 100% Berry (magenta) in a PDF's DeviceN shading.
+    let shading = format!(
+        "<< /ShadingType 2 /Coords [0 0 100 0] /Extend [true true] /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >>",
+        first_extra(1)
+    );
+    let page = PdfPage { resources: format!("/Shading << /Sh0 {shading} >>"), ..PdfPage::new(100.0, 100.0, "/Sh0 sh") };
+    let tint = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+    let d = vectorcraft_pdf::import(&pdf_with(&[page], &[tint], None)).unwrap();
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Harbor) cvn (Berry) cvn ] /DeviceCMYK"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+#[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.
     let mut gold = spot_stop(0.0, "Gold Ink", GOLD, 1.0);

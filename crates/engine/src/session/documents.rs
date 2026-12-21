@@ -112,6 +112,7 @@ impl Session {
             press_lent: None,
             behind_armed: None,
             hover_lent: None,
+            borrowed_handle_hover: None,
             last_view: ViewInfo::default(),
             preview_memo: Default::default(),
             depth: 0,
