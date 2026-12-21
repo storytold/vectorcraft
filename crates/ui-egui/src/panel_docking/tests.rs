@@ -856,7 +856,7 @@ fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
 fn a_panel_that_opens_floating_leaves_the_docked_tabs_as_they_were() {
     let mut h = Harness::new();
     assert_eq!(front_of_group(&h.layout(), "properties").as_deref(), Some("properties"));
-    for panel in ["openType", "docInfo", "attributes", "imageTrace"] {
+    for panel in ["openType", "docInfo", "imageTrace"] {
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         h.frame(vec![]);
         let layout = h.layout();
@@ -2396,6 +2396,17 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
             assert!(showing(&h.app.ui, panel), "{icon}: a click on the {panel} tab shows it");
         }
     }
+}
+
+#[test]
+fn the_window_menu_opens_attributes_in_its_default_icon_group() {
+    let mut h = Harness::new();
+    h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    h.frames(2);
+    let layout = h.layout();
+    assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
+    assert!(floating_window(&layout, "attributes").is_none());
 }
 
 /// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
