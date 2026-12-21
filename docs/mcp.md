@@ -10786,7 +10786,11 @@ outside 0 to 1000 or a `shiftX` or `shiftY` outside -1000 to 1000, and change no
 selected Repeaters' options, boundary id, shape count and copy count. `object.repeater.tool` chooses the Repeater tool:
 with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
-without one). `object.repeat.release` gives the shapes and the boundary back. The effects of the Repeat itself go on a
+without one). `object.repeat.release` gives the shapes and the boundary back and selects them, or the group described
+below. With `selectShapesOnly: true` it selects only the shapes, inside that group too, and leaves the boundary
+unselected. Outside saved-step playback, the `repeaterReleaseSelectsShapes` preference sets the default for
+`selectShapesOnly`. The
+effects of the Repeat itself go on a
 group around them, with the Repeat's id; without effects, its opacity, blend mode, isolation, knockout and opacity mask
 go on a single released object that has none of its own, or else on a new group. A Repeat with none of these gives its
 objects back as they are, without a group. `object.repeat.expand` keeps the
@@ -14391,6 +14395,19 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   closes the dialog without a change and Cancel keeps a standalone make in the opening document and explains why in
   the status bar. After Undo or Redo, Preview stops and OK keeps the dialog open and asks to reopen it. Document edits
   made outside the dialog while Preview is on have their own undo steps and survive Cancel.
+- `repeaterReleaseSelectsShapes` (General › Repeat › Select Only the Shapes When Releasing a Repeater, off by default):
+  the default of the `selectShapesOnly` param of `object.repeat.release` (Object › Repeat › Release, and Release in the
+  Repeater panel). On, Release selects each released Repeater's shapes and leaves its boundary unselected, also when the
+  shapes and the boundary go into a group that keeps the Repeater's effects or transparency. A radial, grid or mirror
+  repeat released in the same step keeps the usual Release selection: its art, or the group around it. Off, Release
+  selects everything it gives back, the boundary included, or the group around it. Either way, the reply's `ids` list
+  the objects that replace the repeats (the released objects, or the group around them), whether or not they are
+  selected. `selectShapesOnly: true` or
+  `false` overrides the preference; outside saved-step playback, a value that is not true or false, null included, is
+  refused. The value used is recorded in the command's journal entry. A saved step without `selectShapesOnly`, or
+  with null, selects as `selectShapesOnly: false` does (everything it gives back, the boundary included, or the group
+  around it), as it did when it was recorded. A Release step that
+  `ui.action.insertMenuItem` inserts holds `selectShapesOnly` as the preference sets it at insertion.
 - `hideCornerWidgetAbove` (177° by default): corners wider than this show no Live Corners widget (a rectangle's right
   angles hide below 90°).
 - `transformPatternTiles` (off by default): the default of the transforms' `patterns` param (`object.transform`,
