@@ -11613,6 +11613,18 @@ sets `arrowStyle` to `filled` when it sets `arrowHead`. A custom arrowhead and a
 that have the stroke arrowhead but do not read `arrowHead` keep the saved arrows until they draw the dimension again,
 and then draw `arrowStyle`. Versions without the stroke arrowhead do not open the file.
 
+In a CMYK document a dimension's `lineColor`, `extensionColor` and `textColor` are drawn as CMYK colors. A newly set
+black is K only, and other newly set colors are converted through the active color settings. The dimension's recipe
+saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option, color}`). After `edit.colorSettings`
+or `edit.assignProfile`, a dimension keeps the CMYK values of every color that an edit leaves the same, as other CMYK
+art does: `dimension.update` with new `precision`, `offset` or `hideExtensions`, `dimension.applyToAll` with the same
+colors, moving the dimension and editing the art it measures. A color that `dimension.update` or `dimension.applyToAll`
+changes gets a new value by the same rules, also an extension color set while its lines are hidden. An explicit
+profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
+time it is drawn, using the active color settings to convert its colors on that redraw. Dimensions drawn in RGB in
+a CMYK document are drawn again in CMYK through the opened document's profiles when it opens. A dimension whose
+recipe cannot be drawn when the document opens keeps the art it has.
+
 ## Stroke bounds and clicks
 
 Visual bounds (Fit to Selected Art, Rasterize, exporting all art) and clicks on the canvas take

@@ -25,6 +25,7 @@ use vectorcraft_render::proof;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::EngineError;
+use super::dimension::cmyk_ink;
 use super::{CommandSpec, Result, Session, always, bad, cmd, color_value, has_doc, switch_or, targets, text_param};
 
 pub mod proof_file;
@@ -700,7 +701,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         .chain(d.graph_designs.iter_mut().map(|g| &mut g.art))
         .chain(patterns.flat_map(|p| &mut p.art))
     {
-        map_art_colors(Arc::make_mut(a), &mut count, &brush_colors);
+        map_art_colors(Arc::make_mut(a), &mut count, conv, &brush_colors);
     }
     // The reply counts the colors of the document's art only, not those of the graphic styles and brushes.
     let in_art = changed.get();
@@ -719,7 +720,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
     // it matches (a tint of a global swatch included), so the key still matches the converted art;
     // a key that matches no art color converts on its own.
     let in_styles = changed.get();
-    let mut keys = false;
+    let brush_metadata_changed = Cell::new(false);
     for b in &mut brushes {
         let old_key = match b.kind.colorization() {
             vectorcraft_brush::Colorization::HueShift { key } => Some(key),
@@ -727,7 +728,7 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         };
         let mut new_key = None;
         for art in b.art_mut() {
-            map_art_colors(
+            let inks_changed = map_art_colors(
                 art,
                 &mut |col: &Color, link: proof::Link| {
                     let n = count(col, link);
@@ -736,8 +737,12 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
                     }
                     n
                 },
+                conv,
                 &brush_colors,
             );
+            if inks_changed {
+                brush_metadata_changed.set(true);
+            }
         }
         let colorization = match &mut b.kind {
             vectorcraft_brush::BrushKind::Art(a) => Some(&mut a.colorization),
@@ -747,11 +752,13 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         };
         if let Some(vectorcraft_brush::Colorization::HueShift { key }) = colorization {
             let n = new_key.unwrap_or_else(|| conv(key));
-            keys |= n != *key;
+            if n != *key {
+                brush_metadata_changed.set(true);
+            }
             *key = n;
         }
     }
-    if keys || changed.get() > in_styles {
+    if brush_metadata_changed.get() || changed.get() > in_styles {
         vectorcraft_brush::store(d, &brushes);
     }
     // This pass gives tint swatches their converted swatch's color at their tint; the passes above already did the same for the art's tints.
@@ -1080,7 +1087,7 @@ pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_
     let bases = global_bases(src);
     let brush_colors = brush_art_colors(&original_brushes);
     for n in nodes {
-        map_art_colors(n, &mut |c: &Color, link: proof::Link| mode_color(c, link, &bases, &conv), &brush_colors);
+        map_art_colors(n, &mut |c, link| mode_color(c, link, &bases, &conv), &conv, &brush_colors);
     }
 }
 
@@ -1356,6 +1363,7 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
                     colors.push((*c, link.map(|(name, tint)| (name.to_owned(), tint))));
                     *c
                 },
+                &|c| *c,
                 &BrushColors::new(),
             );
         }
@@ -1364,32 +1372,55 @@ fn brush_art_colors(brushes: &[vectorcraft_brush::Brush]) -> BrushColors {
     by_name
 }
 
-/// [`proof::map_node_colors`] over `n`'s subtree, then [`map_more_colors`].
-fn map_art_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
+/// [`proof::map_node_colors`] over `n`'s subtree, then [`map_more_colors`]. Dimension recipes
+/// use `convert_ink` so their stored colors do not count as drawn colors or match brush keys.
+/// Returns whether any saved dimension inks changed.
+fn map_art_colors(
+    n: &mut vectorcraft_doc::Node,
+    f: &mut dyn FnMut(&Color, proof::Link) -> Color,
+    convert_ink: &dyn Fn(&Color) -> Color,
+    brush_colors: &BrushColors,
+) -> bool {
     proof::map_node_colors(n, f);
-    map_more_colors(n, f, brush_colors);
+    map_more_colors(n, f, convert_ink, brush_colors)
 }
 
-/// `f` applied to the colors in `n`'s subtree that [`proof::map_node_colors`] does not visit: the
-/// effect colors ([`map_effect_colors`]), the Hue Shift key colors of strokes' own brush settings
-/// ([`map_stroke_brush_keys`]), the series paints and label styles a graph keeps
-/// ([`map_graph_colors`]) and the art of every opacity mask.
-fn map_more_colors(n: &mut vectorcraft_doc::Node, f: &mut dyn FnMut(&Color, proof::Link) -> Color, brush_colors: &BrushColors) {
+/// Map effect colors, stroke brush keys, graph paints and label styles, and opacity mask art in
+/// `n`'s subtree with `f`. Map the saved dimension inks with `convert_ink` and report whether they changed.
+fn map_more_colors(
+    n: &mut vectorcraft_doc::Node,
+    f: &mut dyn FnMut(&Color, proof::Link) -> Color,
+    convert_ink: &dyn Fn(&Color) -> Color,
+    brush_colors: &BrushColors,
+) -> bool {
     map_effect_colors(&mut n.appearance, f);
     map_stroke_brush_keys(&mut n.appearance, f, brush_colors);
+    let mut inks_changed = false;
     if let Some(e) = n.extras_if_any() {
         if let Some(g) = e.graph.as_deref_mut() {
             map_graph_colors(g, f);
         }
+        if let Some(d) = e.dimension.as_deref_mut() {
+            let inks = &mut d.inks;
+            for ink in [&mut inks.line, &mut inks.extension, &mut inks.text] {
+                let converted = ink.filter(|kept| cmyk_ink(kept.color)).and_then(|mut kept| {
+                    kept.color = convert_ink(&kept.color);
+                    cmyk_ink(kept.color).then_some(kept)
+                });
+                inks_changed |= converted != *ink;
+                *ink = converted;
+            }
+        }
         if let Some(mask) = e.mask.as_deref_mut() {
-            map_art_colors(Arc::make_mut(&mut mask.art), f, brush_colors);
+            inks_changed |= map_art_colors(Arc::make_mut(&mut mask.art), f, convert_ink, brush_colors);
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut().filter(|c| !c.is_ruler_guide()) {
-            map_more_colors(Arc::make_mut(c), f, brush_colors);
+            inks_changed |= map_more_colors(Arc::make_mut(c), f, convert_ink, brush_colors);
         }
     }
+    inks_changed
 }
 
 /// `f` applied to the Hue Shift key color of each stroke's own brush settings in appearance `a`
