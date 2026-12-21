@@ -386,7 +386,7 @@ impl FontDb {
         if candidates.is_empty() {
             return 0;
         }
-        let Ok(entries) = catalog.add_bytes(bytes, Source::User, &craft::font_catalog::Limits::default()) else { return 0 };
+        let Ok(entries) = catalog.add_bytes_with_color_bitmaps(bytes, Source::User, &craft::font_catalog::Limits::default()) else { return 0 };
         let Some(data) = entries.first().and_then(|entry| catalog.load(entry).ok()) else { return 0 };
         let before = faces.len();
         for (index, spec) in candidates {
