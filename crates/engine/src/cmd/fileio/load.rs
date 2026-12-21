@@ -260,8 +260,8 @@ fn restore_or_import(
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
 /// The caller must assemble any external resources and bind file fonts before layout.
 pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
-    let f = vectorcraft_format::load_file(bytes).map_err(err)?;
-    let mut warnings = super::native::install_profiles(f.profiles);
+    let mut f = vectorcraft_format::load_file(bytes).map_err(err)?;
+    let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
     Ok((f.doc, f.info, warnings))
 }
@@ -288,12 +288,17 @@ fn through_editing_data(
     let Some(layers) = layers else { return Ok((doc, warnings, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
-    let (doc, mut warnings, read) =
+    // The CMYK profile the PDF part's colours carry is the editing data's too.
+    let cmyk_profile = (doc.color_profiles.cmyk.clone(), doc.profile_owners.clone());
+    let (mut doc, mut warnings, read) =
         vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
         return Ok((doc, warnings, false));
+    }
+    if doc.color_profiles.cmyk.is_none() {
+        (doc.color_profiles.cmyk, doc.profile_owners) = cmyk_profile;
     }
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on

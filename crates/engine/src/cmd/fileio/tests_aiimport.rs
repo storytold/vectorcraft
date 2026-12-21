@@ -82,6 +82,22 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art", "Hidden"]);
 }
 
+#[test]
+fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
+    // GUARDS: the CMYK profile the PDF part's `ICCBased` colours carry tags the document read from
+    // the editing data too.
+    let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Layered CMY");
+    let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&icc);
+    // The sample's page, its red rectangle painted in the profile's CMYK.
+    let page = ai::page_pdf().replacen("1 0 0 rg", "/CS0 cs 0 1 1 0 scn", 1);
+    let file = ai::ai_with_color_spaces(&compressed(&ai::sample_data()), &page, "/CS0 [/ICCBased 7 0 R]", &[&profile]);
+    let mut s = Session::new();
+    open(&mut s, "art.ai", &file, json!({})).unwrap();
+    check_sample(&s);
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the PDF part's CMYK profile");
+    assert_eq!(vectorcraft_color::cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+}
+
 /// The sample `.ai` with its private data `private` cut into streams of `size` bytes, each
 /// deflated on its own, and `content` more in its page's content stream dictionary.
 fn deflated_streams(private: &[u8], size: usize, content: &str) -> Vec<u8> {

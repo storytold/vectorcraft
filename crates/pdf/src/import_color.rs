@@ -259,6 +259,9 @@ pub(crate) struct Colors<'p> {
     /// on for an editor's own document (`.ai`), so its art keeps the RGB numbers the file has; off
     /// for PDFs, whose profiles stand.
     pub uncalibrated_rgb: bool,
+    /// Some colour was painted in an `ICCBased` CMYK space (the document may take its profile,
+    /// [`crate::import_profile`]).
+    pub icc_cmyk: bool,
 }
 
 /// `v`'s `Debug` text, or `None` past [`DEBUG_LIMIT`] (formatting stops there).
@@ -304,6 +307,7 @@ impl<'p> Colors<'p> {
             rgb: 0,
             mixed: false,
             uncalibrated_rgb: false,
+            icc_cmyk: false,
         }
     }
 
@@ -367,7 +371,11 @@ impl<'p> Colors<'p> {
             ("DeviceGray" | "ICCBased", 1) => Space::Gray,
             ("DeviceRgb", 3) => Space::Rgb,
             ("ICCBased", 3) if self.uncalibrated_rgb => Space::IccRgb,
-            ("DeviceCmyk" | "ICCBased", 4) => Space::Cmyk,
+            ("ICCBased", 4) => {
+                self.icc_cmyk = true;
+                Space::Cmyk
+            }
+            ("DeviceCmyk", 4) => Space::Cmyk,
             ("Separation", 1) | ("DeviceN", _) => {
                 self.scan();
                 let device_n = kind == "DeviceN";

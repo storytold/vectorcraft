@@ -153,6 +153,40 @@ fn an_embedded_profile_is_restored() {
 }
 
 #[test]
+fn a_pdfs_own_cmyk_profile_travels_with_a_native_save() {
+    // GUARDS: the CMYK profile a PDF's `ICCBased` colours carry tags the opened document, a native
+    // save embeds it, and the saved file reopens tagged with the bytes it carries.
+    if !super::in_own_process("tests::saveoptions::a_pdfs_own_cmyk_profile_travels_with_a_native_save") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let icc = made_up_cmyk_profile("Carried CMY");
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&icc)], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    assert_eq!(cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice());
+    let mut file = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    assert_eq!(vectorcraft_format::load_file(&file).unwrap().profiles.get(&name), Some(&icc), "the save embeds the profile");
+    // On a machine that has never seen the profile (here: under a label no profile has, of the
+    // same length so the file's layout holds; the identity's digest still names the bytes), the
+    // file opens tagged with the bytes it carries.
+    let moved = name.replacen("Carried CMY", "Carried XYZ", 1);
+    assert!(cms::profile(&moved).is_none());
+    while let Some(at) = file.windows(name.len()).position(|w| w == name.as_bytes()) {
+        file[at..at + name.len()].copy_from_slice(moved.as_bytes());
+    }
+    let r = s.execute("document.open", &json!({"name": "copy.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+    assert!(r["warnings"].as_array().unwrap().is_empty(), "{r}");
+    assert_eq!(s.doc().unwrap().doc.color_profiles.cmyk.as_deref(), Some(moved.as_str()));
+    assert_eq!(cms::icc_bytes(&moved).unwrap().as_ref(), icc.as_slice(), "the saved file carries the profile's bytes");
+}
+
+#[test]
 fn pdf_compatible_files_carry_a_pdf() {
     let mut s = three_boards();
     let file = bytes_of(&s.execute("file.saveCopy", &json!({"pdfCompatible": true})).unwrap()["dataBase64"]);

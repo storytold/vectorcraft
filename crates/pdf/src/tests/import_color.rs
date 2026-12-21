@@ -5,7 +5,7 @@ use craft_geom::{Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind};
-use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
+use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf, pdf_with};
 
 use crate::import_color::{Colors, Space};
 use crate::*;
@@ -620,4 +620,47 @@ fn one_ink_images_past_the_pixel_cap_are_refused() {
         .unwrap();
     assert_eq!(crate::import_image::tint_gray(&st, None, side, side).map(|g| g.len()), Err(crate::import_image::UNREAD_TINTS));
     assert_eq!(crate::import_image::tint_gray(&st, None, 16, 2), Ok(vec![255; 32]));
+}
+
+#[test]
+fn cmyk_in_one_icc_profile_tags_the_document_with_it() {
+    // GUARDS: CMYK colours in `ICCBased` spaces of one profile show through it, the document is
+    // tagged with it, and its bytes stay with the document.
+    use vectorcraft_color::cms;
+    let icc = made_up_cmyk_profile("Tagged Test");
+    let f = first_extra(1);
+    let numbers = "0.15 0.85 0.35 0.05";
+    let page = page_with(&format!("/CS0 [/ICCBased {f} 0 R]"), &[("CS0", numbers), ("DeviceCMYK", numbers)]);
+    let r = import_with_report(&pdf_with(&[page], &[&cmyk_profile_object(&icc)], None), &ImportOptions::default()).unwrap();
+    let d = r.document;
+    let name = d.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    assert_eq!(cms::icc_bytes(&name).unwrap().as_ref(), icc.as_slice(), "the document's profile is the file's");
+    assert!(d.color_profiles.rgb.is_none());
+    // The numbers stay; they show through the file's profile, not the working space.
+    let color = solid(&fills(&d)[0]).0;
+    assert!(near(color, Color::cmyk(0.15, 0.85, 0.35, 0.05)), "{color:?}");
+    let tagged = cms::for_document(None, Some(&name)).display_rgb(&color);
+    let working = cms::Cms::default().display_rgb(&color);
+    assert!(tagged.iter().zip(working).any(|(a, b)| (a - b).abs() > 0.02), "{tagged:?} vs {working:?}");
+    // The document owns the profile: it lasts as long as the document or a copy of it.
+    let copy = d.clone();
+    drop(d);
+    assert!(cms::profile(&name).is_some());
+    drop(copy);
+    assert!(cms::profile(&name).is_none(), "nothing else keeps the file's profile");
+}
+
+#[test]
+fn cmyk_without_one_icc_profile_leaves_the_document_untagged() {
+    // GUARDS: DeviceCMYK alone, or `ICCBased` spaces of different profiles, don't tag the document.
+    let f = first_extra(1);
+    let numbers = "0.15 0.85 0.35 0.05";
+    let device = page_with("", &[("DeviceCMYK", numbers)]);
+    let d = import(&pdf_with(&[device], &[], None)).unwrap();
+    assert!(d.color_profiles.cmyk.is_none());
+    let (a, b) = (made_up_cmyk_profile("Mixed Test1"), made_up_cmyk_profile("Mixed Test2"));
+    let page = page_with(&format!("/CS0 [/ICCBased {f} 0 R] /CS1 [/ICCBased {} 0 R]", f + 1), &[("CS0", numbers), ("CS1", numbers)]);
+    let r = import_with_report(&pdf_with(&[page], &[&cmyk_profile_object(&a), &cmyk_profile_object(&b)], None), &ImportOptions::default()).unwrap();
+    assert!(r.document.color_profiles.cmyk.is_none());
+    assert!(r.warnings.iter().any(|w| w == crate::import_profile::MIXED_CMYK_PROFILES), "{:?}", r.warnings);
 }

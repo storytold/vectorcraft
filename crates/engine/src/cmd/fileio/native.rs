@@ -265,15 +265,29 @@ fn embedded_profiles(doc: &Document) -> BTreeMap<String, Vec<u8>> {
 const MAX_PROFILES: usize = 8;
 
 /// Make the profiles a file carries available (those not installed here), named as in the file →
-/// a warning per profile that can't be used.
-pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+/// a warning per profile that can't be used. A profile the document's own file carried
+/// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
+/// and kept with `doc`.
+pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
     profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
         .filter_map(|(name, icc)| {
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
+            if cms::document_profile_name(&name).is_some() {
+                return match cms::register_document_icc(&icc, &name) {
+                    Ok((_, owner)) => {
+                        doc.profile_owners.extend(owner);
+                        None
+                    }
+                    Err(e) => Some(cannot(&name, e)),
+                };
+            }
+            if cms::profile(&name).is_some() {
+                return None;
+            }
+            cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
         .collect()
 }
