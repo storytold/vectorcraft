@@ -15,15 +15,14 @@
 //!   Shift-click mesh points to pick several (Shift-click a picked one to drop it): a drag of one
 //!   moves them all (`object.mesh.movePoints`) and the arrow keys nudge them. Alt-click a mesh
 //!   point → `object.mesh.deletePoint`. The anchors of a top object envelope's outline pick, drag
-//!   and delete the same way; a click on one selects the envelope, and a click elsewhere on the
-//!   envelope adds no line. Clicking a gradient mesh's point selects the mesh, and the
-//!   next solid fill color or Transparency panel opacity goes to just the picked points. Escape
-//!   during a drag cancels it.
+//!   and delete the same way; a click elsewhere on the envelope adds no line. Clicking a point
+//!   selects its mesh or envelope, and Delete then removes the mesh lines through the picked points,
+//!   or the picked anchors (`edit.clear`). On a gradient mesh the next solid fill color or
+//!   Transparency panel opacity goes to just the picked points. Escape during a drag cancels it.
 
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
-use vectorcraft_doc::live::envelope_outline;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -312,10 +311,15 @@ impl Tool for BlendTool {
     }
 }
 
-#[derive(Default)]
 pub struct MeshTool {
     edit: MeshEdit,
     slide: Option<SlidePress>,
+}
+
+impl Default for MeshTool {
+    fn default() -> Self {
+        Self { edit: MeshEdit::for_mesh_tool(), slide: None }
+    }
 }
 
 /// Shift is captured at the press. A click still toggles selection; a real drag locks one of
@@ -468,16 +472,12 @@ impl Tool for MeshTool {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
                     }
-                    // A gradient mesh's point is picked for the next fill color, and an outline's
-                    // anchor for Delete, so the mesh or envelope is what gets selected (with Shift,
-                    // added to the selection).
+                    // A point is picked for Delete, and a gradient mesh's for the next fill color too,
+                    // so the mesh or envelope is what gets selected (with Shift, added to the
+                    // selection).
                     let mut out = vec![];
-                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || envelope_outline(n).is_some()) {
-                        if ev.mods.shift && !cx.selection.contains(g.id) {
-                            out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
-                        } else if !ev.mods.shift && cx.selection.objects != [g.id] {
-                            out.push(Action::Exec("select.set".into(), json!({"ids": [g.id.0]})));
-                        }
+                    if ev.mods.shift && !cx.selection.contains(g.id) {
+                        out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
                     }
                     if ev.mods.shift {
                         self.slide = SlidePress::new(cx, g, p);
@@ -485,7 +485,18 @@ impl Tool for MeshTool {
                             return out;
                         }
                     }
-                    out.extend(self.edit.press(cx, &meshes, g, p, ev.mods.shift));
+                    let press = self.edit.press(cx, &meshes, g, p, ev.mods.shift);
+                    if !ev.mods.shift {
+                        let mut dragged = self.edit.dragged_meshes();
+                        if dragged.is_empty() {
+                            dragged.push(g.id);
+                        }
+                        if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
+                            out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
+                        }
+                    }
+                    out.extend(press);
                     return out;
                 }
                 self.edit.unfocus();
@@ -526,8 +537,13 @@ impl Tool for MeshTool {
                         return self.edit.cancel().unwrap_or_default();
                     }
                     if !slide.started {
+                        let id = slide.grab.id;
+                        let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
                         out.extend(self.edit.release(cx).unwrap_or_default());
+                        if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
+                            out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
+                        }
                         return out;
                     }
                 }

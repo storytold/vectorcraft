@@ -96,6 +96,9 @@ pub struct PlaceState {
     /// The Place dialog's lines about its files while they are read off the UI thread: the
     /// dialog's files, and the lines once they are read.
     reading_lines: Option<(Value, std::sync::mpsc::Receiver<Vec<String>>)>,
+    /// The destination canvas limit used for the current dialog's dimensions, even after the
+    /// worker completed.
+    line_limit: Option<f64>,
     /// The files of the loaded place cursor ask for their import options when clicked or dragged
     /// (the Place dialog loaded it with Show Import Options on).
     queue_asks: bool,
@@ -476,6 +479,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         Some(_) => {
             app.place.reading_lines = None;
+            app.place.line_limit = None;
             app.place.picked.clear();
         }
         None => {}
@@ -538,6 +542,9 @@ fn source(app: &VectorcraftApp, file: &Value) -> Option<Value> {
 /// are read off the UI thread ([`crate::placing::available`]) on a thread of its own: the lines are
 /// then empty until [`fill_lines`] shows them.
 fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit) -> Vec<String> {
+    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
+    app.place.line_limit = Some(limit);
+    app.place.reading_lines = None;
     if crate::placing::available(app) {
         let sources: Vec<Option<Value>> = files.iter().map(|f| source(app, f)).collect();
         let (tx, read) = std::sync::mpsc::channel();
@@ -550,8 +557,10 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
                     .map(|p| match p {
                         None => "not found".to_string(),
                         Some(p) => line(
-                            vectorcraft_engine::guard::catch_panic(|| vectorcraft_engine::cmd::place::read_info(p).map_err(|e| e.to_string()))
-                                .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
+                            vectorcraft_engine::guard::catch_panic(|| {
+                                vectorcraft_engine::cmd::place::read_info_with_limit(p, limit).map_err(|e| e.to_string())
+                            })
+                            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)"))),
                             units,
                         ),
                     })
@@ -571,6 +580,11 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
 /// The open Place dialog's lines `info` about its `files` once they have been read off the UI
 /// thread ([`lines`]) → whether they are still being read.
 pub(crate) fn fill_lines(app: &mut VectorcraftApp, files: &[Value], info: &mut Vec<String>) -> bool {
+    let limit = app.session.active().map_or(vectorcraft_engine::MAX_COORD, |st| st.doc.coord_limit());
+    if app.place.line_limit.is_some_and(|previous| previous != limit) {
+        let units = app.session.active().map(|st| st.doc.units).unwrap_or_default();
+        *info = lines(app, files, units);
+    }
     let Some((read_files, read)) = &app.place.reading_lines else { return false };
     if *read_files != json!(files) {
         return false;
@@ -645,6 +659,7 @@ pub fn confirm(app: &mut VectorcraftApp, files: Vec<Value>, options: PlaceOption
     app.ui.place_link = link;
     app.ui.place_import_options = ask;
     app.place.reading_lines = None;
+    app.place.line_limit = None;
     let r = match &sources[..] {
         [one] => {
             let mut p = one.clone();

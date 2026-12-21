@@ -151,6 +151,17 @@ pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: Sto
     ink
 }
 
+/// Display a newly chosen tint of an existing mixed spot/process stop using the same process
+/// equivalent and ink layering as print. The imported alternate-color transform is not stored;
+/// callers keep the original display color when the tint has not changed.
+pub fn mixed_stop_color(doc: &Document, cms: &Cms, name: &str, tint: f32, plates: [f32; 4], intent: Intent) -> Option<Color> {
+    let ink = stop_inks(doc, cms, &Color::BLACK, Some((name, tint)), Some(plates), intent);
+    let (name, tint) = ink.spot?;
+    let equivalent = spot_color(doc, &name).map_or([0.0; 4], |color| cms.to_cmyk(&color.tinted(tint), intent));
+    let [c, m, y, k] = std::array::from_fn(|i| 1.0 - (1.0 - ink.cmyk[i]) * (1.0 - equivalent[i]));
+    Some(Color::cmyk(c, m, y, k))
+}
+
 /// Visits one colour: the colour, its swatch link, its tint and its process plates
 /// ([`StopPlates`]), all of which it may change.
 pub type ColorVisitor<'a> = dyn FnMut(&mut Color, &mut Option<String>, &mut f32, &mut StopPlates) + 'a;

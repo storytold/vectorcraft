@@ -1850,11 +1850,7 @@ impl Renderer {
                 if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st, source) {
                     return;
                 }
-                if let Some(geometry) = kept_geometry {
-                    self.draw_effect_stroke(ctx, f, geometry, rule, st, ib);
-                } else {
-                    self.draw_stroke(ctx, f, Affine::IDENTITY, ig, rule, st, None, ib);
-                }
+                self.draw_effect_stroke(ctx, f, ig, rule, st, ib, kept_geometry);
             }
         }
     }
