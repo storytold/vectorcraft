@@ -24,6 +24,7 @@
 //! has ([`vectorcraft_text::FontFace::glyph_categories`]): each shows the glyphs its features give,
 //! as Entire Font shows them.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -494,12 +495,15 @@ impl GlyphSource for VcGlyphs {
 /// [`FontDb::menu_family_list`]) without the composite fonts (`composites`), which have no glyphs
 /// of their own, and with `current`, the family the panel shows, at the end when the menus leave
 /// it out (a hidden system family that a document uses).
-fn glyph_families(menu: &[String], composites: &[String], current: &str) -> Vec<String> {
+fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) -> Cow<'a, [String]> {
+    if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
+        return Cow::Borrowed(menu);
+    }
     let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }
-    families
+    Cow::Owned(families)
 }
 
 /// Browse and insert glyphs from the chosen font, with font controls below the glyph grid.
@@ -515,7 +519,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
     };
-    let families = glyph_families(&db.menu_family_list(), &db.composite_font_names(), &family);
+    let menu = db.menu_family_list();
+    let families = glyph_families(&menu, &db.composite_font_names(), &family);
     let styles = db.styles(&family);
     let can_insert = can_insert(app);
     let mut panel =

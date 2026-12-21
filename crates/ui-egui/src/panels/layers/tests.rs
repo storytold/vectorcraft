@@ -578,9 +578,12 @@ fn cmd_alt_l_opens_new_layer_options() {
     assert_eq!(layers(&app), 1, "nothing is added before OK");
     answer(&mut app, &ctx, false);
     assert_eq!(layers(&app), 1, "Cancel adds none");
+    // The dialog showed in the frame of its key: the next frame draws the window without it.
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+Alt+L");
     answer(&mut app, &ctx, true);
     assert_eq!(layers(&app), 2, "OK adds the layer");
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
     press(&mut app, "Cmd+L");
     assert!(open(&app).is_empty(), "Cmd+L opens no dialog");
     assert_eq!(layers(&app), 3, "and adds a layer");

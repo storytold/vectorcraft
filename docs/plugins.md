@@ -983,8 +983,10 @@ exports `vc_event`, and VectorCraft calls it after each change of those kinds:
 | `document.saved` | Save or Save As wrote the document's own file. Save a Copy, a template and an export are not. | `{"type", "document"}` |
 | `layer.changed` | The current layer changed, or a layer or sublayer was added, deleted, moved or given other options. | `{"type", "document", "layer", "reasons"}`: `layer` is the current layer's id (`null` when there is none), `reasons` lists any of `current`, `added`, `deleted`, `reordered` and `options`. `reordered` means a layer's or sublayer's place among the rows beside it changed, also when an object moved past it. |
 | `document.changed` | Settled persistent content of any open document changed, as defined by `DocState::same_content`: artwork, resources and document settings, including Undo and Redo that change content. Transient selection, view, active-layer state and save timestamps do not count. | `{"type", "document"}` |
+| `document.activated` | A different document became active, including a new document or the document revealed by closing the current one. | `{"type", "document"}` |
+| `document.closed` | A previously observed open document closed, including a background document. | `{"type", "document"}` |
 
-`document` is a number that names the open document for the rest of the session. No event carries a path, a file name
+`document` is the numeric document identity for the session, including after it closes. No event carries a path, a file name
 or the document's contents.
 
 - VectorCraft calls `vc_event(event, event_len)` in a fresh instance with the UTF-8 event JSON in a block from
@@ -993,6 +995,16 @@ or the document's contents.
   leaves the document as it was (a Layer Options that sets the name it had). Installing a plug-in hands it no past
   events, also none that were waiting for the next delivery when it was installed. A change made to a document opened
   or created since the last delivery is an event at the next one, after that document's `document.opened`.
+- Lifecycle events compare settled document identities after outer commands, batches and scripts, and at frontend
+  observations. Selecting the same document again, moving tabs or shifting the active tab's index by closing a background
+  tab does not activate a document. Closing the last document gives only its close, with no null activation. Each previously
+  observed document that disappears gives one close. A document created and closed within one atomic batch or script gives
+  no lifecycle transition if the settled identities are the same. Rolled-back switches and closes give no events.
+  Installing an observer starts its lifecycle observation from the current settled state. Existing observers retain their
+  pending events. Each committed lifecycle transition queues separately, even when delivery waits for a frame.
+  Closes survive the document's disappearance, while waiting activations expire if their document closes.
+  These events use the existing generic observer permission and read-only handler rules for every plug-in kind.
+  Theme changes have no generic observer event. Panel refresh continues through its separate panel events.
 - The selection changes of one document between two deliveries are one `selection.changed` with the state they ended
   with, its content changes are one `document.changed`, and its layer changes are one `layer.changed`; each document's events are separate. Content changes waiting for delivery are dropped if their document closes. The desktop app delivers
   in each frame, after the work that finished in the background and again at the end of the frame, after the canvas,
@@ -1112,9 +1124,9 @@ or the document's contents.
   no empty part between dots. A malformed list is refused when the module is installed, and the error names the id.
 - `events` (any kind at `api` 2, and only with the `events` permission, which needs it): the
   [events](#events-api-level-2) the plug-in reacts to, any of `"selection.changed"`, `"document.opened"`,
-  `"document.saved"`, `"layer.changed"` and `"document.changed"`, each at most once. The module then exports `vc_event`. An unknown or
+  `"document.saved"`, `"layer.changed"`, `"document.changed"`, `"document.activated"` and `"document.closed"`, each at most once. The module then exports `vc_event`. An unknown or
   repeated name, an entry that isn't a string, `api` 1, a list without the permission, the permission without a list,
-  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts refuse the new `document.changed` name as unknown; the API level is unchanged.
+  and a missing or wrongly typed `vc_event` are refused when the module is installed, and the error names the fault. Older hosts that lack `document.changed`, `document.activated` or `document.closed` refuse those names as unknown; the API level is unchanged.
 - `panelEvents` (panels only): the events a panel asks for besides those of its fields, each once: `["selection", "document"]`
   ([panels](#panels)). An event this host doesn't know, or the key on another kind, refuses the plug-in.
 - `translations`: the plug-in's text in other languages ([Translations](#translations)).
@@ -1404,6 +1416,8 @@ can tell that a call changed the document. Only the sections the manifest lists 
   `"cmyk"`; `units` are the ruler units as `document.setup` names them; `width` and `height` are the active artboard's
   size in points (`null` without artboards); `bleed` is `[top, bottom, left, right]` in points; `rasterEffectsPpi` is
   the Document Raster Effects Settings resolution; `activeArtboard` is the active artboard's id.
+  When the document has an assigned color profile name, `colorProfiles` gives its `rgb` and `cmyk` names.
+  An unassigned or unavailable name is `null`. Check for the optional object before reading it.
 - `artboards`: every artboard in the Artboards panel's order, with its `id`, which stays the same when artboards are
   reordered, its `index` (its place now), `name`, `rect` (`[x0, y0, x1, y1]` in the document points `bounds` uses) and
   `active`.
@@ -1752,6 +1766,24 @@ crates/plugins/example/build.sh      # cargo build --release --target wasm32-unk
 ```
 
 The script also refreshes `crates/plugins/tests/fixtures/desaturate.wasm`, the test fixture built from that source.
+
+### Check a filter in a disposable profile
+
+From the checkout root, run the bundled Desaturate fixture with a built or downloaded CLI:
+
+```sh
+python3 examples/plugin-fixture/check.py /path/to/vectorcraft-cli
+```
+
+The example runs two independent headless sessions in temporary profiles. The first
+inspects and installs the bundled filter, draws a synthetic document, and checks that
+the fill becomes gray, the geometry stays the same, and one Undo restores the object.
+The second checks that an explicit permission grant is refused by default.
+
+Use the same pattern for your filter's fixtures. Give each case fresh synthetic input,
+inspect the module with `plugin.inspect`, and use `document.node` before and after
+the run to assert the properties your filter promises. Keep refusal checks in a fresh
+session. Run examples only with modules you intend to execute.
 The crate is not a workspace member. It puts its manifest in the [manifest section](#manifest-section) with a byte
 array static marked `#[unsafe(link_section = "vc_manifest")]` (the Rust Reference's
 [`link_section`](https://doc.rust-lang.org/reference/abi.html#the-link_section-attribute)), and keeps the

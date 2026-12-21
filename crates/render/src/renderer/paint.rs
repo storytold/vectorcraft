@@ -3,7 +3,7 @@ use super::{
     Slices, StrokeAlign, StrokeEntry, StrokeLayer, TextGeom, blend_mode, drawable, effects, fill_rule, fx, kurbo, lru, owns_stroke, peniko,
     rects_overlap,
 };
-use crate::frame::{MovedKey, MovedSliceKey, StrokeKey};
+use crate::frame::{EffectStrokeKey, MovedKey, MovedSliceKey, StrokeKey};
 use crate::{guard, paint};
 use std::cell::OnceCell;
 
@@ -166,7 +166,7 @@ impl Renderer {
                     if !st.visible || st.paint.is_none() || st.width <= 0.0 {
                         continue;
                     }
-                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
+                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
                     match p.bands {
@@ -239,6 +239,57 @@ impl Renderer {
         chars: Option<(&Arc<TextGeom>, usize)>,
         bounds: Rect,
     ) {
+        self.draw_stroke_with_geometry(ctx, f, xf, bp, rule, st, chars, bounds, None);
+    }
+
+    /// Draw a stroke on the geometry of a live effect. Reuse an immutable path's exact outline
+    /// when available, or use the visible band when the effected path reaches far past the view.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_effect_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        bounds: Rect,
+        geometry: Option<&Arc<BezPath>>,
+    ) {
+        let contour = matches!(&st.paint, vectorcraft_color::Paint::Gradient(g) if g.contour().is_some());
+        if contour || !guard::needs_cut(bp.control_box(), f.view) {
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+            return;
+        }
+        #[cfg(test)]
+        SHAPES_CUT.with(|c| c.set(c.get() + 1));
+        let tol = cut_tolerance(f);
+        let kept = self.band.replace((guard::band(f.visible, 0.0), tol));
+        if draws_cut_line(st) {
+            let width = st.width.max(min_display_width(st, f.px, Affine::IDENTITY));
+            let stroke_band = guard::band(f.visible, crop_reach(st, width * 2.0, 0.0, 0.0));
+            let cut = guard::clip_stroke(bp, stroke_band, tol);
+            let cur = self.cur.take();
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, &cut, rule, st, None, bounds, None);
+            self.cur = cur;
+        } else {
+            self.draw_stroke_with_geometry(ctx, f, Affine::IDENTITY, bp, rule, st, None, bounds, geometry);
+        }
+        self.band = kept;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_stroke_with_geometry(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        xf: Affine,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        chars: Option<(&Arc<TextGeom>, usize)>,
+        bounds: Rect,
+        geometry: Option<&Arc<BezPath>>,
+    ) {
         // A stroke drawn without its dashes is a copy, not the document's stroke: its outline is
         // made here and not kept with the document's outlines.
         let drawn = f.stroke(st);
@@ -278,9 +329,16 @@ impl Renderer {
         if let Some(g) = st.path_gradient() {
             self.fill_path_gradient(ctx, f, bp, rule, st, chars, &pieces, width, fine, &g.gradient);
         } else {
-            let line = match self.cached_stroke(f, chars, bp, &pieces.line, st, width, fine) {
+            let line = match self
+                .cached_stroke(f, chars, bp, &pieces.line, st, width, fine)
+                .or_else(|| geometry.and_then(|path| self.effect_stroke_outline(path, &pieces.line, st, width, f.px * 0.25, fine)))
+            {
                 Some(o) => o,
-                None => Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine)),
+                None => {
+                    #[cfg(test)]
+                    UNCACHED_DRAW_STROKES.with(|n| n.set(n.get() + 1));
+                    Arc::new(uncached_outline(&pieces.line, st, width, f.px * 0.25, fine))
+                }
             };
             // Miters, caps and heads can reach past the paint box: a paint drawn as pixels covers
             // them too.
@@ -317,6 +375,48 @@ impl Renderer {
         if !pieces.heads.is_empty() {
             self.alpha = folded;
         }
+    }
+
+    /// Keep the existing exact-tolerance outline of an ordinary stroke on a live-effect path.
+    /// More involved strokes continue through their existing drawing paths.
+    fn effect_stroke_outline(
+        &mut self,
+        geometry: &Arc<BezPath>,
+        line: &BezPath,
+        st: &StrokeLayer,
+        width: f64,
+        tolerance: f64,
+        fine: bool,
+    ) -> Option<Arc<BezPath>> {
+        if !matches!(st.paint, vectorcraft_color::Paint::Solid { .. })
+            || st.dash.is_some()
+            || st.profile.is_some()
+            || st.brush.is_some()
+            || st.start_arrow.is_some()
+            || st.end_arrow.is_some()
+        {
+            return None;
+        }
+        let key = EffectStrokeKey {
+            geometry: Arc::as_ptr(geometry) as usize,
+            width: width.to_bits(),
+            tolerance: tolerance.to_bits(),
+            cap: st.cap,
+            join: st.join,
+            miter: st.miter_limit.to_bits(),
+            fine,
+            trim: effects::stroke::trim_key(),
+        };
+        if let Some((_, outline)) = self.effect_strokes.get_if(&key, self.stamp, |(held, _)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(geometry))) {
+            return Some(outline.clone());
+        }
+        #[cfg(test)]
+        UNCACHED_DRAW_STROKES.with(|n| n.set(n.get() + 1));
+        let outline = Arc::new(uncached_outline(line, st, width, tolerance, fine));
+        let entry = (Arc::downgrade(geometry), outline.clone());
+        let bytes = lru::path_bytes(&outline) + std::mem::size_of_val(&key) + std::mem::size_of_val(&entry) + std::mem::size_of::<BezPath>();
+        self.effect_strokes.insert(key, entry, bytes, self.stamp);
+        Some(outline)
     }
 
     /// Draw a contour stroke, using its first stop when the contour outline fails.
@@ -762,6 +862,8 @@ thread_local! {
     pub(crate) static CROP_STROKES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     /// How many stroke outlines of nodes [`Renderer::cached_stroke`] has made on this thread.
     pub(crate) static STROKES_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many stroke outlines the draw path made without using a kept outline.
+    static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many sets of gradient stroke slices [`Renderer::fill_path_gradient`] has made on this
     /// thread.
     pub(crate) static SLICES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -998,4 +1100,67 @@ pub(crate) fn crop_line(line: &BezPath, region: Rect, reach: f64, width: f64) ->
         }
     }
     cut.then_some(out)
+}
+
+#[cfg(test)]
+mod effect_stroke_tests {
+    use super::*;
+    use craft_geom::{Point, shapes};
+    use serde_json::json;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect};
+
+    #[test]
+    fn roughened_stroke_keeps_its_outline_in_warm_frames() {
+        let mut doc = Document::new(200.0, 200.0);
+        let id = doc.alloc_id();
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.effects.push(Effect { id: "distort.roughen".into(), params: json!({"size": 5, "relative": true}), visible: true });
+        let node = Node::path(id, shapes::star(Point::new(100.0, 100.0), 40.0, 20.0, 5, 0.0), appearance);
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+
+        let opts = crate::RenderOptions::default();
+        let before = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        let mut renderer = Renderer::new();
+        let view = Affine::scale(1.6);
+        let first = renderer.render(&doc, 320, 320, view, &opts);
+        assert!(first.pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[3] != 0), "the stroke is painted");
+        let after_first = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        assert!(after_first > before, "cold render outlines the effected path");
+        let second = renderer.render(&doc, 320, 320, view, &opts);
+        assert_eq!(second.pixels, first.pixels);
+        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), after_first, "unchanged effected stroke is not outlined again");
+        assert_eq!(renderer.effect_strokes.len(), 1);
+
+        let mut uncached = Renderer::new();
+        uncached.effect_strokes = crate::lru::FrameCache::new(0, 0);
+        assert_eq!(uncached.render(&doc, 320, 320, view, &opts).pixels, first.pixels, "cold exact outline is unchanged");
+        assert!(uncached.effect_strokes.is_empty());
+        let panned = Affine::translate((12.0, 5.0)) * view;
+        let before_pan = UNCACHED_DRAW_STROKES.with(std::cell::Cell::get);
+        let pan_pixels = renderer.render(&doc, 320, 320, panned, &opts).pixels;
+        assert_eq!(UNCACHED_DRAW_STROKES.with(std::cell::Cell::get), before_pan, "panning reuses the exact stroke outline");
+        assert_eq!(pan_pixels, uncached.render(&doc, 320, 320, panned, &opts).pixels);
+
+        let zoomed = Affine::scale(1.9);
+        let zoom_pixels = renderer.render(&doc, 320, 320, zoomed, &opts).pixels;
+        assert_eq!(zoom_pixels, uncached.render(&doc, 320, 320, zoomed, &opts).pixels, "new scale keeps exact tolerance");
+        doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 6.0;
+        doc.node_mut(id).unwrap().appearance.effects[0].params = json!({"size": 10, "relative": true});
+        let edited = renderer.render(&doc, 320, 320, view, &opts);
+        assert_ne!(edited.pixels, first.pixels);
+        assert_eq!(edited.pixels, uncached.render(&doc, 320, 320, view, &opts).pixels, "edits replace old outlines");
+        effects::stroke::with_trim_inner_lobes(true, || {
+            assert_eq!(renderer.render(&doc, 320, 320, view, &opts).pixels, uncached.render(&doc, 320, 320, view, &opts).pixels);
+        });
+        // Restore the unscoped trim setting before checking eviction: changing it clears the cache.
+        renderer.render(&doc, 320, 320, view, &opts);
+        assert!(!renderer.effect_strokes.is_empty());
+        assert!(renderer.effect_strokes.bytes() <= lru::EFFECT_STROKE_BUDGET);
+        let empty = Document::new(200.0, 200.0);
+        for _ in 0..5 {
+            renderer.render(&empty, 320, 320, view, &opts);
+        }
+        assert!(renderer.effect_strokes.is_empty(), "unused outlines are swept");
+    }
 }

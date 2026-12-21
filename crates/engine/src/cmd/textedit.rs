@@ -775,6 +775,9 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
     if changes.iter().any(|c| c == "liga" || c == "+liga") {
         made.push("liga".into());
     }
+    if features.iter().any(|tag| tag == vectorcraft_text::FILE_DISCRETIONARY_LIGATURE) && changes.iter().any(|tag| tag == "-dlig") {
+        made.push("-dlig".into());
+    }
     let mut kept: Vec<String> = features.iter().filter(|t| !named(t)).cloned().collect();
     if kept.len() + made.len() > vectorcraft_text::MAX_STYLE_FEATURES {
         let read = features.get(..vectorcraft_text::MAX_STYLE_FEATURES).unwrap_or(features);
