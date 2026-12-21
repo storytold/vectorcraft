@@ -2418,7 +2418,7 @@ impl<'a> SymbolScan<'a> {
         if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
             return false;
         }
-        if !self.doc.patterns.is_empty() {
+        if !self.doc.patterns.is_empty() && !n.is_clipping_path() {
             for item in &n.appearance.items {
                 if item.visible()
                     && !item.paint().is_none()
@@ -3166,6 +3166,14 @@ mod tests {
         d.insert(Some(layer), 0, instance).unwrap();
         assert!(symbol_art_shows_transparency(&d, &options), "pattern fills in visible symbol definitions also count");
         assert!(flatten_document(&d, &options).unwrap().is_some(), "the patterned symbol triggers export flattening");
+
+        let mut clip = (*d.symbols[1].art).clone();
+        clip.id = d.alloc_id();
+        clip.set_clipping_path(true);
+        let opaque = Node::path(d.alloc_id(), shapes::rectangle(region), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(opaque)], clip: true });
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(clipped)];
+        assert!(!symbol_art_shows_transparency(&d, &options), "the clipping path's unused pattern paint does not count");
     }
 
     #[test]
