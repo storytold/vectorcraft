@@ -10,13 +10,13 @@ static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
 pub fn check(name: &str, size: usize) -> Result<(), String> {
     let supported = name.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"));
     if !supported {
-        return Err("Choose a TTF, OTF, TTC, or OTC font file.".into());
+        return Err(tl_later!("Choose a TTF, OTF, TTC, or OTC font file.").into());
     }
     if size == 0 || size > MAX_FONT_BYTES {
-        return Err("A font file must be between 1 byte and 64 MiB.".into());
+        return Err(tl_later!("A font file must be between 1 byte and 64 MiB.").into());
     }
     if size > MAX_SESSION_BYTES.saturating_sub(RETAINED_BYTES.load(Ordering::Acquire)) {
-        return Err("The session font byte limit has been reached.".into());
+        return Err(tl_later!("The session font byte limit has been reached.").into());
     }
     Ok(())
 }
@@ -31,7 +31,7 @@ pub fn add(name: &str, bytes: Vec<u8>) -> Result<usize, String> {
     let len = bytes.len();
     RETAINED_BYTES
         .try_update(Ordering::AcqRel, Ordering::Acquire, |retained| retained.checked_add(len).filter(|sum| *sum <= MAX_SESSION_BYTES))
-        .map_err(|_| "The session font byte limit has been reached.")?;
+        .map_err(|_| tl_later!("The session font byte limit has been reached."))?;
     let reason = match vectorcraft_text::FontDb::global().add_session_font(bytes) {
         Ok(count) if count > 0 => return Ok(count),
         Err(craft::font_catalog::FontFileError::TooManyFaces { .. }) => tl_later!("The catalog's added font face limit has been reached."),

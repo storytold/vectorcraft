@@ -373,9 +373,12 @@ impl FontDb {
         let mut faces = self.write_faces();
         let mut candidates = candidates;
         candidates.retain(|(index, spec)| {
-            let version =
-                skrifa::FontRef::from_index(&bytes, *index).ok().and_then(|font| name(&font, &[StringId::VERSION_STRING])).unwrap_or_default();
-            harfrust::FontRef::from_index(&bytes, *index).is_ok()
+            let Ok(font) = skrifa::FontRef::from_index(&bytes, *index) else { return false };
+            let supported = [b"glyf", b"CFF ", b"CFF2", b"VARC"].iter().any(|tag| font.table_data(skrifa::Tag::new(tag)).is_some())
+                || crate::bitmap::has_colour_bitmaps(&font);
+            let version = name(&font, &[StringId::VERSION_STRING]).unwrap_or_default();
+            supported
+                && harfrust::FontRef::from_index(&bytes, *index).is_ok()
                 && !faces.iter().any(|face| {
                     face.family.eq_ignore_ascii_case(&spec.family) && face.style.eq_ignore_ascii_case(&spec.style) && face.version == version
                 })
@@ -388,7 +391,8 @@ impl FontDb {
         let data = catalog.load(entry)?;
         let before = faces.len();
         for (index, spec) in candidates {
-            if let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
+            if entries.iter().any(|entry| entry.index == index)
+                && let Some(face) = make_face(FontBytes::Shared(data.bytes.clone()), index, spec, None)
                 && !faces
                     .iter()
                     .any(|f| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version)
