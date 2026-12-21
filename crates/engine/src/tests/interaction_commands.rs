@@ -1641,28 +1641,34 @@ fn text_place(s: &Session) -> (u64, u64, u64) {
     (o["editing"].as_u64().unwrap(), o["anchor"].as_u64().unwrap(), o["caret"].as_u64().unwrap())
 }
 
-/// A caret the keys move while a dialog's preview reflows a threaded story stays before the same character when Cancel
-/// takes the preview off, also after another preview, and it moves to the frame that holds that character then.
+/// A caret the keys move while a dialog's preview or a panel's drag reflows a threaded story stays before the same
+/// character when Cancel takes the preview off, also after another preview, and it moves to the frame that holds that
+/// character then.
 #[test]
-fn a_caret_moved_during_a_dialog_preview_stays_at_its_character_after_cancel() {
-    for again in [false, true] {
+fn a_caret_moved_during_a_preview_stays_at_its_character_after_cancel() {
+    for (again, panel) in [(false, false), (true, false), (false, true), (true, true)] {
         let (mut s, a, b) = two_frame_story();
         edit_frame_at(&mut s, a, 2);
+        if panel {
+            // A panel's drag opens a plain interaction, which a key does not keep first.
+            s.begin_interaction("Leading").unwrap();
+        }
         preview_tight_leading(&mut s, a, b, 20);
         for _ in 0..6 {
             s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
         }
-        assert_eq!(text_place(&s), (a, 8, 8), "again {again}: the caret is before the third 'b' on show");
+        assert!(s.in_interaction(), "panel {panel}: the keys leave the preview on show");
+        assert_eq!(text_place(&s), (a, 8, 8), "again {again}, panel {panel}: the caret is before the third 'b' on show");
         if again {
             preview_tight_leading(&mut s, a, b, 30);
-            assert_eq!(text_place(&s), (a, 8, 8), "the next preview leaves the caret on show");
+            assert_eq!(text_place(&s), (a, 8, 8), "panel {panel}: the next preview leaves the caret on show");
         }
         s.cancel_interaction().unwrap();
-        assert_eq!(plain_text(&s, a), "Aaaa\n", "again {again}");
-        assert_eq!(text_place(&s), (b, 3, 3), "again {again}: the caret is before the third 'b' in the second frame");
+        assert_eq!(plain_text(&s, a), "Aaaa\n", "again {again}, panel {panel}");
+        assert_eq!(text_place(&s), (b, 3, 3), "again {again}, panel {panel}: the caret is before the third 'b' in the second frame");
         s.tool_typed_text("X", view()).unwrap();
         s.keep_typing().unwrap();
-        assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "BbbXb\nCccc"), "again {again}");
+        assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "BbbXb\nCccc"), "again {again}, panel {panel}");
     }
 }
 
@@ -1680,7 +1686,8 @@ fn typing_after_an_outside_edit_uses_the_caret_from_before_the_preview() {
     s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
     assert!(text_place(&s).2 > 1, "the preview moves the caret within its frame");
 
-    s.execute("object.move", &json!({"ids": [other], "dx": 10, "dy": 0})).unwrap();
+    // A rename leaves the selection, so the Type tool still edits its frame.
+    s.execute("layer.setProps", &json!({"id": other, "name": "Other"})).unwrap();
     let it = s.doc().unwrap().interaction.as_ref().unwrap();
     assert!(it.dialog && it.preview.is_none());
     assert!(it.text_place.is_none());
@@ -1807,6 +1814,27 @@ fn a_preview_moves_the_caret_within_its_frame() {
     }
     s.cancel_interaction().unwrap();
     assert_eq!(plain_text(&s, b), baseline);
+    assert_eq!(text_place(&s), (b, 1, 1));
+}
+
+/// A panel field's preview leaves the caret at its frame and offsets as another line flows into that frame, on show
+/// and after OK.
+#[test]
+fn a_panel_preview_leaves_the_caret_at_its_offsets() {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    assert!(!plain_text(&s, b).starts_with("Bbbb"));
+    edit_frame_at(&mut s, b, 1);
+    s.begin_interaction("Leading").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview, it.field_preview) = (true, false, true);
+    for leading in [120, 150] {
+        s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": leading})).unwrap();
+        assert!(plain_text(&s, b).starts_with("Bbbb"), "leading {leading}: another line flows into the second frame");
+        assert_eq!(text_place(&s), (b, 1, 1), "leading {leading}");
+    }
+    s.commit_interaction().unwrap();
+    assert!(plain_text(&s, b).starts_with("Bbbb"));
     assert_eq!(text_place(&s), (b, 1, 1));
 }
 

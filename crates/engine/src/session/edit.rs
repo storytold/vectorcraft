@@ -1364,7 +1364,7 @@ impl Session {
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
         let baseline_item = self.active_appearance_item.clone();
-        let text_place = shown.as_ref().filter(|_| active).and_then(|(doc, _)| self.stored_text_place(&it, doc));
+        let text_place = shown.as_ref().filter(|_| active && it.dialog_preview).and_then(|(doc, _)| self.stored_text_place(&it, doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -1779,8 +1779,8 @@ impl Session {
     }
 
     /// Run the preview, keeping the Type tool's place in threaded type as byte positions in its story
-    /// ([`Self::preview_text_place`]). The tool's anchor and caret move to those positions on show when the frame it edits
-    /// holds both there.
+    /// ([`Self::preview_text_place`]). During a dialog's live preview, the tool's anchor and caret move to those positions
+    /// on show when the frame it edits holds both there.
     fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.put_back_interaction();
         let place = self.preview_text_place();
@@ -1798,6 +1798,7 @@ impl Session {
             return r;
         }
         if let Some((story, now)) = place.zip(self.tool_text_offsets())
+            && self.text_place_follows_preview()
             && let Some(st) = self.active()
             && let Some((shown, true)) = self.text_frame_bytes(&st.doc, (now.0, story.1, story.2), TextAffinity::Current)
             && shown.0 == now.0
@@ -2102,7 +2103,8 @@ impl Session {
         self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
-        let text_place = self.active().and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
+        let text_place =
+            self.active().filter(|_| self.text_place_follows_preview()).and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
         self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
@@ -2421,6 +2423,14 @@ impl Session {
     /// Whether the current preview tracks the Type tool's place in a threaded story.
     pub fn has_preview_text_place(&self) -> bool {
         self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.text_place.is_some()) && self.tool_text_offsets().is_some()
+    }
+
+    /// Whether the interaction's previews and OK move the Type tool's place to its characters on show: only a dialog's
+    /// live preview does. A panel's preview keeps the frame and the offsets the tool holds. When a preview is taken off
+    /// and the document without it stays on show (Cancel, a preview that changes nothing), a place the keys moved on
+    /// show goes back to the same characters for either.
+    fn text_place_follows_preview(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
     }
 
     /// The stored Type tool place mapped to the frame and offsets a preview command edits, if it fits in one frame.
