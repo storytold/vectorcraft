@@ -14,10 +14,12 @@
 //!   The test that then fails is another one, so the rule reports the one that makes the change.
 //!
 //! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
-//! the output or status of a `Command`) and returns in the shared one is left out, and so is an
-//! ignored one. Two tests that hold the lock of one mutex from before they name the folder, and two
-//! that never build for the same target, may share a folder. Changed-lines mode
-//! checks every line of the test, and of the function that makes its folder.
+//! the output or status of a `Command`, in an `if` that reads the variable or argument the child is
+//! given, or in its `else`) and returns in the shared one is left out, and so is an ignored one.
+//! Two tests that hold the lock of one mutex from before they name the folder, and two that never
+//! build for the same target, may share a folder; a mutex name that the file declares twice counts
+//! as two mutexes unless the path names the module (`a::TURN`). Changed-lines mode checks every
+//! line of the test, and of the function that makes its folder.
 
 use std::collections::BTreeSet;
 
@@ -72,11 +74,38 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
             None => condition.ends_with(b"if") && at < close,
         }
     };
-    // The block that starts the test binary again, reads how it went and returns.
+    // The block that starts the test binary again, reads how it went and returns. It is a branch
+    // of an `if` (or its `else`) that reads, and nothing else, a variable or an argument that the
+    // child is given.
+    let marked = |open: usize, close: usize| {
+        let head = m[..open].trim_ascii_end();
+        let then_open = match head.strip_suffix(b"else").filter(|h| !h.last().is_some_and(|&c| is_ident(c))) {
+            // `if marker { … } else { … }`: the `else` reads the same condition.
+            Some(h) => {
+                let Some(then_close) = h.trim_ascii_end().len().checked_sub(1).filter(|&c| m[c] == b'}') else { return false };
+                let mut then = words(m, b"if", t.open, then_close)
+                    .into_iter()
+                    .filter_map(|iff| find(m, b"{", iff))
+                    .filter(|&o| matching(m, o) == Some(then_close));
+                let Some(then_open) = then.next_back() else { return false };
+                then_open
+            }
+            None => open,
+        };
+        let Some(iff) = words(m, b"if", t.open, then_open).pop() else { return false };
+        let condition = (iff + 2, then_open);
+        !m[condition.0..condition.1].iter().any(|c| matches!(c, b';' | b'{' | b'}'))
+            && !norm(&m[condition.0..condition.1]).contains("&&")
+            && !norm(&m[condition.0..condition.1]).contains("||")
+            && any(&["var", "var_os", "args"], condition)
+            && ["env", "envs", "arg", "args"]
+                .iter()
+                .any(|name| words(m, name.as_bytes(), open, close).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b".")))
+    };
     let starts_child = |exe: usize| {
         enclosing_brace(m, exe).is_some_and(|open| {
             let Some(close) = matching(m, open) else { return false };
-            any(&["Command"], (open, close)) && any(&["output", "status"], (open, close)) && returns(exe, (open, close))
+            marked(open, close) && any(&["Command"], (open, close)) && any(&["output", "status"], (open, close)) && returns(exe, (open, close))
         })
     };
     // A `cfg` on the guard alone leaves it out of a build that still reaches `at`.
@@ -146,9 +175,28 @@ fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then_some(path)
+        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase()) && (qualified(&path) || statics_named(m, name) < 2)).then_some(path)
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
+}
+
+/// Whether `path` names one module's static whatever module it is written in: `a::TURN`, not
+/// `TURN` or `super::TURN`.
+fn qualified(path: &str) -> bool {
+    path.split_once("::").is_some_and(|(head, _)| !["", "self", "super"].contains(&head))
+}
+
+/// How many `static` items of the file are called `name`: two modules can each have a `TURN`.
+fn statics_named(m: &[u8], name: &str) -> usize {
+    let word = |at: usize, w: &[u8]| m[at..].starts_with(w) && !m.get(at + w.len()).is_some_and(|&c| is_ident(c));
+    words(m, b"static", 0, m.len())
+        .into_iter()
+        .filter(|&at| {
+            let next = skip_ws(m, at + "static".len());
+            let next = if word(next, b"mut") { skip_ws(m, next + "mut".len()) } else { next };
+            word(next, name.as_bytes())
+        })
+        .count()
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
@@ -586,6 +634,14 @@ mod tests {
         let shared = pair(HARD, HARD);
         assert!(folders(&shared.replace("    std::fs::remove_dir_all(&dir).unwrap();\n", "")).is_empty(), "never removed");
         assert!(folders(&shared.replace("    let dir", "    let _turn = TURN.lock().unwrap();\n    let dir")).is_empty(), "one at a time");
+        let turns = |statics: &str| {
+            folders(&format!("{statics}{}", shared.replace("    let dir", "    let _turn = TURN.lock().unwrap();\n    let dir"))).len()
+        };
+        let one = "static TURN: Mutex<()> = Mutex::new(());\n";
+        let two = "mod a {\n    static TURN: Mutex<()> = Mutex::new(());\n}\nmod b {\n    static mut TURN: Mutex<()> = Mutex::new(());\n}\n";
+        assert_eq!((turns(one), turns(two)), (0, 2), "one mutex, then two of one name");
+        let named = folders(&format!("{two}{}", shared.replace("    let dir", "    let _turn = a::TURN.lock().unwrap();\n    let dir")));
+        assert!(named.is_empty(), "the path names one of the two");
         let two_locks = shared
             .replacen("    let dir", "    let _a = A.lock();\n    let dir", 1)
             .replace("}\n#[test]\nfn two() {\n", "}\n#[test]\nfn two() {\n    let _b = B.lock();\n");
@@ -647,6 +703,19 @@ mod tests {
         assert_eq!(colors(&nested.replace("if crate", "if !crate")).len(), 1);
         let child = "    if std::env::var_os(CHILD).is_none() {\n        assert!(Command::new(std::env::current_exe().unwrap()).arg(NAME).env(CHILD, \"1\").status().unwrap().success());\n        return;\n    }\n";
         assert!(colors(&assigning(child)).is_empty());
+        let unmarked = |condition: &str, child: &str| colors(&assigning(&child.replace("if std::env::var_os(CHILD).is_none()", condition))).len();
+        assert_eq!(unmarked("if skipped()", child), 1, "the branch reads no marker of the child");
+        assert_eq!(unmarked("if std::env::var_os(CHILD).is_none() && skipped()", child), 1, "another condition decides");
+        let args = child.replace("std::env::var_os(CHILD).is_none()", "!std::env::args().any(|a| a == NAME)").replace(".env(CHILD, \"1\")", "");
+        assert!(colors(&assigning(&args)).is_empty(), "an argument marks the child");
+        let otherwise = child.replace("is_none() {\n", "is_some() {\n        run();\n    } else {\n");
+        assert!(colors(&assigning(&otherwise)).is_empty(), "the child starts in the `else`");
+        assert_eq!(
+            colors(&assigning(&otherwise.replace("if std::env::var_os(CHILD).is_some()", "if skipped()"))).len(),
+            1,
+            "an `else` of another condition"
+        );
+        assert_eq!(colors(&assigning(&child.replace(".arg(NAME).env(CHILD, \"1\")", ""))).len(), 1, "the child is given no marker");
         assert_eq!(colors(&assigning("    let exe = std::env::current_exe().unwrap();\n")).len(), 1, "starts nothing");
         assert_eq!(colors(&assigning(&guard.replace("        return;\n", ""))).len(), 1, "goes on in the shared process");
         let unread = "    let _child = in_own_process(\"tests::t\");\n    if skipped() {\n        return;\n    }\n";
