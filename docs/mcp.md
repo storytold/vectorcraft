@@ -521,6 +521,26 @@ can preserve the same horizontal placement. TrueType measures from the stored
 points of the glyph. CFF measures from the left bound of the rounded outline,
 rounded outward to a whole font unit.
 
+### Unicode variation sequences
+
+For an alternate glyph without a nominal Unicode character, name its artboard
+`glyph:A.alt` and draw the alternate outline. Use artboard-name mapping with an
+empty character sequence. In Font Studio, expand **OpenType features** and then
+**Unicode variation sequences**. Enter the base character or its U+ code, the
+variation selector's U+ code, and the alternate glyph name. Leave the name empty
+to select the nominal glyph for a default variation sequence. Select **Set
+variation sequence**, then **Save Settings** to persist the mappings.
+
+The `features.variationSequences` array uses `base`, `selector` and optional
+`glyph` fields, for example `[{"base":"A","selector":"\uFE00"},{"base":"A","selector":"\uFE01","glyph":"A.alt"}]`.
+Named glyphs retain their separate outlines and advances and may be used by more
+than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
+mappings. The nominal character map remains separate; a named alternate is
+accessible through the declared sequence.
+**Check Outlines** also lists issues on named artboards and variation rules. The
+`document.auditFontOutlines` result includes `namedIssues` and `variationError`
+when applicable.
+
 ### Family styles and named weights
 
 Use the same **Family** for related drawings. Choose **Regular**, **Italic**,
