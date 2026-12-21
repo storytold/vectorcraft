@@ -43,10 +43,10 @@ pub(crate) struct PatternOptionsPanel {
     pub(crate) chosen: String,
 }
 
-fn editing(app: &VectorcraftApp) -> Option<(PatternDef, (u64, NodeId))> {
+fn editing(app: &VectorcraftApp) -> Option<(&PatternDef, (u64, NodeId))> {
     let st = app.session.active()?;
     let pe = st.doc.pattern_edit.as_ref()?;
-    Some((st.doc.pattern(&pe.pattern)?.clone(), (st.uid, pe.layer)))
+    Some((st.doc.pattern(&pe.pattern)?, (st.uid, pe.layer)))
 }
 
 fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
@@ -235,7 +235,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         set(app, &name, patch);
         // Later patches of the pass (a blur that commits the name also clicks a box) name the pattern as it is now.
         if renames && let Some((now, _)) = editing(app) {
-            name = now.name;
+            name = now.name.clone();
         }
     }
     if let Some(on) = link {
