@@ -9160,6 +9160,7 @@ dependencies = [
  "wasmparser 0.228.0",
  "wat",
  "web-time",
+ "winx",
 ]
 
 [[package]]
