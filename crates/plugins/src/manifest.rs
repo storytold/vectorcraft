@@ -258,6 +258,8 @@ pub enum PanelEvent {
     Selection,
     /// The active document or its persistent content changed.
     Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
