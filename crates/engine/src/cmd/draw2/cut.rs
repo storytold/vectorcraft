@@ -282,40 +282,36 @@ fn owns_stroke(d: &Document, id: NodeId) -> bool {
 }
 
 /// Rotate every variable-width stroke profile on a newly opened path so widths stay in place.
-fn rotate_stroke_profiles(d: &mut Document, id: NodeId, cut_t: f64) {
+fn rotate_stroke_profiles(d: &mut Document, id: NodeId, cut_t: f64) -> Result<()> {
     use vectorcraft_doc::AppearanceItem;
-    let Some(n) = d.node_mut(id) else { return };
+    let Some(n) = d.node_mut(id) else { return Ok(()) };
     if !n.appearance.items.iter().any(|it| matches!(it, AppearanceItem::Stroke(st) if st.profile.is_some())) {
-        return;
+        return Ok(());
     }
     for it in &mut n.appearance.items {
         if let AppearanceItem::Stroke(st) = it
             && let Some(prof) = st.profile.as_ref()
         {
-            st.profile = Some(prof.rotated_to_open(cut_t, st.profile_start_norm()));
+            st.profile = Some(prof.rotated_to_open(cut_t, st.profile_start_norm()).map_err(|e| EngineError::Other(e.into()))?);
             st.profile_start = 0.0;
         }
     }
+    Ok(())
 }
 
 /// Split every variable-width stroke profile across the two open pieces `left_id` and `right_id`.
-fn split_stroke_profiles(d: &mut Document, left_id: NodeId, right_id: NodeId, cut_t: f64) {
+fn split_stroke_profiles(d: &mut Document, left_id: NodeId, right_id: NodeId, cut_t: f64) -> Result<()> {
     use vectorcraft_doc::AppearanceItem;
-    let Some(left_node) = d.node(left_id) else { return };
-    let splits: Vec<(usize, vectorcraft_doc::WidthProfile, vectorcraft_doc::WidthProfile)> = left_node
-        .appearance
-        .items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, it)| {
-            let AppearanceItem::Stroke(st) = it else { return None };
-            let prof = st.profile.as_ref()?;
-            let (l, r) = prof.split_at(cut_t);
-            Some((i, l, r))
-        })
-        .collect();
+    let Some(left_node) = d.node(left_id) else { return Ok(()) };
+    let mut splits: Vec<(usize, vectorcraft_doc::WidthProfile, vectorcraft_doc::WidthProfile)> = Vec::new();
+    for (i, it) in left_node.appearance.items.iter().enumerate() {
+        let AppearanceItem::Stroke(st) = it else { continue };
+        let Some(prof) = st.profile.as_ref() else { continue };
+        let (l, r) = prof.split_at(cut_t).map_err(|e| EngineError::Other(e.into()))?;
+        splits.push((i, l, r));
+    }
     if splits.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some(n) = d.node_mut(left_id) {
         for (i, lp, _) in &splits {
@@ -333,6 +329,7 @@ fn split_stroke_profiles(d: &mut Document, left_id: NodeId, right_id: NodeId, cu
             }
         }
     }
+    Ok(())
 }
 
 pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
@@ -352,7 +349,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "`t` must be from 0 to 1"));
     }
     let cut_vsw = switch_or(p, "cutWidthProfile", false, C)?;
-    let ids = s.edit("Split Path", |d, sel| {
+    let edit_fn = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| {
         let blend_key = is_blend_key(d, id);
         let single_owner = owns_stroke(d, id);
         let path = path_mut(d, id)?;
@@ -390,7 +387,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
                 && single_subpath
                 && let Some(ct) = cut_t
             {
-                rotate_stroke_profiles(d, id, ct);
+                rotate_stroke_profiles(d, id, ct)?;
             }
             pick(sel, id, si);
             return Ok(vec![id]);
@@ -403,7 +400,7 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             let (parent, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
             let nid = d.insert(parent, idx + 1, node)?;
             if single_owner && let Some(ct) = cut_t {
-                split_stroke_profiles(d, id, nid, ct);
+                split_stroke_profiles(d, id, nid, ct)?;
             }
             pick(sel, nid, 0);
             Ok(vec![id, nid])
@@ -414,7 +411,8 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
             pick(sel, id, si + 1);
             Ok(vec![id])
         }
-    })?;
+    };
+    let ids = if cut_vsw { s.edit_keeping_peer_profiles("Split Path", edit_fn)? } else { s.edit("Split Path", edit_fn)? };
     Ok(ids_json(&ids))
 }
 

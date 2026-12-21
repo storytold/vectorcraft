@@ -1833,8 +1833,9 @@ fn scissors_with_alt_adds_an_anchor_point() {
 }
 
 #[test]
-fn scissors_alt_shift_splits_open_path_width_profile() {
+fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
     let mut s = session();
+    assert!(!s.prefs.scissors_cut_width_profile);
     let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let lens = vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
@@ -1843,6 +1844,14 @@ fn scissors_alt_shift_splits_open_path_width_profile() {
     let v = view();
     s.select_tool("scissors", v).unwrap();
     let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Default off: Alt+Shift behaves like Alt (PenAdd cursor, inserts an anchor without splitting).
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::PenAdd);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    assert_eq!(paths(&s).len(), 1);
+    assert_eq!(path(&s, id).anchor_count(), 3);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Enabled: Alt+Shift shows Scissors and splits the width profile.
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
     gesture(&mut s, &[(200.0, 100.0)], alt_shift);
     let ps = paths(&s);
@@ -1866,6 +1875,7 @@ fn scissors_alt_shift_splits_open_path_width_profile() {
 #[test]
 fn scissors_alt_shift_rotates_closed_path_width_profile() {
     let mut s = session();
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
     // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
     let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -1914,6 +1924,23 @@ fn scissors_without_alt_shift_and_multi_subpath_keep_vsw_unchanged() {
         .unwrap();
     s.execute("path.split", &json!({"id": multi.0, "subpath": 0, "anchor": 1, "cutWidthProfile": true})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(multi).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_cut_width_profile_preserves_global_edit_peer_profile() {
+    let mut s = session();
+    let a = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    let b = line(&mut s, 100.0, 200.0, 300.0, 200.0);
+    let lens = vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    let taper = vec![(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [a.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": taper.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    s.execute("path.split", &json!({"id": a.0, "segment": 0, "t": 0.5, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, taper);
 }
 
 #[test]

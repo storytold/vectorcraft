@@ -224,6 +224,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
+    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
+    /// default); off, Shift+Alt adds an anchor point like Alt.
+    pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
@@ -846,6 +850,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_tool_start_arrow: false,
             highlight_similar_objects: true,
