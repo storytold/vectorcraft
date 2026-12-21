@@ -56,6 +56,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
+use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{ArtWithoutGuides, PointSnap, RotationEdges, ShownTargets, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
@@ -260,6 +261,8 @@ pub struct SelectionTool {
     measure: Option<(Point, String)>,
     guides: Vec<Overlay>,
     rotation_edges: Option<RotationEdges>,
+    /// The levels a bounding-box rotation snaps to (Level Guides While Rotating).
+    rotation_level: Option<LevelSnap>,
     /// What a bounding-box handle being dragged snaps to.
     targets: Option<PointSnap>,
     moving: Option<MoveSnap>,
@@ -2048,7 +2051,7 @@ impl Tool for SelectionTool {
             self.state = State::Idle;
             self.measure = None;
             self.guides.clear();
-            self.rotation_edges = None;
+            (self.rotation_edges, self.rotation_level) = (None, None);
             (self.targets, self.moving, self.snapped) = (None, None, false);
             return if pending_shear { vec![] } else { vec![Action::Cancel] };
         }
@@ -2244,10 +2247,14 @@ impl Tool for SelectionTool {
                 self.last_pattern_mode = PatternMode::of(ev);
                 self.last_box_pos = Some(p);
                 self.last_box_alt = m.alt;
-                let ticks = if self.cmd.suspends_snapping(m) { TickSnap::NONE } else { TickSnap::rotation(cx) };
-                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks);
+                let suspended = self.cmd.suspends_snapping(m);
+                let ticks = if suspended { TickSnap::NONE } else { TickSnap::rotation(cx) };
+                // A backquote drag turns only pattern tiles, which have no anchors to level.
+                let level = self.rotation_level.as_ref().filter(|_| !suspended && !ev.backquote);
+                let (a, deg) = rotate_for_drag_ticked(center, start, p, m.shift, ticks, level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides = rotation_ticks(cx, center, start, p);
+                self.guides.extend(level.map(|l| l.overlays(cx, center, deg)).unwrap_or_default());
                 let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
@@ -2651,7 +2658,7 @@ impl SelectionTool {
         self.state = State::Idle;
         self.measure = None;
         self.guides.clear();
-        self.rotation_edges = None;
+        (self.rotation_edges, self.rotation_level) = (None, None);
         self.targets = None;
         out.push(Action::Commit);
         out
@@ -3109,6 +3116,7 @@ impl SelectionTool {
                     self.last_box_alt = false;
                     self.last_box_pos = None;
                     self.rotation_edges = RotationEdges::begin(cx);
+                    self.rotation_level = LevelSnap::begin(cx, false);
                     self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }

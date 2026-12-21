@@ -2035,6 +2035,32 @@ fn a_shape_tools_turn_snaps_to_angle_ticks_with_the_preference_on() {
     }
 }
 
+/// #13044: with Smart Guides › Level Guides While Rotating on, a shape tool's turn from a corner of
+/// the selection's box that comes near putting a side of the selected triangle level takes that
+/// turn and shows a line through the side; off, it does neither.
+#[test]
+fn a_shape_tools_turn_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let (centre, outside) = (Point::new(150.0, 150.0), Point::new(206.0, 206.0));
+    let to = centre + Vec2::from_angle(28f64.to_radians()) * (outside - centre).hypot();
+    let level = -(30f64.atan2(100.0).to_degrees());
+    for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+        let c = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+        let mut t = ShapeTool::new("rectangle");
+        assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, outside.x, outside.y)), vec![Action::Begin("Rotate".into())]);
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+        let shown =
+            t.overlays(&c).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == c.smart_guide_color)).count();
+        assert_eq!(shown, lines, "{on}");
+    }
+}
+
 /// The shape tools that show the selection's bounding box report a shape being drawn once the drag
 /// has begun, until the release or Escape. The Line Segment tool shows no box and reports none.
 #[test]

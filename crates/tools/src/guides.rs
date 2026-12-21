@@ -21,6 +21,7 @@ use crate::bbox::Handle;
 use crate::{GlyphSnap, Overlay, ScreenFrame, ToolContext};
 
 mod bitangent;
+pub(crate) mod level;
 mod snap;
 mod targets;
 pub(crate) mod ticks;

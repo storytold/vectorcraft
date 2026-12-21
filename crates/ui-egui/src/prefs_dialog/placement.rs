@@ -195,6 +195,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "constructionAngles",
                     "typePathAngleTicks",
                     "rotationAngleTicks",
+                    "rotationLevelGuides",
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
