@@ -189,6 +189,9 @@ fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
         let path_id = d.alloc_id();
         let path = PathData::single(craft_geom::SubPath::polyline(&[p + Vec2::new(4.25, 0.0), p + Vec2::new(40.0, 0.0)], false));
         d.insert(Some(layer), 2, Node::path(path_id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        if focused_handle {
+            d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, p.y));
+        }
         let mut selection = Selection::default();
         selection.set([blend]);
         let paint = paint();
@@ -218,6 +221,8 @@ fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
             assert_eq!(tool.hover_mark(&c), Some((path_id, p + Vec2::new(4.25, 0.0))));
             let reselected = ToolContext { selection: &selection, ..c };
             assert_eq!(tool.hover_mark(&reselected), None, "the now-visible focused handle hides the cached anchor ring");
+            assert!(tool.guide.cursor(&reselected, p).is_some(), "a ruler guide is also at the pointer");
+            assert_eq!(tool.cursor(&reselected, p, Mods::default()), Cursor::ArrowHollow, "the focused handle takes the press before the guide");
             assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
             assert_eq!(
                 tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),

@@ -1806,18 +1806,26 @@ impl Tool for DirectSelectionTool {
             }
         }
         // A marked point takes a new press before a guide does.
-        self.guide.cursor(cx, p).filter(|_| self.hover_mark(cx).is_none() || self.guide.busy()).unwrap_or(rest)
+        self.guide
+            .cursor(cx, p)
+            .filter(|_| self.guide.busy() || (!self.over_focused_spine_handle(cx, p) && self.hover_mark(cx).is_none()))
+            .unwrap_or(rest)
     }
 }
 
 impl DirectSelectionTool {
+    /// The handle of a focused spine point, while its blend is selected, takes a press before other points.
+    fn over_focused_spine_handle(&self, cx: &ToolContext, p: Point) -> bool {
+        self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, cx.point_tol())).is_some()
+    }
+
     /// A press at `p` takes a mesh point or handle, a direction handle's end, the clicked spine
     /// point's handle or a spine point, before any anchor or segment.
     fn takes_point(&self, cx: &ToolContext, p: Point) -> bool {
         let point = cx.point_tol();
         self.mesh.hit(cx, &cx.selection.objects, p).is_some()
             || hit_handle(cx, p, point).is_some()
-            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
+            || self.over_focused_spine_handle(cx, p)
             || hit_spine_point(cx, p, point).is_some()
     }
 
@@ -1966,8 +1974,7 @@ impl DirectSelectionTool {
         if cx.selection.contains(hover.owner) != hover.owner_selected {
             return None;
         }
-        if self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, hover.pointer, cx.point_tol())).is_some()
-        {
+        if self.over_focused_spine_handle(cx, hover.pointer) {
             return None;
         }
         if cx.plane_widget.is_some() {
@@ -2029,7 +2036,7 @@ impl DirectSelectionTool {
         let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
         CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
             || (BracketDrag::hit_any(cx, &ev).is_some() && !over_path_type_anchor(cx, p))
-            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, cx.point_tol())).is_some()
+            || self.over_focused_spine_handle(cx, p)
     }
 
     /// Press on a frame anchor of area type: Shift toggles it among the selected frame anchors;
