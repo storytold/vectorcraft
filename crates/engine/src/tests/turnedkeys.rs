@@ -283,6 +283,141 @@ fn a_warp_point_of_a_turned_key_sent_where_it_is_leaves_the_warp() {
     }
 }
 
+/// The box (220, 240)–(280, 260) in a top object envelope whose outline is the same box with an
+/// anchor (number 1) on its top side at x = 250, joined to anchor 0 by a curve. Its blend draws it
+/// turned a quarter turn.
+fn quarter_turned_top_object(s: &mut Session) -> NodeId {
+    let a = rect(s, (50.0, 50.0), (20.0, 20.0));
+    let art = rect(s, (250.0, 250.0), (60.0, 20.0));
+    let d = "M220 240 C230 244 240 244 250 240 L280 240 L280 260 L220 260 Z";
+    let top = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+    s.execute("select.set", &json!({"ids": [art.0, top.0]})).unwrap();
+    let e = id_of(&s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap());
+    blend_round(s, (a, Point::new(50.0, 50.0)), (e, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    assert_ne!(vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, e), craft_geom::Affine::IDENTITY);
+    e
+}
+
+/// The outline of top object envelope `id` where the canvas draws it.
+fn drawn_outline(s: &Session, id: NodeId) -> craft_geom::PathData {
+    vectorcraft_doc::live::envelope_outline(&drawn_object(&s.doc().unwrap().doc, id).unwrap()).unwrap().clone()
+}
+
+/// The anchors of that outline.
+fn outline_points(s: &Session, id: NodeId) -> Vec<Point> {
+    drawn_outline(s, id).anchors().map(|(.., a)| a.p).collect()
+}
+
+/// An anchor, a handle and several anchors of a top object envelope in a turned key go where they
+/// are sent on the canvas, each in one undo step, and the rest of the outline stays where it is
+/// drawn. Without `drawn` the coordinates are the stored ones. The moves go along the spine, which
+/// keeps its direction at the key.
+#[test]
+fn outline_anchors_of_a_turned_key_land_where_they_are_sent() {
+    let mut s = session();
+    let e = quarter_turned_top_object(&mut s);
+    let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+    let to = at[2] + craft_geom::Vec2::new(0.0, 14.0);
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 2, "x": to.x, "y": to.y, "drawn": true})).unwrap();
+    let at = with_moved(&at, &[2], (0.0, 14.0));
+    assert_at(&outline_points(&s, e), &at, "one anchor");
+
+    let end = drawn_outline(&s, e).subpaths[0].anchors[1].h_in + craft_geom::Vec2::new(-9.0, 4.0);
+    let p = json!({"id": e.0, "index": 1, "handle": 1, "x": end.x, "y": end.y, "independent": true, "drawn": true});
+    s.execute("object.mesh.movePoint", &p).unwrap();
+    assert_at(&[drawn_outline(&s, e).subpaths[0].anchors[1].h_in], &[end], "a handle");
+    assert_at(&outline_points(&s, e), &at, "the anchors with the handle moved");
+
+    let items = json!([{"id": e.0, "points": [2, 3]}]);
+    s.execute("object.mesh.movePoints", &json!({"items": items, "dx": 0, "dy": 11, "drawn": true})).unwrap();
+    let at = with_moved(&at, &[2, 3], (0.0, 11.0));
+    assert_at(&outline_points(&s, e), &at, "several anchors");
+    assert_eq!(undo_steps(&s), steps + 3);
+
+    let before = stored(&s, e);
+    let first = |n: &Node| vectorcraft_doc::live::envelope_outline(n).unwrap().subpaths[0].anchors[0].p;
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": [0], "dx": 0, "dy": -10})).unwrap();
+    assert_at(&[first(&stored(&s, e))], &[first(&before) - craft_geom::Vec2::new(0.0, 10.0)], "a stored offset");
+}
+
+/// The anchors and handles of a top object's outline in a turned key, sent to where they are drawn,
+/// leave the envelope as it is and record no undo step.
+#[test]
+fn an_outline_anchor_of_a_turned_key_sent_where_it_is_changes_nothing() {
+    let mut s = session();
+    let e = quarter_turned_top_object(&mut s);
+    // Off the round coordinates, where a turn and its inverse round.
+    let points = json!([0, 1, 2, 3, 4]);
+    s.execute("object.mesh.movePoints", &json!({"id": e.0, "points": points, "dx": 0.1234567, "dy": 0.7654321})).unwrap();
+    s.execute("object.mesh.movePoint", &json!({"id": e.0, "index": 2, "x": 291.37, "y": 236.91})).unwrap();
+    let (before, steps) = (stored(&s, e), undo_steps(&s));
+    for (index, (.., a)) in drawn_outline(&s, e).anchors().enumerate() {
+        for (handle, at) in [(None, a.p), (Some(0), a.h_out), (Some(1), a.h_in)] {
+            let p = json!({"id": e.0, "index": index, "handle": handle, "x": at.x, "y": at.y, "drawn": true});
+            s.execute("object.mesh.movePoint", &p).unwrap();
+            assert_eq!((stored(&s, e), undo_steps(&s)), (before.clone(), steps), "anchor {index}, handle {handle:?}");
+        }
+    }
+}
+
+/// Taking anchors out of a top object's outline in a turned key leaves the others where they are
+/// drawn: by number, with Delete, and with Delete that also takes an anchor of another path.
+#[test]
+fn removing_outline_anchors_of_a_turned_key_leaves_the_others_in_place() {
+    for how in ["object.mesh.deletePoint", "edit.clear", "edit.clear with a path"] {
+        let mut s = session();
+        let e = quarter_turned_top_object(&mut s);
+        let path = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+        let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+        if how == "object.mesh.deletePoint" {
+            for index in [3, 2] {
+                s.execute(how, &json!({"id": e.0, "index": index})).unwrap();
+            }
+            assert_eq!(undo_steps(&s), steps + 2);
+        } else {
+            s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+            if how != "edit.clear" {
+                pick(&mut s, &[(path, &[0])]);
+            }
+            s.execute("edit.clear", &json!({"points": [{"id": e.0, "points": [2, 3]}]})).unwrap();
+            assert_eq!(undo_steps(&s), steps + 1, "{how}");
+        }
+        assert_at(&outline_points(&s, e), &[at[0], at[1], at[4]], how);
+    }
+}
+
+/// Direct Selection picks and drags the outline's anchors of a top object envelope in a turned key
+/// where they are drawn.
+#[test]
+fn direct_selection_drags_outline_anchors_of_a_turned_key_where_they_are_drawn() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut s = session();
+    let e = quarter_turned_top_object(&mut s);
+    s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("directSelection", v).unwrap();
+    let drag = |s: &mut Session, from: Point, to: Point| {
+        for (kind, p) in [(PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+        }
+    };
+    let (at, steps) = (outline_points(&s, e), undo_steps(&s));
+    drag(&mut s, at[2], at[2] + craft_geom::Vec2::new(0.0, 23.0));
+    let at = with_moved(&at, &[2], (0.0, 23.0));
+    assert_at(&outline_points(&s, e), &at, "the dragged anchor");
+    assert_eq!(undo_steps(&s), steps + 1);
+    for (anchor, shift) in [(0, false), (4, true)] {
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            let mut ev = PointerEvent::new(kind, at[anchor].x, at[anchor].y);
+            ev.mods.shift = shift;
+            s.pointer(&ev, v).unwrap();
+        }
+    }
+    let picked: Vec<_> = s.tool_mesh_points().into_iter().flat_map(|points| points.iter().copied()).collect();
+    assert_eq!(picked, [(e, 0), (e, 4)]);
+    assert_eq!(undo_steps(&s), steps + 1, "clicks move nothing");
+}
+
 /// A command run while type is being typed first keeps the typing as its own step. The turned key it
 /// edits still keeps its placement.
 #[test]

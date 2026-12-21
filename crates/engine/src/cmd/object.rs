@@ -40,7 +40,7 @@ pub(crate) use bounds::{bounds_rewrite, object_bounds_transform, object_bounds_t
 pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
 pub use compound::selection_has_clipping_release_target;
-pub(super) use compound::{as_clipping_path, copy_transparency, make_clipping_path, release_clip};
+pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_kind, make_clipping_path, release_clip};
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
     keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,
