@@ -487,11 +487,14 @@ pub struct Prefs {
     pub update_links: String,
     /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
     /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
-    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
-    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// outlines the file draws). The app sends it as `textAsDefault`, which applies to PDF pages
+    /// imported from `.ai` files only when `pdf_text_as_for_ai` is enabled, never to `.ait` files,
+    /// to a PDF saved with an editor's copy of its art or with Preserve Editing, or
     /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
     /// picked there.
     pub pdf_text_as: String,
+    /// Apply the PDF text choice to .ai files when their artwork is imported from PDF pages.
+    pub pdf_text_as_for_ai: bool,
     // Clipboard Handling
     pub copy_as_svg: bool,
     /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
@@ -979,6 +982,7 @@ impl Default for Prefs {
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
+            pdf_text_as_for_ai: false,
             copy_as_svg: true,
             copy_as_pdf: true,
             copy_aicb: false,

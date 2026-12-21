@@ -790,6 +790,17 @@ fn a_pdf_opened_without_the_dialog_takes_the_pdf_text_preference() {
     confirm(&mut app).unwrap();
     opened(&mut app);
     assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+    assert!(!app.session.prefs.pdf_text_as_for_ai);
+    app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
+    io::open_document(&mut app, "one.ai", &one, None, &json!({})).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 0, "opt-in applies to imported AI text");
+    assert!(import_pdf::offer(&mut app, "two.ai", &two_pages(false, None), None, None));
+    assert_eq!(field(&app, "textAs"), "outlines");
+    set(&mut app, "textAs", json!("text"));
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(app.session.prefs.pdf_text_as, "outlines", "an AI choice stays local");
     // An open with linkPages keeps the file's own text, which linked pages show.
     let dir = vectorcraft_testkit::TempDir::new("import-pdf-text-link-pages");
     let path = dir.join("one.pdf").to_string_lossy().into_owned();
@@ -1014,6 +1025,12 @@ fn a_text_as_default_given_is_not_replaced_by_the_preference() {
     opened(&mut app);
     assert_eq!(type_objects(&app), 3, "page 1 placed with its text as type");
     assert_eq!(app.session.prefs.pdf_text_as, "outlines", "the preference stays");
+    app.run("prefs.set", json!({"key": "pdfTextAsForAi", "value": true})).unwrap();
+    assert!(import_pdf::offer(&mut app, "two.ai", &text_pages(2), None, Some(&json!({"link": false, "textAsDefault": "outlines"}))));
+    assert_eq!(field(&app, "textAs"), "outlines");
+    confirm(&mut app).unwrap();
+    opened(&mut app);
+    assert_eq!(type_objects(&app), 3, "AI placement honors its displayed default");
 }
 
 /// OK keeps the Text choice in the preference only when it was picked: a `textAs` a place gives
