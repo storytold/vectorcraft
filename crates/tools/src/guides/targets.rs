@@ -1817,7 +1817,7 @@ impl Targets {
             let moved = *r + d;
             let mut spaced = false;
             for (x, lined_up) in [true, false].into_iter().zip(aligned) {
-                if let Some((shift, _)) = self.even_spacing(moved, x, tol).filter(|_| !lined_up) {
+                if !lined_up && let Some((shift, _)) = self.even_spacing(moved, x, tol) {
                     *(if x { &mut d.x } else { &mut d.y }) += shift;
                     taken[usize::from(!x)] = true;
                     spaced = true;

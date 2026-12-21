@@ -488,7 +488,11 @@ fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
-    let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
+    thread_local! {
+        static REPLACE_ROWS: RefCell<Memo<Document, Vec<Entry<String>>>> = RefCell::new(Memo::default());
+    }
+    let entries = REPLACE_ROWS
+        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -504,7 +508,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
-            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), &entries).show(ui))
+            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
         let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
