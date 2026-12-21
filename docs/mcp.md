@@ -15148,7 +15148,15 @@ A saved or Recent preset whose size (up to 3,999,856 pt), `artboards` (1 to
 1,000), spacing (0 to 100,000 pt) or bleed (0 to 72 pt a side) lies outside those ranges is read with the nearer end of
 each range, and a size of 0 or less is read as 1 pt.
 The desktop app's `file.newDialog` (Cmd/Ctrl+N) opens the New Document dialog on the first Recent entry, or on the
-Print category's Letter while Recent is empty. The dialog opens in Preferences › Units › General (`unitsGeneral`),
+Print category's Letter while Recent is empty. With the `newDocumentClipboardPreset` preference on (Preferences ›
+General › New Document › Offer a Clipboard Preset Sized to Copied Art, VectorCraft's own preference, off by default),
+Recent starts with a Clipboard card as wide and tall as the visual bounds of the objects on VectorCraft's clipboard,
+in Preferences › Units › General, and the dialog opens on it. Every built-in, Recent and Saved card narrower or
+shorter than that art (as turned by the orientation) shows "Too small" before its title; the built-in and Recent cards
+also show the art's size in their hover text. The clipboard is read once, when the dialog opens; there is
+no Clipboard card while the clipboard holds no objects (only artboards or guides included) or when a side of the art
+is outside the sizes `file.new` accepts. `file.newPresets` lists the same settings as `clipboard` while the preference is
+on; `file.new` takes them as explicit settings (`width`, `height`, `units`), since no preset is named after them. With the preference off, the dialog is unchanged. The dialog opens in Preferences › Units › General (`unitsGeneral`),
 also when the Recent entry was made in other units. An entry made in pixels, and an entry that is a saved preset in
 the units it was saved in, keep their units. Clicking another Recent or Saved card brings back the units that card was
 made in. Units chosen in the dialog's Units menu, or set with `ui.dialog.set` (the `units` field), stay when another
