@@ -14,18 +14,21 @@
 //!   or a handle of the point last clicked → `object.mesh.movePoint` previews ([`MeshEdit`]);
 //!   Shift-click mesh points to pick several (Shift-click a picked one to drop it): a drag of one
 //!   moves them all (`object.mesh.movePoints`) and the arrow keys nudge them. Alt-click a mesh
-//!   point → `object.mesh.deletePoint`. Clicking a gradient mesh's point selects the mesh, and the
+//!   point → `object.mesh.deletePoint`. The anchors of a top object envelope's outline pick, drag
+//!   and delete the same way; a click on one selects the envelope, and a click elsewhere on the
+//!   envelope adds no line. Clicking a gradient mesh's point selects the mesh, and the
 //!   next solid fill color or Transparency panel opacity goes to just the picked points. Escape
 //!   during a drag cancels it.
 
 use craft_geom::Point;
 use craft_geom::kurbo::{CubicBez, ParamCurveNearest};
 use serde_json::json;
+use vectorcraft_doc::live::envelope_outline;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::drawn::on_canvas;
-use crate::meshedit::{MeshEdit, MeshGrab, drawn_grid, grid_of, may_have_grid};
+use crate::meshedit::{EditPoints, MeshEdit, MeshGrab, drawn_grid, grid_of};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 const FEEDBACK: [u8; 3] = [0x4f, 0x9d, 0xff];
@@ -420,13 +423,14 @@ impl MeshTool {
         Some(out)
     }
 
-    /// Meshes (gradient meshes, and mesh and warp envelopes) to consider for point hits: selected
-    /// ones first, then any in the document, in isolation mode any in the isolated object.
+    /// Meshes (gradient meshes and envelopes, a top object's outline included) to consider for point
+    /// hits: selected ones first, then any in the document, in isolation mode any in the isolated
+    /// object.
     fn meshes(cx: &ToolContext) -> Vec<NodeId> {
-        let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(may_have_grid)).collect();
+        let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(EditPoints::may_be_on)).collect();
         let mut rest = vec![];
         cx.doc.walk(|n| {
-            if may_have_grid(n) {
+            if EditPoints::may_be_on(n) {
                 rest.push(n.id);
             }
         });
@@ -464,10 +468,11 @@ impl Tool for MeshTool {
                         self.edit.unfocus();
                         return vec![Action::Exec("object.mesh.deletePoint".into(), json!({"id": g.id.0, "index": g.index}))];
                     }
-                    // A gradient mesh's point is picked for the next fill colour, so its mesh is
-                    // what gets selected (with Shift, added to the selection).
+                    // A gradient mesh's point is picked for the next fill color, and an outline's
+                    // anchor for Delete, so the mesh or envelope is what gets selected (with Shift,
+                    // added to the selection).
                     let mut out = vec![];
-                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_))) {
+                    if cx.doc.node(g.id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_)) || envelope_outline(n).is_some()) {
                         if ev.mods.shift && !cx.selection.contains(g.id) {
                             out.push(Action::Exec("select.add".into(), json!({"ids": [g.id.0]})));
                         } else if !ev.mods.shift && cx.selection.objects != [g.id] {
@@ -510,7 +515,7 @@ impl Tool for MeshTool {
                 }
                 vec![]
             }
-            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(cx, p)).unwrap_or_default(),
+            PointerKind::Drag => self.slide_to(cx, p).or_else(|| self.edit.drag_to(cx, p, ev.mods.alt)).unwrap_or_default(),
             PointerKind::Up => {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
@@ -559,6 +564,9 @@ impl Tool for MeshTool {
     }
     fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
         Some(self.edit.selection())
+    }
+    fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
+        self.edit.keep(picked);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {

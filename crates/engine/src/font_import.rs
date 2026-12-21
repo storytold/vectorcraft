@@ -22,7 +22,130 @@ mod woff2;
 pub const MAX_FONT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const CMD: &str = "document.importFontOutlines";
 const LIST_CMD: &str = "document.fontCollectionFaces";
+const COVERAGE_CMD: &str = "document.fontFileCoverage";
 const STANDALONE: &str = "Choose a standalone TTF, OTF, WOFF, or WOFF2 font.";
+
+/// An immutable, bounded font selected for browsing its physical faces and nominal mappings.
+/// Browsing uses these bytes, and an inline outline import can use the same contents.
+#[derive(Clone)]
+pub struct FontOutlineBrowse {
+    name: String,
+    bytes: std::sync::Arc<Vec<u8>>,
+    faces: Option<std::sync::Arc<Vec<craft_font_store::FontCollectionFace>>>,
+}
+
+impl std::fmt::Debug for FontOutlineBrowse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontOutlineBrowse").field("name", &self.name).field("size", &self.bytes.len()).finish_non_exhaustive()
+    }
+}
+
+/// Nominal mappings available for browsing, before outline validation at import.
+#[derive(Clone)]
+pub struct FontOutlineCoverage {
+    pub characters: std::sync::Arc<Vec<char>>,
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for FontOutlineCoverage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontOutlineCoverage").field("characters", &self.characters.len()).field("partial", &self.partial).finish()
+    }
+}
+
+impl FontOutlineBrowse {
+    /// Read a picked font with the same limit and file-or-inline input accepted by outline import.
+    pub fn read(params: &Value) -> crate::Result<Self> {
+        let bytes = read_input(COVERAGE_CMD, params)?;
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                params.get("path").and_then(Value::as_str).and_then(|path| std::path::Path::new(path).file_name()).and_then(|name| name.to_str())
+            })
+            .unwrap_or("Font")
+            .to_owned();
+        Self::from_captured(name, bytes)
+    }
+
+    /// Adopt bytes that the browser picker already read. Keep one snapshot without an inline encoding.
+    pub fn from_captured(name: String, bytes: Vec<u8>) -> crate::Result<Self> {
+        if name.trim().is_empty() {
+            return Err(bad(COVERAGE_CMD, "Choose a font file."));
+        }
+        if bytes.len() > MAX_FONT_IMPORT_BYTES {
+            return Err(bad(COVERAGE_CMD, "Choose a font file of at most 32 MiB."));
+        }
+        if bytes.starts_with(b"wOF2") && bytes.get(4..8) == Some(&b"ttcf"[..]) {
+            return Err(bad(COVERAGE_CMD, STANDALONE));
+        }
+        let faces = bytes
+            .starts_with(b"ttcf")
+            .then(|| craft_font_store::list_collection_faces(&bytes))
+            .transpose()
+            .map_err(|e| bad(COVERAGE_CMD, e.to_string()))?;
+        Ok(Self { name, bytes: std::sync::Arc::new(bytes), faces: faces.map(std::sync::Arc::new) })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn faces(&self) -> Option<&[craft_font_store::FontCollectionFace]> {
+        self.faces.as_ref().map(|faces| faces.as_slice())
+    }
+
+    /// The same collection identity that the existing native face chooser verifies at import.
+    pub fn collection_sha256(&self) -> Option<String> {
+        self.faces.as_ref().map(|_| craft_font_store::sha256_hex(&self.bytes))
+    }
+
+    pub fn coverage(&self, face_index: u32) -> crate::Result<FontOutlineCoverage> {
+        if self.faces.as_ref().is_some_and(|faces| faces.get(face_index as usize).is_none_or(|face| face.sfnt_format.is_none())) {
+            return Err(bad(COVERAGE_CMD, "Choose a supported face from the font collection."));
+        }
+        let coverage = craft_font_store::font_character_coverage(&self.bytes, face_index, MAX_FONT_IMPORT_BYTES)
+            .map_err(|error| bad(COVERAGE_CMD, error.to_string()))?;
+        Ok(FontOutlineCoverage {
+            characters: std::sync::Arc::new(coverage.mappings.into_iter().map(|mapping| mapping.character).collect()),
+            partial: coverage.coverage_partial,
+        })
+    }
+
+    /// Encode the captured bytes only when the user is ready to import selected outlines.
+    pub fn import_params(&self, face_index: u32, characters: &str) -> serde_json::Map<String, Value> {
+        let mut params = serde_json::Map::from_iter([
+            ("name".into(), json!(self.name)),
+            ("dataBase64".into(), json!(vectorcraft_format::base64_encode(&self.bytes))),
+            ("characters".into(), json!(characters)),
+        ]);
+        if self.faces.is_some() {
+            params.insert("faceIndex".into(), json!(face_index));
+        }
+        params
+    }
+}
+
+/// List a file's nominal coverage without creating a drawing or installing fonts.
+pub(crate) fn coverage_query(_: &mut crate::Session, params: &Value) -> crate::Result<Value> {
+    let fields = params.as_object().ok_or_else(|| bad(COVERAGE_CMD, "Specify the font file."))?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64" | "faceIndex")) {
+        return Err(bad(COVERAGE_CMD, "Unknown font file option."));
+    }
+    let browse = FontOutlineBrowse::read(params)?;
+    let index = params
+        .get("faceIndex")
+        .map(|value| {
+            value.as_u64().and_then(|index| u32::try_from(index).ok()).ok_or_else(|| bad(COVERAGE_CMD, "Choose a nonnegative font face index."))
+        })
+        .transpose()?;
+    if browse.faces().is_some() && index.is_none() {
+        return Err(bad(COVERAGE_CMD, "Choose a face from the font collection."));
+    }
+    let index = index.unwrap_or(0);
+    let coverage = browse.coverage(index)?;
+    Ok(json!({"faceIndex": index, "characters": coverage.characters.iter().collect::<String>(), "coveragePartial": coverage.partial}))
+}
 
 #[derive(Default)]
 struct Outline {
@@ -327,6 +450,50 @@ mod tests {
 
     fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         import_face(bytes, characters, None)
+    }
+
+    #[test]
+    fn coverage_rejects_woff2_collections_like_outline_import() {
+        let bytes = b"wOF2ttcf";
+        let result = FontOutlineBrowse::from_captured("Family.woff2".into(), bytes.to_vec());
+        assert!(result.is_err());
+        assert_eq!(import(bytes, "A").err().as_deref(), Some(STANDALONE));
+    }
+
+    #[test]
+    fn browses_nominal_characters_in_the_selected_physical_face_before_import() -> Result<(), String> {
+        let first = export(&Letters::from([('A', (Rect::new(0., 0., 220., 500.).to_path(0.1), 300))]), "First Face", "", "ttf")?;
+        let second = export(&Letters::from([('B', (Rect::new(50., -100., 520., 700.).to_path(0.1), 650))]), "Second Face", "", "ttf")?;
+        let packed = craft_font_store::encode_font_collection(&[&first, &second], MAX_FONT_IMPORT_BYTES).map_err(|error| error.to_string())?;
+        let source = json!({"name":"Family.ttc", "dataBase64":vectorcraft_format::base64_encode(&packed)});
+        let snapshot = FontOutlineBrowse::read(&source).map_err(|error| error.to_string())?;
+        assert_eq!(snapshot.name(), "Family.ttc");
+        assert_eq!(snapshot.faces().map(|faces| faces.len()), Some(2));
+        let first_coverage = snapshot.coverage(0).map_err(|error| error.to_string())?;
+        let second_coverage = snapshot.coverage(1).map_err(|error| error.to_string())?;
+        assert!(first_coverage.characters.contains(&'A') && !first_coverage.characters.contains(&'B'));
+        assert!(second_coverage.characters.contains(&'B') && !second_coverage.characters.contains(&'A'));
+        assert!(snapshot.coverage(2).is_err());
+        let mut session = crate::Session::new();
+        let before = session.documents().len();
+        assert!(session.execute(COVERAGE_CMD, &source).is_err());
+        let mut selected = source.clone();
+        selected["faceIndex"] = json!(1);
+        let query = session.execute(COVERAGE_CMD, &selected).map_err(|error| error.to_string())?;
+        assert_eq!(query["faceIndex"], 1);
+        assert_eq!(query["characters"], second_coverage.characters.iter().collect::<String>());
+        assert_eq!(session.documents().len(), before);
+        let imported = session.execute(CMD, &snapshot.import_params(1, "B").into()).map_err(|error| error.to_string())?;
+        assert_eq!(imported["glyphs"], 1);
+        assert_eq!(session.documents().len(), before + 1);
+        let standalone = json!({"name":"First.ttf", "dataBase64":vectorcraft_format::base64_encode(&first)});
+        let single = FontOutlineBrowse::read(&standalone).map_err(|error| error.to_string())?;
+        assert!(single.faces().is_none());
+        let coverage = single.coverage(0).map_err(|error| error.to_string())?;
+        assert!(coverage.characters.contains(&'A') && !coverage.characters.contains(&'B'));
+        assert!(single.coverage(1).is_err());
+        assert!(single.import_params(0, "A").get("faceIndex").is_none());
+        Ok(())
     }
 
     #[test]

@@ -147,10 +147,11 @@ pub use catalog::{
     EffectInfo, Lengths, WARP_STYLES, built_in_effect, effect_catalog, effect_info, is_length, length_range, plugin_effects, raster_px_range,
 };
 pub use distort::transform_translation;
-pub(crate) use geometry::{Budget, apply_one};
+pub(crate) use geometry::{Budget, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
 pub use geometry::{
-    Carry, GeomContext, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing, apply_geometry_carrying,
-    apply_geometry_with, live_outlines_failed, requires_complete_outlines, try_live_outlines,
+    Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
+    apply_geometry_carrying, apply_geometry_with, live_outlines_failed, measuring_effects, requires_complete_outlines, try_live_outlines,
+    try_whole_effects,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

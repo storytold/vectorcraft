@@ -2,12 +2,13 @@ use crate::cmd::{
     bad, fileio,
     newdoc::{side_error, side_in_range},
 };
-pub use crate::font_audit::{GlyphFilter, OutlineAudit, OutlineIssue, outline_audit};
+pub use crate::font_audit::{GlyphFilter, NamedOutlineIssue, OutlineAudit, OutlineIssue, outline_audit};
 use crate::font_design::GLYPH_LIMIT_ERROR;
 pub use crate::font_design::{Letters, MAX_MAPPED_GLYPHS};
 pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
 pub use crate::font_metadata::FontMetadata;
-pub use crate::font_opentype::{Features, GlyphMetrics, Style};
+pub use crate::font_opentype::{Features, GlyphMetrics, Style, VariationSequence};
+pub use craft_font_metrics::{Link as MetricLink, Links as MetricLinks, Metric};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +84,39 @@ fn artboard_character(name: &str) -> Result<Option<char>, String> {
     Ok(name.chars().next().filter(|_| name.chars().count() == 1))
 }
 
+/// Artboards with an explicit `glyph:` name identify glyphs independently of the Unicode cmap.
+/// Such glyphs can be reused by several variation sequences without creating nominal mappings.
+pub fn named_glyph_artboards(doc: &Document) -> Result<BTreeMap<&str, usize>, String> {
+    let mut glyphs = BTreeMap::new();
+    for (index, board) in doc.artboards.iter().enumerate() {
+        let Some(name) = board.name.trim().strip_prefix("glyph:") else { continue };
+        let name = name.trim();
+        if name.is_empty()
+            || name.len() > 63
+            || name.starts_with('.')
+            || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+        {
+            return Err(format!("Use a glyph name of 1 to 63 letters, digits, underscores or periods, starting without a period.\n{name}"));
+        }
+        if glyphs.insert(name, index).is_some() {
+            return Err(format!("Multiple artboards use this glyph name.\n{name}"));
+        }
+    }
+    if !glyphs.is_empty() {
+        let nominal = glyph_artboards(doc, "")?;
+        crate::font_design::validate_named_glyph_names(nominal.into_iter().map(|(character, _)| character), glyphs.keys().copied())?;
+    }
+    Ok(glyphs)
+}
+pub fn parse_variation_sequence(base: &str, selector: &str, target: &str) -> Result<VariationSequence, String> {
+    let base = artboard_character(base)?.ok_or("Enter one base character or Unicode code point.")?;
+    let selector = artboard_character(selector)?.ok_or("Enter one Unicode variation selector code point.")?;
+    if craft_font_cmap::is_variation_selector(base) || !craft_font_cmap::is_variation_selector(selector) {
+        return Err("Use a base character and a Unicode variation selector.".into());
+    }
+    let target = target.trim();
+    Ok(VariationSequence { base, selector, glyph: (!target.is_empty()).then(|| target.to_owned()) })
+}
 fn require_glyph_character(character: char) -> Result<(), String> {
     if !supported_glyph(character) {
         return Err(format!("Use a supported character for each glyph artboard.\nU+{:04X}", u32::from(character)));
@@ -91,6 +125,9 @@ fn require_glyph_character(character: char) -> Result<(), String> {
 }
 
 pub fn glyph_artboards(doc: &Document, sequence: &str) -> Result<Vec<(char, usize)>, String> {
+    if !sequence.is_empty() && doc.artboards.iter().any(|board| board.name.trim().starts_with("glyph:")) {
+        return Err(ARTBOARD_NAME_MAPPING_GUIDANCE.into());
+    }
     if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
         return Err("Enter one character for each artboard, in artboard order.".into());
     }
@@ -1559,6 +1596,35 @@ fn feature_source(p: &Value, cmd: &str) -> crate::Result<String> {
     Ok(source.strip_prefix('\u{feff}').unwrap_or(&source).to_owned())
 }
 
+/// Recalculates the linked values in a draft; saving remains an explicit operation.
+pub(crate) fn update_linked_metrics(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.updateLinkedFontMetrics";
+    let st = session.doc()?;
+    let FontOptions { sequence, baseline, auto_space, margin, mut features, .. } = parse_font_options(p, st.doc.unknown.get(KEY), CMD, true, false)?;
+    let doc = &st.doc;
+    let update = (|| -> Result<Features, String> {
+        // Initial numeric metrics use the same source contour and master selection as Set custom metrics.
+        for &ch in features.glyph_metric_links.keys() {
+            if !features.glyph_metrics.contains_key(&ch) {
+                let glyphs = collect_for_metric_defaults(doc, sequence, baseline, auto_space, margin, &features, ch)?;
+                let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
+                if outline.is_empty() {
+                    return Err("Draw the glyph before linking its metrics.".into());
+                }
+                let left_bearing = features.default_bearing(&glyphs, ch)?;
+                features.glyph_metrics.insert(ch, GlyphMetrics { advance: *advance, left_bearing });
+            }
+        }
+        let format = if features.true_type_bearings == Some(false) { "otf" } else { "ttf" };
+        let mut letters = collect_with_metrics(doc, sequence, baseline, auto_space, margin, &features, format)?;
+        features.glyph_metrics = features.updated_linked_metrics(&letters)?;
+        features.apply(&mut letters)?;
+        Ok(features)
+    })()
+    .map_err(|error| bad(CMD, error))?;
+    Ok(json!({"features": update}))
+}
+
 /// Returns a validated draft without saving it, as the Create Font rule editors do.
 pub(crate) fn import_feature_file(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     const CMD: &str = "document.importFontFeatures";
@@ -1826,7 +1892,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
             let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
-            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len(),"files":names}));
+            return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
@@ -1838,7 +1904,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     } else {
         export_with_warnings(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
-    let mut result = json!({"format":format,"glyphs":letters.len()});
+    let glyph_count = letters.len() + if format == "csv" { 0 } else { letters.named_glyphs.len() };
+    let mut result = json!({"format":format,"glyphs":glyph_count});
     if !warnings.is_empty() {
         result["warnings"] = json!(warnings);
     }
@@ -1940,7 +2007,7 @@ enum OutlineUse<'a> {
     MetricDefaults(char),
 }
 
-type GlyphBoard = (char, craft_geom::Rect, Affine);
+type GlyphBoard<K = char> = (K, craft_geom::Rect, Affine);
 
 pub(crate) fn rounded_advance(width: f64, height: f64) -> f64 {
     (width * (1000. / height)).round()
@@ -1949,6 +2016,7 @@ pub(crate) fn rounded_advance(width: f64, height: f64) -> f64 {
 struct ArtboardMapping {
     letters: Letters,
     boards: Vec<GlyphBoard>,
+    named_boards: Vec<GlyphBoard<String>>,
     sampled: Option<String>,
     families: Vec<Vec<char>>,
     /// The weight family drawings a sample or a single glyph needs, kept when the mapping leaves them out.
@@ -2031,7 +2099,13 @@ fn map_artboards(
     if baseline > 1000 {
         return Err("Use an integer baseline from 0 to 1,000.".into());
     }
-    let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default(), plan: Default::default(), fitted_offsets: Default::default() };
+    let mut letters = Letters {
+        baseline: baseline as i16,
+        glyphs: Default::default(),
+        named_glyphs: Default::default(),
+        plan: Default::default(),
+        fitted_offsets: Default::default(),
+    };
     let mut boards = Vec::new();
     let mut mapped = glyph_artboards(doc, sequence)?;
     mapped.sort_unstable_by_key(|(_, index)| *index);
@@ -2052,7 +2126,29 @@ fn map_artboards(
         letters.glyphs.insert(ch, (BezPath::new(), advance));
         boards.push((ch, r, artboard_to_font(r, baseline, scale)));
     }
-    if boards.is_empty() {
+    let mut named_boards = Vec::new();
+    if matches!(use_for, OutlineUse::Output(_)) {
+        let named = named_glyph_artboards(doc)?;
+        if letters.len() + named.len() > MAX_MAPPED_GLYPHS {
+            return Err(GLYPH_LIMIT_ERROR.into());
+        }
+        for (name, index) in named {
+            let rect = doc.artboards[index].rect;
+            let scale = 1000. / rect.height();
+            let advance = rounded_advance(rect.width(), rect.height());
+            if !rect.is_finite()
+                || rect.height() <= 0.
+                || rect.width() <= 0.
+                || !scale.is_finite()
+                || (!auto_space && !GLYPH_ADVANCE_RANGE.contains(&advance))
+            {
+                return Err(format!("The glyph artboard has an invalid size.\n{name}"));
+            }
+            letters.named_glyphs.insert(name.to_owned(), (BezPath::new(), if auto_space { 1 } else { advance as u16 }));
+            named_boards.push((name.to_owned(), rect, artboard_to_font(rect, baseline, scale)));
+        }
+    }
+    if boards.is_empty() && named_boards.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
     let sampled = sample
@@ -2097,7 +2193,7 @@ fn map_artboards(
             }
         }
     }
-    Ok(ArtboardMapping { letters, boards, sampled, families, master_boards })
+    Ok(ArtboardMapping { letters, boards, named_boards, sampled, families, master_boards })
 }
 
 pub(crate) struct OutlineSource<'a> {
@@ -2386,7 +2482,7 @@ fn apply_fitted_metric_origins(
     }
 }
 
-type GlyphShapes = BTreeMap<char, Vec<(PathData, FillRule)>>;
+type GlyphShapes<K = char> = BTreeMap<K, Vec<(PathData, FillRule)>>;
 
 /// The contours a weight master family exports.
 enum FamilyContours {
@@ -2396,7 +2492,7 @@ enum FamilyContours {
     Resolved(BezPath),
 }
 
-fn resolved_fill(ch: char, paths: &[(PathData, FillRule)]) -> Result<BezPath, String> {
+pub(crate) fn resolved_fill(ch: impl std::fmt::Display, paths: &[(PathData, FillRule)]) -> Result<BezPath, String> {
     let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
     craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
         .map(|fill| fill.to_bezpath())
@@ -2571,12 +2667,12 @@ fn required_shared_glyphs(families: &[Vec<char>], sample: Option<&str>, auto_spa
 
 /// `required` glyphs report every artwork error; other glyphs with an error are left out as unfinished.
 /// With `overlap_is_error`, artwork on overlapping artboards is an error for every glyph.
-fn collect_glyph_shapes(
+fn collect_glyph_shapes<K: Copy + Ord + std::fmt::Display>(
     doc: &Document,
-    boards: &[GlyphBoard],
-    required: impl Fn(char) -> bool,
+    boards: &[GlyphBoard<K>],
+    required: impl Fn(K) -> bool,
     overlap_is_error: bool,
-) -> Result<GlyphShapes, String> {
+) -> Result<GlyphShapes<K>, String> {
     let mut shapes = GlyphShapes::new();
     let mut unfinished = BTreeSet::new();
     for OutlineSource { bounds, rule, node, clipped, filled } in outline_sources(doc, &doc.symbol_boxes(), |_| {}, |source, _| source) {
@@ -2632,6 +2728,68 @@ fn collect_glyph_shapes(
     Ok(shapes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GlyphIdentity<'a> {
+    Nominal(char),
+    Named(&'a str),
+}
+
+impl std::fmt::Display for GlyphIdentity<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nominal(character) => std::fmt::Display::fmt(character, formatter),
+            Self::Named(name) => formatter.write_str(name),
+        }
+    }
+}
+
+fn collect_named_and_nominal_shapes(
+    doc: &Document,
+    letters: &mut Letters,
+    boards: &[GlyphBoard],
+    named: &[GlyphBoard<String>],
+    required: impl Fn(char) -> bool,
+    auto_space: bool,
+    margin: u16,
+) -> Result<GlyphShapes, String> {
+    if named.is_empty() {
+        return collect_glyph_shapes(doc, boards, required, false);
+    }
+    let mut all_boards: Vec<_> = boards.iter().map(|&(character, rect, matrix)| (GlyphIdentity::Nominal(character), rect, matrix)).collect();
+    all_boards.extend(named.iter().map(|(name, rect, matrix)| (GlyphIdentity::Named(name.as_str()), *rect, *matrix)));
+    let mut remaining: BTreeSet<_> = named.iter().map(|(name, _, _)| name.as_str()).collect();
+    let required_identity = |identity| match identity {
+        GlyphIdentity::Nominal(character) => required(character),
+        GlyphIdentity::Named(_) => true,
+    };
+    let shapes = collect_glyph_shapes(doc, &all_boards, required_identity, false)?;
+    let mut nominal = GlyphShapes::new();
+    for (identity, paths) in shapes {
+        match identity {
+            GlyphIdentity::Nominal(character) => {
+                nominal.insert(character, paths);
+            }
+            GlyphIdentity::Named(name) => {
+                let outline = resolved_fill(name, &paths)?;
+                if outline.is_empty() || !crate::font_design::has_fill(&outline).map_err(|error| format!("{error}\n{name}"))? {
+                    return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+                }
+                let target = letters.named_glyphs.get_mut(name).ok_or_else(|| format!("Missing glyph artboard.\n{name}"))?;
+                remaining.remove(name);
+                let glyph = if auto_space {
+                    crate::font_spacing::spacing_from_visible(&outline, &outline, margin).map_err(|error| format!("{error}\n{name}"))?
+                } else {
+                    (outline, target.1)
+                };
+                *target = glyph;
+            }
+        }
+    }
+    if let Some(name) = remaining.first() {
+        return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{name}"));
+    }
+    Ok(nominal)
+}
 fn collect_outlines(
     doc: &Document,
     sequence: &str,
@@ -2647,12 +2805,16 @@ fn collect_outlines(
     let only = if let OutlineUse::MetricDefaults(character) = use_for { Some(character) } else { None };
     features.check_composed_metrics(only)?;
     let doc = &*doc.without_edit_modes();
-    let ArtboardMapping { mut letters, boards, sampled, families, master_boards } =
+    let ArtboardMapping { mut letters, boards, named_boards, sampled, families, master_boards } =
         map_artboards(doc, sequence, baseline, auto_space, use_for, features)?;
     let sample = sampled.as_deref();
     let required_helpers = required_shared_glyphs(&families, sample, auto_space, features);
     let required = |ch| sample.is_none_or(|sample| sample.contains(ch)) || required_helpers.contains(&ch);
-    let shapes = collect_glyph_shapes(doc, &boards, required, false)?;
+    let shapes = if matches!(use_for, OutlineUse::Output(_)) {
+        collect_named_and_nominal_shapes(doc, &mut letters, &boards, &named_boards, required, auto_space, margin)?
+    } else {
+        collect_glyph_shapes(doc, &boards, required, false)?
+    };
     if matches!(use_for, OutlineUse::Output(_)) {
         let wanted = crate::font_gradients::sources(&features.layers)?;
         letters.plan.gradient_sources = crate::font_gradients::collect(doc, &boards, &wanted)?;
@@ -3236,6 +3398,80 @@ mod tests {
         Ok(doc)
     }
 
+    #[test]
+    fn named_artboards_keep_independent_outlines_and_advances() -> crate::Result<()> {
+        let mut doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
+        doc.artboards[1].name = "glyph:A.alt".into();
+        assert_eq!(named_glyph_artboards(&doc).map_err(|error| bad("font", error))?, BTreeMap::from([("A.alt", 1)]));
+        assert_eq!(glyph_artboards(&doc, "").map_err(|error| bad("font", error))?, vec![('A', 0)]);
+        assert!(glyph_artboards(&doc, "AB").is_err());
+        for (auto_space, expected_advance) in [(false, 600), (true, 280)] {
+            let letters = collect_outlines(&doc, "", 800, auto_space, 40, OutlineUse::Output("ttf"), &Features::default())
+                .map_err(|error| bad("font", error))?;
+            assert_eq!(letters.keys().copied().collect::<Vec<_>>(), vec!['A']);
+            let (outline, advance) = letters.named_glyphs.get("A.alt").ok_or_else(|| bad("font", "Missing named glyph"))?;
+            assert_eq!(*advance, expected_advance);
+            assert_eq!(outline.bounding_box().width(), 200.);
+            assert_eq!(outline.bounding_box().height(), 300.);
+        }
+        doc.artboards[0].name = "glyph:A.alt".into();
+        assert!(named_glyph_artboards(&doc).is_err());
+        for invalid in ["glyph:", "glyph:.notdef", "glyph:bad/name", "glyph:A alt"] {
+            doc.artboards[0].name = invalid.into();
+            assert!(named_glyph_artboards(&doc).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_named_glyphs_are_rejected_by_save_and_outline_audit() -> crate::Result<()> {
+        let doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
+        for name in ["uni0041", "space", "uni0020"] {
+            let mut doc = doc.clone();
+            doc.artboards[1].name = format!("glyph:{name}");
+            let features = Features {
+                variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some(name.into()) }],
+                ..Default::default()
+            };
+            assert!(outline_audit(&doc, "", 800, false, 50, &features).is_err(), "{name}");
+            let mut session = crate::Session::new();
+            session.add_document(doc, None);
+            let result = session.execute("document.setFontSettings", &json!({"family":"Variation Test", "features":features}));
+            assert!(result.is_err(), "{name}");
+            assert!(!session.doc()?.doc.unknown.contains_key(KEY));
+        }
+        let mut doc = doc;
+        doc.artboards[1].name = "glyph:uni0042".into();
+        assert!(named_glyph_artboards(&doc).is_ok(), "An unused nominal-style name can identify an alternate");
+        Ok(())
+    }
+
+    #[test]
+    fn saved_unicode_variation_sequences_drive_native_font_export() -> crate::Result<()> {
+        let mut doc = metric_artboards([('A', Rect::new(0., 0., 100., 200.).to_path(0.1)), ('B', Rect::new(10., 20., 210., 320.).to_path(0.1))])?;
+        doc.artboards[1].name = "glyph:A.alt".into();
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"variationSequences": [
+            {"base":"A", "selector":"\u{FE00}"},
+            {"base":"A", "selector":"\u{FE01}", "glyph":"A.alt"},
+        ]});
+        session.execute("document.setFontSettings", &json!({"family":"Variation Test", "features":features}))?;
+        assert_eq!(session.doc()?.doc.unknown[KEY]["features"]["variationSequences"], features["variationSequences"]);
+        let saved = (*session.doc()?.doc).clone();
+        let mut reopened = crate::Session::new();
+        reopened.add_document(saved, None);
+        let result = reopened.execute("document.exportFont", &json!({"format":"ttf"}))?;
+        assert_eq!(result["glyphs"], 2);
+        let bytes = result["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode).ok_or_else(|| bad("font", "Missing font"))?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| bad("font", error.to_string()))?;
+        assert_eq!(face.glyph_variation_index('A', '\u{FE00}'), face.glyph_index('A'));
+        let alternate = face.glyph_variation_index('A', '\u{FE01}').ok_or_else(|| bad("font", "Missing variation glyph"))?;
+        assert_ne!(Some(alternate), face.glyph_index('A'));
+        assert_eq!(face.glyph_bounding_box(alternate).map(|bounds| (bounds.x_min, bounds.x_max)), Some((130, 330)));
+        assert!(reopened.execute("document.exportFont", &json!({"format":"svg"})).is_err());
+        Ok(())
+    }
     fn component_artboards(glyphs: &[(char, Option<Rect>)]) -> crate::Result<Document> {
         let mut doc = Document::new(600., 1000.);
         let layer = doc.layers[0].id;

@@ -2542,6 +2542,78 @@ fn a_transparency_set_in_a_dictionary_s_art_stays_after_it() {
     assert_eq!((paths[1].opacity, paths[1].blend), (1.0, BlendMode::Normal), "the state the text's art set");
 }
 
+/// A text object of story `story` whose frame is a box at x `x`, its art `paint` and the operator `op`.
+fn framed_text(story: u32, x: f64, paint: &str, op: &str) -> String {
+    format!(
+        "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{paint}{}{op}\nX+\n; /ConfiningPath ,\n\
+         2 /TextAntialiasing ,\n;\n",
+        rect_path(x, 0.0, x + 10.0, 10.0)
+    )
+}
+
+/// The fills and strokes that each of `art`'s text slots holds for its frame.
+fn frame_paints(art: &[Arc<Node>]) -> Vec<Option<Node>> {
+    art.iter().filter(|n| slot_of(n.name.as_deref()).is_some()).map(|n| n.type_path_shape()).collect()
+}
+
+#[test]
+fn a_text_s_slot_holds_the_paint_of_its_frame() {
+    // GUARDS: the fill and the stroke of an area text's frame were dropped with its dictionary: a
+    // filled text box came in as its text alone. The writer leaves out what doesn't change, so the
+    // frame of the next text, or the next object, has no operators for the paint it shares.
+    let paint = format!("{RED}0 0 1 0 0 0 1 XA\n3 w\n[4 2]0 d\n");
+    let body = [framed_text(0, 0.0, &paint, "b"), framed_text(1, 20.0, "", "b"), framed_text(2, 40.0, "", "n"), rect_path(60.0, 0.0, 70.0, 10.0)];
+    let a = art(&read_ok(&layer(&format!("{}b\n", body.concat()))).doc);
+    assert_eq!(a.len(), 4, "three texts and a path: {a:#?}");
+    let frames = frame_paints(&a);
+    let [Some(first), Some(second), None] = frames.as_slice() else { panic!("{frames:#?}") };
+    assert_eq!(first.appearance.items.len(), 2, "a fill and a stroke: {:?}", first.appearance);
+    assert_eq!(second.appearance.items, first.appearance.items, "the next text's frame");
+    assert_eq!(a[3].appearance.items, first.appearance.items, "the next object");
+    let x = |n: &Node| n.geometric_bounds().unwrap().x0;
+    assert!((x(second) - x(first) - 20.0).abs() < 1e-6, "each where its own text is");
+}
+
+#[test]
+fn a_text_s_frame_takes_the_transparency_of_its_text_object() {
+    // GUARDS: half-opaque each on its own, the frame would show through the text in front of it; and
+    // a transparency written after the text object was its text's alone, its frame left opaque.
+    let read = |body: &str| {
+        let r = read_ok(&layer(body));
+        let a = art(&r.doc);
+        let frame = frame_paints(&a).remove(0).expect("the frame's paint");
+        let rows: Vec<(f32, BlendMode)> = frame.appearance.items.iter().map(|i| (i.opacity(), i.blend())).collect();
+        ((a[0].opacity, a[0].blend), rows, r.warnings)
+    };
+    let plain = (1.0, BlendMode::Normal);
+    let half = (0.5, BlendMode::Normal);
+    let after = |state: &str| format!("{state} 0 0 0 Xy\n0 0 Xd\n6 () XW\n");
+    let before = read(&format!("0 0.5 0 0 0 Xy\n{}", framed_text(0, 0.0, RED, "f")));
+    assert_eq!((before.0, before.1), (half, vec![plain]), "set before the text");
+    let trailing = read(&format!("{}{}", framed_text(0, 0.0, RED, "f"), after("0 0.5")));
+    assert_eq!((trailing.0, trailing.1), (half, vec![plain]), "set after it");
+    assert!(trailing.2.is_empty(), "{:?}", trailing.2);
+    // One that the frame's own art sets is the frame's.
+    let multiply = format!("1 0.25 0 0 0 Xy\n{RED}");
+    let own = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 1")));
+    assert_eq!((own.0, own.1), (plain, vec![(0.25, BlendMode::Multiply)]), "set in the frame's art");
+    assert!(own.2.is_empty(), "{:?}", own.2);
+    // Beside another of the text object's there is no place for it.
+    let both = read(&format!("{}{}", framed_text(0, 0.0, &multiply, "f"), after("0 0.5")));
+    assert_eq!((both.0, both.1), (half, vec![plain]));
+    assert!(both.2.iter().any(|w| w.contains("transparency of its own")), "{:?}", both.2);
+}
+
+#[test]
+fn a_text_frame_hidden_in_its_own_art_doesnt_paint() {
+    // GUARDS: `1 Xw` in the frame's art hides it, whatever its text object does.
+    for (hide, painted) in [("1 Xw\n", false), ("", true)] {
+        let a = art(&read_ok(&layer(&framed_text(0, 0.0, &format!("{hide}{RED}"), "f"))).doc);
+        let paths = a.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
+        assert_eq!((paths, frame_paints(&a)[0].is_some(), a[0].visible), (0, painted, true), "{hide:?}: {a:#?}");
+    }
+}
+
 #[test]
 fn a_transparency_set_in_a_clipping_group_stays_after_it() {
     // GUARDS: `Q` ends a clipping group but doesn't take the transparency back to what it was at
@@ -7044,9 +7116,15 @@ fn versioned_content_that_does_not_end_is_read_with_a_note() {
 #[test]
 fn non_native_art_that_is_not_a_pdf_is_left_out_with_a_note() {
     let foreign = "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n%,u@!!/MSk8%41#ocdN=10d&\n%_O%*mGn(RduU.]4`[u[.f\n%_;(]<[%\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n0 0 Xd\n6 () XW\n0 Ae\n";
-    let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
-    assert_eq!(art(&s.doc).len(), 1);
-    assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{:?}", s.warnings);
+    // GUARDS: the data's end split across two lines (`~` ending one, `%>` starting the next) wasn't
+    // found, so the rest of the layer was skipped as data.
+    for split in [false, true] {
+        let foreign = if split { foreign.replace("\\~>\n", "\\~\n%>\n") } else { foreign.to_string() };
+        assert_eq!(foreign.contains("~\n%>"), split);
+        let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
+        assert_eq!(art(&s.doc).len(), 1, "split {split}");
+        assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "split {split}: {:?}", s.warnings);
+    }
 }
 
 /// The same data in a symbol's definition: its `%_` line with a `(` opens no string, so the
@@ -8994,29 +9072,36 @@ fn an_object_with_bas_relief_comes_in_with_its_settings() {
     ]
     .concat();
     let lines: String = crate::ps::ascii85(&settings).lines().map(|l| format!("%{l}\n")).collect();
-    let style = format!(
-        "%AI9_BeginArtStyles\n\
-        /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
-        /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
-        /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
-        {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
-        %AI9_EndArtStyles\n",
-        settings.len()
-    );
-    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
-    let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let r = read_ok(&format!("{style}{}", layer(&art_)));
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1);
-    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "the object, not its look");
-    let [relief] = a[0].appearance.effects.as_slice() else { panic!("{:#?}", a[0].appearance) };
-    assert_eq!(
-        (relief.id.as_str(), &relief.params),
-        ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"}))
-    );
-    assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    // GUARDS: a block whose end was split across two lines (`~` ending one, `%>` starting the next)
+    // wasn't read.
+    let split = lines.replace("~>\n", "~\n%>\n");
+    assert!(split.contains("~\n%>\n"));
+    for (lines, split) in [(lines, false), (split, true)] {
+        let style = format!(
+            "%AI9_BeginArtStyles\n\
+            /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+            /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
+            /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
+            {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
+            %AI9_EndArtStyles\n",
+            settings.len()
+        );
+        let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+        let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let r = read_ok(&format!("{style}{}", layer(&art_)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "split {split}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "split {split}: the object, not its look");
+        let [relief] = a[0].appearance.effects.as_slice() else { panic!("split {split}: {:#?}", a[0].appearance) };
+        assert_eq!(
+            (relief.id.as_str(), &relief.params),
+            ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"})),
+            "split {split}"
+        );
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "split {split}: {:?}", r.warnings);
+    }
 }
 
 #[test]

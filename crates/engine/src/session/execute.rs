@@ -1,3 +1,9 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use vectorcraft_doc::Document;
+use vectorcraft_tools::meshedit::{EditPoints, MeshPointSelection};
+
 use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
@@ -74,6 +80,26 @@ fn buffer_preview_command(
     it.preview_selection_changed |= selection_changed;
     it.preview_defaults_only = defaults_changed || ((basic || ran_defaults_only) && it.preview_defaults_only);
     it.preview_commands.push((id.to_string(), params));
+}
+
+/// IDs of picked objects whose point layouts differ between the two documents, or that are missing from either.
+pub(crate) fn renumbered_mesh_picks(before: &Document, after: &Document, picked: &MeshPointSelection) -> Vec<NodeId> {
+    if std::ptr::eq(before, after) {
+        return Vec::new();
+    }
+    let ids: BTreeSet<NodeId> = picked.iter().map(|(id, _)| *id).collect();
+    let paths = (ids.len() > 1).then(|| before.index_paths(ids.iter().copied()));
+    let old_node = |id| match &paths {
+        Some(paths) => paths.get(&id).and_then(|p| before.node_at(p)),
+        None => before.node_uncached(id),
+    };
+    let layout = |n| EditPoints::of(n).map(|points| points.layout());
+    ids.into_iter()
+        .filter(|id| match (old_node(*id), after.node(*id)) {
+            (Some(old), Some(new)) => old != new && layout(old) != layout(new),
+            _ => true,
+        })
+        .collect()
 }
 
 impl Session {
@@ -185,6 +211,9 @@ impl Session {
         // selection counts as a selection change ([`crate::DocState::selections`]), whichever way
         // it wrote the selection. The selections are compared by a summary that takes constant time.
         let before = self.active().map(|st| (st.uid, st.selections, selection_summary(&st.selection)));
+        let picks = [Some(&self.tool), self.lender.as_ref()]
+            .map(|tool| tool.and_then(|tool| tool.held_mesh_points()).filter(|points| !points.is_empty()).cloned());
+        let points_before = self.active().filter(|_| picks.iter().any(Option::is_some)).map(|st| (st.uid, st.doc.clone(), picks));
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         let history_font_poll = self.poll_fonts_before_command(id, params);
@@ -205,6 +234,13 @@ impl Session {
             && let Some(poll) = history_font_poll
         {
             self.restore_font_selection_after_failed_history_poll(poll);
+        }
+        if let Some((uid, doc, picks)) = points_before {
+            for (slot, picked) in picks.into_iter().enumerate() {
+                if let Some(picked) = picked {
+                    self.keep_valid_mesh_picks(uid, &doc, picked, r.is_err(), slot);
+                }
+            }
         }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
@@ -255,6 +291,37 @@ impl Session {
             }
         }
         r
+    }
+
+    /// After a command, a step of a batch included, unpick the held mesh points on each
+    /// object of document `uid` whose points have other numbers than in `doc`, the document from
+    /// before it: an edit, Undo or Redo can renumber them. A command that failed (`failed`: a batch
+    /// that rolled back) gives back `picked`, the points picked before it, where their layout still
+    /// matches. During an interaction, save the baseline with the first dropped picks for restoration.
+    fn keep_valid_mesh_picks(&mut self, uid: u64, doc: &Arc<Document>, picked: MeshPointSelection, failed: bool, slot: usize) {
+        let Some(st) = self.active().filter(|st| st.uid == uid) else { return };
+        let tool = if slot == 0 { Some(&self.tool) } else { self.lender.as_ref() };
+        let Some(tool) = tool else { return };
+        let (same_doc, now) = (Arc::ptr_eq(doc, &st.doc), tool.held_mesh_points().filter(|points| !points.is_empty()));
+        if same_doc && (!failed || now.is_some_and(|now| Arc::ptr_eq(now, &picked))) {
+            return;
+        }
+        let picked = if failed { picked } else { now.cloned().unwrap_or_default() };
+        let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
+        let picked = if !renumbered.is_empty() {
+            if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+                it.mesh_picks_before_drop[slot].get_or_insert_with(|| (it.doc.clone(), picked.clone()));
+            }
+            Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
+        } else if failed {
+            picked
+        } else {
+            return;
+        };
+        let tool = if slot == 0 { Some(&mut self.tool) } else { self.lender.as_mut() };
+        if let Some(tool) = tool {
+            tool.keep_mesh_points(picked);
+        }
     }
 
     /// Run `f`, a top-level entry that changes the active document's rows, current layer or
@@ -407,7 +474,7 @@ impl Session {
         // Clear's menu needs a selection; an agent supplying explicit targets only needs a
         // document. The command validates those targets before making any edit. Cut and Copy given
         // the artboards the journal recorded need only a document too, whatever is selected and
-        // whichever tool is chosen.
+        // whichever tool is chosen, and so does Change Case given the characters the journal recorded.
         let given = given_ids(spec.params, params);
         // The guide commands take ruler guides by index; an object command given one's id is refused.
         if !TAKES_GUIDE_IDS.contains(&id)
@@ -429,8 +496,9 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && params.get("ids").is_some())
+        let enabled = if (id == "edit.clear" && (params.get("ids").is_some() || params.get("points").is_some_and(|v| !v.is_null())))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
+            || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
             cmd::has_doc(self)
         } else if select_first.is_some() {
