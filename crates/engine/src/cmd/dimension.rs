@@ -556,7 +556,7 @@ pub(crate) fn conform(doc: &mut Document) {
 /// Option colour `c` as a paint in the document's colour model: in a CMYK document black is K
 /// only (a rich four-ink black would print a black dimension in every plate) and other colours
 /// convert through the active colour settings.
-fn paint(c: [u8; 3], mode: ColorMode) -> Paint {
+pub fn paint(c: [u8; 3], mode: ColorMode) -> Paint {
     let rgb = Color::rgb8(c[0], c[1], c[2]);
     Paint::solid(match mode {
         ColorMode::Rgb => rgb,
