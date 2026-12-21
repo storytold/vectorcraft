@@ -493,3 +493,24 @@ fn the_icons_are_the_apps() {
         }
     }
 }
+
+#[test]
+fn recent_file_slots_show_their_numbers_in_one_column() {
+    let panel = shown(&["file.openRecent1", "file.openRecent30"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "30"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for id in ["file.openRecent1", "file.openRecent9", "file.openRecent30"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-open-recent"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id}");
+    }
+    assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
+    assert!(!super::super::icons::uses_command_icon("app.home"));
+}
