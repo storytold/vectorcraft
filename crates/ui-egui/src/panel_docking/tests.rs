@@ -256,6 +256,7 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let properties = h.tab("properties").expect("the main column's tabs are drawn");
     let swatches = h.icon("swatches").expect("the icon column is drawn");
     assert!(swatches.right() <= properties.left(), "the icon column is inside the main column");
+    assert!(h.icon("attributes").is_some_and(|rect| rect.is_positive()), "Attributes is visible in the default icon column");
     // The canvas takes the rest and gets the pointer: the Rectangle tool draws on it.
     let canvas = h.canvas();
     assert!(canvas.right() <= swatches.left() + 1.0 && canvas.width() > 800.0);
