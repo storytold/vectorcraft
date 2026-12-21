@@ -2374,7 +2374,6 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
     for pattern in &doc.patterns {
         patterns.entry(pattern.name.as_str()).or_insert(pattern);
     }
-    let brushes = vectorcraft_brush::BrushLookup::default();
     loop {
         if let Some(name) = scan.patterns_pending.pop() {
             let Some(pattern) = patterns.get(name.as_str()) else { continue };
@@ -2385,8 +2384,7 @@ pub(crate) fn symbol_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
             {
                 return true;
             }
-        } else if let Some(name) = scan.brushes_pending.pop() {
-            let Some(brush) = brushes.get(doc, &name) else { continue };
+        } else if let Some(brush) = scan.brushes_pending.pop() {
             for art in brush.art() {
                 let count = art.count_with_masks() as u64;
                 if count > scan.nodes_left {
@@ -2432,8 +2430,9 @@ struct SymbolScan<'a> {
     /// Pattern tiles encountered in the visible artwork and its symbol definitions.
     patterns_seen: HashSet<String>,
     patterns_pending: Vec<String>,
-    brushes_seen: HashSet<String>,
-    brushes_pending: Vec<String>,
+    brushes: BrushLookup,
+    brushes_seen: HashSet<(String, Option<Arc<str>>)>,
+    brushes_pending: Vec<Arc<Brush>>,
     /// The enclosing symbols, to avoid recursive expansion and limit nesting depth.
     path: Vec<String>,
     /// How much more art the scan inspects on cache misses; art past it counts as possibly
@@ -2454,6 +2453,7 @@ impl<'a> SymbolScan<'a> {
             as_defined: HashMap::new(),
             patterns_seen: HashSet::new(),
             patterns_pending: vec![],
+            brushes: BrushLookup::default(),
             brushes_seen: HashSet::new(),
             brushes_pending: vec![],
             path: vec![],
@@ -2483,9 +2483,10 @@ impl<'a> SymbolScan<'a> {
                 self.collect_pattern(item.paint());
                 if let AppearanceItem::Stroke(s) = item
                     && let Some(name) = &s.brush
-                    && self.brushes_seen.insert(name.clone())
+                    && self.brushes_seen.insert((name.clone(), s.brush_placement.clone()))
+                    && let Some(brush) = self.brushes.stroke(self.doc, s)
                 {
-                    self.brushes_pending.push(name.clone());
+                    self.brushes_pending.push(brush);
                 }
             }
             if let NodeKind::Text(t) = &n.kind {
