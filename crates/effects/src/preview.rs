@@ -2103,4 +2103,33 @@ mod tests {
             assert_eq!(bounds_in(&symbols, &n, a), n.bounds_in(&symbols, a, true));
         });
     }
+
+    /// The fill that replaces a trimmed stroke keeps the stroke's opacity, blend mode, visibility and overprint.
+    #[test]
+    fn a_trimmed_stroke_outline_keeps_the_stroke_opacity_and_blend() {
+        use craft_geom::{FillRule, shapes::ellipse};
+        use vectorcraft_doc::color::{BlendMode, Color};
+
+        let path = ellipse(Rect::new(10.0, 10.0, 70.0, 70.0));
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        (st.opacity, st.blend, st.overprint) = (0.25, BlendMode::Multiply, true);
+        let mut n = Node::new(NodeId(1), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+        n.appearance.items.push(AppearanceItem::Stroke(st.clone()));
+
+        stroke::with_trim_inner_lobes(true, || {
+            let art = trimmed_path_art(&n).expect("the stroke is trimmed");
+            let mut fills = vec![];
+            art.walk(&mut |c| {
+                for item in &c.appearance.items {
+                    if let AppearanceItem::Fill(f) = item {
+                        fills.push(f.clone());
+                    }
+                }
+            });
+            assert_eq!(fills.len(), 1, "{fills:?}");
+            let f = &fills[0];
+            assert_eq!(f.paint, st.paint);
+            assert_eq!((f.opacity, f.blend, f.visible, f.overprint), (st.opacity, st.blend, st.visible, st.overprint));
+        });
+    }
 }

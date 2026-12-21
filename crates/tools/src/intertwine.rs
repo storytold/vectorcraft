@@ -685,8 +685,12 @@ mod tests {
         arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
         let mut curve = Node::path(NodeId(3), PathData::from_bezpath(&path), Appearance::basic(Paint::None, black, 150.0));
         curve.appearance.stroke_mut().unwrap().cap = LineCap::Butt;
+        let curve_path = PathData::from_bezpath(&path);
         with_trim_inner_lobes(true, || {
-            assert!(effects::preview::drawn_own_art(&d.symbol_boxes(), &curve).is_some(), "the stroke is trimmed");
+            let st = curve.appearance.stroke().unwrap();
+            let trimmed = po::area(&effects::stroke::outline_region(&curve_path, FillRule::NonZero, st), FillRule::NonZero);
+            let full = po::area(&effects::stroke::outline_region_untrimmed(&curve_path, FillRule::NonZero, st), FillRule::NonZero);
+            assert!(trimmed.abs() + SLIVER < full.abs(), "the stroke is trimmed: {trimmed} vs {full}");
             assert!(!faces(&d, &[below.clone(), Arc::new(curve.clone())]).is_empty());
             curve.appearance.stroke_mut().unwrap().opacity = 0.0;
             let f = faces(&d, &[below, Arc::new(curve)]);
