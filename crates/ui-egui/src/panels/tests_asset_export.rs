@@ -486,7 +486,7 @@ fn the_preset_menu_saves_changes_and_opens_import_and_export() {
     save_changes(&p);
     assert_eq!(saved_preset(&p, "Pack")["formats"][0]["format"], "png");
     run(&p, "ui.assetExport.exportPreset", json!({}));
-    assert_eq!(log.borrow()[0].0, "Pack.vcexportpresets");
+    assert!(crate::io::has_dated_settings_filename(&log.borrow()[0].0, "Pack", "vcexportpresets"));
     run(&p, "ui.assetExport.importPreset", json!({}));
     assert_eq!(picker.requests().len(), 1, "Import Preset… asks for a file");
 }

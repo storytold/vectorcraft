@@ -1494,15 +1494,15 @@ impl Targets {
                 continue;
             }
             // The ruler guides that way count as lines too (#812).
-            let rulers: Vec<(f64, Point, Kind)> = self.rulers.iter().filter(|r| r.vertical == vertical).filter_map(|r| r.line_at(q, reach)).collect();
+            let rulers = self.rulers.iter().filter(|r| r.vertical == vertical).filter_map(|r| r.line_at(q, reach));
             // A line that far across the way crosses it at least that far along.
-            for (t, from, _) in lines_near(lines, v, reach).iter().chain(&rulers) {
+            for (t, from, _) in lines_near(lines, v, reach).iter().copied().chain(rulers) {
                 let s = (t - a) / d;
                 // Exactly on the line, whatever the rounding along the way.
-                let hit = if vertical { Point::new(*t, at.y + dir.y * s) } else { Point::new(at.x + dir.x * s, *t) };
+                let hit = if vertical { Point::new(t, at.y + dir.y * s) } else { Point::new(at.x + dir.x * s, t) };
                 let moved = hit.distance(q);
                 if moved <= reach && (!ray || s > 0.0) && best.is_none_or(|b| moved < b.0) {
-                    best = Some((moved, hit, *from));
+                    best = Some((moved, hit, from));
                 }
             }
         }
