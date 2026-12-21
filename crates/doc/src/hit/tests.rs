@@ -1770,6 +1770,13 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     let between_steps = Point::new(25.0, 30.0);
     let on_step_fill = Point::new(60.0, 30.0);
     let on_step_outline = Point::new(60.0, 20.5);
+    let painted = HitOptions { painted_live_art_only: true, ..Default::default() };
+    let evaluated = LIVE_EVALUATED.with(std::cell::Cell::get);
+    assert_eq!(hit_test(&d, between_steps, painted), None);
+    for _ in 0..3 {
+        assert_eq!(hit_test(&d, on_step_fill, painted).map(|hit| hit.leaf), Some(blend));
+    }
+    assert_eq!(LIVE_EVALUATED.with(std::cell::Cell::get), evaluated + 1);
     assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
     for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
         assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
@@ -1809,6 +1816,8 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     )
     .unwrap();
     let envelope_interior = Point::new(200.0, 30.0);
+    assert_eq!(hit_test(&d, envelope_interior, painted), None);
+    assert_eq!(hit_test(&d, Point::new(150.5, 30.0), painted).map(|hit| hit.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
@@ -2363,6 +2372,7 @@ fn masked_square(layer: bool) -> (Document, NodeId, NodeId, NodeId) {
 }
 
 const SELECTING: HitOptions = HitOptions {
+    painted_live_art_only: false,
     tol: 3.0,
     outline: false,
     path_only: false,

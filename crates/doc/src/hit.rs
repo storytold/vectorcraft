@@ -68,6 +68,8 @@ pub struct HitOptions {
     pub outline: bool,
     /// "Object Selection by Path Only" preference.
     pub path_only: bool,
+    /// Select blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Find painted fills, passing over strokes, outlines and object bounds.
     pub fill_only: bool,
     /// For [`hit_test_covering_art`], skip zero-opacity objects and fill rows. Include image
@@ -107,6 +109,7 @@ impl Default for HitOptions {
             tol: 3.0,
             outline: false,
             path_only: false,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -3253,13 +3256,16 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // art paints: a blend's keys and steps on a spine can reach past the keys and the spine,
         // and the strokes of an envelope's distorted contents past its bounds.
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } => {
-            if !opt.fill_only
+            if !opt.painted_live_art_only
+                && !opt.fill_only
                 && !opt.path_only
                 && !opt.outline
                 && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p))
             {
                 return Some(HitKind::Bounds);
             }
+            let _charge = opt.painted_live_art_only.then(ArtWalk::charge);
+            let _art_only = opt.painted_live_art_only.then(ArtOnly::set);
             hit_live_art(n, &live_art(symbols.document(), n, opt.outline), p, opt, symbols)
         }
         NodeKind::Repeat(_) if opt.outline => hit_live_art(n, &live_art(symbols.document(), n, true), p, opt, symbols),

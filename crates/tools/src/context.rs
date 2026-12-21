@@ -362,6 +362,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection hits blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
     /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
     /// starting a marquee.
@@ -601,6 +603,7 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -625,7 +628,12 @@ impl ToolContext<'_> {
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions {
+            clip_outlines: true,
+            unfilled_interiors: self.unfilled_interiors,
+            painted_live_art_only: self.painted_live_art_only,
+            ..self.hit_options()
+        }
     }
 }
 
