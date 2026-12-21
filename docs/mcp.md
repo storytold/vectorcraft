@@ -2431,7 +2431,7 @@ for exports and uses the save default for saves, explicit null is rejected; `px`
 with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the
 art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
-lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
+lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. When an SVG keeps its document's native physical unit (such as mm or in), the root dimensions and viewBox preserve the artboard's aspect ratio independently of `decimals`. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
 (the file) when it isn't UTF-8, and such files open again. `profile: "tiny12"` writes a simplified SVG Tiny 1.2
 (presentation attributes only; filters, masks, blend modes and embedded fonts left out, symbols as art, each with
@@ -16329,8 +16329,8 @@ embeds total at most 1 MiB, so a paste never reads a photo back as text, #2213),
 metafiles: the Windows app) and `image/png` (always; PDF, EMF and PNG need objects with an area). For a caller with
 read roots, the list leaves out `image/svg+xml`, and the SVG markup as `text/plain`, when
 `clipboard.exportSvg` would refuse the SVG. The SVG's `width` and `height` are written in the units of the document
-the objects were copied from, as Save As SVG writes them: a copy from a millimeter document gives its size in `mm`,
-and a copy from a document in points or pixels keeps unitless lengths at one pixel per point. Each one but the EMF has
+the objects were copied from: a copy from a millimeter document gives its size in `mm`,
+a copy from a points document gives its size in `pt`, and a copy from a pixel document gives unitless lengths. Each one but the EMF has
 a query command:
 `clipboard.exportSvg`, `clipboard.exportText` (null unless every copied object is type), `clipboard.exportPdf`
 (a one-page PDF, the page the objects' visual bounds) and `clipboard.exportPng {scale?}` (cropped to the objects,
