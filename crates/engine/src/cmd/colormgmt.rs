@@ -399,6 +399,12 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
     cms::for_document(rgb.as_deref(), cmyk.as_deref())
 }
 
+/// Handles on the carried profiles among `names`, so a document assigned a profile another
+/// document brought in keeps its bytes after that document closes.
+fn carried_owners<'a>(names: impl IntoIterator<Item = Option<&'a str>>) -> Vec<cms::DocumentProfile> {
+    names.into_iter().flatten().filter(|n| cms::profile_is_document_scoped(n)).filter_map(cms::carried_profile).collect()
+}
+
 fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.assignProfile";
     let (mut rgb, mut cmyk) = doc_profiles(&s.doc()?.doc);
@@ -420,8 +426,10 @@ fn assign_profile(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = pick("rgb", &mut rgb, cms::ProfileKind::Rgb)? | pick("cmyk", &mut cmyk, cms::ProfileKind::Cmyk)?;
     if changed {
         let profiles = vectorcraft_doc::ColorProfiles { rgb: rgb.clone(), cmyk: cmyk.clone() };
+        let owners = carried_owners([rgb.as_deref(), cmyk.as_deref()]);
         s.edit("Assign Profile", |d, _| {
             d.color_profiles = profiles;
+            d.profile_owners.extend(owners);
             Ok(())
         })?;
         // The document draws through its profiles now, and a Document Color Mode later in the same
@@ -1022,6 +1030,7 @@ pub(crate) fn apply_open_policies_choosing(
     if let (Some(name), Some(q)) = (assign, &question) {
         let label = q.model_label();
         notes.push(format!("the document was assigned the {label} profile “{name}”, as chosen when it was opened"));
+        d.profile_owners.extend(carried_owners([Some(name.as_str())]));
         match q.model {
             ColorMode::Rgb => d.color_profiles.rgb = Some(name),
             ColorMode::Cmyk => d.color_profiles.cmyk = Some(name),
