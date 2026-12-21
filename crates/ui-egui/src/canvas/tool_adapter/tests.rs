@@ -279,6 +279,18 @@ fn puppet_turn_rehovers_only_after_a_canvas_release() {
     pass(&mut app, vec![]);
     assert!(ring(&mut app), "release at a new valid point restores the idle ring without a pointer move");
     pass(&mut app, vec![button(end, true)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(start)]);
+    pass(
+        &mut app,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::ModifiersChanged(alt),
+        ],
+    );
+    pass(&mut app, vec![]);
+    assert!(ring(&mut app), "Alt pressed again after release restores the idle ring in the same frame");
+    pass(&mut app, vec![button(start, true)]);
     let outside = view.rect.max + egui::vec2(20.0, 20.0);
     pass(&mut app, vec![egui::Event::PointerMoved(outside), button(outside, false)]);
     pass(&mut app, vec![]);
