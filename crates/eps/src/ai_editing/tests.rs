@@ -17852,6 +17852,10 @@ fn symbol_art_keeps_live_point_and_area_type() {
         let art = &back.symbols.iter().find(|s| s.name == "Label").expect("symbol definition").art;
         let NodeKind::Text(text) = &art.kind else { panic!("expected live symbol type, got {:?}", art.kind) };
         assert!(text.plain_text().contains("Symbol label"));
-        assert_eq!(matches!(text.kind, TextKind::Area { .. }), area);
+        if area {
+            assert!(matches!(text.kind, TextKind::Area { .. }), "{:?}", text.kind);
+        } else {
+            assert!(matches!(text.kind, TextKind::Point), "{:?}", text.kind);
+        }
     }
 }
