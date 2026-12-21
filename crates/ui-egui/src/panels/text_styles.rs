@@ -5,6 +5,7 @@
 //! ([`StylesPanels`]). Alt on New first asks for the style's name (`ui.newCharStyle`, `ui.newParaStyle`).
 
 use std::cell::RefCell;
+use std::rc::Rc;
 
 // PLAN: the framework import paths below are assumed from the crate names; adjust to the app's re-exports.
 use craft::behavior::Selection;
@@ -126,32 +127,34 @@ fn duplicate(app: &mut VectorcraftApp, kind: Kind, names: &[String]) {
     }
 }
 
-/// (name, attrs, uses) for every style, Normal first, listed once per document version.
-fn styles(app: &mut VectorcraftApp, kind: Kind) -> Vec<(String, Map<String, Value>, u64)> {
+type StyleRows = Vec<(String, Map<String, Value>, u64)>;
+
+/// (name, attrs, uses) for every style, Normal first, listed and extracted once per document version.
+fn styles(app: &mut VectorcraftApp, kind: Kind) -> Rc<StyleRows> {
     thread_local! {
-        static MEMO: RefCell<[Memo<Document, Value>; 2]> = RefCell::new([Memo::default(), Memo::default()]);
+        static MEMO: RefCell<[Memo<Document, StyleRows>; 2]> = RefCell::new([Memo::default(), Memo::default()]);
     }
-    let Some((doc, revision)) = app.session.active().map(|st| (st.doc.clone(), st.revision)) else { return vec![] };
+    let Some((doc, revision)) = app.session.active().map(|st| (st.doc.clone(), st.revision)) else { return Rc::default() };
     let list = || {
         #[cfg(test)]
         LISTED.with(|n| n.set(n.get() + 1));
-        app.session.execute(&format!("{}.list", kind.prefix()), &json!({})).unwrap_or_default()
+        let v = app.session.execute(&format!("{}.list", kind.prefix()), &json!({})).unwrap_or_default();
+        v["styles"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|s| {
+                        (
+                            s["name"].as_str().unwrap_or("").to_string(),
+                            s["attrs"].as_object().cloned().unwrap_or_default(),
+                            s["uses"].as_u64().unwrap_or(0),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     };
-    let v = MEMO.with(|m| m.borrow_mut()[kind as usize].get(&doc, revision, list));
-    v["styles"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .map(|s| {
-                    (
-                        s["name"].as_str().unwrap_or("").to_string(),
-                        s["attrs"].as_object().cloned().unwrap_or_default(),
-                        s["uses"].as_u64().unwrap_or(0),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    MEMO.with(|m| m.borrow_mut()[kind as usize].get(&doc, revision, list))
 }
 
 #[cfg(test)]
