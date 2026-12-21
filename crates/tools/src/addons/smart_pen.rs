@@ -28,7 +28,8 @@ use craft_geom::{Anchor, BezPath, Point, Rect, SubPath, Vec2, constrain_angle_fr
 use craft_pathops::addons::pathtools::SMOOTH_RATIO;
 use craft_pathops::addons::pen::{leave_handle, straighten_segment};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::hit::walk_drawn;
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::direct::hit_handle_over;
 use crate::draw2::{anchor_in, hit_segment, segment_in, shown_paths};
@@ -171,10 +172,9 @@ impl SmartPenTool {
                 }
                 let editable = cx.doc.editable();
                 let mut items = vec![];
-                crate::draw2::walk_pickable(cx, |n| {
-                    if let NodeKind::Path { path, .. } = &n.kind
-                        && editable(n.id)
-                    {
+                let reads = |n: &Node| matches!(n.kind, NodeKind::Path { .. }) && editable(n.id);
+                walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, _| {
+                    if let Some(path) = drawn.path_data() {
                         let inside: Vec<Value> = path.anchors().filter(|(_, _, a)| r.contains(a.p)).map(|(s, i, _)| json!([s, i])).collect();
                         if !inside.is_empty() {
                             items.push(json!({"id": n.id.0, "anchors": inside}));

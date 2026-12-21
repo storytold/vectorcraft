@@ -672,7 +672,7 @@ with a ligature or alternate, enter the replacement character in the sample.
 | --- | --- | --- |
 | `ligatures` | `fi=ﬁ,ffi=ﬃ` | The font substitutes a glyph for 2 to 32 characters. Longer matches take priority. Scripts that disable `liga`, including Devanagari and Khmer, use required ligatures (`rlig`). |
 | `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
-| `layers` | `A=B#FF0000+C#0066FF` | COLR and CPAL draw B in red and then C in blue. The A outline is the monochrome fallback. |
+| `layers` | `A=B#FF0000+C@gradient` | COLR and CPAL draw B in red and then C with the gradient drawn on its artboard. The A outline is the monochrome fallback. Solid colors also accept `C#0066FF`. |
 | `ligatureCarets` | `ﬁ=150,ﬃ=200+400` | The `GDEF` ligature caret list places the text cursor inside a ligature glyph at these x positions in font units. A ligature of N characters takes N−1 increasing positions between 0 and the glyph's advance. `GDEF` keeps one caret list per glyph, so text that sets the ligature upright in a vertical line reads the same values as heights above the baseline. When saving settings, the glyph supplies its own advance unless it is built from `components`, in which case saving follows the first component of each nested recipe to the last glyph. If the glyph or any first component along that path is an attached mark, saving uses an advance of 0. Otherwise, saving accepts caret positions below 16,000 font units if the glyph supplying the advance is auto-fitted (`autoSpace: true` and no `glyphMetrics` entry for that glyph), and uses that glyph's advance in all other cases. OpenType export checks the final advance. When the font positions combining marks, saving and export reject carets on a glyph the font classes as a combining mark, since shaping gives that glyph no advance. A letter followed by combining marks counts as one character. Carets may be set on a ligature or fraction output, on an alternate of either output, or on a glyph that replaces any of those glyphs through one or more later contextual, small-cap or stylistic-set substitutions. An alternate of a fraction output counts as a source from that fraction: most text applies `salt` before `frac`, but shapers that apply features in stages, such as the Arabic and Indic shapers, apply `frac` first. All source sequences for that glyph must have the same number of characters. A contextual substitution counts as a source whether or not its neighboring glyphs can occur, so a contextual rule whose context never forms can still make the counts conflict. Each feature can be on or off independently. With `frac` on, each fraction input glyph can come from a typed character, an alternate of a typed character, a ligature, or an alternate of a ligature. Ligatures and alternates can each apply to any part of the text. When the fraction output reaches the caret glyph only through an alternate, the fraction input glyphs come from typed characters or ligatures without an alternate step. The source text must fit in one script run. Validation counts every such source text that can reach the glyph, including text that shaping would normalize. Fonts with conflicting source counts may need those ligatures or fractions to map to separate glyphs. Each validation shares a budget of 4,096 candidate source sequences across all fraction rules and caret entries. Reusing a fraction result for the same input and the same allowance for input alternates uses none of that budget. Validation reports “Use fewer overlapping ligatures or alternates when setting carets for fractions.” if it needs to examine another candidate after using the budget. In a variable font each caret follows the glyph's advance proportionally and stays in the same position as slant changes. At each variation peak, export tries the nearest eligible integer rounding first. In regions whose advance delta is zero, export tries an eligible all-zero correction first without using the search budget. It can revisit earlier rounding choices to keep carets at least one font unit apart and one unit inside the glyph advance at every combination of axis breakpoints. Export reports a spacing error if it finds no fit within 4,096 candidate tuple assignments per glyph. |
 | `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
 
@@ -698,13 +698,16 @@ fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
 ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
 Open **Color palettes** to move layers up or down and add up to 15 palettes
-to the colors from the layer rules. Select a palette and use the color controls to replace the
-original colors. Save your settings to keep the palettes with the drawing.
+to the solid colors from the layer rules and the stop colors of `C@gradient` sources.
+Select a palette and use the color controls next to the original color to replace it,
+including every gradient stop that uses that color. Save your settings to keep the palettes with the drawing.
 Binary font export includes the original palette and all added palettes.
 Changing the palette for a proof selects the proof colors.
 
 Set `features.palettes` to a list of palette objects. Each object maps a
-six-digit color from the layer rules to three integers from 0 to 255.
+six-digit color from a solid layer rule or an authored gradient stop (as shown in Color palettes)
+to three integers from 0 to 255. The `C@gradient` rule identifies the source glyph's mapped artboard;
+the stops are taken from that artboard's gradient fill, so their colors need not appear in the rule.
 For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
 first additional palette. Set `previewPalette` to 0 for the original
 palette or to the 1-based position of an additional palette.
@@ -11920,8 +11923,11 @@ nearest pair. `path.average` and `path.averageJoin` take no `drawn` either: they
 shows the anchors. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors`, deleting selected anchors with `edit.clear`, `path.convertAnchors`, `path.editSegment`,
 `object.path.simplify` and `object.path.smooth` take no `drawn` either, and leave the rest of
-the path where it is drawn. A deletion that splits a key into several paths adds keys to the blend, which then places
-its keys along the spine again. `object.mesh.addLine` takes its point in stored coordinates, and it and
+the path where it is drawn. A path or compound path that is itself a key of a blend, with or without Align to Path,
+stays one key when a command cuts it into pieces: the pieces become subpaths of the key, or a group in its place when
+they look different (the fill and the dashes from Expand Dashes into Paths, or the run that takes its own paint with
+`splitStroke` in `shapeBuilder.merge`), so the blend places no more keys and makes no steps between the pieces.
+`object.mesh.addLine` takes its point in stored coordinates, and it and
 `object.mesh.deletePoint` leave the rest of the mesh where it is drawn. These are VectorCraft's own rules.
 
 `path.convertAnchor`, `path.reshapeSegment`, `path.setHandle`, `path.moveAnchor`, `path.insertAnchor` and
@@ -21154,7 +21160,15 @@ including a transition to no document. Both automatic events share the quarter-s
 for interactions and text editing to finish. Older hosts refuse unknown event names in `panelEvents`.
 Before any manual event, a pending edit (a Shape Builder merge, an edit in progress) is
 finished first, as its own undo step; a failing panel then rolls back only the commands it answered with. Installing a
-panel needs a person's approval of the permissions it lists, `ui.panel` among them. A failing plug-in of another kind
+panel needs a person's approval of the permissions it lists, `ui.panel` among them.
+At API level 6, a `number` or `int` panel item can request `widget: "slider"` beside its number field. The item needs
+finite increasing `min` and `max`, a finite positive span and a usable id; integer sliders need at least two exactly
+representable whole numbers. The host validates the controls before accepting the answer's commands or state.
+The slider sends its `change` only when the edit commits, through the same transaction as other panel controls;
+number-only rows retain their behavior. A panel that requires sliders declares `api: 6` so older hosts refuse it.
+See [Panel controls](plugins.md#panels) for the bounds and typing policy. No new permission or command authority is
+granted by the slider.
+A failing plug-in of another kind
 returns an error and leaves the document as it was (an export writes
 no file, and an import opens no document). A filter whose manifest asks for a heavy budget (minutes rather than a minute, `budget: "heavy"` in its
 `plugin.inspect {path | dataBase64}` entry) needs a person's approval, and `plugin.install` refuses `allowHeavy: true`
@@ -23398,6 +23412,13 @@ The ranges are VectorCraft's own:
 | `arcMode` | `rectangle`, `ellipse`, `polygon`, `star`, `configure` | `whole`, `pie` (or `slice`), `chord`, `arc` (or `open`) (`whole`) |
 
 A `configure` call that changes no shape records no undo step and returns `{updated: 0}`.
+A shape that is moved, turned, scaled, skewed or mirrored keeps its settings, and `configure` draws it where it is then.
+An edit that changes a shape's anchors, handles or segments in another way makes it a plain path, which `configure`
+leaves as it is; reversing the path is such an edit, and a snap to the pixel grid is not. A shape drawn as a single
+straight line keeps its settings only through a move: when it is turned, scaled, skewed or mirrored it becomes a plain
+path, since the line does not show the shape's size across it. When a rectangle cut to a pie, chord or arc has rounded
+corners that a skew stretched, or that an older version drew elliptical, they are cut round when a setting changes or
+when `radius` or `radii` gives the lengths they have. These rules are VectorCraft's own.
 `isStar: false` without `spokeRatio` makes a star a polygon that keeps the star's ratio, and `isStar: true` without
 `spokeRatio` gives it that ratio back (0.5 for a polygon that was never a star, or whose stored ratio is outside 0 to 1).
 On a polygon or star, `spokeRatio` is applied after `isStar` and always gives a star with that ratio, also with

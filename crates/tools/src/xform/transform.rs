@@ -1410,6 +1410,42 @@ mod tests {
         assert_eq!(dragged(TransformKind::Rotate, &cx, near_corner).0, Point::new(100.0, 100.0));
     }
 
+    /// #13040: Smart Guides find the center of an unselected, unfilled circle even when a
+    /// selection press inside it would miss. The start of a transform drag stays where pressed.
+    #[test]
+    fn the_reference_point_snaps_to_the_center_of_an_unfilled_circle() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (mut d, rect) = doc_with_rect();
+        let bounds = Rect::new(300.0, 100.0, 400.0, 200.0);
+        let mut circle = Node::path(d.alloc_id(), craft_geom::shapes::ellipse(bounds), Appearance::default_art());
+        circle.appearance.set_fill(vectorcraft_color::Paint::None);
+        d.insert(Some(d.layers[0].id), 1, circle).unwrap();
+        let s = Selection { objects: vec![rect], ..Default::default() };
+        let p = paint();
+        let smart = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
+        let center = bounds.center();
+        let at = center + Vec2::new(1.0, 0.0);
+        for kind in KINDS {
+            let mut t = TransformTool::new(kind);
+            t.pointer(&smart, &ev(PointerKind::Move, at.x, at.y));
+            assert_eq!(labels(&t, &smart), ["center"], "{kind:?}");
+            assert_eq!(clicked(kind, &smart, at), center, "{kind:?}");
+            let dialog = click(&mut t, &smart, at.x, at.y, alt());
+            assert!(matches!(dialog.as_slice(), [Action::Dialog(_, v)] if v["origin"] == json!([center.x, center.y])), "{kind:?}");
+        }
+        assert_eq!(snap_pick(&smart, at).0, at);
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        assert_eq!(clicked(TransformKind::Rotate, &points, at), at);
+        assert_eq!(clicked(TransformKind::Rotate, &ToolContext { unfilled_interiors: true, ..points }, at), at);
+
+        // A painted line behind the circle still wins, even with its anchor farther away.
+        let end = center + Vec2::new(3.0, 0.0);
+        let line = craft_geom::shapes::line(Point::new(310.0, center.y), end);
+        let under = Node::path(d.alloc_id(), line, Appearance::default_art());
+        d.insert(Some(d.layers[0].id), 0, under).unwrap();
+        assert_eq!(clicked(TransformKind::Rotate, &cx(&d, &s, &p), at), end);
+    }
+
     /// Snap to Point alone pulls the reference point onto ruler guides and not onto paths. Locked
     /// ruler guides and hidden guides do not pull it, nor does anything with both options off.
     #[test]

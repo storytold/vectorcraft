@@ -46,7 +46,7 @@ pub(crate) use pixelgrid::{
     keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned, snap_symbol_art, snaps_after_edit,
 };
 pub(crate) use props::check_props;
-pub(super) use shape::{drawn_differently, needs_recut, recut, same_corner_anchor, same_pie_angles};
+pub(super) use shape::{needs_recut, recut, same_corner_anchor, same_pie_angles};
 pub(crate) use transform::{
     apply_move, nudge_step, preview_copies, scaling, transform_node, transform_patterns, transform_with_snap_warning, transforms_objects,
 };
