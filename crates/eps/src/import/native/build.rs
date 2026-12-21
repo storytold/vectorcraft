@@ -2542,42 +2542,94 @@ fn take_out(nodes: &mut Vec<Arc<Node>>, id: NodeId, hide: bool) -> bool {
     nodes.iter_mut().any(|n| !matches!(n.kind, NodeKind::Compound { .. }) && Arc::make_mut(n).children_mut().is_some_and(|c| take_out(c, id, hide)))
 }
 
-/// The lines of the page's shown type, each spelled ([`spelling`]), with where its text object lies in
-/// the layers' document.
-fn page_lines(frame: &Frame<'_>) -> Vec<(Rect, Vec<String>)> {
-    fn walk(n: &Node, frame: &Frame<'_>, pages: &[Rect], out: &mut Vec<(Rect, Vec<String>)>) {
-        if !n.visible {
+/// A line of text object `t`, spelled ([`spelling`]), with the box it is laid out in (in the
+/// coordinates of `t`'s document), for each line with a letter or digit.
+fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let text = t.plain_text();
+    let to_doc = t.xf * lay.line_xf;
+    lay.lines
+        .iter()
+        .filter_map(|l| {
+            let spelled = spelling(text.get(l.start..l.end)?);
+            let line = Rect::new(l.x0.min(l.x1), l.baseline - l.ascent, l.x0.max(l.x1), l.baseline + l.descent);
+            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled))
+        })
+        .collect()
+}
+
+/// The lines of the page's type that draw near any of `near` (boxes in the layers' document), each
+/// with where it lies there ([`laid_out_lines`]): type that is shown, not fully transparent and
+/// filled or stroked, the part of each line inside every clipping group's path around it.
+fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
+    struct Walk<'a> {
+        frame: &'a Frame<'a>,
+        pages: Vec<Rect>,
+        near: &'a [Rect],
+        clips: Vec<Rect>,
+        out: Vec<(Rect, String)>,
+    }
+    fn walk(n: &Node, w: &mut Walk<'_>) {
+        if !n.visible || n.opacity <= 0.0 {
             return;
         }
         if let NodeKind::Text(t) = &n.kind
+            && t.runs
+                .iter()
+                .any(|r| !matches!(r.style.fill, vectorcraft_color::Paint::None) || !matches!(r.style.stroke, vectorcraft_color::Paint::None))
             && let Some(bounds) = n.visual_bounds()
-            && let Some((_, shift)) = frame.pages.get(page_for(bounds, pages))
+            && let Some((_, shift)) = w.frame.pages.get(page_for(bounds, &w.pages))
         {
-            let lines: Vec<String> = t.plain_text().lines().map(spelling).filter(|l| !l.is_empty()).collect();
-            if !lines.is_empty() {
-                out.push((shift.transform_rect_bbox(bounds), lines));
+            let shift = *shift;
+            if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
+                for (line, spelled) in laid_out_lines(t) {
+                    let shown = w.clips.iter().fold(line, |r, clip| r.intersect(*clip));
+                    if shown.area() > 0.0 {
+                        w.out.push((shift.transform_rect_bbox(shown), spelled));
+                    }
+                }
             }
         }
+        let clip = match &n.kind {
+            NodeKind::Group { children, clip: true } => children.first().and_then(|c| c.geometric_bounds()),
+            _ => None,
+        };
+        let clipped = clip.is_some();
+        w.clips.extend(clip);
         for c in n.children().into_iter().flatten() {
-            walk(c, frame, pages, out);
+            walk(c, w);
+        }
+        if clipped {
+            w.clips.pop();
         }
     }
-    let pages: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
-    let mut out = vec![];
+    let mut w = Walk { frame, pages: frame.pages.iter().map(|(page, _)| *page).collect(), near, clips: vec![], out: vec![] };
     for l in &frame.page.layers {
-        walk(l, frame, &pages, &mut out);
+        walk(l, &mut w);
     }
-    out
+    w.out
 }
 
-/// Whether the page's type where text object `n` lies (`b`) has every line of it ([`page_lines`]):
-/// the page draws it, though the page's type wasn't matched to it (one of the page's text objects
-/// can hold the lines of several of the file's, #13055). Small type differs from the page in too few
-/// of the compared pixels to be weighed.
-fn spelled_by_page(n: &Node, b: Rect, page: &[(Rect, Vec<String>)]) -> bool {
+/// Whether the page draws every line of text object `n` ([`page_lines`]), each where one of
+/// its own lines lies and not yet taken by another object (`used`), though the page's type wasn't
+/// matched to it (one of the page's text objects can hold the lines of several of the file's,
+/// #13055): the lines it takes are marked used. Small type differs from the page in too few of the
+/// compared pixels to be weighed.
+fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool {
     let NodeKind::Text(t) = &n.kind else { return false };
-    let lines: Vec<String> = t.plain_text().lines().map(spelling).filter(|l| !l.is_empty()).collect();
-    !lines.is_empty() && lines.iter().all(|line| page.iter().any(|(r, held)| r.intersect(b).area() > 0.0 && held.contains(line)))
+    let lines = laid_out_lines(t);
+    let mut taken: Vec<usize> = Vec::with_capacity(lines.len());
+    for (at, spelled) in &lines {
+        let free = |i: &usize| !used.get(*i).copied().unwrap_or(true) && !taken.contains(i);
+        let Some(i) = (0..page.len()).filter(free).find(|&i| page[i].1 == *spelled && page[i].0.intersect(*at).area() > 0.0) else {
+            return false;
+        };
+        taken.push(i);
+    }
+    for &i in &taken {
+        used[i] = true;
+    }
+    !taken.is_empty()
 }
 
 /// The text objects made from the file's text document that show and print on a page's area (the
@@ -2593,7 +2645,9 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         return 0;
     }
     let pages = view.regions(frame.rect);
-    let page_type = page_lines(frame);
+    let near: Vec<Rect> = found.iter().filter_map(|(_, b)| *b).collect();
+    let page_type = page_lines(frame, &near);
+    let mut used = vec![false; page_type.len()];
     // Taking a text object out changes only what is drawn in its box. When the art on a page would
     // still differ from it by more than `compare` allows with every candidate gone, pruning doesn't
     // make that page pass: the objects on it aren't drawn again one by one (#758).
@@ -2616,7 +2670,7 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         let bounds = if removed > 0 { doc.node(id).and_then(|n| n.visual_bounds()) } else { bounds };
         let Some(b) = bounds else { continue };
         let mut lies = pages_touched(b, &pages, 0.0);
-        if lies.is_empty() || doc.node(id).is_some_and(|n| spelled_by_page(n, b, &page_type)) {
+        if lies.is_empty() || doc.node(id).is_some_and(|n| spelled_by_page(n, &page_type, &mut used)) {
             continue;
         }
         // The pages its strokes and effects can reach past its box are drawn again too.

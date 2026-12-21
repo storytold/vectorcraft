@@ -153,6 +153,50 @@ mod tests {
         assert!(layers.node(made[0]).is_some() && layers.node(made[1]).is_some() && layers.node(made[2]).is_none());
     }
 
+    /// The page's lines spare made type only where they lie and once each, and only lines that draw
+    /// (#13055): made type that repeats a line of the page between its lines, a second made copy of
+    /// a line the page draws once, and made type under a page line nothing paints are taken out as
+    /// unseen.
+    #[test]
+    fn made_type_the_page_has_no_drawn_line_for_is_taken_for_unseen() {
+        let figures = |at: Point, text: &str| {
+            let style = CharStyle { size: 6.0, leading: Some(40.0), ..CharStyle::default() };
+            let mut t = TextObject::point(at, text, style);
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            }
+            t
+        };
+        // How many of the made objects at `made` (text and baseline) stay, over a page that draws
+        // `drawn` at (100, 100) with opacity `opacity`.
+        let kept = |drawn: &str, opacity: f32, made: &[(&str, f64)]| {
+            let mut page = Document::new(2000.0, 2000.0);
+            let (id, layer) = (page.alloc_id(), page.layers[0].id);
+            let mut n = Node::new(id, NodeKind::Text(Box::new(figures(Point::new(100.0, 100.0), drawn))));
+            n.opacity = opacity;
+            page.insert(Some(layer), 0, n).unwrap();
+            let mut layers = Document::new(2000.0, 2000.0);
+            for (text, y) in made {
+                let (id, layer) = (layers.alloc_id(), layers.layers[0].id);
+                let mut n = Node::new(id, NodeKind::Text(Box::new(figures(Point::new(100.0, *y), text))));
+                n.name = Some(MADE.into());
+                layers.insert(Some(layer), usize::MAX, n).unwrap();
+            }
+            let rect = page.artboards[0].rect;
+            let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+            let mut view = PageView::new(&frame);
+            made.len() - prune_unseen(&frame, &mut view, &mut layers, false)
+        };
+        // Drawn where they lie, the page's lines keep the made ones.
+        assert_eq!(kept("12 mm\n34 mm", 1.0, &[("12 mm", 100.0), ("34 mm", 140.0)]), 2);
+        // A line the page draws doesn't keep a made copy between its lines.
+        assert_eq!(kept("12 mm\n34 mm", 1.0, &[("12 mm", 120.0)]), 0);
+        // A line the page draws once keeps one made copy.
+        assert_eq!(kept("12 mm", 1.0, &[("12 mm", 100.0), ("12 mm", 100.0)]), 1);
+        // A line nothing paints keeps none.
+        assert_eq!(kept("12 mm", 0.0, &[("12 mm", 100.0)]), 0);
+    }
+
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one
     /// that only shares their edge, lies off the drawing or isn't a number.
     #[test]
