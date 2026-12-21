@@ -292,10 +292,10 @@ impl ResultRows {
     fn of(results: &[Hit]) -> Self {
         let mut rows = Vec::with_capacity(results.len() + SECTIONS.len());
         for kind in SECTIONS {
-            let hits: Vec<usize> = results.iter().enumerate().filter(|(_, hit)| hit.kind == kind).map(|(index, _)| index).collect();
-            if !hits.is_empty() {
+            let mut hits = results.iter().enumerate().filter(|(_, hit)| hit.kind == kind).map(|(index, _)| index).peekable();
+            if hits.peek().is_some() {
                 rows.push(ResultRow::Heading(kind));
-                rows.extend(hits.into_iter().map(ResultRow::Hit));
+                rows.extend(hits.map(ResultRow::Hit));
             }
         }
         ResultRows(rows)

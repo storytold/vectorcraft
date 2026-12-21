@@ -464,6 +464,12 @@ impl Tool for ParametricShapeTool {
         Cursor::ParametricShape
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.snap.clear();
+        }
+    }
+
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.snap.clear();
         vec![]
@@ -541,6 +547,23 @@ mod tests {
             Some(Action::Preview(c, p)) => (c.clone(), p.clone()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn leaving_the_canvas_clears_parametric_shape_hover_guides() {
+        let (d, _) = doc_with_rect();
+        let (sel, paint) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &paint);
+        let mut tool = ParametricShapeTool::default();
+        let labeled = |t: &ParametricShapeTool| {
+            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 100.0) && text == "anchor"))
+        };
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool));
+        tool.hover_ended(&c);
+        assert!(tool.overlays(&c).is_empty());
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool), "returning to the canvas shows the current target");
     }
 
     #[test]
