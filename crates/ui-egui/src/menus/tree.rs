@@ -345,6 +345,14 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid"),
                         c(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror"),
                         c("Repeater", "object.repeater.make"),
+                        sub(
+                            "Nest Repeat",
+                            vec![
+                                cp(if listed.repeat_options_on_make { "Radial…" } else { "Radial" }, "object.repeat.radial", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror", json!({"nest": true})),
+                            ],
+                        ),
                         Sep,
                         c("Release", "object.repeat.release"),
                         c("Options…", "object.repeat.options"),
