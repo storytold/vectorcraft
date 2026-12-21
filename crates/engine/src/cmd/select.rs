@@ -527,8 +527,16 @@ fn all(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let st = s.doc()?;
     let ids = selectable(&st.doc, st.isolation);
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     Ok(json!({ "count": s.doc()?.selection.len() }))
+}
+
+/// Select the objects `ids` whole, for a command that finds them. Mesh points picked before are
+/// unpicked: Delete then removes the meshes and envelopes, not their mesh lines or anchors.
+pub(super) fn select_whole(s: &mut Session, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    s.select(|_, sel| sel.set(ids))?;
+    s.unpick_mesh_points();
+    Ok(())
 }
 
 fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
@@ -538,7 +546,7 @@ fn all_on_artboard(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = st.doc.symbol_boxes();
     let ids: Vec<NodeId> =
         selectable(&st.doc, st.isolation).into_iter().filter(|id| st.doc.node(*id).is_some_and(|n| on_artboard(n, &symbols, r))).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -633,7 +641,7 @@ fn inverse(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
     let selected: HashSet<NodeId> = st.selection.objects.iter().copied().collect();
     let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| !selected.contains(id)).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -641,7 +649,7 @@ fn step(s: &mut Session, dir: i64) -> Result<Value> {
     let st = s.doc()?;
     let Some(cur) = st.selection.objects.first().copied() else { return ok() };
     let Some(id) = step_target(&st.doc, st.isolation, cur, dir) else { return ok() };
-    s.select(|_, sel| sel.set([id]))?;
+    select_whole(s, vec![id])?;
     ok()
 }
 
@@ -1705,7 +1713,7 @@ pub(super) fn select_and_remember(s: &mut Session, cmd: &str, p: &Value, ids: Ve
             .appearance_item()
             .and_then(|i| refn.and(indexed_rows(s)).filter(|(_, rows)| i < rows.len()).map(|(owner, rows)| (i, owner, rows.to_vec()))),
     };
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     let st = s.doc_mut()?;
     if let Some(group) = &mut st.undo_group {
         group.undone_target = None;
@@ -1838,7 +1846,7 @@ fn same_layers(s: &mut Session, _: &Value) -> Result<Value> {
     }
     // The objects Select All takes there (in isolation mode, those in the isolated group or layer).
     let ids: Vec<NodeId> = selectable(&st.doc, st.isolation).into_iter().filter(|id| on.contains(id)).collect();
-    s.select(|_, sel| sel.set(ids.iter().copied()))?;
+    select_whole(s, ids)?;
     ok()
 }
 
@@ -1851,7 +1859,7 @@ fn by_kind(s: &mut Session, f: fn(&Node) -> bool) -> Result<Value> {
         }
         true
     });
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     // The objects selected, after Lock Guides has left out guide paths.
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
@@ -1866,7 +1874,7 @@ fn select_hairline_slivers(s: &mut Session, p: &Value) -> Result<Value> {
     let locks = d.locked_artboards();
     let found = hairline_slivers(d, width, &|id| is_selectable(d, iso, &locks, id));
     let warning = unmeasured_warning(found.unmeasured.len());
-    s.select(|_, sel| sel.set(found.ids))?;
+    select_whole(s, found.ids)?;
     let count = s.doc()?.selection.objects.len();
     Ok(match warning {
         Some(w) => json!({ "count": count, "warning": w }),
@@ -1886,7 +1894,7 @@ fn not_pixel_aligned(s: &mut Session, _: &Value) -> Result<Value> {
         }
         !matches!(n.kind, NodeKind::Compound { .. })
     });
-    s.select(|_, sel| sel.set(ids))?;
+    select_whole(s, ids)?;
     Ok(json!({ "count": s.doc()?.selection.objects.len() }))
 }
 
