@@ -1703,16 +1703,23 @@ impl Targets {
     /// at the anchor or center, else to where the nearest target line or ruler guide crosses the
     /// line, at most twice `tol` away ([`Self::slide`]). Returns where it goes and the guides.
     pub(crate) fn snap_point_along(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>) {
+        let (q, guides, _) = self.snap_point_along_hit(p, dir, tol);
+        (q, guides)
+    }
+
+    /// [`Self::snap_point_along`], and whether the point landed on a target, also when it was
+    /// already there and its guides do not show.
+    pub(crate) fn snap_point_along_hit(&self, p: Point, dir: Vec2, tol: f64) -> (Point, Vec<Overlay>, bool) {
         let l2 = dir.hypot2();
         if !l2.is_finite() || l2 <= 1e-18 {
-            return (p, vec![]);
+            return (p, vec![], false);
         }
         if let Some((q, k)) = self.nearest_point(p, tol) {
-            return (p + dir * ((q - p).dot(dir) / l2), self.label(q, k.label()).into_iter().collect());
+            return (p + dir * ((q - p).dot(dir) / l2), self.label(q, k.label()).into_iter().collect(), true);
         }
         match self.slide(p, dir, p, tol, false) {
-            Some((q, from)) => (q, self.lined_up(q, from)),
-            None => (p, vec![]),
+            Some((q, from)) => (q, self.lined_up(q, from), true),
+            None => (p, vec![], false),
         }
     }
 
@@ -2338,33 +2345,44 @@ impl Targets {
                 if lined_up {
                     continue;
                 }
-                let Some(moves_min) = resize_moves_min_edge(handle, is_x) else { continue };
-                if let Some((shift, gaps)) = self.even_spacing(nr, is_x, tol) {
-                    let (lo, hi) = span(&nr, is_x);
-                    let len = hi - lo;
-                    let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
-                    if let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len) {
-                        hit = true;
-                        let (ax, ay) = handle.axes();
-                        if is_x {
-                            nx *= f;
-                            if proportional && ay {
-                                ny *= f;
-                            }
-                        } else {
+                let scale = if is_x { nx } else { ny };
+                if let Some((len, new_len, gaps)) = self.resize_spacing(nr, is_x, handle, scale, tol)
+                    && let Some(f) = spacing_factor(bx, edges, out, is_x, len, new_len)
+                {
+                    hit = true;
+                    let (ax, ay) = handle.axes();
+                    if is_x {
+                        nx *= f;
+                        if proportional && ay {
                             ny *= f;
-                            if proportional && ax {
-                                nx *= f;
-                            }
                         }
-                        out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
-                        nr = landed(out);
-                        ov.extend(gaps.into_iter().flat_map(|g| self.gap_marks(g, is_x, tol)));
+                    } else {
+                        ny *= f;
+                        if proportional && ax {
+                            nx *= f;
+                        }
                     }
+                    out = Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-origin.to_vec2());
+                    nr = landed(out);
+                    ov.extend(gaps.into_iter().flat_map(|g| self.gap_marks(g, is_x, tol)));
                 }
             }
         }
         (out, ov, hit)
+    }
+
+    /// Equal gaps for the resized box `nr` along one axis, found by moving only the edge the
+    /// `handle` drags; with the axis `scale` negative the drag has flipped the box, and that edge is
+    /// the other one. Of the shifts within `tol`, the nearest that keeps the edge on its side of the
+    /// fixed one wins. Returns the box's length along the axis, its length after the shift and the
+    /// gaps to mark.
+    fn resize_spacing(&self, nr: Rect, is_x: bool, handle: Handle, scale: f64, tol: f64) -> Option<(f64, f64, Vec<[f64; 3]>)> {
+        let moves_min = resize_moves_min_edge(handle, is_x)? != (scale < 0.0);
+        let (lo, hi) = span(&nr, is_x);
+        let keeps_side = |shift: f64| if moves_min { lo + shift < hi } else { hi + shift > lo };
+        let (shift, gaps) = self.spacing_shift(nr, is_x, tol, Some(moves_min), Some(&keeps_side))?;
+        let new_len = if moves_min { hi - (lo + shift) } else { hi + shift - lo };
+        Some((hi - lo, new_len, gaps))
     }
 }
 

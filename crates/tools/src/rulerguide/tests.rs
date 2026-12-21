@@ -772,3 +772,18 @@ fn angled_guide_cursor_rounds_the_combined_guide_and_view_turn() {
     let cx = ToolContext { screen: turned_view(-20.0), ..cx(&d, &s, &p) };
     assert_eq!(GuideEdit::default().cursor(&cx, guide.point_at(0.0)), Some(Cursor::ResizeNwSe));
 }
+
+/// The art's targets are gathered when a guide drag starts with the grid off. Snap to Grid turned
+/// on during the drag takes over from them, unless snap targets take priority over the grid.
+#[test]
+fn the_grid_turned_on_during_a_guide_drag_wins_over_the_targets_gathered_before() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let off = cx(&d, &s, &p);
+    let grid = ToolContext { snap_to_grid: true, ..off };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let mut snap = GuideSnap::new(&off);
+    assert_eq!(snap.snap(&off, true, 201.0, false), 200.0, "the rect's right edge");
+    assert_eq!(snap.snap(&grid, true, 201.0, false), 198.0, "the grid's 9 pt subdivisions");
+    assert_eq!(snap.snap(&preferred, true, 201.0, false), 200.0, "the edge takes priority");
+}

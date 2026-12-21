@@ -256,6 +256,94 @@ fn spacing_guides_resize_snaps_the_moving_edge_to_equal_gaps() {
     assert!(ov.iter().any(magenta), "{ov:?}");
 }
 
+/// A resize between two neighbors moves only the dragged edge, so equal gaps are solved for that
+/// edge: the right edge dragged to 198 goes to 200, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_between_neighbors_solves_the_gap_for_the_moving_edge() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+}
+
+/// The right handle dragged past the left side flips the box, and its moving edge is then the
+/// left one: dragged to 99 it goes to 98, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_of_a_flipped_box_solves_the_gap_for_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 48.0, 230.0), Rect::new(150.0, 70.0, 200.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(99.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 98.0).abs() < 1e-9 && (out.x1 - 100.0).abs() < 1e-9, "{out:?}");
+}
+
+/// A spacing that would carry the dragged edge past the fixed one is passed over for the next
+/// nearest: the right edge of a 1 pt box dragged to 56 goes to 59, 5 pt from each neighbor, not
+/// back to 54.25, where the 9.75 pt gap beyond would repeat.
+#[test]
+fn spacing_guides_resize_skips_a_spacing_that_would_flip_the_box() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(64.0, 70.0, 100.0, 230.0), Rect::new(109.75, 70.0, 150.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(55.0, 100.0, 65.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(56.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 55.0).abs() < 1e-9 && (out.x1 - 59.0).abs() < 1e-9, "{out:?}");
+}
+
 /// Preferences › Smart Guides › Display Options (#394): the colour, and Alignment Guides and
 /// Anchor/Path Labels off, change what shows and never where a point lands.
 #[test]

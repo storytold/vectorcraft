@@ -520,8 +520,8 @@ impl MoveSnap {
         if let Some(t) = points {
             let from = start + d;
             let tol = cx.tol(cx.snap_tolerance);
-            let (q, ov) = t.snap_point_along(from, u, tol);
-            if q != from || !ov.is_empty() || t.has_point_near(from, tol) {
+            let (q, ov, hit) = t.snap_point_along_hit(from, u, tol);
+            if hit {
                 if cx.snap_to_grid && !cx.snaps_to_pixel(PixelOp::Moving) {
                     return (q - start, ov);
                 }
@@ -545,10 +545,13 @@ impl MoveSnap {
             }
         }
         if let Some(t) = rulers {
-            let (q, ov) = t.snap_point_along(start + d, u, cx.snap_tol());
-            if q != start + d {
-                d = q - start;
-                guides = ov;
+            let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
+            if hit {
+                // A ruler guide the point is already on keeps the guides that lined the bounds up.
+                if q != start + d || guides.is_empty() {
+                    d = q - start;
+                    guides = ov;
+                }
                 held_target = true;
             } else if guides.is_empty()
                 && let Some(b) = self.bounds
