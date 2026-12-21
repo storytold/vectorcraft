@@ -2577,10 +2577,39 @@ fn clear_cache(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"cleared": cleared, "bytesFreed": freed}))
 }
 
-/// This module's commands: `plugin.list`, `.info`, `.run`, `.panel.event`, `.install`, `.inspect`,
+/// The static contract this host accepts, independent of installed modules or grants.
+fn capabilities(_: &mut Session, params: &Value) -> Result<Value> {
+    const C: &str = "plugin.capabilities";
+    if !params.is_null() && !params.as_object().is_some_and(Map::is_empty) {
+        return Err(bad(C, "expected no parameters"));
+    }
+    use vectorcraft_plugins::{ABI_VERSION, Event, host, permissions};
+    let kinds = [Kind::Filter, Kind::Effect, Kind::Exporter, Kind::Importer, Kind::Generator, Kind::Panel].map(Kind::name);
+    let imports: Vec<_> =
+        host::IMPORTS.iter().map(|entry| json!({"name": entry.name, "signature": entry.signature, "permission": entry.permission.name()})).collect();
+    Ok(json!({
+        "apiLevels": {"min": 1, "max": permissions::API_LEVEL},
+        "wasmAbiVersion": ABI_VERSION,
+        "kinds": kinds,
+        "permissions": permissions::ALL.map(permissions::Permission::name),
+        "events": {"minApi": vectorcraft_plugins::events::EVENTS_API, "names": Event::ALL.map(Event::name)},
+        "wasmHostImports": {"minApi": permissions::PROGRESS_API, "module": host::MODULE, "functions": imports},
+    }))
+}
+
+/// This module's commands: `plugin.capabilities`, `plugin.list`, `.info`, `.run`, `.panel.event`, `.install`, `.inspect`,
 /// `.remove`, `.reload`, `.retry`, `.clearCache`, `.safeMode` and `.setEnabled`.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            query "plugin.capabilities",
+            "Plug-in Host Capabilities",
+            [],
+            None,
+            "{} → {apiLevels: {min, max}, wasmAbiVersion, kinds, permissions, events: {minApi, names}, wasmHostImports: {minApi, module, functions: [{name, signature, permission}]}}. Reports the host contract before installation, even with no open document. Permissions and imports remain subject to the module's kind, manifest and grants",
+            always,
+            capabilities
+        ),
         cmd!(
             query "plugin.list",
             "List Plug-ins",
