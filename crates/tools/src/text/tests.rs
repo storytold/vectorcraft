@@ -22,6 +22,22 @@ fn editing(text: &str) -> (Document, NodeId, TypeTool) {
     (d, id, tool)
 }
 
+#[test]
+fn idle_type_hover_guides_clear_when_leaving_canvas() {
+    let (doc, _) = crate::testutil::doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+}
+
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
     let (sel, p) = (Selection::default(), paint());
     tool.key(&cx(d, &sel, &p), k, mods)
