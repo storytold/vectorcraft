@@ -336,6 +336,34 @@ fn the_rubber_band_shows_the_next_segment_and_ending_the_path() {
     assert!(t.overlays(&cx).is_empty());
 }
 
+#[test]
+fn rubber_band_matches_the_last_segment_of_the_extended_path() {
+    let points = [Point::new(10.0, 20.0), Point::new(40.0, 70.0), Point::new(100.0, 100.0), Point::new(200.0, 100.0)];
+    let straight = SubPath::polyline(&points, false);
+    let mut curved_back = straight.clone();
+    curved_back.anchors.get_mut(2).unwrap().h_out = Point::new(150.0, 140.0);
+    let mut handled = curved_back.clone();
+    handled.anchors.get_mut(3).unwrap().h_in = Point::new(170.0, 120.0);
+    let h = Point::new(220.0, 200.0);
+    for sp in [SubPath::polyline(&points[..1], false), straight, curved_back, handled] {
+        for curved in [false, true] {
+            let t = SmartPenTool { curved, ..Default::default() };
+            let mut extended = sp.clone();
+            extended.anchors.push(Anchor::corner(h));
+            let prev = extended.anchors.len() - 2;
+            if curved {
+                leave_handle(&mut extended, prev, true, SMOOTH_RATIO);
+            } else {
+                straighten_segment(&mut extended, prev);
+            }
+            let tail = extended.anchors.get_range(prev..).unwrap();
+            let mut expected = BezPath::new();
+            SubPath::new(tail, false).to_bezpath_into(&mut expected);
+            assert_eq!(t.rubber_band(&sp, h), Some(expected));
+        }
+    }
+}
+
 /// With Enable Rubber Band for the Pen off, the preview segment is hidden but Measurement Labels
 /// still shows the readout from the last anchor to the pointer.
 #[test]

@@ -7062,7 +7062,7 @@ With `ids`, `guides: true` also deletes the selected ruler guides. The command r
 boolean or `null`. A compound path left with no paths is deleted too, unless `keepEmpty: true` is given, which keeps
 it, empty, also when the deleted parts are direct-selected anchors; a `keepEmpty` value that is not a boolean or `null`
 is rejected. `null` for `guides`, `keepEmpty` or `keepJoined` counts as leaving the key out.
-A clipping group or layer left without art releases its mask in the same undo step.
+A clipping group or layer left without art releases its mask in the same undo step, even when ruler guides or empty sublayers remain.
 Without `ids`, `keepJoined: true` removes the direct-selected anchors of each path that has no selected segment as
 `path.removeAnchors` does (see Removing anchor points): the path stays joined, and the next anchor along is selected
 (the one before at an open path's end). When no subpath that lost an anchor keeps two anchors, the path stays selected
@@ -7844,6 +7844,11 @@ With only ruler guides selected, the Transform panel and the Properties panel's 
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
 `object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
 status bar shows "Finish the active edit first." instead.
+With a single ruler guide selected, the same panels also show its Angle in degrees counter-clockwise from horizontal
+(0° horizontal and 90° vertical). Setting Angle turns that guide to the requested orientation in one undo step,
+using the shorter turn modulo 180° because the guide is an undirected line. Selecting multiple guides leaves the
+Angle field disabled and the existing relative Rotate field available. Transform Pattern Only disables both fields,
+regardless of the number of selected guides.
 
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
