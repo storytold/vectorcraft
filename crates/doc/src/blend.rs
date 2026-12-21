@@ -1142,7 +1142,7 @@ fn draws_in_composite(item: &AppearanceItem, s: &StrokeLayer) -> bool {
 
 /// Whether stroke `s` draws differently on a contour that starts elsewhere or runs the other way.
 fn depends_on_start(s: &StrokeLayer) -> bool {
-    s.dash.is_some()
+    s.dash.as_ref().is_some_and(Dash::is_dashed)
         || s.profile.is_some()
         || s.brush.is_some()
         || lays_gradient_on_path(s)
@@ -10471,6 +10471,19 @@ mod tests {
             stroke.gradient_mode = mode;
             stroke.plate_source = Some(Box::new(std::mem::replace(&mut stroke.paint, Paint::None)));
             assert_eq!(depends_on_start(stroke), depends, "{mode:?} {kind:?}");
+        }
+    }
+
+    /// A dash pattern of zeros draws the stroke solid, so it does not tie the stroke to where its
+    /// contours start.
+    #[test]
+    fn a_dash_pattern_that_draws_solid_does_not_depend_on_where_contours_start() {
+        for (pattern, depends) in [(vec![0.0, 0.0], false), (vec![-1.0, 2.0], false), (vec![4.0, 2.0], true)] {
+            let mut appearance = Appearance::default();
+            appearance.set_stroke(Paint::solid(Color::BLACK));
+            let stroke = appearance.stroke_mut().unwrap_or_else(|| panic!("a stroke"));
+            stroke.dash = Some(Dash { pattern: pattern.clone(), ..Dash::default() });
+            assert_eq!(depends_on_start(stroke), depends, "{pattern:?}");
         }
     }
 
