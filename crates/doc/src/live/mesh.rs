@@ -2002,14 +2002,14 @@ impl GradientMesh {
         if gone_rows.is_empty() && gone_cols.is_empty() {
             return false;
         }
-        for (above, r) in lines_before(&gone_rows) {
-            for c in 0..w {
-                self.merge_edges([above * w + c, r * w + c, (r + 1) * w + c], (H_DOWN, H_UP));
+        for (above, below) in lines_around(&gone_rows) {
+            for c in (0..w).filter(|c| !gone_cols.contains(c)) {
+                self.merge_edge_run(above * w + c, below * w + c, w, (H_DOWN, H_UP));
             }
         }
-        for (left, c) in lines_before(&gone_cols) {
+        for (left, right) in lines_around(&gone_cols) {
             for r in (0..=rows).filter(|r| !gone_rows.contains(r)) {
-                self.merge_edges([r * w + left, r * w + c, r * w + c + 1], (H_RIGHT, H_LEFT));
+                self.merge_edge_run(r * w + left, r * w + right, 1, (H_RIGHT, H_LEFT));
             }
         }
         let mut k = 0;
@@ -2023,23 +2023,37 @@ impl GradientMesh {
         true
     }
 
-    /// Make one edge from point `a` to point `b` of the two that meet at point `mid`
-    /// ([`merged_handles`]). Handle `ahead` leads from `a` towards `b` and `back` from `b` towards `a`.
-    fn merge_edges(&mut self, [a, mid, b]: [usize; 3], (ahead, back): (usize, usize)) {
-        let (pa, pb, m) = (&self.points[a], &self.points[b], &self.points[mid]);
-        let (from_a, from_b) = merged_handles((pa.p, pa.handles[ahead]), (m.p, m.handles[back], m.handles[ahead]), (pb.p, pb.handles[back]));
-        self.points[a].handles[ahead] = from_a;
-        self.points[b].handles[back] = from_b;
+    /// Replace the edges between the retained endpoints `first` and `last` with one edge.
+    fn merge_edge_run(&mut self, first: usize, last: usize, stride: usize, (ahead, back): (usize, usize)) {
+        let (start, end) = (&self.points[first], &self.points[last]);
+        let (from_start, from_end) = if last - first == 2 * stride {
+            let middle = &self.points[first + stride];
+            merged_handles((start.p, start.handles[ahead]), (middle.p, middle.handles[back], middle.handles[ahead]), (end.p, end.handles[back]))
+        } else {
+            let pieces: Vec<_> = (first..last)
+                .step_by(stride)
+                .map(|index| {
+                    let (a, b) = (&self.points[index], &self.points[index + stride]);
+                    CubicBez::new(a.p, a.p + a.handles[ahead], b.p + b.handles[back], b.p)
+                })
+                .collect();
+            one_curve(&pieces).map_or_else(|| ((end.p - start.p) / 3.0, (start.p - end.p) / 3.0), |curve| (curve.p1 - curve.p0, curve.p2 - curve.p3))
+        };
+        self.points[first].handles[ahead] = from_start;
+        self.points[last].handles[back] = from_end;
     }
 }
 
-/// Each line of `gone`, in order, after the nearest line before it that is not in `gone`.
-fn lines_before(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
-    let mut run: Option<(usize, usize)> = None;
-    gone.iter().map(move |&line| {
-        let before = run.filter(|(_, last)| last + 1 == line).map_or(line - 1, |(before, _)| before);
-        run = Some((before, line));
-        (before, line)
+/// The two retained lines around each run of removed lines.
+fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut lines = gone.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let first = lines.next()?;
+        let mut last = first;
+        while lines.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        Some((first - 1, last + 1))
     })
 }
 

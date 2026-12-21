@@ -1266,6 +1266,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn removing_adjacent_mesh_lines_preserves_unevenly_split_edges() {
+        use std::collections::BTreeSet;
+
+        let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for horizontal in [true, false] {
+            let mut mesh = GradientMesh::for_path(&rect, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+            let (end, ahead, back, handle) = if horizontal {
+                (mesh.idx(0, 1), H_RIGHT, H_LEFT, Vec2::new(0.0, 100.0))
+            } else {
+                (mesh.idx(1, 0), H_DOWN, H_UP, Vec2::new(100.0, 0.0))
+            };
+            mesh.points[0].handles[ahead] = handle;
+            mesh.points[end].handles[back] = handle;
+            let removed = if horizontal {
+                mesh.insert_col(0, 0.7);
+                mesh.insert_col(1, 0.97);
+                [mesh.idx(0, 1), mesh.idx(0, 2)]
+            } else {
+                mesh.insert_row(0, 0.7);
+                mesh.insert_row(1, 0.97);
+                [mesh.idx(1, 0), mesh.idx(2, 0)]
+            };
+            let mut edited = mesh.clone();
+            edited.points[removed[0]].handles[back] += Vec2::new(11.0, -9.0);
+            let removed = BTreeSet::from(removed);
+            assert!(mesh.remove_lines_through(&removed));
+            assert_eq!((mesh.rows, mesh.cols), (1, 1));
+            assert!((mesh.points[0].handles[ahead] - handle).hypot() < 1e-6);
+            assert!((mesh.points[end].handles[back] - handle).hypot() < 1e-6);
+            assert!(edited.remove_lines_through(&removed));
+            let chord = (edited.points[end].p - edited.points[0].p) / 3.0;
+            assert_eq!(edited.points[0].handles[ahead], chord);
+            assert_eq!(edited.points[end].handles[back], -chord);
+        }
+    }
+
     /// A point outside the mesh within the tolerance locates the nearest point of its edge.
     #[test]
     fn mesh_locate_within_reaches_the_edge() {
