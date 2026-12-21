@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 
+use crate::swatches::walk_with_masks;
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, PatternDef, StrokeAlign,
-    StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
+    StrokeAlign, StrokeLayer, WidthProfile,
 };
 
 /// A graphic style library: its name, its styles and the patterns and brushes they paint with.
@@ -96,6 +97,44 @@ impl GraphicStyle {
             _ => None,
         })
     }
+
+    /// The names of the brushes the style draws with, each once: those its strokes use
+    /// ([`Self::brushes`]), then those used by the strokes in the tile art of the patterns it paints
+    /// with, looked up in `patterns` ([`art_brushes`]).
+    pub fn brushes_with_tiles<'a>(&'a self, patterns: &'a [PatternDef]) -> Vec<&'a str> {
+        let mut out: Vec<&str> = vec![];
+        let mut add = |b: &'a str| {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        };
+        self.brushes().for_each(&mut add);
+        for p in self.patterns().filter_map(|name| patterns.iter().find(|p| p.name == name)) {
+            for art in &p.art {
+                art_brushes(art, &mut add);
+            }
+        }
+        out
+    }
+}
+
+/// Call `f` with the name of the brush of each stroke in `n` and its subtree, type paths and
+/// opacity masks included, as [`GraphicStyle::brushes`] counts a style's strokes.
+pub fn art_brushes<'a>(n: &'a Node, f: &mut dyn FnMut(&'a str)) {
+    walk_with_masks(n, &mut |m| {
+        let type_path = match &m.kind {
+            NodeKind::Text(t) => t.type_path_paint.as_deref(),
+            _ => None,
+        };
+        for it in std::iter::once(&*m.appearance).chain(type_path).flat_map(|a| &a.items) {
+            if let AppearanceItem::Stroke(s) = it
+                && s.brush_placement.is_none()
+                && let Some(b) = s.brush.as_deref()
+            {
+                f(b);
+            }
+        }
+    });
 }
 
 /// Unlink `paint` from the swatches it names: the color or gradient it shows stays.

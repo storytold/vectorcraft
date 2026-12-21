@@ -1,5 +1,6 @@
-//! The brushes graphic style libraries keep: the definitions their styles' strokes name, standing
-//! alone like the styles ([`standalone`]), and how they come into a document with the styles.
+//! The brushes graphic style libraries keep: the definitions their styles' strokes name, and those
+//! the strokes in the tiles of their patterns name, standing alone like the styles
+//! ([`standalone`]), and how they come into a document with the styles.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::unlink_paint;
+use vectorcraft_doc::style_libs::{art_brushes, unlink_paint};
 use vectorcraft_doc::swatches::{graph_paints, map_node_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
@@ -74,10 +75,21 @@ fn read(lib: &StyleLibrary) -> Vec<Brush> {
     brush::parse_library(&Value::Array(lib.brushes.clone()))
 }
 
-/// Give `lib` the brushes of `d` that its styles use. Returns the names of those it can't hold
-/// ([`standalone`]), which are left out.
+/// The names of the brushes `lib`'s styles draw with: those their strokes use and those used in the
+/// tile art of the library patterns they paint with.
+fn used(lib: &StyleLibrary) -> HashSet<&str> {
+    lib.styles.iter().flat_map(|g| g.brushes_with_tiles(&lib.patterns)).collect()
+}
+
+/// The first of `lib`'s styles that draws with brush `name` ([`used`]).
+pub(super) fn style_using<'a>(lib: &'a StyleLibrary, name: &str) -> Option<&'a GraphicStyle> {
+    lib.styles.iter().find(|g| g.brushes_with_tiles(&lib.patterns).contains(&name))
+}
+
+/// Give `lib` the brushes of `d` that its styles use, in their strokes or in the tiles of their
+/// patterns. Returns the names of those it can't hold ([`standalone`]), which are left out.
 pub(super) fn fill_in(lib: &mut StyleLibrary, d: &Document) -> Vec<String> {
-    if lib.styles.iter().all(|g| g.brushes().next().is_none()) {
+    if used(lib).is_empty() {
         return vec![];
     }
     keep(lib, brush::library(d))
@@ -95,7 +107,7 @@ pub(super) fn tidy(lib: &mut StyleLibrary) {
 /// Make those of `brushes` that `lib`'s styles use its brushes. Returns the names of those left out
 /// because they don't stand alone.
 fn keep(lib: &mut StyleLibrary, brushes: Vec<Brush>) -> Vec<String> {
-    let used: HashSet<&str> = lib.styles.iter().flat_map(GraphicStyle::brushes).collect();
+    let used = used(lib);
     let (mut kept, mut left_out) = (vec![], vec![]);
     for b in brushes.into_iter().filter(|b| used.contains(b.name.as_str())) {
         match standalone(&b).and_then(|b| serde_json::to_value(b).ok()) {
@@ -118,7 +130,7 @@ pub(super) struct Brushes {
     plain: Vec<Option<Brush>>,
     /// Library brush name → its name in the document, filled in as they come.
     names: HashMap<String, String>,
-    /// The brush names the library's styles use.
+    /// The brush names the library's styles use, in their strokes or pattern tiles.
     lib_used: HashSet<String>,
     /// Brush names referenced by document strokes, including in type paths, opacity masks,
     /// symbols, graph designs, pattern tiles, graphic styles and the art of unused brushes.
@@ -132,13 +144,20 @@ impl Brushes {
         let ours = if theirs.is_empty() { vec![] } else { brush::library(d) };
         let plain = ours.iter().map(standalone).collect();
         let had = ours.len();
-        let lib_used = lib.styles.iter().flat_map(GraphicStyle::brushes).map(str::to_string).collect();
+        let lib_used = used(lib).into_iter().map(str::to_string).collect();
         let doc_used = if theirs.is_empty() { HashSet::new() } else { referenced_brush_names(d, &ours).collect() };
         Self { theirs, ours, had, plain, names: HashMap::new(), lib_used, doc_used }
     }
 
     fn is_at(&self, i: usize, def: &Brush) -> bool {
         self.plain[i].as_ref().is_some_and(|b| b.kind == def.kind)
+    }
+
+    /// Compare document brush `kept` with library brush `name` by definition when both exist,
+    /// or by name when either is missing.
+    fn matches_name(&self, kept: &str, name: &str) -> bool {
+        let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return kept == name };
+        self.ours.iter().position(|b| b.name == kept).map_or(kept == name, |i| self.is_at(i, def))
     }
 
     /// Name the brushes of library style `candidate` as the document's style `have` names the same
@@ -152,25 +171,47 @@ impl Brushes {
                 AppearanceItem::Stroke(s) => s.brush.as_deref(),
                 AppearanceItem::Fill(_) => None,
             };
-            let (Some(kept), Some(def)) = (kept, self.theirs.iter().find(|b| b.name == *name)) else {
-                // Leave the names for the style comparison to check.
-                return true;
-            };
-            if let Some(i) = self.ours.iter().position(|b| b.name == kept) {
-                if !self.is_at(i, def) {
+            if let Some(kept) = kept {
+                if !self.matches_name(kept, name) {
                     return false;
                 }
-                *name = kept.to_string();
-                true
-            } else {
-                kept == name.as_str()
+                if *name != kept {
+                    *name = kept.to_string();
+                }
             }
+            true
         })
     }
 
-    /// Restore the missing brushes of a reused style under the names it already references.
+    /// Compare the brushes of document tile `have` and library tile `wanted` in stroke order.
+    pub(super) fn match_tile_names(&self, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
+        let (have, wanted) = (tile_brushes(have), tile_brushes(wanted));
+        have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
+    }
+
+    /// Restore the brushes the strokes of the document's pattern tile `art` use that the document
+    /// doesn't have, under those names, from the library.
+    pub(super) fn restore_tile(&mut self, art: &[Arc<Node>]) {
+        self.restore_names(tile_brushes(art).into_iter());
+    }
+
+    /// The name of the document's brush that library brush `def` matches: the one of the same name
+    /// when that matches, else the first that does.
+    fn ours_for(&self, def: &Brush) -> Option<String> {
+        if self.ours.iter().position(|b| b.name == def.name).is_some_and(|i| self.is_at(i, def)) {
+            return Some(def.name.clone());
+        }
+        (0..self.ours.len()).find(|&i| self.is_at(i, def)).map(|i| self.ours[i].name.clone())
+    }
+
+    /// Restore the missing brushes the strokes of a reused style use, under the names they reference.
     pub(super) fn restore(&mut self, style: &GraphicStyle) {
-        for name in style.brushes() {
+        self.restore_names(style.brushes());
+    }
+
+    /// Add the library's brushes `names` that the document doesn't have, under those names.
+    fn restore_names<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        for name in names {
             if !self.ours.iter().any(|b| b.name == name)
                 && let Some(def) = self.theirs.iter().find(|b| b.name == name)
             {
@@ -196,22 +237,45 @@ impl Brushes {
             if let AppearanceItem::Stroke(stroke) = item
                 && let Some(name) = &mut stroke.brush
             {
-                if !self.names.contains_key(name) {
-                    let placed = self.place(name);
-                    self.names.insert(name.clone(), placed);
-                }
-                name.clone_from(&self.names[name.as_str()]);
+                *name = self.named(name);
             }
         }
     }
 
+    /// Bring along the brushes the strokes of library pattern tile `art` use, as [`Self::bring`]
+    /// does for a style's, and name them in `art` as the document does. Only the objects that hold
+    /// a renamed stroke, and those that hold them, are copied.
+    pub(super) fn bring_tile(&mut self, art: &mut [Arc<Node>]) {
+        let renamed: HashMap<String, String> = tile_brushes(art)
+            .into_iter()
+            .filter_map(|name| {
+                let placed = self.named(name);
+                (placed != name).then(|| (name.to_string(), placed))
+            })
+            .collect();
+        if !renamed.is_empty() {
+            for n in art {
+                if let Some(rewritten) = rename_strokes(n, &renamed) {
+                    *n = rewritten;
+                }
+            }
+        }
+    }
+
+    /// The document's name for library brush `name`, placing it the first time ([`Self::place`]).
+    fn named(&mut self, name: &str) -> String {
+        if let Some(placed) = self.names.get(name) {
+            return placed.clone();
+        }
+        let placed = self.place(name);
+        self.names.insert(name.to_string(), placed.clone());
+        placed
+    }
+
     fn place(&mut self, name: &str) -> String {
         let Some(def) = self.theirs.iter().find(|b| b.name == name) else { return name.to_string() };
-        if self.ours.iter().position(|b| b.name == name).is_some_and(|i| self.is_at(i, def)) {
-            return name.to_string();
-        }
-        if let Some(i) = (0..self.ours.len()).find(|&i| self.is_at(i, def)) {
-            return self.ours[i].name.clone();
+        if let Some(ours) = self.ours_for(def) {
+            return ours;
         }
         // Reserving names referenced by document strokes or other library styles keeps those
         // strokes from picking up this brush by accident. The checks above find a reused style's
@@ -236,10 +300,87 @@ impl Brushes {
     }
 }
 
-/// The brushes the document's styles `names` use that the document doesn't have, each once.
+/// The names of the brushes the strokes in pattern tile `art` use, in [`art_brushes`] order.
+fn tile_brushes(art: &[Arc<Node>]) -> Vec<&str> {
+    let mut names = vec![];
+    for n in art {
+        art_brushes(n, &mut |b| names.push(b));
+    }
+    names
+}
+
+/// Pattern tile `art` with its brush names blanked for artwork comparison.
+pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let renamed: HashMap<_, _> = tile_brushes(art).into_iter().map(|name| (name.to_string(), String::new())).collect();
+    let mut art = art.to_vec();
+    if !renamed.is_empty() {
+        for n in &mut art {
+            if let Some(rewritten) = rename_strokes(n, &renamed) {
+                *n = rewritten;
+            }
+        }
+    }
+    art
+}
+
+/// Rewrite brush names in the node's strokes, including type paths, mask art, and children.
+/// Return a copy only when the node or a descendant has a renamed stroke.
+fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>) -> Option<Arc<Node>> {
+    let mut out = None;
+    if let Some(mask) = n.extras().mask.as_deref()
+        && let Some(art) = rename_strokes(&mask.art, renamed)
+    {
+        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
+        if let Some(mask) = copy.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+            mask.art = art;
+        }
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = rename_strokes(child, renamed) {
+            let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
+            if let Some(slot) = copy.children_mut().and_then(|children| children.get_mut(i)) {
+                *slot = child;
+            }
+        }
+    }
+    let rename = |items: &mut [AppearanceItem]| {
+        for it in items {
+            if let AppearanceItem::Stroke(s) = it
+                && s.brush_placement.is_none()
+                && let Some(to) = s.brush.as_ref().and_then(|b| renamed.get(b))
+            {
+                s.brush = Some(to.clone());
+            }
+        }
+    };
+    let renames = |items: &[AppearanceItem]| {
+        items.iter().any(
+            |it| matches!(it, AppearanceItem::Stroke(s) if s.brush_placement.is_none() && s.brush.as_ref().is_some_and(|b| renamed.contains_key(b))),
+        )
+    };
+    if renames(&n.appearance.items) {
+        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
+        rename(&mut copy.appearance.items);
+    }
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(appearance) = &t.type_path_paint
+        && renames(&appearance.items)
+    {
+        let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
+        if let NodeKind::Text(t) = &mut copy.kind
+            && let Some(appearance) = &mut t.type_path_paint
+        {
+            rename(&mut appearance.items);
+        }
+    }
+    out
+}
+
+/// The brushes the document's styles `names` use, in their strokes or in the tiles of their
+/// patterns, that the document doesn't have, each once.
 pub(super) fn missing<'a>(d: &'a Document, names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut used: Vec<&str> = vec![];
-    for b in names.filter_map(|n| d.graphic_style(n)).flat_map(GraphicStyle::brushes) {
+    for b in names.filter_map(|n| d.graphic_style(n)).flat_map(|g| g.brushes_with_tiles(&d.patterns)) {
         if !used.contains(&b) {
             used.push(b);
         }

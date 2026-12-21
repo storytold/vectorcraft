@@ -1,10 +1,13 @@
 //! Graphic style libraries and brushes: the brushes the styles' strokes use are saved with them and
 //! come along into a document.
 
+use std::sync::Arc;
+
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, DOC_KEY};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{Document, NodeId, OpacityMask};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, OpacityMask, PatternDef, StrokeLayer};
 
 use crate::*;
 
@@ -42,6 +45,31 @@ fn brushed_style(s: &mut Session, style: &str, brush: &str) -> NodeId {
     run(s, "brush.apply", json!({"ids": [id.0], "name": brush}));
     run(s, "graphicStyle.new", json!({"name": style, "id": id.0}));
     id
+}
+
+/// Graphic style `style`, made from a rectangle filled with pattern `pattern`, whose tile is a
+/// square stroked with `brush`.
+fn tiled_style(s: &mut Session, style: &str, pattern: &str, brush: &str) {
+    let id = rect(s);
+    s.edit("Pattern", |d, _| {
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some(brush.into());
+        let art = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.0, 2.0, 18.0, 18.0)), art);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 20.0, 20.0), ..PatternDef::new(pattern, vec![Arc::new(square)]) });
+        d.node_mut(id).unwrap().appearance.set_fill(Paint::Pattern { pattern: pattern.into(), xf: Default::default() });
+        Ok(())
+    })
+    .unwrap();
+    run(s, "graphicStyle.new", json!({"name": style, "id": id.0}));
+}
+
+/// The pattern style `name` fills with, and the brush its tile's stroke uses.
+fn tile_brush(s: &Session, name: &str) -> (String, Option<String>) {
+    let d = doc(s);
+    let pattern = d.graphic_style(name).unwrap().patterns().next().unwrap();
+    let art = &d.pattern(pattern).unwrap().art[0];
+    (pattern.to_string(), art.appearance.stroke().unwrap().brush.clone())
 }
 
 /// The library file of the document's styles `names`.
@@ -486,4 +514,175 @@ fn loaded_libraries_hold_only_brushes_their_styles_can_use() {
     held.extend([json!(7), json!({"name": "Inked"}), unused, json!({"name": "Lettered", "type": "art", "art": type_art})]);
     let library = loaded(&mut target, &lib.to_string());
     assert_eq!(library_brushes(&target, &library), ["Wide Nib"]);
+}
+
+/// A brush that only the stroke in a style's pattern tile uses is saved with the style, by the save
+/// and by a document loaded as a library, and comes along with it in the same undo step.
+#[test]
+fn a_pattern_tile_brush_comes_with_its_style() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    nib(&mut source, "Unused Nib", 9.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Wide Nib");
+    let data = saved(&mut source, &["Hatched"]);
+
+    let mut target = session();
+    let library = loaded(&mut target, &data);
+    assert_eq!(library_brushes(&target, &library), ["Wide Nib"]);
+    let file = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(doc(&source)));
+    let from_doc = run(&mut target, "graphicStyle.loadLibrary", json!({"dataBase64": file, "name": "hatch.vectorcraft"}));
+    assert_eq!(library_brushes(&target, from_doc["library"].as_str().unwrap()), ["Wide Nib"]);
+
+    let undo = undo_len(&target);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&r["added"], r.get("warning")), (&json!(["Hatched"]), None));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Wide Nib".to_string())));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    assert_eq!(undo_len(&target), undo + 1);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(brush(&target, "Wide Nib").is_none() && doc(&target).pattern("Hatch").is_none());
+}
+
+/// A tile brush whose name another brush of the document has comes in under a number, and the tile
+/// that comes in draws with it; a style of the document whose tile uses the other brush is not
+/// taken for the library's.
+#[test]
+fn a_pattern_tile_brush_whose_name_is_taken_gets_a_number_in_the_tile() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Wide Nib");
+    let data = saved(&mut source, &["Hatched"]);
+
+    let mut target = session();
+    nib(&mut target, "Wide Nib", 4.0);
+    tiled_style(&mut target, "Hatched", "Hatch", "Wide Nib");
+    let own = brush(&target, "Wide Nib");
+    let library = loaded(&mut target, &data);
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Hatched 2"]), &json!([])));
+    assert_eq!(tile_brush(&target, "Hatched 2"), ("Hatch 2".to_string(), Some("Wide Nib 2".to_string())));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Wide Nib".to_string())));
+    assert_eq!(brush(&target, "Wide Nib"), own);
+    assert_eq!(brush(&target, "Wide Nib 2").map(|b| b.kind), brush(&source, "Wide Nib").map(|b| b.kind));
+
+    let undo = undo_len(&target);
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Hatched 2"]), &json!([])), "the numbered tile brush is the library's");
+    assert_eq!(undo_len(&target), undo);
+    assert!(brush(&target, "Wide Nib 3").is_none() && doc(&target).pattern("Hatch 3").is_none());
+}
+
+/// A style whose tile brush is missing is added with the missing brush warning, and adding it from
+/// a library that holds the brush restores the brush under the tile's name in one step.
+#[test]
+fn a_missing_pattern_tile_brush_is_named_and_then_restored() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Wide Nib");
+    let data = saved(&mut source, &["Hatched"]);
+    let mut old: Value = serde_json::from_str(&data).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("brushes").is_some());
+
+    let mut target = session();
+    let library = loaded(&mut target, &old.to_string());
+    let r = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(r["added"], json!(["Hatched"]));
+    assert_eq!(r["warningDetails"], json!(["The brush `Wide Nib` is missing, so the strokes that use it are drawn without it"]));
+    let existing = doc(&target).graphic_style("Hatched").unwrap().clone();
+
+    let library = loaded(&mut target, &data);
+    let undo = undo_len(&target);
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"], again.get("warning")), (&json!(["Hatched"]), &json!([]), None));
+    assert_eq!(doc(&target).graphic_style("Hatched"), Some(&existing));
+    assert_eq!(brush(&target, "Wide Nib"), brush(&source, "Wide Nib"));
+    assert_eq!(undo_len(&target), undo + 1);
+}
+
+/// A new style's direct stroke shares the brush restored for a later new style's matching tile.
+#[test]
+fn a_direct_stroke_shares_the_brush_restored_for_a_later_styles_tile() {
+    let mut source = session();
+    nib(&mut source, "Nib", 28.0);
+    brushed_style(&mut source, "Inked", "Nib");
+    tiled_style(&mut source, "Hatched", "Hatch", "Nib");
+    let data = saved(&mut source, &["Inked", "Hatched"]);
+
+    let mut target = session();
+    tiled_style(&mut target, "Existing Hatch", "Hatch", "Nib");
+    assert!(brush(&target, "Nib").is_none());
+    let library = loaded(&mut target, &data);
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "names": ["Inked", "Hatched"]}));
+
+    assert_eq!(added["added"], json!(["Inked", "Hatched"]));
+    assert_eq!(style_brush(&target, "Inked").as_deref(), Some("Nib"));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Nib".to_string())));
+    assert_eq!(brush(&target, "Nib"), brush(&source, "Nib"));
+    assert!(brush(&target, "Nib 2").is_none());
+}
+
+/// A tile that names a brush the library doesn't hold reuses the document's brush by name.
+#[test]
+fn a_tile_brush_without_a_library_definition_matches_by_name() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    nib(&mut source, "Twin Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Wide Nib");
+    brushed_style(&mut source, "Inked", "Twin Nib");
+    let mut data: Value = serde_json::from_str(&saved(&mut source, &["Hatched", "Inked"])).unwrap();
+    data["brushes"].as_array_mut().unwrap().retain(|b| b["name"] != "Wide Nib");
+
+    let mut target = session();
+    nib(&mut target, "Wide Nib", 28.0);
+    let library = loaded(&mut target, &data.to_string());
+    assert_eq!(library_brushes(&target, &library), ["Twin Nib"]);
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Hatched"}));
+    assert_eq!(added["added"], json!(["Hatched"]));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Wide Nib".to_string())));
+
+    let undo = undo_len(&target);
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Hatched"}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Hatched"]), &json!([])));
+    assert_eq!(undo_len(&target), undo);
+    assert!(doc(&target).pattern("Hatch 2").is_none());
+}
+
+/// Reusing a style with a document-only pattern leaves its missing tile brush missing.
+#[test]
+fn a_document_only_pattern_does_not_restore_a_tile_brush() {
+    let mut source = session();
+    nib(&mut source, "Wide Nib", 28.0);
+    tiled_style(&mut source, "Hatched", "Hatch", "Wide Nib");
+    brushed_style(&mut source, "Inked", "Wide Nib");
+    let mut data: Value = serde_json::from_str(&saved(&mut source, &["Hatched", "Inked"])).unwrap();
+    assert!(data.as_object_mut().unwrap().remove("patterns").is_some());
+
+    let mut target = session();
+    tiled_style(&mut target, "Hatched", "Hatch", "Wide Nib");
+    let library = loaded(&mut target, &data.to_string());
+    assert_eq!(library_brushes(&target, &library), ["Wide Nib"]);
+    let undo = undo_len(&target);
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Hatched"}));
+    assert_eq!((&added["existing"], &added["added"]), (&json!(["Hatched"]), &json!([])));
+    assert_eq!(added["warningDetails"], json!(["The brush `Wide Nib` is missing, so the strokes that use it are drawn without it"]));
+    assert_eq!(tile_brush(&target, "Hatched"), ("Hatch".to_string(), Some("Wide Nib".to_string())));
+    assert!(brush(&target, "Wide Nib").is_none());
+    assert_eq!(undo_len(&target), undo);
+}
+
+/// A tile brush a library can't hold stops the save, which names the style whose tile uses it, and
+/// so does a tile brush the document doesn't have.
+#[test]
+fn a_pattern_tile_brush_a_library_cannot_hold_stops_the_save() {
+    let mut source = session();
+    let art = rect(&mut source);
+    run(&mut source, "brush.apply", json!({"ids": [art.0], "name": "3 pt. Round"}));
+    run(&mut source, "brush.new", json!({"type": "art", "name": "Rich", "ids": [art.0]}));
+    tiled_style(&mut source, "Richly", "Hatch", "Rich");
+    let error = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Richly"]})).unwrap_err().to_string();
+    assert!(error.contains("`Richly` uses brush `Rich`"), "{error}");
+
+    tiled_style(&mut source, "Lettered", "Letters", "Absent Nib");
+    let error = source.execute("graphicStyle.saveLibrary", &json!({"names": ["Lettered"]})).unwrap_err().to_string();
+    assert!(error.contains("`Lettered` uses pattern tile `Letters`"), "{error}");
 }
