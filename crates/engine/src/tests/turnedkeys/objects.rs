@@ -158,19 +158,62 @@ fn push_together_meets_the_drawn_outline_of_a_turned_key() {
     }
 }
 
-/// The pattern tiles of an object inside a turned key move with it on the canvas.
+/// The pattern tiles of an object inside a turned key, and those of its linked opacity mask, move
+/// with it on the canvas.
 #[test]
 fn align_moves_the_pattern_of_an_object_inside_a_turned_key() {
     let mut s = session();
     let (_, small) = squares_in_a_turned_key(&mut s);
     let plain = rect(&mut s, (250.0, 290.0), (40.0, 40.0));
     let tiles = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
-    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(small).unwrap().appearance.set_fill(tiles);
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(small).unwrap();
+    n.appearance.set_fill(tiles);
+    let mask = vectorcraft_doc::OpacityMask { linked: true, ..vectorcraft_doc::OpacityMask::new(n.clone(), true) };
+    n.extras_mut().mask = Some(Box::new(mask));
     select(&mut s, &[small, plain], Some(plain));
     s.execute("object.align", &json!({"vertical": "center", "patterns": true})).unwrap();
     let n = stored(&s, small);
     let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern") };
     assert_at(&[xf * Point::ZERO], &[Point::new(0.0, 20.0)], "its tiles");
+    let art = n.extras().mask.clone().unwrap().art;
+    let Paint::Pattern { xf, .. } = art.appearance.fill_paint() else { panic!("not a pattern in the mask") };
+    assert_at(&[xf * Point::ZERO], &[Point::new(0.0, 20.0)], "the tiles of its linked mask");
+}
+
+/// The pattern tiles of a pixel-aligned object inside a turned key end up moved as far as its art
+/// is drawn moved after the pixel grid snaps it.
+#[test]
+fn pattern_tiles_follow_the_pixel_snap_inside_a_turned_key() {
+    let mut s = session();
+    let (_, small) = squares_in_a_turned_key(&mut s);
+    let plain = rect(&mut s, (250.0, 290.25), (40.0, 40.0));
+    let tiles = Paint::Pattern { pattern: "Dots".into(), xf: craft_geom::Affine::IDENTITY };
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(small).unwrap();
+    n.appearance.set_fill(tiles);
+    n.extras_mut().pixel_aligned = true;
+    let before = drawn(&s, small)[0];
+    select(&mut s, &[small, plain], Some(plain));
+    s.execute("object.align", &json!({"vertical": "center", "patterns": true})).unwrap();
+    let moved = drawn(&s, small)[0] - before;
+    assert!((moved.y - 20.25).abs() > 1e-6, "the grid snaps the move of 20.25: {moved:?}");
+    let Paint::Pattern { xf, .. } = stored(&s, small).appearance.fill_paint() else { panic!("not a pattern") };
+    assert_at(&[xf * Point::ZERO], &[moved.to_point()], "its tiles");
+}
+
+/// Two objects outside the blend that are level within rounding keep their exact order when a
+/// turned key is also selected.
+#[test]
+fn objects_outside_the_blend_keep_their_exact_order_beside_a_turned_key() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let first = rect(&mut s, (400.0 + 1e-10, 250.0), (20.0, 20.0));
+    let second = rect(&mut s, (400.0, 250.0), (20.0, 20.0));
+    // `first` is first in the stack but starts later, so the exact order puts `second` against the
+    // bar and `first` 20 pt to its right.
+    select(&mut s, &[first, second, bar], Some(bar));
+    s.execute("object.pushTogether", &json!({"axis": "horizontal", "bounds": "geometric"})).unwrap();
+    let left = |s: &Session, id| drawn(s, id).iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    assert!(left(&s, first) > left(&s, second) + 10.0, "{} {}", left(&s, first), left(&s, second));
 }
 
 /// A turned key and an object outside the blend that are drawn level keep their order in the stack,

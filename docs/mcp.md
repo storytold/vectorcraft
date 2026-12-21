@@ -11917,7 +11917,7 @@ edit, which can move its other points when a segment becomes horizontal or verti
 inside a key and the key object where the canvas draws them, and move each object by the offset on the canvas, in one
 undo step. A key keeps its turn, and the other objects in it stay where they are drawn, unless the move changes the
 direction of the spine at the key. Pattern tiles that move with the art move by the offset on the canvas. Objects that
-a blend draws level with others keep their order. A blend selected whole is measured by its keys as they are stored.
+a blend draws level with others keep their order.
 `object.nudge` moves selected anchors by the canvas offset. `object.transformAgain` repeats such a move of anchors by
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the

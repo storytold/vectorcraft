@@ -8,7 +8,6 @@ use super::{
 use super::{optical_center, transform::transform_patterns};
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::drawn_transform;
-use vectorcraft_doc::pattern::transform_patterns_only;
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
@@ -121,13 +120,13 @@ fn placed_by(d: &Document, id: NodeId) -> NodeId {
     holder.filter(|up| !d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Blend { .. }))).unwrap_or(id)
 }
 
-/// `items` in the order of `at`. With `turned`, for places that a blend's turn gives some of them,
-/// items level within the rounding of a turn keep the order they came in.
-fn in_order<T>(items: impl IntoIterator<Item = T>, turned: bool, at: impl Fn(&T) -> f64) -> Vec<T> {
+/// `items` in the order of `at`. Items level within the rounding of a turn keep the order they came
+/// in when one of them is `turned`, placed by a blend's turn; the others keep the exact order.
+fn in_order<T>(items: impl IntoIterator<Item = T>, turned: impl Fn(&T) -> bool, at: impl Fn(&T) -> f64) -> Vec<T> {
     let mut ordered: Vec<(usize, T)> = items.into_iter().enumerate().collect();
     ordered.sort_by(|(_, a), (_, b)| at(a).total_cmp(&at(b)));
-    if turned {
-        for level in ordered.chunk_by_mut(|(_, a), (_, b)| at(b) - at(a) <= 1e-9) {
+    for level in ordered.chunk_by_mut(|(_, a), (_, b)| at(b) - at(a) <= 1e-9) {
+        if level.iter().any(|(_, item)| turned(item)) {
             level.sort_by_key(|(i, _)| *i);
         }
     }
@@ -239,20 +238,21 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 record(id, Affine::IDENTITY, sc);
             }
             for (id, dv) in moves {
+                let m = placed.get(id).copied().unwrap_or(Affine::IDENTITY);
+                let by = stored_move(m, *dv);
+                let xf = Affine::translate(by);
+                // A blend turns a key's art but not its pattern tiles. The tiles take the move on
+                // the canvas, then the pixel grid's snap of the stored art as the canvas shows it.
+                let canvas_tiles = sc.patterns && by != *dv;
                 if let Some(n) = d.node_mut(*id) {
-                    let m = placed.get(id).copied().unwrap_or(Affine::IDENTITY);
-                    let xf = Affine::translate(stored_move(m, *dv));
-                    if m == Affine::IDENTITY || !sc.patterns {
-                        n.transform(xf, sc);
-                    } else {
-                        // A blend turns a key's art but not its pattern tiles: they move as on the canvas.
-                        n.transform(xf, Scaling { patterns: false, ..sc });
-                        transform_patterns_only(n, Affine::translate(*dv));
+                    n.transform(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc });
+                    if canvas_tiles {
+                        super::pixelgrid::move_tiles(n, Affine::translate(*dv));
                     }
                     record(*id, xf, sc);
-                    super::pixelgrid::keep_pixel_aligned(n, sc);
+                    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m);
                 }
-                super::pixelgrid::keep_compound_aligned(d, *id, sc);
+                super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, m);
             }
             for &(i, pos) in &guides {
                 d.edit_ruler_guide(i, |g| g.pos = pos);
@@ -716,7 +716,8 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
     // Points drawn level keep their selection order: the rounding of a key's turn does not order
     // them.
     let turned_key = matches!(key, Some(AnchorsKey::Object(id, _)) if drawn_transform(&s.doc()?.doc, id) != Affine::IDENTITY);
-    let items = in_order(items, turned_key || frames.values().any(|m| *m != Affine::IDENTITY), |q| q.at);
+    let turned = turned_key || frames.values().any(|m| *m != Affine::IDENTITY);
+    let items = in_order(items, |_| turned, |q| q.at);
     let (Some(first), Some(last)) = (items.first().map(|q| q.at), items.last().map(|q| q.at)) else {
         return ok();
     };
@@ -824,7 +825,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     // The selected guides across the axis are spaced with the objects (#1597). A guide has no
     // size, so its left edge, center and right edge are all its line.
     let doc = &s.doc()?.doc;
-    let turned = !placements(doc, &ids).is_empty();
+    let placed = placements(doc, &ids);
     let shown = if optical { with_placed(doc, &ids) } else { Cow::Borrowed(&**doc) };
     let brushes = optical_center::BrushCoverage::default();
     let items: Vec<_> = spaced_items(s, &ids, m, horiz)?
@@ -840,7 +841,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
             (item, bounds, pos.unwrap_or_else(|| key(&bounds, horiz)))
         })
         .collect();
-    let items = in_order(items, turned, |item| item.2);
+    let items = in_order(items, |item| matches!(item.0, Spaced::Object(id) if placed.contains_key(&id)), |item| item.2);
     let n = items.len();
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
@@ -895,7 +896,8 @@ pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
         check_key_guide(s, p, "object.distributeSpacing")?;
     }
     // The selected guides across the axis are spaced with the objects, as items with no size (#1597).
-    let turned = !placements(&s.doc()?.doc, &ids).is_empty();
+    let placed = placements(&s.doc()?.doc, &ids);
+    let turned = |i: &(Spaced, Rect)| matches!(i.0, Spaced::Object(id) if placed.contains_key(&id));
     let items = in_order(spaced_items(s, &ids, m, horiz)?, turned, |i| if horiz { i.1.x0 } else { i.1.y0 });
     if spacing.is_some() && key_guide_along(s, p, horiz) {
         return ok();
@@ -954,7 +956,8 @@ pub(super) fn push_together(s: &mut Session, p: &Value) -> Result<Value> {
     if items.len() < 2 {
         return Err(EngineError::Other("select at least two objects".into()));
     }
-    items = in_order(items, !placements(d, &ids).is_empty(), |i| i.1.start());
+    let placed = placements(d, &ids);
+    items = in_order(items, |i| placed.contains_key(&i.0), |i| i.1.start());
     let kept = key_root(s, &ids).and_then(|key| items.iter().position(|i| i.0 == key)).unwrap_or(0);
     let (order, outlines): (Vec<NodeId>, Vec<Outline>) = items.into_iter().unzip();
     let shifts = contact::shifts(&outlines, kept, gap);
