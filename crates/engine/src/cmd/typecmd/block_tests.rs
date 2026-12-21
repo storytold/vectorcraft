@@ -604,6 +604,24 @@ fn point_type_with_gaps_indents_and_vertical_type_turns_into_block() {
     assert!(!vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).overflow);
 }
 
+/// Block keeps point type that ends in typed spaces where it was drawn: its frame holds the line
+/// without the spaces, as the room it needs is measured.
+#[test]
+fn point_type_that_ends_in_spaces_turns_into_block_where_it_was() {
+    for justify in ["center", "right"] {
+        let mut s = session();
+        let id = point(&mut s, "Zorbin    ", json!({}));
+        s.execute("text.setStyle", &json!({"ids": [id], "justify": justify})).unwrap();
+        let before = line_start(&text(&s, id), 0);
+        s.execute("type.dynamicText", &json!({"on": true})).unwrap();
+        let t = text(&s, id);
+        assert!(t.dynamic_text && matches!(t.kind, TextKind::Area { .. }), "{justify}");
+        assert_eq!(size_at(&t, 0), 12.0, "{justify}: the line fits at its size");
+        let after = line_start(&t, 0);
+        assert!((after.x - before.x).abs() < 1e-3, "{justify}: the line moved from {before:?} to {after:?}");
+    }
+}
+
 #[test]
 fn point_type_with_negative_indents_wider_than_its_line_turns_into_block() {
     // Block makes the line larger; it keeps its start, center or end by its alignment.

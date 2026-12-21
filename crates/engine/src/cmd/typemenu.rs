@@ -855,7 +855,9 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // A horizontal right-to-left list paragraph has its indents mirrored, as the layout sets them.
     let mirror = line.rtl && !t.vertical && para.list.is_some();
     let (left, right) = if mirror { (para.right_indent, start_indent) } else { (start_indent, para.right_indent) };
-    let (lo, hi) = (line.x0 - left, line.x1 - line.trailing + right);
+    // The spaces typed at the line's end (a negative `trailing`) are left out, as `needed_room`
+    // leaves them out of the room: the frame is placed by the line as it is drawn.
+    let (lo, hi) = (line.x0 - left, line.x1 - line.trailing.max(0.0) + right);
     let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
     if ![lo, hi, top, bottom, room].iter().all(|v| v.is_finite()) {
@@ -865,6 +867,11 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
     let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
+    // Area type counts those spaces as far as the frame has room, which moves a centred or
+    // right-aligned line back by its share of them: the frame moves on by as much.
+    let counted = (-line.trailing).max(0.0).min((room - (hi - lo)).max(0.0));
+    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
+    let sl = sl - back;
     let frame = |depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let start = frame(bottom - top);
     let mut out = t.clone();
@@ -985,10 +992,25 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
                 Justify::Auto if lay.lines.first().is_some_and(|l| l.rtl) => x1,
                 _ => x0,
             };
+            let share = match p0.justify {
+                Justify::Center | Justify::JustifyCenter => 0.5,
+                Justify::Right | Justify::JustifyRight => 1.0,
+                _ => 0.0,
+            };
             // Point type has no Dynamic Text: Block is turned off, keeping the sizes it set, so
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
             t.kind = TextKind::Point;
+            // Area type counts the spaces typed at a line's end only as far as its frame has room,
+            // point type counts all of them: the origin moves by its share of what the frame left
+            // out, so the first line stays where it was.
+            let ox = match (lay.lines.first(), vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.first()) {
+                (Some(area), Some(point)) if area.trailing < 0.0 || point.trailing < 0.0 => {
+                    let left_out = area.trailing - point.trailing;
+                    if left_out.is_finite() { ox + share * left_out } else { ox }
+                }
+                _ => ox,
+            };
             // The origin is in the area type's line space; point type's line space puts its own
             // origin there (vertical point type turns its lines about a different point).
             let point_xf = if lay.vertical { vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).line_xf } else { Affine::IDENTITY };

@@ -334,6 +334,15 @@ fn an_aligned_line_counts_the_spaces_typed_at_its_end() {
         let end = last.origin.x + last.advance - after;
         assert!(end.abs() < 1e-6, "{ending}: right aligned, the spaces end {end} from the anchor");
     }
+    // Desired word spacing scales a space's tracking with its advance: the tracking left out is
+    // the scaled one.
+    let mut spaced = point("Zorbin  ", st.clone());
+    spaced.para.justify = Justify::Right;
+    spaced.para.justification.word_spacing = [0.0, 50.0, 100.0];
+    let lay = layout(db(), &spaced);
+    let last = lay.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let end = last.origin.x + last.advance - after * 0.5;
+    assert!(end.abs() < 1e-6, "at 50% Desired word spacing the spaces end {end} from the anchor");
     // In area type they count only as far as the frame has room: more spaces than fit take the
     // line to the frame's left edge, not past it.
     let frame = Rect::new(0.0, 0.0, 120.0, 100.0);

@@ -4451,6 +4451,32 @@ fn convert_point_area_roundtrip() {
     assert_eq!(tt.plain_text(), "Some words");
 }
 
+/// Convert To Point Type keeps the first line of area type where it was when the frame had room
+/// for only some of the spaces typed at its end: point type counts them all, so its origin moves
+/// by what the frame left out.
+#[test]
+fn area_type_whose_frame_cut_its_typed_spaces_short_converts_to_point_type_in_place() {
+    let first_glyph = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        (t.xf * lay.glyphs[0].origin).x
+    };
+    for justify in ["center", "right"] {
+        let mut s = session();
+        let words = format!("Zorbin{}", " ".repeat(20));
+        let t = id_of(&s.execute("text.create", &json!({"x": 0, "y": 100, "text": words, "area": {"width": 80, "height": 50}})).unwrap());
+        s.execute("text.setStyle", &json!({"ids": [t.0], "justify": justify})).unwrap();
+        let before = first_glyph(&s, t);
+        assert!(before.abs() < 0.05, "{justify}: the spaces take the line to the frame's left edge, at {before}");
+        sel(&mut s, &[t]);
+        s.execute("type.convertToPointType", &json!({})).unwrap();
+        let NodeKind::Text(tt) = &node(&s, t).kind else { panic!("type") };
+        assert!(matches!(tt.kind, TextKind::Point), "{justify}");
+        let after = first_glyph(&s, t);
+        assert!((after - before).abs() < 1e-3, "{justify}: the line moved from {before} to {after}");
+    }
+}
+
 #[test]
 fn type_conversion_availability_requires_its_source_kind() {
     let mut s = session();
