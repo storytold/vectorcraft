@@ -421,7 +421,7 @@ impl Tool for PuppetWarpTool {
             }
             PointerKind::Up => match self.drag.take() {
                 Some(_) => {
-                    self.hover = None;
+                    self.hover = self.hover.filter(|(at, mods)| *at == p && *mods == ev.mods);
                     self.start = None;
                     vec![Action::Commit, Action::Notify("pins".into())]
                 }
@@ -751,6 +751,11 @@ mod tests {
         r.ev(PointerKind::Move, 125.0, 150.0, alt());
         assert!(r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the turn ring returns on reentry");
         assert_ne!(r.cursor(125.0, 150.0, Mods::default()), Cursor::Rotate, "only with Alt");
+        r.click(125.0, 150.0, alt());
+        assert!(
+            r.overlays().iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })),
+            "a stationary release retains the current idle turn ring"
+        );
         // Drag a quarter turn around it.
         assert_eq!(r.ev(PointerKind::Down, 125.0, 150.0, alt()), vec![Action::Begin("Puppet Warp".into())]);
         r.tool.hover_ended(&cx(&r.doc, &r.sel, &paint()));
