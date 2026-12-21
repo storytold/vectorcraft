@@ -1103,6 +1103,9 @@ mod effect_stroke_tests {
         effects::stroke::with_trim_inner_lobes(true, || {
             assert_eq!(renderer.render(&doc, 320, 320, view, &opts).pixels, uncached.render(&doc, 320, 320, view, &opts).pixels);
         });
+        // Restore the unscoped trim setting before checking eviction: changing it clears the cache.
+        renderer.render(&doc, 320, 320, view, &opts);
+        assert!(!renderer.effect_strokes.is_empty());
         assert!(renderer.effect_strokes.bytes() <= lru::EFFECT_STROKE_BUDGET);
         let empty = Document::new(200.0, 200.0);
         for _ in 0..5 {
