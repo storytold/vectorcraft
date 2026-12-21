@@ -404,7 +404,10 @@ impl PressureProfile {
 
     /// The pressure at `t` (0..1), linear between samples; [`Self::MID`] without any.
     pub fn at(&self, t: f64) -> f64 {
-        let v = interpolated(&self.points, t).unwrap_or(Self::MID);
+        // Position quantization can put an interior sample on the final endpoint.
+        // The last reading is the actual end of the stroke.
+        let v = if t >= 1.0 { self.points.last().map(|point| point.1) } else { interpolated(&self.points, t) };
+        let v = v.unwrap_or(Self::MID);
         if v.is_finite() { v.clamp(0.0, 1.0) } else { Self::MID }
     }
 
@@ -451,7 +454,16 @@ impl PressureProfile {
         positions.extend(points.iter().flat_map(|&(t, _)| [t, (t - radius).max(0.0), (t + radius).min(1.0)]));
         positions.sort_by(f64::total_cmp);
         positions.dedup();
-        let values = positions.into_iter().map(|t| {
+        // Between window transitions the mean can curve. Sample interior positions before
+        // simplifying, including when the window is shortened near an endpoint.
+        let positions = positions
+            .windows(2)
+            .flat_map(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                [a, a + (b - a) * 0.25, a + (b - a) * 0.5, a + (b - a) * 0.75]
+            })
+            .chain(std::iter::once(1.0));
+        let values = positions.map(|t| {
             if t == 0.0 || t == 1.0 {
                 return (t, self.at(t));
             }
@@ -962,6 +974,17 @@ mod tests {
         assert_eq!(smooth.at(1.0), profile.at(1.0));
         assert!(smooth.at(0.5) < 0.4);
         assert_eq!(profile.smoothed(0.0), profile);
+    }
+
+    #[test]
+    fn smoothing_tracks_the_mean_between_knots_and_keeps_the_last_reading() {
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)]).unwrap();
+        let smooth = profile.smoothed(0.3);
+        assert!((smooth.at(0.4) - 0.7333333333333333).abs() <= 0.012);
+        let profile = PressureProfile::from_samples([(0.0, 0.2), (0.9, 1.0), (1.0, 0.0)]).unwrap();
+        assert_eq!(profile.smoothed(0.09998).at(1.0), 0.0);
+        let remapped = PressureProfile::from_samples([(0.0, 0.2), (0.99998, 0.5), (1.0, 0.0)]).unwrap();
+        assert_eq!(remapped.at(1.0), 0.0);
     }
 
     /// Widths read from a file may be absurd: the curve stays finite or falls back to the line.
