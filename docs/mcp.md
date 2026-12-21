@@ -9006,8 +9006,8 @@ already walks Image Trace. Short agent entry points:
   With `detect: true`, paint stops at gaps up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
   number of points up to 72). A bridge can run from a loose end to a nearby path or across a narrow approach
   between two closed paths. If the closed paths touch elsewhere, the channel must widen beyond `size` on both
-  sides of the bridge before it reaches a contour contact or an open path crossing the channel. The search places
-  at most one bridge between each pair of closed contours.
+  sides of the bridge before it reaches a contour contact or a short connection along an open path between the channel
+  sides. The search places at most one bridge between each pair of closed contours.
   `closeGaps: true` adds unpainted paths across the gaps found in one search. For contours that touch elsewhere,
   the reply can list another gap between the same pair after a path closes the first. With a positive `gap`, `shapeBuilder.regions` and `shapeBuilder.merge`
   use the same bridge rule to keep other gap pockets separate after a merge. `color` (the Gap Preview
