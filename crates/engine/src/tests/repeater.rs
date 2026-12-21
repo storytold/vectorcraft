@@ -69,6 +69,21 @@ fn make_takes_its_options_and_a_named_boundary() {
 }
 
 #[test]
+fn make_gives_a_small_source_a_cell_of_its_proportions() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let small = rect(&mut s, 0.0, 0.0, 0.25, 0.5);
+    select(&mut s, &[boundary, small]);
+    s.execute("object.repeater.make", &json!({"extentW": 4})).unwrap();
+    let i = info(&mut s);
+    // The source is scaled up to 0.5 by 1 pt; the gaps stay a quarter of that cell.
+    assert_eq!(
+        (i["extentW"].clone(), i["extentH"].clone(), i["spaceX"].clone(), i["spaceY"].clone()),
+        (json!(4.0), json!(1.0), json!(0.125), json!(0.25))
+    );
+}
+
+#[test]
 fn make_refuses_what_it_cannot_build() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
