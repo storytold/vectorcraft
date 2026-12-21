@@ -9,9 +9,10 @@ use std::sync::Once;
 
 use craft::ui::primitives::{AppIcons, register_app_icons};
 
-/// The icons of menu commands that have one of their own in the app's sets, by button id, in one
-/// section per menu. An icon is listed only where it stands for what the command does and no other
-/// button here shows it.
+/// The icons of menu commands and Command Palette results that have one of their own in the app's
+/// sets, by button id, in one section per menu; a result that is no menu row is listed under the
+/// menu of its family. An icon is listed only where it stands for what the command does and no
+/// other button here shows it.
 pub(crate) const ICONS: &[(&str, &str)] = &[
     // File
     ("file.newDialog", "file-plus"),
@@ -360,6 +361,32 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("view.printTiling", "dc-print-tiling"),
     ("perspective.grid.show", "dc-perspective"),
     // Window
+    (r#"window.arrange.tile {"layout":"vertical"}"#, "dc-tile-all-vertically"),
+    (r#"window.arrange.tile {"layout":"horizontal"}"#, "dc-tile-all-horizontally"),
+    (r#"window.arrange.tile {"layout":"2up"}"#, "dc-layout-2-up"),
+    (r#"window.arrange.tile {"layout":"3up"}"#, "dc-layout-3-up"),
+    (r#"window.arrange.tile {"layout":"4up"}"#, "dc-layout-4-up"),
+    (r#"window.arrange.tile {"layout":"6up"}"#, "dc-layout-6-up"),
+    (r#"window.workspace {"name":"Essentials"}"#, "dc-workspace-essentials"),
+    (r#"window.workspace {"name":"Essentials Classic"}"#, "dc-workspace-essentials-classic"),
+    (r#"window.workspace {"name":"Automation"}"#, "dc-workspace-automation"),
+    (r#"window.workspace {"name":"Layout"}"#, "dc-workspace-layout"),
+    (r#"window.workspace {"name":"Painting"}"#, "dc-workspace-painting"),
+    (r#"window.workspace {"name":"Printing and Proofing"}"#, "dc-workspace-printing"),
+    (r#"window.workspace {"name":"Tracing"}"#, "dc-workspace-tracing"),
+    (r#"window.workspace {"name":"Typography"}"#, "dc-workspace-typography"),
+    (r#"window.workspace {"name":"Web"}"#, "dc-workspace-web"),
+    (r#"window.workspace {"name":"Touch"}"#, "dc-workspace-touch"),
+    ("window.workspace.options", "dc-workspace-options"),
+    ("window.workspace.setUnits", "dc-workspace-units"),
+    ("window.workspace.list", "dc-workspace-list"),
+    ("window.toolbar.list", "dc-toolbar-list"),
+    ("window.taskBar.pin", "dc-task-bar-pin"),
+    ("window.taskBar.reset", "dc-task-bar-reset"),
+    ("window.taskBar.resetActions", "dc-task-bar-reset-actions"),
+    ("window.quickPenToolbar.pin", "dc-quick-pen-pin"),
+    ("window.quickPenToolbar.reset", "dc-quick-pen-reset"),
+    ("window.focusSelectionProperties", "dc-focus-selection-properties"),
     ("window.newWindow", "app_window"),
     // Help
     ("help.commandPalette", "search"),
@@ -373,6 +400,11 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
 pub(crate) const NUMBERED: &[(&str, &str)] = &[
     // View
     ("view.goto", "dc-go-to-saved-view"),
+    // Window
+    ("window.userSwatchLibrary", "dc-user-swatch-library"),
+    ("window.userGraphicStyleLibrary", "dc-user-style-library"),
+    ("window.userSymbolLibrary", "dc-user-symbol-library"),
+    ("window.userBrushLibrary", "dc-user-brush-library"),
 ];
 
 /// The icon [`NUMBERED`] gives the button id `id`: one of its ids followed by a number from 1, with no
@@ -484,6 +516,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-flatten-transparency", include_bytes!("../../../../assets/icons/dc-flatten-transparency.svg")),
     ("dc-flattener-presets", include_bytes!("../../../../assets/icons/dc-flattener-presets.svg")),
     ("dc-flood-fill-artboards", include_bytes!("../../../../assets/icons/dc-flood-fill-artboards.svg")),
+    ("dc-focus-selection-properties", include_bytes!("../../../../assets/icons/dc-focus-selection-properties.svg")),
     ("dc-fold-angle", include_bytes!("../../../../assets/icons/dc-fold-angle.svg")),
     ("dc-fold-preview", include_bytes!("../../../../assets/icons/dc-fold-preview.svg")),
     ("dc-font-sheet", include_bytes!("../../../../assets/icons/dc-font-sheet.svg")),
@@ -511,6 +544,10 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-join-text", include_bytes!("../../../../assets/icons/dc-join-text.svg")),
     ("dc-last-artboard", include_bytes!("../../../../assets/icons/dc-last-artboard.svg")),
     ("dc-layers-to-symbols", include_bytes!("../../../../assets/icons/dc-layers-to-symbols.svg")),
+    ("dc-layout-2-up", include_bytes!("../../../../assets/icons/dc-layout-2-up.svg")),
+    ("dc-layout-3-up", include_bytes!("../../../../assets/icons/dc-layout-3-up.svg")),
+    ("dc-layout-4-up", include_bytes!("../../../../assets/icons/dc-layout-4-up.svg")),
+    ("dc-layout-6-up", include_bytes!("../../../../assets/icons/dc-layout-6-up.svg")),
     ("dc-live-paint-expand", include_bytes!("../../../../assets/icons/dc-live-paint-expand.svg")),
     ("dc-live-paint-merge", include_bytes!("../../../../assets/icons/dc-live-paint-merge.svg")),
     ("dc-live-paint-release", include_bytes!("../../../../assets/icons/dc-live-paint-release.svg")),
@@ -550,6 +587,8 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-previous-artboard", include_bytes!("../../../../assets/icons/dc-previous-artboard.svg")),
     ("dc-print-ink-fixes", include_bytes!("../../../../assets/icons/dc-print-ink-fixes.svg")),
     ("dc-print-presets", include_bytes!("../../../../assets/icons/dc-print-presets.svg")),
+    ("dc-quick-pen-pin", include_bytes!("../../../../assets/icons/dc-quick-pen-pin.svg")),
+    ("dc-quick-pen-reset", include_bytes!("../../../../assets/icons/dc-quick-pen-reset.svg")),
     ("dc-random-fill-colors", include_bytes!("../../../../assets/icons/dc-random-fill-colors.svg")),
     ("dc-randomize-opacity", include_bytes!("../../../../assets/icons/dc-randomize-opacity.svg")),
     ("dc-rasterize", include_bytes!("../../../../assets/icons/dc-rasterize.svg")),
@@ -656,17 +695,40 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-swatch-legend", include_bytes!("../../../../assets/icons/dc-swatch-legend.svg")),
     ("dc-symbols-from-layers", include_bytes!("../../../../assets/icons/dc-symbols-from-layers.svg")),
     ("dc-tangent-circle-between", include_bytes!("../../../../assets/icons/dc-tangent-circle-between.svg")),
+    ("dc-task-bar-pin", include_bytes!("../../../../assets/icons/dc-task-bar-pin.svg")),
+    ("dc-task-bar-reset", include_bytes!("../../../../assets/icons/dc-task-bar-reset.svg")),
+    ("dc-task-bar-reset-actions", include_bytes!("../../../../assets/icons/dc-task-bar-reset-actions.svg")),
     ("dc-text-tweaker", include_bytes!("../../../../assets/icons/dc-text-tweaker.svg")),
     ("dc-text-wrap", include_bytes!("../../../../assets/icons/dc-text-wrap.svg")),
     ("dc-text-wrap-release", include_bytes!("../../../../assets/icons/dc-text-wrap-release.svg")),
+    ("dc-tile-all-horizontally", include_bytes!("../../../../assets/icons/dc-tile-all-horizontally.svg")),
+    ("dc-tile-all-vertically", include_bytes!("../../../../assets/icons/dc-tile-all-vertically.svg")),
     ("dc-tile-edge-color", include_bytes!("../../../../assets/icons/dc-tile-edge-color.svg")),
+    ("dc-toolbar-list", include_bytes!("../../../../assets/icons/dc-toolbar-list.svg")),
     ("dc-tracing-presets", include_bytes!("../../../../assets/icons/dc-tracing-presets.svg")),
     ("dc-transform-each", include_bytes!("../../../../assets/icons/dc-transform-each.svg")),
     ("dc-trim-marks", include_bytes!("../../../../assets/icons/dc-trim-marks.svg")),
     ("dc-update-dimensions", include_bytes!("../../../../assets/icons/dc-update-dimensions.svg")),
     ("dc-update-selection", include_bytes!("../../../../assets/icons/dc-update-selection.svg")),
+    ("dc-user-brush-library", include_bytes!("../../../../assets/icons/dc-user-brush-library.svg")),
+    ("dc-user-style-library", include_bytes!("../../../../assets/icons/dc-user-style-library.svg")),
+    ("dc-user-swatch-library", include_bytes!("../../../../assets/icons/dc-user-swatch-library.svg")),
+    ("dc-user-symbol-library", include_bytes!("../../../../assets/icons/dc-user-symbol-library.svg")),
     ("dc-vector-halftone", include_bytes!("../../../../assets/icons/dc-vector-halftone.svg")),
     ("dc-weed-box", include_bytes!("../../../../assets/icons/dc-weed-box.svg")),
+    ("dc-workspace-automation", include_bytes!("../../../../assets/icons/dc-workspace-automation.svg")),
+    ("dc-workspace-essentials", include_bytes!("../../../../assets/icons/dc-workspace-essentials.svg")),
+    ("dc-workspace-essentials-classic", include_bytes!("../../../../assets/icons/dc-workspace-essentials-classic.svg")),
+    ("dc-workspace-layout", include_bytes!("../../../../assets/icons/dc-workspace-layout.svg")),
+    ("dc-workspace-list", include_bytes!("../../../../assets/icons/dc-workspace-list.svg")),
+    ("dc-workspace-options", include_bytes!("../../../../assets/icons/dc-workspace-options.svg")),
+    ("dc-workspace-painting", include_bytes!("../../../../assets/icons/dc-workspace-painting.svg")),
+    ("dc-workspace-printing", include_bytes!("../../../../assets/icons/dc-workspace-printing.svg")),
+    ("dc-workspace-touch", include_bytes!("../../../../assets/icons/dc-workspace-touch.svg")),
+    ("dc-workspace-tracing", include_bytes!("../../../../assets/icons/dc-workspace-tracing.svg")),
+    ("dc-workspace-typography", include_bytes!("../../../../assets/icons/dc-workspace-typography.svg")),
+    ("dc-workspace-units", include_bytes!("../../../../assets/icons/dc-workspace-units.svg")),
+    ("dc-workspace-web", include_bytes!("../../../../assets/icons/dc-workspace-web.svg")),
     ("dc-zoom-to-selection", include_bytes!("../../../../assets/icons/dc-zoom-to-selection.svg")),
 ];
 
