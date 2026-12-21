@@ -126,6 +126,9 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     draft.gradient.stops[0].offset = 0.75;
     draft.gradient.stops[0].opacity = 0.4;
     let mut params = vectorcraft_tools::params::gradient_params(&draft);
+    // Invalid source indices are absent for matching purposes.
+    params["stops"][0]["sourceStop"] = json!(999);
+    params["stops"][1]["sourceStop"] = json!(null);
     // Another valid stop only names its swatch: that should not affect the two explicit mixed colors.
     params["stops"][2].as_object_mut().unwrap().remove("color");
     params["stops"][2]["swatch"] = json!("White");

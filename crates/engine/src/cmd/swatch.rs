@@ -1046,14 +1046,18 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
             // supplied percent against the original serialization, not the newly rounded fraction.
             let tint_percent = provided.get("tint").and_then(Value::as_f64).map_or(stop.tint * 100.0, |tint| tint.clamp(0.0, 100.0) as f32);
             let color = provided.get("color").and_then(color_value)?;
-            let key = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset)?;
-            let source = provided
+            let supplied_key = mixed_stop_key(stop, &color, tint_percent).filter(|_| stop.offset == offset)?;
+            // Use the original ramp's ink-name reference. The replacement stops must be
+            // available for mutation after this matching pass.
+            let key = (*old_inks.get(&supplied_key.0)?, supplied_key.1, supplied_key.2);
+            let source_stop = provided
                 .get("sourceStop")
                 .and_then(Value::as_u64)
                 .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| old.stops.get(index))
-                .and_then(|source| mixed_stop_key(source, &source.color, source.tint * 100.0));
-            Some((key, color, provided.get("sourceStop").is_some(), source == Some(key)))
+                .and_then(|index| old.stops.get(index));
+            let source = source_stop.and_then(|source| mixed_stop_key(source, &source.color, source.tint * 100.0));
+            // An invalid index has no source identity and follows ordinary matching.
+            Some((key, color, source_stop.is_some(), source == Some(key)))
         })
         .collect::<Vec<_>>();
     let mut preserved = vec![false; supplied.len()];
