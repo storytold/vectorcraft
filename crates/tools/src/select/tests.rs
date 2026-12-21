@@ -1625,7 +1625,7 @@ fn a_large_selection_keeps_a_pie_widget_just_outside_the_art() {
 
     let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
     let layer = d.layers[0].id;
-    let live = LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf: Affine::translate((100.0, 100.0)) };
+    let live = LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf: Affine::translate((100.0, 100.0)), anchors: 4 };
     let id = d.alloc_id();
     let mut ellipse = Node::path(id, live.to_path(), Appearance::default_art());
     if let NodeKind::Path { live: slot, .. } = &mut ellipse.kind {
