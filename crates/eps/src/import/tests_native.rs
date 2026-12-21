@@ -7000,7 +7000,11 @@ fn mirrored_type_comes_in_without_a_page() {
     );
     let style = "/0 0 /1 8.0";
     let stories = [story("Alpha\\r", &[0], "/0 0", style), story("Delta\\r", &[1], "/0 0", style), story("TOP\\r", &[2], "/0 0", style)];
-    let doc = document_of(&[point, area, path], &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    let mut doc = document_of(&[point, area, path], &stories).replacen("/0 (Helvetica)", "/0 (SourceSans3-Regular)", 1);
+    // Padded as `unsplit_text_document` pads, so that `native_with_text` keeps the data's end, `~>`, on one line.
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
     let art = native_with_text(&layer("Art", true, &(square(10, 10) + &text_object(0) + &text_object(1) + &text_object(2))), &doc);
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     let want = [("Alpha", "point"), ("Delta", "area"), ("TOP", "path")].map(|(t, k)| (t.to_string(), k));
