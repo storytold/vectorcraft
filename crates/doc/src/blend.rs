@@ -7309,19 +7309,35 @@ mod tests {
         };
         let a = key(1, 0.0, &[0.0, 20.0, 40.0], start, empty);
         let b = key(2, 100.0, &[0.0, 20.0], StrokeLayer::new(Paint::solid(Color::BLACK), 2.0), end);
-        let step = Lerp::new(&a, &b, (None, None)).at(0.25);
-        let path = step.stroke_path().unwrap();
-        let [AppearanceItem::Stroke(kept), AppearanceItem::Stroke(grown)] = step.appearance.items.as_slice() else {
-            panic!("two step strokes");
+        let compound_key = |key: &Node, counts: &[usize]| {
+            let mut node = compound(
+                PathData::from_bezpath(&key.stroke_path().unwrap()),
+                FillRule::NonZero,
+                counts,
+                counts.iter().sum(),
+                &mut None,
+                (false, false),
+            );
+            node.appearance = key.appearance.clone();
+            node
         };
-        let start_heads = crate::arrow::stroke_pieces(&path, kept).heads;
-        let end_heads = crate::arrow::stroke_pieces(&path, grown).heads;
-        assert_eq!(start_heads.len(), 1);
-        assert_eq!(end_heads.len(), 1);
-        assert_eq!(start_heads[0].kind, Arrowhead::Diamond);
-        assert_eq!(end_heads[0].kind, Arrowhead::Triangle);
-        assert!(start_heads[0].tip.y.abs() < 1e-9);
-        assert!((end_heads[0].tip.y - 20.0).abs() < 1e-9);
+        let compound_a = compound_key(&a, &[2, 1]);
+        let compound_b = compound_key(&b, &[1, 1]);
+        for (a, b) in [(&a, &b), (&compound_a, &compound_b)] {
+            let step = Lerp::new(a, b, (None, None)).at(0.25);
+            let path = step.stroke_path().unwrap();
+            let [AppearanceItem::Stroke(kept), AppearanceItem::Stroke(grown)] = step.appearance.items.as_slice() else {
+                panic!("two step strokes");
+            };
+            let start_heads = crate::arrow::stroke_pieces(&path, kept).heads;
+            let end_heads = crate::arrow::stroke_pieces(&path, grown).heads;
+            assert_eq!(start_heads.len(), 1);
+            assert_eq!(end_heads.len(), 1);
+            assert_eq!(start_heads[0].kind, Arrowhead::Diamond);
+            assert_eq!(end_heads[0].kind, Arrowhead::Triangle);
+            assert!(start_heads[0].tip.y.abs() < 1e-9);
+            assert!((end_heads[0].tip.y - 20.0).abs() < 1e-9);
+        }
     }
 
     /// A step's arrowheads stay on the same contours on a separation plate that clears a stroke's
