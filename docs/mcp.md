@@ -480,6 +480,21 @@ A face with a null format cannot be imported. Pass the chosen
 zero-based `faceIndex` to `document.importFontOutlines` and optionally
 `collectionSha256` from the listing to reject a changed collection.
 Standalone fonts accept only index zero or an omitted index.
+`document.fontFileCoverage` accepts the same file input and `faceIndex`
+and returns `faceIndex`, a string of nominally mapped `characters` in
+code-point order, and `coveragePartial`. Choose a physical face index for
+collections. The query leaves all drawings and installed fonts alone.
+It lists up to 131,072 mappings, and `coveragePartial` reports when the
+mapping list is incomplete. A mapped character may have no visible outline.
+In Create Font, **Browse font characters** opens the selected font before
+any drawing is made. Choose its physical face for a collection, search or
+page through the mappings, and select up to 256 distinct characters.
+Import checks the actual outlines. Browser imports use the captured font
+contents, and native collection imports check that the selected collection
+has not changed. For a native standalone font, **Choose font for import**
+enters the selected characters and opens the existing font picker again.
+The user chooses which file to import. Cancel leaves the current drawing
+untouched. The existing typed-character import remains available.
 WOFF and WOFF2 data may expand to at most 32 MiB. The WOFF2 limit covers
 the table sizes in the WOFF2 table directory, the decompressed table data,
 and the most bytes the rebuilt font can take, which is checked before the
