@@ -406,6 +406,23 @@ fn a_span_keeps_its_type_only_when_its_glyphs_draw_its_actual_text() {
     assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
 }
 
+#[test]
+fn an_actual_text_ligature_keeps_its_outline_when_the_file_font_has_no_mapping() {
+    let db = FontDb::global();
+    let bytes = tagged_pdf(&[(40.0, "fix", "fix", EACH), (100.0, "ﬁ", "fi", std::slice::from_ref(&(0..2))), (160.0, "ﬁx", "fix", &[0..3, 0..3])]);
+    let outline = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let expected = glyph_boxes(db, &outline.document);
+    let actual = glyph_boxes(db, &import(&bytes).document);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(actual.len(), 3);
+    assert_eq!(expected[2].len(), 2);
+    assert_eq!(actual[2].len(), expected[2].len(), "the ActualText line keeps its ligature as one glyph");
+    for (got, want) in actual[2].iter().zip(&expected[2]) {
+        let offset = (got.x0 - want.x0).abs().max((got.x1 - want.x1).abs()).max((got.y0 - want.y0).abs()).max((got.y1 - want.y1).abs());
+        assert!(offset < 0.25, "glyph {got:?} is {offset} pt from the file's {want:?}");
+    }
+}
+
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:
 /// a restricted font (0x0002) still draws its type, and a PDF saved from the document draws that
 /// type as outlines with the license warning instead of embedding the font again.

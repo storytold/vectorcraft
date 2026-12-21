@@ -230,16 +230,20 @@ impl Builder<'_> {
             if drawn.is_some() {
                 let mut conflict = false;
                 let mut chars = own.chars();
-                if let (Some(ch), None) = (chars.next(), chars.next()) {
-                    let advance = match vx {
-                        Some(vx) => 2.0 * vx,
-                        None => width.map_or(500.0, f64::from),
-                    };
-                    if self.file_glyphs.wants(font, ch) {
-                        self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                    } else {
-                        conflict = self.file_glyphs.conflicts(font, ch, &outline, advance);
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) => {
+                        let advance = match vx {
+                            Some(vx) => 2.0 * vx,
+                            None => width.map_or(500.0, f64::from),
+                        };
+                        if self.file_glyphs.wants(font, ch) {
+                            self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
+                        } else {
+                            conflict = self.file_glyphs.conflicts(font, ch, &outline, advance);
+                        }
                     }
+                    (_, Some(_)) => conflict = !outline.elements().is_empty(),
+                    (None, None) => {}
                 }
                 if outline.elements().is_empty() {
                     self.actual.note_blank();
