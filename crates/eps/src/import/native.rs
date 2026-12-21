@@ -235,6 +235,23 @@ mod tests {
         assert!(gap_from < gap_to, "{gap_from} {gap_to}");
         let gap = [(gap_from, 90.0), (gap_to, 90.0), (gap_to, 105.0), (gap_from, 105.0)];
         assert_eq!(kept_in("12 mm", 1.0, Some(&[&gap]), &[("12 mm", 100.0)]), 0);
+        // A clip small enough to lie inside one glyph, holding none of its outline's points, still
+        // shows it.
+        let one = lay.glyphs.iter().find(|g| g.byte == 0).map(|g| column.xf * &g.outline).unwrap();
+        let bounds = kurbo::Shape::bounding_box(&one);
+        let inside = |p: kurbo::Point| kurbo::Shape::winding(&one, p) != 0;
+        let speck = (0..400)
+            .map(|k| {
+                kurbo::Point::new(
+                    bounds.x0 + bounds.width() * ((k % 20) as f64 + 0.5) / 20.0,
+                    bounds.y0 + bounds.height() * ((k / 20) as f64 + 0.5) / 20.0,
+                )
+            })
+            .find(|p| [(-0.04, -0.04), (0.04, -0.04), (0.04, 0.04), (-0.04, 0.04)].iter().all(|(dx, dy)| inside(*p + kurbo::Vec2::new(*dx, *dy))))
+            .unwrap();
+        let speck =
+            [(speck.x - 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y - 0.03), (speck.x + 0.03, speck.y + 0.03), (speck.x - 0.03, speck.y + 0.03)];
+        assert_eq!(kept_in("12 mm", 1.0, Some(&[&speck]), &[("12 mm", 100.0)]), 1);
     }
 
     /// The share of a rectangle's pixels in the areas, however many areas there are: none for one

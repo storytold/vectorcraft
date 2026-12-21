@@ -2545,13 +2545,13 @@ fn take_out(nodes: &mut Vec<Arc<Node>>, id: NodeId, hide: bool) -> bool {
 /// A line of text object `t`, spelled ([`spelling`]), with the box it is laid out in (in the
 /// coordinates of `t`'s document), for each line with a letter or digit.
 fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
-    laid_out_lines_with_ink(t, false).into_iter().map(|(line, spelled, _)| (line, spelled)).collect()
+    laid_out_lines_with_ink(t, false).into_iter().map(|(line, spelled, ..)| (line, spelled)).collect()
 }
 
-/// [`laid_out_lines`], each line with points of its glyphs' outlines (`ink`; none without it):
-/// the points the outlines' segments start and end at, at most [`INK_POINTS`] of them, spread over
-/// the line.
-fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(Rect, String, Vec<craft_geom::Point>)> {
+/// [`laid_out_lines`], each line with its glyphs' outlines in the document (`ink`; none without it)
+/// and points of them: the points their segments start and end at, at most [`INK_POINTS`] of them,
+/// spread over the line.
+fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(Rect, String, Vec<craft_geom::Point>, Vec<kurbo::BezPath>)> {
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     let text = t.plain_text();
     let to_doc = t.xf * lay.line_xf;
@@ -2560,22 +2560,67 @@ fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(R
         .filter_map(|l| {
             let spelled = spelling(text.get(l.start..l.end)?);
             let line = Rect::new(l.x0.min(l.x1), l.baseline - l.ascent, l.x0.max(l.x1), l.baseline + l.descent);
-            let points: Vec<craft_geom::Point> = if ink {
-                let all: Vec<craft_geom::Point> = lay
-                    .glyphs
-                    .get(l.glyph_start..l.glyph_end)
-                    .unwrap_or_default()
-                    .iter()
-                    .flat_map(|g| g.outline.elements().iter().filter_map(|e| e.end_point()).map(|p| t.xf * p))
-                    .collect();
-                let step = all.len().div_ceil(INK_POINTS).max(1);
-                all.into_iter().step_by(step).collect()
+            let glyphs = l.glyph_start..l.glyph_end;
+            let outlines: Vec<kurbo::BezPath> = if ink {
+                lay.glyphs.get(glyphs).unwrap_or_default().iter().filter(|g| !g.outline.elements().is_empty()).map(|g| t.xf * &g.outline).collect()
             } else {
                 vec![]
             };
-            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled, points))
+            let all: Vec<craft_geom::Point> = outlines.iter().flat_map(|o| o.elements().iter().filter_map(|e| e.end_point())).collect();
+            let step = all.len().div_ceil(INK_POINTS).max(1);
+            let points = all.into_iter().step_by(step).collect();
+            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled, points, outlines))
         })
         .collect()
+}
+
+/// The shape of clipping path `n`, a path or a compound path, with its fill rule.
+fn clip_shape(n: &Node) -> Option<(craft_geom::PathData, craft_geom::FillRule)> {
+    match &n.kind {
+        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
+        NodeKind::Compound { children, rule } => {
+            let subpaths = children.iter().map(|c| c.path_data().map(|p| p.subpaths.clone())).collect::<Option<Vec<_>>>()?;
+            Some((craft_geom::PathData::new(subpaths.into_iter().flatten().collect()), *rule))
+        }
+        _ => None,
+    }
+}
+
+/// How much [`clips_show`] may spend on one page's type: the sum, over the glyphs and clipping paths
+/// it intersects, of the squared number of their segments.
+const CLIP_WORK: usize = 1 << 24;
+
+/// Whether the clipping paths `shapes` all show some part of a glyph among `outlines`. A clipping path
+/// this can't read, a failed intersection or `budget` running out count as showing it: the line is
+/// then taken to draw, which keeps type rather than taking it out.
+fn clips_show(outlines: &[kurbo::BezPath], shapes: &[Option<(craft_geom::PathData, craft_geom::FillRule)>], budget: &mut usize) -> bool {
+    let segments = |p: &craft_geom::PathData| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
+    outlines.iter().any(|outline| {
+        let mut area = craft_geom::PathData::from_bezpath(outline);
+        let mut rule = craft_geom::FillRule::NonZero;
+        for shape in shapes {
+            let Some((clip, clip_rule)) = shape else { return true };
+            let count = segments(&area).saturating_add(segments(clip));
+            let Some(left) = budget.checked_sub(count.saturating_mul(count)) else { return true };
+            *budget = left;
+            match craft_pathops::try_boolean_checked(
+                &area,
+                rule,
+                clip,
+                *clip_rule,
+                craft_pathops::BoolOp::Intersect,
+                craft_pathops::DEFAULT_PRECISION,
+            ) {
+                Ok(common) => area = common,
+                Err(_) => return true,
+            }
+            rule = craft_geom::FillRule::NonZero;
+            if area.subpaths.is_empty() {
+                return false;
+            }
+        }
+        area.bounds().is_some_and(|b| b.area() > 0.0)
+    })
 }
 
 /// The most points of a line's glyphs [`page_lines`] tests against the clipping paths around it.
@@ -2590,6 +2635,10 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         pages: Vec<Rect>,
         near: &'a [Rect],
         clips: Vec<Rect>,
+        /// The clipping paths around the node walked, by shape: `None` for one this can't read.
+        shapes: Vec<Option<(craft_geom::PathData, craft_geom::FillRule)>>,
+        /// What [`clips_show`] may still spend.
+        budget: usize,
         out: Vec<(Rect, String)>,
     }
     // `lineage`: the layer and the containers down to `n`, which is last.
@@ -2607,12 +2656,14 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
         {
             let shift = *shift;
             if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
-                // The clipping paths' boxes rule out most of what they hide; whether any point of
-                // its glyphs' outlines lies inside every one of them decides.
+                // The clipping paths' boxes rule out most of what they hide; whether a point of its
+                // glyphs' outlines, or else any of the glyphs' area, lies inside every one of them decides.
                 let clips = (!w.clips.is_empty()).then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(lineage, Default::default()));
-                for (line, spelled, ink) in laid_out_lines_with_ink(t, clips.is_some()) {
+                for (line, spelled, ink, outlines) in laid_out_lines_with_ink(t, clips.is_some()) {
                     let shown = w.clips.iter().fold(line, |r, clip| r.intersect(*clip));
-                    let drawn = shown.area() > 0.0 && clips.as_ref().is_none_or(|c| ink.iter().any(|p| c.contains(*p)));
+                    // A clip can also show a part of a glyph that holds none of its points.
+                    let drawn = shown.area() > 0.0
+                        && clips.as_ref().is_none_or(|c| ink.iter().any(|p| c.contains(*p)) || clips_show(&outlines, &w.shapes, &mut w.budget));
                     if drawn {
                         w.out.push((shift.transform_rect_bbox(shown), spelled));
                     }
@@ -2620,20 +2671,32 @@ fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
             }
         }
         let clip = match &n.kind {
-            NodeKind::Group { children, clip: true } => children.first().and_then(|c| c.geometric_bounds()),
+            NodeKind::Group { children, clip: true } => children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c)))),
             _ => None,
         };
         let clipped = clip.is_some();
-        w.clips.extend(clip);
+        if let Some((bounds, shape)) = clip {
+            w.clips.push(bounds);
+            w.shapes.push(shape);
+        }
         for c in n.children().into_iter().flatten() {
             walk(c, lineage, w);
         }
         if clipped {
             w.clips.pop();
+            w.shapes.pop();
         }
         lineage.pop();
     }
-    let mut w = Walk { frame, pages: frame.pages.iter().map(|(page, _)| *page).collect(), near, clips: vec![], out: vec![] };
+    let mut w = Walk {
+        frame,
+        pages: frame.pages.iter().map(|(page, _)| *page).collect(),
+        near,
+        clips: vec![],
+        shapes: vec![],
+        budget: CLIP_WORK,
+        out: vec![],
+    };
     for l in &frame.page.layers {
         walk(l, &mut vec![], &mut w);
     }
