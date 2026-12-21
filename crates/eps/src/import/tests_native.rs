@@ -4330,6 +4330,22 @@ fn type_on_a_hidden_layer_comes_from_the_text_document() {
 }
 
 #[test]
+fn type_comes_from_a_text_document_whose_end_is_split_across_two_lines() {
+    // GUARDS: the end of the text document's data was looked for on one line, so a document whose
+    // `~` ended a line and whose `%>` started the next wasn't read and its type was left out.
+    let mut doc = text_document(&[("Hi there\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    while ascii85(doc.as_bytes()).len() % 60 != 1 {
+        doc.push('\n');
+    }
+    let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0))), &doc);
+    assert!(art.contains("~\n%>\n"), "{art}");
+    let r = import(&eps(&page_square(10, 10), &art)).unwrap();
+    let texts = text_of(&r.document.layers[1]);
+    assert_eq!(texts.len(), 1, "{:?}", r.warnings);
+    assert_eq!(texts[0].plain_text(), "Hi there");
+}
+
+#[test]
 fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
     let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories)
