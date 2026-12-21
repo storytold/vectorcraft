@@ -828,6 +828,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Pathfinder", "pathfinder"),
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),
+                panel("Quick Actions", crate::panels::properties::QUICK_ACTIONS_ID),
                 panel("Production Preflight", crate::panels::preflight::ID),
                 panel("Repeater", crate::panels::repeater::ID),
                 panel("Retype", crate::panels::retype::ID),
