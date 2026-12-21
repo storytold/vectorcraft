@@ -325,7 +325,8 @@ impl Selection {
         let ids: Vec<_> = ids.into_iter().collect();
         // Large part selections can cover much of a document. Look up the paths together
         // while still following the requested order, rather than looking each id up separately.
-        let paths = (ids.len() > 1).then(|| doc.index_paths(ids.iter().copied()));
+        // On a cold document, ancestry builds the reusable lookup cache on its first lookup.
+        let paths = (ids.len() > 1 && doc.has_lookup_cache()).then(|| doc.index_paths(ids.iter().copied()));
         let chains: Vec<(NodeId, Vec<NodeId>)> = ids
             .into_iter()
             .filter_map(|id| {
