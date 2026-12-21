@@ -269,7 +269,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Data Recovery", &["autosaveRecovery", "autosaveInterval", "recoveryFolder", "recoveryOffForComplex"]),
-            section("Opening Files", &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs", "pdfTextAsForAi"]),
+            section(
+                "Opening Files",
+                &["recentFilesCount", "appendConverted", "svgImportStandardSizing", "pdfImportEmbeddedFonts", "pdfTextAs", "pdfTextAsForAi"],
+            ),
             section("Links", &["lowResProxyEps", "updateLinks", "editOriginalSystemDefaults", "editOriginal"]),
             section("Folders", &["templatesFolder"]),
             section("File Explorer", &["explorerAppIcon"]),

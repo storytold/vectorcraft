@@ -525,10 +525,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "pdfTextAs",
         "The text of a PDF you open or embed comes in as editable type, or as outlines that look the same on a computer without its fonts.",
     ),
-    (
-        "pdfTextAsForAi",
-        "Use Import PDF Text As when importing the PDF pages of an AI file. Restored editing artwork keeps its editable type.",
-    ),
+    ("pdfTextAsForAi", "Use Import PDF Text As when importing the PDF pages of an AI file. Restored editing artwork keeps its editable type."),
     (
         "templatesFolder",
         "On the desktop, the folder New from Template… and Save as Template… start in; leave it blank for VectorCraft Templates in your documents folder.",
