@@ -344,6 +344,18 @@ fn spot_ink_tints_that_turn_near_either_end_keep_one_stop_at_the_turn() {
     };
     let r = harbor_berry(&format!("{AXIAL} /Function [{} {}]", one(1.0, 0.0), one(0.0, 1.0)), CYAN_MAGENTA);
     assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.984_375, "Berry", 1.0), (1.0, "Harbor", 1.0)], "a function for each ink");
+    // A stitching function for one ink, steep to 0 at the end, and an exponential one, read
+    // exactly, for the other: each ink's end is read in its own way.
+    let steep = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"
+    );
+    // 0 up to 0.984375 (its input is held to its domain), then 64x - 63 to 1.
+    let rising = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>";
+    let r = harbor_berry(&format!("{AXIAL} /Function [{steep} {rising}]"), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.984_375, "Harbor", 1.0), (1.0, "Berry", 1.0)], "a stitching function for Harbor");
+    let r = harbor_berry(&format!("{AXIAL} /Function [{rising} {steep}]"), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Berry", 1.0), (0.984_375, "Berry", 1.0), (1.0, "Harbor", 1.0)], "a stitching function for Berry");
     // Widening the bracket for one turn must still leave the nearby turns their own stops.
     let ramp = ink_ramp_at(&[0.029, 0.041, 0.053, 0.971], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
     for tint in [CYAN_MAGENTA, BOTH_CYAN] {
@@ -378,6 +390,66 @@ fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_withou
         let stops = gradient_stops(&r.document);
         assert!(stops.first().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
         assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    }
+    // The axis ends inside a stitching function's domain, steep but with 1/128 of Harbor still
+    // painting: that end is read exactly, so the Harbor tint there is not dropped.
+    let inside = format!(
+        "<< /FunctionType 3 /Domain [0 2] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [-63.4921875] /N 1 >>"
+    );
+    let rising = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>";
+    // Harbor reaches 1/256 at the axis end, then returns that same tint past the next bound.
+    let plateau = format!(
+        "<< /FunctionType 3 /Domain [0 2] /Bounds [0.984375 1.00048828125] /Encode [0 1 0 1.03125 0 1] /Functions [{} {} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0.00390625] /N 1 >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0.00390625] /C1 [0.00390625] /N 1 >>"
+    );
+    // Harbor clamps about 0.000122 before the axis end, leaving about 0.004 tint.
+    // A constant alternate color leaves only the tints to drive refinement. The final span's
+    // midpoint is about 0.0024 off the line between the samples, below the refinement threshold.
+    // The old rule would extrapolate 0.004 + (0.004 - 0.625) * 0.00011 / (1/64) below zero.
+    let clamped = format!(
+        "<< /FunctionType 3 /Domain [0 0.9998779296875] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.625] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0] /N 1 >>"
+    );
+    for (harbor, tint) in [(inside, CYAN_MAGENTA), (plateau, CYAN_MAGENTA), (clamped, "{ pop pop 0 0 0 1 }")] {
+        let r = harbor_berry(&format!("{AXIAL} /Function [{harbor} {rising}]"), tint);
+        let stops = gradient_stops(&r.document);
+        assert!(stops.last().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_stitching_function_past_the_debug_limit_is_corrected_only_beside_other_stitching_ones() {
+    use super::import_fidelity::stream;
+
+    let tint_ref = first_extra(1);
+    let sampled_ref = tint_ref + 1;
+    let tint = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", CYAN_MAGENTA);
+    let falling = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let harbor = format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{sampled_ref} 0 R {falling}] >>");
+    // Berry is 0 up to 0.984375, then rises to 1: an exponential function, or a stitching one.
+    let berry = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>".to_owned();
+    let stitched_berry = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>"
+    );
+    let space = format!("[/DeviceN [/Harbor /Berry] /DeviceCMYK {tint_ref} 0 R]");
+    // The samples all give full Harbor. The longer list takes more than 64 KiB to format, so its
+    // domain isn't read: its ends are corrected only when Berry's function is a stitching one too.
+    let cases = [(&berry, 2, Some("Berry")), (&berry, 16_384, None), (&stitched_berry, 2, Some("Berry")), (&stitched_berry, 16_384, Some("Berry"))];
+    for (berry, size, swatch) in cases {
+        let resources = format!("/Shading << /Sh0 << {AXIAL} /Function [{harbor} {berry}] /ColorSpace {space} >> >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+        let data = format!("{}>", "FF".repeat(size));
+        let sampled = stream(&format!("/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [{size}] /BitsPerSample 8 /Filter /ASCIIHexDecode"), &data);
+        let pdf = pdf_with(std::slice::from_ref(&page), &[&tint, &sampled], None);
+        let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+        let stops = gradient_stops(&r.document);
+        assert_eq!(stops.last().expect("last stop").swatch.as_deref(), swatch, "{size} {berry}: {stops:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("several inks")), swatch.is_none(), "{size} {berry}: {:?}", r.warnings);
     }
 }
 
