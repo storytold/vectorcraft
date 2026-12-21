@@ -813,10 +813,21 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
             }
         });
     }
-    guide_rotate_field(app, ui);
+    guide_rotate_field(app, ui, false);
+    guide_rotate_field(app, ui, true);
 }
 
-/// The selected ruler guides' Rotate field. It shows 0°. A new value turns the selected guides by that angle about the
+/// The line's orientation, counter-clockwise from horizontal. A vertical unoriented line is 90°.
+fn selected_guide_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let [id] = st.selection.guides.as_slice() else { return None };
+    let guide = st.doc.ruler_guide(*id)?;
+    let angle = (guide.slant().unwrap_or(if guide.vertical { 90.0 } else { 0.0 }) + 90.0).rem_euclid(180.0) - 90.0;
+    Some(if angle == -90.0 { 90.0 } else { angle })
+}
+
+/// The selected ruler guides' Rotate field shows 0°; Angle shows a single guide's current orientation and sets it.
+/// Either turns the selected guides by the appropriate increment about the
 /// center of their lines together, as `object.rotate` does, in one undo step: each stays a ruler guide, at its new
 /// angle, running edge to edge. The field drops an unfinished value when its document, content
 /// restore counters or selected guide ids change. Only the last committed value in each input frame applies, with
@@ -825,19 +836,24 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
 /// engine interaction running.
 /// With Transform Pattern Only chosen in the panel menu the field is off, as guides have no pattern tiles and the
 /// guides themselves stay.
-fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
+fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     let objects = with_pattern_switches(app, json!({}))["objects"] != false;
+    let label = if absolute { "Angle" } else { "Rotate" };
+    let value = if absolute { selected_guide_angle(app) } else { Some(0.0) };
     let target = app.session.active().map(|st| {
         let mut guides = st.selection.guides.clone();
         guides.sort_unstable();
         ((st.uid, st.reverts, st.history_restores, st.rollbacks), guides)
     });
-    let out = Field::new(tl!("Rotate"))
-        .sizing(Sizing::Content)
-        .side(SideLabel::new().tooltip(tl!("Rotate")).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
-        .enabled(objects)
+    let field = Field::new(tl!(label)).sizing(Sizing::Content).enabled(objects && value.is_some());
+    let field = if absolute {
+        field
+    } else {
+        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+    };
+    let out = field
         .show(ui, |ui, _| {
-            NumberField::new(tl!("Rotate"), Bind::given(Some(0.0)))
+            NumberField::new(tl!(label), Bind::given(value))
                 .unit("°")
                 .commit_decimals(2)
                 .range(-360.0..=f64::INFINITY)
@@ -855,7 +871,16 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
-    if let Some(a) = committed.flatten().map(craft_geom::normalize_deg)
+    let turn = committed.flatten().and_then(|a| {
+        if absolute {
+            let current = selected_guide_angle(app)?;
+            let delta = (a - current + 90.0).rem_euclid(180.0) - 90.0;
+            Some(if delta.abs() <= 1e-9 { 0.0 } else { delta })
+        } else {
+            Some(craft_geom::normalize_deg(a))
+        }
+    });
+    if let Some(a) = turn
         && a != 0.0
     {
         if app.session.in_interaction() {

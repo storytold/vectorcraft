@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 
+use craft::behavior::NumberCodec;
 use craft::theme::variant::Tone;
 use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
@@ -28,7 +29,7 @@ use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, Preset
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::edit::watch_gestures;
-use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind};
 use craft::ui::runtime::focus;
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
@@ -65,7 +66,12 @@ const SCALES: [(&str, [f64; 2]); 9] = [
 const TYPES: [&str; 3] = ["One Point Perspective", "Two Point Perspective", "Three Point Perspective"];
 
 /// The least and greatest custom scale part, as `GridDefinition::validate` takes them.
-const SCALE_RANGE: std::ops::RangeInclusive<f64> = 0.001..=1.0e6;
+const SCALE_RANGE: std::ops::RangeInclusive<f64> = f64::from_bits(1)..=1.0e6;
+
+/// Add decimal places only where the ordinary precision would hide a small positive part.
+fn scale_decimals(value: f64) -> usize {
+    if value < 0.001 { value.to_string().split_once('.').map_or(3, |(_, fraction)| fraction.len().max(3)) } else { 3 }
+}
 
 /// The translated English string `s` as a label.
 pub(super) fn word(s: &str) -> Label {
@@ -487,7 +493,8 @@ impl Pass<'_> {
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let value = ScalePart { number: Some(scale[i]), write: draft.writes[i] };
-                    let field = NumberField::named(label, Bind::given(value)).range(SCALE_RANGE);
+                    let codec = NumberCodec::new(Env::of(ui).units().reader(None), scale_decimals(scale[i]));
+                    let field = NumberField::named(label, Bind::given(value)).codec(codec).range(SCALE_RANGE);
                     let ctx = ui.ctx().clone();
                     let (shown, proposing) = watch_gestures(&ctx, || field.show(ui));
                     let edit = shown.edit;
