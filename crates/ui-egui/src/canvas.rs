@@ -115,6 +115,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.clear_stale_home();
     // Release the closed document's marks before drawing Home or the empty window.
     if app.session.active().is_none() {
+        app.canvas.trace_source_frame = None;
         app.canvas.selection_marks = None;
         marks::release_text_marks(app);
         crate::panels::retain_task_bar_paint_popover(app, ui, false, false);
@@ -146,8 +147,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// floating panel's window has a pointer of its own, which the main window does not see. The
 /// document area calls it every frame, tiled and floating documents included.
 pub(crate) fn end_released_trace_hold(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    if app.ui.trace_hold_source.is_some() && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down()) {
+    if (app.ui.trace_hold_source.is_some() || app.trace_preview.holding_source)
+        && !ctx.input_for(app.ui.trace_hold_viewport, |i| i.pointer.primary_down())
+    {
         app.ui.trace_hold_source = None;
+        app.trace_preview.holding_source = false;
     }
 }
 
