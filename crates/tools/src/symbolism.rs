@@ -233,7 +233,7 @@ impl Tool for SymbolismTool {
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        self.hover = (ev.kind != PointerKind::Up).then_some(p);
+        self.hover = matches!(ev.kind, PointerKind::Move | PointerKind::Down | PointerKind::Drag).then_some(p);
         let sample = (p, f64::from(ev.pressure).clamp(0.0, 1.0));
         match ev.kind {
             PointerKind::Down => {
@@ -781,6 +781,11 @@ mod tests {
         assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
         t.hover_ended(&cx);
         assert!(rings(&t).is_empty(), "brush and intensity rings clear when the pointer leaves the canvas");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
+            assert!(rings(&t).is_empty(), "a release's multi-click event does not restore hover");
+        }
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
         assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
         t.set_option("intensity", &json!(10));
