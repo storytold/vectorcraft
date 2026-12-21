@@ -274,9 +274,9 @@ impl Exporter<'_> {
                 // Profile conversion can change the ink endpoints without changing their hard edges.
                 let interpolate = interpolate && !vectorcraft_doc::bilevel_coverage(samples.iter().copied());
                 // Existing documents kept fallback values in the document's CMYK space.
-                let source = embedded.as_ref().filter(|_| separated.has_psd_equivalents());
-                let convert = source.zip(differs).and_then(|(source, icc)| out.psd_cmyk_pixels(source, icc));
-                let transform = if source.is_some() { convert.as_deref() } else { out.cmyk_pixels() };
+                let source_profile = icc.as_deref().filter(|_| !invalid_profile && separated.has_psd_equivalents());
+                let convert = source_profile.and_then(|icc| out.psd_cmyk_pixels(embedded.as_ref().unwrap_or_else(|| out.source()), icc));
+                let transform = if source_profile.is_some() { convert.as_deref() } else { out.cmyk_pixels() };
                 let (samples, space) = match transform {
                     Some(convert) => convert.convert(&samples),
                     None => (samples, ImageColorspace::Cmyk),

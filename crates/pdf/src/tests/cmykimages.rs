@@ -1032,15 +1032,19 @@ fn preserve_numbers_converts_the_psd_base_like_a_cmyk_tiff() {
     let separated = Separated::new(1, 1, plates).unwrap().with_psd_equivalents(vec![("Press Violet".into(), [0.5, 0.6, 0.0, 0.0])]);
     let mut spot = image_doc(ImageBlob::psd_separated_tiff(&separated, None, None, Some(&profile)).unwrap(), 1, 1);
     spot.swatches.push(Swatch { name: "Press Violet".into(), paint: Paint::solid(Color::cmyk(0.5, 0.6, 0.0, 0.0)), spot: true, global: true });
-    let plain = image_doc(cmyk_tiff_with(ink, 1, 1, &profile), 1, 1);
+    let mut plain = image_doc(cmyk_tiff_with(ink, 1, 1, &profile), 1, 1);
     let settings = opts(json!({"output":{"conversion":"preserveNumbers","destination":cms::FOGRA51_CMYK,"profiles":"taggedSource"}}));
     let export = |d: &Document| import(&export_with_report(d, &settings).unwrap().bytes).unwrap();
     let base = |d: &Document| all_images(d).into_iter().find_map(|blob| blob.cmyk()).unwrap().data;
-    let plain = base(&export(&plain));
-    let spot = export(&spot);
-    assert_ne!(plain, ink, "the destination uses different ink numbers");
-    assert_eq!(base(&spot), plain, "the two base images use the same destination ink numbers");
-    assert!(spot.swatch("Press Violet").is_some_and(|swatch| swatch.spot));
+    for document_profile in [cms::DEVICE_CMYK, cms::FOGRA52_CMYK] {
+        spot.color_profiles.cmyk = Some(document_profile.into());
+        plain.color_profiles.cmyk = Some(document_profile.into());
+        let tiff_base = base(&export(&plain));
+        let exported = export(&spot);
+        assert_ne!(tiff_base, ink, "the destination uses different ink numbers");
+        assert_eq!(base(&exported), tiff_base, "the two base images use the same destination ink numbers with {document_profile}");
+        assert!(exported.swatch("Press Violet").is_some_and(|swatch| swatch.spot));
+    }
 }
 
 /// A declared but malformed profile must be reported, even if the CMYK profile reader filters
