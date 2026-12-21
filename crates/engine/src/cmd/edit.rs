@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear",
             ["Edit"],
             Some("Delete"),
-            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (anchors of top object envelopes to remove), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; mutually exclusive with points and ids; default when both lists are omitted: picked points the active tool holds on a selected object, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in either point list stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step, with its ruler guides kept; without ids, refused while an object of a symbol instance's art is selected or if a picked point index is out of range",
+            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (anchors of top object envelopes to remove), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; mutually exclusive with points and ids; default when both lists are omitted: picked points the active tool holds on a selected object, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in either point list stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step, even when ruler guides or empty sublayers remain; without ids, refused while an object of a symbol instance's art is selected or if a picked point index is out of range",
             has_selection_or_guides,
             clear
         ),
@@ -1550,9 +1550,13 @@ pub(super) fn clipped_ancestors(d: &Document, ids: impl IntoIterator<Item = Node
     ids.into_iter().flat_map(|id| d.ancestry(id).unwrap_or_default()).filter(|id| d.node(*id).is_some_and(Node::clips)).collect()
 }
 
+pub(crate) fn has_remaining_clip_art(n: &Node, removed: &impl Fn(NodeId) -> bool) -> bool {
+    !removed(n.id) && !n.is_ruler_guide() && (!n.is_layer() || n.children().into_iter().flatten().any(|child| has_remaining_clip_art(child, removed)))
+}
+
 pub(super) fn release_empty_clips(d: &mut Document, ids: BTreeSet<NodeId>) {
     for id in ids {
-        if d.node(id).is_some_and(|n| n.children().is_some_and(|c| c.iter().all(|n| n.is_ruler_guide()))) {
+        if d.node(id).and_then(Node::children).is_some_and(|children| !children.iter().any(|child| has_remaining_clip_art(child, &|_| false))) {
             super::object::release_clip(d, id);
         }
     }
