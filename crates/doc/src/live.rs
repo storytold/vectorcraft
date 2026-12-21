@@ -61,7 +61,7 @@ pub(crate) use envelope::type_ink_inputs;
 pub use envelope::{
     EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
     envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
-    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
+    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
     DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,

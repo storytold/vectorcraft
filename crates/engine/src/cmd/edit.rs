@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear",
             ["Edit"],
             Some("Delete"),
-            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected one, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in `points` stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected",
+            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; default: those picked with the active tool on a selected one, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in `points` stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected or if a picked point index is out of range",
             has_selection_or_guides,
             clear
         ),
@@ -1606,8 +1606,11 @@ fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
         let Some(n) = st.doc.node(id).filter(|n| EditPoints::may_be_on(n)) else { continue };
         has_points = true;
         let Some(picked) = picked.filter(|v| v.range((id, 0)..=(id, usize::MAX)).next().is_some()) else { continue };
-        let Some(count) = EditPoints::of(n).map(|points| points.count()) else { continue };
-        let points: BTreeSet<usize> = picked.range((id, 0)..(id, count)).map(|(_, i)| *i).collect();
+        let count = EditPoints::of(n).map(|points| points.count()).ok_or_else(|| bad("edit.clear", "the object's points cannot be edited"))?;
+        let points: BTreeSet<usize> = picked.range((id, 0)..=(id, usize::MAX)).map(|(_, i)| *i).collect();
+        if points.last().is_some_and(|i| *i >= count) {
+            return Err(bad("edit.clear", "index out of range"));
+        }
         if !points.is_empty() && points.len() < count && st.doc.is_editable(id) && !inside_selected_object(st, id) {
             picks.push((id, points));
         }

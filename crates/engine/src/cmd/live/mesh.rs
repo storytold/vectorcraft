@@ -1166,7 +1166,7 @@ pub(super) fn is_top_object(n: &Node) -> bool {
 type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
 
 /// The error of an edit of an envelope's points while its contents are edited.
-fn contents_edited(cmd: &str) -> EngineError {
+pub(super) fn contents_edited(cmd: &str) -> EngineError {
     bad(cmd, "the envelope's contents are being edited: finish Edit Contents first")
 }
 

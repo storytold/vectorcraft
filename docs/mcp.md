@@ -8398,15 +8398,15 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 8, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 9, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. Files with an `edit.clear` step whose `points` is a nonempty array
-  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 8 so older builds refuse
-  them instead of deleting the whole envelope. Other files with an action whose `automaticAlignTo` is true, or with an
+  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 9. Version 8 supported
+  outline anchors of top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
   version 5, files with Select Object steps and neither use version 4, files with stops and none
@@ -22580,7 +22580,8 @@ way. These are VectorCraft's own rules: a gradient mesh does the same; with ever
 picked, as when a 1×1 mesh has its four corners picked, Delete deletes the object; and otherwise a picked corner has no
 line to remove, so with only corners picked Delete is an error that changes nothing. An object named in `points` of
 `edit.clear` is never deleted. An empty list, `points: []`, names no object: the picked mesh points are ignored, so a
-selected mesh or envelope is deleted, and the rest of the selection is deleted as usual.
+selected mesh or envelope is deleted, and the rest of the selection is deleted as usual. Delete returns an error if a
+picked point index is outside the object's current mesh or outline.
 
 While a selected, editable mesh has
 points picked, an Eyedropper click or Shift-click on an image or other art samples the color under the pointer into
