@@ -689,6 +689,7 @@ mod tests {
             out,
             vec![Action::Exec("object.repeater.make".into(), json!({ "ids": [sh.0, b.0], "boundary": b.0 })), Action::SwitchTool("pen".into())]
         );
+        assert!(t.overlays(&c).is_empty(), "a picking release clears the hover outline");
         // Crossing the drag threshold permanently disqualifies this press, even after returning.
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y));
