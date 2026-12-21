@@ -166,7 +166,7 @@ impl Renderer {
                     if !st.visible || st.paint.is_none() || st.width <= 0.0 {
                         continue;
                     }
-                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st) {
+                    if st.brush.is_some() && self.draw_brush(ctx, f, n, bp, st, item) {
                         continue;
                     }
                     match p.bands {
