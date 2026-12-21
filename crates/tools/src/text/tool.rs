@@ -718,7 +718,21 @@ impl Tool for TypeTool {
                 }
             }
         } else if a == b {
-            o.extend(caret_line(self.caret.min(len)));
+            let at = self.caret.min(len);
+            o.extend(caret_line(at));
+            if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
+                if let Some((a, b)) = line(top, bottom) {
+                    o.push(Overlay::Line { a, b, color: [0, 0, 0], dashed: true });
+                }
+                let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
+                let d = bottom - top;
+                let toward = top + craft_geom::Vec2::new(d.y, -d.x) * if primary_rtl { -1.0 } else { 1.0 };
+                if let Some((a, b)) = line(top, toward)
+                    && (b - a).hypot2() > 1e-12
+                {
+                    o.push(Overlay::Line { a, b: a + (b - a).normalize() * cx.tol(4.0), color: [0, 0, 0], dashed: false });
+                }
+            }
         } else {
             for q in vectorcraft_text::selection_quads(&lay, a, b) {
                 if let [Some(a), Some(b), Some(c), Some(d)] = q.map(page) {
