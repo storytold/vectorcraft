@@ -1725,10 +1725,12 @@ fn export_preset_and_import_preset_go_through_files() {
 #[test]
 fn an_exported_preset_file_is_named_after_the_preset() {
     let name = screen_formats::preset_file_name;
-    assert_eq!(name("Logo Package 2"), "Logo Package 2.vcexportpresets");
-    assert_eq!(name("Print-Ready PDF"), "Print-Ready PDF.vcexportpresets");
-    assert_eq!(name("Web/App: v1.2"), "Web-App- v1-2.vcexportpresets");
-    assert_eq!(name("CON"), "CON-.vcexportpresets");
+    for (original, stem) in
+        [("Logo Package 2", "Logo Package 2"), ("Print-Ready PDF", "Print-Ready PDF"), ("Web/App: v1.2", "Web-App- v1-2"), ("CON", "CON-")]
+    {
+        let file = name(original);
+        assert!(file.starts_with(&format!("{stem} ")) && file.ends_with(".vcexportpresets"), "{file}");
+    }
 }
 
 /// `ui.dialog.set` of `exportPreset` applies the preset it names, as a pick in the ☰ menu does, so

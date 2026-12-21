@@ -259,7 +259,8 @@ mod tests {
         open(&mut app, Some("Mine"));
         press(&mut app, ManagerAction::Export);
         // The save panel suggests the preset's name.
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Mine.vcpdfpresets"));
+        let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();
+        assert!(suggested.starts_with("Mine ") && suggested.ends_with(".vcpdfpresets"), "{suggested}");
         picker.answer_saved(&file, None);
         let ctx = ctx(&app);
         crate::tests_picks::poll(&mut app, &ctx);

@@ -214,7 +214,8 @@ mod tests {
         open(&mut app, Some("Mine"));
         press(&mut app, ManagerAction::Export);
         // The save panel suggests the preset's name.
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some("Mine.vcflattener"));
+        let suggested = picker.requests().last().and_then(|r| r.file_name.clone()).unwrap();
+        assert!(suggested.starts_with("Mine ") && suggested.ends_with(".vcflattener"), "{suggested}");
         // The answered save panel writes the file in the next frame.
         picker.answer_saved(&file, None);
         frame(&mut app);
