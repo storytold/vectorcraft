@@ -1000,10 +1000,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Improved (#1257):** Craquelure, Mosaic Tiles and Stained Glass reuse squared distances during nearest-cell searches, with the original distance ordering retained near rounding/tie boundaries. A brute-force boundary regression and full-viewport pixel comparisons agree with the old result. `texture_drag_perf` reproduces a moved CMYK rounded rectangle at 190.07% and DPI 1.5; timings from a busy development machine are supporting evidence, with idle Windows drag QA still pending.
 - **Improved (#1172):** a frame looks only at the members in view of a group or layer of 64 or more: the renderer
   keeps a box for each. With 200 paths in view and 200,000 out of view in one group, a frame went from 44 ms to
-  13 ms, in a clip group from 80 ms to 13 ms (8-core Linux, mean of two medians of 31). The 400% zoom row at 50k
-  paths went from 47.0 ms to 44.8 ms (median of 8 runs): drawing the art in view takes most of it. Every member is
-  still looked at in some cases, for example in the first frames after an edit, in groups with effects of their own
-  and in knockout groups.
+  13 ms, in a clip group from 80 ms to 13 ms (8-core Linux, mean of two medians of 31). Every member is still
+  looked at in some cases, for example in the first frames after an edit, in groups with effects of their own and
+  in knockout groups. A layer that #12690 keeps member boxes for (1,024 to 65,536 members) keeps only those: a
+  frame they do not cull, in Outline view for one, looks at every member of it.
 - **Missing:** an idle-machine run of `vectorcraft-cli perf` at 50k paths (2026-10-11 at 25k paths, every budget
   met, 400% zoom 12.3 ms against 16 ms, measured; runs of 0.10.0 on Linux with 4 logical CPUs, reported in #1172
   on 2026-10-13, missed all three render budgets at 20k paths), zoomed-in frames that take no longer with more

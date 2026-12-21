@@ -45,7 +45,7 @@ pub(super) fn geom_key(a: &Node) -> usize {
 /// depends on it, in an object or in the symbol or brush art it draws, so bounds kept in
 /// [`Renderer::geom`] and [`Renderer::wide_layers`] are used only at the resolution they were
 /// measured at. Those of another document stay beside them.
-fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
+pub(super) fn raster_ppi_bits(symbols: &SymbolBoxes) -> u64 {
     symbols.document().raster_ppi().to_bits()
 }
 
@@ -263,7 +263,7 @@ impl Renderer {
                 members = many(a).map(|_| Rc::new(Members::new(self.stamp)));
                 let mut rest = children.as_slice();
                 if let Some(members) = members.as_deref() {
-                    acc = self.measure_members(symbols, children, source, Some(members), patch)?;
+                    acc = self.measure_members(symbols, children, source, members, patch)?;
                     rest = &[];
                 }
                 // A wide layer measures only the members an edit replaced. Sublayers, and guides

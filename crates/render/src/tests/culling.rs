@@ -279,3 +279,87 @@ fn a_flat_layer_keeps_one_box_list_in_every_view() {
         }
     }
 }
+
+/// A wide layer, whose member boxes the renderer keeps in `wide_layers`, keeps no member boxes as
+/// well: not in the frames culled by those boxes, where the entries of its members out of view go,
+/// nor in those that cannot use them (a hidden id, Outline view), which look at every member.
+#[test]
+fn a_wide_layer_keeps_one_box_list_in_every_view() {
+    // Too few members for the boxes of a flat layer (`flat_layer_bounds`).
+    let d = layer(1_100);
+    let away = Arc::as_ptr(&d.layers[0].children().unwrap()[0]) as usize;
+    let mut hidden = RenderOptions::default();
+    // An id no object has: the same art, drawn without the wide layer's boxes.
+    hidden.hidden.insert(vectorcraft_doc::NodeId(u64::MAX));
+    let outline = RenderOptions { outline: true, ..Default::default() };
+    let mut r = Renderer::new();
+    let draw = |r: &mut Renderer, what: &str, opts: &RenderOptions| {
+        for _ in 0..5 {
+            r.render(&d, 40, 40, Affine::IDENTITY, opts);
+            let members = r.geom.values().any(|e| Arc::ptr_eq(&e.node, &d.layers[0]) && e.members.is_some());
+            assert!(!members, "{what}: the wide layer keeps member boxes");
+        }
+    };
+    draw(&mut r, "Preview", &RenderOptions::default());
+    assert!(r.wide_layers.values().flatten().any(|e| Arc::ptr_eq(&e.layer, &d.layers[0])), "Preview: the boxes of the wide layer are kept");
+    assert!(!r.geom.contains_key(&away), "Preview: the entry of an object out of view goes");
+    draw(&mut r, "a hidden id", &hidden);
+    draw(&mut r, "Outline view", &outline);
+}
+
+/// A large group measured in one document is the art of an opacity mask in another, at a coarser
+/// raster effects resolution. A mask's art is drawn without being measured, so the boxes kept for
+/// the group's members are those of the first resolution, and the frame looks at every member.
+#[test]
+fn member_boxes_are_used_at_the_resolution_they_were_measured_at() {
+    let mut d = Document::new(100.0, 100.0);
+    d.raster_effects_ppi = 72.0;
+    // Out of the view below at 72 ppi. At 1 ppi the image of its Rasterize effect is one white
+    // pixel 72 pt wide, which reaches into it.
+    let mut dot = square(&mut d, 0.0, 0.0, 1.0);
+    let params = serde_json::json!({"background": "white"});
+    dot.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    let mut members: Vec<_> = (0..MANY).map(|i| Arc::new(square(&mut d, 200.0 + i as f64 * 5.0, 0.0, 4.0))).collect();
+    members.push(Arc::new(dot));
+    let group = Arc::new(Node::group(d.alloc_id(), members));
+    let layer = d.layers[0].id;
+    let mut first = d.clone();
+    first.children_mut(Some(layer)).unwrap().push(group.clone());
+    let mut second = d.clone();
+    second.raster_effects_ppi = 1.0;
+    let mut masked = square(&mut second, 0.0, 0.0, 100.0);
+    let mask = vectorcraft_doc::OpacityMask { art: group, clip: true, invert: false, disabled: false, linked: true };
+    masked.extras_mut().mask = Some(Box::new(mask));
+    second.children_mut(Some(layer)).unwrap().push(Arc::new(masked));
+
+    let (view, opts) = (Affine::translate((-20.0, -20.0)), RenderOptions::default());
+    let mut r = Renderer::new();
+    r.render(&first, 40, 40, view, &opts);
+    let drawn = r.render(&second, 40, 40, view, &opts);
+    let fresh = Renderer::new().render(&second, 40, 40, view, &opts);
+    assert_eq!(fresh.pixel(4, 4)[3], 255, "the mask shows the square where the image is");
+    assert!(drawn.pixels == fresh.pixels, "the masked square draws as a renderer that kept no boxes draws it");
+}
+
+/// A plain patch is rejected while a large group is measured: a member needs 3D art that the
+/// renderer has not built. Nothing of that measure is kept, so the next frame of the same renderer
+/// looks at every member again and draws what a fresh renderer draws.
+#[test]
+fn a_patch_rejected_while_a_large_group_is_measured_keeps_no_boxes() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut members = squares(&mut d, 100);
+    let mut solid = square(&mut d, 30.0, 30.0, 6.0);
+    let params = serde_json::json!({"depth": 10});
+    solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+    // Among the others in stacking order: members before it are measured, members after it are not.
+    members.insert(members.len() / 2, Arc::new(solid));
+    let d = in_group(d, members, false);
+    let group = d.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    assert!(r.render_plain_patch(&d, 40, 40, Affine::IDENTITY, &opts).is_none(), "the patch needs the 3D art of a member");
+    assert!(!r.geom.values().any(|e| Arc::ptr_eq(&e.node, &group)), "the rejected patch keeps bounds or boxes for the group");
+    let drawn = r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    let fresh = Renderer::new().render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(drawn.pixels == fresh.pixels, "the frame after the rejected patch draws what a fresh renderer draws");
+}

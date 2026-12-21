@@ -5,7 +5,7 @@
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
-use super::nodes::{geom_key, wide_layer};
+use super::nodes::{geom_key, raster_ppi_bits, wide_layer};
 use super::{Arc, Frame, Node, NodeKind, Rect, Renderer, SymbolBoxes};
 use crate::placed_document::enter_layer;
 
@@ -81,8 +81,8 @@ fn box_of(c: &Node, b: Option<Rect>) -> Rect {
 
 impl Renderer {
     /// What is kept about the members of `n`, a group or layer being drawn. `None` when it has few or
-    /// is a wide layer ([`many`]), and for art that is not measured before it is drawn, such as the
-    /// art of a symbol.
+    /// is a wide layer ([`many`]), and when nothing has measured `n` ([`Renderer::geom`]), as with art
+    /// that is drawn without being measured, such as the art of a symbol.
     pub(crate) fn members_of(&mut self, n: &Node) -> Option<Rc<Members>> {
         many(n)?;
         let stamp = self.stamp;
@@ -95,47 +95,50 @@ impl Renderer {
     /// [`Self::members_of`] with the boxes of the members. Those that were not measured with `n`
     /// (the members of a clip group) are measured in the second frame that draws it: an edit in
     /// every frame makes a new `n` each time, which is not worth another pass over its members.
+    /// `None` as well when `n` was measured at another raster effects resolution than frame `f`
+    /// draws at ([`crate::GeomEntry::raster_ppi`]): art that is drawn without being measured, such as
+    /// the art of an opacity mask, can have been measured before, in another document.
     pub(super) fn boxed_members(&mut self, f: &Frame, n: &Node) -> Option<Rc<Members>> {
+        let children = many(n)?;
+        // The boxes are those of the resolution `n` was measured at, as its bounds are.
+        let raster_ppi = raster_ppi_bits(f.symbols);
+        self.geom.get(&geom_key(n)).filter(|e| e.raster_ppi == raster_ppi)?;
         let members = self.members_of(n)?;
         if members.made < self.stamp && !members.measured() {
-            self.measure_members(f.symbols, many(n)?, None, Some(&*members), f.patch.map(|_| f));
+            self.measure_members(f.symbols, children, None, &members, f.patch.map(|_| f));
         }
         Some(members)
     }
 
-    /// The cull bounds of the `children` of a group or layer together: of those that are visible and
-    /// of `source`, the hidden source image of an Image Trace object. The box of each is kept in
-    /// `members`. `None` when `patch` is rejected.
+    /// The cull bounds of the `children` of a large group or layer together: of those that are
+    /// visible and of `source`, the hidden source image of an Image Trace object. The box of each is
+    /// kept in `members`. `None` when `patch` is rejected.
     pub(super) fn measure_members(
         &mut self,
         symbols: &SymbolBoxes,
         children: &[Arc<Node>],
         source: Option<&Arc<Node>>,
-        members: Option<&Members>,
+        members: &Members,
         patch: Option<&Frame<'_>>,
     ) -> Option<Option<Rect>> {
         let mut all: Option<Rect> = None;
-        let mut boxes = Vec::with_capacity(members.map_or(0, |_| children.len()));
+        let mut boxes = Vec::with_capacity(children.len());
         for c in children {
             #[cfg(test)]
             crate::node_checks::LOOKED_AT.set(crate::node_checks::LOOKED_AT.get() + 1);
             let mut b = None;
             if c.visible || source.is_some_and(|s| Arc::ptr_eq(s, c)) {
                 let _mode = enter_layer(c);
-                b = self.bounds_with_patch(symbols, c, patch, members.map(|m| &m.drawn));
+                b = self.bounds_with_patch(symbols, c, patch, Some(&members.drawn));
                 all = craft_geom::union_opt(all, b);
                 if patch.is_some_and(Frame::patch_rejected) {
                     return None;
                 }
             }
-            if members.is_some() {
-                boxes.push(box_of(c, b));
-            }
+            boxes.push(box_of(c, b));
         }
-        if let Some(m) = members {
-            m.boxes.get_or_init(|| boxes);
-            m.shared.set(Rc::strong_count(&m.drawn));
-        }
+        members.boxes.get_or_init(|| boxes);
+        members.shared.set(Rc::strong_count(&members.drawn));
         Some(all)
     }
 
