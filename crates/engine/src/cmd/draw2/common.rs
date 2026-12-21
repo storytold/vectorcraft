@@ -143,7 +143,10 @@ pub(super) fn smooth_blob_pressure(samples: &[Sample], mapped: &[Sample], fideli
     let smooth = profile.smoothed(fidelity / length);
     let positions = along(samples);
     let mapped_positions = along(mapped);
-    PressureProfile::from_samples(smooth.points.into_iter().map(|(t, pressure)| {
+    let mut knots: Vec<f64> = smooth.points.iter().map(|&(t, _)| t).chain(positions.iter().copied()).collect();
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    PressureProfile::from_samples(knots.into_iter().map(|t| {
         let i = positions.partition_point(|at| *at <= t);
         let at = if i == 0 {
             0.0
@@ -153,7 +156,7 @@ pub(super) fn smooth_blob_pressure(samples: &[Sample], mapped: &[Sample], fideli
             let fraction = (t - positions[i - 1]) / (positions[i] - positions[i - 1]);
             mapped_positions[i - 1] + fraction * (mapped_positions[i] - mapped_positions[i - 1])
         };
-        (at, pressure)
+        (at, smooth.at(t))
     }))
 }
 
