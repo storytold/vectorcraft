@@ -36,6 +36,8 @@ jobs:
       # compiles takes up to 14 GB of the VM's 20 GB. Such a compile builds its codegen units on
       # all four job slots. With "-j 1" for every compile, a build without a cache took 250
       # minutes and the step's limit of 260 ended the run in the tests.
-      # The test step passes the same arguments, so it reuses the build.
+      # The test step passes the same --config, so it reuses the build. With --no-fail-fast, the
+      # nightly, release and manual runs go on after a failed test and list every failure; a pull
+      # request's run stops at the first one.
       cargo-build-extra-args: --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
-      cargo-test-extra-args: --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
+      cargo-test-extra-args: ${{ github.event_name != 'pull_request' && '--no-fail-fast' || '' }} --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'

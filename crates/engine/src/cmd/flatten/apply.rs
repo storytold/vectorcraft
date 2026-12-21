@@ -1707,6 +1707,19 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
     if uses_transparent_bitmap(&coverage_doc, &cover) {
         return (isolated_doc(doc, art.to_vec()), true);
     }
+    // A tile can paint both the drawing and its opacity masks. The renderer normalizes
+    // coverage for the drawing but disables it for masks, keeping their actual luminance.
+    // Baking the tile opaque into the document would also change its mask use.
+    if !coverage_doc.patterns.is_empty() {
+        let mut has_mask = false;
+        for root in &cover {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| has_mask |= masked(n));
+        }
+        coverage_doc.visit_stored(|n, _| has_mask |= masked(n));
+        if has_mask {
+            return (isolated_doc(doc, art.to_vec()), true);
+        }
+    }
     for n in &mut cover {
         opaque(n);
     }
@@ -3783,6 +3796,32 @@ mod tests {
     fn coverage_png(doc: &Document, art: &[Node], region: Rect, options: &FlattenOptions) -> image::RgbaImage {
         let raster = render_raster(doc, art, region, 72.0, None, options).unwrap();
         image::load_from_memory_with_format(&raster.blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8()
+    }
+
+    #[test]
+    fn flatten_coverage_preserves_pattern_opacity_in_a_mask() {
+        let region = Rect::new(0.0, 0.0, 20.0, 10.0);
+        let mut doc = Document::new(region.width(), region.height());
+        let mut tile = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        tile.opacity = 0.4;
+        doc.patterns.push(PatternDef::new("Shared", vec![Arc::new(tile)]));
+        let paint = Paint::Pattern { pattern: "Shared".into(), xf: Affine::IDENTITY };
+        let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let masked_art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        )
+        .with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, false))));
+        let ordinary = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 0.0, 20.0, 10.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let png = flatten_coverage_png(&doc, &[masked_art, ordinary], region);
+        let masked = png.get_pixel(6, 6).0;
+        assert!(masked[3] > 0 && masked[3] < 255, "the mask keeps its actual partial luminance: {masked:?}");
+        assert_eq!(png.get_pixel(16, 6).0[3], 255, "ordinary use of the same pattern draws full coverage");
     }
 
     #[test]
