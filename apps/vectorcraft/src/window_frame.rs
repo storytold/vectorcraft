@@ -4,10 +4,12 @@
 //! the desktop compositor still reserves that frame for the window surface: the content is drawn
 //! offset by the caption and border while the pointer keeps the un-offset client coordinates
 //! (rust-windowing/winit#2419). `craft::window::native::NativeWindow::keep_borderless` takes the two styles
-//! off and keeps a maximize clear of the taskbar on every edge (#1977, #3242, #3723), one pixel
-//! short of an auto-hidden taskbar's edge, and leaves a full-screen window alone. winit puts the
-//! styles back whenever it changes the window flags (maximize, restore, …), so [`service`]'s guard
-//! runs every frame.
+//! off a window drawn through OpenGL. Other windows keep the caption, so the desktop animates their
+//! minimize, maximize, restore, open and close (#11286); the app states its renderer with
+//! `draws_through_opengl` at startup. The guard also keeps a maximize clear of the taskbar on every
+//! edge (#1977, #3242, #3723), one pixel short of an auto-hidden taskbar's edge, and leaves a
+//! full-screen window alone. winit puts the styles back whenever it changes the window flags
+//! (maximize, restore, …), so [`service`]'s guard runs every frame.
 //!
 //! Floating panels and dialogs that draw their own title bar (Preferences, a floating Color panel)
 //! are undecorated winit windows as well, and on the same systems their content was drawn offset
@@ -148,6 +150,15 @@ pub fn main_window_fullscreen(raw: &egui::RawInput) -> bool {
     raw.viewports.get(&egui::ViewportId::ROOT).and_then(|v| v.fullscreen).unwrap_or(false)
 }
 
+/// What the app tells `keep_borderless` about its renderer, through
+/// `craft::window::native::set_draws_through_opengl`: eframe's OpenGL renderer draws through
+/// OpenGL and wgpu does not. The guard still treats a window that wgpu draws through its OpenGL
+/// backend as an OpenGL window, since it reads the window's pixel format.
+#[cfg(feature = "wgpu")]
+pub fn draws_through_opengl(renderer: eframe::Renderer) -> Option<bool> {
+    Some(renderer != eframe::Renderer::Wgpu)
+}
+
 #[cfg(all(windows, feature = "wgpu"))]
 pub use platform::Hooks;
 pub use platform::service;
@@ -278,6 +289,16 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(host.desktop(), None);
         assert_eq!(host.frame(), before, "an embedded frame has no desktop decision to replace");
+    }
+
+    /// A window drawn by wgpu is stated as not drawn through OpenGL, so the guard keeps its caption
+    /// and the desktop animates it (#11286). Stating nothing would strip the caption.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    fn wgpu_windows_are_stated_as_not_drawn_through_opengl() {
+        assert_eq!(super::draws_through_opengl(eframe::Renderer::Wgpu), Some(false));
+        #[cfg(target_os = "macos")]
+        assert_eq!(super::draws_through_opengl(eframe::Renderer::Glow), Some(true));
     }
 
     fn viewport(name: &str) -> egui::ViewportId {

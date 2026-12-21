@@ -249,6 +249,32 @@ fn art_over_an_artboard_reads_the_symbol_list_once() {
     assert_eq!(ids.iter().filter(|id| kept.node(**id).is_some()).count(), 150);
 }
 
+/// A Shaper group's source art off an artboard stays in that artboard's crop, so each face over
+/// the artboard stays one of the group's faces (a PDF page draws a Shaper group's faces, not its
+/// first member); a face off the artboard is still left out.
+#[test]
+fn art_over_an_artboard_keeps_a_shaper_group_s_source_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let (layer, x0) = (d.layers[0].id, d.artboards[0].rect.x0);
+    let square = |d: &mut Document, x: f64| {
+        let r = craft_geom::Rect::new(x, 10.0, x + 20.0, 30.0);
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
+    };
+    let source = square(&mut d, x0 - 200.0);
+    let mut sources = Node::group(d.alloc_id(), vec![source]);
+    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+    let sources = Arc::new(sources);
+    let faces = [square(&mut d, x0 + 10.0), square(&mut d, x0 + 50.0), square(&mut d, x0 - 100.0)];
+    let mut shaper = Node::group(d.alloc_id(), [sources.clone()].into_iter().chain(faces.iter().cloned()).collect());
+    shaper.extras_mut().shaper = Some(Box::default());
+    let shaper = d.insert(Some(layer), 0, shaper).unwrap();
+    let kept = export::art_over(&d, d.artboards[0].rect, &mut vectorcraft_render::Renderer::new());
+    let group = kept.node(shaper).expect("the Shaper group is over the artboard");
+    let ids = |nodes: &[Arc<Node>]| nodes.iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(ids(group.children().unwrap()), [sources.id, faces[0].id, faces[1].id]);
+    assert_eq!(ids(group.editing_children()), [faces[0].id, faces[1].id], "both faces over the artboard stay faces");
+}
+
 /// #3544: an SVG of one artboard on its own (an `artboard` or `range`, Export for Screens, an asset)
 /// has the artboard's (or asset's) name as `<title>`; Save's SVG and Export for Screens' Full
 /// Document keep the document's.

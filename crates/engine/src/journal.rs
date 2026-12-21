@@ -80,7 +80,7 @@ impl Journal {
     }
     /// A number that grows whenever a kept entry may have changed, gone or been renumbered
     /// ([`Journal::truncate`], [`Journal::remove`], [`Journal::replace`], [`Journal::get_mut`],
-    /// [`Journal::last_mut`]), and that [`Journal::push`] and letting old entries go leave as it
+    /// [`Journal::last_mut`], a failed batch putting back canceled entries), and that [`Journal::push`] and letting old entries go leave as it
     /// is. Taking back a provisional entry also leaves it unchanged. While it stays the same,
     /// the entries from a held number on are the ones counted before, with the new ones after them.
     pub fn rewrites(&self) -> u64 {
@@ -107,6 +107,11 @@ impl Journal {
         self.sizes.truncate(keep);
         self.bytes = self.sizes.iter().sum();
         self.dropped = self.dropped.min(len);
+    }
+    /// Go back to `before`, this journal as it was earlier, with the number its entries are held from then.
+    pub(crate) fn put_back(&mut self, before: Journal) {
+        let rewrites = self.rewrites + 1;
+        *self = Journal { rewrites, ..before };
     }
     /// Drop the entries numbered `numbers` (sorted, a number may repeat; the entries of canceled undo
     /// groups). The entries after them are numbered down to close the gaps.
@@ -191,16 +196,22 @@ impl<'a> IntoIterator for &'a Journal {
 
 /// Roughly the heap an entry takes: its id, and its params as `serde_json` holds them.
 fn entry_bytes((id, p): &JournalEntry) -> usize {
-    fn json(v: &Value) -> usize {
-        const VALUE: usize = std::mem::size_of::<Value>();
-        match v {
-            Value::String(s) => s.capacity(),
-            Value::Array(a) => 16 + a.capacity() * VALUE + a.iter().map(json).sum::<usize>(),
-            Value::Object(m) => m.iter().map(|(k, v)| 48 + k.capacity() + VALUE + json(v)).sum(),
-            _ => 0,
-        }
+    std::mem::size_of::<JournalEntry>() + id.capacity() + json_heap_bytes(p)
+}
+
+/// The journal's estimated heap cost of one object member, excluding the value's own heap.
+pub(crate) fn json_member_overhead(key_capacity: usize) -> usize {
+    48 + key_capacity + std::mem::size_of::<Value>()
+}
+
+/// The journal's estimated heap cost of a JSON value, excluding the value itself.
+pub(crate) fn json_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => 16 + a.capacity() * std::mem::size_of::<Value>() + a.iter().map(json_heap_bytes).sum::<usize>(),
+        Value::Object(m) => m.iter().map(|(k, v)| json_member_overhead(k.capacity()) + json_heap_bytes(v)).sum(),
+        _ => 0,
     }
-    std::mem::size_of::<JournalEntry>() + id.capacity() + json(p)
 }
 
 #[cfg(test)]

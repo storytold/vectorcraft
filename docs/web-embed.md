@@ -1,5 +1,25 @@
 # Hosting VectorCraft's web build in a page
 
+## Document fonts beside the web build
+
+Serve an optional `fonts/manifest.txt` beside the web app. Each line lists a font in
+craft-fonts manifest format, or its short form `family | style | fonts/file.ttf`.
+For example:
+
+```text
+My Family | Regular | fonts/MyFamily-Regular.ttf
+My Family | Bold | fonts/MyFamily-Bold.otf
+```
+
+The full manifest can include the SHA-256 field to verify the file. Paths are relative
+to the app and stay inside its `fonts/` directory. TTF, OTF, TTC and OTC files are
+supported. Font collections need only one download even when several faces are listed.
+
+The fonts load in the background after the app starts and become available in its
+document font menus and existing text as they arrive. The optional manifest is limited
+to 256 KiB and 256 distinct files, with a 64 MiB per-file limit and a 256 MiB total
+download budget per app session. A failed file is skipped.
+
 A page can run VectorCraft's web build and act as its file system: it opens files in the app, and
 it stores what the app saves and exports, which would otherwise be browser downloads. The
 messages are the contract every Craft app's web build speaks, from
@@ -47,10 +67,29 @@ Hosting is opt-in. Without either switch, nothing changes: saves and exports dow
   transferred away or shrank past it). An `ArrayBuffer` already transferred away isn't heard. The `name` is
   cleaned of folders and control characters, and its extension chooses how the file is read
   (`.svg`, `.pdf`, `.ai`, `.vectorcraft`, …), so one without a name, or whose name cleans to
-  nothing, is refused too. The file opens as `window.vectorcraft.openFile`
+  nothing, is refused too. The bridge keeps the first 255 characters of the cleaned name.
+  Send a name of at most 255 characters, including its extension, so the app receives it whole.
+  With `window.vectorcraft.openFile`, a cleaned name longer than 255 characters opens the document
+  untitled even with the preference on. Its first Save asks for a name and a format.
+  The file opens as `window.vectorcraft.openFile`
   opens one, as the page's script: what needs the person (installing a plug-in) still waits for
-  them. A file that can't be read shows its error in the app; the host isn't told. The opened
-  document has no file of its own, so its first Save asks for a name and a format.
+  them. A file that can't be read shows its error in the app; the host isn't told. By default the
+  opened document has no file of its own, so its first Save asks for a name and a format. With
+  Preferences › File Handling › Save Files Opened by the Host Page Back Under Their Name
+  (`hostSaveInPlace`, off by default) on, the document keeps the file's name (without folders),
+  and Save posts `vectorcraft:save` under that name in the file's format without asking, as Save
+  does for a file opened from disk. A file in a format Save doesn't write (`.png`, `.dxf`, a
+  template), a PDF opened in part, or a `.ai` file without VectorCraft's document still asks for a
+  name and a format, and one that opened with something left out asks before it is replaced. A
+  file whose name another open document already saves under opens untitled. Save of a document
+  whose name another open document also saves under asks, suggesting a numbered name
+  (`figure-2.svg`) that no open document uses. The app checks the suggestion again after any
+  follow-up options or confirmation dialog and asks again if another document took the name.
+  An automatic save to the hosting page checks every filename it will write, including companion
+  files. If a name is taken or too long, the app stops before writing any files.
+  The app compares names as received by the host. It takes the last path component, removes
+  control characters, trims surrounding whitespace, and keeps up to 255 characters. Save As
+  and Save a Copy still ask. A PDF's pages never open linked in the web build.
 - **Saving.** Every file the app would otherwise download comes as `vectorcraft:save`: Save,
   Save As, Save a Copy and exports alike, each under its own name (`logo.vectorcraft`,
   `logo.png`), with `saveAs: false`; the host tells them apart by name. A save is done once it is

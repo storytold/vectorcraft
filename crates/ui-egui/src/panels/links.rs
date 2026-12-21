@@ -107,6 +107,9 @@ pub(super) struct Cache {
     key: Option<(u64, u64, &'static str, Option<&'static str>, bool)>,
     at: f64,
     list: Value,
+    /// The displayed row order and the index of each row in `list`.
+    row_ids: Vec<u64>,
+    row_indices: HashMap<u64, usize>,
     info: Option<(u64, Value)>,
     /// The objects outside the layer tree, by id: those of the rows, for their thumbnails, and
     /// those whose opacity masks hold a row's image, for the tooltip.
@@ -114,6 +117,11 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    fn row(&self, id: u64) -> Option<&Value> {
+        let index = *self.row_indices.get(&id)?;
+        self.list["links"].as_array()?.get(index)
+    }
+
     /// Object `id` outside the layer tree, as [`cached`] collected it.
     pub(super) fn nested_node(&self, id: u64) -> Option<&Arc<vectorcraft_doc::Node>> {
         self.nested.binary_search_by_key(&id, |(n, _)| *n).ok().and_then(|i| self.nested.get(i)).map(|(_, n)| n)
@@ -175,7 +183,7 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
     let stale = c.key != key || now - c.at > RECHECK;
     if stale {
         let same_doc = c.key == key;
-        let list = app.session.execute("links.list", &json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
+        let list = app.session.links_view_list(&json!({ "show": o.show, "sort": o.sort, "dcsTransparency": o.dcs })).ok()?;
         // One pass over the stored art for the rows outside the layer tree and the objects whose
         // opacity masks hold them, not one per frame. An object in the layer tree is looked up by
         // its index when drawn.
@@ -199,11 +207,18 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
                 _ => vec![],
             }
         };
-        c = Arc::new(Cache { key, at: now, list, info: None, nested });
+        let (row_ids, row_indices) = list["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, row)| row["id"].as_u64().map(|id| (id, (id, index))))
+            .unzip();
+        c = Arc::new(Cache { key, at: now, list, row_ids, row_indices, info: None, nested });
     }
     let want = first.filter(|_| o.info);
     if stale || c.info.as_ref().map(|(id, _)| *id) != want {
-        let info = want.and_then(|id| Some((id, app.session.execute("links.info", &json!({ "id": id })).ok()?)));
+        let info = want.and_then(|id| Some((id, app.session.links_view_info(&json!({ "id": id })).ok()?)));
         Arc::make_mut(&mut c).info = info;
         app.ui.links.cache = Arc::clone(&c);
     }
@@ -339,6 +354,12 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
+pub(crate) fn update_reply_status(reply: &Value) -> String {
+    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+}
+
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
 pub(crate) fn relinked_status_missed(n: usize, missed: &[&str]) -> String {
     if missed.is_empty() {
@@ -405,6 +426,10 @@ fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
 /// Select image `id` and scroll it into view; one outside the layer tree only says that it has no
 /// place on the canvas.
 pub(crate) fn go_to(app: &mut VectorcraftApp, id: u64) {
+    // The Home screen covers the document: the selection and the view it would change are not shown.
+    if crate::menus::home_covers_document(app) {
+        return;
+    }
     let Ok(r) = app.run("links.goTo", json!({ "id": id })) else { return };
     if r["onCanvas"] == false {
         app.status("The link is inside a symbol, graph design, pattern or opacity mask and has no place on the canvas");
@@ -695,16 +720,29 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
     let any = !f.rows.is_empty();
     let editable = f.rows.iter().any(|r| r["linked"] == true && !status_is(r, "missing"));
     match act {
-        Act::Relink => any && file_asks::can(app, PickKind::Open),
+        Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
-        Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
+        Act::GoTo => !crate::menus::home_covers_document(app) && row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
         Act::Update => !f.modified().is_empty(),
-        Act::Edit | Act::Reveal => editable,
+        Act::Edit => editable && !crate::menus::home_covers_document(app),
+        Act::Reveal => editable,
         Act::Embed | Act::BreakLink => !f.embeddable().is_empty(),
         Act::Unembed => can_unembed(app, f.embedded().len()),
         Act::Placement | Act::CopyInfo => any,
     }
+}
+
+/// Whether the panel's Edit Original can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_edit_original(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::Edit, &Facts::of(list, &selected_links(app)), None)
+}
+
+/// Whether the panel's Go To Link can act on the selected rows of `list`.
+#[cfg(test)]
+pub(crate) fn can_go_to(app: &VectorcraftApp, list: &Value) -> bool {
+    can(app, Act::GoTo, &Facts::of(list, &selected_links(app)), None)
 }
 
 /// Runs `act` on the selected rows; `target` is the row a menu opened on, which Go To, Edit
@@ -729,7 +767,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+            report(app, r, update_reply_status);
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
@@ -763,9 +801,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let reveal = app.ui.links.show.take().filter(|(doc, _)| Some(*doc) == uid).map(|(_, id)| id);
-    let listed = |cache: &Cache, id: u64| cache.list["links"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"].as_u64() == Some(id)));
     // A Show filter that leaves the requested row out goes back to Show All.
-    if reveal.is_some_and(|id| app.ui.links.options.show != "all" && !listed(&cache, id)) {
+    if reveal.is_some_and(|id| app.ui.links.options.show != "all" && cache.row(id).is_none()) {
         app.ui.links.options.show = "all";
         let Some(all) = cached(app, ui.ctx()) else { return };
         cache = all;
@@ -780,9 +817,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     let view: &VectorcraftApp = app;
     let facts = Facts::of(&cache.list, &selected);
-    let rows: &[Value] = cache.list["links"].as_array().map_or(&[], Vec::as_slice);
-    let by_id: HashMap<u64, &Value> = rows.iter().filter_map(|r| Some((r["id"].as_u64()?, r))).collect();
-    let row_ids: Vec<u64> = rows.iter().filter_map(|r| r["id"].as_u64()).collect();
+    let row_ids = &cache.row_ids;
     let thumbs = super::layers::link_thumbnails(ui.ctx());
     let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
     let (thumbs, nodes) = (&thumbs, &nodes);
@@ -826,8 +861,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(id) = reveal {
                 list = list.reveal(id);
             }
-            let out = list.show_items(ui, &keyed(&row_ids, |id| *id), &mut |id, _| {
-                let Some(r) = by_id.get(id) else { return ListRow::spacer() };
+            let out = list.show_items(ui, &keyed(row_ids, |id| *id), &mut |id, _| {
+                let Some(r) = cache.row(*id) else { return ListRow::spacer() };
                 let name = r["name"].as_str().unwrap_or_default();
                 let tip = status_tip(r, mask_name(view, &doc, &cache, r));
                 let node = NodeId(*id);
@@ -861,7 +896,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     _ => {}
                 }
             }
-            if let Some(r) = menu_for.or(open_menu).and_then(|id| by_id.get(&id).copied()) {
+            if let Some(r) = menu_for.or(open_menu).and_then(|id| cache.row(id)) {
                 row_act = show_row_menu(ui, &out.response, view, &facts, r);
             }
         });

@@ -16,6 +16,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, Node, Target, layout};
 use craft::ui::menu::HelpEntry;
 use serde_json::{Value, json};
 
+use super::icons::{ICONS, slot_icon};
 use crate::VectorcraftApp;
 use crate::i18n::{Lang, LangExt as _};
 use crate::icons::ToolIcons;
@@ -284,81 +285,15 @@ pub(crate) fn button_text(id: &str, listed: Option<ButtonText>) -> Option<Button
     }
 }
 
-/// The icons of menu commands that have one of their own in the app's sets, by button id. An icon is
-/// listed only where it stands for what the command does and no other button here shows it.
-pub(crate) const ICONS: &[(&str, &str)] = &[
-    ("file.newDialog", "file-plus"),
-    ("file.open", "folder-open"),
-    ("file.save", "save"),
-    ("file.print", "printer"),
-    ("file.exportForScreens", "share-2"),
-    ("edit.undo", "undo-2"),
-    ("edit.redo", "redo-2"),
-    ("edit.cut", "scissors"),
-    ("edit.copy", "copy"),
-    ("edit.paste", "clipboard-paste"),
-    ("edit.clear", "trash-2"),
-    ("edit.keyboardShortcuts", "keyboard"),
-    ("edit.preferences", "settings"),
-    ("object.transformAgain", "loop"),
-    ("object.move", "move"),
-    ("object.rotate", "dc-rotate"),
-    ("object.reflect", "flip-horizontal-2"),
-    ("object.scale", "dc-scale"),
-    ("object.shear", "dc-shear"),
-    ("object.group", "group"),
-    ("object.ungroup", "ungroup"),
-    ("object.lock", "lock"),
-    ("object.unlockAll", "lock-open"),
-    ("object.hide", "eye-off"),
-    ("object.showAll", "eye"),
-    ("object.mesh.create", "dc-mesh"),
-    ("object.slice.make", "dc-slice"),
-    ("object.path.smooth", "dc-smooth"),
-    ("object.path.addAnchorPoints", "pen-tool-add"),
-    ("object.objectsOnPath.attach", "dc-objects-on-path"),
-    ("object.blend.make", "dc-blend"),
-    ("object.envelope.makeWithWarp", "dc-warp"),
-    ("path.join", "dc-join"),
-    ("path.removeAnchors", "pen-tool-delete"),
-    ("livePaint.make", "dc-live-bucket"),
-    ("ui.cropImage", "crop"),
-    ("artboard.convertToArtboards", "dc-artboard"),
-    ("artboard.rearrange", "dc-rearrange"),
-    ("graph.setType", "dc-graph-column"),
-    ("type.bold", "text_bold"),
-    ("type.italic", "text_italic"),
-    ("type.convertToAreaType", "dc-type-area"),
-    ("type.orientation.horizontal", "dc-type"),
-    ("type.orientation.vertical", "dc-type-vertical"),
-    ("type.applyBullets", "dc-para-bullets"),
-    ("type.applyNumbers", "dc-para-numbers"),
-    ("type.hiddenCharacters", "pilcrow"),
-    ("select.object.slices", "dc-slice-select"),
-    ("view.zoomIn", "zoom_in"),
-    ("view.zoomOut", "zoom_out"),
-    ("view.fitArtboard", "maximize-2"),
-    ("view.rulers", "ruler"),
-    ("view.grid", "grid-3x3"),
-    ("view.guides", "dc-guide-vertical"),
-    ("view.printTiling", "dc-print-tiling"),
-    ("perspective.grid.show", "dc-perspective"),
-    ("window.newWindow", "app_window"),
-    ("help.commandPalette", "search"),
-    ("help.discover", "dc-help"),
-    ("help.checkForUpdates", "refresh"),
-    ("addon.pathtools.cornerTool", "dc-corner-tool"),
-    ("addon.pathtools.sharedEdgeTool", "dc-shared-edge"),
-];
-
-/// The icon of the button for `id`: its entry in [`ICONS`], a panel's own, the tool's that a menu
+/// The icon of the button for `id`: a panel's own, its entry in [`ICONS`], its numbered family's
+/// ([`super::icons::SLOT_ICONS`]), an Object › Align item's, the tool's that a menu
 /// item chooses, or the catalog's ([`crate::panels::command_icon`]). None for a command with no
 /// icon yet, whose button shows its label.
 pub(crate) fn icon(id: &str, tools: ToolIcons) -> Option<&'static str> {
     if let Some(panel) = id.strip_prefix("panel:") {
         return crate::state::rail_panel(panel).map(|(_, _, icon)| icon);
     }
-    if let Some((_, icon)) = ICONS.iter().find(|(command, _)| *command == id) {
+    if let Some(icon) = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id)) {
         return Some(icon);
     }
     align_icon(id).or_else(|| tool_icon(id, tools)).or_else(|| crate::panels::command_icon(id, tools))

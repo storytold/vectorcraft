@@ -90,14 +90,15 @@ fn mono(ui: &mut Ui, s: &str) -> bool {
 }
 
 /// One paint's tile and readout. A solid tint's name sits below its channel values.
-/// A mixed paint keeps the tile's room empty.
-fn paint_block(ui: &mut Ui, p: &PaintLines) -> Option<String> {
+/// A mixed paint keeps the tile's room empty. `cmyk` is whether the document is in CMYK color mode: the tile then
+/// shows out-of-gamut colors as the art does, while the readout gives the values the paint has.
+fn paint_block(ui: &mut Ui, p: &PaintLines, cmyk: bool) -> Option<String> {
     let (inline_note, tint_name) = if p.values.is_empty() { (p.note.as_ref(), None) } else { (None, p.note.as_ref()) };
     let mut copy = None;
     Row::new().show(ui, |ui, _| {
         Picture::painter("", ThumbAspect::SQUARE, |cx, rect| {
             if !p.mixed {
-                swatches::paint_swatch(cx, rect, &p.paint, false, (false, false), None);
+                swatches::paint_swatch(cx, rect, &p.paint, cmyk, false, (false, false), None);
             }
         })
         .show(ui);
@@ -127,7 +128,7 @@ struct Shown<'a> {
     origin: Point,
     /// The document point under the pointer.
     pointer: Point,
-    /// The sides and the center of the selection's bounding box.
+    /// The page-aligned dimensions and the center of the selection's turned bounding box.
     size: Option<(f64, f64, Point)>,
     readout: Option<&'a Readout>,
     /// Show Options is on.
@@ -205,9 +206,8 @@ fn shared_type(app: &VectorcraftApp) -> Option<(String, f64, f64)> {
 /// What the panel shows for the document, the tool in use and the selection.
 pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
     let options = !app.ui.info_hide_options;
-    // W and H are the sides of the bounding box the Transform panel shows, measured as Use Preview
-    // Bounds says.
-    let size = app.selection_box().map(|b| (b.rect.width(), b.rect.height(), b.center()));
+    // W and H match Transform. With Show Options, D and A are measured from the turned box's center.
+    let size = app.selection_box().zip(app.selection_page_box()).map(|(turned, page)| (page.rect.width(), page.rect.height(), turned.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),
@@ -248,6 +248,7 @@ const HALVES: &[ColumnWidth] = &[ColumnWidth::fill(1.0); 2];
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let l = lines(app, ui.ctx());
+    let cmyk = super::color::cmyk_document(app);
     let mut copy = None;
     // The numbers, the paints and the type are groups a section gap sets apart from the dividers between them.
     Stack::new().fill_width().gap(Gap::Section).show(ui, |ui, _| {
@@ -272,8 +273,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         Divider::horizontal().show(ui);
         Stack::new().fill_width().show(ui, |ui, _| {
-            copy = paint_block(ui, &l.fill).or(copy.take());
-            copy = paint_block(ui, &l.stroke).or(copy.take());
+            copy = paint_block(ui, &l.fill, cmyk).or(copy.take());
+            copy = paint_block(ui, &l.stroke, cmyk).or(copy.take());
         });
         if let Some((font, size)) = &l.type_block {
             Divider::horizontal().show(ui);
@@ -399,6 +400,25 @@ mod tests {
     }
 
     #[test]
+    fn info_measures_the_page_size_and_the_distance_from_the_turned_box() {
+        let mut app = app_with_rect();
+        run(&mut app, "path.create", json!({"d": "M20 20 L120 20 L20 60 Z"}));
+        run(&mut app, "object.rotate", json!({"angle": 45}));
+        let page = app.selection_page_box().unwrap();
+        let turned = app.selection_box().unwrap();
+        assert!(page.center().distance(turned.center()) > 1.0);
+        app.ui.info_hide_options = false;
+        app.hover_doc = Some(turned.center() + craft_geom::Vec2::new(30.0, -40.0));
+
+        let info = lines(&mut app, &crate::testing::ui_context());
+        let units = app.session.general_unit();
+        assert!(info.left.contains(&format!("D: {}", units.format(50.0))), "{:?}", info.left);
+        assert!(info.right.iter().any(|value| value == "A: 53.1°"), "{:?}", info.right);
+        assert_eq!(info.right[0], format!("W: {}", units.format(page.rect.width())));
+        assert_eq!(info.right[1], format!("H: {}", units.format(page.rect.height())));
+    }
+
+    #[test]
     fn a_move_shows_the_change_until_the_release() {
         let mut app = app_with_rect();
         app.session.select_tool("selection", view()).unwrap();
@@ -440,6 +460,26 @@ mod tests {
         assert_eq!(paint_name(&Paint::Gradient(Box::new(g.clone()))), None);
         g.swatch = Some("Sunset".into());
         assert_eq!(paint_name(&Paint::Gradient(Box::new(g))), Some("Sunset".into()));
+    }
+
+    /// In a CMYK document the fill and stroke tiles show out-of-gamut colors as their nearest CMYK reproduction, while
+    /// the readout gives the paint's own values.
+    #[test]
+    fn a_cmyk_documents_paint_tiles_show_printable_colors() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable};
+        use vectorcraft_color::Color;
+
+        let mut app = app_with_rect();
+        run(&mut app, "file.documentColorMode", json!({"mode": "cmyk"}));
+        run(&mut app, "paint.setFill", json!({"color": "#0000ff", "keepModel": true}));
+        let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#00ff00"}]);
+        run(&mut app, "paint.setStroke", json!({"gradient": {"stops": stops}, "keepModel": true}));
+        let readout = lines(&mut app, &crate::testing::ui_context()).fill.values;
+        assert_eq!(readout, ["R: 0", "G: 0", "B: 255"]);
+        let mut panel = Panel::new(app, show);
+        assert_shown_printable(&mut panel, Color::rgb8(0, 0, 255), 1);
+        assert_shown_printable(&mut panel, Color::rgb8(0, 255, 0), 1);
+        assert!(readout.iter().all(|value| panel.shows(value)), "the readout keeps the stored values");
     }
 
     #[test]

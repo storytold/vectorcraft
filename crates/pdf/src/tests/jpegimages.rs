@@ -440,6 +440,49 @@ fn retained_device_jpeg_profiles_follow_export_settings_with_and_without_masks()
 }
 
 #[test]
+fn rgb_and_gray_jpegs_report_zip_when_profile_stripping_fails() {
+    for (space, channels, profile_name) in [("DeviceRGB", 3, cms::WIDE_GAMUT_RGB), ("DeviceGray", 1, cms::GRAY)] {
+        let profile = cms::icc_bytes(profile_name).unwrap();
+        let mut bytes = vectorcraft_doc::cmyk::jpeg_with_icc(&jpeg(8, 8, channels), &profile).unwrap();
+        let marker = bytes.windows(12).position(|data| data == b"ICC_PROFILE\0").unwrap();
+        bytes.splice(marker - 4..marker - 4, [0, 0, 0]);
+        let pdf = pdf_with_images(&[(format!("/Width 8 /Height 8 /ColorSpace /{space}"), bytes.clone())], &[]);
+        let doc = import(&pdf).unwrap();
+        assert_eq!(images(&doc)[0].0.bytes.as_slice(), bytes.as_slice());
+
+        for (profiles, filter, warns) in [("none", "FlateDecode", true), ("default", "DCTDecode", false)] {
+            let settings = serde_json::json!({
+                "compression": {"color": {"compression": "jpeg"}, "gray": {"compression": "jpeg"}},
+                "output": {"profiles": profiles},
+            });
+            let options = PdfOptions { settings: serde_json::from_value(settings).unwrap(), ..Default::default() };
+            let out = export_with_report(&doc, &options).unwrap();
+            assert_eq!(written_filters(&out.bytes), [filter], "{space}, {profiles}");
+            assert_eq!(out.warnings.iter().any(|w| w.contains("ZIP instead of JPEG")), warns, "{space}, {profiles}: {:?}", out.warnings);
+        }
+    }
+}
+
+#[test]
+fn untagged_padded_rgb_and_gray_jpegs_keep_their_original_dct_data() {
+    for (space, channels) in [("DeviceRGB", 3), ("DeviceGray", 1)] {
+        let mut bytes = jpeg(8, 8, channels);
+        let first = 4 + usize::from(u16::from_be_bytes(bytes[4..6].try_into().unwrap()));
+        bytes.splice(first..first, [0, 0, 0]);
+        let pdf = pdf_with_images(&[(format!("/Width 8 /Height 8 /ColorSpace /{space}"), bytes.clone())], &[]);
+        let doc = import(&pdf).unwrap();
+        assert_eq!(images(&doc)[0].0.bytes.as_slice(), bytes.as_slice());
+        let settings = serde_json::json!({"output": {"profiles": "none"}});
+        let options = PdfOptions { settings: serde_json::from_value(settings).unwrap(), ..Default::default() };
+        let out = export_with_report(&doc, &options).unwrap();
+        assert_eq!(written_filters(&out.bytes), ["DCTDecode"], "{space}");
+        let pdf = Pdf::new(Arc::new(out.bytes)).unwrap();
+        assert!(pdf.objects().into_iter().any(|o| matches!(o, Object::Stream(s) if s.raw_data().as_ref() == bytes.as_slice())), "{space}");
+        assert!(out.warnings.is_empty(), "{space}: {:?}", out.warnings);
+    }
+}
+
+#[test]
 fn a_calibrated_jpeg_or_one_whose_profile_or_frame_doesnt_fit_its_color_space_is_decoded() {
     let color = jpeg(4, 4, 3);
     let rgb = cms::icc_bytes(cms::WIDE_GAMUT_RGB).unwrap().to_vec();

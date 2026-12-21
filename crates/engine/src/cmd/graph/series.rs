@@ -85,11 +85,6 @@ struct SeriesRef {
     index: usize,
 }
 
-/// How many series groups `spec`'s graph has: a group whose index is past it (the index comes from the file) is not one.
-fn series_count(spec: &GraphSpec) -> usize {
-    spec.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES)
-}
-
 /// Every node in a graph's series groups (the groups too), found in one pass over the document.
 /// Axes, the legend and groups whose index is past the graph's series (the index comes from the
 /// file) are left out.
@@ -97,7 +92,7 @@ fn series_members(doc: &Document) -> HashMap<NodeId, SeriesRef> {
     let mut out = HashMap::new();
     doc.walk(|n| {
         let Some(spec) = n.extras().graph.as_deref() else { return };
-        let count = series_count(spec);
+        let count = spec.series_count();
         for group in n.children().into_iter().flatten() {
             let Some(index) = group.extras().series_index.and_then(|i| usize::try_from(i).ok()).filter(|i| *i < count) else { continue };
             let r = SeriesRef { graph: n.id, group: group.id, index };
@@ -130,6 +125,7 @@ pub(crate) fn series_marks_in(doc: &Document, roots: &[NodeId]) -> Vec<NodeId> {
 
 /// Group Selection on a graph series targets its constituent marks and legend swatch, not a
 /// group-level appearance which the generated art does not inherit. Other ids pass through.
+/// The given order is kept, and expanded targets are deduplicated by first occurrence.
 pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let members = series_members(doc);
     if members.is_empty() {
@@ -149,8 +145,8 @@ pub(crate) fn paint_targets(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
             _ => out.push(*id),
         }
     }
-    out.sort_unstable();
-    out.dedup();
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|id| seen.insert(*id));
     out
 }
 
@@ -205,21 +201,13 @@ pub(crate) fn series_group_marks_where(doc: &Document, ids: &[NodeId], stands: i
 /// Whether `n` is a graph series group: a child of a graph with one of the graph's series indexes ([`series_members`]).
 /// It is looked up through its parent, with no pass over the document: the panels call this while they draw.
 pub(crate) fn is_series_group(doc: &Document, n: &Node) -> bool {
-    let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
-    let graph = doc.parent_of(n.id).and_then(|parent| doc.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
-    graph.is_some_and(|spec| index < series_count(spec))
+    doc.is_graph_series_group(n)
 }
 
 /// Whether `id` is the art of a graph design drawn in a graph series (Object › Graph › Column or Marker): an object
 /// inside a series group other than a path directly in it. The graph draws that art again from the design.
 pub(crate) fn is_design_art(doc: &Document, id: NodeId) -> bool {
-    let Some(chain) = doc.ancestry(id) else { return false };
-    let Some(at) = chain.iter().position(|a| doc.node(*a).is_some_and(|n| is_series_group(doc, n))) else { return false };
-    match chain.len() - at {
-        1 => false,
-        2 => doc.node(id).is_some_and(|n| !matches!(n.kind, NodeKind::Path { .. })),
-        _ => true,
-    }
+    doc.is_graph_design_art(id)
 }
 
 /// The paint of the topmost visible fill (`true`) or stroke (`false`) of `node`, and a stroke's weight (0 without paint).
@@ -257,6 +245,18 @@ pub(crate) fn capture_series_top_paints(doc: &mut Document, edited: &[(NodeId, b
         if !*fill && *bands.entry((r.graph, r.index)).or_insert_with(drawn) {
             continue;
         }
+        // The graph draws its marks along its own axes and then turns them with it, so a gradient is kept as it stands
+        // on the mark along those axes.
+        let to_frame = doc.node(r.graph).map_or(craft_geom::Affine::IDENTITY, super::edit::own_frame);
+        let framed;
+        let node = if to_frame == craft_geom::Affine::IDENTITY {
+            node
+        } else {
+            let mut n = node.clone();
+            n.transform(to_frame, false);
+            framed = n;
+            &framed
+        };
         let (paint, width) = shown_paint(node, *fill);
         let width = (!*fill).then_some(width);
         captures.push((r.graph, r.index, *fill, paint, width, paint_box(node, width)));
@@ -584,7 +584,7 @@ fn series_group_or_mark(doc: &Document, id: NodeId) -> Option<SeriesRef> {
     let parent = doc.node(*chain.iter().rev().nth(1)?)?;
     let in_graph = |group: &Node, graph: &Node| {
         let index = group.extras().series_index.and_then(|i| usize::try_from(i).ok())?;
-        graph.extras().graph.as_deref().filter(|spec| index < series_count(spec)).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
+        graph.extras().graph.as_deref().filter(|spec| index < spec.series_count()).map(|_| SeriesRef { graph: graph.id, group: group.id, index })
     };
     if let Some(r) = in_graph(node, parent) {
         return Some(r);
@@ -686,6 +686,12 @@ fn graph_labels(doc: &Document) -> HashMap<NodeId, (NodeId, Role)> {
         }
     });
     out
+}
+
+/// The labels a graph generates among `ids` (see [`graph_label_of`]), each graph's labels read once.
+pub(crate) fn graph_labels_among(doc: &Document, ids: &[NodeId]) -> std::collections::HashSet<NodeId> {
+    let mut own = HashMap::new();
+    ids.iter().copied().filter(|id| graph_label_of(doc, *id, &mut own).is_some()).collect()
 }
 
 /// The graph and kind of generated label `id`, as [`graph_labels`] finds it. Only the graphs among its parent and

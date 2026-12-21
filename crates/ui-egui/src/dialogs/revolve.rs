@@ -12,6 +12,7 @@ use craft::ui::choice::Swatch;
 use craft::ui::contract::Entry;
 use craft::ui::contract::{Bind, CollectionEvent, Gap, Props as _, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::FieldRefusal;
+use craft::ui::form::SliderFieldLayout;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue, HostedParamDialog, Param, ParamKind, ParamRows};
 use craft::ui::pickers::Select;
@@ -217,6 +218,12 @@ impl Rows<'_> {
 
     fn degrees(&self, key: &str, label: &'static str, range: (f64, f64), decimals: u32) -> Param {
         self.range(key, label, range, decimals, UnitKind::Degrees)
+    }
+
+    /// A Rotation X, Y or Z row: a typed angle keeps a thousandth of a degree, and the arrow keys, wheel and scrub
+    /// step by `step` degrees.
+    fn rotation(&self, key: &str, label: &'static str, range: (f64, f64), step: f64) -> Param {
+        self.degrees(key, label, range, ROTATION_DECIMALS).arrow_step(step)
     }
 
     fn percent(&self, key: &str, label: &'static str, range: (f64, f64)) -> Param {
@@ -454,6 +461,9 @@ fn differs_from(fields: &DialogFields, defaults: &serde_json::Map<String, Value>
     })
 }
 
+/// The decimals the Rotation X, Y and Z rows keep: a thousandth of a degree, so a typed 35.264° stays as typed.
+const ROTATION_DECIMALS: u32 = 3;
+
 /// Revolve's Rotation page: shape, view and the advanced settings.
 fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let mut advanced = vec![rows.plain("segments", tl!("Segments"), (8.0, 128.0), 0)];
@@ -471,9 +481,10 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
-        rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
-        rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
-        rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
+        presets_row(),
+        rows.rotation("rotationX", tl!("Rotation X"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 0.1),
+        rows.rotation("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 0.1),
         rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1),
         Param::group(tl!("Advanced")).initially_open(false),
     ];
@@ -491,7 +502,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
         out.push(super::track_cube::row());
     }
     for (key, name) in [("rotationX", tl!("Rotation X")), ("rotationY", tl!("Rotation Y")), ("rotationZ", tl!("Rotation Z"))] {
-        out.push(rows.degrees(key, name, (-180.0, 180.0), 2));
+        out.push(rows.rotation(key, name, (-180.0, 180.0), 0.01));
     }
     out.push(rows.degrees("perspectiveAngle", tl!("Perspective"), (0.0, 160.0), 1));
     out
@@ -499,6 +510,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
 
 /// The rotation presets by name, then Custom for angles none of them has.
 fn presets_row() -> Param {
+    const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
     let names = [
         tl!("Front"),
         tl!("Back"),
@@ -518,19 +530,23 @@ fn presets_row() -> Param {
         tl!("Isometric Bottom"),
     ];
     Param::custom("__rotationPreset", tl!("Presets"), move |ui, fields, _| {
-        let angles = ["rotationX", "rotationY", "rotationZ"].map(|k| fields.number(k).unwrap_or(0.0));
-        let current = ROTATION_PRESETS.iter().position(|(_, a)| a.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005));
+        let current = if ROTATION_KEYS.iter().any(|key| fields.is_mixed(key)) {
+            None
+        } else {
+            let angles = ROTATION_KEYS.map(|key| fields.number(key).unwrap_or(0.0));
+            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005))
+        };
         let mut titles: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         titles.push(tl!("Custom").to_string());
         let at = current.unwrap_or(names.len());
         if let Some((_, angles)) = pick(ui, tl!("Presets"), &titles, Some(at), None).and_then(|i| ROTATION_PRESETS.get(i)) {
-            for (key, angle) in ["rotationX", "rotationY", "rotationZ"].into_iter().zip(angles) {
+            for (key, angle) in ROTATION_KEYS.into_iter().zip(angles) {
                 fields.set(key, *angle);
             }
         }
         ui.response()
     })
-    .companions(["rotationX", "rotationY", "rotationZ"])
+    .companions(ROTATION_KEYS)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).
@@ -767,7 +783,10 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 Stack::new().show(ui, |ui, _| light_list(ui, fields, cx, place, classic));
                 let mut selected = selected_light(fields);
                 let before = light_record(&selected);
-                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).show(ui);
+                // The light's rows share the page's label column, and in the dialog their sliders stand under their
+                // captions as the page's do, so their controls start where the page's do.
+                let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
+                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders).show(ui);
                 cx.gesture(&out.events);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);

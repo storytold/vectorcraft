@@ -8,7 +8,7 @@ use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
 
-use crate::{AppearanceItem, Document, Node, NodeKind};
+use crate::{Document, Node, NodeKind};
 
 /// Ink coverage of one paint colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +151,17 @@ pub fn stop_inks(doc: &Document, c: &Cms, color: &Color, link: Link, plates: Sto
     ink
 }
 
+/// Display a newly chosen tint of an existing mixed spot/process stop using the same process
+/// equivalent and ink layering as print. The imported alternate-color transform is not stored;
+/// callers keep the original display color when the tint has not changed.
+pub fn mixed_stop_color(doc: &Document, cms: &Cms, name: &str, tint: f32, plates: [f32; 4], intent: Intent) -> Option<Color> {
+    let ink = stop_inks(doc, cms, &Color::BLACK, Some((name, tint)), Some(plates), intent);
+    let (name, tint) = ink.spot?;
+    let equivalent = spot_color(doc, &name).map_or([0.0; 4], |color| cms.to_cmyk(&color.tinted(tint), intent));
+    let [c, m, y, k] = std::array::from_fn(|i| 1.0 - (1.0 - ink.cmyk[i]) * (1.0 - equivalent[i]));
+    Some(Color::cmyk(c, m, y, k))
+}
+
 /// Visits one colour: the colour, its swatch link, its tint and its process plates
 /// ([`StopPlates`]), all of which it may change.
 pub type ColorVisitor<'a> = dyn FnMut(&mut Color, &mut Option<String>, &mut f32, &mut StopPlates) + 'a;
@@ -171,38 +182,23 @@ fn visit_paint(p: &mut Paint, f: &mut ColorVisitor) {
 }
 
 /// Visit every colour of a node tree (fills, strokes, gradient stops, a freeform gradient's
-/// points, text runs, mesh points, an image's colorize color, the fills and strokes a dynamic
+/// points, text runs and frames, mesh points, an image's colorize color, the fills and strokes a dynamic
 /// symbol instance keeps for objects of its art, not opacity masks) with its swatch link, tint and
-/// process plates. Freeform and mesh points have no link or plates: a link or plates `f` gives
-/// them are dropped.
+/// process plates. Freeform points have no link or plates and mesh points no plates: those `f`
+/// gives them are dropped.
 pub fn visit_node_colors(n: &mut Node, f: &mut ColorVisitor) {
-    for it in &mut n.appearance.items {
-        match it {
-            AppearanceItem::Fill(l) => visit_paint(&mut l.paint, f),
-            AppearanceItem::Stroke(l) => visit_paint(&mut l.paint, f),
-        }
+    for paint in crate::swatches::node_paints_mut(n) {
+        visit_paint(paint, f);
     }
     if let Some(e) = n.extras.0.as_deref_mut() {
-        if let Some(p) = e.colorize.as_deref_mut() {
-            visit_paint(p, f);
-        }
         for p in e.symbol_overrides.iter_mut().flat_map(|o| [&mut o.fill, &mut o.stroke]).flatten() {
             visit_paint(p, f);
         }
     }
-    match &mut n.kind {
-        NodeKind::Text(t) => {
-            for r in &mut t.runs {
-                visit_paint(&mut r.style.fill, f);
-                visit_paint(&mut r.style.stroke, f);
-            }
+    if let NodeKind::Mesh(m) = &mut n.kind {
+        for p in &mut m.points {
+            f(&mut p.color, &mut p.swatch, &mut p.tint, &mut None);
         }
-        NodeKind::Mesh(m) => {
-            for p in &mut m.points {
-                f(&mut p.color, &mut None, &mut 1.0, &mut None);
-            }
-        }
-        _ => {}
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {

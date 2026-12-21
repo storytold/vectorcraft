@@ -574,6 +574,64 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
+/// Outline view draws no effects on the sources of an envelope, with Distort Appearance off and on:
+/// a path at x 10 to 40 whose Transform effect moves it 50 points right is drawn where it is, and
+/// so is the same path as the art of a symbol whose instance the envelope holds with Distort
+/// Appearance off.
+#[test]
+fn outline_view_draws_an_envelopes_source_without_its_effects() {
+    let mut path =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 30.0, 40.0, 70.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects.push(fx("distort.transform", json!({"moveH": 50})));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), outline: true, ..Default::default() };
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    for (distort, content) in [(false, &path), (true, &path), (false, &instance)] {
+        let mut d = envelope_doc(content.clone(), distort);
+        let mut art = path.clone();
+        art.id = d.alloc_id();
+        d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+        let mut r = Renderer::new();
+        // The second frame draws from the evaluation the first one kept.
+        for frame in 0..2 {
+            let img = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+            assert!((9..=11).any(|x| lum(img.pixel(x, 50)) < 400), "distort {distort}, frame {frame}: the path's left edge is drawn at x 10");
+            assert!((59..=61).all(|x| lum(img.pixel(x, 50)) == 765), "distort {distort}, frame {frame}: nothing is drawn at x 60");
+        }
+    }
+}
+
+/// An envelope with Distort Appearance bakes the effects in its symbol's art into the paths it
+/// draws in Outline view too, so a view that holds only where a Transform effect in the art moves
+/// a path 50 points right still draws it there.
+#[test]
+fn an_outline_view_draws_an_envelopes_baked_symbol_art_where_its_effects_move_it() {
+    let mut art =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 30.0, 40.0, 70.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.appearance.effects.push(fx("distort.transform", json!({"moveH": 50})));
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Affine::IDENTITY });
+    let mut d = envelope_doc(instance, true);
+    art.id = d.alloc_id();
+    d.symbols.push(Symbol { dynamic: false, name: "Moved".into(), art: Arc::new(art) });
+    let opts = RenderOptions { background: None, outline: true, ..Default::default() };
+    let img = Renderer::new().render(&d, 20, 20, Affine::translate((-55.0, -20.0)), &opts);
+    assert!(img.pixels.chunks(4).any(|p| p[3] > 0), "the moved path's outline is drawn at x 60");
+}
+
+/// An Outline view thumbnail of an envelope whose source's Transform effect moves it 1,000 points
+/// right is fitted to the source where Outline view draws it.
+#[test]
+fn an_outline_thumbnail_fits_an_envelopes_source_moved_by_its_effects_where_it_is_drawn() {
+    let mut path =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    path.appearance.effects.push(fx("distort.transform", json!({"moveH": 1000})));
+    let d = envelope_doc(path, false);
+    let envelope = d.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
+    let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
+    assert!(drawn >= 30, "the source fills the thumbnail's width: {drawn} columns drawn");
+}
+
 #[test]
 fn type_drawn_through_its_outlines_keeps_its_pattern_tiles_on_the_type() {
     // Pattern `Checks` is a red 2 × 2 square in a 4 × 4 tile.

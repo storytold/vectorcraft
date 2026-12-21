@@ -69,6 +69,8 @@ mod tests_images;
 #[cfg(test)]
 mod tests_native;
 #[cfg(test)]
+mod tests_page_fonts;
+#[cfg(test)]
 mod tests_reads;
 #[cfg(test)]
 mod tests_strings;
@@ -83,13 +85,12 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
-use vectorcraft_doc::{ColorMode, Document, LayerColor, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, LayerColor, Node};
 
 use graphics::{GState, Out};
 use interp::{Fault, Interp};
 use obj::PsError;
 
-pub use ai::NameEncoding;
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::blend_work;
 #[cfg(test)]
@@ -97,34 +98,28 @@ pub(crate) use ai::objects_read;
 #[cfg(test)]
 pub(crate) use ai::{ART_STYLE_PARSES, ENVELOPE_DRAWN, ENVELOPE_TYPE_DRAWN};
 pub(crate) use ai::{
-    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS,
-    MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED, MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle,
-    blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright, mesh_reads, parse_art_style, parsed_moves_with,
-    parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member, turn_brush_art_over, warp_number,
+    BLEND_BUDGET, BLEND_PLUGIN, BRUSH_MANAGER, BrushesRead, DEFORM_PLUGIN, EnvelopeGridPoint, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED,
+    MAX_ASSETS, MAX_BLEND_KEYS, MAX_BLEND_OBJECTS, MAX_CHECKED as ENVELOPE_CHECKS, MAX_EDITING_OBJECTS, MAX_GRADIENT_STOPS, MAX_LISTED,
+    MAX_LISTED_NAME, MAX_MESH_SIDE, MAX_SYMBOLS, ParsedStyle, blend_reads, brush_plugin_name, brushes_kept, envelope_outline, envelope_upright,
+    mesh_reads, parse_art_style, parsed_moves_with, parsed_type_color, read_brush_object, read_parsed_style, read_style_list, symbol_art_member,
+    turn_brush_art_over, warp_number,
 };
+pub use ai::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
 pub(crate) use ate::{MAX_BYTES as MAX_TEXT_DOCUMENT, MAX_FRAMES, MAX_SEGMENTS, MAX_STORY, MAX_VALUES as MAX_TEXT_VALUES, record_version};
+pub use file_fonts::PageFonts;
 pub use native::{
-    AiLayers, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
-    ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss, layered_ai, layered_ai_from,
+    AiLayers, ai_alone, ai_alone_decoded, ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone,
+    ai_layers_alone_decoded, ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, is_loss,
+    layered_ai, layered_ai_from,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub use text::family_style;
 pub(crate) use text::{document_font, postscript_face};
+pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
 const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
 /// Largest page side read (points).
 const MAX_SIDE: f64 = 1e5;
-
-/// The start of the warning that type was set in fonts that aren't available, before ": " and
-/// their families: PDF import's words, as type in those fonts comes in the same way.
-pub(crate) const MISSING_FONTS_NOTE: &str = "fonts that aren't available show in the fallback font until they are";
-/// The start of the warning that type in fonts that aren't available is drawn in the fonts the
-/// file carries (see `file_fonts`), before ": " and their families: PDF import's words.
-pub(crate) const CARRIED_FONTS_NOTE: &str =
-    "fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font)";
-/// Most families named in that warning.
-const MAX_MISSING_FONTS: usize = 64;
 
 /// A read file.
 #[derive(Debug)]
@@ -325,50 +320,16 @@ pub fn import_ai(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncod
 
 /// [`import_names`] (a `.ai` when `ai_file`, see [`import_ai`]).
 fn read_checked(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding, ai_file: bool) -> Result<Imported, String> {
-    let mut r = read_names(bytes, editing_data, trust, names, ai_file)?;
+    let read = read_names(bytes, editing_data, trust, names, ai_file);
+    // The PostScript reader can fall back to the page or preview when the editing data fails.
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+    let mut r = read?;
+    r.document.limit_depth_noting(&mut r.warnings);
     r.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut r.document));
-    let (carried, missing) = missing_fonts(&r.document);
-    for (note, families) in [(CARRIED_FONTS_NOTE, carried), (MISSING_FONTS_NOTE, missing)] {
-        if !families.is_empty() {
-            r.warnings.push(format!("{note}: {}", families.join(", ")));
-        }
-    }
+    // The fonts of the document's type, whether it came from the page or from an editing copy: none
+    // for type only measured or outlined.
+    r.warnings.extend(vectorcraft_text::FontDb::global().unavailable_fonts(&r.document).notes());
     Ok(r)
-}
-
-/// The families of the type in `d` (its layers and its symbols) that aren't available, each once
-/// in the order the type comes, at most [`MAX_MISSING_FONTS`] a list: the document's, whether its
-/// type came from the page or from an editing copy, and none for type only measured or outlined.
-/// The first list holds those of type drawn in fonts the file carries (bound to that type), the
-/// second those of type in the fallback font; a family both happen to is in both.
-fn missing_fonts(d: &Document) -> (Vec<String>, Vec<String>) {
-    let db = vectorcraft_text::FontDb::global();
-    let (mut carried, mut missing): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut add = |n: &Node| {
-        let NodeKind::Text(t) = &n.kind else { return };
-        // The families and styles this type is drawn in from fonts the file carries.
-        let bound: Vec<(&str, &str)> = t
-            .file_fonts_in_use()
-            .iter()
-            .filter(|font| t.file_fonts.as_ref().and_then(|fonts| fonts.face(&font.key)).is_some())
-            .map(|font| (font.family.as_str(), font.style.as_str()))
-            .collect();
-        for run in &t.runs {
-            let (family, style) = (run.style.font_family.as_str(), run.style.font_style.as_str());
-            if family.is_empty() {
-                continue;
-            }
-            let list = if bound.contains(&(family, style)) { &mut carried } else { &mut missing };
-            if list.len() < MAX_MISSING_FONTS && !list.iter().any(|f| f == family) && db.find_family(family).is_none() {
-                list.push(family.to_string());
-            }
-        }
-    };
-    d.walk(&mut add);
-    for s in &d.symbols {
-        s.art.walk(&mut add);
-    }
-    (carried, missing)
 }
 
 /// [`import_names`] before the type's fonts are checked (a `.ai` when `ai_file`, see [`import_ai`]).
@@ -384,6 +345,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     {
         return Ok(Imported { document, warnings, preview: false });
     }
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let [llx, lly, urx, ury] = dsc.bbox.unwrap_or(LETTER);
     let frame = Rect::new(0.0, 0.0, urx - llx, ury - lly);
     let mut doc = Document::new(frame.width(), frame.height());
@@ -400,7 +362,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), trust, dsc.illustrator, ai_file, names)),
+        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),
@@ -413,6 +375,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
         Some(Err(e)) => format!("{why}; its layers couldn't be read either ({e})"),
         None => why,
     };
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     if let Some(p) = preview::preview(bytes, ps, frame) {
         let warnings = vec![format!("this file's PostScript couldn't be read ({why}): {}", p.what)];
         return Ok(Imported { document: p.document, warnings, preview: true });
@@ -443,10 +406,19 @@ fn finish(mut out: Out) -> Imported {
     let kept = std::mem::take(&mut out.file_glyphs).keep(&mut out.doc.images);
     file_fonts::keep_file_fonts(&mut children, &kept, &out.doc.images);
     let mut layer = Node::layer(out.doc.alloc_id(), "Layer 1", LayerColor::Preset(0));
+    layer.extras_mut().auto_layer_name = Some(1);
     if let Some(c) = layer.children_mut() {
         *c = children;
     }
     finish_with(out, vec![Arc::new(layer)])
+}
+
+pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
+pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
+
+/// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
+pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
+    warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when

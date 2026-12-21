@@ -40,9 +40,10 @@ use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
-use crate::bbox::{Handle, move_delta, rotate_for_drag, scale_for_drag};
+use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
-use crate::guides::{DrawSnap, Leave, PointSnap, TangentLine, square};
+use crate::guides::ticks::{TickSnap, rotation_ticks};
+use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
 use crate::select::{MoveSnap, handle_cursor, handle_within, hit_center, is_area_type, matrix_json, rotate_zone, screen_offset, shown_box};
 use crate::sidewidget::{self, SideDrag};
@@ -107,7 +108,8 @@ pub struct ShapeTool {
     began: bool,
     pub sides: u32,
     pub points: u32,
-    /// The anchors an ellipse has (the Ellipse dialog opens on it); 4 is a live ellipse.
+    /// The anchors an ellipse has (the Ellipse dialog opens on it). 4 is a live ellipse; another
+    /// count is one while the `keepEllipseAnchorsLive` preference is on, which the engine reads.
     pub anchors: u32,
     pub corner_radius: f64,
     /// Star inner radius as a fraction of the outer radius.
@@ -124,6 +126,10 @@ pub struct ShapeTool {
     pub line_angle: f64,
     pub fill_line: bool,
     snap: DrawSnap,
+    /// The artwork's boxes at the press, before the new shape is previewed.
+    spacing_targets: Option<Box<ShownTargets>>,
+    /// The correction to the last pointer corner, kept while Space repositions the shape.
+    spacing_offset: Vec2,
     /// Snap to Tangent for a line from one curve to another: both ends on a common tangent.
     tangent_line: TangentLine,
     /// The options a drag's keys and Ctrl/Cmd change, as they were when the drag began: Escape
@@ -210,6 +216,8 @@ impl ShapeTool {
             inner: None,
             tangent_corner: None,
             snap: DrawSnap::default(),
+            spacing_targets: None,
+            spacing_offset: Vec2::ZERO,
             tangent_line: TangentLine::default(),
             line_length: 100.0,
             line_angle: 0.0,
@@ -403,8 +411,9 @@ impl ShapeTool {
             }
             (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
                 *last = Some((ev.pos, ev.mods.alt));
-                let (a, deg) = rotate_for_drag(*center, *start, ev.pos, ev.mods.shift);
+                let (a, deg) = rotate_for_drag_ticked(*center, *start, ev.pos, ev.mods.shift, TickSnap::rotation(cx));
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, *center, *start, ev.pos);
                 // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
                 let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
                 if ev.mods.alt {
@@ -421,7 +430,8 @@ impl ShapeTool {
                 let (a, guides) = snap.snap_scale(cx, bx, *handle, a, m.shift, m.alt);
                 self.guides = guides;
                 let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(nr);
+                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(w, h)));
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };
@@ -600,7 +610,7 @@ impl ShapeTool {
                 }
             }
             "lineSegment" => {
-                let (a, b) = if m.alt { (start - (p - start), p) } else { (start, p) };
+                let (a, b) = line_endpoints(start, p, m.alt);
                 let mut v = json!({ "x1": a.x, "y1": a.y, "x2": b.x, "y2": b.y });
                 if self.fill_line {
                     v["fill"] = json!(true);
@@ -621,6 +631,10 @@ impl ShapeTool {
     }
 }
 
+fn line_endpoints(start: Point, end: Point, from_center: bool) -> (Point, Point) {
+    (if from_center { start - (end - start) } else { start }, end)
+}
+
 /// Does the shape command `cmd` with `params` draw something: a box with a width and a height, a
 /// polygon or star with a radius, a line with a length?
 fn draws_something(cmd: &str, params: &Value) -> bool {
@@ -639,11 +653,19 @@ fn draws_something(cmd: &str, params: &Value) -> bool {
 /// axes (`None` for the page's own: 0° or a whole turn, where the box is on the page exactly).
 /// The drawn shape and its size label both come from it.
 pub(crate) fn turned_box(start: Point, p: Point, m: Mods, base: f64) -> (Rect, Option<Affine>) {
+    let ((a, b), axes) = turned_ends(start, p, m, base);
+    (Rect::from_points(a, b), axes)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws ([`drag_ends`]), in the page axes
+/// turned by Constrain Angle `base`, and the axes (`None` for the page's own). [`turned_box`] is
+/// the box with these ends as its corners.
+pub(crate) fn turned_ends(start: Point, p: Point, m: Mods, base: f64) -> ((Point, Point), Option<Affine>) {
     match craft_geom::constrain_axes(base) {
-        None => (drag_rect(start, p, m), None),
+        None => (drag_ends(start, p, m), None),
         Some(axes) => {
             let back = axes.inverse();
-            (drag_rect(back * start, back * p, m), Some(axes))
+            (drag_ends(back * start, back * p, m), Some(axes))
         }
     }
 }
@@ -674,8 +696,16 @@ pub(crate) fn space_moves(start: &mut Point, last: &mut Point, ev: &PointerEvent
 /// The rectangle a drag from `start` to `p` draws: Shift makes it a square, Alt draws it from its
 /// centre.
 pub(crate) fn drag_rect(start: Point, p: Point, m: Mods) -> Rect {
+    let (a, b) = drag_ends(start, p, m);
+    Rect::from_points(a, b)
+}
+
+/// The ends of the diagonal a drag from `start` to `p` draws, in the drag's direction: the second
+/// end is the pointer (on the square's corner on the pointer's side with Shift), and the first is
+/// `start`, or with Alt the point opposite the second across `start`.
+pub(crate) fn drag_ends(start: Point, p: Point, m: Mods) -> (Point, Point) {
     let d = if m.shift { square(p - start) } else { p - start };
-    if m.alt { Rect::from_points(start - d, start + d) } else { Rect::from_points(start, start + d) }
+    (if m.alt { start - d } else { start }, start + d)
 }
 
 impl Tool for ShapeTool {
@@ -717,6 +747,8 @@ impl Tool for ShapeTool {
                 vec![]
             }
             PointerKind::Down => {
+                self.spacing_targets = None;
+                self.spacing_offset = Vec2::ZERO;
                 if !self.placing_point(ev.mods) {
                     if self.press_widget(cx, ev) {
                         self.snap.clear();
@@ -734,6 +766,9 @@ impl Tool for ShapeTool {
                     // or crossing off that curve keeps the line's start there.
                     let held = self.snap.snapped_to_point(cx, ev.pos, p).then_some(p);
                     self.tangent_line.press(cx, ev.pos, held);
+                }
+                if matches!(self.id, "rectangle" | "ellipse") && cx.smart_guides && cx.spacing_guides && cx.drawing_spacing_guides {
+                    self.spacing_targets = Some(Box::new(ShownTargets::new(Targets::for_drawing_spacing(cx))));
                 }
                 self.start = Some(p);
                 self.last = ev.pos;
@@ -800,7 +835,19 @@ impl Tool for ShapeTool {
                     self.tangent_line.drop_line();
                     None
                 };
-                let (a, b) = tangent.unwrap_or((s, ev.pos));
+                if !ev.mods.space {
+                    self.spacing_offset = if !ev.mods.shift
+                        && !ev.mods.alt
+                        && !perspective_plane_shown(cx)
+                        && craft_geom::constrain_axes(cx.constrain_angle).is_none()
+                        && let Some(targets) = &self.spacing_targets
+                    {
+                        self.snap.space_corner(cx, targets.of(cx), s, ev.pos) - ev.pos
+                    } else {
+                        Vec2::ZERO
+                    };
+                }
+                let (a, b) = tangent.unwrap_or((s, ev.pos + self.spacing_offset));
                 let (c, v) = self.command_at(a, b, ev.mods, cx.constrain_angle);
                 self.leave_copy(cx, raw, ev.backquote, &c, &v);
                 out.push(self.preview(c, v));
@@ -808,6 +855,8 @@ impl Tool for ShapeTool {
             }
             PointerKind::Up => {
                 let Some(s) = self.start.take() else { return vec![] };
+                self.spacing_targets = None;
+                self.spacing_offset = Vec2::ZERO;
                 self.snap.clear();
                 self.tangent_line.clear();
                 self.inner = None;
@@ -869,6 +918,10 @@ impl Tool for ShapeTool {
                 _ => vec![],
             };
         }
+        if key == ToolKey::Escape {
+            self.spacing_targets = None;
+            self.spacing_offset = Vec2::ZERO;
+        }
         // Escape drops the points Shift-clicks placed for a circle; the document stays as it is. A
         // press that has not begun a drag is dropped too, so its release places no point.
         if key == ToolKey::Escape && !self.began && !self.through.is_empty() {
@@ -917,8 +970,8 @@ impl Tool for ShapeTool {
             _ => false,
         };
         if changed {
-            // A count-only key keeps the corner a tangent-snapped circle already showed.
-            let p = self.tangent_corner.map_or(self.last, |d| s + d);
+            // A count-only key keeps the snapped corner the preview already showed.
+            let p = self.tangent_corner.map_or(self.last + self.spacing_offset, |d| s + d);
             let (c, v) = self.command_at(s, p, self.mods, cx.constrain_angle);
             vec![self.preview(c, v)]
         } else if key == ToolKey::Escape {
@@ -1001,6 +1054,40 @@ impl Tool for ShapeTool {
         // A line on a common tangent shows that snap's guides, and its length and angle.
         let tangent = self.tangent_line.line().filter(|_| self.start.is_some());
         let mut o = if tangent.is_some() { self.tangent_line.guides(cx) } else { self.snap.guides().to_vec() };
+        if let Some(start) = self.start.filter(|_| self.began && self.mods.shift)
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            match self.id {
+                "polygon" | "star" => {
+                    // Shift fixes the orientation independently of the snapped radius.
+                    let axes = craft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
+                    let radius = start.distance(self.last).max(0.01);
+                    let vertex = start + (axes * Point::new(0.0, -radius)).to_vec2();
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
+                }
+                "rectangle" | "roundedRectangle" | "ellipse" => {
+                    // Shift squares the box in the drawing axes, potentially moving its corner
+                    // off the gridline reached by the cursor.
+                    let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
+                    let axes = axes.unwrap_or(Affine::IDENTITY);
+                    let inverse = axes.inverse();
+                    let d = inverse * self.last - inverse * start;
+                    let corner = axes * Point::new(if d.x < 0.0 { r.x0 } else { r.x1 }, if d.y < 0.0 { r.y0 } else { r.y1 });
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [corner]));
+                }
+                _ => {}
+            }
+        }
+        if self.id == "lineSegment"
+            && self.began
+            && tangent.is_none()
+            && let Some(start) = self.start
+        {
+            let (a, b) = line_endpoints(start, self.last, self.mods.alt);
+            o.extend(self.snap.parallel_edge(cx, a, b).into_iter().flatten());
+        }
         o.extend(self.guides.iter().cloned());
         // The points Shift-clicks placed, and after two of them the circle through them and the
         // pointer, dashed (solid when it is too long on screen, as the Circle tool draws it).
@@ -1019,7 +1106,7 @@ impl Tool for ShapeTool {
         if let Some(s) = self.start.filter(|_| self.began && cx.measurement_labels) {
             let p = self.last + Vec2::new(cx.tol(12.0), cx.tol(12.0));
             let text = if self.id == "lineSegment" {
-                let (a, b) = tangent.unwrap_or((s, self.last));
+                let (a, b) = tangent.unwrap_or_else(|| line_endpoints(s, self.last, self.mods.alt));
                 cx.segment_measure_label(a, b)
             } else {
                 // A box's size as drawn (from its centre with Alt, square with Shift).
@@ -1035,8 +1122,8 @@ impl Tool for ShapeTool {
                         let (w, h) = match self.id {
                             "polygon" => ((self.last - s).x.abs(), (self.last - s).y.abs()),
                             _ => {
-                                // The corner Snap to Tangent moved a circle's to, as the preview draws it.
-                                let corner = self.tangent_corner.map_or(self.last, |d| s + d);
+                                // Measure the same snapped corner the preview uses.
+                                let corner = self.tangent_corner.map_or(self.last + self.spacing_offset, |d| s + d);
                                 let (r, _) = turned_box(s, corner, self.mods, cx.constrain_angle);
                                 (r.width(), r.height())
                             }

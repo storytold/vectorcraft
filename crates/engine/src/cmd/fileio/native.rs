@@ -27,13 +27,13 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "version",
         ty: "integer",
         default: "5",
-        description: "the format version to write: 5 (current), or 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there)",
+        description: "the format version to write: 6 (the newest, which only a document with an infinite canvas needs), or 5, 4, 3, 2 or 1 for older VectorCraft versions (1 and 2 are never compressed; newer features they don't know are lost there; a document with an infinite canvas can't be written below 6). Default: 6 for a document with an infinite canvas, else 5",
     },
     FormatOption {
         name: "preview",
         ty: "boolean",
-        default: "false",
-        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers",
+        default: "true",
+        description: "embed a PNG preview of the first artboard (at most 1024 pixels on its longer side) for file browsers; false leaves it out (a smaller file)",
     },
     FormatOption {
         name: "precision",
@@ -148,7 +148,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
 struct NativeOptions {
     compress: Option<bool>,
     version: Option<u32>,
-    preview: bool,
+    preview: Option<bool>,
     precision: Option<Value>,
     include_linked: bool,
     embed_profiles: Option<bool>,
@@ -168,7 +168,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     // Pretty or compact is decided by [`encode_to`] on the document it writes.
     let mut so = SaveOptions {
         compress: o.compress.unwrap_or(false),
-        version: o.version.unwrap_or(vectorcraft_format::VERSION),
+        version: o.version.unwrap_or_else(|| vectorcraft_format::version_for(doc)),
         include_linked: o.include_linked,
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
         ..SaveOptions::default()
@@ -179,7 +179,7 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
     so.check().map_err(|e| bad(cmd, e.to_string()))?;
     let pdf = o.pdf_compatible.unwrap_or(true);
     so.pdf_compatible = Some(pdf);
-    Ok((so, Extras { preview: o.preview, pdf }))
+    Ok((so, Extras { preview: o.preview.unwrap_or(true), pdf }))
 }
 
 /// The `precision` option `v`: a whole number of decimal places, 0 to
@@ -213,6 +213,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
     } else {
         std::borrow::Cow::Borrowed(doc)
     };
+    let _reads = full.use_prepared_placed_reads();
     // With a precision, the preview and PDF show the rounded art the file holds.
     let drawn = match so.precision {
         Some(decimals) if extras.preview || extras.pdf => Cow::Owned(rounded(&full, so.version, decimals)),

@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn find_in_folder_puts_the_missing_fonts_dialog_in_find_fonts_place() {
-        let dir = std::fs::canonicalize(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
+        let dir = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
         let mut app = new_app();
         app.session.search_rules = Some(vectorcraft_engine::cmd::findfiles::Rules { user_content: vec![dir.clone()], ..Default::default() });
         app.session.search_threads = Some(1);

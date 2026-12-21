@@ -554,9 +554,9 @@ fn slot_memory(slot_tool: &BTreeMap<String, String>) -> LastUsed<String> {
     memory
 }
 
-/// A slot's id: the index of its first tool among all tools.
+/// A slot's id: the toolbar's key for a slot led by `first` ([`crate::toolbar::saved_slot_id`]).
 fn slot_of(first: &str) -> Option<SlotId> {
-    vectorcraft_tools::catalog::all_tools().position(|t| t.id == first).and_then(|i| SlotId::try_from(i).ok())
+    crate::toolbar::saved_slot_id(first).filter(|id| *id != SlotId::MAX)
 }
 
 /// The canvas beside a dock of `columns` (from the window edge inwards) at the end edge.

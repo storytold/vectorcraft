@@ -732,6 +732,141 @@ proptest! {
         let bytes = affinity_sample_file(&stream, embedded.as_deref());
         survive(s.name, || vectorcraft_engine::cmd::fileio::load("x.af", &bytes).ok().map(|l| l.doc))?;
     }
+    #[test]
+    fn freehand_garbage_never_panics(tail in prop::collection::vec(any::<u8>(), 0..2048)) {
+        let mut bytes = b"AGD4".to_vec();
+        bytes.extend(tail);
+        prop_assert_ne!(freehand_artboards("FreeHand garbage", &bytes)?, Some(0));
+    }
+
+    #[test]
+    fn freehand_mutated_files_render_and_export(
+        edits in prop::collection::vec((0usize..4000, any::<u8>()), 0..16),
+        cut in 0usize..4000,
+    ) {
+        let mut bytes = vectorcraft_freehand::synth::demo();
+        let n = bytes.len().max(1);
+        for (at, b) in edits {
+            if let Some(slot) = bytes.get_mut(at % n) {
+                *slot = b;
+            }
+        }
+        let keep = cut.max(8).min(bytes.len());
+        bytes.truncate(keep);
+        prop_assert_ne!(freehand_artboards("FreeHand mutated", &bytes)?, Some(0));
+    }
+
+    // Shallow shared records through the importer: group A_k names List[A_{k-1}, A_{k-1}].
+    // Depth stays under 8 so the default work budget is not asked to build millions of items.
+    #[test]
+    fn freehand_shared_records_render_and_export(levels in 1u32..8) {
+        let bytes = vectorcraft_freehand::synth::shared_groups(levels);
+        prop_assert_eq!(freehand_artboards("FreeHand shared records", &bytes)?, Some(1));
+    }
+
+    // A few modest paths, and a short compound-path child list, through the importer.
+    // The counts stay under the default geometry and work budgets.
+    #[test]
+    fn freehand_many_paths_render_and_export(paths in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::many_paths(paths, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand many paths", &bytes)?, Some(1));
+    }
+
+    #[test]
+    fn freehand_compound_children_render_and_export(children in 1u32..6, nodes in 2u32..6) {
+        let bytes = vectorcraft_freehand::synth::compound_children(children, nodes);
+        prop_assert_eq!(freehand_artboards("FreeHand compound children", &bytes)?, Some(1));
+    }
+}
+
+/// Run the same import, render and export checks for every input. Damaged files
+/// may be refused, but each intact fixture must actually open its one page.
+fn freehand_artboards(what: &str, bytes: &[u8]) -> Result<Option<usize>, TestCaseError> {
+    let mut count = None;
+    survive(what, || {
+        let loaded = vectorcraft_engine::cmd::fileio::load("x.fh9", bytes).ok()?;
+        count = Some(loaded.doc.artboards.len());
+        Some(loaded.doc)
+    })?;
+    Ok(count)
+}
+
+#[test]
+fn deeply_nested_freehand_groups_and_cycles_are_read_within_the_cap() {
+    let deep = vectorcraft_freehand::synth::nested_groups(10_000);
+    let cycle = vectorcraft_freehand::synth::cyclic_groups();
+    let symbol = vectorcraft_freehand::synth::cyclic_symbol();
+    on_a_small_stack(move || {
+        let (doc, warnings) = open_deep("deep.fh9", &deep).expect("10_000 groups open or the reader refuses them before they overflow");
+        assert!(merged(&warnings) || warnings.iter().any(|w| w.contains("deeply nested")), "{warnings:?}");
+        assert!(!doc.too_deep(None));
+        open_deep("cycle.fh9", &cycle).expect("a group cycle opens");
+        open_deep("symbol.fh9", &symbol).expect("a symbol cycle opens");
+    });
+}
+
+/// Group `A_k` names `List[A_{k-1}, A_{k-1}]` for k = 1..=63, with one path at the bottom.
+/// About 130 records, and about 2^63 visits if sharing is walked again. The reader's work
+/// budget is tightened here (the importer's default `max_items` is 2_000_000) so the test
+/// stops quickly, without a panic, and the built tree stays inside that budget.
+#[test]
+fn shared_freehand_records_sixty_three_deep_stay_inside_the_work_budget() {
+    let bytes = vectorcraft_freehand::synth::shared_groups(63);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let read = vectorcraft_freehand::read(&bytes, limits);
+    let err = read.expect_err("refuse a drawing that cannot be fully built within the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+}
+
+/// Thousands of modest paths. Each one is a few cubics; together they pass the object budget
+/// and miss the geometry budget. The read must fail quickly, before that geometry is built.
+#[test]
+fn many_modest_freehand_paths_stop_at_the_geometry_budget() {
+    let bytes = vectorcraft_freehand::synth::many_paths(4_000, 8);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let limits = vectorcraft_freehand::Limits { max_geometry: 256, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, limits).expect_err("many paths over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::many_paths(4, 4), limits).expect("four paths fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= limits.max_geometry, "built {n} cubics, budget {}", limits.max_geometry);
+}
+
+/// One compound path whose child list repeats a single path. The children have to spend the
+/// object budget and the geometry budget. Either cap, tightened, fails the read quickly.
+#[test]
+fn compound_freehand_children_stop_at_the_work_and_geometry_budgets() {
+    // One child list fits in the object cap. Two copies of the compound walk it again and do not.
+    let bytes = vectorcraft_freehand::synth::repeated_compound(3_000, 8, 2);
+    assert!(vectorcraft_freehand::is_freehand(&bytes));
+    let work = vectorcraft_freehand::Limits { max_items: 4_096, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&bytes, work).expect_err("compound children over the work budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more objects than can be read");
+
+    let geometry = vectorcraft_freehand::Limits { max_geometry: 40, ..vectorcraft_freehand::Limits::default() };
+    let err = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(4_000, 8), geometry)
+        .expect_err("compound children over the geometry budget");
+    assert_eq!(err.to_string(), "the FreeHand file claims more path geometry than can be read");
+    let kept = vectorcraft_freehand::read(&vectorcraft_freehand::synth::compound_children(3, 4), geometry).expect("three children fit");
+    let n: usize = kept.layers.iter().map(|layer| freehand_cubics(&layer.items)).sum();
+    assert!(n <= geometry.max_geometry, "built {n} cubics, budget {}", geometry.max_geometry);
+}
+
+fn freehand_cubics(items: &[vectorcraft_freehand::Item]) -> usize {
+    items
+        .iter()
+        .map(|item| match item {
+            vectorcraft_freehand::Item::Group(kids) => freehand_cubics(kids),
+            vectorcraft_freehand::Item::ClipGroup { clip, children } => freehand_path_cubics(clip) + freehand_cubics(children),
+            vectorcraft_freehand::Item::Path(path) | vectorcraft_freehand::Item::Compound(path) => freehand_path_cubics(path),
+            vectorcraft_freehand::Item::Text(_) => 0,
+        })
+        .sum()
+}
+
+fn freehand_path_cubics(path: &vectorcraft_freehand::Path) -> usize {
+    path.subpaths.iter().map(|sub| sub.cubics.len()).sum()
 }
 
 /// Import must not panic; whatever comes back must render and export without panicking either.
@@ -3665,8 +3800,9 @@ fn ccitt_images_eps() -> String {
         .to_string()
 }
 
-/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white, `.` left
-/// clear by the mask), without a warning.
+/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white), without a
+/// warning. The image comes in as it is; the image mask as a grayscale image of what it paints
+/// (black, the rest white) that its fill color colorizes (`colorized:`).
 #[test]
 fn the_ccitt_images_fixture_reads_both_images() {
     let r = vectorcraft_eps::import(ccitt_images_eps().as_bytes()).unwrap();
@@ -3698,10 +3834,11 @@ fn the_ccitt_images_fixture_reads_both_images() {
                 })
                 .unwrap()
                 .to_rgba8();
-            found.push(px.pixels().map(shade).collect::<String>());
+            let rows = px.pixels().map(shade).collect::<String>();
+            found.push(if n.extras().colorize.is_some() { format!("colorized:{rows}") } else { rows });
         }
     });
-    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "..BBBB....BBBB..BBBBBBBB"]);
+    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "colorized:wwBBBBwwwwBBBBwwBBBBBBBB"]);
 }
 
 /// An EPS with CMYK images that the PostScript interpreter reads: a CMYK JPEG through `DCTDecode`
@@ -4545,6 +4682,51 @@ proptest! {
     }
 }
 
+// ---------- PostScript Printer Descriptions ----------
+
+/// A PPD with quoted values over several lines, translations, comments and an imageable area.
+const PPD_SAMPLE: &str = "*PPD-Adobe: \"4.3\"\n*% A comment\n*NickName: \"Fuzz Setter\"\n*LanguageLevel: \"2\"\n*DefaultResolution: 600x1200dpi\n\
+    *OpenUI *PageSize/Media Size: PickOne\n*DefaultPageSize: Letter\n*PageSize Letter/US Letter: \"<</PageSize[612 792]>>\nsetpagedevice\"\n*End\n\
+    *PageSize A4/A4: \"<</PageSize [595 842]>>setpagedevice\"\n*CloseUI: *PageSize\n*ImageableArea Letter/US Letter: \"18 36 570 720\"\n\
+    *ImageableArea A4: \"12 12 583 830\"\n*PaperDimension Letter/US Letter: \"612 792\"\n";
+
+/// Read the PPD `bytes`; when it reads, lay out and print a job on each of its page sizes.
+fn ppd(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
+    let read = catch_quiet(|| vectorcraft_eps::parse_ppd(bytes).ok()).map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))?;
+    let Some(read) = read else { return Ok(()) };
+    let dir = vectorcraft_testkit::TempDir::new("fuzz-ppd");
+    let path = dir.join("fixture.ppd");
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let mut s = rich_session();
+    let _ = no_panic(s.execute("print.ppd", &json!({"path": path})));
+    for size in read.page_sizes.iter().take(4) {
+        let settings = json!({"ppd": {"path": path, "pageSize": size.name}, "scaling": "fit"});
+        let _ = no_panic(s.execute("print.preview", &json!({"settings": settings})));
+        let _ = no_panic(s.execute("file.print", &json!({"format": "postscript", "dataFormat": "binary", "settings": settings})));
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn ppd_garbage_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..600), head in prop::sample::select(vec!["", "*PPD-Adobe: \"4.3\"\n", "*PPD-Adobe: \"4.3\"\n*PageSize X/Y: \""])) {
+        let mut data = head.as_bytes().to_vec();
+        data.extend(bytes);
+        ppd("ppd garbage", &data)?;
+    }
+
+    #[test]
+    fn mutated_ppds_never_panic(
+        cut in 0usize..2_000,
+        edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec!['"', '*', '%', ':', '/', '\n', '\r', ' ', '[', ']', '-', '0', '9', '.', 'e', 'x'])), 0..12),
+    ) {
+        ppd("mutated ppd", mutate_text(PPD_SAMPLE, cut, &edits).as_bytes())?;
+    }
+}
+
 // ---------- perspective grid presets files ----------
 
 /// Import perspective grid presets from `data`, then apply each one and draw on its grid.
@@ -4686,12 +4868,7 @@ fn meshes_text() -> &'static str {
             let pts = grid_points(r, rows, cols);
             let handles = smooth_handles(rows, cols, &pts);
             let width = cols as usize + 1;
-            let points = pts
-                .iter()
-                .zip(handles)
-                .enumerate()
-                .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width), opacity: 1.0, handles: h })
-                .collect();
+            let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width), 1.0, h)).collect();
             GradientMesh { rows, cols, points }
         };
         let mut doc = Document::new(300.0, 200.0);
@@ -4730,7 +4907,7 @@ fn the_written_meshes_fuzz_data_opens_as_meshes() {
         assert!(text.replace("\r\n", "\n").contains(mark), "{mark}");
     }
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(text)].concat();
-    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0);
+    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).unwrap();
     assert!(layered, "{warnings:?}");
     let art = d.layers[0].children().unwrap();
     let kinds: Vec<&str> = art
@@ -4798,7 +4975,7 @@ fn editing_eps(editing: &str) -> Vec<u8> {
 #[test]
 fn the_editing_fixture_reads_its_palette() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing_text())].concat();
-    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
     assert!(layers, "{warnings:?}");
     let swatches: Vec<&str> = doc.swatches.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(swatches, ["[None]", "Black", "Unused ink", "Black global", "Dots"]);
@@ -4813,7 +4990,7 @@ fn the_editing_fixture_reads_its_palette() {
 #[test]
 fn the_editing_fixture_reads_its_cmyk_image_with_its_mask() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing_text())].concat();
-    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
     let mut found = vec![];
     doc.visit_images(|n, im| found.push((doc.images[&im.key].cmyk().map(|i| i.data), n.extras().mask.is_some())));
     assert!(layers && found.contains(&(Some(vec![255, 0, 0, 0, 0, 0, 0, 255]), true)), "{found:?} {warnings:?}");
@@ -4824,7 +5001,7 @@ fn the_editing_fixture_reads_its_cmyk_image_with_its_mask() {
 #[test]
 fn the_editing_fixture_reads_its_image_mask_colorized() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing_text())].concat();
-    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, layers) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
     let mut found = vec![];
     doc.visit_images(|n, im| {
         if let Some(vectorcraft_color::Paint::Solid { swatch, .. }) = n.extras().colorize.as_deref() {
@@ -5255,7 +5432,7 @@ proptest! {
         let bytes = editing_eps(&editing);
         survive("EPS text frames with hostile area options", || vectorcraft_engine::cmd::fileio::load("x.eps", &bytes).ok().map(|l| l.doc))?;
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing)].concat();
-        survive(".ai text frames with hostile area options", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive(".ai text frames with hostile area options", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// The same text document with hostile paragraph attributes: an alignment, auto leading,
@@ -5267,7 +5444,7 @@ proptest! {
         let bytes = editing_eps(&editing);
         survive("EPS text frames with hostile paragraph attributes", || vectorcraft_engine::cmd::fileio::load("x.eps", &bytes).ok().map(|l| l.doc))?;
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing)].concat();
-        survive(".ai text frames with hostile paragraph attributes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive(".ai text frames with hostile paragraph attributes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// The type on a path of the same text document with hostile Type on a Path Options, opened as
@@ -5279,7 +5456,7 @@ proptest! {
         let bytes = editing_eps(&editing);
         survive("EPS text frames with hostile path options", || vectorcraft_engine::cmd::fileio::load("x.eps", &bytes).ok().map(|l| l.doc))?;
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&editing)].concat();
-        survive(".ai text frames with hostile path options", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive(".ai text frames with hostile path options", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// The same for vertical type and Tate-chu-yoko runs: orientations and baseline directions of
@@ -5353,7 +5530,7 @@ proptest! {
         );
         let data = mutate_text(&ai::editing_data(100.0, 100.0, &ai::layer("L", &art)), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai envelope", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai envelope", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose warped type is damaged or hostile: any warp style and settings, on the object or
@@ -5387,7 +5564,7 @@ proptest! {
         );
         let data = mutate_text(&text_editing_of(&vertical_document_text(), &(styles + &object.repeat(objects))), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai warped type", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai warped type", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose editing data is damaged or hostile.
@@ -5401,7 +5578,7 @@ proptest! {
                 *x = b;
             }
         }
-        survive("mutated .ai editing data", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("mutated .ai editing data", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose gradient meshes, as the writer writes them, are damaged: the record's type,
@@ -5411,8 +5588,8 @@ proptest! {
     fn ai_written_meshes_never_panic(cut in 0usize..MESHES_FUZZ_CHARS, edits in prop::collection::vec((0usize..MESHES_FUZZ_CHARS, prop::sample::select(vec!['0', '1', '2', '9', '-', '.', 'e', ' ', '\n', '[', ']', '(', ')', '/', '%', '_', 'X', '!', '#', 'N', 'P', 'E'])), 0..12)) {
         let text = mutate_text(meshes_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai meshes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, false, 1.0).0))?;
-        survive("mutated .ai meshes, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai meshes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("mutated .ai meshes, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 
     /// The active artboard that a restored `.ai` opens on, read from damaged or hostile editing data.
@@ -5548,7 +5725,7 @@ proptest! {
         );
         let data = mutate_text(&ai::editing_data(100.0, 100.0, &format!("{gradient}{}", ai::layer("L", &art))), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai line widths", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai line widths", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose legacy type is set in a CJK composite font (a predefined CMap the reader
@@ -5568,7 +5745,7 @@ proptest! {
         let art = format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n/_Test-W3-{cmap} 9 Tf\n{tx}(\\r) TX\nTO\n");
         let data = ai::editing_data(100.0, 100.0, &ai::layer("L", &art));
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("legacy type in CJK fonts", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("legacy type in CJK fonts", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose pattern definition (a marked tile box, a gradient placed by `Bg`'s matrix) and
@@ -5586,7 +5763,7 @@ proptest! {
         let art = format!("(P) 0 0 1 1 0 0 0 0 0 [0.5 0.2 -0.2 0.5 3 -4] p\n{}f\n", ai::rect(20.0, 20.0, 80.0, 80.0));
         let data = mutate_text(&ai::editing_data(100.0, 100.0, &format!("{gradient}{pattern}{}", ai::layer("L", &art))), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai patterns", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai patterns", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose gradients and patterns have names with newlines (blank before one, several,
@@ -5614,7 +5791,7 @@ proptest! {
         setup.push_str(&format!("%AI5_BeginPalette\n0 0 Pb\n{cells}PB\n%AI5_EndPalette\n"));
         let data = mutate_text(&ai::editing_data(100.0, 100.0, &format!("{setup}{}", ai::layer("L", &art))), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai global names", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai global names", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose images (binary samples with an alpha channel, the operators that end a raster,
@@ -5651,7 +5828,7 @@ proptest! {
         }
         data.truncate(cut.min(data.len()));
         let private = [b"%AI24_ZStandard_Data".as_slice(), &ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest)].concat();
-        survive("hostile .ai images and placed files", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai images and placed files", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose placed EPS files have their bytes included between `%%BeginDocument:` and
@@ -5730,7 +5907,7 @@ proptest! {
         let text = mutate_text(&written, cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
         survive("hostile .ai type", || vectorcraft_eps::ai_alone(&private).ok().map(|r| r.0))?;
-        survive("hostile .ai type beside a page", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai type beside a page", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose variable library is damaged or hostile: the library is counted for the warning
@@ -5743,7 +5920,7 @@ proptest! {
         let data = ai::editing_data(100.0, 100.0, &format!("{library}{}", ai::layer("L", "0 g\n10 10 m\n20 20 L\nS\n")));
         let text = mutate_text(&data, cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai variable library", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("mutated .ai variable library", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose variable library holds values of every kind, values of the wrong type, elements
@@ -5788,7 +5965,7 @@ proptest! {
         let data = ai::editing_data(100.0, 100.0, &format!("{}{art}", ai::variable_library_data(&library)));
         let text = mutate_text(&data, cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("hostile .ai variable library values", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("hostile .ai variable library values", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose variable library binds objects by XML ids that repeat, name nothing, are empty
@@ -5820,7 +5997,7 @@ proptest! {
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
         let mut bound = true;
         survive("hostile .ai variable bindings", || {
-            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).0;
+            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
             bound = d.variables.bindings.keys().all(|id| d.node(*id).is_some());
             Some(d)
         })?;
@@ -5833,7 +6010,7 @@ proptest! {
         let text = mutate_text(&on_path_data(&ON_PATH_IDS, &ON_PATH_IDS, 4, "4", "0.5", "", ["0", "1", "2"], true, 0), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
         // Trusted, so that the layers read are built whatever the empty page shows.
-        survive("mutated .ai Objects on Path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai Objects on Path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 
     /// Style lists (`%AI9_BeginArtStyleList`) of any entries, repeated, empty, malformed or not
@@ -5872,12 +6049,12 @@ proptest! {
             })
             .collect();
         let data = ai::editing_data(200.0, 100.0, &format!("{header}%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{art}LB\n%AI5_EndLayer--\n"));
-        survive("style lists and links", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("style lists and links", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("style lists and links in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
         // A graphic style library: the styles and their list, no layers.
         let library = ai::editing_data(200.0, 100.0, &header);
-        survive("style library", || Some(vectorcraft_eps::layered_ai(library.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, unit).0))?;
+        survive("style library", || Some(vectorcraft_eps::layered_ai(library.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, unit).unwrap().0))?;
         let eps = ai::eps(library.as_bytes(), ai::page_ps());
         survive("style library in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -5913,15 +6090,29 @@ proptest! {
             ops.iter().map(|(op, _)| op.as_str()).collect::<Vec<_>>().join("\n")
         );
         let library = ai::editing_data(200.0, 100.0, &header);
-        survive("one-paint style library", || Some(vectorcraft_eps::layered_ai(library.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("one-paint style library", || Some(vectorcraft_eps::layered_ai(library.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let file = ai::ai(library.as_bytes(), ai::page_pdf());
         // How many objects C's look reached, what applying it answered, and whether that look is
         // C's red 2 pt stroke with no fill.
         let (mut styled, mut applied, mut red_stroke) = (0, Value::Null, false);
+        let expects_pattern = ops.iter().any(|(op, paint)| *paint && (op.ends_with(" p") || op.ends_with(" P")));
+        let mut rejected_incomplete_pattern = false;
+        let mut load_error = None;
         survive("one-paint styles applied", || {
             let mut s = rich_session();
             let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "fuzz.ai"});
-            let library = no_panic(s.execute("graphicStyle.loadLibrary", &p)).ok()?["library"].clone();
+            let before = s.doc().ok()?.doc.clone();
+            let library = match no_panic(s.execute("graphicStyle.loadLibrary", &p)) {
+                Ok(loaded) => loaded["library"].clone(),
+                Err(error) => {
+                    rejected_incomplete_pattern = expects_pattern
+                        && matches!(&error, vectorcraft_engine::EngineError::BadParams { cmd, msg }
+                            if cmd == "graphicStyle.loadLibrary" && msg.contains("`A`") && vectorcraft_eps::is_graphic_style_tile_loss(msg))
+                        && std::sync::Arc::ptr_eq(&before, &s.doc().ok()?.doc);
+                    load_error = Some(error);
+                    return None;
+                }
+            };
             no_panic(s.execute("select.all", &json!({}))).ok()?;
             // Every style is added and the first one, A when it reads, applied; then C is applied.
             let _ = no_panic(s.execute("graphicStyle.addFromLibrary", &json!({"library": library, "apply": true})));
@@ -5936,9 +6127,10 @@ proptest! {
             }
             Some(d)
         })?;
-        // Text that isn't a paint operator can leave a string or a comment open over the style list.
-        if ops.iter().all(|(_, paint)| *paint) {
-            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}");
+        // Unreadable patterns must be reported when loading a library. Other paint-only libraries
+        // must still apply C. Arbitrary text may leave a string or comment open over the style list.
+        if ops.iter().all(|(_, paint)| *paint) && !rejected_incomplete_pattern {
+            prop_assert!(applied["applied"].is_string() && red_stroke && styled > 0, "the stroke style wasn't applied: {applied}; load error: {load_error:?}");
         }
     }
 
@@ -5963,7 +6155,7 @@ proptest! {
         let cut_at = (0..=cut_at).rev().find(|i| data.is_char_boundary(*i)).unwrap_or(0);
         for data in [data.as_str(), &data[..cut_at]] {
             let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(data)].concat();
-            survive("hostile Objects on Path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+            survive("hostile Objects on Path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
         }
     }
 
@@ -5973,7 +6165,7 @@ proptest! {
     fn ai_art_brushed_paths_never_panic(cut in 0usize..1_600, edits in prop::collection::vec((0usize..1_600, prop::sample::select(vec!['0', '9', '-', '.', 'e', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', 'u', 'U', 'A', 'Z'])), 0..12)) {
         let text = mutate_text(&art_brushed_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai Art brushed path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("mutated .ai Art brushed path", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
     }
 
     /// [`styled_definitions_text`] (objects with an art style in a pattern's art and in a brush's
@@ -5983,7 +6175,7 @@ proptest! {
         let text = mutate_text(&styled_definitions_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
         survive("mutated .ai styled definitions", || {
-            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0;
+            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0;
             let _ = vectorcraft_brush::library(&d);
             Some(d)
         })?;
@@ -6030,7 +6222,7 @@ proptest! {
         let body = if layers { format!("{records}{}", ai::layer("L", "0 g\n10 10 m\n20 20 L\nS\n")) } else { records };
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&ai::editing_data(100.0, 100.0, &body))].concat();
         survive("hostile .ai brushes", || {
-            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).0;
+            let d = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, false, 1.0).unwrap().0;
             let _ = vectorcraft_brush::library(&d);
             Some(d)
         })?;
@@ -6042,16 +6234,16 @@ proptest! {
     fn ai_symbols_never_panic(cut in 0usize..2_000, edits in prop::collection::vec((0usize..2_000, prop::sample::select(vec!['0', '9', '-', '.', 'e', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', 'u', 'U', 'A', 'Z'])), 0..12)) {
         let text = mutate_text(&symbols_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai symbols", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
-        survive("mutated .ai symbols, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai symbols", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("mutated .ai symbols, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
         // The same symbols as files of versions 10 to 13 place them, by a `TransformMatrix`.
         let older = mutate_text(&older_symbols_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&older)].concat();
-        survive("mutated older .ai symbols", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("mutated older .ai symbols", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         // A symbol library: the same symbols and list, no layers.
         let library = mutate_text(&symbol_library_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&library)].concat();
-        survive("mutated .ai symbol library", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("mutated .ai symbol library", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = vectorcraft_testkit::ai::eps(library.as_bytes(), vectorcraft_testkit::ai::page_ps());
         survive("mutated symbol library in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -6063,8 +6255,8 @@ proptest! {
     fn ai_written_styles_never_panic(cut in 0usize..STYLES_FUZZ_CHARS, edits in prop::collection::vec((0usize..STYLES_FUZZ_CHARS, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', '_', 'u', 'U', 'X', 'W'])), 0..12)) {
         let text = mutate_text(styles_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai art styles", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
-        survive("mutated .ai art styles, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai art styles", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("mutated .ai art styles, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose brushes, as the writer writes them, are damaged: the brush art with its frame,
@@ -6074,8 +6266,8 @@ proptest! {
     fn ai_written_brushes_never_panic(cut in 0usize..BRUSHES_FUZZ_CHARS, edits in prop::collection::vec((0usize..BRUSHES_FUZZ_CHARS, prop::sample::select(vec!['0', '1', '9', '-', '.', ' ', '\n', '(', ')', '/', ':', ';', ',', '%', '_', 'u', 'U', 'n', 'X', 'W'])), 0..12)) {
         let text = mutate_text(brushes_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai brushes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
-        survive("mutated .ai brushes, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai brushes", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("mutated .ai brushes, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` whose blends, as the writer writes them, are damaged: the keys and spine on `%_`
@@ -6085,8 +6277,8 @@ proptest! {
     fn ai_written_blends_never_panic(cut in 0usize..BLENDS_FUZZ_CHARS, edits in prop::collection::vec((0usize..BLENDS_FUZZ_CHARS, prop::sample::select(vec!['0', '1', '2', '8', '9', 'A', 'F', '-', '.', ' ', '\n', '(', ')', '/', ',', ';', '%', '_', 'u', 'U', 'K', 'S', 'X', 'P'])), 0..12)) {
         let text = mutate_text(blends_text(), cut, &edits);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-        survive("mutated .ai blends", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, false, 1.0).0))?;
-        survive("mutated .ai blends, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai blends", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("mutated .ai blends, trusted", || Some(vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 }
 
@@ -6148,7 +6340,7 @@ fn the_written_blends_fuzz_data_opens_live() {
         assert!(text.replace("\r\n", "\n").contains(mark), "{mark}");
     }
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(text)].concat();
-    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0);
+    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(300.0, 200.0), vec![], false, true, 1.0).unwrap();
     assert!(layered, "{warnings:?}");
     let art = d.layers[0].children().unwrap();
     assert_eq!(art.iter().map(|n| matches!(n.kind, NodeKind::Blend { .. })).collect::<Vec<_>>(), [true, true], "{warnings:?}");
@@ -6236,7 +6428,7 @@ fn the_written_styles_fuzz_data_opens_live() {
         assert!(text.replace("\r\n", "\n").contains(mark), "{mark}");
     }
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(text)].concat();
-    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0);
+    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap();
     assert!(layered, "{warnings:?}");
     let art = d.layers[0].children().unwrap();
     assert_eq!(art.iter().map(|n| n.appearance.effects.len()).collect::<Vec<_>>(), [1, 1, 1, 1, 1]);
@@ -6258,7 +6450,7 @@ fn the_symbol_library_fuzz_data_opens_with_its_symbols() {
     let text = symbol_library_text();
     assert!(!text.contains("%AI5_BeginLayer"));
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
-    let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0);
+    let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap();
     assert!(!layered, "{warnings:?}");
     let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["S2", "S1"], "{warnings:?}");
@@ -6321,7 +6513,7 @@ fn the_written_brushes_fuzz_data_opens_live() {
         assert!(text.replace("\r\n", "\n").contains(mark), "{mark}");
     }
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(text)].concat();
-    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0);
+    let (d, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap();
     assert!(layered, "{warnings:?}");
     let names: Vec<String> = vectorcraft_brush::library(&d).into_iter().map(|b| b.name).collect();
     assert_eq!(names, ["Nib", "Spray", "Ribbon"]);
@@ -6368,7 +6560,7 @@ fn symbols_text() -> String {
 #[test]
 fn the_symbols_fuzz_data_opens_live() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&symbols_text())].concat();
-    let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap();
     assert!(layered, "{warnings:?}");
     let names: Vec<&str> = doc.symbols.iter().map(|s| s.name.as_str()).filter(|n| *n != "F").collect();
     assert_eq!(names, ["S2", "S1"]);
@@ -6407,7 +6599,7 @@ fn the_older_symbols_fuzz_data_opens_live() {
     }
     let open = |text: &str| {
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(text)].concat();
-        let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0);
+        let (doc, warnings, layered) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap();
         assert!(layered, "{warnings:?}");
         let (mut page, mut nested) = (vec![], vec![]);
         doc.layers.iter().for_each(|l| xfs(l, &mut page));
@@ -6474,10 +6666,12 @@ fn ai_symbol_limits_never_panic() {
     for body in cases {
         let data = ai::editing_data(200.0, 100.0, &body).replacen("%%EndComments", "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n%%EndComments", 1);
         let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat();
-        survive("hostile .ai symbols", || Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).0))
-            .unwrap();
+        survive("hostile .ai symbols", || {
+            Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0)
+        })
+        .unwrap();
         survive("hostile .ai symbols, trusted", || {
-            Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).0)
+            Some(vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0)
         })
         .unwrap();
     }
@@ -6489,7 +6683,7 @@ fn the_objects_on_path_fuzz_data_opens_live() {
     let text = on_path_data(&ON_PATH_IDS, &ON_PATH_IDS, 4, "4", "0.5", "", ["0", "1", "2"], true, 0);
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&text)].concat();
     // Trusted: the empty page it is read beside isn't compared with its art.
-    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap();
     let g = doc.layers.first().and_then(|l| l.children()).and_then(|c| c.first()).unwrap_or_else(|| panic!("{warnings:?}"));
     assert!(g.extras().objects_on_path.is_some(), "{g:?}");
 }
@@ -6519,7 +6713,7 @@ fn art_brushed_text() -> String {
 fn the_art_brushed_fuzz_data_opens_live() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&art_brushed_text())].concat();
     // Trusted: the empty page it is read beside isn't compared with its art.
-    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
     let n = doc.layers.first().and_then(|l| l.children()).and_then(|c| c.first()).unwrap_or_else(|| panic!("{warnings:?}"));
     assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("R"), "{warnings:?} {n:?}");
 }
@@ -6551,7 +6745,7 @@ fn styled_definitions_text() -> String {
 fn the_styled_definitions_fuzz_data_opens_live() {
     let private = [b"%AI24_ZStandard_Data".as_slice(), &zstd(&styled_definitions_text())].concat();
     // Trusted: the empty page it is read beside isn't compared with its art.
-    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0);
+    let (doc, warnings, _) = vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap();
     let live = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && n.appearance.effects.len() == 1;
     for name in ["P", "Q"] {
         let tile = doc.pattern(name).map(|p| p.art.clone()).unwrap_or_else(|| panic!("{name}: {warnings:?}"));
@@ -6677,7 +6871,7 @@ proptest! {
             tokens.truncate(cut);
         }
         let data = ai::editing_data(200.0, 100.0, &format!("%AI5_BeginLayer\n1 1 1 1 0 1 1 79 128 255 Lb\n(L0) Ln\n{}\nLB\n", tokens.join("\n")));
-        survive("multi-layer masks", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("multi-layer masks", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("multi-layer masks in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -7397,7 +7591,7 @@ proptest! {
             ai::rect(100.0, 20.0, 180.0, 60.0)
         );
         let data = ai::editing_data(200.0, 100.0, &format!("{styles}{}", ai::layer("L", &art)));
-        survive("Convert to Shape art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("Convert to Shape art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("Convert to Shape art style in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -7408,12 +7602,12 @@ proptest! {
     fn ai_hostile_editing_data_never_panics(tokens in prop::collection::vec(prop_oneof![8 => arb_ai_token(), 1 => arb_ai_wrap_entry()], 0..80)) {
         use vectorcraft_testkit::ai;
         let data = ai::editing_data(200.0, 100.0, &format!("%AI5_BeginLayer\n1 1 1 1 0 0 1 0 79 128 255 0 50 0 Lb\n(L) Ln\n{}\nLB\n", tokens.join(" ")));
-        survive("hostile editing data", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
-        survive("hostile editing data, type as outlines", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], true, false, 1.0).0))?;
-        survive("hostile editing data, trusted", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("hostile editing data", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
+        survive("hostile editing data, type as outlines", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], true, false, 1.0).unwrap().0))?;
+        survive("hostile editing data, trusted", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
         // A PDF part read from a user space of 10 points a unit: the layers are read in its units and scaled.
         survive("hostile editing data in units of 10 points", || {
-            Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(2000.0, 1000.0), vec![], false, false, 10.0).0)
+            Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(2000.0, 1000.0), vec![], false, false, 10.0).unwrap().0)
         })?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("hostile editing data in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
@@ -7483,7 +7677,7 @@ proptest! {
             }
             d
         };
-        survive("hostile Pathfinder style", || check(Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0)))?;
+        survive("hostile Pathfinder style", || check(Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0)))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("hostile Pathfinder style in an EPS", || check(vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc)))?;
         let file = ai::ai(data.as_bytes(), ai::page_pdf());
@@ -7538,7 +7732,7 @@ proptest! {
             ai::rect(100.0, 20.0, 180.0, 60.0)
         );
         let data = ai::editing_data(200.0, 100.0, &format!("{styles}{}", ai::layer("L", &art)));
-        survive("Path effect art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("Path effect art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("Path effect art style in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -7601,7 +7795,7 @@ proptest! {
             ai::rect(20.0, 50.0, 80.0, 90.0)
         );
         let data = ai::editing_data(200.0, 100.0, &format!("{styles}{}", ai::layer("L", &art)));
-        survive("distort art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("distort art style", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("distort art style in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -7634,9 +7828,9 @@ proptest! {
             .collect();
         let body = format!("{document}%AI5_BeginLayer\n{} Lb\n(L) Ln\n{}\nLB\n%AI5_EndLayer--\n", options.join(" "), paths.concat());
         let data = ai::editing_data(200.0, 100.0, &body).replacen("%%EndComments", "%AI3_TemplateBox: 100 50 100 50\n%%EndComments", 1);
-        survive("layer options and ruler guides", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("layer options and ruler guides", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         survive("layer options and ruler guides in units of 10 points", || {
-            Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(2000.0, 1000.0), vec![], false, false, 10.0).0)
+            Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(2000.0, 1000.0), vec![], false, false, 10.0).unwrap().0)
         })?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("layer options and ruler guides in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
@@ -7678,7 +7872,7 @@ proptest! {
         let comments: String = header.iter().map(|(c, ops)| format!("{c} {}\n", ops.join(" "))).collect();
         let body = format!("{document}{}", ai::layer("L", &format!("{}f\n", ai::rect(0.0, 0.0, 10.0, 10.0))));
         let data = ai::editing_data(200.0, 100.0, &body).replacen("%%EndComments", &format!("{comments}%%EndComments"), 1);
-        survive("document settings", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("document settings", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("document settings in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
         // The same comments in the EPS's own header.
@@ -7738,7 +7932,7 @@ proptest! {
         let hidden = ai::rect(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
         let art = format!("0 Ae\nu\n0 1 1 0 1 0 0 Xa\n{}f\nU\n%_{hidden}f\n1 (R) XW\n", ai::rect(0.0, 0.0, 10.0, 10.0));
         let data = ai::editing_data(200.0, 100.0, &format!("{styles}{}", ai::layer("L", &art)));
-        survive("filter-gallery settings", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("filter-gallery settings", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("filter-gallery settings in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }
@@ -8834,6 +9028,9 @@ fn a_graph_design_of_deep_art_and_of_a_symbol_holding_itself_is_drawn() {
         let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "s0".into(), xf: craft_geom::Affine::IDENTITY });
         let art = (0..MAX_DEPTH + 4).fold(instance, |inner, _| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]));
         doc.graph_designs.push(GraphDesign { name: "deep".into(), art: std::sync::Arc::new(art) });
+        // Nothing else in the file is nested past the cap, so the note is for the design.
+        let (_, warnings) = open_deep("design.vectorcraft", &vectorcraft_format::save_file(&doc)).expect("opens");
+        assert!(merged(&warnings), "{warnings:?}");
         art_by_name_survives("a graph design of deep art", doc);
     });
 }
@@ -9128,7 +9325,7 @@ fn large_ai_blends_import_in_bounded_time() {
     let work = |steps: usize, live: bool| {
         let private = ai_private(&blend_text(steps));
         let before = vectorcraft_eps::blend_work();
-        let (doc, notes, read) = vectorcraft_eps::layered_ai(&private, Document::new(4000.0, 200.0), vec![], false, true, 1.0);
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&private, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
         let after = vectorcraft_eps::blend_work();
         assert!(read, "{steps} steps: read from the layers ({notes:?})");
         let mut blends = 0;
@@ -9157,8 +9354,8 @@ proptest! {
         let private = ai_private(&text);
         // Far-out coordinates: the check's grid saturates instead of overflowing.
         let far = ai_private(&blend_text(steps).replace(" 40 m\n", " 1e300 m\n").replace(" 50 L\n", " -1e300 L\n"));
-        survive("a .ai blend far out", || Some(vectorcraft_eps::layered_ai(&far, Document::new(100.0, 100.0), vec![], false, true, 1.0).0))?;
-        survive("mutated .ai blend", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("a .ai blend far out", || Some(vectorcraft_eps::layered_ai(&far, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
+        survive("mutated .ai blend", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 
     /// A `.ai` blend whose record holds any spacing, distance bits (zero, negative, tiny, NaN,
@@ -9166,7 +9363,7 @@ proptest! {
     #[test]
     fn ai_blend_spacing_never_panics(steps in 1usize..6, kind in prop_oneof![0u32..4, any::<u32>()], distance in prop_oneof![any::<u32>(), prop::sample::select(vec![0u32, 0x8000_0000, 1, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7f7f_ffff, 0x41c8_0000])], count in prop_oneof![0u32..1_100, any::<u32>()]) {
         let private = ai_private(&blend_text_spaced(steps, [kind, distance, count]));
-        survive("a .ai blend's spacing", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("a .ai blend's spacing", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
     }
 }
 
@@ -9190,7 +9387,7 @@ proptest! {
     fn ai_graph_never_panics(cut in 0usize..700, edits in prop::collection::vec((0usize..700, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '[', ']', '/', '%', '_', 'G', 's', 'S', 't', 'T', 'u', 'U'])), 0..12), digits in prop::collection::vec((0usize..600, 0u8..10), 0..12)) {
         let text = mutate_text(&graph_text(), cut, &edits);
         let private = ai_private(&text);
-        survive("mutated .ai graph", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated .ai graph", || Some(vectorcraft_eps::layered_ai(&private, Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
         let src = graph_text();
         let records = src.find("u\n0 0 0 1 k").unwrap_or(0).max(1);
         let mut kept: Vec<char> = src.chars().collect();
@@ -9199,7 +9396,7 @@ proptest! {
                 *c = char::from(b'0' + d);
             }
         }
-        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&kept.into_iter().collect::<String>()), Document::new(4000.0, 200.0), vec![], false, true, 1.0);
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&kept.into_iter().collect::<String>()), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
         prop_assert!(read, "{:?}", notes);
         let mut paths = 0;
         doc.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
@@ -9229,9 +9426,9 @@ proptest! {
     #[test]
     fn ai_live_graph_never_panics(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '/', '%', '_', 'G', 'c', 'C', 'o', 's', 'S', 'u', 'U'])), 0..12), rows in prop_oneof![Just(2u64), 0u64..20_000, Just(u64::MAX)], cols in prop_oneof![Just(2u64), 0u64..400, Just(4_000_000_000u64)]) {
         let text = mutate_text(&live_graph_text("2", "2"), cut, &edits);
-        survive("mutated live .ai graph", || Some(vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).0))?;
+        survive("mutated live .ai graph", || Some(vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
         let sized = live_graph_text(&rows.to_string(), &cols.to_string());
-        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&sized), Document::new(4000.0, 200.0), vec![], false, true, 1.0);
+        let (doc, notes, read) = vectorcraft_eps::layered_ai(&ai_private(&sized), Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
         prop_assert!(read, "{:?}", notes);
         let mut paths = 0;
         doc.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
@@ -9281,7 +9478,7 @@ proptest! {
         let styles: String = styles.chars().take(cut).collect();
         let line = format!("0 Ae\nu\n{look}U\n%_0 50 m\n%_100 50 L\n%_N\n1 (Arrowed) XW\n");
         let data = ai::editing_data(200.0, 100.0, &format!("{symbol}{styles}{}", ai::layer("L", &line)));
-        survive("arrowhead strokes", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).0))?;
+        survive("arrowhead strokes", || Some(vectorcraft_eps::layered_ai(data.as_bytes(), Document::new(200.0, 100.0), vec![], false, false, 1.0).unwrap().0))?;
         let eps = ai::eps(data.as_bytes(), ai::page_ps());
         survive("arrowhead strokes in an EPS", || vectorcraft_engine::cmd::fileio::load("x.eps", &eps).ok().map(|l| l.doc))?;
     }

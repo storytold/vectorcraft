@@ -87,6 +87,22 @@ fn symbol_thumbnails_follow_the_document_color_mode() {
     let mut cmyk = rgb.clone();
     cmyk.color_mode = ColorMode::Cmyk;
     assert_ne!(Thumbs::of(&rgb).key("Plain"), Thumbs::of(&cmyk).key("Plain"));
+    let cmyk = Arc::new(cmyk);
+    let before = document_symbols(&cmyk, 1);
+    let lib = Arc::new(SymbolLibrary { name: "Plain".into(), doc: (*cmyk).clone() });
+    let library_before = library_symbols(&lib);
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+    vectorcraft_color::cms::with_active(cms, || {
+        let after = document_symbols(&cmyk, 1);
+        let library_after = library_symbols(&lib);
+        assert_ne!(library_before.key("Plain"), library_after.key("Plain"), "library keys refresh too");
+        assert!(Rc::ptr_eq(&library_after, &library_symbols(&lib)), "idle library frames reuse keys");
+        assert_ne!(after.key("Plain"), before.key("Plain"), "profile changes refresh memoized keys");
+        assert!(Rc::ptr_eq(&after, &document_symbols(&cmyk, 1)), "idle frames reuse keys");
+        assert_eq!(after.key("Missing"), None, "missing symbols have no picture key");
+        assert_eq!(after.key("Plain"), document_symbols(&cmyk, 2).key("Plain"), "unrelated edits keep the picture");
+    });
     let centre = |d: &Document| {
         let img = render_thumb(&mut vectorcraft_render::Renderer::new(), d, "Plain", 20).expect("a thumbnail");
         img.pixels[10 * 20 + 10].to_ne_bytes()

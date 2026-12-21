@@ -8,6 +8,7 @@ mod alternates;
 mod axes;
 mod bidi;
 mod bitmaps;
+mod by_run;
 mod char_list;
 mod colr;
 mod combos;
@@ -3039,4 +3040,103 @@ fn no_break_keeps_marked_words_on_one_line() {
     let kept = layout(db(), &area("hello world", marked, frame, Justify::Left));
     assert_eq!(kept.lines.len(), 1, "the marked words stay together");
     assert_eq!(kept.lines[0].end, "hello world".len());
+}
+
+/// Font aliases keep version and variation settings; changing fonts clears them and any glyph choice.
+#[test]
+fn inserted_font_preserves_settings_only_for_the_same_face() {
+    use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let original = CharStyle {
+        font_family: VARIABLE_FAMILY.into(),
+        font_style: "Regular".into(),
+        font_version: Some("Version 1".into()),
+        font_axes: [("wght".into(), 650.0)].into(),
+        glyph_alternate: Some(vectorcraft_doc::GlyphChoice { ch: 'a', gid: 1, font: "VaritestSans-Regular".into(), version: "Version 1".into() }),
+        size: 27.0,
+        tracking: 45.0,
+        ..Default::default()
+    };
+    let mut same = original.clone();
+    same.glyph_alternate = None;
+    for family in [VARIABLE_FAMILY.to_uppercase(), "VaritestSans-Regular".into()] {
+        assert_eq!(edit::with_insert_font(original.clone(), family, "Regular".into()), same);
+    }
+    let composite = "Insertion Composite 11735";
+    db.set_composite_font(&vectorcraft_doc::CompositeFont::new(composite, VARIABLE_FAMILY, "Regular"));
+    for (source, family) in [
+        (original.clone(), FALLBACK_FAMILY),
+        (CharStyle { font_family: FALLBACK_FAMILY.into(), ..original.clone() }, "Unavailable Insertion Font 11735"),
+        (CharStyle { font_family: composite.into(), ..original.clone() }, VARIABLE_FAMILY),
+    ] {
+        let expected =
+            CharStyle { font_family: family.into(), font_version: None, font_axes: Default::default(), glyph_alternate: None, ..source.clone() };
+        assert_eq!(edit::with_insert_font(source, family.into(), "Regular".into()), expected);
+    }
+    db.remove_composite_font(composite);
+}
+
+/// Layout supplies the freshly measured glyph ink and measures the decoration bars once.
+#[test]
+fn layout_and_ink_reuses_the_glyph_measurement_and_includes_bars() {
+    let text = point("H  ", CharStyle { underline: true, ..style(40.0) });
+    let (outlines_before, bars_before) = crate::test_fonts::ink_work_on_this_thread();
+    let (mut laid, ink) = layout_and_ink(db(), &text);
+    let (outlines_after, bars_after) = crate::test_fonts::ink_work_on_this_thread();
+    assert_eq!(outlines_after - outlines_before, 1, "the H outline is measured once");
+    assert_eq!(bars_after - bars_before, 1, "the underline is measured once");
+    let glyph = laid.ink_bounds().unwrap();
+    let bars = decorations(&laid, db(), &text);
+    assert_eq!(bars.len(), 1);
+    assert_eq!(ink, Some(glyph.union(bars[0].1.bounding_box())));
+    assert!(ink.unwrap().x1 > glyph.x1, "the underline reaches the trailing spaces");
+
+    let dx = Vec2::new(17.0, 0.0);
+    laid.glyphs[0].outline.apply_affine(Affine::translate(dx));
+    assert_eq!(laid.ink_bounds(), Some(Affine::translate(dx).transform_rect_bbox(glyph)), "a live ink query measures the new geometry");
+
+    let mut spaces = point("  ", CharStyle { strikethrough: true, ..style(40.0) });
+    let (laid, ink) = layout_and_ink(db(), &spaces);
+    assert_eq!(laid.ink_bounds(), None);
+    assert!(ink.is_some_and(|b| b.width() > 0.0 && b.height() > 0.0));
+    spaces.runs[0].style.strikethrough = false;
+    assert_eq!(layout_and_ink(db(), &spaces).1, None);
+}
+
+#[test]
+fn layout_and_ink_returns_the_ink_of_the_fitted_layout() {
+    let mut t = area(&LOREM.repeat(4), style(30.0), Rect::new(0.0, 0.0, 150.0, 200.0), Justify::Left);
+    t.area.fit = AreaFit::ShrinkText { min_percent: 20.0 };
+    let (laid, ink) = layout_and_ink(db(), &t);
+    assert!(laid.fit_scale < 1.0 && !laid.overflow, "the story has shrunk to fit");
+    assert!(ink.is_some(), "the fitted story draws ink");
+    assert_eq!(ink, laid.ink_bounds());
+}
+
+/// A frame whose top edge slopes a little (a rectangle turned a fraction of a degree) sets its
+/// first line as near its top as a level frame does, not a whole leading lower, and holds as many
+/// lines.
+#[test]
+fn a_frame_turned_a_little_keeps_its_first_line_at_its_top() {
+    let text = |frame: Rect| {
+        let mut t = area("First line\nSecond line\nThird line", style(10.0), frame, Justify::Left);
+        for r in &mut t.runs {
+            r.style.leading = Some(12.0);
+        }
+        t
+    };
+    // A frame the three lines just fill: a line lower, the last one no longer fits.
+    let roomy = layout(db(), &text(Rect::new(10.0, 10.0, 210.0, 110.0)));
+    let last = roomy.lines.last().map_or(0.0, |l| l.baseline + l.descent);
+    let frame = Rect::new(10.0, 10.0, 210.0, last + 1.0);
+    let level = text(frame);
+    assert!(!layout(db(), &level).overflow && layout(db(), &text(Rect::new(10.0, 10.0, 210.0, last - 1.0))).overflow);
+    let mut turned = level.clone();
+    let turn = Affine::rotate_about(0.0015, frame.center());
+    turned.kind = TextKind::Area { frame: PathData::from_bezpath(&(turn * frame.to_path(0.1))) };
+    let (a, b) = (layout(db(), &level), layout(db(), &turned));
+    let (first_a, first_b) = (a.lines[0].baseline, b.lines[0].baseline);
+    assert!((first_b - first_a).abs() < 1.0, "the turned frame's first line moves {}", first_b - first_a);
+    assert_eq!((a.lines.len(), a.overflow), (b.lines.len(), b.overflow));
 }

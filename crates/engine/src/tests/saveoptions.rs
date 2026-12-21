@@ -227,7 +227,7 @@ fn native_template_saves_keep_the_document_pdf_preference() {
     assert!(vectorcraft_format::pdf_content(&bytes).is_none());
     assert_eq!(
         vectorcraft_format::load_file(&bytes).unwrap().info.version,
-        vectorcraft_format::VERSION,
+        vectorcraft_format::LIVE_STAR_SINCE,
         "unrelated format options are not carried over"
     );
     let r = s.execute("file.saveAsTemplate", &json!({"format": "template", "pdfCompatible": true})).unwrap();
@@ -370,9 +370,12 @@ fn ai_option_errors_name_a_file_saved_without_pdf_content() {
     }
     let e = s.execute("document.export", &json!({"format": "ai", "pdfCompatible": false, "artboard": "2"})).unwrap_err().to_string();
     assert!(e.contains("`document.export`") && e.contains("non-PDF-compatible .ai options: invalid type"), "{e}");
-    let p = json!({"format": "ait", "pdfCompatible": false, "includeLinked": "yes"});
-    let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
-    assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{e}");
+    for (key, value) in [("artboard", json!("2")), ("artboards", json!(["2"])), ("range", json!(2)), ("includeLinked", json!("yes"))] {
+        let mut p = json!({"format": "ait", "pdfCompatible": false});
+        p[key] = value;
+        let e = s.execute("file.saveAsTemplate", &p).unwrap_err().to_string();
+        assert!(e.contains("non-PDF-compatible .ait template options: invalid type"), "{p}: {e}");
+    }
     // A template saved without PDF content is written.
     let r = s.execute("file.saveAsTemplate", &json!({"format": "ait", "pdfCompatible": false})).unwrap();
     assert!(r["warnings"].to_string().contains("without PDF content"), "{r}");
@@ -392,6 +395,14 @@ fn refusal(s: &mut Session, cmd: &str, p: &Value) -> String {
         Err(EngineError::BadParams { cmd: c, msg }) if c == cmd => msg,
         other => panic!("{cmd} {p}: {:?}", other.map(|r| r["bytes"].clone())),
     }
+}
+
+#[test]
+fn legacy_ai_save_options_errors_name_the_save_command() {
+    let mut s = three_boards();
+    let params = json!({"format": "ai", "aiVersion": "7", "artboard": "2"});
+    let error = refusal(&mut s, "file.saveCopy", &params);
+    assert!(error.contains("invalid type"), "{error}");
 }
 
 #[test]
@@ -471,6 +482,28 @@ fn a_remembered_artboard_the_document_no_longer_has_is_dropped() {
     assert_eq!(v["options"]["range"]["value"], json!("2"));
     let r = s.execute("document.save", &json!({})).unwrap();
     assert!(r["path"].as_str().is_some_and(|p| p.ends_with("kept.ai")), "{r}");
+}
+
+/// A save with remembered options finds the artboard in the confirmed drawing during a preview reorder.
+#[test]
+fn a_remembered_svg_artboard_uses_the_confirmed_order_during_a_preview() {
+    let dir = Folder::new("remembered-preview-artboard");
+    let path = dir.file("drawing.svg");
+    let mut s = three_boards();
+    s.execute("artboard.setProps", &json!({"index": 2, "width": 150})).unwrap();
+    s.execute("file.saveAs", &json!({"path": path, "artboard": 2})).unwrap();
+    let view_box = || {
+        let svg = std::fs::read_to_string(&path).unwrap();
+        svg.split_once("viewBox=\"").unwrap().1.split('"').next().unwrap().to_owned()
+    };
+    let expected = view_box();
+
+    s.begin_interaction("Reorder Artboards").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("artboard.reorder", &json!({"index": 2, "to": 0})).unwrap();
+    s.execute("document.save", &json!({})).unwrap();
+
+    assert_eq!(view_box(), expected);
 }
 
 #[test]
@@ -645,7 +678,8 @@ fn precision_is_not_remembered_for_new_documents() {
 #[test]
 fn a_new_document_starts_at_the_current_native_version() {
     let dir = Folder::new("version-preferences");
-    let current = json!(vectorcraft_format::VERSION);
+    // The version a standard canvas is saved in.
+    let current = json!(vectorcraft_format::LIVE_STAR_SINCE);
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let path = dir.file("old.vectorcraft");
