@@ -343,15 +343,30 @@ pub(crate) fn swatch_view(app: &VectorcraftApp) -> PickerSwatches {
     swatch_view_of(app, None, false).0
 }
 
-/// [`swatch_view`] for a background document when supplied. Otherwise, use the active document's
-/// swatches, before the Recolor Artwork preview when `before_preview` is set. Also returns the
-/// listed libraries so a pick can be resolved by its position in the view.
-fn swatch_view_of(app: &VectorcraftApp, background: Option<&Document>, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
-    let listed = view_libraries(app, background, before_preview);
+/// Lists the background document's swatches when supplied and displays every library through
+/// that document's profiles. Otherwise, uses the active document and profiles, taking swatches
+/// from before the Recolor Artwork preview when `before_preview` is set. Also returns the listed
+/// swatches so a pick can be resolved by its position in the view.
+fn swatch_view_of(app: &VectorcraftApp, background: Option<(&Document, &cms::Cms)>, before_preview: bool) -> (PickerSwatches, ViewSwatches) {
+    let listed = view_libraries(app, background.map(|(doc, _)| doc), before_preview);
     let libraries = listed
         .iter()
         .map(|(_, name, swatches)| {
-            let cells = swatches.iter().filter_map(|s| Some((Label::from(s.name.clone()), srgba(&s.paint.color()?)))).collect();
+            let cells = swatches
+                .iter()
+                .filter_map(|s| {
+                    let color = s.paint.color()?;
+                    let shown = background.map_or_else(
+                        || srgba(&color),
+                        |(_, profiles)| {
+                            let rgb = profiles.display_rgb(&color).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                            let [r, g, b] = rgb.map(|v| f32::from(v) / 255.0);
+                            Srgba::rgb(r, g, b)
+                        },
+                    );
+                    Some((Label::from(s.name.clone()), shown))
+                })
+                .collect();
             PickerLibrary::new(name.clone(), cells)
         })
         .collect();
@@ -362,24 +377,40 @@ fn swatch_view_of(app: &VectorcraftApp, background: Option<&Document>, before_pr
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
 pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     let (swatches, listed) = swatch_view_of(app, None, false);
-    drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks)
+    drawn_in_print(dialog, &swatches, &listed, cmyk, inks).swatch_view(swatches)
 }
 
-/// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
-/// Inks and grays keep their display colors. For screen or web colors, `cmyk` is false and all
-/// swatches draw raw. `inks` supplies the owning document's profiles when it is in the background.
-/// A pick takes the swatch's own color.
-fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
+/// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
+/// from its color in `cells`, which lists the swatches of `view` one for one. Inks and grays keep
+/// their display colors. For screen or web colors, `cmyk` is false and all swatches draw raw. `inks`
+/// supplies the owning document's profiles when it is in the background. A pick takes the swatch's
+/// own color.
+fn drawn_in_print(
+    dialog: ColorPickerDialog,
+    cells: &PickerSwatches,
+    view: &ViewSwatches,
+    cmyk: bool,
+    inks: Option<&Arc<cms::Cms>>,
+) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
     }
-    // Each swatch is mapped from the display color the picker opened with, which a pick takes. `None`: an ink or a gray,
-    // which prints as it is.
-    let display = |swatch: &vectorcraft_color::Swatch| {
-        let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (srgba(&color), OnceLock::<Srgba>::new())))
-    };
-    let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
+    // Each swatch is mapped from its color in `cells`, which a pick takes. `None`: an ink or a gray, which prints as it is.
+    let colors: Vec<Vec<_>> = cells
+        .libraries
+        .iter()
+        .zip(view)
+        .map(|(library, (_, swatches))| {
+            library
+                .swatches
+                .iter()
+                .zip(swatches)
+                .map(|((_, shown), swatch)| {
+                    matches!(swatch.paint.color(), Some(Color::Rgb { .. } | Color::Lab { .. })).then(|| (*shown, OnceLock::<Srgba>::new()))
+                })
+                .collect()
+        })
+        .collect();
     let gamut = inks.map(|inks| gamut_of(inks.clone()));
     dialog.swatches_drawn(move |at| {
         let (shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
@@ -840,7 +871,8 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
 
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
 /// each open picker's colour on the art, hands it the screen picks, and settles the ones that
-/// closed.
+/// closed. For a dialog bound to a background document, the child lists that document's swatches in
+/// its display colors and uses its gamut.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
@@ -865,15 +897,15 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         });
         let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
         let over_recolor = super::recolor::is_recolor(&dialogs, parent);
-        let (swatches, listed) = swatch_view_of(app, owner.map(|st| st.doc.as_ref()), over_recolor);
+        let background = owner.zip(inks.as_deref()).map(|(st, profiles)| (st.doc.as_ref(), profiles));
+        let (swatches, listed) = swatch_view_of(app, background, over_recolor);
         let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)
             .gamut(inks.as_ref().map_or_else(|| gamut(app), |inks| gamut_of(inks.clone())))
-            .working_rgb(WorkingRgb)
-            .swatch_view(swatches);
-        child = drawn_in_print(child, &listed, printed, inks.as_ref());
+            .working_rgb(WorkingRgb);
+        child = drawn_in_print(child, &swatches, &listed, printed, inks.as_ref()).swatch_view(swatches);
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)

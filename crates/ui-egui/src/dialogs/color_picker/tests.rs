@@ -2475,6 +2475,49 @@ fn artboard_color_picker_follows_the_opening_drawing() {
     }
 }
 
+/// A picker opened from Artboard Options while its drawing is in the background shows that drawing's swatches through
+/// its assigned RGB profile, not the front drawing's.
+#[test]
+fn artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile() {
+    use crate::dialogs::artboard_options::{ArtboardOptionsDialog, BACKGROUND};
+    use crate::dialogs::color_context::ColorContext;
+    use crate::tests::panel_harness::previews_of;
+    use craft::ui::runtime::requests::ColorRequest;
+
+    if !crate::testing::in_own_process(
+        "dialogs::color_picker::tests::artboard_color_picker_displays_swatches_through_the_opening_drawings_rgb_profile",
+    ) {
+        return;
+    }
+    let mut expected = None;
+    let mut panel = swatch_view_panel("rgb", |app| {
+        app.run("swatch.new", json!({"name": "Profile blue", "color": "#336699", "keepModel": true})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let owner = &app.session.doc().unwrap().doc;
+        let color = owner.swatches.iter().find(|s| s.name == "Profile blue").unwrap().paint.color().unwrap();
+        let [r, g, b] = ColorContext::new(owner).profiles.display_rgb(&color);
+        let owner_shown = Srgba::rgb(r, g, b);
+
+        app.run("tool.options", json!({"tool": "artboard"})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        app.run("document.activate", json!({"index": 1})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        let front_shown = srgba(&color);
+        assert_ne!(owner_shown.to_hex(), front_shown.to_hex(), "the fixture must display differently in the two profiles");
+        expected = Some([owner_shown, front_shown].map(|shown| Color::from_hex(&shown.to_hex()).unwrap()));
+
+        app.dialogs().unwrap().with(|h| {
+            let parent = h.get_mut::<ArtboardOptionsDialog>().unwrap();
+            parent.requests.request_color(ColorRequest::new(BACKGROUND, srgba(&Color::WHITE)));
+        });
+        let ctx = app.ui_ctx.clone().unwrap();
+        frame(app, &ctx);
+    });
+
+    assert!(panel.shows("Profile blue"));
+    assert_eq!(expected.unwrap().map(|color| previews_of(&mut panel, color)), [1, 0]);
+}
+
 /// A script's picker for a CMYK document draws the view through that document's CMYK profile, also while an RGB document
 /// is in front.
 #[test]
