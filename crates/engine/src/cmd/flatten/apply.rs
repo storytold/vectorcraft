@@ -405,7 +405,8 @@ fn split_placed_source_groups(src: &Document, roots: &[NodeId], groups: Vec<Vec<
             }
             *run += usize::from(boundary);
         } else if n.visible && !n.is_ruler_guide() {
-            *run += 1;
+            let empty_neutral_group = !n.is_layer() && n.passes_knockout_through() && n.children().is_some_and(Vec::is_empty);
+            *run += usize::from(!empty_neutral_group);
         }
     }
     let mut run = 0;
@@ -4043,7 +4044,7 @@ mod tests {
             }
         });
         assert_eq!(copies.len(), 2);
-        let mut independent = reference.doc().unwrap().doc.clone();
+        let mut independent = reference.doc().unwrap().doc.as_ref().clone();
         let root_ids: Vec<_> = copies.iter().copied().map(NodeId).collect();
         let parents: Vec<_> = root_ids
             .iter()
@@ -4053,6 +4054,9 @@ mod tests {
             })
             .collect();
         assert_ne!(parents[0], parents[1]);
+        let empty_group = Node::group(independent.alloc_id(), vec![]);
+        independent.insert(Some(parents[0]), 1, empty_group).unwrap();
+        assert_eq!(split_placed_source_groups(&independent, &root_ids, vec![vec![0, 1]]), vec![vec![0, 1]]);
         for parent in parents {
             independent.node_mut(parent).unwrap().opacity = 0.5;
         }
