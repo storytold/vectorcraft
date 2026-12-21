@@ -700,6 +700,13 @@ pub(crate) fn trial_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
     (output, state == Some(true))
 }
 
+/// Measure art whose effects are evaluated only for the measurement, such as its bounds: one left
+/// incomplete does not fail the enclosing evaluation that requires whole effects
+/// ([`try_whole_effects`]), as art that is measured, hidden art included, need not be drawn.
+pub fn measuring_effects<T>(measure: impl FnOnce() -> T) -> T {
+    trial_effects(measure).0
+}
+
 /// Does geometry effect `id` build within the anchors it is given?
 fn builds_within(id: &str) -> bool {
     matches!(id, "distort.freeDistort" | "distort.roughen" | "distort.transform" | "distort.twist" | "distort.zigZag") || id.starts_with("warp.")

@@ -127,6 +127,35 @@ fn expand_appearance_keeps_each_kind_of_object_with_an_incomplete_effect() {
     }
 }
 
+/// The image of a blurred group draws the group's members: one with an effect that can't be applied
+/// (a missing plug-in, or an installed one that paints its pieces and fails) keeps the group as it
+/// is, unless the member is hidden and the image leaves it out.
+#[test]
+fn expand_appearance_keeps_a_blurred_group_only_for_members_its_image_draws() {
+    let plugin = "test.engine.expandtrap";
+    let manifest = format!(r#"{{"id":"{plugin}","name":"Trap","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    vectorcraft_plugins::registry::install_bytes(&wat::parse_str(vectorcraft_plugins::wat::module(&manifest, "unreachable", "", 1)).unwrap())
+        .unwrap();
+    let failing = Effect { id: format!("plugin.{plugin}"), params: json!({}), visible: true };
+    for (effect, hidden) in [(missing_plugin(), false), (missing_plugin(), true), (failing.clone(), false), (failing, true)] {
+        let mut s = session();
+        let (shown, member) = (rect(&mut s, 20), rect(&mut s, 50));
+        add_effect(&mut s, member, effect);
+        select(&mut s, &[shown, member]);
+        let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"ids": [group.0], "effect": "blur.gaussian", "params": {"radius": 2}, "item": null})).unwrap();
+        edit(&mut s, member, |n| n.visible = !hidden);
+        let case = format!("{}, hidden: {hidden}", node(&s, member).appearance.effects[0].id);
+        if hidden {
+            let out = s.execute("effect.expandAppearance", &json!({"ids": [group.0]})).unwrap();
+            assert_eq!(out.get("warning"), None, "{case}");
+        } else {
+            refuses(&mut s, "effect.expandAppearance", json!({"ids": [group.0]}), APPEARANCE_ERROR, &case);
+        }
+    }
+    vectorcraft_plugins::registry::remove(plugin);
+}
+
 /// So does a path whose fill has the effect, alone, after copies that make art of the fill, and with
 /// the Transform options that make each copy an object.
 #[test]
