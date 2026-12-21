@@ -739,10 +739,8 @@ fn capitals_named_as_lowercase_by_their_actual_text_keep_their_outlines() {
 fn a_span_keeps_its_type_only_when_its_glyphs_draw_its_actual_text() {
     let cluster = tagged_pdf(&[(40.0, "ab", "ab", &[0..1, 1..2]), (100.0, "ab", "ab", &[0..2, 0..2])]);
     let r = import(&cluster);
-    // The two lines share their left edge, font and size, so the import joins them into one object
-    // with a hard return between them (#12833).
-    let text: Vec<String> = texts(&r.document).iter().flat_map(|t| t.plain_text().split('\n').map(str::to_owned).collect::<Vec<_>>()).collect();
-    assert_eq!(text, ["ab", "ab"], "both lines stay live type");
+    let text: Vec<String> = texts(&r.document).iter().map(|t| t.plain_text()).collect();
+    assert_eq!(text.join("\n"), "ab\nab", "both lines stay live type");
     assert!(texts(&r.document).iter().all(|t| t.file_fonts.is_some()), "in the file's font");
     assert!(!r.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", r.warnings);
 

@@ -989,7 +989,8 @@ the suite) keep the agent to the folders you give it:
   listed. That check runs in the background, so such an entry may still be listed in the reply to the open and
   leaves the list when the check ends, and the rows below it move up by one. `file.recentFiles` gives paths without
   their ids; `ui.menu.list` gives the current ids, which can change before one is run. To open a specific file, pass
-  its path to `open_file`.
+  its path to `open_file`. In the app, choosing Recent Files from a custom toolbar or the Command Palette opens the
+  Home screen's Recent Files list.
 - `ui.menu.list` lists Type › Recent Fonts with one `type.recentFontN` row for each font in the recent list, at most
   Preferences › Type › Number of Recent Fonts (`recentFontsCount`), and no rows for the unused slots. While the list is
   empty, the submenu holds one disabled `No Recent Fonts` row that runs no command.
@@ -2921,6 +2922,14 @@ widths on the pages: more than 1% (VectorCraft's own limit) gives the warning, s
 short text that doesn't. Differences of at most 1/1000 em per character, characters without a glyph or page width, and
 type drawn in fonts the file embeds don't count. All Caps, Small Caps, OpenType features, variable font settings and
 files saved with only a placeholder page are excluded from the comparison.
+
+When a PDF uses `ActualText` to specify replacement text, editable import keeps a line as outlines and reports a glyph
+conflict if a retained embedded font cannot draw the glyphs shown in that line. This includes a painted ligature that
+the retained font can draw only as separate letters. A glyph with ink in a retained embedded font stays as outlines
+on a later line of an `ActualText` span when its replacement text went to an earlier line. If the conflicting line has
+no painted ink, the importer reports the conflict and adds no artwork for the line. A line that also contains a Type 3
+glyph keeps its existing text import behavior and does not report a retained-font glyph conflict.
+
 Type in a font a PDF embeds and this machine lacks is drawn in glyphs built from the file's own, kept with the document (#4568); `embeddedFonts: false` (default `true`) sets it in the fallback font with the missing-font warning instead, as before. A PDF-compatible `.ai` read through its editing data draws its type in the embedded fonts the PDF import keeps from the PDF part for editable text, when the embedded copy has a glyph for each character drawn, other than whitespace: for All Caps type and the lowercase letters of Small Caps type, the capitals instead of the letters as typed. A threaded story uses one only when a single kept subset covers all of the story's text in that font. Type stays in the substitute font when two embedded fonts the PDF import keeps for editable text have different names that map to the same family and style. Preferences › File Handling › Use Fonts Embedded in Imported PDFs (`pdfImportEmbeddedFonts`, on by default) is the choice `document.open` and `file.place` take when they give none; a call's own `embeddedFonts` wins. With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 With `textAs: "outlines"` a `.ai` file whose type shows opens from its PDF content, which has the type's outlines. A PDF
 saved with Illustrator's editing data holds it in `AIPDFPrivateData` streams and opens from it as a `.ai` file does.
@@ -3091,7 +3100,7 @@ the shapes of the fonts it embeds, and names the Import PDF Text As preference (
 editor's copy of its art or a VectorCraft document, and a document opened with `linkPages`, do not show this line. Lines wrapped in a frame (each wrapped line ending in a space, sharing a left
 edge, right edge or center, a font, size and leading) come back as one area type object, left aligned, right aligned,
 centered or justified, where laying it out breaks the lines where the file does. When a kept font cannot reproduce
-a tagged horizontal PDF line's painted glyphs from its ActualText, the import keeps the outlines and reports a warning.
+a tagged horizontal PDF line's painted glyphs from its ActualText, the import uses the outline rules above.
 Matching glyphs supply their positions along the baseline when the line uses the PDF's character order.
 Lines that don't end in a space and
 share an edge or center, a font, size and an even leading of at most twice the size, all filled, all stroked or all
@@ -11657,6 +11666,21 @@ the built-in head names `stroke.set` takes, drawn at both ends in place of the a
 sets `arrowStyle` to `filled` when it sets `arrowHead`. A custom arrowhead and an unknown name are refused. Versions
 that have the stroke arrowhead but do not read `arrowHead` keep the saved arrows until they draw the dimension again,
 and then draw `arrowStyle`. Versions without the stroke arrowhead do not open the file.
+
+In a CMYK document a dimension's `lineColor`, `extensionColor` and `textColor` are drawn as CMYK colors. A newly set
+black is K only, and other newly set colors are converted through the active color settings. The dimension's recipe
+saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option, color}`). After `edit.colorSettings`
+or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay the same when you move the dimension,
+edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
+it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
+CMYK values. A changed color is converted through the active color settings, including an extension color changed
+while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
+the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
+from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
+An explicit profile conversion converts the saved `inks` along with the art. A dimension saved without `inks` takes them the next
+time it is drawn, using the active color settings to convert its colors on that redraw. Dimensions drawn in RGB in
+a CMYK document are drawn again in CMYK through the opened document's profiles when it opens. A dimension whose
+recipe cannot be drawn when the document opens keeps the art it has.
 
 ## Stroke bounds and clicks
 

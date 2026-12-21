@@ -107,6 +107,9 @@ pub(super) struct Cache {
     key: Option<(u64, u64, &'static str, Option<&'static str>, bool)>,
     at: f64,
     list: Value,
+    /// The displayed row order and the index of each row in `list`.
+    row_ids: Vec<u64>,
+    row_indices: HashMap<u64, usize>,
     info: Option<(u64, Value)>,
     /// The objects outside the layer tree, by id: those of the rows, for their thumbnails, and
     /// those whose opacity masks hold a row's image, for the tooltip.
@@ -114,6 +117,11 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    fn row(&self, id: u64) -> Option<&Value> {
+        let index = *self.row_indices.get(&id)?;
+        self.list["links"].as_array()?.get(index)
+    }
+
     /// Object `id` outside the layer tree, as [`cached`] collected it.
     pub(super) fn nested_node(&self, id: u64) -> Option<&Arc<vectorcraft_doc::Node>> {
         self.nested.binary_search_by_key(&id, |(n, _)| *n).ok().and_then(|i| self.nested.get(i)).map(|(_, n)| n)
@@ -199,7 +207,14 @@ fn cached(app: &mut VectorcraftApp, ctx: &egui::Context) -> Option<Arc<Cache>> {
                 _ => vec![],
             }
         };
-        c = Arc::new(Cache { key, at: now, list, info: None, nested });
+        let (row_ids, row_indices) = list["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, row)| row["id"].as_u64().map(|id| (id, (id, index))))
+            .unzip();
+        c = Arc::new(Cache { key, at: now, list, row_ids, row_indices, info: None, nested });
     }
     let want = first.filter(|_| o.info);
     if stale || c.info.as_ref().map(|(id, _)| *id) != want {
@@ -786,9 +801,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let reveal = app.ui.links.show.take().filter(|(doc, _)| Some(*doc) == uid).map(|(_, id)| id);
-    let listed = |cache: &Cache, id: u64| cache.list["links"].as_array().is_some_and(|rows| rows.iter().any(|r| r["id"].as_u64() == Some(id)));
     // A Show filter that leaves the requested row out goes back to Show All.
-    if reveal.is_some_and(|id| app.ui.links.options.show != "all" && !listed(&cache, id)) {
+    if reveal.is_some_and(|id| app.ui.links.options.show != "all" && cache.row(id).is_none()) {
         app.ui.links.options.show = "all";
         let Some(all) = cached(app, ui.ctx()) else { return };
         cache = all;
@@ -803,9 +817,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
     let view: &VectorcraftApp = app;
     let facts = Facts::of(&cache.list, &selected);
-    let rows: &[Value] = cache.list["links"].as_array().map_or(&[], Vec::as_slice);
-    let by_id: HashMap<u64, &Value> = rows.iter().filter_map(|r| Some((r["id"].as_u64()?, r))).collect();
-    let row_ids: Vec<u64> = rows.iter().filter_map(|r| r["id"].as_u64()).collect();
+    let row_ids = &cache.row_ids;
     let thumbs = super::layers::link_thumbnails(ui.ctx());
     let nodes = super::layers::NodeThumbs::new(&doc, |id| cache.row_node(&doc, id));
     let (thumbs, nodes) = (&thumbs, &nodes);
@@ -849,8 +861,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(id) = reveal {
                 list = list.reveal(id);
             }
-            let out = list.show_items(ui, &keyed(&row_ids, |id| *id), &mut |id, _| {
-                let Some(r) = by_id.get(id) else { return ListRow::spacer() };
+            let out = list.show_items(ui, &keyed(row_ids, |id| *id), &mut |id, _| {
+                let Some(r) = cache.row(*id) else { return ListRow::spacer() };
                 let name = r["name"].as_str().unwrap_or_default();
                 let tip = status_tip(r, mask_name(view, &doc, &cache, r));
                 let node = NodeId(*id);
@@ -884,7 +896,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     _ => {}
                 }
             }
-            if let Some(r) = menu_for.or(open_menu).and_then(|id| by_id.get(&id).copied()) {
+            if let Some(r) = menu_for.or(open_menu).and_then(|id| cache.row(id)) {
                 row_act = show_row_menu(ui, &out.response, view, &facts, r);
             }
         });
