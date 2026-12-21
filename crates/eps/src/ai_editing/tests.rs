@@ -6826,8 +6826,8 @@ fn the_isolation_and_knockout_of_type_come_back() {
     }
 }
 
-/// The end marker of the text document stays on one line wherever the ASCII85 ends: the reader
-/// looks for `~>` in the lines as they are, before it joins them.
+/// The end marker of the text document stays on one line wherever the ASCII85 ends: earlier
+/// versions of the reader look for `~>` in the lines as they are, before they join them.
 #[test]
 fn the_end_marker_of_the_text_document_stays_on_one_line() {
     let mut at_the_boundary = 0;
