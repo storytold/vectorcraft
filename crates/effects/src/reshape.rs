@@ -1331,10 +1331,10 @@ fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, 
     }
 }
 
-/// Type `t` in a clip group's clipping path as its outlines ([`outline_text`]) with its
-/// visibility, or with geometry effects as a path of the region they give it, which is what
-/// [`crate::clip_outline`] clips by.
-pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
+/// Type `t` in a clipping path as the outlines used by container geometry effects, with glyphs
+/// and bars together in each run path and frame paint excluded. The type's own geometry effects,
+/// if present, are applied first.
+pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }

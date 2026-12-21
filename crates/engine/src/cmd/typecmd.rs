@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Outlines",
             ["Type"],
             Some("Cmd+Shift+O"),
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects, by the region those effects make of its letters and bars, what it paints (bars, strokes and frame included) becoming art of that group or layer, and a live object in a clipping path that holds type becomes a path of the region it clips to; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} convert the selected text to groups of compound paths (one per glyph); on type scaled unevenly, sheared or flattened, each glyph's stroke becomes a filled path over it, shaped as the canvas strokes it; the type object's own fills and strokes (not its characters') go on paths of its whole outline, below or above the glyphs as its Characters row places them; the group keeps the object's transparency, opacity mask and effects, once; frame paint becomes a path behind the glyphs; type that clips a group or layer goes on clipping by its letters alone or, with visible geometry effects, by the region those effects make of its letters and bars, what it paints (bars, strokes and frame included) becoming art of that group or layer; when geometry effects on a group in the clipping path or on the clipping group or layer itself reshape the type, its outlines are one path per run of characters, letters and bars together; and a live object in a clipping path that holds type becomes a path of the region it clips to; type without glyphs or frame paint goes, except that type that clips becomes an empty clipping path; perspective text with stored frame paint is refused until detached; type on a perspective plane is outlined as drawn on the plane, its visible geometry effects applied (then one path per run of characters) and its hidden ones dropped, and stays attached to it (with a visible 3D effect: its flat outlines, the effect live), and is refused, left editable, when the type object's geometry effects are too complex to apply in full or their plug-in fails, is missing or is turned off; a frame of threaded text leaves its thread with the text it shows; a dimension whose label is outlined becomes a plain group of its art → {ids, warning?: a stroke outline was too complex to trim}",
             create_outlines_enabled,
             create_outlines
         ),
@@ -897,18 +897,26 @@ pub(super) fn outline_plane_effects(s: &mut Session) -> Result<Value> {
     outline_selected_texts(s, roots, texts)
 }
 
-/// Whether the innermost ancestor of `id` in a clipping path with visible geometry effects
-/// clips without overlap.
-fn clipping_ancestor_has_geometry(d: &Document, id: NodeId) -> bool {
-    let mut parent = d.parent_of(id);
-    while let Some(ancestor) = parent {
-        if super::flatten::in_clipping_path(d, ancestor)
-            && let Some(n) = d.node(ancestor)
-            && vectorcraft_render::effects::has_geometry(&n.appearance.effects)
-        {
-            return !n.clips_by_overlap();
+/// Whether the first ancestor with visible geometry effects reshapes the type's run paths.
+/// An overlap in the clipping path is measured before its own effects. The container that
+/// uses the clipping path evaluates its members, including the clipping path.
+fn clipping_ancestor_reshapes_runs(d: &Document, id: NodeId) -> bool {
+    let mut child = id;
+    while let Some(parent) = d.parent_of(child) {
+        let Some(n) = d.node(parent) else { break };
+        let holder = n.clips() && matches!(super::flatten::clips_by(d, child), Clips::Holder(id) if id == parent);
+        if vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+            if holder {
+                return true;
+            }
+            if super::flatten::in_clipping_path(d, parent) {
+                return !n.clips_by_overlap();
+            }
         }
-        parent = d.parent_of(ancestor);
+        if holder {
+            break;
+        }
+        child = parent;
     }
     false
 }
@@ -976,8 +984,31 @@ fn outline_selected_texts(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId
                 }
                 continue;
             }
-            // Keep bars when geometry effects reshape them with the letters.
-            let letters = clipping && !reshaped && !clipping_ancestor_has_geometry(d, tid);
+            // Geometry effects of a group around unpainted type reshape the renderer's run paths,
+            // letters and bars together: the outlines keep those paths, contours in the same order.
+            // Type whose paint became art clips by its letters alone, as the canvas draws it.
+            if clipping
+                && !reshaped
+                && !pieces.contains(&tid)
+                && clipping_ancestor_reshapes_runs(d, tid)
+                && let Some(runs) = vectorcraft_render::effects::clipping_text_outline(&n)
+                && runs.children().is_some_and(|children| !children.is_empty())
+            {
+                // The group keeps the type's name, transparency, opacity mask and effects.
+                let mut g = super::flatten::carry(&n, d.reid(&runs));
+                (g.visible, g.locked) = (n.visible, n.locked);
+                g.extras_mut().perspective = plane_attachment(&n);
+                let gid = g.id;
+                let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
+                d.remove(tid)?;
+                d.insert(par, idx, g)?;
+                out.push(gid);
+                if selected.contains(&tid) {
+                    new_sel.push(gid);
+                }
+                continue;
+            }
+            let letters = clipping && !reshaped;
             let mut children = vec![];
             // Where each run's glyphs end among `children`: the canvas paints a run's ruby with the
             // run, before the runs after it, so its outlines go there too.

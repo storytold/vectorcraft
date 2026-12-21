@@ -1,4 +1,4 @@
-//! Type that clips a group, outlined where it stands: it clips by its letters and paints as it did.
+//! Type that clips a group or layer keeps its clipping region and paint when outlined.
 
 use std::sync::Arc;
 
@@ -295,7 +295,7 @@ fn flattening_hidden_type_to_outlines_keeps_it_hidden_and_locked() {
     assert_eq!((outlines.visible, outlines.locked), (false, true));
 }
 
-/// Run Create Outlines on clip group or layer `id`, and check that only outlines are left there.
+/// Run Create Outlines on `id` and check that only outlines are left in the test document.
 fn create_outlines(s: &mut Session, id: NodeId, name: &str) -> Vec<NodeId> {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let r = s.execute("type.createOutlines", &json!({})).unwrap();
@@ -370,6 +370,67 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A clipping container's own geometry effect keeps the bars of its unpainted mask in the clip,
+/// and a painted mask, whose paint becomes art, clips by its letters alone.
+#[test]
+fn creating_outlines_of_type_keeps_bars_reshaped_by_its_clipping_container() {
+    let _fonts = adding_fonts();
+    for (layer, unpainted) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut s, mask) = type_clip(if unpainted { bars } else { painted }, false, None, false);
+        let holder = if layer {
+            s.edit("Clipping layer", |d, _| {
+                as_clipping_layer(d, mask);
+                Ok(d.layers[0].id)
+            })
+            .unwrap()
+        } else {
+            mask
+        };
+        let text = the_type(&s.doc().unwrap().doc);
+        s.execute(
+            "effect.apply",
+            &json!({"ids": [holder.0], "effect": "distort.transform", "params": {"moveV": 15.0, "scaleV": 120.0}, "item": null}),
+        )
+        .unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let before = picture(doc);
+        if unpainted {
+            let mut without_bars = Document::clone(doc);
+            let NodeKind::Text(t) = &mut without_bars.node_mut(text).unwrap().kind else { panic!("clipping type") };
+            for r in &mut t.runs {
+                (r.style.underline, r.style.strikethrough) = (false, false);
+            }
+            t.cached_bounds = None;
+            assert!(same_look("bars must reveal clipped art", &before, &picture(&without_bars)).is_err());
+        }
+        let name = format!("clipping {} with Transform, unpainted {unpainted}", if layer { "layer" } else { "group" });
+        let name = name.as_str();
+        create_outlines(&mut s, text, name);
+        same_look(name, &before, &picture(&s.doc().unwrap().doc)).unwrap();
+    }
+}
+
+/// Roughen on a union mask keeps using the contour order of each text run after outlining.
+#[test]
+fn creating_outlines_of_type_in_a_roughened_union_mask_keeps_its_region() {
+    let _fonts = adding_fonts();
+    let (mut s, mask) = type_clip(bars, false, Some("group"), false);
+    let group = s.doc().unwrap().doc.node(mask).unwrap().children().unwrap()[0].id;
+    s.edit("Clip by union", |d, _| {
+        d.node_mut(group).unwrap().extras_mut().clip_intersect = false;
+        Ok(())
+    })
+    .unwrap();
+    s.execute(
+        "effect.apply",
+        &json!({"ids": [group.0], "effect": "distort.roughen", "params": {"size": 8.0, "relative": false, "detail": 10.0}, "item": null}),
+    )
+    .unwrap();
+    let before = picture(&s.doc().unwrap().doc);
+    create_outlines(&mut s, mask, "union mask with Roughen");
+    same_look("union mask with Roughen", &before, &picture(&s.doc().unwrap().doc)).unwrap();
 }
 
 /// The effects of a group that clips by union reshape the bars with the letters.
