@@ -625,6 +625,59 @@ fn type_path_gradients_follow_rotation() {
     }
 }
 
+/// Gradients kept for a print plate follow a rotation and a move when the fills and strokes
+/// themselves have no gradient, on an object and on a type path, placed or fitted to the bounds.
+#[test]
+fn plate_source_gradients_alone_follow_transforms() {
+    use crate::appearance::AppearanceItem;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let keep_sources = |ap: &mut Appearance| {
+        for item in &mut ap.items {
+            match item {
+                AppearanceItem::Fill(f) => f.plate_source = Some(Box::new(std::mem::replace(&mut f.paint, Paint::None))),
+                AppearanceItem::Stroke(s) => s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::solid(Color::BLACK)))),
+            }
+        }
+    };
+    for a in [Affine::rotate(std::f64::consts::FRAC_PI_2), Affine::translate((40.0, 30.0))] {
+        for placed in [false, true] {
+            for type_path in [false, true] {
+                let mut n = if type_path {
+                    gradient_type_path_node(false, placed)
+                } else {
+                    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+                    if placed {
+                        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+                    }
+                    Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), ap)
+                };
+                // The object its fills and strokes paint: the type path, or the path itself.
+                let painted = |n: &Node| if type_path { n.type_path_shape().unwrap() } else { n.clone() };
+                match &mut n.kind {
+                    NodeKind::Text(t) => keep_sources(t.type_path_paint.as_deref_mut().unwrap()),
+                    _ => keep_sources(&mut n.appearance),
+                }
+                let drawn = |n: &Node| {
+                    let shape = painted(n);
+                    let bounds = shape.geometric_bounds().unwrap();
+                    let stroke_bounds = shape.appearance.stroke().unwrap().paint_bounds(bounds);
+                    assert_eq!(shape.appearance.gradients().count(), 0, "only the plate sources are gradients");
+                    shape.appearance.drawing_gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect::<Vec<_>>()
+                };
+                let before = drawn(&n);
+                n.transform(a, false);
+                let after = drawn(&n);
+                assert_eq!((before.len(), after.len()), (2, 2));
+                for (old, new) in before.iter().zip(&after) {
+                    assert!(new.start.distance(a * old.start) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                    assert!(new.end.distance(a * old.end) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                }
+            }
+        }
+    }
+}
+
 /// Rotation with a uniform scale pins type path gradients to the original paint bounds before
 /// scaling stroke widths, then moves their vectors with the geometry.
 #[test]

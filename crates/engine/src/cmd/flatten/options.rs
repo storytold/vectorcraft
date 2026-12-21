@@ -330,20 +330,27 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let plan = plan(&src, &roots, &o, true, None)?;
-    let warnings: Vec<_> = [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().collect();
+    let mut warnings: Vec<_> =
+        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().map(str::to_owned).collect();
     let options = serde_json::to_value(&o).unwrap_or_default();
     if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
     }
-    let (ids, vector, rasterized) = s.edit("Flatten Transparency", |d, sel| {
+    let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
-        let out = apply(d, sel, plan, &o)?;
+        let out = apply(d, sel, plan, &o, placed)?;
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);
         Ok(out)
     })?;
     let mut out = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": rasterized, "vector": vector, "options": options });
+    if !linked.is_empty() {
+        crate::cmd::patterncmds::report_linked_sampled_symbols(&mut out, &linked);
+        if let Some(warning) = out["warning"].as_str() {
+            warnings.push(warning.to_owned());
+        }
+    }
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);

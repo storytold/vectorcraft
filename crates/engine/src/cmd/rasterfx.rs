@@ -187,10 +187,13 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
     r.render_region_with(scoped.doc, region, scale, &opts)
 }
 
+/// The note for an image that couldn't be decoded and drew nothing.
+pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
 pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
-    (vectorcraft_render::decode_failures() > failed).then_some("an image couldn't be decoded and is missing from the picture")
+    (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
 }
 
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.

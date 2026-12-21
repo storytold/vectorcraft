@@ -4,8 +4,9 @@
 
 use std::fmt;
 
+use crate::cms::lab::srgb_to_lab;
 use crate::cms::{Lab, delta_e2000};
-use crate::{Color, keep_model};
+use crate::{Color, hsb_to_rgb, keep_model, rgb_to_hsb};
 
 /// A colour's identity: its model and exact components (to a hundredth of an RGB level, a percent
 /// or a Lab unit), so colours that only look alike (a CMYK red and an RGB red) stay apart and keep
@@ -301,23 +302,21 @@ impl GlobalAdjust {
         }
         // `v` moved the share `a` of the way to `top` (a > 0) or to 0 (a < 0).
         let toward = |v: f32, a: f32, top: f32| if a >= 0.0 { v + (top - v) * a } else { v * (1.0 + a) };
-        let mut out = c;
+        // The display color through the first three steps, which is converted once, at the end.
+        let mut shown = c.to_rgb();
         if sat != 0.0 || bri != 0.0 {
-            let [h, s, v] = out.to_hsb();
-            out = Color::from_hsb(h, (s * (1.0 + sat)).clamp(0.0, 1.0), toward(v.clamp(0.0, 1.0), bri, 1.0));
+            let [h, s, v] = rgb_to_hsb(shown);
+            shown = hsb_to_rgb([h, (s * (1.0 + sat)).clamp(0.0, 1.0), toward(v.clamp(0.0, 1.0), bri, 1.0)]);
         }
         if temp != 0.0 {
-            let [r, g, b] = out.to_rgb();
-            out = Color::rgb((r + 0.2 * temp).clamp(0.0, 1.0), g.clamp(0.0, 1.0), (b - 0.2 * temp).clamp(0.0, 1.0));
+            let [r, g, b] = shown;
+            shown = [(r + 0.2 * temp).clamp(0.0, 1.0), g.clamp(0.0, 1.0), (b - 0.2 * temp).clamp(0.0, 1.0)];
         }
-        if lum != 0.0 {
-            let Lab { l, a, b } = match out {
-                Color::Lab { l, a, b } => Lab::new(l, a, b),
-                _ => out.to_lab(),
-            };
-            out = Color::lab(toward(l.clamp(0.0, 100.0), lum, 100.0), a, b);
+        if lum == 0.0 {
+            return clamped(c.showing(shown));
         }
-        clamped(keep_model(c, out))
+        let Lab { l, a, b } = if shown == c.to_rgb() { c.to_lab() } else { srgb_to_lab(shown) };
+        clamped(keep_model(c, Color::lab(toward(l.clamp(0.0, 100.0), lum, 100.0), a, b)))
     }
 }
 
@@ -408,10 +407,9 @@ impl RowMap {
                 let [h, s, v] = c.to_hsb();
                 if s <= 0.0 {
                     if self.own_model { c.in_model(self.to.model()) } else { c }
-                } else if self.own_model {
-                    Color::from_hsb(h + self.turn, s, v).in_model(self.to.model())
                 } else {
-                    keep_model(c, Color::from_hsb(h + self.turn, s, v))
+                    let model = if self.own_model { self.to.model() } else { c.model() };
+                    Color::from_display_rgb_in(hsb_to_rgb([h + self.turn, s, v]), model)
                 }
             }
         }
@@ -721,7 +719,7 @@ impl Rng {
     pub fn saturation_brightness(&mut self, c: Color) -> Color {
         let [h, s, _] = c.to_hsb();
         let (s2, v2) = (self.range(0.25, 1.0), self.range(0.3, 1.0));
-        keep_model(c, Color::from_hsb(h, if s <= 0.0 { 0.0 } else { s2 }, v2))
+        Color::from_display_rgb_in(hsb_to_rgb([h, if s <= 0.0 { 0.0 } else { s2 }, v2]), c.model())
     }
 }
 
@@ -991,6 +989,46 @@ mod tests {
             };
             assert!(comps.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{out:?}");
         }
+    }
+
+    /// Under a working RGB space other than sRGB, the adjusted, hue-shifted and randomized colors
+    /// show as the display colors worked out, converted into the working space once.
+    #[test]
+    fn recolored_colors_show_as_worked_out_under_a_wide_working_space() {
+        crate::tests::in_prophoto(|| {
+            let shows = |c: Color, want: [f32; 3], what: &str| {
+                let got = c.to_rgb();
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{what}: {c:?} shows {got:?}, not {want:?}");
+            };
+            let c = Color::rgb(0.5, 0.3, 0.4);
+            let [h, s, v] = c.to_hsb();
+            let [r, g, b] = c.to_rgb();
+            let half = [h, s * 0.5, v];
+            shows(adjust(-0.5, 0.0, 0.0, 0.0).apply(c), hsb_to_rgb(half), "saturation");
+            shows(adjust(0.0, 0.0, 0.5, 0.0).apply(c), [r + 0.1, g, b - 0.1], "temperature");
+            let [r2, g2, b2] = hsb_to_rgb(half);
+            let mut lab = srgb_to_lab([r2 + 0.1, g2, b2 - 0.1]);
+            lab.l *= 0.8;
+            shows(adjust(-0.5, 0.0, 0.5, -0.2).apply(c), crate::cms::lab::lab_to_srgb(lab), "all the steps");
+            // A row whose key color turns from red to green turns `c` by the same hue.
+            let (red, green) = (Color::rgb(0.9, 0.1, 0.1), Color::rgb(0.1, 0.9, 0.1));
+            let turn = green.to_hsb()[0] - red.to_hsb()[0];
+            let row = RowMap::new(Method::HueShift, &[red, c], green);
+            shows(row.map(c), hsb_to_rgb([h + turn, s, v]), "hue shift");
+            let lab = Color::lab(60.0, -40.0, 30.0);
+            let own = RowMap::new(Method::HueShift, &[red, c], lab).with_own_model(true).map(c);
+            assert!(matches!(own, Color::Lab { .. }), "{own:?}");
+            shows(own, hsb_to_rgb([h + lab.to_hsb()[0] - red.to_hsb()[0], s, v]), "hue shift into the new color's model");
+            let [s2, v2] = {
+                let mut rng = Rng::new(3);
+                [rng.range(0.25, 1.0), rng.range(0.3, 1.0)]
+            };
+            shows(Rng::new(3).saturation_brightness(c), hsb_to_rgb([h, s2, v2]), "random saturation and brightness");
+            // A gray has no saturation to change, so it keeps its numbers.
+            let gray = Color::rgb(0.4, 0.4, 0.4);
+            assert_eq!(adjust(0.5, 0.0, 0.0, 0.0).apply(Color::gray(0.4)), Color::gray(0.4));
+            shows(adjust(0.5, 0.0, 0.0, 0.0).apply(gray), gray.to_rgb(), "gray");
+        });
     }
 
     #[test]

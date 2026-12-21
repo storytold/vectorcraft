@@ -38,6 +38,28 @@ fn rebase_moves_fills_by_the_box_and_strokes_by_their_inflated_box() {
     assert_eq!((start(a.fill_paint()), start(a.stroke_paint())), (Point::new(100.0, 0.0), Point::new(95.0, 0.0)));
 }
 
+/// The gradients kept for a print plate follow a move between boxes and a warp of the linear
+/// gradients, when the fill and stroke themselves have no gradient.
+#[test]
+fn plate_sources_follow_boxes_and_warps() {
+    use craft_geom::{Affine, Point, Rect};
+    use vectorcraft_color::{Gradient, GradientGeom, GradientPaint};
+    let placed = |x: f64| {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.geom = Some(GradientGeom { start: Point::new(x, 0.0), end: Point::new(x + 10.0, 0.0), aspect: 1.0, focal: None });
+        Some(Box::new(Paint::Gradient(Box::new(g))))
+    };
+    let mut a = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    a.fill_mut().unwrap().plate_source = placed(0.0);
+    a.stroke_mut().unwrap().plate_source = placed(-5.0);
+    let starts = |a: &Appearance| a.drawing_gradients().map(|g| g.geom.unwrap().start).collect::<Vec<_>>();
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 300.0, 100.0));
+    a.rebase_gradients(from, to);
+    assert_eq!(starts(&a), [Point::new(100.0, 0.0), Point::new(95.0, 0.0)]);
+    a.warp_linear_gradients(to, &|_| Affine::translate((0.0, 7.0)));
+    assert_eq!(starts(&a), [Point::new(100.0, 7.0), Point::new(95.0, 7.0)]);
+}
+
 #[test]
 fn items_by_index() {
     let mut a = Appearance::default_art();
@@ -585,6 +607,101 @@ fn aligned_rows_never_cross() {
     assert_eq!(align(&[1, 2], &[2, 1], |a, b| a == b).iter().filter(|m| m.is_some()).count(), 1);
     assert_eq!(align(&[1, 2, 3], &[9, 1, 3], |a, b| a == b), vec![Some(1), None, Some(2)]);
     assert_eq!(align::<i32>(&[], &[1], |a, b| a == b), Vec::<Option<usize>>::new());
+}
+
+/// A closed path's width profile with a width point at 0.25 (factor 6) and the stroke's weight
+/// held at 0.75, its seam pair snapped onto the loop through the two.
+fn smooth_loop() -> WidthProfile {
+    let mut points = vec![(0.0, 1.0, 1.0), (0.25, 6.0, 6.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+    WidthProfile::snap_seam(&mut points);
+    WidthProfile { points }
+}
+
+/// Slopes of the left side just after `t` and just before it, by finite differences.
+fn slopes_either_side(p: &WidthProfile, t: f64) -> (f64, f64) {
+    const H: f64 = 1e-6;
+    let at = |u: f64| p.at(u.rem_euclid(1.0)).0;
+    let wrap = |u: f64| if u <= 0.0 { 1.0 } else { u };
+    ((p.at(t + H).0 - at(t)) / H, (at(wrap(t)) - at(wrap(t) - H)) / H)
+}
+
+/// A seam snapped onto the loop through the other points takes the loop's width at the start, so
+/// it is neither the stroke's weight nor a step, and the width keeps its slope across the start.
+#[test]
+fn a_smooth_seam_keeps_the_width_and_its_slope_across_the_start() {
+    let p = smooth_loop();
+    assert!(p.smooth_seam() && !p.seam_is_weight());
+    let (first, last) = (p.points[0], p.points[3]);
+    assert_eq!((first.1, first.2), (last.1, last.2));
+    assert!(first.1 > 1.0 + 1e-3 && first.1 < 6.0, "{first:?}");
+    let (after, before) = slopes_either_side(&p, 0.0);
+    assert!((after - before).abs() < 1e-3 * after.abs().max(1.0), "{after} after the start, {before} before it");
+    // Two points half a turn apart: the width falls away from the wide one alike on both sides.
+    for d in [0.1, 0.2, 0.4] {
+        let (ahead, behind) = (p.at(0.25 + d).0, p.at((0.25 - d).rem_euclid(1.0)).0);
+        assert!((ahead - behind).abs() < 1e-9, "{ahead} vs {behind} at {d}");
+    }
+}
+
+/// Slope roots on a smooth seam read the loop. From 0.75 to 0.25, across the start, the width rises
+/// from 1 to 6 with a slope of 60u(1 - u), which is 7.5 at u = 0.1464 and 0.8536.
+#[test]
+fn slope_roots_read_the_loop_across_a_smooth_seam() {
+    let p = smooth_loop();
+    for (lo, hi, want) in [(0.0, 1.0, vec![0.17678, 0.82322]), (0.0, 0.2, vec![0.17678]), (0.8, 1.0, vec![0.82322])] {
+        let roots = p.slope_roots(true, lo, hi, 7.5);
+        for t in want {
+            assert!(roots.iter().any(|r| (r - t).abs() < 1e-5), "no {t} in {roots:?}");
+        }
+    }
+}
+
+/// The Profile list's own ends stay as they are on a closed path: a matched seam with its own
+/// width is not on the loop, so Lens keeps its pointed tip and Pinch its full ends.
+#[test]
+fn preset_seams_are_not_smooth() {
+    for id in ["lens", "pinch", "wave"] {
+        let p = WidthProfile::preset(id).unwrap();
+        assert!(!p.smooth_seam(), "{id}");
+    }
+    let lens = WidthProfile::lens();
+    assert_eq!(lens.at(0.0), (0.0, 0.0));
+    assert!((lens.at(0.25).0 - 0.625).abs() < 1e-12);
+}
+
+/// Moving where a smooth profile starts turns its points round the loop: the seam stays smooth and
+/// every width is the one that was there. A point that lands on the new start stays a point of
+/// the loop, just inside it.
+#[test]
+fn a_moved_start_keeps_a_smooth_seam_smooth() {
+    let p = smooth_loop();
+    for (start, near) in [(0.4, 1e-9), (0.75, 1e-2), (0.25, 1e-2)] {
+        let turned = p.shifted_by(start);
+        assert!(turned.smooth_seam(), "{start}: {:?}", turned.points);
+        assert_eq!(turned.points.len(), p.points.len(), "{start}");
+        for u in [0.05, 0.3, 0.4, 0.55, 0.8, 0.99] {
+            let (got, want) = (turned.at(u).0, p.at((u - start).rem_euclid(1.0)).0);
+            assert!((got - want).abs() < near, "{start} at {u}: {got}, not {want}");
+        }
+    }
+    // Points closer together than the inset keep their order, stay off the seam and make no step.
+    for gap in [2e-5, 1.5e-6, 1.05e-6, 5e-7] {
+        let mut points = vec![(0.0, 1.0, 1.0), (0.25, 2.0, 2.0), (0.25 + gap, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert!(turned.smooth_seam(), "{:?}", turned.points);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0]);
+        assert!(turned.points[2].0 - turned.points[1].0 > 1e-7, "{gap}: {:?}", turned.points);
+    }
+    // A step that lands on the new start, or whose halves lie either side of the place where points
+    // count as on it, stays one step.
+    for (a, b) in [(0.25, 0.25), (0.249_998_999_8, 0.249_999_000_2)] {
+        let mut points = vec![(0.0, 1.0, 1.0), (a, 2.0, 2.0), (b, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let turned = WidthProfile { points }.shifted_by(0.75);
+        assert_eq!(turned.points[1..3].iter().map(|q| q.1).collect::<Vec<_>>(), [2.0, 3.0], "{:?}", turned.points);
+        assert!(turned.smooth_seam() && turned.points[2].0 - turned.points[1].0 <= 1e-9, "{:?}", turned.points);
+    }
 }
 
 #[test]

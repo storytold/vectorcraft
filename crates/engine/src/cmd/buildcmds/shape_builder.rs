@@ -1,11 +1,12 @@
 use super::{
-    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, b, bad, check_numbers,
-    f64_or, fill_param, finite, gap_param, ids_json, json, marquee_param, named_ids, number_or, outermost, paint_param, po, point_param,
-    points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
+    Arc, Beside, BuilderMap, EngineError, FillRule, Node, NodeId, PathData, Point, Rect, Result, Session, Touched, Value, as_one_key, b, bad,
+    check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids, number_or, outermost, paint_param,
+    po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, root_ids, sb_gaps_too_many, shape_node, switch_or,
 };
 
 pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shapeBuilder.merge";
+    const WINDING_WARNING: &str = "Some lines inside what is left of a path were removed: the path overlaps itself more than 256 times.";
     let marquee = marquee_param(p, C)?;
     let pts = match points_param(p, "points") {
         Some(pts) => pts,
@@ -43,7 +44,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     let shared = s.tool.shape_builder_map().filter(|(_, g)| *g == gap);
     let prepared = s.tool.shape_builder_merge();
     let label = if erase { "Shape Builder Delete" } else { "Shape Builder" };
-    let (ids, merged, touched, split) = s.edit(label, |d, sel| {
+    let (ids, merged, touched, split, winding_limited) = s.edit(label, |d, sel| {
         let (shapes, leaves) = b::shape_builder_shapes(d, &roots, open_filled_as_closed);
         let built;
         let map = match &shared {
@@ -73,15 +74,35 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         {
             // The path keeps the rest of it, and a copy of it with the run under the click goes
             // directly above it; the other objects stay as they are. Gradients fitted to the
-            // path's bounds keep that fit on both.
+            // path's bounds keep that fit on both. A key of a blend stays one object: a path
+            // with both, or a group of them when the run takes paint of its own.
             if let Some(n) = d.node_mut(leaf.id) {
                 n.pin_gradients();
             }
-            let pieces = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
+            let pieces: Vec<PathData> = [rest, PathData::single(run)].into_iter().filter(|pd| !pd.is_empty()).collect();
             let mut replaced = Beside::replacing(d, &[leaf.id]);
-            let new_ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
+            let paint = d.node(leaf.id).map(|n| n.appearance.stroke_paint());
+            let own_paint = fill.is_some() && fill != paint;
+            let (new_ids, split) = if own_paint && is_blend_key(d, leaf.id) {
+                let mut nodes: Vec<Node> = pieces.into_iter().map(|pd| remnant(d, leaf, pd, None)).collect();
+                if let Some(rest) = nodes.first_mut() {
+                    rest.id = leaf.id;
+                }
+                if let (Some(f), Some(run)) = (&fill, nodes.last_mut()) {
+                    run.appearance.set_stroke(f.clone());
+                }
+                let nodes = as_one_key(d, leaf.id, nodes);
+                let ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+                let split = nodes.last().map(|n| n.children().and_then(|c| c.last()).map_or(n.id, |c| c.id));
+                replaced.put(d, leaf.id, nodes)?;
+                (ids, split)
+            } else {
+                let ids = replace_with_pieces(d, &mut replaced, leaf.id, pieces)?;
+                let split = ids.last().copied();
+                (ids, split)
+            };
             replaced.finish(d)?;
-            let split = *new_ids.last().ok_or(EngineError::NoNode(leaf.id))?;
+            let split = split.ok_or(EngineError::NoNode(leaf.id))?;
             // Pick Color From Color Swatches (or `fill`): the stroke takes that paint.
             if let Some(f) = &fill
                 && let Some(n) = d.node_mut(split)
@@ -93,7 +114,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             sel.set(ids.iter().copied());
             let mut touched = Touched::default();
             touched.add(map.hit(q, Some(tol)));
-            return Ok((ids, None, touched, Some(split)));
+            return Ok((ids, None, touched, Some(split), false));
         }
         let touched = map.merge_touched(&pts, marquee, piece_tol);
         if touched.is_empty() {
@@ -172,8 +193,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             outs.push(out);
         }
         let new_ids = replace_leaves(d, &roots, &leaves, outs)?;
+        // A key of a blend that stays whole takes the merged shape in as part of it.
+        let merged_id = merged_id.map(|m| match style_src.and_then(|i| leaves.get(i)) {
+            Some(leaf) if d.node(m).is_none() => leaf.id,
+            _ => m,
+        });
         sel.set(new_ids.iter().copied());
-        Ok((new_ids, merged_id, touched, None))
+        Ok((new_ids, merged_id, touched, None, geometry.winding_limited))
     })?;
     let mut out = json!({
         "ids": ids_json(&ids),
@@ -184,6 +210,9 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     });
     if let Some(e) = split {
         out["split"] = json!(e.0);
+    }
+    if winding_limited {
+        out["warning"] = json!(WINDING_WARNING);
     }
     Ok(out)
 }

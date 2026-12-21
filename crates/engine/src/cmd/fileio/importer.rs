@@ -14,7 +14,7 @@
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
-//! An importer at plug-in API level 4 may also return point type, embedded images, top-level
+//! An importer at plug-in API level 4 may also return point type, embedded images, nested
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
@@ -357,15 +357,7 @@ fn build(
     let count = objects.len();
     let first = doc.layers.first().map(|l| (**l).clone());
     let first = first.unwrap_or_else(|| Node::layer(doc.alloc_id(), "Layer 1", LayerColor::Preset(0)));
-    let mut owner = vec![0usize; count];
-    for (li, l) in layers.iter().enumerate() {
-        for &k in &l.objects {
-            if let Some(o) = owner.get_mut(k) {
-                *o = li;
-            }
-        }
-    }
-    let mut members: Vec<Vec<Arc<Node>>> = vec![Vec::new(); layers.len().max(1)];
+    let mut members = Vec::with_capacity(count);
     let mut ids = Vec::with_capacity(count);
     let mut fonts = std::collections::BTreeSet::new();
     for (i, o) in objects.into_iter().enumerate() {
@@ -385,35 +377,42 @@ fn build(
             return Err(format!("plug-in output: {at}: it reaches more than {MAX_COORD} pt from the origin"));
         }
         ids.push(node.id);
-        if let Some(list) = owner.get(i).and_then(|&li| members.get_mut(li)) {
-            list.push(Arc::new(node));
-        }
+        members.push(Some(Arc::new(node)));
     }
-    let built: Vec<Arc<Node>> = if layers.is_empty() {
+    doc.layers = if layers.is_empty() {
         let mut layer = first;
         if let Some(children) = layer.children_mut() {
-            *children = members.into_iter().next().unwrap_or_default();
+            *children = members.into_iter().flatten().collect();
         }
         vec![Arc::new(layer)]
     } else {
-        layers
-            .into_iter()
-            .zip(members)
-            .enumerate()
-            .map(|(li, (l, children))| {
-                let mut layer = Node::layer(doc.alloc_id(), &l.name, LayerColor::Preset((li % LAYER_COLORS.len()) as u8));
-                layer.visible = l.visible;
-                layer.locked = l.locked;
-                if let Some(c) = layer.children_mut() {
-                    *c = children;
-                }
-                Arc::new(layer)
-            })
-            .collect()
+        layers.into_iter().enumerate().map(|(li, l)| build_layer(doc, l, li, &mut members)).collect::<std::result::Result<Vec<_>, _>>()?
     };
-    doc.layers = built;
+    if doc.too_deep(None) {
+        return Err(format!("plug-in output: objects nested more than {} deep", vectorcraft_doc::MAX_DEPTH));
+    }
     warnings.extend(crate::cmd::fonts::set_font_warning(fonts));
     Ok(ids)
+}
+
+/// Assemble the validated layer tree, consuming each object at its one position.
+fn build_layer(doc: &mut Document, l: import::OutLayer, index: usize, members: &mut [Option<Arc<Node>>]) -> std::result::Result<Arc<Node>, String> {
+    let mut layer = Node::layer(doc.alloc_id(), &l.name, LayerColor::Preset((index % LAYER_COLORS.len()) as u8));
+    layer.visible = l.visible;
+    layer.locked = l.locked;
+    let mut children = Vec::with_capacity(l.children.len());
+    for (i, child) in l.children.into_iter().enumerate() {
+        children.push(match child {
+            import::OutLayerChild::Object(k) => {
+                members.get_mut(k).and_then(Option::take).ok_or_else(|| format!("plug-in output: object {k} must be in exactly one layer"))?
+            }
+            import::OutLayerChild::Layer(child) => build_layer(doc, child, i, members)?,
+        });
+    }
+    if let Some(c) = layer.children_mut() {
+        *c = children;
+    }
+    Ok(Arc::new(layer))
 }
 
 /// Point type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill

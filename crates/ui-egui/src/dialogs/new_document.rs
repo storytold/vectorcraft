@@ -6,6 +6,10 @@
 //! size keeps the dialog open with the reason; saved-preset edits and the Manage Profiles buttons
 //! reach the app through [`pump`].
 //!
+//! With Preferences › General › New Document › Offer a Clipboard Preset Sized to Copied Art on and eligible art copied,
+//! Recent starts with a Clipboard card as large as the art. The dialog and New Without Dialog both start with those
+//! settings. Preset cards smaller than the art show "Too small" before their titles.
+//!
 //! The dialog's fields, as `ui.dialog.set` reads and writes them, are `file.new`'s params
 //! (`name` is the document's name, `width`, `height` (pt), `units`, `artboards`, `artboardLayout`,
 //! `bleed`, `backgroundContents`, `colorMode`, `rasterEffectsPpi`, `previewMode`,
@@ -18,7 +22,7 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Background, ColorMode, Unit};
+use vectorcraft_doc::{Background, CanvasKind, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
 use craft::behavior::{ColumnWidth, IconId};
@@ -32,7 +36,8 @@ use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::form_dialogs::{
-    CardCx, CardSource, DetailsCx, DocumentCard, DocumentSettings, HostedNewDocument, NewDocumentDialog, Orientation, PresetCategory,
+    CardCx, CardSource, DetailsCx, DocumentCard, DocumentSettings, HostedNewDocument, NewDocumentDialog, NewDocumentWords, Orientation,
+    PresetCategory,
 };
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
@@ -46,7 +51,7 @@ use super::host::open_held;
 use crate::VectorcraftApp;
 
 /// The fields `file.new` takes.
-const PARAMS: [&str; 14] = [
+const PARAMS: [&str; 15] = [
     "preset",
     "name",
     "width",
@@ -57,6 +62,7 @@ const PARAMS: [&str; 14] = [
     "bleed",
     "backgroundContents",
     "colorMode",
+    "canvas",
     "rasterEffectsPpi",
     "previewMode",
     "alignNewObjectsToPixelGrid",
@@ -182,6 +188,11 @@ pub(crate) struct Setup {
     has_profile_folder: bool,
     /// Numbers Without Units Are Points.
     bare_points: bool,
+    /// The settings of the Clipboard card, read once as the dialog opens ([`newdoc::clipboard_preset`]): a Custom
+    /// document the size of the art on the internal clipboard, in Preferences › Units › General. None unless
+    /// Preferences › General › New Document › Offer a Clipboard Preset Sized to Copied Art is on and the clipboard holds
+    /// objects of a size a document can have.
+    clipboard: Option<DocSettings>,
 }
 
 impl Setup {
@@ -192,8 +203,39 @@ impl Setup {
             profiles: newdoc::profile_names().map(|name| (name, app.session.new_doc_profile_file(name))).collect(),
             has_profile_folder: app.session.new_doc_profile_dir().is_some(),
             bare_points: app.session.prefs.numbers_without_units_are_points,
+            clipboard: newdoc::clipboard_preset(&app.session),
         }
     }
+}
+
+/// The Clipboard card ([`Setup::clipboard`]), in the units chosen in Preset Details when units were chosen there.
+fn clipboard_card(clipboard: &DocSettings, values: &VcNewDocument, words: &NewDocumentWords) -> DocumentCard<VcNewDocument> {
+    let mut s = clipboard.clone();
+    if values.units_chosen {
+        s.set_units(values.settings.units);
+    }
+    let line = s.size_label();
+    DocumentCard::new(words.clipboard.clone(), line, VcNewDocument { title: values.title.clone(), ..VcNewDocument::of(s) }, CardSource::Clipboard)
+}
+
+/// Whether a page `w` × `h` (pt) is narrower or shorter than the art on the clipboard (`clipboard`).
+fn smaller_than(w: f64, h: f64, clipboard: &DocSettings) -> bool {
+    const EPSILON: f64 = 1e-6;
+    w + EPSILON < clipboard.width || h + EPSILON < clipboard.height
+}
+
+/// `card` with "Too small" before its title, and the art's size in its hover text, when its page is smaller than the
+/// art on the clipboard ([`Setup::clipboard`]); unchanged without a Clipboard card. The size line stays as it was.
+fn mark_smaller(mut card: DocumentCard<VcNewDocument>, setup: &Setup) -> DocumentCard<VcNewDocument> {
+    let Some(clipboard) = &setup.clipboard else { return card };
+    let (w, h) = card.settings.page();
+    if !smaller_than(w, h, clipboard) {
+        return card;
+    }
+    let size = DocSettings { units: card.settings.settings.units, ..clipboard.clone() }.size_label();
+    card.title = text(&format!("{} · {}", tl!("Too small"), card.title.as_str()));
+    card.tooltip = Some(crate::i18n::fmt(tl!("Smaller than the art on the clipboard ({size})"), &[("size", size.as_str())]));
+    card
 }
 
 /// What the dialog's session keeps for the Preset Details rows.
@@ -210,8 +252,8 @@ pub(crate) struct Memory {
     units_chosen: bool,
     /// The four bleed fields were unlinked.
     bleed_split: bool,
-    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces: None
-    /// before the first frame, when the settings are still in the units of the entry they were filled from.
+    /// The units of the settings as the dialog last saw them, which a `ui.dialog.set` of the units replaces.
+    /// Opening seeds the actual initial units before either a registered edit or the first frame.
     units: Option<Unit>,
 }
 
@@ -236,7 +278,7 @@ impl DocumentSettings for VcNewDocument {
     /// A3 are two documents (#2860).
     fn same_document(&self, other: &Self) -> bool {
         let (a, b) = (&self.settings, &other.settings);
-        (a.width, a.height, a.units, a.color_mode, a.background) == (b.width, b.height, b.units, b.color_mode, b.background)
+        (a.width, a.height, a.units, a.color_mode, a.background, a.canvas) == (b.width, b.height, b.units, b.color_mode, b.background, b.canvas)
     }
 
     fn fits(&self) -> bool {
@@ -269,29 +311,31 @@ impl DocumentSettings for VcNewDocument {
     }
 
     fn preset_card(preset: &DocSettings, cx: &CardCx<'_, Self>) -> DocumentCard<Self> {
-        built_in_card(preset, cx.values, cx.orientation)
+        mark_smaller(built_in_card(preset, cx.values, cx.orientation), cx.setup)
     }
 
+    /// The Clipboard card first when [`Setup::clipboard`] has one (the dialog opens on it), then the recent documents.
     fn recent_cards(cx: &CardCx<'_, Self>) -> Vec<DocumentCard<Self>> {
         let now = &cx.values.settings;
-        cx.recents
-            .iter()
-            .map(|recent| {
-                let s = &recent.settings;
-                // The entry the fields were filled from shows the units chosen in Preset Details, which
-                // the new document will have (#2078); the others keep their own. Two entries of one size
-                // differ in their units, so only the one in the units the fields came from is that entry.
-                let from = cx.values.entry_units.unwrap_or(now.units);
-                let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
-                let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
-            })
-            .collect()
+        let clipboard = cx.setup.clipboard.as_ref().map(|c| clipboard_card(c, cx.values, cx.words));
+        let recents = cx.recents.iter().map(|recent| {
+            let s = &recent.settings;
+            // The entry the fields were filled from shows the units chosen in Preset Details, which
+            // the new document will have (#2078); the others keep their own. Entries of one size
+            // can differ in their original units or canvas kind.
+            let from = cx.values.entry_units.unwrap_or(now.units);
+            let chosen = (s.name.as_str(), s.width, s.height, s.units, s.canvas) == (now.name.as_str(), now.width, now.height, from, now.canvas);
+            let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
+            let name = card_name(&s.name);
+            let title = if s.canvas.is_infinite() { text(&format!("{} · {name}", tl!("Infinite"))) } else { text(name) };
+            mark_smaller(DocumentCard::new(title, card_line(&shown), recent.clone(), CardSource::Recent), cx.setup)
+        });
+        clipboard.into_iter().chain(recents).collect()
     }
 
-    fn saved_card(name: &str, saved: &Self, _cx: &CardCx<'_, Self>) -> DocumentCard<Self> {
+    fn saved_card(name: &str, saved: &Self, cx: &CardCx<'_, Self>) -> DocumentCard<Self> {
         // PLAN: `CardSource::Saved` takes a `PresetId` this hook is not given; the framework sets the source of a saved row.
-        DocumentCard::new(text(name), saved.settings.size_label(), saved.clone(), CardSource::Recent)
+        mark_smaller(DocumentCard::new(text(name), saved.settings.size_label(), saved.clone(), CardSource::Recent), cx.setup)
     }
 
     /// A card sets everything but the document's name, and keeps the units chosen in Preset Details. A pixel card in
@@ -603,8 +647,8 @@ fn size_field(ui: &mut egui::Ui, name: &Label, points: &mut f64, lengths: Length
     }
 }
 
-/// The rows of Advanced Options: Color Mode, Raster Effects, Preview Mode and Align New Objects to
-/// Pixel Grid.
+/// The rows of Advanced Options: Color Mode, Canvas, Raster Effects, Preview Mode and Align New
+/// Objects to Pixel Grid.
 fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     let modes: Vec<Entry<ColorMode>> = COLOR_MODES.iter().map(|(m, name)| Entry::new(*m, text(tl!(name)))).collect();
     let ppi: Vec<Entry<u32>> = RASTER_PPI.iter().map(|(v, name)| Entry::new(*v as u32, text(tl!(name)))).collect();
@@ -625,6 +669,7 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
             s.color_mode = m;
         }
     });
+    canvas_field(ui, &mut s.canvas);
     Field::new(effects.clone()).show(ui, |ui, _| {
         // A resolution none of the entries is (a saved preset's 144 ppi) shows as its own value, under the entry value 0.
         let current = RASTER_PPI.iter().find(|(v, _)| *v == s.raster_effects_ppi).map_or(0, |(v, _)| *v as u32);
@@ -644,6 +689,18 @@ fn advanced(ui: &mut egui::Ui, s: &mut DocSettings) {
     if let Some(on) = align.events.committed().copied() {
         s.align_new_objects_to_pixel_grid = on;
     }
+}
+
+/// The Canvas choice of Advanced Options: a standard canvas, or an infinite one that holds art much
+/// farther from the origin and zooms further.
+fn canvas_field(ui: &mut egui::Ui, canvas: &mut CanvasKind) {
+    let entries = [Entry::new(CanvasKind::Standard, text(tl!("Standard"))), Entry::new(CanvasKind::Infinite, text(tl!("Infinite")))];
+    let name = text(tl!("Canvas"));
+    Field::new(name.clone()).show(ui, |ui, _| {
+        if let Some(c) = Select::new(name.clone(), Bind::given(*canvas), &entries).show(ui).events.committed().copied() {
+            *canvas = c;
+        }
+    });
 }
 
 /// More Settings' pop-up: the artboard layout, spacing and columns. All three are off with one
@@ -753,7 +810,7 @@ fn manage_profiles(ui: &mut egui::Ui, setup: &Setup, action: &mut Option<String>
 /// The columns of Manage Profiles' rows: the profile's name, Edit and Reset.
 const PROFILE_COLUMNS: [ColumnWidth; 3] = [ColumnWidth::Content, ColumnWidth::Content, ColumnWidth::Content];
 
-/// The category of the settings New Document opens on: the most recent, else Print.
+/// The category New Document opens on without a Clipboard card: Recent when it has entries, otherwise Print.
 fn first_category(app: &VectorcraftApp) -> &'static str {
     if app.session.prefs.recent_new_docs.is_empty() { "Print" } else { "Recent" }
 }
@@ -778,8 +835,15 @@ fn first_settings(app: &VectorcraftApp, category: &str) -> Option<VcNewDocument>
     })
 }
 
-/// The settings New Document opens on.
-fn offered(app: &VectorcraftApp) -> VcNewDocument {
+/// The initial settings for both New Document commands: Clipboard, then the most recent entry, then Letter.
+fn offered(app: &VectorcraftApp, clipboard: Option<&DocSettings>) -> VcNewDocument {
+    if let Some(clipboard) = clipboard {
+        return VcNewDocument {
+            title: app.session.peek_untitled().to_string(),
+            entry_units: Some(clipboard.units),
+            ..VcNewDocument::of(clipboard.clone())
+        };
+    }
     first_settings(app, first_category(app)).unwrap_or_else(|| VcNewDocument {
         title: app.session.peek_untitled().to_string(),
         settings: DocSettings { units: app.session.default_units(), ..DocSettings::default() },
@@ -797,19 +861,20 @@ pub(crate) fn name_words(app: &VectorcraftApp) -> Option<WordRows> {
     open.then(|| WordRows::new().row(craft::i18n::Word::keyed("newDocument.name", "Name"), tl!("Document Name")))
 }
 
-/// Open New Document on the most recent settings (or Letter), named after the next untitled
-/// document, in Preferences › Units › General.
+/// Open New Document with the next untitled name and the initial settings from [`offered`].
 pub fn open(app: &mut VectorcraftApp) {
     let Some(ctx) = app.ui_ctx.clone() else {
         app.status(tl!("There is no window to show New Document in."));
         return;
     };
-    let first = offered(app);
+    let setup = Setup::of(app);
+    let first = offered(app, setup.clipboard.as_ref());
+    let memory = Memory { units: Some(first.settings.units), ..Memory::default() };
     let categories: Vec<PresetCategory<DocSettings>> = newdoc::category_names()
         .skip(2)
         .filter_map(|name| Some(PresetCategory::new(name, text(tl!(name)), newdoc::category(&app.session, name)?)))
         .collect();
-    let setup = Setup::of(app);
+    let opens_on_print = app.session.prefs.recent_new_docs.is_empty() && setup.clipboard.is_none();
     let mut saved = PresetLibrary::new();
     for preset in &app.session.prefs.new_doc_presets {
         // The engine keeps names the library refuses (an empty one); such a preset is not offered here.
@@ -819,9 +884,10 @@ pub fn open(app: &mut VectorcraftApp) {
     let mut dialog = HostedNewDocument::<VcNewDocument>::new(&ctx, first, move |options| {
         NewDocumentDialog::over(Bind::bound(options)).categories(categories.clone()).setup(setup.clone()).saved_after_recent(true).recent_items(true)
     })
+    .memory(memory)
     .saved(saved)
     .recent(recent);
-    if app.session.prefs.recent_new_docs.is_empty() {
+    if opens_on_print {
         dialog = dialog.tab("Print");
     }
     open_held(app, dialog, |app, answer| {
@@ -931,7 +997,8 @@ fn report_profile(app: &mut VectorcraftApp, r: &Value) {
 /// New Without Dialog (`file.newWithoutDialog`, Cmd+Alt+N): create the document [`open`] would
 /// offer, as its Create would, without showing the dialog. A dialog already open stays open.
 pub fn create_without_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
-    let p = params(app, &offered(app));
+    let clipboard = newdoc::clipboard_preset(&app.session);
+    let p = params(app, &offered(app, clipboard.as_ref()));
     let r = app.run("file.new", Value::Object(p))?;
     report_profile(app, &r);
     Ok(r)
@@ -1039,6 +1106,7 @@ mod tests {
         let doc = &app.session.active().unwrap().doc;
         assert_eq!(doc.units, expected.settings.units);
         assert_eq!(doc.color_mode, expected.settings.color_mode);
+        assert_eq!(doc.canvas, expected.settings.canvas);
         assert_eq!(doc.artboards.len(), expected.settings.artboards as usize);
         assert_eq!(doc.artboards[0].rect.width(), expected.settings.width);
         assert_eq!(doc.artboards[0].rect.height(), expected.settings.height);
@@ -1179,6 +1247,7 @@ mod tests {
             ("Units", "units"),
             ("Background Contents", "backgroundContents"),
             ("Color Mode", "colorMode"),
+            ("Canvas", "canvas"),
             ("Raster Effects", "rasterEffectsPpi"),
             ("Preview Mode", "previewMode"),
         ] {
@@ -1189,8 +1258,10 @@ mod tests {
             assert_ne!(fields(&panel.app())[key], before, "Enter commits {label}");
         }
         assert_eq!(fields(&panel.app())["basedOn"], CUSTOM);
+        assert_eq!(fields(&panel.app())["canvas"], "infinite");
         let expected = fields(&panel.app());
         actual_create(&mut panel, &expected);
+        assert!(panel.app().session.active().unwrap().doc.canvas.is_infinite(), "the Canvas choice reaches the document");
     }
 
     /// A saved preset's Raster Effects resolution that the menu does not list shows as its own value, Create keeps it,
@@ -1442,6 +1513,131 @@ mod tests {
             );
             assert!(rects.iter().any(|rect| rect.fill == egui::Color32::WHITE && card.contains_rect(rect.rect)), "the card's paper is on the tile");
         }
+    }
+
+    /// An app in a window with a `width` × `height` pt rectangle copied onto the internal clipboard, and Offer a
+    /// Clipboard Preset Sized to Copied Art set to `offer`.
+    fn copied_rectangle(width: f64, height: f64, offer: bool) -> VectorcraftApp {
+        let mut app = app();
+        app.run("file.new", json!({"preset": "Letter"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": width, "height": height})).unwrap();
+        app.run("edit.copy", json!({})).unwrap();
+        app.session.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": offer})).unwrap();
+        app
+    }
+
+    /// The texts the open dialog draws.
+    fn drawn_texts(app: &mut VectorcraftApp) -> Vec<String> {
+        let out = laid_out(app);
+        crate::tests_labels::text_shapes(&out).into_iter().map(|(t, _)| t.galley.text().to_owned()).collect()
+    }
+
+    /// The preference is off by default, and New Document then offers no Clipboard card and does not open on the
+    /// copied art's size.
+    #[test]
+    fn without_the_preference_new_document_offers_no_clipboard_card() {
+        assert!(!Session::new().prefs.new_document_clipboard_preset, "off by default");
+        let mut app = copied_rectangle(300.0, 500.0, false);
+        assert!(app.session.clipboard.bounds().is_some(), "the rectangle is on the clipboard");
+        open(&mut app);
+        let f = fields(&app);
+        assert_ne!(f["basedOn"], json!(CUSTOM), "the dialog opens on a preset or Recent entry: {f}");
+        let drawn = drawn_texts(&mut app);
+        assert!(!drawn.iter().any(|t| t == "Clipboard"), "no Clipboard card: {drawn:?}");
+        assert!(!drawn.iter().any(|t| t.contains("Too small")), "no card is marked: {drawn:?}");
+    }
+
+    /// With the preference on, Recent starts with a Clipboard card as large as the copied art's visual bounds and the
+    /// dialog opens on it. The Recent Letter, shorter than the art, draws "Too small" in its title.
+    #[test]
+    fn the_clipboard_card_is_sized_to_the_copied_art() {
+        let mut app = copied_rectangle(300.0, 900.0, true);
+        let bounds = app.session.clipboard.bounds().unwrap();
+        assert!(bounds.width() >= 300.0 && bounds.height() >= 900.0, "the visual bounds hold the rectangle: {bounds:?}");
+        open(&mut app);
+        let f = fields(&app);
+        assert_eq!((f["width"].as_f64(), f["height"].as_f64()), (Some(bounds.width()), Some(bounds.height())), "{f}");
+        assert_eq!(f["basedOn"], json!(CUSTOM), "the Clipboard card is no preset `file.new` knows");
+        let drawn = drawn_texts(&mut app);
+        assert!(drawn.iter().any(|t| t == "Clipboard"), "Recent shows the Clipboard card: {drawn:?}");
+        assert!(drawn.iter().any(|t| t.starts_with("Too small") && t.contains("Letter")), "the Recent Letter is marked: {drawn:?}");
+        assert!(!drawn.iter().any(|t| t.contains("Clipboard") && t.contains("Too small")), "the Clipboard card fits its art: {drawn:?}");
+    }
+
+    /// Create on the Clipboard card makes a document as large as the copied art.
+    #[test]
+    fn create_on_the_clipboard_card_makes_a_document_of_its_size() {
+        let app = copied_rectangle(300.0, 500.0, true);
+        let bounds = app.session.clipboard.bounds().unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        panel.click("Create");
+        panel.frame();
+        let app = panel.app();
+        assert!(!app.dialogs().unwrap().with(|h| h.is_open::<Hosted>()), "{:?}", app.ui.status);
+        let board = app.session.active().unwrap().doc.artboards[0].rect;
+        assert_eq!((board.width(), board.height()), (bounds.width(), bounds.height()));
+    }
+
+    /// New Without Dialog makes the document the dialog opens on: the copied art's size with the preference on, and
+    /// the most recent entry with it off.
+    #[test]
+    fn new_without_dialog_uses_the_copied_art_size_when_enabled() {
+        let mut app = copied_rectangle(300.0, 500.0, true);
+        let bounds = app.session.clipboard.bounds().unwrap();
+        create_without_dialog(&mut app).unwrap();
+        let board = app.session.active().unwrap().doc.artboards[0].rect;
+        assert_eq!((board.width(), board.height()), (bounds.width(), bounds.height()));
+
+        let mut app = copied_rectangle(300.0, 500.0, false);
+        let bounds = app.session.clipboard.bounds().unwrap();
+        create_without_dialog(&mut app).unwrap();
+        let board = app.session.active().unwrap().doc.artboards[0].rect;
+        assert_ne!((board.width(), board.height()), (bounds.width(), bounds.height()));
+    }
+
+    /// With the preference on and nothing copied, New Document opens as it does without it.
+    #[test]
+    fn an_empty_clipboard_gives_no_clipboard_card() {
+        let mut app = app();
+        app.session.execute("prefs.set", &json!({"key": "newDocumentClipboardPreset", "value": true})).unwrap();
+        assert!(newdoc::clipboard_preset(&app.session).is_none());
+        open(&mut app);
+        assert_eq!(fields(&app)["basedOn"], json!("Letter"), "the dialog opens on Print's first preset");
+        let drawn = drawn_texts(&mut app);
+        assert!(!drawn.iter().any(|t| t == "Clipboard"), "{drawn:?}");
+    }
+
+    /// A card narrower or shorter than the copied art says so in its title and its hover text, as it is turned: Letter
+    /// is too short for 700 × 500 pt of art in portrait and holds it in landscape. A card at least as large in both
+    /// sides, and every card without a Clipboard card, is left as it was.
+    #[test]
+    fn cards_smaller_than_the_copied_art_are_marked() {
+        let session = Session::new();
+        let letter = DocSettings { units: Unit::Points, ..newdoc::find(&session, "Letter").unwrap() };
+        let a3 = newdoc::find(&session, "A3").unwrap();
+        let clipboard = DocSettings { name: CUSTOM.into(), width: 700.0, height: 500.0, units: Unit::Points, ..DocSettings::default() };
+        let setup = Setup { clipboard: Some(clipboard), ..Setup::default() };
+        let values = VcNewDocument::of(letter.clone());
+        let marked = |preset: &DocSettings, o, setup: &Setup| mark_smaller(built_in_card(preset, &values, o), setup);
+
+        let portrait = marked(&letter, Some(Orientation::Portrait), &setup);
+        assert_eq!(portrait.title.as_str(), "Too small · Letter");
+        assert_eq!(portrait.line, "612 × 792 pt", "the size line stays whole");
+        assert!(portrait.tooltip.as_deref().is_some_and(|t| t.contains("700 × 500 pt")), "{:?}", portrait.tooltip);
+        let landscape = marked(&letter, Some(Orientation::Landscape), &setup);
+        assert!(landscape.title.as_str() == "Letter" && landscape.tooltip.is_none(), "{}", landscape.title.as_str());
+        let large = marked(&a3, Some(Orientation::Portrait), &setup);
+        assert!(!large.title.as_str().contains("Too small"), "{}", large.title.as_str());
+        let without = marked(&letter, Some(Orientation::Portrait), &Setup::default());
+        assert_eq!(without, built_in_card(&letter, &values, Some(Orientation::Portrait)), "no Clipboard card, no mark");
+
+        let saved = VcNewDocument::of(DocSettings { width: 600.0, height: 600.0, ..letter });
+        let row = mark_smaller(DocumentCard::new(text("Mine"), saved.settings.size_label(), saved, CardSource::Recent), &setup);
+        assert_eq!(row.title.as_str(), "Too small · Mine", "a saved or Recent row is marked too");
     }
 
     /// Recent shows each entry as it was made: a portrait and a landscape A3 are two documents, and
@@ -1950,6 +2146,43 @@ mod tests {
         }
     }
 
+    /// Actual initial units, not a Recent entry's identity, govern every registered unit edit before the first draw.
+    #[test]
+    fn first_frame_unit_edits_use_the_actual_pixel_grid_units() {
+        const KEY: &str = "alignNewObjectsToPixelGrid";
+        for rendered_first in [true, false] {
+            let mut app = app();
+            app.run("file.new", json!({"units": "Points", "alignNewObjectsToPixelGrid": true})).unwrap();
+            general_units(&mut app, "Pixels");
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(1440.0, 1000.0));
+            open(&mut panel.app());
+            let initial = fields(&panel.app());
+            assert_eq!(initial["units"], "Pixels", "the actual initial units come from General");
+            assert_eq!(initial["basedOnUnits"], "Points", "the Recent entry retains its identity units");
+            assert_eq!(initial[KEY], json!(true), "the fixture starts with pixel alignment enabled");
+            if rendered_first {
+                panel.frame();
+            }
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(
+                fields(&panel.app())[KEY],
+                json!(false),
+                "leaving the actual Pixels units clears pixel alignment, even before a frame (rendered_first={rendered_first})"
+            );
+            set(&panel.app(), KEY, json!(true)).unwrap();
+            set(&panel.app(), "units", json!("Millimeters")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(true), "a later non-pixel transition preserves an explicit grid choice");
+            set(&panel.app(), "units", json!("Pixels")).unwrap();
+            set(&panel.app(), "units", json!("Inches")).unwrap();
+            assert_eq!(fields(&panel.app())[KEY], json!(false), "a second departure from Pixels uses the most recent units");
+            create(&mut panel.app());
+            let app = panel.app();
+            let doc = &app.session.active().expect("Create opens the new document").doc;
+            assert_eq!((doc.units, doc.setup.align_new_objects_to_pixel_grid), (Unit::Inches, false), "Create keeps the corrected grid state");
+        }
+    }
+
     /// A Recent entry that is a saved preset in the units it was saved in opens in those units, so
     /// Create keeps the preset's name in Recent; the General unit is millimeters.
     #[test]
@@ -1987,7 +2220,7 @@ mod tests {
     fn a_card_pick_keeps_the_chosen_units() {
         let mut app = app();
         general_units(&mut app, "Millimeters");
-        assert_eq!(offered(&app).settings.units, Unit::Millimeters, "the default follows the general units");
+        assert_eq!(offered(&app, None).settings.units, Unit::Millimeters, "the default follows the general units");
         let entry = |units| DocSettings { units, name: "Custom".into(), ..DocSettings::default() };
         app.session.prefs.recent_new_docs = vec![entry(Unit::Points)];
         assert_eq!(first_settings(&app, "Recent").unwrap().settings.units, Unit::Millimeters, "a Recent entry takes the general units");
@@ -2054,6 +2287,30 @@ mod tests {
         }
         let panel = opened(Unit::Pixels, Unit::Millimeters);
         assert!(set(&panel.app(), "basedOnUnits", json!("Furlongs")).is_err(), "unknown units are refused");
+    }
+
+    #[test]
+    fn recent_entries_of_one_size_distinguish_canvas_kinds() {
+        let mut app = app();
+        general_units(&mut app, "Points");
+        let standard = DocSettings { units: Unit::Points, ..newdoc::find(&app.session, "Letter").unwrap() };
+        let infinite = DocSettings { canvas: CanvasKind::Infinite, ..standard.clone() };
+        app.session.prefs.recent_new_docs = vec![infinite, standard.clone()];
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+
+        assert_eq!(panel.painted("Infinite · Letter").len(), 1, "the infinite card names its canvas: {:?}", panel.texts());
+        assert_eq!(panel.painted("Letter").len(), 1, "the standard card shows the preset name: {:?}", panel.texts());
+
+        set(&panel.app(), "units", json!("Inches")).unwrap();
+        panel.frame();
+        let points = card_line(&standard);
+        let inches = card_line(&DocSettings { units: Unit::Inches, ..standard });
+        assert_eq!(panel.painted(&points).len(), 1, "the standard card keeps its units: {:?}", panel.texts());
+        assert_eq!(panel.painted(&inches).len(), 1, "the infinite card shows the chosen units: {:?}", panel.texts());
     }
 
     /// A size line longer than a Recent card shows drops decimals until it fits, so the card draws it whole instead of

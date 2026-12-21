@@ -362,16 +362,18 @@ impl Appearance {
         })
     }
 
-    // Include the original gradient a print plate will use to color brush pieces.
+    // Include the original fill and stroke gradients retained for a print plate.
     fn drawing_gradients_mut(&mut self) -> impl Iterator<Item = &mut vectorcraft_color::GradientPaint> {
         self.items.iter_mut().flat_map(|item| {
             match item {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => [Some(&mut **g), None],
+                AppearanceItem::Fill(fill) => {
+                    let mut gradients = fill.drawing_gradients_mut();
+                    [gradients.next(), gradients.next()]
+                }
                 AppearanceItem::Stroke(stroke) => {
                     let mut gradients = stroke.drawing_gradients_mut();
                     [gradients.next(), gradients.next()]
                 }
-                _ => [None, None],
             }
             .into_iter()
             .flatten()
@@ -384,6 +386,22 @@ impl Appearance {
             | AppearanceItem::Stroke(StrokeLayer { paint: Paint::Gradient(g), .. }) => Some(&**g),
             _ => None,
         })
+    }
+    /// Gradient paints of the fills and strokes, with those kept for a print plate.
+    pub(crate) fn drawing_gradients(&self) -> impl Iterator<Item = &vectorcraft_color::GradientPaint> {
+        self.items
+            .iter()
+            .flat_map(|item| {
+                let source = match item {
+                    AppearanceItem::Fill(fill) => &fill.plate_source,
+                    AppearanceItem::Stroke(stroke) => &stroke.plate_source,
+                };
+                std::iter::once(item.paint()).chain(source.as_deref())
+            })
+            .filter_map(|paint| match paint {
+                Paint::Gradient(gradient) => Some(&**gradient),
+                _ => None,
+            })
     }
     /// Is `self` equal to `other`, placed gradients within rounding (1e-6 pt) of each other, as
     /// moving them between boxes leaves them?
@@ -437,14 +455,17 @@ impl Appearance {
     pub fn pin_gradients(&mut self, bounds: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.pin(bounds),
+                AppearanceItem::Fill(f) => {
+                    for g in f.drawing_gradients_mut() {
+                        g.pin(bounds);
+                    }
+                }
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
                     for g in s.drawing_gradients_mut() {
                         g.pin(b);
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -454,14 +475,36 @@ impl Appearance {
     pub fn rebase_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {
         for i in &mut self.items {
             match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => g.rebase(from, to),
+                AppearanceItem::Fill(f) => {
+                    for g in f.drawing_gradients_mut() {
+                        g.rebase(from, to);
+                    }
+                }
                 AppearanceItem::Stroke(s) => {
                     let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
                     for g in s.drawing_gradients_mut() {
                         g.rebase(f, t);
                     }
                 }
-                _ => {}
+            }
+        }
+    }
+    /// [`Self::rebase_gradients`] keeping each gradient's angle
+    /// ([`vectorcraft_color::GradientPaint::refit`]).
+    pub(crate) fn refit_gradients(&mut self, from: craft_geom::Rect, to: craft_geom::Rect) {
+        for i in &mut self.items {
+            match i {
+                AppearanceItem::Fill(f) => {
+                    for g in f.drawing_gradients_mut() {
+                        g.refit(from, to);
+                    }
+                }
+                AppearanceItem::Stroke(s) => {
+                    let (f, t) = (s.paint_bounds(from), s.paint_bounds(to));
+                    for g in s.drawing_gradients_mut() {
+                        g.refit(f, t);
+                    }
+                }
             }
         }
     }
@@ -486,14 +529,17 @@ impl Appearance {
         };
         for i in &mut self.items {
             match i {
-                AppearanceItem::Fill(FillLayer { paint: Paint::Gradient(g), .. }) => warp(g, bounds),
+                AppearanceItem::Fill(f) => {
+                    for g in f.drawing_gradients_mut() {
+                        warp(g, bounds);
+                    }
+                }
                 AppearanceItem::Stroke(s) => {
                     let b = s.paint_bounds(bounds);
                     for g in s.drawing_gradients_mut() {
                         warp(g, b);
                     }
                 }
-                _ => {}
             }
         }
     }
