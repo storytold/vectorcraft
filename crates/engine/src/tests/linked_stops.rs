@@ -151,7 +151,17 @@ fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
     let stop = &tinted.gradient.stops[0];
     assert_eq!((stop.color, stop.tint, stop.plates), (mixed_at_new_tint, 0.6, Some([0.3, 0.0, 0.0, 0.0])));
     assert_eq!(tinted.gradient.stops[1].color, mixed);
-    let mut changed = tinted.as_ref().clone();
+    let mut reused = tinted.as_ref().clone();
+    reused.gradient.stops[1].tint = 0.6;
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&reused), "keepModel": true}}),
+    );
+    let Paint::Gradient(reused) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(reused.gradient.stops[0].color, mixed_at_new_tint);
+    assert_eq!(reused.gradient.stops[1].color, mixed_at_new_tint);
+    let mut changed = reused.as_ref().clone();
     // A different explicit color with the same ink metadata is not one of the preserved imported colors.
     changed.gradient.stops[0].color = Color::cmyk(0.8, 0.4, 0.0, 0.0);
     changed.gradient.stops[1].set_color(Color::rgb8(10, 20, 30), None);
