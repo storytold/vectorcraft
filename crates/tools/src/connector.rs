@@ -1,6 +1,6 @@
-use craft_geom::{Point, Vec2};
+use craft_geom::{Point, Rect, Shape};
 use serde_json::{Value, json};
-use vectorcraft_doc::connector::{Binding, Route};
+use vectorcraft_doc::connector::{Attachment, Binding, Port, Route, attach, target_bounds};
 use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides, shaper_hides_object};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
@@ -11,7 +11,6 @@ pub const ID: &str = "smartConnector";
 #[derive(Clone, Copy)]
 struct End {
     at: Point,
-    direction: Vec2,
     binding: Option<Binding>,
 }
 
@@ -25,9 +24,13 @@ impl End {
         {
             return None;
         }
-        let (at, direction) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
+        let (at, _) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
+        if binding.port == Port::Auto {
+            // The side in use depends on the other end, so there is no single port to check against a clip.
+            return Some(Self { at, ..self });
+        }
         let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
-        AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, direction, ..self })
+        AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, ..self })
     }
 
     fn params(self) -> Value {
@@ -35,11 +38,44 @@ impl End {
     }
 }
 
+/// Where a route from `start` to `end` attaches: each bound end at its port, each free end at its point.
+fn route_ends(cx: &ToolContext, start: End, end: End) -> [Attachment; 2] {
+    let [from, to] = attach(cx.doc, &cx.doc.symbol_boxes(), [(start.binding, start.at), (end.binding, end.at)], false);
+    [from.unwrap_or(Attachment::free(start.at)), to.unwrap_or(Attachment::free(end.at))]
+}
+
+/// An end of a selected connector that is being dragged to a new place.
+#[derive(Clone, Copy)]
+struct Rewire {
+    connector: NodeId,
+    /// The dragged end is the path's last point.
+    end: bool,
+    pressed: Point,
+}
+
+impl Rewire {
+    /// The connector's route and the end that stays where it is, while the connector can be edited.
+    fn anchor(self, cx: &ToolContext) -> Option<(Route, End)> {
+        let node = cx.doc.node(self.connector).filter(|node| cx.doc.is_editable(node.id))?;
+        let connector = node.extras().connector?;
+        let [first, last] = connector_ends(node)?;
+        let (at, binding) = if self.end { (first, connector.start) } else { (last, connector.end) };
+        Some((connector.route, End { at, binding }))
+    }
+}
+
+fn connector_ends(node: &Node) -> Option<[Point; 2]> {
+    let [part] = node.path_data()?.subpaths.as_slice() else { return None };
+    (!part.closed && part.anchors.len() >= 2).then(|| Some([part.anchors.first()?.p, part.anchors.last()?.p]))?
+}
+
 /// Last document and view whose usable ports were measured, ordered front to back.
 struct PortTargets {
     revision: (u64, u64),
     isolation: Option<NodeId>,
     ports: Vec<End>,
+    /// The objects that have ports, with their extents.
+    objects: Vec<(NodeId, Rect)>,
 }
 
 impl PortTargets {
@@ -49,9 +85,11 @@ impl PortTargets {
         let editable = doc.editable();
         // Ports can be reached even where the shape paints nothing, such as an empty rectangle's center.
         let mut ports = Vec::new();
+        let mut objects = Vec::new();
         let mut collect = |node: &Node| {
             if editable(node.id) {
-                ports.extend(Binding::on_object(doc, node, &symbols).map(|(binding, at, direction)| End { at, direction, binding: Some(binding) }));
+                objects.extend(target_bounds(doc, node, &symbols).map(|bounds| (node.id, bounds)));
+                ports.extend(Binding::on_object(doc, node, &symbols).map(|(binding, at, _)| End { at, binding: Some(binding) }));
             }
         };
         if let Some(n) = cx.isolation.and_then(|id| doc.node(id)) {
@@ -63,7 +101,7 @@ impl PortTargets {
                 walk_port_objects(layer, cx.isolation, &mut collect);
             }
         }
-        Self { revision: cx.revision, isolation: cx.isolation, ports }
+        Self { revision: cx.revision, isolation: cx.isolation, ports, objects }
     }
 
     fn is_current(&self, cx: &ToolContext) -> bool {
@@ -90,13 +128,21 @@ fn walk_port_objects(node: &Node, scope: Option<NodeId>, collect: &mut impl FnMu
     }
 }
 
-#[derive(Default)]
 pub(crate) struct ConnectorTool {
     start: Option<End>,
     cursor: Option<End>,
     route: Route,
     arrow: bool,
+    /// A release over an object, away from its ports, attaches to the whole object.
+    float: bool,
+    rewire: Option<Rewire>,
     targets: Option<PortTargets>,
+}
+
+impl Default for ConnectorTool {
+    fn default() -> Self {
+        Self { start: None, cursor: None, route: Route::default(), arrow: false, float: true, rewire: None, targets: None }
+    }
 }
 
 impl ConnectorTool {
@@ -117,7 +163,52 @@ impl ConnectorTool {
             })
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
             .map(|(_, port)| port)
-            .unwrap_or(End { at, direction: Vec2::ZERO, binding: None })
+            .or_else(|| self.float.then(|| self.object_under(cx, at)).flatten())
+            .unwrap_or(End { at, binding: None })
+    }
+
+    /// The frontmost object with ports whose outline encloses `at`, as an automatic attachment.
+    fn object_under(&self, cx: &ToolContext, at: Point) -> Option<End> {
+        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
+        let symbols = cx.doc.symbol_boxes();
+        self.targets.iter().flat_map(|targets| &targets.objects).filter(|(_, bounds)| bounds.contains(at)).find_map(|&(object, _)| {
+            let node = cx.doc.node(object)?;
+            if node.path_data().is_some_and(|path| !path.to_bezpath().contains(at)) || !AncestorClips::new(cx.doc, object, hit).contains_inclusive(at)
+            {
+                return None;
+            }
+            let binding = Binding { object, port: Port::Auto };
+            let (at, _) = binding.resolve(cx.doc, &symbols)?;
+            Some(End { at, binding: Some(binding) })
+        })
+    }
+
+    /// The end of a selected connector under `at`, to drag to a new attachment.
+    fn rewire_at(cx: &ToolContext, at: Point) -> Option<Rewire> {
+        let reach = cx.tol(8.0);
+        cx.selection.objects.iter().find_map(|&connector| {
+            let node = cx.doc.node(connector).filter(|node| node.extras().connector.is_some() && cx.doc.is_editable(node.id))?;
+            let [first, last] = connector_ends(node)?;
+            let end = last.distance(at) <= first.distance(at);
+            ((if end { last } else { first }).distance(at) <= reach).then_some(Rewire { connector, end, pressed: at })
+        })
+    }
+
+    fn reset(&mut self) {
+        self.start = None;
+        self.cursor = None;
+        self.rewire = None;
+    }
+
+    /// The route being previewed and its two ends in path order.
+    fn preview(&self, cx: &ToolContext, end: End) -> Option<(Route, [End; 2])> {
+        match self.rewire {
+            Some(rewire) => {
+                let (route, anchor) = rewire.anchor(cx)?;
+                Some((route, if rewire.end { [anchor, end] } else { [end, anchor] }))
+            }
+            None => Some((self.route, [self.start?.current(cx)?, end])),
+        }
     }
 }
 
@@ -127,15 +218,17 @@ impl Tool for ConnectorTool {
     }
 
     fn options(&self) -> Value {
-        json!({"route":self.route,"arrow":self.arrow})
+        json!({"route":self.route,"arrow":self.arrow,"float":self.float})
     }
 
     fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
         match (key, value) {
-            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow") => Ok(()),
-            ("route", _) => Err("Route must be straight, curved, or elbow".into()),
+            ("route", Value::String(s)) if matches!(s.as_str(), "straight" | "curved" | "elbow" | "orthogonal") => Ok(()),
+            ("route", _) => Err("Route must be straight, curved, elbow, or orthogonal".into()),
             ("arrow", Value::Bool(_)) => Ok(()),
             ("arrow", _) => Err("Arrow must be on or off".into()),
+            ("float", Value::Bool(_)) => Ok(()),
+            ("float", _) => Err("Attach to Whole Shapes must be on or off".into()),
             _ => Err(format!("Unknown Smart Connector option `{key}`")),
         }
     }
@@ -152,6 +245,11 @@ impl Tool for ConnectorTool {
                     self.arrow = arrow;
                 }
             }
+            "float" => {
+                if let Some(float) = value.as_bool() {
+                    self.float = float;
+                }
+            }
             _ => {}
         }
     }
@@ -162,22 +260,47 @@ impl Tool for ConnectorTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if !ev.pos.is_finite() {
-            self.start = None;
-            self.cursor = None;
+            self.reset();
             return vec![];
         }
-        self.start = self.start.and_then(|start| start.current(cx));
+        if let Some(rewire) = self.rewire {
+            self.start = rewire.anchor(cx).map(|(_, anchor)| anchor);
+            if self.start.is_none() {
+                self.rewire = None;
+            }
+        } else {
+            self.start = self.start.and_then(|start| start.current(cx));
+        }
         let end = self.snap(cx, ev.pos);
         self.cursor = Some(end);
         match ev.kind {
-            PointerKind::Down => self.start = Some(end),
+            PointerKind::Down => {
+                self.rewire = Self::rewire_at(cx, ev.pos);
+                self.start = match self.rewire {
+                    Some(rewire) => rewire.anchor(cx).map(|(_, anchor)| anchor),
+                    None => Some(end),
+                };
+            }
             PointerKind::Up => {
-                if let Some(start) = self.start.take().filter(|start| start.at.distance(end.at) >= cx.tol(2.0)) {
-                    return vec![Action::Exec(
+                let rewire = self.rewire.take();
+                let Some(start) = self.start.take() else { return vec![] };
+                let [from, to] = route_ends(cx, start, end);
+                let same_object =
+                    start.binding.zip(end.binding).is_some_and(|(a, b)| a.object == b.object && (a.port == Port::Auto || b.port == Port::Auto));
+                if same_object || from.at.distance(to.at) < cx.tol(2.0) {
+                    return vec![];
+                }
+                return match rewire {
+                    Some(rewire) if rewire.pressed.distance(ev.pos) < cx.tol(2.0) => vec![],
+                    Some(rewire) => {
+                        let key = if rewire.end { "end" } else { "start" };
+                        vec![Action::Exec("connector.set".into(), json!({"id": rewire.connector, key: end.params()}))]
+                    }
+                    None => vec![Action::Exec(
                         "connector.create".into(),
                         json!({"start":start.params(),"end":end.params(),"route":self.route,"arrow":self.arrow}),
-                    )];
-                }
+                    )],
+                };
             }
             _ => {}
         }
@@ -186,8 +309,7 @@ impl Tool for ConnectorTool {
 
     fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
         if key == ToolKey::Escape {
-            self.start = None;
-            self.cursor = None;
+            self.reset();
         }
         vec![]
     }
@@ -197,8 +319,7 @@ impl Tool for ConnectorTool {
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
-        self.start = None;
-        self.cursor = None;
+        self.reset();
         self.targets = None;
         vec![]
     }
@@ -207,13 +328,25 @@ impl Tool for ConnectorTool {
         let Some(end) = self.cursor.and_then(|end| end.current(cx)) else { return vec![] };
         let color = cx.smart_guide_color;
         let mut overlays = Vec::new();
-        let start = self.start.and_then(|start| start.current(cx));
-        if let Some(start) = start {
-            let path = self.route.path(start.at, end.at, start.direction, end.direction).to_bezpath();
-            overlays.push(Overlay::Path { path, color, width: 1.0, dashed: false });
-        }
-        for point in [start, Some(end)].into_iter().flatten().filter(|p| p.binding.is_some()) {
-            overlays.push(Overlay::CurvePoint { p: point.at, color, filled: true, size: 5.0 });
+        let shown = if self.start.is_some() { self.preview(cx, end) } else { None };
+        let ends = match shown {
+            Some((route, [first, last])) => {
+                let [from, to] = route_ends(cx, first, last);
+                overlays.push(Overlay::Path { path: route.path_between(from, to).to_bezpath(), color, width: 1.0, dashed: false });
+                vec![(first, from.at), (last, to.at)]
+            }
+            None => vec![(end, end.at)],
+        };
+        let symbols = cx.doc.symbol_boxes();
+        for (end, at) in ends {
+            let Some(binding) = end.binding else { continue };
+            // An automatic attachment outlines the whole object it holds on to.
+            if binding.port == Port::Auto
+                && let Some(bounds) = cx.doc.node(binding.object).and_then(|node| target_bounds(cx.doc, node, &symbols))
+            {
+                overlays.push(Overlay::Path { path: bounds.to_path(0.1), color, width: 1.0, dashed: true });
+            }
+            overlays.push(Overlay::CurvePoint { p: at, color, filled: true, size: 5.0 });
         }
         overlays
     }
@@ -227,9 +360,10 @@ impl Tool for ConnectorTool {
 mod tests {
     use super::*;
     use crate::testutil::{cx, doc_with_live_rect, doc_with_masked_square, paint};
+    use craft_geom::Vec2;
     use craft_geom::{Rect, shapes};
-    use vectorcraft_doc::Selection;
     use vectorcraft_doc::connector::Port;
+    use vectorcraft_doc::{Document, Selection};
 
     #[test]
     fn revision_held_start_tracks_edits_and_cancels_deleted_targets() {
@@ -353,10 +487,96 @@ mod tests {
         let at = Point::new(150.0, 150.0);
         let ctx = cx(&doc, &selection, &paint);
         assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: top, port: Port::Center }), "the front object wins a tie");
+        assert_eq!(
+            tool.snap(&ctx, Point::new(175.0, 150.0)).binding,
+            Some(Binding { object: top, port: Port::Auto }),
+            "away from the ports, the interior attaches to the whole front object"
+        );
+        tool.set_option("float", &json!(false));
         assert_eq!(tool.snap(&ctx, Point::new(175.0, 150.0)).binding, None, "the interior alone does not snap");
+        tool.set_option("float", &json!(true));
         doc.node_mut(top).unwrap().locked = true;
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
         assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object, port: Port::Center }), "a revision drops the locked front object's ports");
+    }
+
+    /// A second live rectangle like the first, moved by `(dx, dy)`.
+    fn add_rect(doc: &mut Document, like: NodeId, dx: f64, dy: f64) -> NodeId {
+        let mut copy = doc.node(like).unwrap().clone();
+        copy.id = doc.alloc_id();
+        copy.transform(craft_geom::Affine::translate((dx, dy)), false);
+        doc.insert(Some(doc.layers[0].id), 1, copy).unwrap()
+    }
+
+    #[test]
+    fn a_drag_between_two_shape_interiors_previews_and_draws_an_automatic_connector() {
+        let (mut doc, left) = doc_with_live_rect();
+        let right = add_rect(&mut doc, left, 250.0, 0.0);
+        let selection = Selection::default();
+        let paint = paint();
+        let ctx = cx(&doc, &selection, &paint);
+        let mut tool = ConnectorTool::default();
+        tool.set_option("route", &json!("orthogonal"));
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 120.0, 180.0));
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, 430.0, 120.0));
+        let overlays = tool.overlays(&ctx);
+        let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
+        let on_path =
+            |p: Point| path.elements().iter().any(|el| matches!(el, craft_geom::PathEl::MoveTo(q) | craft_geom::PathEl::LineTo(q) if *q == p));
+        assert!(on_path(Point::new(200.0, 150.0)) && on_path(Point::new(350.0, 150.0)), "the preview joins the facing sides: {path:?}");
+        assert_eq!(overlays.iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count(), 2, "both held shapes are outlined");
+        let auto = |object| json!(Binding { object, port: Port::Auto });
+        assert_eq!(
+            tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 430.0, 120.0)),
+            vec![Action::Exec("connector.create".into(), json!({"start": auto(left), "end": auto(right), "route": "orthogonal", "arrow": false}))]
+        );
+        // A drag that ends inside the shape it began in draws nothing.
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 120.0, 180.0));
+        assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 180.0, 120.0)).is_empty());
+    }
+
+    #[test]
+    fn dragging_an_end_of_a_selected_connector_reattaches_that_end() {
+        use vectorcraft_doc::connector::Connector;
+        let (mut doc, left) = doc_with_live_rect();
+        let right = add_rect(&mut doc, left, 250.0, 0.0);
+        let wire = doc.alloc_id();
+        let mut node =
+            Node::path(wire, Route::Straight.path(Point::new(200.0, 150.0), Point::new(300.0, 300.0), Vec2::ZERO, Vec2::ZERO), Default::default());
+        let start = Some(Binding { object: left, port: Port::Right });
+        node.extras_mut().connector = Some(Connector { route: Route::Straight, start, end: None, keep_copied_route: false });
+        doc.insert(Some(doc.layers[0].id), 2, node).unwrap();
+        let paint = paint();
+        let press = PointerEvent::new(PointerKind::Down, 301.0, 299.0);
+        let release = PointerEvent::new(PointerKind::Up, 400.0, 130.0);
+
+        let unselected = Selection::default();
+        let mut tool = ConnectorTool::default();
+        let ctx = cx(&doc, &unselected, &paint);
+        tool.pointer(&ctx, &press);
+        let drawn = tool.pointer(&ctx, &release);
+        assert!(matches!(drawn.as_slice(), [Action::Exec(command, _)] if command == "connector.create"), "an unselected connector is left alone");
+
+        let mut selected = Selection::default();
+        selected.set([wire]);
+        let ctx = cx(&doc, &selected, &paint);
+        tool.pointer(&ctx, &press);
+        assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 301.0, 299.0)).is_empty(), "a click moves nothing");
+        tool.pointer(&ctx, &press);
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Move, 400.0, 130.0));
+        let overlays = tool.overlays(&ctx);
+        let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
+        assert_eq!(path.elements()[0], craft_geom::PathEl::MoveTo(Point::new(200.0, 150.0)), "the other end stays on its port");
+        assert_eq!(
+            tool.pointer(&ctx, &release),
+            vec![Action::Exec("connector.set".into(), json!({"id": wire, "end": Binding { object: right, port: Port::Auto }}))]
+        );
+        // The first point is dragged the same way.
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
+        assert_eq!(
+            tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 60.0, 400.0)),
+            vec![Action::Exec("connector.set".into(), json!({"id": wire, "start": [60.0, 400.0]}))]
+        );
     }
 
     #[test]

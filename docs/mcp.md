@@ -23814,15 +23814,25 @@ An Action replay checks the exact recorded opacity of edited objects and existin
 ### Smart Connectors
 
 Choose Smart Connector in the Dimension flyout and drag between shapes or symbol instances. Top, right, bottom,
-left, and center ports attach when the pointer comes close. The Control bar sets Straight, Curved, or Elbow routing
-and an optional arrowhead. A bound end follows its shape when it moves, scales, or rotates. Moving an end with
+left, and center ports attach when the pointer comes close. With Attach to Whole Shapes on in the Control bar (the
+tool option `float`, on by default), an end dropped inside a shape away from its ports attaches to the whole shape
+as an `auto` port: the connector uses the side that faces its other end and changes side when either object moves.
+The Control bar sets Straight, Curved, Elbow, or Around Shapes (`orthogonal`) routing and an optional arrowhead.
+An Around Shapes route has right-angle legs that leave each side port squarely and pass around the two connected
+objects, keeping 12 pt clear of them or half the gap when they are closer; it does not avoid other objects, and it
+crosses the two when they overlap. A bound end follows its shape when it moves, scales, or rotates. With a
+connector selected, dragging one of its ends with the Smart Connector tool attaches that end to another port or
+shape, or leaves it at a free point. Moving an end with
 Direct Selection detaches that end. Deleting a target leaves its endpoint where it was. Leaving Edit Contents
 on an envelope keeps existing attachments to its source artwork. Inserting an anchor along a flattened straight
 line keeps its attachments. Releasing an opacity mask keeps the connector's drawn route and links within the
 released artwork. The connector reroutes when a retained port moves.
 
-`connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
-to `straight`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
+`connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `port` is
+`top`, `right`, `bottom`, `left`, `center` or `auto`. `route` is `straight` (the default), `curved`, `elbow` or
+`orthogonal`, and `arrow` defaults to `false`. `connector.get {id}` reports the bindings and current positions.
+`connector.set {id?, route?, start?, end?}` changes the routing of the given connector, or of every selected
+connector, and with `start` or `end` moves that end of one connector to a free point or a port.
 
 ### Selection Tools
 

@@ -1032,7 +1032,7 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// Connector routing and arrowhead options, set through `tool.setOption`.
 fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = app.session.tool_options();
-    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow"))];
+    let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow")), ("orthogonal", tl!("Around Shapes"))];
     let entries: Vec<_> = choices.iter().map(|&(key, name)| Entry::new(key, name)).collect();
     let route = opts["route"].as_str().and_then(|r| choices.iter().map(|&(key, _)| key).find(|&key| key == r)).unwrap_or("straight");
     if let Some(value) = Select::new(tl!("Route"), Bind::given(Mixed::Same(route)), &entries).show(ui).events.committed().copied() {
@@ -1041,6 +1041,11 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let arrow = opts["arrow"].as_bool().unwrap_or(false);
     if let Some(value) = Checkbox::new(Bind::given(arrow)).label(tl!("Arrowhead")).show(ui).value().copied() {
         app.run("tool.setOption", json!({"key":"arrow","value":value})).ok();
+    }
+    let float = opts["float"].as_bool().unwrap_or(true);
+    let picked = Checkbox::new(Bind::given(float)).label(tl!("Attach to Whole Shapes")).id_salt("connectorFloat").show(ui).value().copied();
+    if let Some(value) = picked.filter(|value| *value != float) {
+        app.run("tool.setOption", json!({"key":"float","value":value})).ok();
     }
 }
 
