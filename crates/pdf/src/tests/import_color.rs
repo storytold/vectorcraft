@@ -413,7 +413,8 @@ fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_withou
         "<< /FunctionType 3 /Domain [0 0.9998779296875] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
         "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.625] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0] /N 1 >>"
     );
-    for (harbor, tint) in [(inside, CYAN_MAGENTA), (plateau, CYAN_MAGENTA), (clamped, "{ pop pop 0 0 0 1 }")] {
+    let floored = clamped.replace("/Domain [0 0.9998779296875]", "/Domain [0 1] /Range [0.004 1]");
+    for (harbor, tint) in [(inside, CYAN_MAGENTA), (plateau, CYAN_MAGENTA), (clamped, "{ pop pop 0 0 0 1 }"), (floored, "{ pop pop 0 0 0 1 }")] {
         let r = harbor_berry(&format!("{AXIAL} /Function [{harbor} {rising}]"), tint);
         let stops = gradient_stops(&r.document);
         assert!(stops.last().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
@@ -422,7 +423,7 @@ fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_withou
 }
 
 #[test]
-fn a_stitching_function_past_the_debug_limit_is_corrected_only_beside_other_stitching_ones() {
+fn sampled_stitching_functions_keep_spot_colors_only_at_their_domain_ends() {
     use super::import_fidelity::stream;
 
     let tint_ref = first_extra(1);
@@ -430,6 +431,7 @@ fn a_stitching_function_past_the_debug_limit_is_corrected_only_beside_other_stit
     let tint = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", CYAN_MAGENTA);
     let falling = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
     let harbor = format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{sampled_ref} 0 R {falling}] >>");
+    let inside = harbor.replace("/FunctionType 3 /Domain [0 1]", "/FunctionType 3 /Domain [0 2]").replace("/C1 [0]", "/C1 [-63.75]");
     // Berry is 0 up to 0.984375, then rises to 1: an exponential function, or a stitching one.
     let berry = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>".to_owned();
     let stitched_berry = format!(
@@ -437,10 +439,16 @@ fn a_stitching_function_past_the_debug_limit_is_corrected_only_beside_other_stit
         "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>"
     );
     let space = format!("[/DeviceN [/Harbor /Berry] /DeviceCMYK {tint_ref} 0 R]");
-    // The samples all give full Harbor. The longer list takes more than 64 KiB to format, so its
-    // domain isn't read: its ends are corrected only when Berry's function is a stitching one too.
-    let cases = [(&berry, 2, Some("Berry")), (&berry, 16_384, None), (&stitched_berry, 2, Some("Berry")), (&stitched_berry, 16_384, Some("Berry"))];
-    for (berry, size, swatch) in cases {
+    // The sampled sub-function gives full Harbor. For `inside`, Harbor still paints at the
+    // shading endpoint because the stitching function continues beyond it.
+    let cases = [
+        (&harbor, &berry, 2, Some("Berry")),
+        (&harbor, &berry, 16_384, Some("Berry")),
+        (&harbor, &stitched_berry, 2, Some("Berry")),
+        (&harbor, &stitched_berry, 16_384, Some("Berry")),
+        (&inside, &stitched_berry, 16_384, None),
+    ];
+    for (harbor, berry, size, swatch) in cases {
         let resources = format!("/Shading << /Sh0 << {AXIAL} /Function [{harbor} {berry}] /ColorSpace {space} >> >>");
         let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
         let data = format!("{}>", "FF".repeat(size));

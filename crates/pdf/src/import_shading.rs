@@ -10,9 +10,9 @@
 //! clipping a gradient that fills it becomes one path with the gradient.
 
 use std::cell::OnceCell;
-use std::fmt::{self, Write};
 use std::sync::Arc;
 
+use craft::pdf::interpret::StitchingLimits;
 use craft::pdf::interpret::pattern::ShadingPattern;
 use craft::pdf::interpret::shading::{ShadingFunction, ShadingType};
 use craft_geom::PathData;
@@ -61,20 +61,21 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         pts.push(s);
     }
     let pieces = [pts];
-    // Read the domains on the first attempt to correct an end. Correct each stitching
-    // colorant only where the shading reaches an end of its domain, in either direction
-    // ([`Stitching::pads_at`] covers a domain that could not be read).
+    // Read the function bounds on the first attempt to correct an end.
     let cached_insets = OnceCell::new();
     let insets = || {
         cached_insets.get_or_init(|| {
-            let inset = END_INSET / (end - start).abs().max(END_INSET);
-            let kinds = match function {
-                ShadingFunction::Single(f) => vec![stitching(f); outputs],
-                ShadingFunction::Multiple(all) => all.iter().map(stitching).collect(),
-            };
-            let all = kinds.iter().all(|k| *k != Stitching::No);
+            let distance = END_INSET / (end - start).abs().max(END_INSET);
             // The shading's declared ends: `input(1.0)` can round to just inside `end`.
-            [start, end].map(|x| -> Tints { kinds.iter().map(|k| if k.pads_at(x, all) { inset } else { 0.0 }).collect() })
+            match function {
+                ShadingFunction::Single(f) => {
+                    let bounds = f.stitching_limits();
+                    [start, end].map(|x| (0..outputs).map(|k| end_inset(bounds?, x, k, distance)).collect())
+                }
+                ShadingFunction::Multiple(all) => {
+                    [start, end].map(|x| all.iter().map(|f| end_inset(f.stitching_limits()?, x, 0, distance)).collect())
+                }
+            }
         })
     };
     let (kept, exact) = stop_samples(&pieces, &sample, &insets, &|tints| colors.fits_one_stop(space, tints));
@@ -292,89 +293,30 @@ fn corner(sample: &dyn Fn(f32) -> Option<Sample>, mut lo: Sample, mut hi: Sample
 /// input, with a little room for rounding. An end correction can extrapolate a tint this far.
 const END_INSET: f32 = 1.1e-4;
 
-/// The most bytes read from the `Debug` text of one stitching function.
-const STITCHING_DEBUG_LIMIT: usize = 64 * 1024;
-/// The bytes kept at the end of that text, where the outer clamper is written.
-const STITCHING_DEBUG_TAIL: usize = 512;
+type EndInsets = [Vec<Option<EndInset>>; 2];
 
-/// A colorant's function type and, for a stitching function (type 3), the domain used to
-/// decide whether to correct the tint at a shading endpoint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Stitching {
-    /// Not a stitching function: its ends are read exactly.
-    No,
-    /// A stitching function whose tint is corrected only when the declared shading endpoint
-    /// equals a domain boundary.
-    Domain(f32, f32),
-    /// A stitching function whose domain could not be read.
-    Unread,
+struct EndInset {
+    distance: f32,
+    range: (f32, f32),
 }
 
-impl Stitching {
-    /// Whether to correct this function's tint at the shading endpoint `x`. For a known domain,
-    /// the declared endpoint must equal a domain boundary.
-    /// An unread domain allows correction only when every colorant uses a stitching function
-    /// (`all`).
-    fn pads_at(self, x: f32, all: bool) -> bool {
-        match self {
-            Stitching::No => false,
-            Stitching::Domain(lo, hi) => x == lo || x == hi,
-            Stitching::Unread => all,
-        }
+fn end_inset(bounds: StitchingLimits<'_>, x: f32, output: usize, distance: f32) -> Option<EndInset> {
+    let (lo, hi) = bounds.domain;
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || (x != lo && x != hi) {
+        return None;
     }
-}
-
-/// Whether `function` is a stitching one, with its domain read from the outer clamper at the end
-/// of its `Debug` text. The domain is [`Stitching::Unread`] when formatting passes
-/// [`STITCHING_DEBUG_LIMIT`] or the text can't be read.
-fn stitching(function: &impl fmt::Debug) -> Stitching {
-    if !crate::import_color::debug_starts_with(function, "Function(Type3(") {
-        return Stitching::No;
-    }
-    stitching_domain(function).map_or(Stitching::Unread, |(lo, hi)| Stitching::Domain(lo, hi))
-}
-
-/// A stitching function's input domain, from the outer clamper at the end of its `Debug` text.
-/// `None` if formatting passes [`STITCHING_DEBUG_LIMIT`] or the domain can't be read.
-fn stitching_domain(function: &impl fmt::Debug) -> Option<(f32, f32)> {
-    struct Tail {
-        text: String,
-        written: usize,
-    }
-    impl fmt::Write for Tail {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.written = self.written.saturating_add(s.len());
-            if self.written > STITCHING_DEBUG_LIMIT {
-                return Err(fmt::Error);
-            }
-            if let Some(skip) = s.len().checked_sub(STITCHING_DEBUG_TAIL) {
-                self.text.clear();
-                self.text.push_str(s.get(s.ceil_char_boundary(skip)..).ok_or(fmt::Error)?);
-            } else {
-                let skip = (self.text.len() + s.len()).saturating_sub(STITCHING_DEBUG_TAIL);
-                if skip > 0 {
-                    let skip = self.text.ceil_char_boundary(skip);
-                    drop(self.text.drain(..skip));
-                }
-                self.text.push_str(s);
-            }
-            Ok(())
-        }
-    }
-    let mut tail = Tail { text: String::with_capacity(STITCHING_DEBUG_TAIL), written: 0 };
-    write!(tail, "{function:?}").ok()?;
-    let (_, clamper) = tail.text.rsplit_once("clamper: Clamper { domain: [(")?;
-    let (domain, _) = clamper.split_once(")], range: ")?;
-    let (lo, hi) = domain.split_once(", ")?;
-    let (lo, hi) = (lo.parse::<f32>().ok()?, hi.parse::<f32>().ok()?);
-    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+    let (lo, hi) = match bounds.ranges {
+        Some(ranges) => *ranges.get(output)?,
+        None => (0.0, 1.0),
+    };
+    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some(EndInset { distance, range: (lo, hi) })
 }
 
 /// The end `s` of a piece of an axis when its tints `fit` one stop. A steep ramp between two inks
 /// may still have some of the other ink at an axis end. If it doesn't fit, ask for `insets`
 /// and try taking each tint within [`TINT_SLACK`] of 0 or 1 as that when the line from `inner`
 /// gets there within its inset. A tint with no inset is read exactly.
-fn settled<'a>(s: &Sample, inner: Option<&Sample>, insets: &dyn Fn() -> &'a [Tints; 2], fits: &dyn Fn(&[f32]) -> bool) -> Option<Sample> {
+fn settled<'a>(s: &Sample, inner: Option<&Sample>, insets: &dyn Fn() -> &'a EndInsets, fits: &dyn Fn(&[f32]) -> bool) -> Option<Sample> {
     let mut s = s.clone();
     if !fits(&s.tints) {
         // A hard change within the axis is not an end of the function's domain.
@@ -382,11 +324,13 @@ fn settled<'a>(s: &Sample, inner: Option<&Sample>, insets: &dyn Fn() -> &'a [Tin
         let run = (s.offset - inner.offset).abs().max(1e-9);
         let [start, end] = insets();
         let insets = if s.offset <= 0.0 { start } else { end };
-        for (k, (t, from)) in s.tints.iter_mut().zip(&inner.tints).enumerate() {
-            let reached = *t + (*t - from) * insets.get(k).copied().unwrap_or(0.0) / run;
-            if *t <= TINT_SLACK && reached <= 0.0 {
+        for ((t, from), inset) in s.tints.iter_mut().zip(&inner.tints).zip(insets) {
+            let Some(inset) = inset else { continue };
+            let (lo, hi) = inset.range;
+            let reached = *t + (*t - from) * inset.distance / run;
+            if lo <= 0.0 && *t <= TINT_SLACK && reached <= 0.0 {
                 *t = 0.0;
-            } else if *t >= 1.0 - TINT_SLACK && reached >= 1.0 {
+            } else if hi >= 1.0 && *t >= 1.0 - TINT_SLACK && reached >= 1.0 {
                 *t = 1.0;
             }
         }
@@ -401,7 +345,7 @@ fn settled<'a>(s: &Sample, inner: Option<&Sample>, insets: &dyn Fn() -> &'a [Tin
 fn ink_stops<'a>(
     pts: &[Sample],
     sample: &dyn Fn(f32) -> Option<Sample>,
-    insets: &dyn Fn() -> &'a [Tints; 2],
+    insets: &dyn Fn() -> &'a EndInsets,
     fits: &dyn Fn(&[f32]) -> bool,
 ) -> Option<Vec<Sample>> {
     let kept: Vec<&Sample> = linear_keep(pts, |s| &s.tints).into_iter().filter_map(|k| pts.get(k)).collect();
@@ -472,7 +416,7 @@ fn ink_stops<'a>(
 fn stop_samples<'a>(
     pieces: &[Vec<Sample>],
     sample: &dyn Fn(f32) -> Option<Sample>,
-    insets: &dyn Fn() -> &'a [Tints; 2],
+    insets: &dyn Fn() -> &'a EndInsets,
     fits: &dyn Fn(&[f32]) -> bool,
 ) -> (Vec<Sample>, bool) {
     let mut out = vec![];
@@ -996,7 +940,7 @@ fn function_stops(
     if !lost_tints {
         let exact;
         // A function of two inputs is not a stitching one: its ends are read exactly.
-        let insets = [Tints::new(), Tints::new()];
+        let insets = [Vec::new(), Vec::new()];
         (kept, exact) = stop_samples(&pieces, &sample, &|| &insets, &|tints| colors.fits_one_stop(space, tints));
         lost_tints = !exact;
         if readable_inks && (kept.len() > MAX_FUNCTION_STOPS || budget.left.get() <= AVERAGE_EVALUATIONS) {
