@@ -66,7 +66,7 @@ struct Gathered {
 
 impl FileFontGlyphs {
     /// Store the glyph or check that the kept font already holds the same glyph for `text`.
-    pub fn gather_or_match(&mut self, font: usize, text: String, outline: &BezPath, advance: f64) -> bool {
+    pub fn gather_or_match(&mut self, font: usize, text: &str, outline: &BezPath, advance: f64) -> bool {
         let mut chars = text.chars();
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             if self.wants(font, ch) && vectorcraft_text::can_write_file_glyph(outline) {
@@ -75,11 +75,11 @@ impl FileFontGlyphs {
             }
             return !self.conflicts(font, ch, outline, advance);
         }
-        if self.wants_ligature(font, &text) && vectorcraft_text::can_write_file_glyph(outline) {
-            self.add_ligature(font, FileLigature { text, outline: outline.clone(), advance });
+        if self.wants_ligature(font, text) && vectorcraft_text::can_write_file_glyph(outline) {
+            self.add_ligature(font, FileLigature { text: text.to_owned(), outline: outline.clone(), advance });
             return true;
         }
-        self.has_ligature(font, &text) && !self.ligature_conflicts(font, &text, outline, advance)
+        self.has_ligature(font, text) && !self.ligature_conflicts(font, text, outline, advance)
     }
 
     /// The font of `family` and `style` (made with `info` the first time): its index.
@@ -344,9 +344,9 @@ mod tests {
         let mut invalid = BezPath::new();
         invalid.move_to((0.0, 0.0));
         invalid.line_to((f64::NAN, 10.0));
-        assert!(!g.gather_or_match(font, "fi".to_owned(), &invalid, 600.0));
+        assert!(!g.gather_or_match(font, "fi", &invalid, 600.0));
         assert!(!g.has_ligature(font, "fi"));
-        assert!(g.gather_or_match(font, "a".to_owned(), &BezPath::new(), 500.0));
+        assert!(g.gather_or_match(font, "a", &BezPath::new(), 500.0));
         assert_eq!(g.count, 1);
     }
 }

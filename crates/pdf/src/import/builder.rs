@@ -1683,18 +1683,18 @@ impl<'p> Builder<'p> {
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
         if let Some(font) = self.file_font(key, o, &look) {
-            if let Some(line) = &mut self.text {
-                line.file_font = true;
-            }
             // A glyph set vertically has no horizontal width: its column's, twice its center.
             let advance = match vx {
                 Some(vx) => 2.0 * vx,
                 None => width.map_or(500.0, f64::from),
             };
-            if !self.file_glyphs.gather_or_match(font, logical, &outline, advance)
-                && let Some(line) = &mut self.text
-            {
-                line.file_conflict = true;
+            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
+            if let Some(line) = &mut self.text {
+                line.file_font = true;
+                line.file_conflict |= !kept;
+                if kept && top.is_none() {
+                    line.remember_file_glyph_text(logical);
+                }
             }
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.

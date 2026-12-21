@@ -508,6 +508,21 @@ fn vertical_file_ligature_too_long_keeps_the_painted_outlines() {
 }
 
 #[test]
+fn a_retained_glyph_split_by_bidi_shaping_keeps_its_ink() {
+    let mut bytes = vertical_file_pdf(&[("A", "A"), ("fi", "א1")], &[0], 0, None);
+    let vertical = b"/Identity-V";
+    let start = bytes.windows(vertical.len()).position(|bytes| bytes == vertical).unwrap();
+    bytes[start + vertical.len() - 1] = b'H';
+    let reference = import_with_report(&bytes, &ImportOptions { text_as: TextAs::Outlines, ..Default::default() }).unwrap();
+    let report = import(&bytes);
+    assert!(texts(&report.document).is_empty());
+    assert!(report.warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE), "{:?}", report.warnings);
+    let expected = outlines(&reference.document);
+    assert!(!expected.elements().is_empty());
+    assert_eq!(outlines(&report.document).elements(), expected.elements());
+}
+
+#[test]
 fn adjacent_file_ligatures_keep_their_boundary() {
     let db = FontDb::global();
     let parts = ["ff", "ff", "s"];

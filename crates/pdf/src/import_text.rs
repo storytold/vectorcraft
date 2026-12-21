@@ -234,6 +234,8 @@ pub(crate) struct TextLine {
     /// glyph has its glyph's [`Slot`]; a space read from a gap and the other characters of a
     /// glyph of several have none.
     slots: Vec<Option<Slot>>,
+    /// Original ToUnicode text of a retained horizontal ligature, keyed by its glyph index.
+    file_glyph_text: HashMap<usize, String>,
     /// Per character: authored logical order must survive visual-to-logical reconstruction.
     authored: Vec<bool>,
     /// The glyphs filled without a stroke, in drawing order, for a stroke drawn over them later
@@ -400,6 +402,7 @@ impl TextLine {
             last_start: 0,
             text_bytes: 0,
             slots: vec![],
+            file_glyph_text: HashMap::new(),
             authored: vec![],
             filled: vec![],
             stroked: 0,
@@ -423,6 +426,19 @@ impl TextLine {
     /// from the file's own ActualText).
     pub fn mapped(&self) -> bool {
         self.upright.is_none() && !self.column && !self.authored.contains(&true)
+    }
+
+    pub fn remember_file_glyph_text(&mut self, text: String) {
+        if text.chars().nth(1).is_some()
+            && let Some(glyph) = self.baseline.len().checked_sub(1)
+        {
+            let first_rtl = vectorcraft_text::char_is_rtl(&text, None, 0);
+            if text.char_indices().skip(1).any(|(byte, _)| vectorcraft_text::char_is_rtl(&text, None, byte) != first_rtl) {
+                self.file_conflict = true;
+            } else {
+                self.file_glyph_text.insert(glyph, text);
+            }
+        }
     }
 
     /// The paint the last glyph is filled with.
@@ -1039,7 +1055,7 @@ impl TextLine {
         gaps.extend(self.drawn_spaces.iter().map(|&(b, width)| (b + spaces.iter().filter(|s| s.0 < b).count(), width)));
         gaps.sort_by_key(|&(b, _)| b);
         if self.upright.is_none() {
-            to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots));
+            to_logical(&mut t, &self.authored, self.file_font.then_some(&mut self.slots), &self.file_glyph_text);
         }
         let angle = self.at.dir.atan2();
         // The glyphs' tops lean along the baseline (+x), up being -y in the type's own space.
@@ -1750,9 +1766,9 @@ fn is_style(s: &str) -> bool {
 
 /// Hebrew or Arabic comes from a PDF in visual order (each glyph where it is drawn): put `t`'s text
 /// back in logical order, with the paragraph direction that shows it as drawn.
-fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>) {
+fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Option<Slot>>>, file_glyph_text: &HashMap<usize, String>) {
     let Some((mut order, rtl)) = vectorcraft_text::logical_order(&t.plain_text()) else { return };
-    let chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
+    let mut chars: Vec<(char, usize)> = t.runs.iter().enumerate().flat_map(|(i, r)| r.text.chars().map(move |c| (c, i))).collect();
     if authored.contains(&true) {
         // Explicit spans are logical-order islands. Reconstruct each ordinary stretch on
         // either side independently; never reverse authored Arabic or its joiners again.
@@ -1774,7 +1790,7 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
         && slots.len() == chars.len()
         && order.len() == chars.len()
     {
-        order = reorder_file_glyphs(slots, order);
+        order = reorder_file_glyphs(slots, order, &mut chars, file_glyph_text);
     }
     let mut runs: Vec<(usize, String)> = Vec::with_capacity(t.runs.len());
     for &(c, i) in order.iter().filter_map(|&k| chars.get(k)) {
@@ -1789,7 +1805,12 @@ fn to_logical(t: &mut TextObject, authored: &[bool], slots: Option<&mut Vec<Opti
 }
 
 /// Keep each file glyph together while applying the logical order to its characters.
-fn reorder_file_glyphs(slots: &mut Vec<Option<Slot>>, order: Vec<usize>) -> Vec<usize> {
+fn reorder_file_glyphs(
+    slots: &mut Vec<Option<Slot>>,
+    order: Vec<usize>,
+    chars: &mut [(char, usize)],
+    file_glyph_text: &HashMap<usize, String>,
+) -> Vec<usize> {
     let mut glyph_start = vec![None; slots.len()];
     for (i, slot) in slots.iter().enumerate() {
         if let Some(slot) = slot
@@ -1818,9 +1839,31 @@ fn reorder_file_glyphs(slots: &mut Vec<Option<Slot>>, order: Vec<usize>) -> Vec<
             reordered.push(Some(slot));
             reordered.extend(std::iter::repeat_n(None, slot.characters.saturating_sub(1)));
             indices.extend(start..start + slot.characters);
-            indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
+            if let Some(text) = file_glyph_text.get(&slot.glyph) {
+                for (index, character) in (start..start + slot.characters).zip(text.chars()) {
+                    chars[index].0 = character;
+                }
+            } else {
+                indices[offset..].sort_unstable_by_key(|&j| logical_position[j]);
+            }
         }
     }
     *slots = reordered;
     indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_retained_mixed_direction_ligature_keeps_its_cmap_order() {
+        let mut text = TextObject::point(Point::ORIGIN, "A1א", CharStyle::default());
+        let mut slots = vec![Some(Slot { glyph: 0, advance: None, characters: 1 }), Some(Slot { glyph: 1, advance: None, characters: 2 }), None];
+        let cmap = HashMap::from([(1, "א1".into())]);
+        to_logical(&mut text, &[false; 3], Some(&mut slots), &cmap);
+        assert_eq!(text.plain_text(), "Aא1");
+        assert_eq!(slots[1].map(|slot| (slot.glyph, slot.characters)), Some((1, 2)));
+        assert!(slots[2].is_none());
+    }
 }
