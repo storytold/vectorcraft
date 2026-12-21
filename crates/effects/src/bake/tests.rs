@@ -2001,7 +2001,9 @@ fn fresh_ids_keep_grouped_clipping_paint_excluded() {
     use vectorcraft_doc::ClipPaintBounds;
 
     let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
-    let clip = path(710, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let clip_path = path(710, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let clipped_art = path(714, Rect::new(-2.0, -2.0, 12.0, 12.0));
+    let clip = Arc::new(Node::new(NodeId(715), NodeKind::Group { children: vec![clip_path, clipped_art], clip: true }));
     let paint = path(711, Rect::new(-8.0, -8.0, 18.0, 18.0));
     let group = Arc::new(Node::group(NodeId(712), vec![paint.clone()]));
     let mut holder = Node::group(NodeId(713), vec![clip.clone(), group]);
