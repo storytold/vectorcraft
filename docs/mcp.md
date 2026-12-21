@@ -22353,8 +22353,9 @@ shows, and so do the click-to-size dialogs (`perspective.draw` with `at`: the cl
 ## Blends
 
 `object.blend.make` blends the selected objects (or `ids`) into a live blend. Spacing, orientation and `rings`
-default to what `object.blend.options` set with no blend selected (`object.blend.info` reads them:
-`target: "defaults"`), else Smooth Color, Align to Page and no rings. Smooth Color counts the steps between each pair of keys on its own, from the
+default to the existing blend's values when a blend takes in more keys. For a new blend, they default to what
+`object.blend.options` set with no blend selected (`object.blend.info` reads them with `target: "defaults"`), else
+Smooth Color, Align to Page and no rings. Smooth Color counts the steps between each pair of keys on its own, from the
 keys' colors and visible bounds rather than along the spine. The counts below are VectorCraft's own values. The
 colors compared are each key's solid fill and stroke, the fills and strokes of two text objects' runs at the same fraction of their characters, and
 those of the members a group pairs with another group's members or with a shape (see below). For a single point paired with a path or compound path that is not one, they are the
@@ -22377,13 +22378,21 @@ default), the steps between two closed paths or compound paths, neither of them 
 key's only drawn fill or stroke is a fill and the other key's only drawn one is a stroke, whichever key is in front.
 Both paints are solid colors or gradients other than contour gradients, the stroke has no brush, dashes or width
 profile and its gradient is placed like a fill's rather than along or across the path, and neither key has effects on
-the object, its fill or its stroke. Each step draws the stroke key's stroke aligned inside, its weight going from half
-the smaller side of the step's bounding box, which covers the step, to the part of the stroke key's stroke inside its
-path (half its weight for a centered stroke, all of it for an inside one, none for an outside one), and its color and
-opacity going from the fill's to the stroke's, so the fill opens into rings that end at the stroke key's stroke.
-Smooth Color compares the fill's color with the stroke's when counting ring steps. This rule is VectorCraft's own;
-other pairs of keys, and members of groups that do not meet it, keep the rules above. When the keys' fills and strokes
-do not line up row by row, only each key's top fill and top stroke follow
+the object, its fill or its stroke. Each step draws the stroke key's stroke aligned inside. Its weight goes from
+filling the step to the part of the stroke key's stroke inside its path (half its weight for a centered stroke, all
+of it for an inside one, none for an outside one). The weight that fills a step is half its smallest width (the least
+distance between two parallel lines that hold its anchors and handles), scaled by the keys' fill ratios interpolated
+between them. A blend measures at most 262,144 step anchors this way, counted over all its steps and shared equally
+between its pairs of keys that make steps. When the steps of a pair have more anchors than its share, they and the
+pair's keys' ratios use the narrower side of the step's bounding box as its width. A key's fill ratio is the radius
+of the largest circle inside its filled area divided by half the width of its outline as the steps divide it to match
+the other key. Each blend measures its keys within a fixed amount of work, shared equally between its pairs of keys
+that make steps. A key with more anchors takes more of that work, and a key whose circle is not measured within its
+share has a ratio of 1. The ring's color and opacity go from the fill's to the stroke's, and a gradient follows the
+gradient rules below, including the pairs of gradient kinds that switch halfway. Smooth Color compares the fill's
+color with the stroke's when counting ring steps. This rule is VectorCraft's own; other pairs of keys, and members of
+groups that do not meet it, keep the rules above. When the keys' fills and strokes do not line up row by row, only
+each key's top fill and top stroke follow
 these rules; the steps take their other rows from the back key until halfway through the color transition and from
 the front key after it, so a lower stroke switches there. With a `colorShift` other than 0, that point is not the middle of the
 steps. A pattern fill or stroke against no paint switches halfway through the color transition too. Gradients of

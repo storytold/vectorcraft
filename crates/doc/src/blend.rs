@@ -1192,16 +1192,93 @@ fn ring_key_fill_side(a: &Node, b: &Node, closure: (StrokeClosure, StrokeClosure
     ring_fill_side(&a.appearance, &b.appearance).filter(|_| !is_point_key(a) && !is_point_key(b))
 }
 
+/// The least distance between parallel lines enclosing the path's anchors and handles in any
+/// direction, or 0 for a point or a segment.
+fn smallest_width(path: &PathData) -> f64 {
+    let points = path.subpaths.iter().flat_map(|sp| &sp.anchors).flat_map(|a| [a.p, a.h_in, a.h_out]).collect();
+    let hull = craft_geom::shapes::convex_hull(points);
+    let n = hull.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut width = f64::INFINITY;
+    let mut far = 1;
+    for (i, &start) in hull.iter().enumerate() {
+        let edge = hull[(i + 1) % n] - start;
+        let height = |j: usize| edge.cross(hull[j % n] - start).abs();
+        // The farthest corner advances around the hull as the edge turns.
+        while far < i + n - 1 && height(far + 1) >= height(far) {
+            far += 1;
+        }
+        width = width.min(height(far) / edge.hypot());
+    }
+    width
+}
+
+/// The width of a ring step: its smallest width ([`smallest_width`]) when `hull` is true, else
+/// the narrower side of its box, or 0 when it has no box.
+fn ring_width(path: &PathData, hull: bool) -> f64 {
+    if hull { smallest_width(path) } else { path.bounds().map_or(0.0, |b| b.width().min(b.height())) }
+}
+
+/// Most work the ring measurements of one blend expansion take, counting each key's charge and the
+/// distances its search measures, shared equally between key pairs that make steps, between the
+/// members a group pair matches, and between the two keys of each pair.
+const RING_WORK: usize = 1 << 23;
+
+/// Work charged for each anchor of a ring key before its search, on top of the square of its
+/// anchor count.
+const RING_ANCHOR_WORK: usize = 64;
+
+/// Width (pt) the step at a ring key is scaled to before the key's largest circle is measured.
+const RING_MEASURE_WIDTH: f64 = 10.0;
+
+/// Most step anchors measured across convex hulls ([`smallest_width`]) in one blend expansion,
+/// counted over every step and shared equally between key pairs that make steps and between the
+/// members a group pair matches. A pair whose share does not cover its steps measures them and
+/// its keys' ratios across their boxes.
+const RING_HULL_WORK: usize = 1 << 18;
+
+/// The radius of the largest circle inside the key's filled area divided by half `step_width`,
+/// the width of the step at that key ([`Lerp::ring_step_width`]) in the pair's measure, clamped
+/// to 0..=1.
+/// The circle is measured on a copy moved to the origin and scaled so that `step_width` becomes
+/// `RING_MEASURE_WIDTH`. Returns 1 when the key has no path or no box, when `work` does not cover
+/// the key's charge (checked before calling `step_width`), when the width is not positive and
+/// finite, or when the search fails within the remaining work.
+fn ring_fill_ratio(key: &Node, step_width: impl FnOnce() -> f64, work: usize) -> f64 {
+    #[cfg(test)]
+    MEASURED_RING_KEYS.with(|keys| keys.set(keys.get() + 1));
+    let Some((path, rule, _)) = node_path(key) else { return 1.0 };
+    let anchors = path.subpaths.iter().try_fold(0usize, |n, sp| n.checked_add(sp.anchors.len()));
+    let charge = anchors.and_then(|n| n.checked_add(RING_ANCHOR_WORK)?.checked_mul(n));
+    let Some(mut rest) = charge.and_then(|cost| work.checked_sub(cost)) else { return 1.0 };
+    let width = step_width();
+    if !(width > 0.0 && width.is_finite()) {
+        return 1.0;
+    }
+    let Some(bounds) = path.bounds() else { return 1.0 };
+    let center = bounds.center();
+    let scaled = path.transformed(Affine::translate(-center.to_vec2())).transformed(Affine::scale(RING_MEASURE_WIDTH / width));
+    match craft_pathops::addons::pathtools::inscribed_circle_within(&scaled, rule, &mut rest) {
+        Ok(circle) => (circle.radius / (RING_MEASURE_WIDTH / 2.0)).clamp(0.0, 1.0),
+        Err(_) => 1.0,
+    }
+}
+
 /// The fills and strokes of a ring step at color position `tc` (strictly between the keys) whose
 /// shape has the geometric box `step`, between keys `a` and `b` of which `fill_side` has only a
-/// fill and the other only a stroke ([`ring_fill_side`]): the stroke key's rows, with its drawn
-/// stroke aligned inside, its weight going from half the smaller side of `step` (which covers the
-/// whole step) to the part of its stroke inside its path (half its weight when centered, all of it
-/// inside, none outside), and its paint and opacity going from the fill's to its own. The blend
+/// fill and the other only a stroke ([`ring_fill_side`]). The step takes the stroke key's rows,
+/// with its drawn stroke aligned inside. Its weight goes from `full`, half the step's width
+/// ([`ring_width`]) scaled by the keys' fill ratios interpolated at the step's shape position
+/// (each ratio measured against the width of the step at that key in the same measure), to the
+/// part of the stroke key's stroke inside its path (half its weight when centered, all of it
+/// inside, none outside). Its paint and opacity go from the fill's to the stroke's. The blend
 /// mode and overprint come from the nearer row in the color transition, with key `b` used at
-/// halfway. The ring's gradient is placed like a fill's, on the step's box, so it is not fitted to
-/// the ring's weight.
-fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, tc: f64, step: Rect, boxes: Option<&StepBoxes>) -> Appearance {
+/// halfway. The ring's gradient is pinned to the step's box grown on each side by half the
+/// placement weight, which goes from zero at the fill end to the stroke key's weight at the
+/// stroke end.
+fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, full: f64, tc: f64, step: Rect, boxes: Option<&StepBoxes>) -> Appearance {
     let (filled, stroked) = if fill_side == Side::A { (a, b) } else { (b, a) };
     let mut out = stroked.clone();
     let fill = only_drawn_row(filled).and_then(|i| match filled.items.get(i) {
@@ -1213,7 +1290,6 @@ fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, tc: f64, ste
         && let Some(AppearanceItem::Stroke(o)) = out.items.get_mut(i)
     {
         let own = o.clone();
-        let full = step.width().min(step.height()).max(0.0) / 2.0;
         // The ring ends at the part of the key's stroke inside its path, so its hole meets the key's.
         let inward = match own.body(true) {
             (_, Some(false)) => 0.0,
@@ -3128,9 +3204,20 @@ pub struct Lerp {
     profiles: Vec<Option<PreparedProfile>>,
     /// The keys' boxes, when either has a gradient ([`needs_boxes`]).
     boxes: Option<(Rect, Rect)>,
-    /// The key with only a fill, when the steps draw the fill as an inside stroke that ends at
-    /// the other key's stroke ([`Self::with_rings`]).
-    rings: Option<Side>,
+    /// The fill side, key ratios and width measure for ring steps ([`Self::with_rings`]).
+    rings: Option<RingSteps>,
+}
+
+/// What the ring steps of a pair of keys are drawn from ([`Lerp::with_rings`]).
+#[derive(Clone, Copy, Debug)]
+struct RingSteps {
+    /// The key whose only drawn row is a fill.
+    fill_side: Side,
+    /// The fill ratios of keys `a` and `b` ([`ring_fill_ratio`]).
+    ratios: (f64, f64),
+    /// Whether the pair's steps and its keys' ratios are measured across convex hulls
+    /// ([`ring_width`]).
+    hull: bool,
 }
 
 /// A live rectangle's size, transform, corner kinds and corner radii in document units.
@@ -3168,6 +3255,21 @@ fn live_rect_pair(a: &LiveShape, b: &LiveShape) -> Option<(LiveRectParts, LiveRe
     let rigid =
         |c: [f64; 6]| (c[0].hypot(c[1]) - 1.0).abs() < 1e-9 && (c[2].hypot(c[3]) - 1.0).abs() < 1e-9 && (c[0] * c[2] + c[1] * c[3]).abs() < 1e-9;
     (x.kinds == y.kinds && rigid(p) && rigid(q) && p[..4].iter().zip(&q[..4]).all(|(a, b)| (a - b).abs() < 1e-9)).then_some((x, y))
+}
+
+/// The live rectangle of the step at `t`: its size and corner radii between the keys', and the
+/// transform of key `a` with its translation between the keys'.
+fn live_rect_at(parts: &(LiveRectParts, LiveRectParts), t: f64) -> LiveShape {
+    let (x, y) = parts;
+    let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
+    LiveShape::Rectangle {
+        w: lerp_f64(x.w, y.w, t),
+        h: lerp_f64(x.h, y.h, t),
+        radii: std::array::from_fn(|i| lerp_f64(x.radii[i], y.radii[i], t)),
+        kinds: x.kinds,
+        radii_relative: false,
+        xf: Affine::new([p[0], p[1], p[2], p[3], lerp_f64(p[4], q[4], t), lerp_f64(p[5], q[5], t)]),
+    }
 }
 
 /// `n` shrunk to a point at `c`: the counterpart of an object only one of two groups has.
@@ -4223,35 +4325,77 @@ impl Lerp {
     /// With `on`, the steps between a closed key whose only drawn row is a solid or gradient fill
     /// and a closed key whose only drawn row is a solid or gradient stroke ([`ring_fill_side`]
     /// lists what else it needs) draw no fill and the stroke key's stroke aligned inside. Its
-    /// weight goes from half the smaller side of the step's box, which fills the step, to the part
-    /// of the stroke key's stroke inside its path, and its paint and opacity go from the fill's to
-    /// the stroke's. Members of groups follow the same rule pair by pair. Other pairs, and every
-    /// pair with `on` false, keep [`lerp_appearance`]'s rule.
-    pub fn with_rings(mut self, on: bool) -> Self {
-        self.set_rings(on);
+    /// weight goes from half the step's width ([`ring_width`]) scaled by the keys' fill ratios
+    /// ([`ring_fill_ratio`]) interpolated at the step's shape position, to the part of the stroke
+    /// key's stroke inside its path. Each ratio is measured against the width of the step at that
+    /// key in the same measure as the steps. The ring's paint and opacity go from the fill's to
+    /// the stroke's. Members of groups follow the same rule pair by pair. Measuring the keys
+    /// takes at most `RING_WORK` work, and at most `RING_HULL_WORK` anchors per step are measured
+    /// across convex hulls.
+    /// Other pairs, and every pair with `on` false, keep [`lerp_appearance`]'s rule.
+    pub fn with_rings(self, on: bool) -> Self {
+        self.with_rings_sharing(on, RING_WORK, RING_HULL_WORK)
+    }
+
+    /// Set the ring option with `work` for the key searches and up to `hull` anchors in each step
+    /// for widths measured across convex hulls. A group pair splits both shares equally between
+    /// its members, and a pair of shapes splits the search work equally between its keys. Each
+    /// key's ratio uses the pair's width measure at that key.
+    pub(crate) fn with_rings_sharing(mut self, on: bool, work: usize, hull: usize) -> Self {
+        self.set_rings(on, work, hull);
         self
     }
 
-    fn set_rings(&mut self, on: bool) {
+    fn set_rings(&mut self, on: bool, work: usize, hull: usize) {
         if let Shape::Group { children, .. } = &mut self.shape {
+            let members = children.len().max(1);
             for child in children {
-                child.set_rings(on);
+                child.set_rings(on, work / members, hull / members);
             }
         }
         let shaped = matches!(self.shape, Shape::Path { .. } | Shape::LiveRect(_));
-        self.rings = if on && shaped && self.heads_from.is_none() { ring_key_fill_side(&self.a, &self.b, self.closure) } else { None };
+        self.rings = if on && shaped && self.heads_from.is_none() {
+            ring_key_fill_side(&self.a, &self.b, self.closure).map(|fill_side| {
+                let anchors: usize = match &self.shape {
+                    Shape::Path { pair, .. } => pair.a.iter().map(|sp| sp.anchors.len()).sum(),
+                    // Each of a live rectangle's four corners is at most two anchors.
+                    Shape::LiveRect(_) => 8,
+                    _ => 0,
+                };
+                let across_hull = anchors <= hull;
+                let a = ring_fill_ratio(&self.a, || self.ring_step_width(0.0, across_hull), work / 2);
+                let b = ring_fill_ratio(&self.b, || self.ring_step_width(1.0, across_hull), work / 2);
+                RingSteps { fill_side, ratios: (a, b), hull: across_hull }
+            })
+        } else {
+            None
+        };
+    }
+
+    /// The width of the step's contours at `t` before placement, using the pair's measure
+    /// `hull` ([`ring_width`]).
+    fn ring_step_width(&self, t: f64, hull: bool) -> f64 {
+        match &self.shape {
+            Shape::Path { pair, .. } => ring_width(&pair.at(t), hull),
+            Shape::LiveRect(parts) => ring_width(&live_rect_at(parts, t).to_path(), hull),
+            _ => 0.0,
+        }
     }
 
     /// The fills and strokes of the step whose shape is at `t` and whose colors are at `tc`, its
-    /// gradients placed on the box `step` gives (asked for only when a key has a gradient).
-    fn appearance_on(&self, t: f64, tc: f64, step: impl FnOnce() -> Option<Rect>) -> Appearance {
+    /// gradients placed using the box `step` gives (asked for when a key has a gradient or the
+    /// step is a ring). A ring's full weight is half the step's width ([`ring_width`]), given by
+    /// `width` in the pair's measure only for a ring step, scaled by the keys' fill ratios
+    /// interpolated at `t`. Each ratio is measured against the width of the step at that key.
+    fn appearance_on(&self, t: f64, tc: f64, step: impl FnOnce() -> Option<Rect>, width: impl FnOnce(bool) -> f64) -> Appearance {
         let step = if self.boxes.is_some() || self.rings.is_some() { step() } else { None };
         let boxes = self.boxes.zip(step).map(|((a, b), step)| StepBoxes { a, b, step, t, in_box: (true, true) });
-        if let (Some(fill_side), Some(step)) = (self.rings, step)
+        if let (Some(RingSteps { fill_side, ratios: (a_ratio, b_ratio), hull }), Some(step)) = (self.rings, step)
             && tc > 0.0
             && tc < 1.0
         {
-            return ring_appearance(&self.a.appearance, &self.b.appearance, fill_side, tc, step, boxes.as_ref());
+            let full = lerp_f64(a_ratio, b_ratio, t) * width(hull) / 2.0;
+            return ring_appearance(&self.a.appearance, &self.b.appearance, fill_side, full, tc, step, boxes.as_ref());
         }
         lerp_appearance_prepared(&self.a.appearance, &self.b.appearance, tc, self.closure, &self.profiles, boxes.as_ref())
     }
@@ -4293,7 +4437,7 @@ impl Lerp {
             }
             Shape::Path { pair, rules, members } => {
                 let mut path = pair.at(t);
-                let mut appearance = self.appearance_on(t, tc, || path.bounds());
+                let mut appearance = self.appearance_on(t, tc, || path.bounds(), |hull| ring_width(&path, hull));
                 // The appearance is still interpolated at tc, including its prepared
                 // stroke direction. Path-dependent strokes need the start they were turned to.
                 let keep_seam = appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(s) if depends_on_start(s)));
@@ -4332,16 +4476,7 @@ impl Lerp {
                 n
             }
             Shape::LiveRect(parts) => {
-                let (x, y) = &**parts;
-                let (p, q) = (x.xf.as_coeffs(), y.xf.as_coeffs());
-                let live = LiveShape::Rectangle {
-                    w: lerp_f64(x.w, y.w, t),
-                    h: lerp_f64(x.h, y.h, t),
-                    radii: std::array::from_fn(|i| lerp_f64(x.radii[i], y.radii[i], t)),
-                    kinds: x.kinds,
-                    radii_relative: false,
-                    xf: Affine::new([p[0], p[1], p[2], p[3], lerp_f64(p[4], q[4], t), lerp_f64(p[5], q[5], t)]),
-                };
+                let live = live_rect_at(parts, t);
                 let rule = match &base.kind {
                     NodeKind::Path { rule, .. } => *rule,
                     _ => FillRule::default(),
@@ -4360,7 +4495,7 @@ impl Lerp {
                         // Point type has no frame to measure, and a step of another size no layout.
                         let local = (self.boxes.is_some() && matches!(o.kind, crate::text::TextKind::Point)).then(|| text_step_box(o, x, y, t));
                         lerp_text(o, x, y, t, tc);
-                        made = Some(self.appearance_on(t, tc, || local.map(|b| o.xf.transform_rect_bbox(b)).or_else(|| o.bounds())));
+                        made = Some(self.appearance_on(t, tc, || local.map(|b| o.xf.transform_rect_bbox(b)).or_else(|| o.bounds()), |_| 0.0));
                     }
                     (NodeKind::SymbolInstance { xf: o, .. }, NodeKind::SymbolInstance { xf: x, .. }, NodeKind::SymbolInstance { xf: y, .. }) => {
                         *o = lerp_affine(*x, *y, t)
@@ -4412,7 +4547,9 @@ impl Lerp {
             }
         };
         n.id = NodeId(0);
-        let mut appearance = made.unwrap_or_else(|| self.appearance_on(t, tc, || n.flat_geometric_bounds()));
+        let mut appearance = made.unwrap_or_else(|| {
+            self.appearance_on(t, tc, || n.flat_geometric_bounds(), |hull| n.path_data().map_or(0.0, |path| ring_width(path, hull)))
+        });
         // The rows of a step with no contents row (a path) stay in order.
         if n.contents_label().is_some() {
             keep_contents_sides(&mut appearance, &a.appearance, &b.appearance, tc);
@@ -6445,6 +6582,8 @@ pub(crate) fn blend_expand_with(
     let CountedBlend { rail, steps: counts, mut pairs } = counted.unwrap_or_else(|| CountedBlend::new(keys, spec));
     let stored = stored_matches(keys, spec);
     let mut out = Vec::new();
+    let pair_count = counts.iter().take(k - 1).filter(|&&n| n > 0).count().max(1);
+    let share = RING_WORK / pair_count;
     for (i, a) in keys.iter().enumerate() {
         let mut key = (**a).clone();
         if let Some(r) = &rail {
@@ -6457,7 +6596,7 @@ pub(crate) fn blend_expand_with(
             continue;
         }
         let prepared = pairs.remove(&i);
-        let lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0).with_rings(spec.rings);
+        let mut lerp = prepared.unwrap_or_else(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
         let step_costs = reserve.map(|reserve| (reserve, [lerp.step_objects(false), lerp.step_objects(true)]));
         for j in 1..=n {
             // Even position of the step, then where the easing puts its shape and its colours.
@@ -6469,6 +6608,9 @@ pub(crate) fn blend_expand_with(
                 && !reserve(costs[usize::from(t < 0.5)])
             {
                 return None;
+            }
+            if j == 1 {
+                lerp.set_rings(spec.rings, share, RING_HULL_WORK / pair_count / n);
             }
             #[cfg(test)]
             EXPANDED_STEPS.with(|steps| steps.set(steps.get() + 1));
@@ -6486,6 +6628,7 @@ pub(crate) fn blend_expand_with(
 std::thread_local! {
     static EXPANDED_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREPARED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEASURED_RING_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -7214,10 +7357,9 @@ mod tests {
         assert!(lerp_appearance(&stroked, &filled, 0.75).stroke_paint().is_none());
     }
 
-    /// With rings, a 40 pt filled square against a 20 by 40 pt square with only a 4 pt stroke
-    /// steps as inside strokes with no fill: the weight goes from half the step's smaller side
-    /// to 4 pt and the color from the fill's to the stroke's, whichever key is in front. The keys
-    /// themselves keep their own rows, and without rings the steps keep the fill.
+    /// A square fill and a rectangular stroke blend as inside strokes whose weight thins toward
+    /// the stroke's inner weight in either key order. The keys keep their own rows, and without
+    /// rings the steps keep the fill.
     #[test]
     fn rings_thin_a_fill_into_an_inside_stroke() {
         use vectorcraft_color::BlendMode;
@@ -7234,14 +7376,14 @@ mod tests {
             let forward = (ring(&filled, &stroked, t), t, lerp_paint(&red, &blue, t as f32));
             let back = (ring(&stroked, &filled, 1.0 - t), 1.0 - t, lerp_paint(&blue, &red, (1.0 - t) as f32));
             for (step, fill_t, color) in [forward, back] {
-                let half = step.flat_geometric_bounds().map(|b| b.width().min(b.height()) / 2.0).expect("the step has bounds");
+                let full = lerp_f64(20.0, 10.0, t);
                 assert!(step.appearance.fill_paint().is_none(), "no fill at {fill_t}");
                 let s = step.appearance.stroke().expect("the step has a stroke");
                 assert_eq!((s.blend, s.overprint), settings, "blend mode and overprint at {t} from the fill");
                 assert_eq!(s.align, StrokeAlign::Inside, "inside at {fill_t}");
                 // The centered 4 pt stroke reaches 2 pt inside its key.
-                let want = half + (2.0 - half) * t;
-                assert!((s.width - want).abs() < 1e-9, "weight at {t}: {} against {want}", s.width);
+                let want = full + (2.0 - full) * t;
+                assert!((s.width - want).abs() < 1e-4, "weight at {t}: {} against {want}", s.width);
                 assert_eq!(s.paint, color, "color at {t}");
                 assert!(s.paint != red && s.paint != blue, "the color at {t} lies between the keys'");
             }
@@ -7251,6 +7393,15 @@ mod tests {
         assert!(first > last && last > 2.0, "the ring thins toward the stroke key: {first} then {last}");
         assert_eq!(ring(&filled, &stroked, 0.0).appearance.fill_paint(), red, "the fill key keeps its fill");
         assert_eq!(ring(&filled, &stroked, 1.0).appearance.stroke().map(|s| (s.width, s.align)), Some((4.0, StrokeAlign::Center)));
+        for (align, inward) in [(StrokeAlign::Inside, 4.0), (StrokeAlign::Outside, 0.0)] {
+            let mut key = stroked.clone();
+            key.appearance.stroke_mut().expect("the stroke key has a stroke").align = align;
+            let step = ring(&filled, &key, 0.75);
+            let s = step.appearance.stroke().expect("the step has a ring");
+            let want = lerp_f64(lerp_f64(20.0, 10.0, 0.75), inward, 0.75);
+            assert_eq!(s.align, StrokeAlign::Inside);
+            assert!((s.width - want).abs() < 1e-4, "{align:?} weight: {} against {want}", s.width);
+        }
         let plain = Lerp::new(&filled, &stroked, (None, None)).with_rings(false).at(0.5);
         assert_eq!(plain.appearance.fill_paint(), red, "without rings the fill stays");
         // A painted stroke at 0% opacity draws nothing, so the filled key still has only a fill.
@@ -7260,6 +7411,313 @@ mod tests {
             s.opacity = 0.0;
         }
         assert!(ring(&faint, &stroked, 0.5).appearance.fill_paint().is_none(), "a row that draws nothing does not stop the rings");
+    }
+
+    /// Turning both keys 45 degrees preserves the ring weights within the circle search's
+    /// precision for matching rectangles and for rectangles whose middle step is a square.
+    #[test]
+    fn rotating_both_ring_keys_preserves_step_weights() {
+        let paint = Paint::solid(Color::BLACK);
+        let filled = smooth_key((0.0, 0.0), (10.0, 100.0), paint.clone(), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (10.0, 100.0), Paint::None, paint.clone(), 2.0);
+        let turn = Affine::rotate_about(45.0_f64.to_radians(), Point::new(20.0, 30.0));
+        let rotated = |n: &Node| {
+            let mut n = n.clone();
+            if let NodeKind::Path { path, .. } = &mut n.kind {
+                *path = path.transformed(turn);
+            }
+            n
+        };
+        let check = |filled: &Node, stroked: &Node, t: f64, want: f64, tolerance: f64| {
+            let unrotated = Lerp::new(filled, stroked, (None, None)).with_rings(true).at(t);
+            let step = Lerp::new(&rotated(filled), &rotated(stroked), (None, None)).with_rings(true).at(t);
+            let stroke = step.appearance.stroke().expect("the rotated step has a ring");
+            assert_eq!(stroke.align, StrokeAlign::Inside);
+            assert!((stroke.width - want).abs() < tolerance, "rotated weight at {t}: {} against {want}", stroke.width);
+            assert!((stroke.width - unrotated.appearance.stroke_width()).abs() < 0.1, "weight at {t} changes after rotation");
+        };
+        for t in [0.25, 0.75] {
+            check(&filled, &stroked, t, lerp_f64(5.0, 1.0, t), 0.05);
+        }
+        let filled = smooth_key((0.0, 0.0), (100.0, 10.0), paint.clone(), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (10.0, 100.0), Paint::None, paint, 4.0);
+        check(&filled, &stroked, 0.5, (27.5 + 2.0) / 2.0, 0.1);
+    }
+
+    /// Two separate 20 pt squares on a diagonal have a smallest width of one square's diagonal
+    /// and hold a circle of radius 10 pt. The ring weight goes from 10 pt to the stroke key's inner 2 pt.
+    #[test]
+    fn ring_weight_for_separate_compound_members_uses_the_filled_area() {
+        let children = [0.0, 100.0].into_iter().map(|x| Arc::new(smooth_key((x, x), (20.0, 20.0), Paint::None, Paint::None, 0.0))).collect();
+        let paint = Paint::solid(Color::BLACK);
+        let mut filled = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::NonZero });
+        filled.appearance = Appearance::basic(paint.clone(), Paint::None, 1.0).into();
+        let mut stroked = filled.clone();
+        stroked.transform(Affine::translate((200.0, 0.0)), false);
+        stroked.appearance = Appearance::basic(Paint::None, paint, 4.0).into();
+
+        let step = Lerp::new(&filled, &stroked, (None, None)).with_rings(true).at(0.25);
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert!(step.appearance.fill_paint().is_none());
+        assert_eq!(stroke.align, StrokeAlign::Inside);
+        let want = lerp_f64(10.0, 2.0, 0.25);
+        assert!((stroke.width - want).abs() < 0.1, "ring weight: {} against {want}", stroke.width);
+        assert!(stroke.width < 10.0);
+    }
+
+    /// A black 100 pt square frame with a centered 80 pt square hole.
+    fn ring_frame_key() -> Node {
+        let children = [100.0, 80.0].into_iter().map(|size| Arc::new(smooth_key((0.0, 0.0), (size, size), Paint::None, Paint::None, 0.0))).collect();
+        let mut filled = Node::new(NodeId(1), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+        filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0).into();
+        filled
+    }
+
+    /// The ring weight starts at the radius of the largest circle in a corner of the frame's band.
+    /// With no measurement work, the weight starts at half the frame's smallest width.
+    #[test]
+    fn ring_weight_for_a_frame_follows_its_band() {
+        let filled = ring_frame_key();
+        let mut stroked = filled.clone();
+        stroked.transform(Affine::translate((200.0, 0.0)), false);
+        stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+
+        let pair = Lerp::new(&filled, &stroked, (None, None));
+        let step = pair.clone().with_rings(true).at(0.25);
+        let want = lerp_f64(20.0 - 10.0 * 2.0_f64.sqrt(), 2.0, 0.25);
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert!((stroke.width - want).abs() < 0.2, "ring weight: {} against {want}", stroke.width);
+
+        let step = pair.with_rings_sharing(true, 0, RING_HULL_WORK).at(0.25);
+        let want = lerp_f64(50.0, 2.0, 0.25);
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert!((stroke.width - want).abs() < 1e-4, "ring weight: {} against {want}", stroke.width);
+    }
+
+    /// A frame and a copy ten times larger give the same fill ratio within the same work share.
+    /// A key with no work available has a fill ratio of 1.
+    #[test]
+    fn a_large_ring_key_is_measured_at_a_fixed_width() {
+        let frame = ring_frame_key();
+        let mut large = frame.clone();
+        large.transform(Affine::scale(10.0), false);
+        let want = (20.0 - 10.0 * 2.0_f64.sqrt()) / 50.0;
+        for key in [&frame, &large] {
+            let width = || smallest_width(&node_path(key).unwrap().0);
+            let ratio = ring_fill_ratio(key, width, 60_000);
+            assert!((ratio - want).abs() < 0.005, "fill ratio: {ratio} against {want}");
+            assert_eq!(ring_fill_ratio(key, width, 0), 1.0);
+        }
+    }
+
+    /// The ring next to a filled lens starts at its largest circle's radius even when matching
+    /// the stroke key divides the lens's curves and reduces its smallest width.
+    #[test]
+    fn ring_weight_next_to_the_fill_key_is_its_largest_circle() {
+        let anchor = |p, h_in, h_out| Anchor { p: Point::from(p), h_in: Point::from(h_in), h_out: Point::from(h_out), kind: Default::default() };
+        let own_path = PathData::single(SubPath::new(
+            vec![anchor((-50.0, 0.0), (-20.0, -40.0), (-20.0, 40.0)), anchor((50.0, 0.0), (20.0, 40.0), (20.0, -40.0))],
+            true,
+        ));
+        let divided = PathData::single(SubPath::new(
+            vec![
+                anchor((-50.0, 0.0), (-35.0, -20.0), (-35.0, 20.0)),
+                anchor((0.0, 30.0), (-17.5, 30.0), (17.5, 30.0)),
+                anchor((50.0, 0.0), (35.0, 20.0), (35.0, -20.0)),
+                anchor((0.0, -30.0), (17.5, -30.0), (-17.5, -30.0)),
+            ],
+            true,
+        ));
+        let paint = Paint::solid(Color::BLACK);
+        let filled = Node::path(NodeId(1), own_path.clone(), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let stroked = Node::path(NodeId(2), divided.transformed(Affine::translate((200.0, 0.0))), Appearance::basic(Paint::None, paint, 4.0));
+        let lerp = Lerp::new(&filled, &stroked, (None, None));
+        let Shape::Path { pair, .. } = &lerp.shape else { panic!("the lens pair has path steps") };
+        assert!(smallest_width(&pair.at(0.0)) < smallest_width(&own_path) - 1.0);
+
+        let circle = craft_pathops::addons::pathtools::inscribed_circle(&own_path, FillRule::NonZero).unwrap();
+        let step = lerp.with_rings(true).at(1e-6);
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert_eq!(stroke.align, StrokeAlign::Inside);
+        assert!((stroke.width - circle.radius).abs() < 0.25, "ring weight: {} against {}", stroke.width, circle.radius);
+    }
+
+    /// A small frame far from the origin keeps the fill ratio of the original frame.
+    /// An 8 pt square centered at (1e16, 1e16) has a fill ratio of 1.
+    #[test]
+    fn a_ring_key_far_from_the_origin_keeps_its_fill_ratio() {
+        let mut far = ring_frame_key();
+        far.transform(Affine::translate((1e12, 1e12)) * Affine::scale(0.001), false);
+        let ratio = ring_fill_ratio(&far, || smallest_width(&node_path(&far).unwrap().0), 60_000);
+        let want = (20.0 - 10.0 * 2.0_f64.sqrt()) / 50.0;
+        assert!((ratio - want).abs() < 0.01, "fill ratio: {ratio} against {want}");
+
+        let square = Node::path(
+            NodeId(1),
+            shapes::rectangle(Rect::new(1e16 - 4.0, 1e16 - 4.0, 1e16 + 4.0, 1e16 + 4.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let ratio = ring_fill_ratio(&square, || 8.0, 60_000);
+        assert!((ratio - 1.0).abs() < 0.01, "fill ratio: {ratio} against 1");
+    }
+
+    /// A triangle with 3000 anchors has a fill ratio of 1 when its share falls short of its
+    /// charge. With work left for its circle search, its ratio is the radius over half its width.
+    #[test]
+    fn a_ring_key_needs_the_square_of_its_anchor_count_in_work() {
+        let corners = [Point::ORIGIN, Point::new(30.0, 0.0), Point::new(0.0, 40.0), Point::ORIGIN];
+        let points: Vec<_> = corners.windows(2).flat_map(|edge| (0..1000).map(move |i| edge[0].lerp(edge[1], f64::from(i) / 1000.0))).collect();
+        let path = PathData::single(SubPath::polyline(&points, true));
+        let key = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let width = || smallest_width(&node_path(&key).unwrap().0);
+        let charge = 3000 * (3000 + RING_ANCHOR_WORK);
+        assert_eq!(ring_fill_ratio(&key, width, charge - 1), 1.0);
+        let ratio = ring_fill_ratio(&key, width, charge + (1 << 23));
+        let want = 10.0 / 12.0;
+        assert!((ratio - want).abs() < 0.01, "fill ratio: {ratio} against {want}");
+    }
+
+    /// A nearby third key makes no steps and leaves the first pair's ring weights unchanged.
+    #[test]
+    fn pairs_without_steps_take_no_ring_work() {
+        let corners = [Point::ORIGIN, Point::new(30.0, 0.0), Point::new(0.0, 40.0), Point::ORIGIN];
+        let points: Vec<_> = corners.windows(2).flat_map(|edge| (0..500).map(move |i| edge[0].lerp(edge[1], f64::from(i) / 500.0))).collect();
+        let path = PathData::single(SubPath::polyline(&points, true));
+        let paint = Paint::solid(Color::BLACK);
+        let filled = Node::path(NodeId(1), path.clone(), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let stroked = Node::path(NodeId(2), path.transformed(Affine::translate((200.0, 0.0))), Appearance::basic(Paint::None, paint, 4.0));
+        let mut nearby = stroked.clone();
+        nearby.id = NodeId(3);
+        nearby.transform(Affine::translate((1.0, 0.0)), false);
+        let keys = [Arc::new(filled), Arc::new(stroked), Arc::new(nearby)];
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(50.0), rings: true, ..Default::default() };
+
+        assert_eq!(blend_steps(&keys[..2], &spec), vec![3]);
+        assert_eq!(blend_steps(&keys, &spec), vec![3, 0]);
+        let two = blend_expand(&keys[..2], &spec);
+        let three = blend_expand(&keys, &spec);
+        for (a, b) in two[1..4].iter().zip(&three[1..4]) {
+            let a = a.appearance.stroke().expect("the step has a ring");
+            let b = b.appearance.stroke().expect("the step has a ring");
+            assert!((a.width - b.width).abs() < 1e-9, "ring weight: {} against {}", a.width, b.width);
+        }
+    }
+
+    /// A pair measures its two ring keys once the placement budget accepts its first step.
+    #[test]
+    fn a_refused_first_step_takes_no_ring_work() {
+        let paint = Paint::solid(Color::BLACK);
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let filled = Node::path(NodeId(1), path.clone(), Appearance::basic(paint.clone(), Paint::None, 0.0));
+        let stroked = Node::path(NodeId(2), path.transformed(Affine::translate((200.0, 0.0))), Appearance::basic(Paint::None, paint, 4.0));
+        let keys = [Arc::new(filled), Arc::new(stroked)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), rings: true, ..Default::default() };
+
+        MEASURED_RING_KEYS.with(|keys| keys.set(0));
+        assert!(blend_expand_with(&keys, &spec, None, Some(|n| n != 1)).is_none());
+        MEASURED_RING_KEYS.with(|keys| assert_eq!(keys.get(), 0));
+
+        let expanded = blend_expand_with(&keys, &spec, None, Some(|_| true)).unwrap();
+        assert_eq!(expanded.len(), 5);
+        assert!(expanded[2].appearance.fill_paint().is_none());
+        assert_eq!(expanded[2].appearance.stroke().map(|s| s.align), Some(StrokeAlign::Inside));
+        MEASURED_RING_KEYS.with(|keys| assert_eq!(keys.get(), 2));
+    }
+
+    /// A 100 by 10 pt fill key blended into a 10 by 100 pt stroke key passes through a 55 pt
+    /// square. The middle ring's weight is halfway between the square's 27.5 pt full weight and
+    /// the stroke key's inner 2 pt.
+    #[test]
+    fn ring_weight_follows_the_step_shape() {
+        let paint = Paint::solid(Color::BLACK);
+        let filled = smooth_key((0.0, 0.0), (100.0, 10.0), paint.clone(), Paint::None, 1.0);
+        let stroked = smooth_key((200.0, 0.0), (10.0, 100.0), Paint::None, paint, 4.0);
+        let step = Lerp::new(&filled, &stroked, (None, None)).with_rings(true).at(0.5);
+        let want = (27.5 + 2.0) / 2.0;
+        let stroke = step.appearance.stroke().expect("the step has a ring");
+        assert_eq!(stroke.align, StrokeAlign::Inside);
+        assert!((stroke.width - want).abs() < 1e-4, "ring weight: {} against {want}", stroke.width);
+    }
+
+    /// The smallest width of a right triangle is its height over the hypotenuse, of a turned
+    /// rectangle its shorter side, of a circle its diameter, and of a segment 0.
+    #[test]
+    fn smallest_width_measures_across_any_direction() {
+        let triangle = PathData::single(SubPath::polyline(&[Point::ORIGIN, Point::new(30.0, 0.0), Point::new(0.0, 40.0)], true));
+        let rectangle = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 100.0)).transformed(Affine::rotate(30.0_f64.to_radians()));
+        let circle = shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0));
+        let line = shapes::line(Point::ORIGIN, Point::new(30.0, 40.0));
+        for (path, want) in [(triangle, 24.0), (rectangle, 10.0), (circle, 20.0), (line, 0.0)] {
+            let width = smallest_width(&path);
+            assert!((width - want).abs() < 1e-6, "smallest width: {width} against {want}");
+        }
+    }
+
+    /// When a pair's hull share covers its four anchors per step, the middle ring uses the
+    /// turned square's side. With a smaller share, the steps and both key ratios use their boxes.
+    #[test]
+    fn ring_steps_past_their_hull_share_are_measured_across_their_boxes() {
+        let paint = Paint::solid(Color::BLACK);
+        let mut filled = smooth_key((0.0, 0.0), (100.0, 10.0), paint.clone(), Paint::None, 1.0);
+        let mut stroked = smooth_key((200.0, 0.0), (10.0, 100.0), Paint::None, paint, 4.0);
+        let turn = Affine::rotate_about(45.0_f64.to_radians(), Point::new(20.0, 30.0));
+        for key in [&mut filled, &mut stroked] {
+            if let NodeKind::Path { path, .. } = &mut key.kind {
+                *path = path.transformed(turn);
+            }
+        }
+        let lerp = Lerp::new(&filled, &stroked, (None, None));
+        let Shape::Path { pair, .. } = &lerp.shape else { panic!("the keys pair as paths") };
+        assert_eq!(pair.a[0].anchors.len(), 4);
+        assert_eq!(pair.b[0].anchors.len(), 4);
+        for (hull, full) in [(4, 27.5), (3, 5.0)] {
+            let step = lerp.clone().with_rings_sharing(true, RING_WORK, hull).at(0.5);
+            let want = (full + 2.0) / 2.0;
+            let stroke = step.appearance.stroke().expect("the step has a ring");
+            assert!((stroke.width - want).abs() < 0.1, "ring weight with a share of {hull}: {} against {want}", stroke.width);
+        }
+    }
+
+    /// A 300-anchor pair uses boxes at 1,000 steps and convex hulls at 800 steps.
+    /// The middle ring's weight includes both keys' fill ratios measured the same way.
+    #[test]
+    fn a_blend_shares_its_hull_work_between_its_steps() {
+        let turn = Affine::rotate_about(45.0_f64.to_radians(), Point::new(20.0, 30.0));
+        let path = |cx: f64, w: f64, h: f64| {
+            let corners = [
+                Point::new(cx - w / 2.0, -h / 2.0),
+                Point::new(cx + w / 2.0, -h / 2.0),
+                Point::new(cx + w / 2.0, h / 2.0),
+                Point::new(cx - w / 2.0, h / 2.0),
+                Point::new(cx - w / 2.0, -h / 2.0),
+            ];
+            let points: Vec<_> = corners.windows(2).flat_map(|edge| (0..75).map(move |i| edge[0].lerp(edge[1], i as f64 / 75.0))).collect();
+            PathData::single(SubPath::polyline(&points, true)).transformed(turn)
+        };
+        let paint = Paint::solid(Color::BLACK);
+        let filled = Node::path(NodeId(1), path(0.0, 100.0, 60.0), Appearance::basic(paint.clone(), Paint::None, 1.0));
+        let stroked = Node::path(NodeId(2), path(200.0, 60.0, 100.0), Appearance::basic(Paint::None, paint, 4.0));
+        let keys = [Arc::new(filled), Arc::new(stroked)];
+        let mut spec = BlendSpec { rings: true, ..Default::default() };
+        // Keep the corresponding anchors paired one to one in the stored match.
+        spec.matches = blend_matches(&keys, &spec);
+        let contour = &mut spec.matches[0].contours[0];
+        contour.start = 0;
+        contour.splits = Default::default();
+        let (lerp, _) = matched_pair(&keys[0], &keys[1], (None, None), spec.matches.first());
+        let Shape::Path { pair, .. } = &lerp.shape else { panic!("the keys pair as paths") };
+        assert_eq!(pair.a[0].anchors.len(), 300);
+        assert_eq!(pair.b[0].anchors.len(), 300);
+
+        let t = 400.0 / 801.0;
+        let full = lerp_f64(100.0, 60.0, t).min(lerp_f64(60.0, 100.0, t)) / 2.0;
+        for (steps, want) in [(1000, lerp_f64(30.0, 2.0, 500.0 / 1001.0)), (800, lerp_f64(full, 2.0, t))] {
+            spec.spacing = BlendSpacing::Steps(steps);
+            assert_eq!(blend_steps(&keys, &spec), vec![steps as usize]);
+            let expanded = blend_expand(&keys, &spec);
+            let stroke = expanded[steps as usize / 2].appearance.stroke().expect("the step has a ring");
+            assert!((stroke.width - want).abs() < 0.25, "ring weight with {steps} steps: {} against {want}", stroke.width);
+        }
     }
 
     #[test]
@@ -7322,8 +7780,8 @@ mod tests {
 
     /// Rings need a closed key with only a fill and a closed key with only a stroke: a filled key
     /// that also strokes, an open stroke key, and a stroke with a brush, dashes, a width profile,
-    /// effects, or a gradient along its path keep the plain rule, as do object-level effects or
-    /// a contour gradient on either key.
+    /// effects, or a gradient along its path keep the plain rule. So do a point key, a fill row
+    /// with an effect, an object-level effect, a pattern fill, or a contour gradient.
     #[test]
     fn rings_leave_other_pairs_to_the_plain_rule() {
         let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
@@ -7350,6 +7808,12 @@ mod tests {
             params: serde_json::json!({"offset": 3.0}),
             visible: true,
         });
+        let mut row_offset = filled.clone();
+        row_offset.appearance.fill_mut().expect("the fill key has a fill").effects = filled_offset.appearance.effects.clone();
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let patterned = smooth_key((0.0, 0.0), (40.0, 40.0), pattern, Paint::None, 1.0);
+        let dot = SubPath::polyline(&[Point::ZERO; 3], true);
+        let point = Node::path(NodeId(1), PathData::single(dot), Appearance::basic(red, Paint::None, 1.0));
         let along = styled(|s| {
             s.paint = gradient_fill(red_to_blue(GradientKind::Linear));
             s.gradient_mode = StrokeGradientMode::Along;
@@ -7362,12 +7826,16 @@ mod tests {
             (&filled, &profiled, "a width profile"),
             (&filled, &offset, "a stroke effect"),
             (&filled_offset, &stroked, "an object-level effect"),
+            (&row_offset, &stroked, "a fill effect"),
+            (&patterned, &stroked, "a pattern fill"),
+            (&point, &stroked, "a closed point key"),
             (&filled, &along, "a gradient along the path"),
         ];
         for (a, b, what) in pairs {
-            let step = Lerp::new(a, b, (None, None)).with_rings(true).at(0.5);
-            assert_eq!(step.appearance.fill_paint(), red, "{what} keeps the fill");
-            assert!(step.appearance.stroke().is_none_or(|s| s.align == StrokeAlign::Center), "{what} keeps the stroke's alignment");
+            let pair = Lerp::new(a, b, (None, None));
+            let plain = pair.at(0.5);
+            let step = pair.with_rings(true).at(0.5);
+            assert_eq!(step.appearance, plain.appearance, "{what} follows the plain rule");
         }
         let contour = smooth_key((0.0, 0.0), (40.0, 40.0), gradient_fill(red_to_blue(GradientKind::Contour)), Paint::None, 1.0);
         let step = Lerp::new(&contour, &stroked, (None, None)).with_rings(true).at(0.5);

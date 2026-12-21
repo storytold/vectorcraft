@@ -190,11 +190,12 @@ private editing data. VectorCraft:
   brushes. Blends are written live: their key objects, their spine when they have one of their own, their steps
   drawn, and their spacing (Smooth Color, Specified Steps, Specified Distance) and orientation (Align to Page, Align to
   Path); a replaced spine is written with an anchor where each key object sits, so it opens with those anchors and
-  lays out the same steps. Blends with easing, a color shift or start points, with effects, an appearance or an
-  opacity mask of their own, of objects other than paths, compound paths and groups, of clipping groups, of more than
-  62 key objects, with a hidden key object, holding another blend, of key objects with geometry or Pathfinder effects
-  or a group's own fills and strokes, of key objects the editing copy would change (empty paths or subpaths, paths and
-  compound path members of several subpaths, several fills or strokes, strokes a plain line can't draw, dashes of
+  lays out the same steps. Blends with easing, a color shift, start points, or Fill to Stroke as Rings,
+  with effects, an appearance or an opacity mask of their own, of objects other than paths, compound paths and
+  groups, of clipping groups, of more than 62 key objects, with a hidden key object, holding another blend, of key
+  objects with geometry or Pathfinder effects or a group's own fills and strokes, of key objects the editing copy
+  would change (empty paths or subpaths, paths and compound path members of several subpaths, several fills or
+  strokes, strokes a plain line can't draw, dashes of
   more than 64 lengths, hidden fills or strokes, fills or strokes other than a color, in a Lab color or with
   transparency or effects of their own, effects, opacity masks), where one key object has a fill or stroke of no paint
   or a stroke of no width and another has one that draws, whose spine has more than one part, whose step count is

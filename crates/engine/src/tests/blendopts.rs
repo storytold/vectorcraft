@@ -1267,3 +1267,24 @@ fn rings_is_a_blend_option_new_blends_start_without() {
     let off = make(&mut s, 200.0, json!({"rings": false}));
     assert!(!spec(&s, off).1.rings, "an explicit value wins");
 }
+
+#[test]
+fn adding_keys_keeps_the_blends_rings_option_unless_overridden() {
+    let mut s = session();
+    let on = make(&mut s, 0.0, json!({"rings": true}));
+    let key = rect(&mut s, 200.0, 0.0, 10.0);
+    sel(&mut s, &[on, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(spec(&s, extended).1.rings, "the blend keeps rings on with the default off");
+
+    let key = rect(&mut s, 300.0, 0.0, 10.0);
+    sel(&mut s, &[extended, key]);
+    let off = id_of(&s.execute("object.blend.make", &json!({"rings": false})).unwrap());
+    assert!(!spec(&s, off).1.rings, "an explicit value turns rings off");
+
+    s.execute("object.blend.options", &json!({"defaults": true, "rings": true})).unwrap();
+    let key = rect(&mut s, 400.0, 0.0, 10.0);
+    sel(&mut s, &[off, key]);
+    let extended = id_of(&s.execute("object.blend.make", &json!({})).unwrap());
+    assert!(!spec(&s, extended).1.rings, "the blend keeps rings off with the default on");
+}
