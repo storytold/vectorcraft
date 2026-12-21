@@ -664,3 +664,22 @@ fn cmyk_without_one_icc_profile_leaves_the_document_untagged() {
     assert!(r.document.color_profiles.cmyk.is_none());
     assert!(r.warnings.iter().any(|w| w == crate::import_profile::MIXED_CMYK_PROFILES), "{:?}", r.warnings);
 }
+
+#[test]
+fn a_file_profile_described_as_an_available_one_with_other_bytes_stays_the_files() {
+    // GUARDS: a file's CMYK profile whose description names an available profile with other bytes
+    // tags the document with the file's bytes, not that profile.
+    use vectorcraft_color::cms;
+    let known = made_up_cmyk_profile("Named Twice");
+    let available = cms::register_icc(&known, None).unwrap().name;
+    // The same description, other bytes (the creation date).
+    let mut icc = known.clone();
+    icc[30] ^= 1;
+    let f = first_extra(1);
+    let page = page_with(&format!("/CS0 [/ICCBased {f} 0 R]"), &[("CS0", "0.15 0.85 0.35 0.05")]);
+    let d = import(&pdf_with(&[page], &[&cmyk_profile_object(&icc)], None)).unwrap();
+    let tagged = d.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    assert_ne!(tagged, available);
+    assert_eq!(cms::icc_bytes(&tagged).unwrap().as_ref(), icc.as_slice(), "the document's profile is the file's");
+    assert_eq!(cms::icc_bytes(&available).unwrap().as_ref(), known.as_slice(), "the available one is left as it was");
+}

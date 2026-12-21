@@ -257,6 +257,13 @@ pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError
 }
 
 impl Opened {
+    /// Tag `doc` with the CMYK profile the file's `ICCBased` CMYK spaces hold, when they all hold
+    /// the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
+    /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
+    pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
+        crate::import_profile::adopt_cmyk(&self.pdf, true, doc, warnings);
+    }
+
     /// The pages and their boxes, as [`info`] lists them.
     pub fn info(&self) -> PdfInfo {
         info_in(&self.pdf)

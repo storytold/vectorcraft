@@ -945,6 +945,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                 (doc, warnings) = refitted;
                             }
                             doc.setup.bleed = pages.bleed;
+                            // The CMYK profile the PDF part's colours carry is the editing data's too.
+                            if doc.color_profiles.cmyk.is_none() {
+                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
+                            }
                             vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
@@ -985,7 +989,14 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
-                            Some((doc, warnings)) => (doc, warnings, true),
+                            Some((mut doc, warnings)) => {
+                                // The CMYK profile the PDF part's colours carry is the editing data's too.
+                                if doc.color_profiles.cmyk.is_none() {
+                                    doc.color_profiles.cmyk.clone_from(&r.document.color_profiles.cmyk);
+                                    doc.profile_owners.clone_from(&r.document.profile_owners);
+                                }
+                                (doc, warnings, true)
+                            }
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))

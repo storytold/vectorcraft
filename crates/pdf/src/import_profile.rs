@@ -6,6 +6,8 @@
 
 use std::collections::HashSet;
 
+use sha2::{Digest, Sha256};
+
 use craft::pdf::syntax::Pdf;
 use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
 use vectorcraft_color::cms::{self, ProfileKind};
@@ -13,8 +15,9 @@ use vectorcraft_doc::Document;
 
 use crate::import_color::{direct, items, values};
 
-/// The deepest nesting searched for colour spaces (as [`crate::import_color`] searches).
-const MAX_DEPTH: u32 = 32;
+/// The deepest nesting searched for colour spaces: the deepest direct nesting the parser reads.
+/// A scan cut off deeper can't tell the profiles are one, and leaves the document untagged.
+const MAX_DEPTH: u32 = 64;
 /// The most `ICCBased` CMYK profile streams read.
 const MAX_STREAMS: usize = 64;
 
@@ -55,7 +58,10 @@ struct Walk {
 
 impl Walk {
     fn visit(&mut self, o: Object<'_>, depth: u32) {
-        if depth > MAX_DEPTH || self.found == CmykProfiles::Mixed {
+        if depth > MAX_DEPTH {
+            self.found = CmykProfiles::Mixed;
+        }
+        if self.found == CmykProfiles::Mixed {
             return;
         }
         match o {
@@ -123,7 +129,12 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: bool, doc: &mut Document, warnings:
 /// already available has those bytes) and keep it with the document → a warning when it can't
 /// be used.
 fn tag_cmyk(doc: &mut Document, bytes: &[u8]) -> Result<(), String> {
-    let name = cms::IccProfile::from_bytes(None, bytes).map_err(|e| unusable(&e))?.name;
+    let mut name = cms::IccProfile::from_bytes(None, bytes).map_err(|e| unusable(&e))?.name;
+    // A profile already available under the description, with other bytes, is not the file's: the
+    // file's is the document's own, named with its digest.
+    if cms::profile(&name).is_some() && cms::icc_bytes(&name).ok().is_none_or(|known| *known != *bytes) {
+        name = format!("{name} (document ICC {:x})", Sha256::digest(bytes));
+    }
     let (info, owner) = cms::register_document_icc(bytes, &name).map_err(|e| unusable(&e))?;
     if info.kind != ProfileKind::Cmyk {
         return Err(unusable(&cms::CmsError::Unsupported(format!("{name} is not a CMYK profile"))));
