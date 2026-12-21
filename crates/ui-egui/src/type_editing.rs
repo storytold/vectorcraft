@@ -28,7 +28,7 @@ use vectorcraft_tools::{Mods, SurroundingUnit, ToolKey};
 
 use crate::VectorcraftApp;
 // PLAN: assumed `toggle_face(app, Face) -> Result<Value, String>` and `Face` from `panels::character` (ty.S10).
-use crate::panels::character::{Face, text_copy, text_key, text_paste, toggle_face};
+use crate::panels::character::{Face, copy_or_cut_text, text_copy, text_key, text_paste, toggle_face};
 
 /// The part key of the editor part.
 const EDITOR: PartKey = PartKey::new("editor");
@@ -335,6 +335,12 @@ pub(crate) struct TypeEditor<'a> {
     ctx: egui::Context,
 }
 
+fn interrupt_marked_text(app: &mut VectorcraftApp, interrupt_ime: impl FnOnce()) {
+    app.ime_marked = None;
+    app.session.set_tool_option("unmark", &json!(true));
+    interrupt_ime();
+}
+
 impl<'a> TypeEditor<'a> {
     /// A part for the tool's caret at `caret`, the instance of [`TypeEditorCommand`]'s scope while it has the keys.
     fn new(app: &'a mut VectorcraftApp, caret: Rect, ctx: egui::Context) -> Self {
@@ -343,7 +349,7 @@ impl<'a> TypeEditor<'a> {
 
     /// Applies one input of the editor part to the engine tool; a Paste types `pasted`, the text the paste delivered,
     /// or else the clipboard's.
-    fn apply(&mut self, input: EditorInput, view: ViewInfo, pasted: Option<String>) {
+    fn apply(&mut self, input: EditorInput, view: ViewInfo, pasted: Option<String>, interrupt_ime: impl FnOnce()) {
         let app = &mut *self.app;
         match input {
             EditorInput::Text(text) => {
@@ -354,8 +360,12 @@ impl<'a> TypeEditor<'a> {
                 // The IME's cursor counts bytes of `text`; the tool counts characters.
                 let chars = |at: usize| text.get(..at).map_or_else(|| text.chars().count(), |head| head.chars().count());
                 let active = cursor.map(|r| chars(r.start)..chars(r.end));
-                app.ime_marked = Some(text.to_string()).filter(|t| !t.is_empty());
                 let r = app.session.tool_preedit(&text, active, view);
+                if r.is_err() {
+                    interrupt_marked_text(app, interrupt_ime);
+                } else {
+                    app.ime_marked = Some(text.to_string()).filter(|t| !t.is_empty());
+                }
                 crate::canvas::apply_requests(app, r);
             }
             EditorInput::ImeCommit => app.ime_marked = None,
@@ -365,6 +375,9 @@ impl<'a> TypeEditor<'a> {
                     _ => SurroundingUnit::Chars,
                 };
                 let r = app.session.tool_ime_delete_surrounding(before, after, unit, view);
+                if r.is_err() {
+                    interrupt_marked_text(app, interrupt_ime);
+                }
                 crate::canvas::apply_requests(app, r);
             }
             EditorInput::Move(step, mods) => {
@@ -384,11 +397,7 @@ impl<'a> TypeEditor<'a> {
                 EditCommand::Copy => {
                     text_copy(app, false);
                 }
-                EditCommand::Cut => {
-                    if text_copy(app, true) {
-                        text_key(app, ToolKey::Delete, Mods::default());
-                    }
-                }
+                EditCommand::Cut => drop(copy_or_cut_text(app, true)),
                 // The status bar already shows why a paste failed.
                 EditCommand::Paste => drop(text_paste(app, pasted, false)),
                 EditCommand::SelectAll => {
@@ -506,7 +515,9 @@ impl Component for TypeEditor<'_> {
         // typing is not the edit's, as production read the frame's keys in order.
         for step in steps {
             match step {
-                EditorStep::Input(input) if self.app.session.tool_wants_text() => self.apply(input, view, pasted.clone()),
+                EditorStep::Input(input) if self.app.session.tool_wants_text() => {
+                    self.apply(input, view, pasted.clone(), || cx.ime_interrupt());
+                }
                 EditorStep::Command(command, mut fired) => match command.app_command() {
                     Some(id) => {
                         fired.command = CommandRef::new(id);
@@ -633,5 +644,52 @@ pub(crate) fn keep_keys(app: &mut VectorcraftApp, ctx: &egui::Context, canvas: e
     };
     if back {
         focus::request(ctx, FocusTarget::Id(editor));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn refused_ime_surrounding_deletion_clears_the_mark() {
+        assert_ime_refused(3..4, EditorInput::delete_surrounding(0, 2));
+    }
+
+    #[test]
+    fn refused_ime_preedit_clears_the_mark() {
+        assert_ime_refused(5..6, EditorInput::preedit("b", None));
+    }
+
+    fn assert_ime_refused(range: std::ops::Range<usize>, refused: EditorInput) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+        let a = app.run("text.create", area).unwrap()["id"].as_u64().unwrap();
+        let b = app.run("text.thread.add", json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+        let view = app.view_info();
+        app.session.select_tool("type", view).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 3, "caret": 3}));
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        preview.run(&mut app, true, "Format", "text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap().unwrap();
+        app.session.set_tool_option("select", &json!({"start": range.start, "end": range.end}));
+        let mut interrupted = false;
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        if matches!(&refused, EditorInput::DeleteSurrounding { .. }) {
+            editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+            assert!(editor.app.session.tool_composing());
+        } else {
+            editor.app.ime_marked = Some("a".into());
+        }
+        assert!(editor.app.ime_marked.is_some());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        editor.apply(refused, view, None, || interrupted = true);
+        assert!(interrupted);
+        assert_eq!(editor.app.ui.status, vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        assert!(editor.app.ime_marked.is_none());
+        assert!(!editor.app.session.tool_composing());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown);
     }
 }

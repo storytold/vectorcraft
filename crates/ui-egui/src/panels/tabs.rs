@@ -1124,7 +1124,11 @@ fn committed_position_pick(app: &VectorcraftApp, edit: &PositionEdit, preview: &
         return None;
     }
     let (doc, selection) = super::character::preview_base_with_selection(state);
-    let (node, text, paragraph) = stop_paragraph_in(doc, selection, super::character::editing_in(app, doc))?;
+    let editing = super::character::editing_in(app, doc);
+    if editing.is_none() && super::character::text_editing_shown(app).is_some() {
+        return None;
+    }
+    let (node, text, paragraph) = stop_paragraph_in(doc, selection, editing)?;
     let stops = &text.para_at(paragraph).tabs;
     let target = stop_target(app, node.id, paragraph);
     let same_paragraph = target.paragraph == edit.shown_target.paragraph && target.history_restores == edit.shown_target.history_restores;

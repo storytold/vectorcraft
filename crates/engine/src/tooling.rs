@@ -9,6 +9,7 @@ use vectorcraft_tools::draw2::FEEDBACK;
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 use vectorcraft_tools::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, settings};
 
+use crate::session::TextAffinity;
 use crate::{EngineError, Prefs, Result, Session};
 
 pub(crate) struct FreeformPointPick {
@@ -42,6 +43,10 @@ pub(crate) struct HoverKey {
 
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
+
+/// The error for text input whose story range falls outside the frame it can edit without the preview.
+pub const TEXT_EDIT_OUTSIDE_ONE_FRAME: &str =
+    "Without the preview, the selected characters are not in one frame this input can edit. Select them again.";
 
 /// View state the tools need from the frontend.
 #[derive(Clone, Copy, Debug)]
@@ -678,15 +683,19 @@ impl Session {
         self.with_tool_cx_for(view, false, false, f)
     }
 
-    /// [`Self::with_tool_cx`] for an edit of the text the active tool edits. While a dialog previews, the tool reads the
-    /// document without the preview, which the edit cancels as it begins ([`Session::tool_leaves_dialog_preview`]), so
-    /// the edit takes none of the previewed formatting.
-    fn with_text_edit_cx<R>(&mut self, view: ViewInfo, f: impl FnOnce(&mut dyn Tool, &ToolContext) -> R) -> R
-    where
-        R: Default,
-    {
+    /// Maps the tool's place and runs a text edit against the document without the dialog preview.
+    fn with_text_edit_cx(
+        &mut self,
+        view: ViewInfo,
+        affinity: TextAffinity,
+        stay_in_frame: bool,
+        f: impl FnOnce(&mut dyn Tool, &ToolContext) -> Vec<Action>,
+    ) -> Result<Vec<Action>> {
         let edits_text = self.tool.wants_text();
-        self.with_tool_cx_for(view, false, edits_text, f)
+        if edits_text && self.text_place_to_baseline(affinity, stay_in_frame) {
+            return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+        }
+        Ok(self.with_tool_cx_for(view, false, edits_text, f))
     }
 
     /// [`Self::with_tool_cx`] for the active tool, or for the tool behind a lent one (`lender`). With `confirmed`, the
@@ -1567,19 +1576,48 @@ impl Session {
             }
             return Ok(vec![]);
         }
-        // Keys that move the caret read the layout on show.
-        let acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) {
-            self.with_text_edit_cx(view, |t, cx| t.key(cx, key, mods))
+        // Keys that move the caret read the layout on show, and so does Cmd+Enter, which ends the edit.
+        let ends_edit = key == ToolKey::Enter && mods.cmd && !mods.shift && !mods.alt;
+        let mut acts = if matches!(key, ToolKey::Enter | ToolKey::Tab | ToolKey::Backspace | ToolKey::Delete) && !ends_edit {
+            let affinity = match key {
+                ToolKey::Delete => TextAffinity::After,
+                ToolKey::Backspace => TextAffinity::Before,
+                _ => TextAffinity::Current,
+            };
+            if matches!(key, ToolKey::Delete | ToolKey::Backspace) && !self.key_deletion_fits_baseline(affinity, mods.cmd || mods.alt) {
+                return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+            }
+            self.with_text_edit_cx(view, affinity, false, |t, cx| t.key(cx, key, mods))?
         } else {
             self.with_tool_cx(view, |t, cx| t.key(cx, key, mods))
         };
         self.take_tool_panic()?;
+        // A type step uses baseline offsets because running it takes the preview off.
+        if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview) && self.has_preview_text_place() {
+            for action in &mut acts {
+                if let Action::Exec(cmd, params) = action
+                    && cmd == "type.step"
+                    && params.get("id").is_some()
+                {
+                    let (frame, anchor, caret) = self
+                        .preview_text_place()
+                        .and_then(|story| self.visible_text_place(story))
+                        .and_then(|_| self.preview_text_offsets())
+                        .ok_or_else(|| EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()))?;
+                    params["id"] = Value::from(frame.0);
+                    params["start"] = Value::from(anchor.min(caret));
+                    params["end"] = Value::from(anchor.max(caret));
+                }
+            }
+        }
         // A key that cancels a gesture may put back options the gesture changed (Escape on an
         // arc, spiral or grid drag): keep them.
         if acts.contains(&Action::Cancel) {
             self.keep_tool_settings();
         }
         let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        self.note_text_place_moved();
         if self.lender.is_none() {
             self.tool_step = self.history_step();
         }
@@ -1592,9 +1630,10 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.tell_tool_history_moved();
-        let acts = self.with_text_edit_cx(view, |t, cx| t.text_input(cx, text));
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, false, |t, cx| t.text_input(cx, text))?;
         self.take_tool_panic()?;
         let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
         if self.lender.is_none() {
             self.tool_step = self.history_step();
         }
@@ -1646,9 +1685,14 @@ impl Session {
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts
     /// characters).
     pub fn tool_preedit(&mut self, text: &str, active_chars: Option<std::ops::Range<usize>>, view: ViewInfo) -> Result<Vec<UiRequest>> {
-        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_preedit(cx, text, active_chars));
+        if text.is_empty() && !self.tool_composing() {
+            return Ok(vec![]);
+        }
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, true, |t, cx| t.ime_preedit(cx, text, active_chars))?;
         self.take_tool_panic()?;
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        result
     }
 
     /// An IME replaces text around its composition before committing: delete `before`/`after`
@@ -1662,9 +1706,14 @@ impl Session {
         unit: vectorcraft_tools::SurroundingUnit,
         view: ViewInfo,
     ) -> Result<Vec<UiRequest>> {
-        let acts = self.with_text_edit_cx(view, |t, cx| t.ime_delete_surrounding(cx, before, after, unit));
+        if !self.surrounding_deletion_fits_baseline(before, after, unit) {
+            return Err(EngineError::Other(TEXT_EDIT_OUTSIDE_ONE_FRAME.into()));
+        }
+        let acts = self.with_text_edit_cx(view, TextAffinity::Current, true, |t, cx| t.ime_delete_surrounding(cx, before, after, unit))?;
         self.take_tool_panic()?;
-        self.apply_actions(acts)
+        let result = self.apply_actions(acts);
+        self.text_place_back_on_show();
+        result
     }
 
     /// The active tool's stable IME owner `(document uid, target id, replacement epoch)`: the
@@ -2441,8 +2490,11 @@ impl Session {
                         self.clear_deferred_overlay_cache();
                         self.journal_dropped_preview_commands();
                         let menu = self.menu.clone();
+                        let text_place = self.active().and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
+                            it.text_place = None;
+                            it.text_place_on_baseline = None;
                             // A deferred preview replaces the shown preview and its direct edits,
                             // just as an eager preview does. Commit applies the queued command once,
                             // unless a direct edit replaces it before release.
@@ -2466,6 +2518,7 @@ impl Session {
                             st.take_freed_svg_source_targets(undone.peek_next_id());
                         }
                         let uid = st.uid;
+                        self.restore_baseline_text_place(text_place);
                         self.restore_interaction_mesh_picks(uid);
                         self.sync_front_profiles();
                         crate::cmd::compositefonts::sync(self);

@@ -257,7 +257,9 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(s) = crate::panels::character::font_field_style(app) else { return };
     let sample = sample_text(app);
     let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
-    // The preview ends before the pick that ends it is applied.
+    if out.picked.is_some() && crate::panels::character::check_panel_preview_text_range(app).is_err() {
+        return;
+    }
     apply_preview(app, out.edit.response.id, out.preview, out.preview_style.as_deref());
     let style = out.picked_style;
     let mut applied = false;
@@ -276,6 +278,9 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut preview = Preview::Unchanged;
     let select = if app.session.prefs.font_preview { select.hover_preview(&mut preview) } else { select };
     let out = select.show(ui);
+    if shown != s.font_style && crate::panels::character::check_panel_preview_text_range(app).is_err() {
+        return;
+    }
     // This field applies a choice when its bound style changes. The current row ends any other preview.
     let preview = match preview {
         Preview::Shows(style) if style == s.font_style => Preview::Ended,
@@ -291,7 +296,7 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// the phase of the gesture.
 pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
     if phase == Live::Released {
-        if crate::panels::character::text_editing_kept(app).is_err() {
+        if crate::panels::character::check_panel_preview_text_range(app).is_err() || crate::panels::character::text_editing_kept(app).is_err() {
             return;
         }
     } else {
@@ -301,7 +306,10 @@ pub(crate) fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&
         // runs no preview either.
         app.begin_interaction(PREVIEW_LABEL).ok();
     }
-    let (cmd, params) = font_command(app, family, style);
+    let Some((cmd, params)) = style_command(app, font_properties(family, style)) else {
+        app.status(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        return;
+    };
     crate::panels::live_run(app, PREVIEW_LABEL, cmd, params, phase);
 }
 
@@ -345,7 +353,7 @@ pub(crate) fn apply_style_preview(app: &mut VectorcraftApp, owner: egui::Id, pre
             else {
                 return;
             };
-            let (cmd, params) = style_command(app, params);
+            let Some((cmd, params)) = style_command(app, params) else { return };
             if let Err(e) = app.session.preview(cmd, &params) {
                 app.ui.status = e.to_string();
             }
@@ -554,12 +562,7 @@ pub(crate) fn menu_sample(family: &str, on_white: bool) -> FacePaint {
     FacePaint::new(hasher.finish(), move |cx, rect| paint_family_sample(cx, rect, &family, "Regular", None, on_white))
 }
 
-/// The command that sets font `family` (and `style`, else the closest the family has) on what the
-/// menus act on.
-fn font_command(app: &VectorcraftApp, family: &str, style: Option<&str>) -> (&'static str, serde_json::Value) {
-    style_command(app, font_properties(family, style))
-}
-
+/// The font properties the picker applies to the text it targets.
 fn font_properties(family: &str, style: Option<&str>) -> serde_json::Value {
     let mut p = json!({"font": family});
     if let Some(s) = style {
@@ -568,12 +571,12 @@ fn font_properties(family: &str, style: Option<&str>) -> serde_json::Value {
     p
 }
 
-fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> (&'static str, serde_json::Value) {
+fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> Option<(&'static str, serde_json::Value)> {
     // After Select All in threaded text: every frame of the story.
     if let Some(first) = crate::panels::character::text_story(app).and_then(|story| story.first().copied()) {
         p["id"] = json!(first.0);
         p["story"] = json!(true);
-        return ("text.setRangeStyle", p);
+        return Some(("text.setRangeStyle", p));
     }
     // The range in the text the command edits: a preview runs on the document the interaction began
     // with, not on the one an earlier preview reflowed.
@@ -584,12 +587,13 @@ fn style_command(app: &VectorcraftApp, mut p: serde_json::Value) -> (&'static st
                 p["start"] = json!(a);
                 p["end"] = json!(b);
             }
-            ("text.setRangeStyle", p)
+            Some(("text.setRangeStyle", p))
         }
+        None if crate::panels::character::text_editing_shown(app).is_some() => None,
         None => {
             // With the Selection tool: every frame of each selected story.
             crate::panels::character::target_selected_stories(app, &mut p);
-            ("text.setStyle", p)
+            Some(("text.setStyle", p))
         }
     }
 }

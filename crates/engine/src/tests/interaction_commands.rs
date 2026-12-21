@@ -5,7 +5,7 @@
 
 use craft_geom::Rect;
 use serde_json::json;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, SurroundingUnit, ToolKey};
 
 use crate::*;
 
@@ -1594,6 +1594,578 @@ fn an_outside_edit_ends_the_marking_of_unchanged_text() {
     assert!(!s.tool_composing());
     s.tool_typed_text("Q", view()).unwrap();
     assert_eq!(plain_text(&s, id), "OneQ", "the commit replaces no other characters");
+}
+
+/// Type reading "Aaaa\nBbbb\nCccc" threaded through two area frames, the first of which holds the first line, with the
+/// Type tool chosen → (session, first frame, second frame).
+fn two_frame_story() -> (Session, u64, u64) {
+    let (mut s, _) = session(true);
+    let area = json!({"x": 10, "y": 10, "text": "Aaaa\nBbbb\nCccc", "size": 12, "area": {"width": 150, "height": 20}});
+    let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 150, 200]})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "Bbbb\nCccc"));
+    s.select_tool("type", view()).unwrap();
+    (s, a, b)
+}
+
+/// Two threaded frames with enough paragraphs to leave text in the second frame at tight leading.
+fn long_two_frame_story() -> (Session, u64, u64) {
+    let (mut s, _) = session(true);
+    let text = "Aaaa\nBbbb\nCccc\nDddd\nEeee\nFfff\nGggg\nHhhh\nIiii\nJjjj";
+    let area = json!({"x": 10, "y": 10, "text": text, "size": 12, "area": {"width": 150, "height": 20}});
+    let a = s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("text.thread.add", &json!({"from": a, "rect": [200, 10, 150, 300]})).unwrap()["id"].as_u64().unwrap();
+    s.select_tool("type", view()).unwrap();
+    (s, a, b)
+}
+
+/// Edit frame `frame` with the anchor and the caret at `at`, the frame selected.
+fn edit_frame_at(s: &mut Session, frame: u64, at: usize) {
+    s.execute("select.set", &json!({"ids": [frame]})).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": frame, "anchor": at, "caret": at}));
+}
+
+/// A dialog's preview of tighter leading in both frames: the first frame then shows the second line too.
+fn preview_tight_leading(s: &mut Session, a: u64, b: u64, leading: u32) {
+    if !s.in_interaction() {
+        s.begin_interaction("Format").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    }
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": leading})).unwrap();
+    assert!(plain_text(s, a).starts_with("Aaaa\nBbbb"), "the preview moves the second line into the first frame");
+}
+
+/// The frame the Type tool edits, its anchor and its caret.
+fn text_place(s: &Session) -> (u64, u64, u64) {
+    let o = s.tool_options();
+    (o["editing"].as_u64().unwrap(), o["anchor"].as_u64().unwrap(), o["caret"].as_u64().unwrap())
+}
+
+/// A caret the keys move while a dialog's preview reflows a threaded story stays before the same character when Cancel
+/// takes the preview off, also after another preview, and it moves to the frame that holds that character then.
+#[test]
+fn a_caret_moved_during_a_dialog_preview_stays_at_its_character_after_cancel() {
+    for again in [false, true] {
+        let (mut s, a, b) = two_frame_story();
+        edit_frame_at(&mut s, a, 2);
+        preview_tight_leading(&mut s, a, b, 20);
+        for _ in 0..6 {
+            s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+        }
+        assert_eq!(text_place(&s), (a, 8, 8), "again {again}: the caret is before the third 'b' on show");
+        if again {
+            preview_tight_leading(&mut s, a, b, 30);
+            assert_eq!(text_place(&s), (a, 8, 8), "the next preview leaves the caret on show");
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(plain_text(&s, a), "Aaaa\n", "again {again}");
+        assert_eq!(text_place(&s), (b, 3, 3), "again {again}: the caret is before the third 'b' in the second frame");
+        s.tool_typed_text("X", view()).unwrap();
+        s.keep_typing().unwrap();
+        assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "BbbXb\nCccc"), "again {again}");
+    }
+}
+
+#[test]
+fn typing_after_an_outside_edit_uses_the_caret_from_before_the_preview() {
+    let (mut s, a, b) = long_two_frame_story();
+    let other = s.execute("shape.rectangle", &json!({"x": 10, "y": 350, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let mut expected = plain_text(&s, a) + &plain_text(&s, b);
+    expected.insert(plain_text(&s, a).len() + 1, 'X');
+    edit_frame_at(&mut s, b, 1);
+    s.begin_interaction("Format").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+    assert!(text_place(&s).2 > 1, "the preview moves the caret within its frame");
+
+    s.execute("object.move", &json!({"ids": [other], "dx": 10, "dy": 0})).unwrap();
+    let it = s.doc().unwrap().interaction.as_ref().unwrap();
+    assert!(it.dialog && it.preview.is_none());
+    assert!(it.text_place.is_none());
+    assert_eq!(text_place(&s), (b, 1, 1));
+
+    s.tool_typed_text("X", view()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(plain_text(&s, a) + &plain_text(&s, b), expected);
+}
+
+#[test]
+fn an_outside_text_edit_drops_the_tracked_story_place() {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let last = plain_text(&s, b);
+    let end = last.len();
+    let baseline = plain_text(&s, a) + &last;
+    edit_frame_at(&mut s, b, 1);
+    s.begin_interaction("Format").unwrap();
+    let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+    (it.dialog, it.dialog_preview) = (true, true);
+    let format = json!({"ids": [a, b], "autoLeading": 120});
+    s.preview("text.setFormat", &format).unwrap();
+    assert!(text_place(&s).2 > 1);
+    assert!(s.has_preview_text_place());
+
+    s.execute("text.editRange", &json!({"id": b, "start": end, "end": end, "insert": "Z"})).unwrap();
+    assert_eq!(plain_text(&s, a) + &plain_text(&s, b), format!("{baseline}Z"));
+    assert_eq!(text_place(&s), (b, 1, 1));
+
+    s.preview("text.setFormat", &format).unwrap();
+    let place = text_place(&s);
+    assert!(place.2 > 1);
+    assert!(s.has_preview_text_place());
+
+    s.execute("text.editRange", &json!({"id": a, "start": 0, "end": 0, "insert": "X"})).unwrap();
+    assert_eq!(plain_text(&s, a) + &plain_text(&s, b), format!("X{baseline}Z"));
+    assert!(!s.has_preview_text_place());
+    assert_eq!(text_place(&s), place);
+}
+
+/// A caret placed before a dialog's preview and not moved is where it was after Cancel, even when the preview took its
+/// character into another frame.
+#[test]
+fn a_caret_left_alone_during_a_dialog_preview_is_where_it_was_after_cancel() {
+    for again in [false, true] {
+        let (mut s, a, b) = two_frame_story();
+        edit_frame_at(&mut s, b, 1);
+        preview_tight_leading(&mut s, a, b, 20);
+        if again {
+            preview_tight_leading(&mut s, a, b, 30);
+        }
+        let shown = s.doc().unwrap().doc.clone();
+        assert_text_edit_refused(s.tool_typed_text("X", view()));
+        assert_eq!(s.doc().unwrap().doc, shown);
+        s.cancel_interaction().unwrap();
+        assert_eq!(text_place(&s), (b, 1, 1), "again {again}");
+    }
+}
+
+#[test]
+fn edits_are_refused_when_the_preview_moves_the_selection_to_another_frame() {
+    let (mut s, a, b) = long_two_frame_story();
+    let baseline = plain_text(&s, b);
+    assert!(baseline.starts_with("Bbbb"));
+    edit_frame_at(&mut s, b, 0);
+    s.set_tool_option("select", &json!({"start": 0, "end": 2}));
+    preview_tight_leading(&mut s, a, b, 20);
+    let shown = s.doc().unwrap().doc.clone();
+    assert_text_edit_refused(s.tool_typed_text("X", view()));
+    assert_text_edit_refused(s.tool_key(ToolKey::Delete, Mods::default(), view()));
+    assert_text_edit_refused(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()));
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert_eq!(text_place(&s), (b, 0, 2));
+
+    s.cancel_interaction().unwrap();
+    assert_eq!(plain_text(&s, b), baseline);
+    assert_eq!(text_place(&s), (b, 0, 2));
+}
+
+#[test]
+fn committing_a_dialog_preview_moves_the_range_to_its_new_frame() {
+    let (mut s, a, b) = long_two_frame_story();
+    let selected = plain_text(&s, b)[..2].to_owned();
+    let first = plain_text(&s, a);
+    let mut expected = first.clone() + &plain_text(&s, b);
+    expected.replace_range(first.len()..first.len() + selected.len(), "X");
+    edit_frame_at(&mut s, b, 0);
+    s.set_tool_option("select", &json!({"start": 0, "end": selected.len()}));
+    preview_tight_leading(&mut s, a, b, 20);
+
+    s.commit_interaction().unwrap();
+    let (frame, anchor, caret) = text_place(&s);
+    assert_eq!(frame, a);
+    assert_eq!(&plain_text(&s, frame)[anchor as usize..caret as usize], selected.as_str());
+
+    s.tool_typed_text("X", view()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!(plain_text(&s, a) + &plain_text(&s, b), expected);
+}
+
+/// The caret follows its character within the second frame as another line flows into that frame.
+#[test]
+fn a_preview_moves_the_caret_within_its_frame() {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let baseline = plain_text(&s, b);
+    assert!(baseline.len() > 1);
+    edit_frame_at(&mut s, b, 1);
+    let selection = s.doc().unwrap().selection.clone();
+    let owner = s.tool_ime_target(view());
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    for leading in [120, 150] {
+        s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": leading})).unwrap();
+        let shown = plain_text(&s, b);
+        assert!(shown.starts_with("Bbbb"));
+        let (frame, anchor, caret) = text_place(&s);
+        assert_eq!(frame, b);
+        assert_eq!(anchor, caret);
+        assert_eq!(&shown[caret as usize..], &baseline[1..]);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(s.tool_ime_target(view()), owner);
+    }
+    s.cancel_interaction().unwrap();
+    assert_eq!(plain_text(&s, b), baseline);
+    assert_eq!(text_place(&s), (b, 1, 1));
+}
+
+#[test]
+fn a_tracking_step_during_a_dialog_preview_styles_the_baseline_selection() {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    edit_frame_at(&mut s, b, 1);
+    s.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+    assert!(text_place(&s).1 > 1, "the selection moves within the second frame");
+
+    s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()).unwrap();
+    let vectorcraft_doc::NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(b)).unwrap().kind else { panic!("not text") };
+    let mut tracking = t.runs.iter().flat_map(|run| run.text.chars().map(move |_| run.style.tracking));
+    assert_eq!(tracking.next(), Some(0.0));
+    assert_eq!(tracking.next(), Some(s.prefs.tracking_increment));
+    assert!(tracking.all(|value| value == 0.0));
+}
+
+/// Delete and Backspace require the same character with and without the preview.
+#[test]
+fn deletion_keys_use_their_side_of_a_frame_break_without_the_preview() {
+    for key in [ToolKey::Delete, ToolKey::Backspace] {
+        let (mut s, a, b) = two_frame_story();
+        edit_frame_at(&mut s, a, 2);
+        preview_tight_leading(&mut s, a, b, 20);
+        for _ in 0..3 {
+            s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+        }
+        assert_eq!(text_place(&s), (a, 5, 5));
+        s.tool_key(key, Mods::default(), view()).unwrap();
+        s.keep_typing().unwrap();
+        let (first, second) = (plain_text(&s, a), plain_text(&s, b));
+        if key == ToolKey::Delete {
+            assert_eq!(second, "bbb\nCccc");
+        } else {
+            assert_eq!(first + &second, "AaaaBbbb\nCccc");
+        }
+    }
+
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, b, 0);
+    preview_tight_leading(&mut s, a, b, 20);
+    let shown = s.doc().unwrap().doc.clone();
+    assert_text_edit_refused(s.tool_key(ToolKey::Backspace, Mods::default(), view()));
+    assert_eq!(s.doc().unwrap().doc, shown);
+
+    for key in [ToolKey::Delete, ToolKey::Backspace] {
+        let (mut s, a, b) = long_two_frame_story();
+        let frame = if key == ToolKey::Delete { a } else { b };
+        edit_frame_at(&mut s, frame, 1);
+        preview_tight_leading(&mut s, a, b, 20);
+        let at = if key == ToolKey::Delete { plain_text(&s, a).len() } else { 0 };
+        s.set_tool_option("textSelection", &json!({"editing": frame, "anchor": at, "caret": at}));
+        let shown = s.doc().unwrap().doc.clone();
+        assert_text_edit_refused(s.tool_key(key, Mods::default(), view()));
+        assert_eq!(s.doc().unwrap().doc, shown);
+    }
+}
+
+#[test]
+fn word_forward_delete_refuses_a_range_across_baseline_frames() {
+    let (mut s, a, b) = two_frame_story();
+    let before_newline = plain_text(&s, a).trim_end_matches('\n').len();
+    edit_frame_at(&mut s, a, before_newline);
+    preview_tight_leading(&mut s, a, b, 20);
+    let shown = s.doc().unwrap().doc.clone();
+    let place = text_place(&s);
+
+    let mods = Mods { alt: true, ..Mods::default() };
+    assert_text_edit_refused(s.tool_key(ToolKey::Delete, mods, view()));
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert_eq!(text_place(&s), place);
+}
+
+/// Text typed while a dialog's preview shows goes in before the character the keys moved the caret to on show.
+#[test]
+fn typing_after_a_caret_move_during_a_dialog_preview_goes_in_at_that_character() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    s.tool_typed_text("X", view()).unwrap();
+    s.keep_typing().unwrap();
+    assert!(!s.in_interaction());
+    assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "BbbXb\nCccc"));
+    assert_eq!(text_place(&s), (b, 4, 4), "the caret follows the typed character");
+}
+
+/// Retyping a character the keys selected while a dialog's preview shows edits nothing: the preview stays, the caret
+/// goes after that character on show, and Cancel keeps it there.
+#[test]
+fn retyping_a_character_selected_during_a_dialog_preview_keeps_the_caret_on_show() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    s.tool_key(ToolKey::Right, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    s.tool_typed_text("b", view()).unwrap();
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview), "the preview stays");
+    assert!(plain_text(&s, a).starts_with("Aaaa\nBbbb"), "the preview stays on show");
+    assert_eq!(text_place(&s), (a, 9, 9), "the caret is after the retyped character on show");
+    s.cancel_interaction().unwrap();
+    assert_eq!(text_place(&s), (b, 4, 4));
+}
+
+#[test]
+fn retyping_the_last_character_during_a_dialog_preview_keeps_the_visible_frame() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setRangeStyle", &json!({"id": a, "story": true, "size": 4})).unwrap();
+    assert!(plain_text(&s, b).is_empty());
+    let end = plain_text(&s, a).len();
+    let shown = s.doc().unwrap().doc.clone();
+    s.set_tool_option("select", &json!({"start": end - 1, "end": end}));
+
+    s.tool_typed_text("c", view()).unwrap();
+
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert_eq!(text_place(&s), (a, end as u64, end as u64));
+}
+
+/// IME input that would move to another frame is refused. Typing the selected character leaves the preview open.
+#[test]
+fn an_ime_commit_of_marked_text_during_a_dialog_preview_adds_no_characters() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    let shown = s.doc().unwrap().doc.clone();
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    s.tool_key(ToolKey::Right, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    let place = text_place(&s);
+    let selection = s.doc().unwrap().selection.clone();
+    let owner = s.tool_ime_target(view());
+    assert_text_edit_refused(s.tool_preedit("b", None, view()));
+    assert_text_edit_refused(s.tool_ime_delete_surrounding(1, 0, SurroundingUnit::Chars, view()));
+    assert!(!s.tool_composing());
+    assert_eq!(text_place(&s), place);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.tool_ime_target(view()), owner);
+    assert_eq!(s.doc().unwrap().doc, shown);
+    s.tool_typed_text("b", view()).unwrap();
+    assert!(!s.tool_composing());
+    assert_eq!(s.doc().unwrap().doc, shown, "the commit leaves the text as it is, with the preview on show");
+    assert_eq!(text_place(&s), (a, 9, 9), "the caret is after the committed character on show");
+    s.cancel_interaction().unwrap();
+    assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "Bbbb\nCccc"));
+    assert_eq!(text_place(&s), (b, 4, 4));
+}
+
+fn assert_text_edit_refused(result: Result<Vec<UiRequest>>) {
+    let error = result.unwrap_err();
+    assert!(matches!(error, EngineError::Other(ref message) if message == crate::tooling::TEXT_EDIT_OUTSIDE_ONE_FRAME), "{error}");
+}
+
+#[test]
+fn an_ime_surrounding_deletion_must_fit_the_editing_frame_without_the_preview() {
+    for unit in [SurroundingUnit::Chars, SurroundingUnit::Bytes] {
+        for marked in [false, true] {
+            let (mut s, a, b) = two_frame_story();
+            edit_frame_at(&mut s, a, 3);
+            preview_tight_leading(&mut s, a, b, 20);
+            s.tool_key(ToolKey::Right, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+            if marked {
+                s.tool_preedit("a", None, view()).unwrap();
+                assert!(s.tool_composing());
+            }
+            let shown = s.doc().unwrap().doc.clone();
+            let place = text_place(&s);
+
+            // The request after the selection or mark covers the newline and the B in the next frame.
+            assert_text_edit_refused(s.tool_ime_delete_surrounding(0, 2, unit, view()));
+            assert_eq!(s.doc().unwrap().doc, shown);
+            assert_eq!(text_place(&s), place);
+            assert_eq!(s.tool_composing(), marked);
+
+            s.tool_ime_delete_surrounding(1, 0, unit, view()).unwrap();
+            if marked {
+                s.tool_typed_text("a", view()).unwrap();
+            }
+            s.keep_typing().unwrap();
+            assert_eq!(plain_text(&s, a) + &plain_text(&s, b), "Aaa\nBbbb\nCccc");
+        }
+
+        let (mut s, a, b) = long_two_frame_story();
+        s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+        let baseline_end = plain_text(&s, a).len();
+        edit_frame_at(&mut s, a, 0);
+        s.begin_interaction("Format").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+        s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+        let end = plain_text(&s, a).len();
+        assert!(end > 0 && end < baseline_end);
+        s.set_tool_option("select", &json!({"start": end, "end": end}));
+        let shown = s.doc().unwrap().doc.clone();
+
+        // The visible frame has no text after the caret, but the baseline frame does.
+        assert_text_edit_refused(s.tool_ime_delete_surrounding(0, 1, unit, view()));
+        assert_eq!(s.doc().unwrap().doc, shown);
+        assert_eq!(text_place(&s), (a, end as u64, end as u64));
+    }
+}
+
+/// Clearing an idle IME leaves a caret that would otherwise need to move to another frame.
+#[test]
+fn clearing_an_idle_ime_during_a_preview_does_not_refuse_input() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    let place = text_place(&s);
+    let owner = s.tool_ime_target(view());
+    assert!(s.tool_preedit("", None, view()).unwrap().is_empty());
+    assert_eq!(text_place(&s), place);
+    assert_eq!(s.tool_ime_target(view()), owner);
+}
+
+/// A preedit can replace text at its remapped place within the same frame.
+#[test]
+fn an_ime_preedit_can_remap_offsets_within_its_frame() {
+    let (mut s, a, b) = long_two_frame_story();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "autoLeading": 20})).unwrap();
+    let baseline = plain_text(&s, b);
+    let selected = &baseline[1..2];
+    edit_frame_at(&mut s, b, 1);
+    s.set_tool_option("select", &json!({"start": 1, "end": 2}));
+    let owner = s.tool_ime_target(view());
+    s.begin_interaction("Format").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("text.setFormat", &json!({"ids": [a, b], "autoLeading": 120})).unwrap();
+    let place = text_place(&s);
+    assert!(place.1 > 1, "the preview moved the selection within the second frame");
+    let shown = s.doc().unwrap().doc.clone();
+    s.tool_preedit(selected, None, view()).unwrap();
+    assert!(s.tool_composing());
+    assert_eq!(s.tool_ime_target(view()), owner);
+    assert_eq!(s.doc().unwrap().doc, shown);
+    let marked = &s.tool_options()["markedRange"];
+    assert_eq!(marked, &json!({"start": place.1, "end": place.2}));
+    assert_eq!(text_place(&s), (b, place.2, place.2));
+    s.tool_typed_text(selected, view()).unwrap();
+    assert_eq!(s.doc().unwrap().doc, shown);
+    assert_eq!(text_place(&s), (b, place.2, place.2));
+}
+
+/// A caret the keys move away and back during a dialog's preview is measured where it is on show: in a frame whose
+/// characters the preview changed, the same byte names another character than before the preview.
+#[test]
+fn a_caret_moved_away_and_back_during_a_dialog_preview_keeps_the_character_on_show() {
+    let (mut s, a, b) = long_two_frame_story();
+    edit_frame_at(&mut s, b, 1);
+    preview_tight_leading(&mut s, a, b, 20);
+    let on_show = plain_text(&s, b);
+    assert!(on_show.len() > 2 && !on_show.starts_with("Bbbb"), "the second frame starts with a later line on show: {on_show:?}");
+    s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    s.tool_key(ToolKey::Left, Mods::default(), view()).unwrap();
+    assert_eq!(text_place(&s), (b, 1, 1));
+    let line_after = |s: &Session| {
+        let (frame, _, caret) = text_place(s);
+        plain_text(s, frame)[caret as usize..].lines().next().unwrap_or_default().to_string()
+    };
+    let shown_line = line_after(&s);
+    s.cancel_interaction().unwrap();
+    assert_eq!(line_after(&s), shown_line, "the caret is before the same characters");
+}
+
+/// A backward range whose caret is at the end of one frame and whose characters are all in the next frame without the
+/// preview goes to that frame: typing replaces it.
+#[test]
+fn typing_over_a_range_that_starts_at_a_frame_break_replaces_it() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 5);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..3 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    for _ in 0..3 {
+        s.tool_key(ToolKey::Left, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    assert_eq!(text_place(&s), (a, 8, 5));
+    s.tool_typed_text("X", view()).unwrap();
+    s.keep_typing().unwrap();
+    assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "Xb\nCccc"));
+}
+
+/// A range that a preview's reflow leaves across two frames keeps the caret at its character, and the anchor goes to
+/// the nearest end of the caret's frame.
+#[test]
+fn a_range_across_frames_after_a_dialog_preview_keeps_its_caret() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    assert_eq!(text_place(&s), (a, 2, 8));
+    s.cancel_interaction().unwrap();
+    assert_eq!(text_place(&s), (b, 0, 3));
+}
+
+/// Typing over a range that is in one frame on show and in two without the preview edits nothing: the preview stays on
+/// show, the range stays selected, and the engine returns the reason.
+#[test]
+fn typing_over_a_range_the_preview_joined_into_one_frame_is_refused() {
+    let (mut s, a, b) = two_frame_story();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    let shown = s.doc().unwrap().doc.clone();
+    for _ in 0..6 {
+        s.tool_key(ToolKey::Right, Mods { shift: true, ..Mods::default() }, view()).unwrap();
+    }
+    assert_text_edit_refused(s.tool_typed_text("X", view()));
+    assert_text_edit_refused(s.tool_key(ToolKey::Right, Mods { alt: true, ..Mods::default() }, view()));
+    assert_eq!(s.doc().unwrap().doc, shown, "the text is as it was on show");
+    assert!(s.doc().unwrap().interaction.as_ref().is_some_and(|it| it.dialog_preview), "the preview stays");
+    assert_eq!(text_place(&s), (a, 2, 8), "the range stays selected");
+
+    // Cmd+Enter edits no text: it ends the edit.
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    s.tool_key(ToolKey::Enter, cmd, view()).unwrap();
+    assert_eq!(s.tool_options()["editing"], json!(null), "the edit ends");
+}
+
+/// A caret the keys moved on show to a character that is in a locked frame without the preview stays in the frame it
+/// edits after Cancel, and an edit there is refused while the preview shows.
+#[test]
+fn a_caret_moved_during_a_dialog_preview_does_not_go_into_a_locked_frame() {
+    let (mut s, a, b) = two_frame_story();
+    s.execute("object.lock", &json!({"ids": [b]})).unwrap();
+    edit_frame_at(&mut s, a, 2);
+    preview_tight_leading(&mut s, a, b, 20);
+    for _ in 0..3 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    let shown = s.doc().unwrap().doc.clone();
+    assert_text_edit_refused(s.tool_key(ToolKey::Delete, Mods::default(), view()));
+    assert_eq!(s.doc().unwrap().doc, shown);
+
+    for _ in 0..3 {
+        s.tool_key(ToolKey::Right, Mods::default(), view()).unwrap();
+    }
+    assert_text_edit_refused(s.tool_typed_text("X", view()));
+    assert!(plain_text(&s, a).starts_with("Aaaa\nBbbb"), "the preview stays on show");
+    s.cancel_interaction().unwrap();
+    assert_eq!((plain_text(&s, a).as_str(), plain_text(&s, b).as_str()), ("Aaaa\n", "Bbbb\nCccc"));
+    assert_eq!(text_place(&s), (a, 5, 5), "the caret stays in the frame it edits, at its end");
 }
 
 /// A headless Place release after a failed dialog preview keeps the placement as its own undo step.
