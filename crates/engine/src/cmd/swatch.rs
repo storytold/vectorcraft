@@ -1014,6 +1014,7 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
     }
     let old_inks: HashSet<_> = previous.iter().map(|(inks, _, _)| *inks).collect();
     let old_tints: HashSet<_> = previous.iter().map(|(inks, tint, _)| (*inks, *tint)).collect();
+    let old_colors: HashSet<_> = previous.iter().map(|(inks, _, color)| (*inks, *color)).collect();
     let Some(stops) = params.pointer("/gradient/stops").and_then(Value::as_array) else { return };
     // As `parse_stops` does, order the already validated input by its normalized offset, keeping
     // the order of coincident stops. A stop with no explicit color is intentionally resolved normally.
@@ -1043,7 +1044,7 @@ fn preserve_mixed_stop_colors(doc: &Document, new: &mut Gradient, old: &Gradient
             // calculated composite. A small channel tolerance accounts only for tint percent rounding.
             let same_composite = color.model() == vectorcraft_color::cms::Model::Cmyk
                 && color.to_cmyk().into_iter().zip(composite.to_cmyk()).all(|(a, b)| (a - b).abs() <= 1.0e-6);
-            if !old_tints.contains(&(key.0, key.1)) || same_composite {
+            if !old_tints.contains(&(key.0, key.1)) || old_colors.contains(&(key.0, key.2)) || same_composite {
                 stop.color = composite;
             }
         }
