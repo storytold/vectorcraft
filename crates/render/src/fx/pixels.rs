@@ -1845,7 +1845,7 @@ impl Renderer {
                     return;
                 }
                 // Brushed strokes keep their brush art under effects (e.g. a glowing scatter brush).
-                if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st) {
+                if st.brush.is_some() && self.draw_brush(ctx, f, n, ig, st, item) {
                     return;
                 }
                 if let Some(geometry) = kept_geometry {
