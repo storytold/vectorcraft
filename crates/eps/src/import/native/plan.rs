@@ -88,14 +88,76 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
             }
             TextKind::OnPath { path: on, .. } => {
                 // Stretched type on a path keeps its path in its own (unstretched) space, and stands
-                // off it by as much as the stretch takes it.
-                *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                // off it by as much as the stretch takes it. The brackets are places on the frame's
+                // path: an own path that is the same curve drawn from another anchor would carry
+                // them elsewhere, so the frame's path is kept, with its start and direction, as the
+                // page draws it (#13186).
+                let own = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                if !redrawn_from_elsewhere(on, &own) {
+                    *on = own;
+                }
                 let reach = size * 1.5 * text.xf.spectral_norm();
                 *region = path.bounds().map(|r| r.inflate(reach, reach));
             }
             TextKind::Point => {}
         }
     }
+}
+
+/// How near (in points) an own path's control points must lie to its frame's for the two to count
+/// as one curve ([`redrawn_from_elsewhere`]).
+const SAME_CURVE: f64 = 0.05;
+
+/// The most segments an own path is compared with its frame's in [`redrawn_from_elsewhere`]: type
+/// paths have far fewer, and a longer one keeps its own path, as before.
+const MAX_SAME_CURVE_SEGMENTS: usize = 512;
+
+/// Is `own`, a text object's own path in the art, the closed curve of `frame`, the text document's
+/// path for it, drawn from another anchor (either way round)? Each is one closed subpath; the same
+/// segments, in turn from some anchor, forwards or backwards, with their control points within
+/// [`SAME_CURVE`], make the same curve. A straight segment counts as its ends, wherever its handles
+/// lie along it, and a segment that goes nowhere (no point of it farther than [`SAME_CURVE`] from its
+/// start, such as a line back to the start before the path closes) isn't counted. An own path that
+/// starts at the frame's start anchor is not one, even when it runs the other way: nothing yet shows
+/// whether the page follows the frame or the own path there, so it is taken as before.
+fn redrawn_from_elsewhere(frame: &craft_geom::PathData, own: &craft_geom::PathData) -> bool {
+    use kurbo::PathSeg;
+    let cubics = |p: &craft_geom::PathData| -> Option<Vec<[Point; 4]>> {
+        let [sub] = p.subpaths.as_slice() else { return None };
+        if !sub.closed || sub.anchors.len() > MAX_SAME_CURVE_SEGMENTS {
+            return None;
+        }
+        // Handles on the chord between its ends make a straight segment.
+        let straight = |c: &[Point; 4]| {
+            let line = kurbo::Line::new(c[0], c[3]);
+            [c[1], c[2]].iter().all(|h| kurbo::ParamCurveNearest::nearest(&line, *h, 1e-9).distance_sq.sqrt() <= SAME_CURVE)
+        };
+        let c: Vec<[Point; 4]> = p
+            .to_bezpath()
+            .segments()
+            .map(|s| match s {
+                PathSeg::Line(l) => [l.p0, l.p0, l.p1, l.p1],
+                PathSeg::Quad(q) => {
+                    let c = q.raise();
+                    [c.p0, c.p1, c.p2, c.p3]
+                }
+                PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
+            })
+            .map(|c| if straight(&c) { [c[0], c[0], c[3], c[3]] } else { c })
+            .filter(|c| c.iter().any(|p| p.distance(c[0]) > SAME_CURVE))
+            .collect();
+        let finite = c.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite());
+        (finite && c.len() >= 2).then_some(c)
+    };
+    let (Some(f), Some(o)) = (cubics(frame), cubics(own)) else { return false };
+    if f.len() != o.len() || f[0][0].distance(o[0][0]) <= SAME_CURVE {
+        return false;
+    }
+    let near = |a: &[Point; 4], b: &[Point; 4]| a.iter().zip(b).all(|(p, q)| p.distance(*q) <= SAME_CURVE);
+    let back: Vec<[Point; 4]> = o.iter().rev().map(|c| [c[3], c[2], c[1], c[0]]).collect();
+    let n = f.len();
+    // Only the anchors where the frame's first segment could start are tried.
+    [&o, &back].into_iter().any(|o| (0..n).filter(|&k| near(&f[0], &o[k])).any(|k| (0..n).all(|i| near(&f[i], &o[(i + k) % n]))))
 }
 
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
