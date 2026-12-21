@@ -138,7 +138,7 @@ enum Art {
     Text(text::Story),
     /// A VectorCraft document, a PDF/.ai page or an EPS file placed linked: the file read, the
     /// link, and whether the art's bounds (not the artboard or page) are shown.
-    Document(document::Source, LinkInfo, bool),
+    Document(Box<document::Source>, LinkInfo, bool),
     /// A DCS file: one linked image of its plates, clipped by its clipping path ([`dcs`]).
     Dcs(Box<dcs::DcsArt>),
     Vector {
@@ -316,6 +316,117 @@ pub(crate) fn text_document(name: &str, bytes: &[u8], p: &Value) -> Result<Optio
     Ok(Some((d, format, warnings)))
 }
 
+/// Place a PSD's selected layers or its merged raster, carrying spot plates and slices.
+fn load_psd_art(
+    name: String,
+    format: &'static Format,
+    src: &fileio::importer::PlaceSource<'_, '_>,
+    p: &Value,
+    cmd: &str,
+    opts: &fileio::LoadOptions,
+    psd: &mut PsdPlaceInfo,
+) -> Result<Loaded> {
+    // A PSD or PSB file placed with `layers`: its layers as objects, never linked. One without
+    // layers, or whose layers can't be read, is embedded as its merged image.
+    let (mut embed, mut unread) = (false, vec![]);
+    let mut merged_psd = None;
+    let mut slices_from = None;
+    psd.uses_cmyk_context = fileio::psd_uses_cmyk_context(&src.bytes);
+    let layers = switch_or(p, "layers", false, cmd)?;
+    if switch_or(p, "hiddenLayers", false, cmd)? && !layers {
+        return Err(bad(cmd, "hiddenLayers applies to a PSD file placed with layers: true"));
+    }
+    if opts.layer_comp.is_some() && !layers {
+        return Err(bad(cmd, LAYER_COMP_ONLY));
+    }
+    // Slices come in with an embedded file (default on); a linked file shows its flat image.
+    let linked = !layers && src.path.is_some() && bool_or(p, "link", true);
+    let slices = switch_or(p, "importSlices", !linked, cmd)?;
+    if slices && linked {
+        return Err(bad(cmd, "importSlices: a linked PSD file is placed as its flat image; give link: false to embed it with its slices"));
+    }
+    if slices {
+        slices_from = Some(&src.bytes[..]);
+    }
+    if layers {
+        // Layers are embedded: a link shows the file's flat image.
+        if switch_or(p, "link", false, cmd)? {
+            return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
+        }
+        embed = true;
+        let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
+        let ppi = fileio::ppi::resolution(&src.bytes);
+        let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, ppi, &cms::active()) };
+        match spots {
+            Ok(Some(mut img)) => {
+                let (sx, sy) = pt_per_px(img.ppi);
+                let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
+                let mut warnings = img.note.take().into_iter().collect::<Vec<_>>();
+                if fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0) {
+                    warnings.push(fileio::PSD_KEEP_SPOTS.into());
+                }
+                psd.slices = psd_slices(slices_from, natural, &mut warnings);
+                let clip = img.clip.clone().map(|(p, _)| p);
+                return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                unread.push(error.note());
+                if matches!(error, fileio::SpotError::Damaged(_)) {
+                    let has_layers = fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0);
+                    merged_psd =
+                        Some(if has_layers { fileio::psd_composite_before_layers(&src.bytes, ppi) } else { fileio::psd_composite(&src.bytes, ppi) });
+                    if has_layers && matches!(&merged_psd, Some(Ok(_))) {
+                        unread.push(fileio::PSD_MERGED_AFTER_SPOT_DAMAGE.into());
+                    }
+                }
+            }
+        }
+        if !matches!(&merged_psd, Some(Ok(_))) {
+            match fileio::psd_layers(&src.bytes, opts.hidden_layers, comp.as_ref()) {
+                Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
+                    Some((art, natural)) => {
+                        if let Some(Err(e)) = merged_psd {
+                            unread.push(format!("the merged image can't be read ({e}): the file was placed as its layers"));
+                        }
+                        warnings.append(&mut unread);
+                        if comp.is_some() {
+                            warnings.extend(fileio::psd_comp_spot_note(&src.bytes));
+                        }
+                        psd.slices = psd_slices(slices_from, natural, &mut warnings);
+                        return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
+                    }
+                    None if comp.is_some() => {
+                        return Err(bad(cmd, "the layer comp shows no layer with art: give hiddenLayers: true to place its layers hidden"));
+                    }
+                    // No layer has art: the merged image, embedded.
+                    None => unread.extend(warnings),
+                },
+                Ok(None) if comp.is_some() => return Err(bad(cmd, "no layers for the layer comp")),
+                Err(e) if comp.is_some() => return Err(bad(cmd, format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
+                // No layers: the merged image, embedded.
+                Ok(None) => {}
+                Err(e) => unread.push(format!("the layers can't be read ({e}): the file was placed as its merged image")),
+            }
+        }
+    }
+    let img = match merged_psd {
+        Some(Ok(img)) => img,
+        Some(Err(_)) => fileio::psd_composite(&src.bytes, fileio::ppi::resolution(&src.bytes))?,
+        None => fileio::raster_image(&src.bytes)?,
+    };
+    let (sx, sy) = pt_per_px(img.ppi);
+    let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
+    let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
+    if let Some(note) = img.note.as_ref().filter(|note| !unread.contains(note)) {
+        unread.push(note.clone());
+    }
+    let mut warnings: Vec<String> = unread.into_iter().chain(fileio::size_note(&img.blob.bytes)).collect();
+    psd.slices = psd_slices(slices_from, natural, &mut warnings);
+    let clip = img.clip.clone().map(|(path, _)| path);
+    Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None })
+}
+
 /// The file `p` names, read into placeable art; a DXF drawing's Fit to Artboard fills `board`
 /// (unless the params name their own box). A PDF/.ai page or an EPS file read from a path is placed
 /// linked with Link when `link_pdf` (false for the queries, which read it embedded). A PSD or PSB
@@ -395,115 +506,29 @@ fn load_into(
             let s = document::source(src.name, &src.bytes, Some(path), page, !crop, PageBox::Crop, cmd)?;
             let link = LinkInfo { page: Some(page), ..super::links::link_info(path, &src.bytes) };
             let (natural, warnings) = (s.frame, s.warnings.clone());
-            return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
+            return Ok(Loaded {
+                name,
+                format,
+                art: Art::Document(Box::new(s), link.clone(), !crop),
+                natural,
+                warnings,
+                link: Some(link),
+                board: None,
+            });
         }
         let a = document::document_art(src.name, &src.bytes, src.path, page, !crop, PageBox::Crop, cmd)?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
-    // A PSD or PSB file placed with `layers`: its layers as objects, never linked. One without
-    // layers, or whose layers can't be read, is embedded as its merged image.
-    let (mut embed, mut unread) = (false, vec![]);
-    let mut merged_psd = None;
-    let mut slices_from = None;
     if matches!(format.id, "psd" | "psb") {
-        psd.uses_cmyk_context = fileio::psd_uses_cmyk_context(&src.bytes);
-        let layers = switch_or(p, "layers", false, cmd)?;
-        if switch_or(p, "hiddenLayers", false, cmd)? && !layers {
-            return Err(bad(cmd, "hiddenLayers applies to a PSD file placed with layers: true"));
-        }
-        if opts.layer_comp.is_some() && !layers {
-            return Err(bad(cmd, LAYER_COMP_ONLY));
-        }
-        // Slices come in with an embedded file (default on); a linked file shows its flat image.
-        let linked = !layers && src.path.is_some() && bool_or(p, "link", true);
-        let slices = switch_or(p, "importSlices", !linked, cmd)?;
-        if slices && linked {
-            return Err(bad(cmd, "importSlices: a linked PSD file is placed as its flat image; give link: false to embed it with its slices"));
-        }
-        if slices {
-            slices_from = Some(&src.bytes[..]);
-        }
-        if layers {
-            // Layers are embedded: a link shows the file's flat image.
-            if switch_or(p, "link", false, cmd)? {
-                return Err(bad(cmd, "layers: a linked PSD file is placed as its flat image; leave link out or give link: false"));
-            }
-            embed = true;
-            let comp = fileio::psd_chosen_comp(&src.bytes, opts.layer_comp.as_ref()).map_err(|e| bad(cmd, e))?;
-            let ppi = fileio::ppi::resolution(&src.bytes);
-            let spots = if comp.is_some() { Ok(None) } else { fileio::psd_spot_image(&src.bytes, ppi, &cms::active()) };
-            match spots {
-                Ok(Some(mut img)) => {
-                    let (sx, sy) = pt_per_px(img.ppi);
-                    let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
-                    let mut warnings = img.note.take().into_iter().collect::<Vec<_>>();
-                    if fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0) {
-                        warnings.push(fileio::PSD_KEEP_SPOTS.into());
-                    }
-                    psd.slices = psd_slices(slices_from, natural, &mut warnings);
-                    let clip = img.clip.clone().map(|(p, _)| p);
-                    return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link: None, board: None });
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    unread.push(error.note());
-                    if matches!(error, fileio::SpotError::Damaged(_)) {
-                        let has_layers = fileio::psd_info(&src.bytes).is_ok_and(|info| info.layers > 0);
-                        merged_psd = Some(if has_layers {
-                            fileio::psd_composite_before_layers(&src.bytes, ppi)
-                        } else {
-                            fileio::psd_composite(&src.bytes, ppi)
-                        });
-                        if has_layers && matches!(&merged_psd, Some(Ok(_))) {
-                            unread.push(fileio::PSD_MERGED_AFTER_SPOT_DAMAGE.into());
-                        }
-                    }
-                }
-            }
-            if !matches!(&merged_psd, Some(Ok(_))) {
-                match fileio::psd_layers(&src.bytes, opts.hidden_layers, comp.as_ref()) {
-                    Ok(Some((doc, mut warnings))) => match psd_groups(doc) {
-                        Some((art, natural)) => {
-                            if let Some(Err(e)) = merged_psd {
-                                unread.push(format!("the merged image can't be read ({e}): the file was placed as its layers"));
-                            }
-                            warnings.append(&mut unread);
-                            if comp.is_some() {
-                                warnings.extend(fileio::psd_comp_spot_note(&src.bytes));
-                            }
-                            psd.slices = psd_slices(slices_from, natural, &mut warnings);
-                            return Ok(Loaded { name, format, art, natural, warnings, link: None, board: None });
-                        }
-                        None if comp.is_some() => {
-                            return Err(bad(cmd, "the layer comp shows no layer with art: give hiddenLayers: true to place its layers hidden"));
-                        }
-                        // No layer has art: the merged image, embedded.
-                        None => unread.extend(warnings),
-                    },
-                    Ok(None) if comp.is_some() => return Err(bad(cmd, "no layers for the layer comp")),
-                    Err(e) if comp.is_some() => return Err(bad(cmd, format!("the layers can't be read ({e}), so the layer comp can't be applied"))),
-                    // No layers: the merged image, embedded.
-                    Ok(None) => {}
-                    Err(e) => unread.push(format!("the layers can't be read ({e}): the file was placed as its merged image")),
-                }
-            }
-        }
+        return load_psd_art(name, format, &src, p, cmd, &opts, psd);
     }
     if format.raster {
-        let img = match merged_psd {
-            Some(Ok(img)) => img,
-            Some(Err(_)) => fileio::psd_composite(&src.bytes, fileio::ppi::resolution(&src.bytes))?,
-            None => fileio::raster_image(&src.bytes)?,
-        };
+        let img = fileio::raster_image(&src.bytes)?;
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, img.width as f64 * sx, img.height as f64 * sy);
-        let link = src.path.filter(|_| !embed).map(|path| super::links::link_info(path, &src.bytes));
-        if let Some(note) = img.note.as_ref().filter(|note| !unread.contains(note)) {
-            unread.push(note.clone());
-        }
-        let mut warnings: Vec<String> = unread.into_iter().chain(fileio::size_note(&img.blob.bytes)).collect();
-        psd.slices = psd_slices(slices_from, natural, &mut warnings);
+        let link = src.path.map(|path| super::links::link_info(path, &src.bytes));
+        let warnings = img.note.iter().cloned().chain(fileio::size_note(&img.blob.bytes)).collect();
         let clip = img.clip.clone().map(|(path, _)| path);
         return Ok(Loaded { name, format, art: Art::Image(img, clip), natural, warnings, link, board: None });
     }
@@ -516,7 +541,15 @@ fn load_into(
             let s = document::source(src.name, &src.bytes, Some(path), page, !crop, document::page_box(opts.crop), cmd)?;
             let link = LinkInfo { page: Some(page), ..super::links::link_info(path, &src.bytes) };
             let (natural, warnings) = (s.frame, s.warnings.clone());
-            return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
+            return Ok(Loaded {
+                name,
+                format,
+                art: Art::Document(Box::new(s), link.clone(), !crop),
+                natural,
+                warnings,
+                link: Some(link),
+                board: None,
+            });
         }
         // Embedded without `textAs`, `textAsDefault` decides the text of a PDF the reader opens that
         // carries neither an editor's copy of its art nor a VectorCraft document
@@ -538,7 +571,7 @@ fn load_into(
         let s = document::source(src.name, &src.bytes, Some(path), page, !crop, PageBox::Crop, cmd)?;
         let link = LinkInfo { page: Some(page), ..super::links::link_info(path, &src.bytes) };
         let (natural, warnings) = (s.frame, s.warnings.clone());
-        return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
+        return Ok(Loaded { name, format, art: Art::Document(Box::new(s), link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
     let (mut doc, warnings, format) = if format.id == "hpgl" {
