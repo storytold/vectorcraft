@@ -107,6 +107,30 @@ fn anchors_are_picked_before_the_segments_through_them() {
     assert_ne!(press(&zoomed, 102.6, 100.2), corner);
 }
 
+/// The hover mark and cursor also reach an unselected endpoint outside the
+/// artwork's ordinary hit tolerance, just as the press does.
+#[test]
+fn unselected_anchor_hover_reaches_the_click_radius() {
+    let (d, id) = arch_doc();
+    let (selection, paint) = (Selection::default(), paint());
+    let anchor = Point::new(100.0, 300.0);
+    for outline in [false, true] {
+        let c = ToolContext { outline, ..cx(&d, &selection, &paint) };
+        let p = Point::new(95.75, 300.0);
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let mut tool = DirectSelectionTool::new(false);
+        assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), Some((id, anchor)));
+        assert_eq!(
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+            vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+        );
+        let p = Point::new(94.0, 300.0);
+        assert_eq!(hovered_anchor(&c, p), None);
+    }
+}
+
 /// A press on a clip group's clipping path, where the art it clips lies over its edge, takes
 /// the clipping path's segment, so the mask can be reshaped on the canvas; inside the mask the
 /// art is taken, as before.

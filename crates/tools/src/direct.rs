@@ -1881,6 +1881,18 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     if lone_anchor_near(cx, p, tol, hit) {
         return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
     }
+    // An unselected anchor's click radius can extend beyond the artwork's ordinary
+    // selection tolerance. Look for nearby art at that radius before using the
+    // press picker, so empty canvas does not require another full anchor walk.
+    if hit.is_none()
+        && tol > cx.pick_tol()
+        && hit_test(cx.doc, p, vectorcraft_doc::hit::HitOptions { tol, ..cx.selection_hit_options() })
+            .and_then(|h| compound_part_hit(cx.doc, h.leaf, p, tol).or(Some(h.leaf)))
+            .and_then(at)
+            .is_some()
+    {
+        return hit_anchor(cx, p, tol).map(|(id, .., a)| (id, a));
+    }
     hit.and_then(|h| compound_part_hit(cx.doc, h.leaf, p, tol).or(Some(h.leaf))).and_then(at)
 }
 
