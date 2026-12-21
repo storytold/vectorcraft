@@ -687,7 +687,8 @@ impl Renderer {
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
         self.bitmap_ink_pass = bitmap_ink_pass;
-        let opts = crate::RenderOptions { proof: None, ..frame.opts.clone() };
+        // These are offscreen artwork planes, with no display background painted beneath them.
+        let opts = crate::RenderOptions { proof: None, background: None, ..frame.opts.clone() };
         let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
         cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
         draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
