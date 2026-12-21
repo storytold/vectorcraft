@@ -703,6 +703,10 @@ fn delete_removes_the_mesh_lines_through_the_picked_points() {
     let lined = sliding_mesh(&s, m);
     let undo = |s: &Session| s.doc().unwrap().history.undo.len();
     let n = undo(&s);
+    let legacy = json!({"points": [{"id": m.0, "index": 4}]});
+    assert!(matches!(s.execute("edit.clear", &legacy), Err(EngineError::BadParams { .. })));
+    assert!(matches!(s.execute("edit.clear", &json!({"points": [], "meshPoints": []})), Err(EngineError::BadParams { .. })));
+    assert_eq!((sliding_mesh(&s, m), undo(&s)), (lined.clone(), n));
     for tool in ["directSelection", "mesh", "eyedropper"] {
         let picking_tool = if tool == "eyedropper" { "mesh" } else { tool };
         s.select_tool(picking_tool, ViewInfo::default()).unwrap();
@@ -838,7 +842,7 @@ fn delete_leaves_picked_points_of_meshes_outside_the_selection() {
     s.execute("edit.clear", &json!({})).unwrap();
     assert!(s.doc().unwrap().doc.node(other).is_none());
     assert_eq!(sliding_mesh(&s, m), lined);
-    assert_eq!(s.journal.last().unwrap().1.get("points"), None, "no selected object has points");
+    assert_eq!(s.journal.last().unwrap().1.get("meshPoints"), None, "no selected mesh has points");
 }
 
 /// Direct Selection lent to the Mesh tool for a Cmd-click starts from the Mesh tool's picks, so a

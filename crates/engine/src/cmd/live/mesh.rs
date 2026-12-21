@@ -1158,7 +1158,7 @@ fn edit_node<T>(n: &mut Node, cmd: &str, envelopes: bool, f: impl FnOnce(&mut Gr
 }
 
 /// Is `n` a top object envelope, whose outline's anchors the point commands edit?
-pub(super) fn is_top_object(n: &Node) -> bool {
+pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
 }
 

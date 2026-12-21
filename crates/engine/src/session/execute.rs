@@ -502,7 +502,8 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && (params.get("ids").is_some() || params.get("points").is_some_and(|v| !v.is_null())))
+        let enabled = if (id == "edit.clear"
+            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
         {
             cmd::has_doc(self)

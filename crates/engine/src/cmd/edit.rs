@@ -253,7 +253,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Clear",
             ["Edit"],
             Some("Delete"),
-            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (without ids: points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; default: picked points the active tool holds on a selected object, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in `points` stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected or if a picked point index is out of range",
+            "{ids?, guides?: bool (with ids: also delete the selected ruler guides), keepJoined?: bool (without ids: the direct-selected anchors of a path with no selected segment are removed as path.removeAnchors removes them, without opening the path, and the next anchor along is selected (the one before at an open path's end); default: prefs deleteKeepsPathsJoined), keepEmpty?: bool (keep a compound path left with no members), points?: [{id, index | points: [index…]}…] (anchors of top object envelopes to remove), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes and envelopes to remove, numbered as in object.mesh.movePoint; mutually exclusive with points and ids; default when both lists are omitted: picked points the active tool holds on a selected object, unless all of its points are picked)} delete the objects `ids`, else the selection (fully selected objects and direct-selected anchors together, else ruler guides; a compound-path member selected on its own is deleted alone, and a compound left with no members goes too unless keepEmpty; an object named in either point list stays selected: a gradient mesh or a mesh or warp envelope loses the interior mesh lines through those points (a warp becomes a mesh envelope; corners alone are an error), and a top object envelope loses those anchors of its outline, their neighbors joined; at least 3 must be left in its outline's largest subpath, another subpath left with one anchor is removed too; one that is hidden, locked or inside a selected object is refused); a clipping group or layer left without art releases its mask in the same undo step; without ids, refused while an object of a symbol instance's art is selected or if a picked point index is out of range",
             has_selection_or_guides,
             clear
         ),
@@ -1576,18 +1576,26 @@ fn inside_selected_object(st: &crate::doc_state::DocState, id: NodeId) -> bool {
 }
 
 /// The points of gradient meshes and envelopes that Clear removes, leaving the objects: its
-/// `points`, else those picked with the active tool on selected, editable objects. An object with
+/// `meshPoints` or legacy outline `points`, else those picked on selected, editable objects. An object with
 /// every point picked is not among them, so Clear deletes it whole. When any selected object has
 /// such points, those to remove (an empty list if none) are noted in the journal, so a replay
-/// removes the same points regardless of the active point selection. A saved step without `points`
+/// removes the same points regardless of the active point selection. A saved step without either list
 /// deletes the selected objects whole, regardless of the active tool's picks.
 fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
-    if p.get("points").is_some_and(|v| !v.is_null()) {
-        let picks = super::live::mesh_point_items(&json!({"items": p["points"]}), "edit.clear")?;
+    let outline_points = p.get("points").filter(|v| !v.is_null());
+    let mesh_points = p.get("meshPoints").filter(|v| !v.is_null());
+    if outline_points.is_some() && mesh_points.is_some() {
+        return Err(bad("edit.clear", "use either `points` or `meshPoints`"));
+    }
+    if let Some(points) = outline_points.or(mesh_points) {
+        let picks = super::live::mesh_point_items(&json!({"items": points}), "edit.clear")?;
         if picks.iter().any(|(_, v)| v.is_empty()) {
             return Err(bad("edit.clear", "`points` names an object without a point"));
         }
         let st = s.doc()?;
+        if outline_points.is_some() && picks.iter().any(|(id, _)| st.doc.node(*id).is_some_and(|n| !super::live::is_top_object(n))) {
+            return Err(bad("edit.clear", "`points` requires top object envelope anchors"));
+        }
         if picks.iter().any(|(id, _)| st.doc.node(*id).is_some_and(EditPoints::may_be_on) && !st.doc.is_editable(*id)) {
             return Err(bad("edit.clear", "the object is hidden or locked"));
         }
@@ -1601,10 +1609,12 @@ fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
     }
     let (st, picked) = (s.doc()?, s.tool_held_mesh_points());
     let mut has_points = false;
+    let mut has_grid = false;
     let mut picks: Vec<PointPicks> = vec![];
     for id in st.selection.objects.iter().copied() {
         let Some(n) = st.doc.node(id).filter(|n| EditPoints::may_be_on(n)) else { continue };
         has_points = true;
+        has_grid |= !super::live::is_top_object(n);
         let Some(picked) = picked.filter(|v| v.range((id, 0)..=(id, usize::MAX)).next().is_some()) else { continue };
         let count = EditPoints::of(n).map(|points| points.count()).ok_or_else(|| bad("edit.clear", "the object's points cannot be edited"))?;
         let points: BTreeSet<usize> = picked.range((id, 0)..=(id, usize::MAX)).map(|(_, i)| *i).collect();
@@ -1617,7 +1627,7 @@ fn point_picks(s: &mut Session, p: &Value) -> Result<Vec<PointPicks>> {
     }
     if has_points {
         let items: Vec<Value> = picks.iter().map(|(id, v)| json!({"id": id.0, "points": v})).collect();
-        s.note_journal("points", Value::Array(items));
+        s.note_journal(if has_grid { "meshPoints" } else { "points" }, Value::Array(items));
     }
     Ok(picks)
 }
@@ -1632,10 +1642,14 @@ pub(super) fn remove_point_picks(d: &mut Document, picks: &[PointPicks]) -> Resu
 
 /// Delete objects or the selection, or the points picked on a gradient mesh or an envelope.
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
-    if p.get("ids").is_some() && p.get("points").is_some_and(|v| !v.is_null()) {
+    let has_ids = p.get("ids").is_some();
+    if has_ids && p.get("points").is_some_and(|v| !v.is_null()) {
         return Err(bad("edit.clear", "`points` goes without `ids`"));
     }
-    let picks = if p.get("ids").is_some() { vec![] } else { point_picks(s, p)? };
+    if has_ids && p.get("meshPoints").is_some_and(|v| !v.is_null()) {
+        return Err(bad("edit.clear", "`meshPoints` goes without `ids`"));
+    }
+    let picks = if has_ids { vec![] } else { point_picks(s, p)? };
     clear_with(s, p, &picks)
 }
 

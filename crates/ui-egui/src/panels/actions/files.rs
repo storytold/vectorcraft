@@ -16,8 +16,8 @@
 //! earlier files still work. Automatic Align playback, whether the action enables it or
 //! a stored step explicitly uses `object.align` with `to: "auto"`, requires version 7, including in
 //! excluded steps, recorded batches and recorded Batch runs, so older builds cannot silently lose that choice.
-//! An `edit.clear` step with nonempty `points`, including in those same steps and batches, uses
-//! version 9. Version 8 supported outline anchors of top object envelopes.
+//! An `edit.clear` step with `meshPoints`, including in those same steps and batches, uses version
+//! 9. A step with nonempty `points` uses version 8 and only removes top object envelope anchors.
 //! Load Actions… also reads the action sets another app saves as text (`.aia`, through
 //! `actionSet.read`), a Set Selection step as a Select Object step.
 
@@ -224,12 +224,14 @@ fn folder_pref_in(command: &str, params: &Value) -> Option<String> {
 fn step_version(command: &str, params: &Value) -> u32 {
     match command {
         "object.align" if params.get("to").and_then(Value::as_str) == Some("auto") => 7,
-        "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 9,
+        "edit.clear" if params.get("meshPoints").is_some() => 9,
+        "edit.clear" if params.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()) => 8,
         "command.batch" | "action.batch" => params
             .get("commands")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .chain(params.get("preview"))
             .map(|step| step_version(step.get("command").and_then(Value::as_str).unwrap_or_default(), step.get("params").unwrap_or(&Value::Null)))
             .max()
             .unwrap_or(1),
@@ -262,6 +264,7 @@ pub fn write_set(name: &str, actions: &[Action]) -> String {
     let step_version = steps().map(|s| step_version(&s.command, &s.params)).max().unwrap_or(1);
     let version = match (has_select_path, has_select_object, has_stop, actions.iter().any(|a| !a.disabled.is_empty())) {
         _ if step_version == 9 => 9,
+        _ if step_version == 8 => 8,
         _ if step_version == 7 || actions.iter().any(model::automatic_align_to) => 7,
         _ if has_ui_step => 6,
         (true, ..) => 5,

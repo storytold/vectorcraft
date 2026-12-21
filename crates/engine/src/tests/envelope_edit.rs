@@ -894,7 +894,7 @@ fn delete_removes_the_picked_points_of_mesh_and_warp_envelopes() {
         s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
         let (before, n) = (node(&s, e), undo_len(&s));
         for (cmd, p) in [
-            ("edit.clear", json!({"points": [{"id": e.0, "index": 6}]})),
+            ("edit.clear", json!({"meshPoints": [{"id": e.0, "index": 6}]})),
             ("object.mesh.deletePoint", json!({"id": e.0, "index": 6})),
             ("object.mesh.movePoint", json!({"id": e.0, "index": 6, "x": 160, "y": 130})),
             ("object.mesh.movePoints", json!({"id": e.0, "points": [6], "dx": 5, "dy": 5})),
@@ -934,15 +934,15 @@ fn delete_takes_mesh_points_with_a_paths_anchors() {
     s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
     s.execute("select.anchors", &json!({"id": line.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
     s.execute("object.lock", &json!({"ids": [e.0]})).unwrap();
-    let r = s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 4}]}));
+    let r = s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 4}]}));
     assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.contains("locked")), "{r:?}");
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [e.0]})).unwrap();
     s.execute("select.anchors", &json!({"id": line.0, "anchors": [[0, 2]], "mode": "add"})).unwrap();
     let (before, n) = (s.doc().unwrap().doc.clone(), undo_len(&s));
-    assert!(s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 9}]})).is_err());
+    assert!(s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 9}]})).is_err());
     assert_eq!((&s.doc().unwrap().doc, undo_len(&s)), (&before, n));
-    s.execute("edit.clear", &json!({"points": [{"id": e.0, "index": 4}]})).unwrap();
+    s.execute("edit.clear", &json!({"meshPoints": [{"id": e.0, "index": 4}]})).unwrap();
     assert_eq!((mesh(&s, e).0, mesh(&s, e).1, undo_len(&s)), (1, 1, n + 1));
     assert!(s.doc().unwrap().selection.objects.contains(&e), "the envelope stays selected");
     let d = &s.doc().unwrap().doc;
