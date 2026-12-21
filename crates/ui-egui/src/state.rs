@@ -422,7 +422,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["color", "colorGuide"],
     &["swatches", "brushes", "symbols", "patternOptions"],
     &["stroke", "gradient", "transparency"],
-    &["appearance", "graphicStyles"],
+    &["appearance", "graphicStyles", "attributes"],
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
