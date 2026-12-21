@@ -28,6 +28,26 @@ pub(crate) const BAR: &str = "Contextual Task Bar";
 /// The room of a canvas fixture.
 const CANVAS_ROOM: Vec2 = vec2(1000.0, 700.0);
 
+#[test]
+fn task_bar_connect_follows_join_availability() {
+    let mut app = app();
+    let closed = id(app.run("path.create", json!({"d": "M100 100 L200 100 L200 180 L100 180 Z"})).unwrap());
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+
+    driven(&mut app, CANVAS_ROOM, canvas::show, |rig| {
+        let connect = rig.target("Connect").unwrap();
+        assert!(rig.fx.tree().is_disabled_key(connect.node), "a closed path with one picked anchor cannot join");
+
+        let open = id(rig.app().run("path.create", json!({"d": "M100 100 L200 100 L200 180"})).unwrap());
+        rig.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+        let connect = rig.target("Connect").unwrap();
+        assert!(!rig.fx.tree().is_disabled_key(connect.node), "an open path with one picked end can close");
+        rig.click("Connect");
+        assert!(rig.app().session.active().unwrap().doc.node(NodeId(open)).unwrap().path_data().unwrap().is_closed());
+    });
+}
+
 /// An app shown in a framework fixture. The fixture's closure owns what it shows, so the app lives in
 /// an `Rc<RefCell<..>>` that [`driven`] moves it into and back out of.
 pub(crate) struct Rig {
