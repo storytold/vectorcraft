@@ -417,7 +417,9 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     // With Size set to Pressure the tip is as wide as the pen pressed: the area is the squashed
     // drag outlined at those widths, stretched back, and a point is under it when the area holds it.
     let pressed = match (&pressure, round.len() > 1) {
-        (Some((prof, v)), true) => Some(pressure_region(&PathData::single(SubPath::polyline(&round, false)), size, *v, prof)?.transformed(stretch)),
+        (Some((prof, v)), true) => Some(pressure_region(&PathData::single(SubPath::polyline(&round, false)), size, *v, prof)?.transformed(stretch))
+            .filter(|r| !r.is_empty())
+            .or_else(|| Some(eraser_area(&pts[..1], vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0)), angle, roundness))),
         (Some((prof, v)), false) => Some(eraser_area(&pts, vectorcraft_tools::draw2::pressure_size(size, *v, prof.at(0.0)), angle, roundness)),
         (None, _) => None,
     };

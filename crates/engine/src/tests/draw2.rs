@@ -1229,6 +1229,45 @@ fn blob_brush_pressure_transitions_contain_full_swept_disks() {
     .unwrap();
     let still_filled = paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(100.0, 100.0)));
     assert!(!still_filled, "tiny single-disk pressure eraser drag must still erase");
+    // Repeated identical pressure-sized eraser samples collapse to one point and still erase.
+    rect(&mut s, 290.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[300.0, 100.0, 0.5], [300.0, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let repeated_filled =
+        paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(300.0, 100.0)));
+    assert!(!repeated_filled, "repeated identical pressure eraser samples must still erase");
+    // Pressure crossing MIN_BRUSH_SIZE between profile knots places a station at the crossing.
+    let floor_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 300.0, 0.0], [200.0, 300.0, 1.0]], "size": 2, "sizeMode": "pressure", "sizeVariation": 8, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let floor_bp = path(&s, floor_id).to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 300.8)), "midpoint should contain radius 0.8");
+    assert!(!craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 301.2)), "midpoint radius is 1.0, not ~2.5");
+    // Full disks emitted by containment obey SWEEP_TOL (fixed 4-cubic would reach ~1000.27 at 45°).
+    let big_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.9], [110.0, 100.0, 1.0]], "size": 1000, "sizeMode": "pressure", "sizeVariation": 1000, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let big_bp = path(&s, big_id).to_bezpath();
+    let d45 = std::f64::consts::FRAC_1_SQRT_2;
+    assert!(
+        !craft_geom::hit::fill_contains(&big_bp, FillRule::NonZero, Point::new(110.0 + 1000.1 * d45, 100.0 + 1000.1 * d45)),
+        "large full disk must stay within SWEEP_TOL of radius 1000"
+    );
     // Combined center displacement and radius excess exceeding SWEEP_TOL must keep the station.
     let combined_id = NodeId(
         s.execute(

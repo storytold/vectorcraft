@@ -344,6 +344,20 @@ fn sample_disks(poly: &[(f64, Point)], size: f64, variation: f64, prof: &Pressur
     let mut knots: Vec<(f64, Option<f64>)> = Vec::with_capacity(poly.len() + prof.points.len());
     knots.extend(poly.iter().map(|&(s, _)| (s, None)));
     knots.extend(prof.points.iter().map(|&(t, p)| (t.clamp(0.0, 1.0) * total, Some(p))));
+    // Insert exact breakpoints where pressure_size crosses MIN_BRUSH_SIZE between profile knots.
+    if variation > 0.0 {
+        let p_floor = ((vectorcraft_tools::draw2::MIN_BRUSH_SIZE - size) / variation + 1.0) * 0.5;
+        if (0.0..1.0).contains(&p_floor) && p_floor > 0.0 {
+            for w in prof.points.windows(2) {
+                let (t0, p0) = (w[0].0.clamp(0.0, 1.0), w[0].1.clamp(0.0, 1.0));
+                let (t1, p1) = (w[1].0.clamp(0.0, 1.0), w[1].1.clamp(0.0, 1.0));
+                if t1 > t0 + 1e-9 && (p0 - p_floor) * (p1 - p_floor) < 0.0 {
+                    let u = (p_floor - p0) / (p1 - p0);
+                    knots.push(((t0 + (t1 - t0) * u) * total, Some(p_floor)));
+                }
+            }
+        }
+    }
     knots.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut out: Vec<(f64, DiskStep, bool)> = Vec::with_capacity(knots.len());
@@ -419,17 +433,13 @@ fn simplify_disks(disks: &[DiskStep], tol: f64) -> Vec<DiskStep> {
     disks.iter().zip(keep).filter(|&(_, k)| k).map(|(&d, _)| d).collect()
 }
 
-/// Append a clockwise circular disk centered at `c` with radius `r` to `bp`.
+/// Append a clockwise circular disk centered at `c` with radius `r` to `bp` within [`SWEEP_TOL`].
 fn push_disk(bp: &mut kurbo::BezPath, c: Point, r: f64) {
     if r <= 1e-6 || !c.x.is_finite() || !c.y.is_finite() || !r.is_finite() {
         return;
     }
-    let k = 4.0 * (std::f64::consts::SQRT_2 - 1.0) / 3.0 * r;
     bp.move_to(Point::new(c.x + r, c.y));
-    bp.curve_to(Point::new(c.x + r, c.y - k), Point::new(c.x + k, c.y - r), Point::new(c.x, c.y - r));
-    bp.curve_to(Point::new(c.x - k, c.y - r), Point::new(c.x - r, c.y - k), Point::new(c.x - r, c.y));
-    bp.curve_to(Point::new(c.x - r, c.y + k), Point::new(c.x - k, c.y + r), Point::new(c.x, c.y + r));
-    bp.curve_to(Point::new(c.x + k, c.y + r), Point::new(c.x + r, c.y + k), Point::new(c.x + r, c.y));
+    kurbo::Arc::new(c, Vec2::new(r, r), 0.0, -std::f64::consts::TAU, 0.0).to_cubic_beziers(SWEEP_TOL, |c1, c2, p| bp.curve_to(c1, c2, p));
     bp.close_path();
 }
 
