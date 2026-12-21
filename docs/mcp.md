@@ -8963,10 +8963,14 @@ already walks Image Trace. Short agent entry points:
   above: the part is shown with an opacity above 0, and the row is shown, has paint and has an opacity above 0 (a
   stroke also a weight above 0). An unpainted top row can sit over a lower row that draws, so `fill`, `stroke` and
   `width` alone may not describe what the part draws.
-  With `detect: true`, paint stops at the gaps that run
-  from a loose end of a path to the nearest path, or across the narrowest place between two closed paths that nearly
-  touch (one gap for each such pair), up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
-  number of points up to 72); `closeGaps: true` adds an unpainted path across each of them. `color` (the Gap Preview
+  With `detect: true`, paint stops at gaps up to `size` wide (`small` 3 pt, `medium` 6 pt, `large` 12 pt, or a
+  number of points up to 72). A bridge can run from a loose end to a nearby path or across a narrow approach
+  between two closed paths. If the closed paths touch elsewhere, the channel must widen beyond `size` on both
+  sides of the bridge before it reaches a contour contact or an open path crossing the channel. The search places
+  at most one bridge between each pair of closed contours.
+  `closeGaps: true` adds unpainted paths across the gaps found in one search. For contours that touch elsewhere,
+  the reply can list another gap between the same pair after a path closes the first. With a positive `gap`, `shapeBuilder.regions` and `shapeBuilder.merge`
+  use the same bridge rule to keep other gap pockets separate after a merge. `color` (the Gap Preview
   Color) is `#rrggbb` or a layer color's name; a hex color with an alpha part, `#rrggbbaa` or `#rgba`, is an error and
   changes nothing. The options are saved with the group, and the reply
   and `livePaint.info` list the gaps up to `size` wide that no path closes, as `[x0, y0, x1, y1]`. `livePaint.merge`
