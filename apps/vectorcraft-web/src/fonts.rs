@@ -200,7 +200,7 @@ async fn read_limited(
     received: &Cell<usize>,
 ) -> Result<Vec<u8>, String> {
     let stream = response.body().ok_or("empty font response")?;
-    let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(js)?;
+    let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().dyn_into().map_err(|error| js(error.into()))?;
     let result = async {
         let mut bytes = Vec::new();
         loop {
