@@ -327,6 +327,8 @@ pub struct CanvasCache {
     /// The selected characters' outlines on the page for the alternates row: (document uid,
     /// revision, text object, range) to the quads and whether they are cut.
     pub character_quads: Option<CharacterQuadsCache>,
+    /// The Contextual Task Bar's selected-text anchor, cached separately so multiline range and active-end geometry do not evict each other.
+    pub task_bar_text_anchor: Option<TaskBarTextAnchorCache>,
     /// The Tabs panel's guide line, for (document uid, text object, paragraph, revision): layout is
     /// too slow to run on every frame of a stop's drag.
     pub tabs_guide_axis: Option<TabsGuideAxisCache>,
@@ -504,6 +506,9 @@ pub type GlyphFormFacesCache = ((u64, u64, u64, Option<(NodeId, usize, usize)>, 
 /// [`CanvasCache::character_quads`]: the quads and whether they are cut, for (document uid,
 /// revision, text object, range).
 pub type CharacterQuadsCache = ((u64, u64, NodeId, usize, usize), (Vec<[Point; 4]>, bool));
+
+/// [`CanvasCache::task_bar_text_anchor`]: the transformed selected-text anchor, keyed by document, text range and active caret.
+pub type TaskBarTextAnchorCache = ((u64, u64, NodeId, usize, usize, usize), Vec<Point>);
 
 /// [`CanvasCache::tabs_guide_axis`]: the guide line, for (document uid, text object, paragraph,
 /// revision).

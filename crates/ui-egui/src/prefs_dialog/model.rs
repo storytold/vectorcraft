@@ -923,6 +923,9 @@ impl PreferencesDraft for Live<'_> {
         if let Some(on) = row("__snapToGrid") {
             self.app.ui.view.snap_to_grid = on;
         }
+        if let Some(on) = row("__taskBarFollowsText") {
+            self.app.ui.task_bar_follows_text_selection = on;
+        }
         if !before_switch && let Some(on) = row("__taskBar") {
             self.app.ui.task_bar = on;
         }
@@ -946,6 +949,7 @@ impl PreferencesDraft for Live<'_> {
         self.w.draft.set("__smartGuides", &self.app.ui.view.smart_guides);
         self.w.draft.set("__snapToGrid", &self.app.ui.view.snap_to_grid);
         self.w.draft.set("__taskBar", &self.app.ui.task_bar);
+        self.w.draft.set("__taskBarFollowsText", &self.app.ui.task_bar_follows_text_selection);
         if let Some(agents) = super::agent_settings(self.app) {
             self.w.draft.set(AGENTS_KEY, &agents);
         }
