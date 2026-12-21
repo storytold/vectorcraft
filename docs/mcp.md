@@ -14431,7 +14431,11 @@ up to two decimals; on, they show and take whole percents, and a color the Color
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `toolStripsInRow` (off by default:
-on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `displayPrintSize` (on by
+on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
+(off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
+button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
+on neither side; off, the menu opens under the + button),
+`displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main

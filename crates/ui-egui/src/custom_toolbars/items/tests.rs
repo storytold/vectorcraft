@@ -41,7 +41,7 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false);
+        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }

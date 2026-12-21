@@ -630,6 +630,43 @@ fn the_add_tool_menu_fills_a_new_toolbar_without_a_drag() {
     assert_eq!(slots(&app), shipped);
 }
 
+/// With User Interface › Add Tool… Menu Beside the Toolbar off, the + menu of a toolbar made with New Toolbar hangs under
+/// the + button. On, it opens beside the toolbar, level with the + button, without covering the toolbar, and a tool
+/// picked there is added at the end as before.
+#[test]
+fn the_add_tool_menu_opens_beside_the_toolbar_under_the_preference() {
+    let mut app = app();
+    let ctx = ctx();
+    app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    // The open menu: the Add Tool… node larger than the + button.
+    let menu = |nodes: &Nodes| named(nodes, ADD).into_iter().max_by(|a, b| a.area().total_cmp(&b.area())).expect("the menu is open");
+    // The menu opened with a click on the + button at `time`, the toolbar and the + button.
+    let open = |app: &mut VectorcraftApp, time: f64| -> (Nodes, Rect, Rect) {
+        let nodes = settle(app, &ctx, time);
+        let bar = one(&nodes, "Mine");
+        let plus = inside(&nodes, ADD, bar);
+        click(app, &ctx, time + 0.2, plus.center());
+        (settle(app, &ctx, time + 0.5), bar, plus)
+    };
+    let (nodes, _, plus) = open(&mut app, 0.0);
+    let under = menu(&nodes);
+    assert!(under.top() >= plus.bottom() - 1.0, "off, the menu hangs under the + button: {under:?} {plus:?}");
+    let escape = |pressed| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![escape(true)]);
+    frame(&mut app, &ctx, 1.05, vec![escape(false)]);
+    assert_eq!(named(&settle(&mut app, &ctx, 1.1), ADD).len(), 1, "Esc closed the menu, leaving the + button");
+
+    app.run("prefs.set", json!({"key": "addToolMenuBeside", "value": true})).unwrap();
+    let (nodes, bar, plus) = open(&mut app, 10.0);
+    let beside = menu(&nodes);
+    // The new toolbar floats with room after it in this tall, wide window; one point of slack is for rounding.
+    assert!(beside.left() >= bar.right() - 1.0, "on, the menu opens after the toolbar without covering it: {beside:?} {bar:?}");
+    assert!((beside.top() - plus.top()).abs() <= 1.0, "on, the menu's top is level with the + button's: {beside:?} {plus:?}");
+    let lasso = named(&nodes, "Lasso Tool").into_iter().find(|r| beside.contains(r.center())).expect("Lasso Tool in the menu");
+    click(&mut app, &ctx, 11.0, lasso.center());
+    assert_eq!(held(&app, "Mine"), [["lasso"]], "a tool picked in the menu is added");
+}
+
 /// A click on another toolbar's ••• button takes the drawer there, whichever was made first.
 #[test]
 fn the_drawer_moves_between_new_toolbars() {
