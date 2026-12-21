@@ -2700,6 +2700,10 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
             let body = rect.height() - sizes.strip;
             assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
         }
+        if group.panels.iter().any(|panel| panel == "glyphs") {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= GLYPHS_MIN_HEIGHT - 0.5, "the Glyphs group keeps {body} pt below its tabs");
+        }
     }
     // A panel outside the list groups still fits a shorter cell.
     let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
@@ -2707,6 +2711,16 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+#[test]
+fn the_glyphs_flyout_has_room_for_the_grid() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 10, "y": 40, "text": "A", "font": "Source Sans 3"})).unwrap();
+    h.app.ui.open_panel = Some("glyphs".into());
+    h.frames(8);
+    let grid = h.named("Glyphs", egui::accesskit::Role::ListBox).expect("the glyph grid is shown");
+    assert!(grid.height() >= 32.0, "the glyph grid has at least a row of space: {grid:?}");
 }
 
 thread_local! {
