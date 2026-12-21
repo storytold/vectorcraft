@@ -1135,8 +1135,13 @@ fn fit_to_safe_box(specs: &mut [Spec]) -> Result<(), String> {
     let tx = round(ICON / 2.0 - centre_x * scale);
     let ty = round(ICON / 2.0 - centre_y * scale);
     for spec in specs.iter_mut().filter(|s| !s.system) {
+        let (art, shift) = snap_pixel_centers(&spec.art, scale, tx, ty);
+        if let Some([dx, dy]) = shift {
+            spec.hotspot[0] += dx;
+            spec.hotspot[1] += dy;
+        }
         spec.hotspot = [spec.hotspot[0] * scale + tx, spec.hotspot[1] * scale + ty];
-        let art = scale_stroke_widths(&spec.art, 1.0 / scale);
+        let art = scale_stroke_widths(&art, 1.0 / scale);
         spec.art = format!(
             "<g transform=\"translate({} {}) scale({})\" stroke-width=\"{}\">{}</g>",
             prec(tx),
@@ -1147,6 +1152,34 @@ fn fit_to_safe_box(specs: &mut [Spec]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// Shift each `<g data-pixel-snap="cx, cy">` group so its centre lands on a whole-pixel centre in
+/// the 24-unit raster after the shared fit, and report the raw shift for its hotspot. This keeps
+/// thin horizontal and vertical crosshair pips on one full-opacity pixel column and row instead of
+/// splitting them across the antialiased gap between pixels.
+fn snap_pixel_centers(art: &str, scale: f32, tx: f32, ty: f32) -> (String, Option<[f32; 2]>) {
+    const NEEDLE: &str = "<g data-pixel-snap=\"";
+    let Some(start) = art.find(NEEDLE) else { return (art.to_string(), None) };
+    let value_start = start + NEEDLE.len();
+    let Some(quote) = art[value_start..].find('"') else { return (art.to_string(), None) };
+    let value_end = value_start + quote;
+    let value = &art[value_start..value_end];
+    let mut numbers = value.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|part| !part.is_empty());
+    let (Some(cx), Some(cy)) = (numbers.next().and_then(|v| v.parse::<f32>().ok()), numbers.next().and_then(|v| v.parse::<f32>().ok())) else {
+        return (art.to_string(), None);
+    };
+    let Some(close) = art[value_end + 1..].find('>').map(|at| value_end + 1 + at + 1) else { return (art.to_string(), None) };
+    let final_x = cx * scale + tx;
+    let final_y = cy * scale + ty;
+    let snap = |v: f32| (v - 0.5).round() + 0.5;
+    let dx = (snap(final_x) - final_x) / scale;
+    let dy = (snap(final_y) - final_y) / scale;
+    let mut out = String::with_capacity(art.len() + 24);
+    out.push_str(&art[..start]);
+    out.push_str(&format!("<g transform=\"translate({} {})\">", prec(dx), prec(dy)));
+    out.push_str(&art[close..]);
+    (out, Some([dx, dy]))
 }
 
 /// Scale explicit `stroke-width` attributes inside art by `factor`, so wrapper transforms can
@@ -1425,12 +1458,13 @@ fn square_mark(cx: f32, cy: f32, filled: bool) -> String {
 }
 
 fn crosshair_pointer() -> String {
-    // Four ticks with a centre gap, so it reads as the full crosshair at reduced size.
-    path("M6 2V3.8M6 8.2V10M2 6H3.8M8.2 6H10", "none", "#000")
+    // Four ticks with a centre gap, so it reads as the full crosshair at reduced size. The centre
+    // is marked for pixel snapping after the shared fit.
+    format!("<g data-pixel-snap=\"6, 6\">{}</g>", path("M6 2V3.8M6 8.2V10M2 6H3.8M8.2 6H10", "none", "#000"))
 }
 
 fn crosshair_full() -> String {
-    path("M12 2V10.5M12 13.5V22M2 12H10.5M13.5 12H22", "none", "#000")
+    format!("<g data-pixel-snap=\"12, 12\">{}</g>", path("M12 2V10.5M12 13.5V22M2 12H10.5M13.5 12H22", "none", "#000"))
 }
 
 fn shear_h() -> String {
@@ -1439,15 +1473,15 @@ fn shear_h() -> String {
 
 /// The RotateToward pointer: a quarter-circle arc with 90° arrowheads at its endpoints, its
 /// midpoint on the hotspot at (12, 12) and bent around the corner toward the box, matching the
-/// original painted turn pointer. Each arrowhead is centred on its endpoint tangent, tilted 3°
-/// outward to balance the whitespace between the two arms and the curving path. It is turned in
-/// 45° steps for the eight corners.
+/// original painted turn pointer. Each arrowhead is centred on its endpoint tangent, tilted 2°
+/// outward to balance the whitespace between the two arms and the curving path while keeping
+/// the axis-aligned octants crisp at cursor size. It is turned in 45° steps for the eight corners.
 fn rotate_toward_glyph() -> String {
     format!(
         "{}{}{}",
         path("M5.52 14.55A9.5 9.5 0 0 1 18.48 14.55", "none", "#000"),
-        path("M5.75 12.01L5.52 14.55L8.06 14.77", "none", "#000"),
-        path("M15.94 14.77L18.48 14.55L18.25 12.01", "none", "#000")
+        path("M5.70 12.01L5.52 14.55L8.06 14.73", "none", "#000"),
+        path("M15.94 14.73L18.48 14.55L18.30 12.01", "none", "#000")
     )
 }
 
@@ -2226,6 +2260,18 @@ mod tests {
         let (one, two) = (drawn(&normal), drawn(&retina));
         assert!(one > 100, "the normal raster draws the rectangle: {one} opaque pixels");
         assert!(two >= one * 3 && two <= one * 5, "the retina raster covers four times the area: {one} vs {two}");
+    }
+
+    #[test]
+    fn crosshair_centres_snap_to_pixel_centres_after_fit() {
+        for (art, center) in [(crosshair_pointer(), 6.0f32), (crosshair_full(), 12.0f32)] {
+            let (snapped, shift) = snap_pixel_centers(&art, 0.9157, 0.8966, 0.5406);
+            assert!(!snapped.contains("data-pixel-snap"), "{snapped}");
+            let [dx, dy] = shift.unwrap_or([0.0, 0.0]);
+            let x = (center + dx) * 0.9157 + 0.8966;
+            let y = (center + dy) * 0.9157 + 0.5406;
+            assert!((x - ((x - 0.5).round() + 0.5)).abs() < 0.001 && (y - ((y - 0.5).round() + 0.5)).abs() < 0.001, "{x} {y}");
+        }
     }
 
     #[test]
