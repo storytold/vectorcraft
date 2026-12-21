@@ -5884,7 +5884,8 @@ fn insert_aki_comes_back() {
 }
 
 /// Character Rotation comes back on each run, either way, and a run without it stays upright, with
-/// nothing reported. A whole turn, which reads back as 0, is reported.
+/// nothing reported. A whole turn, or one eight decimals round to it, reads back as 0 and is
+/// reported.
 #[test]
 fn character_rotation_comes_back() {
     // GUARDS: the text document left Character Rotation (key 10) out, so rotated type came back
@@ -5913,12 +5914,16 @@ fn character_rotation_comes_back() {
         found
     };
     assert_eq!(turns(&read_back(&doc)), turns(&doc));
-    // A whole turn reads back as upright: the value changes, so it is reported.
+    // A whole turn, or a turn that its eight decimals round to one, reads back as upright: the
+    // value changes, so it is reported.
     let id = doc.layers[0].children().unwrap()[0].id;
-    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-        t.runs[0].style.rotation = 360.0;
+    for turn in [360.0, 359.999_999_999, -359.999_999_999] {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.rotation = turn;
+        }
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{turn}");
+        assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), 0.0), "{turn}");
     }
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
 /// Superscript and Subscript come back on each run at the document's proportions, with Small Caps

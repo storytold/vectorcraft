@@ -462,10 +462,19 @@ fn held_aki(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, MAX_AKI) }
 }
 
-/// Character Rotation `v` as the reader reads key 10 back: a whole turn less towards 0 (360° is
-/// upright), 0 for a value that is not a number.
+/// Character Rotation `v` as the reader reads key 10 back: written to eight decimals, a value
+/// that reaches a whole turn there comes back a whole turn less towards 0 (360° is upright);
+/// below that, the rounding is within the tolerance of the other lengths. 0 for a value that
+/// can't be written (not a number, infinite or too large).
 fn held_turn(v: f64) -> f64 {
-    if v.is_finite() { v % 360.0 } else { 0.0 }
+    let written = (v * 1e8).round() / 1e8;
+    if !written.is_finite() {
+        0.0
+    } else if written.abs() >= 360.0 {
+        written % 360.0
+    } else {
+        v
+    }
 }
 
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
