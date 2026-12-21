@@ -206,7 +206,8 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
+const JOURNALED_FILE_QUERIES: &[&str] =
+    &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures", "document.exportFontCollection"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.
