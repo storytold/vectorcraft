@@ -1110,7 +1110,8 @@ impl Session {
         if let Some(face) = face
             && let Some(NodeKind::Text(t)) = st.doc.node(id).map(|n| &n.kind)
         {
-            let mut style = vectorcraft_text::edit::insertion_style(&t.runs, range.0, range.1);
+            // A range given end first styles the same characters, so it gives the same style.
+            let mut style = vectorcraft_text::edit::insertion_style(&t.runs, range.0.min(range.1), range.0.max(range.1));
             face(&mut style);
             (set.font, set.style) = (Some(style.font_family), Some(style.font_style));
         }
