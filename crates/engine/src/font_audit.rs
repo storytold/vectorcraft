@@ -6,8 +6,8 @@
 use crate::cmd::bad;
 use crate::font_design::Letters;
 use crate::font_export::{
-    Features, GLYPH_ADVANCE_RANGE, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin, glyph_artboards,
-    outline_path, outline_sources, rounded_advance,
+    Features, GLYPH_ADVANCE_RANGE, GlyphIdentity, KEY, OutlineSource, artboard_to_font, audit_outlines, default_baseline, default_margin,
+    glyph_artboards, named_glyph_artboards, outline_path, outline_sources, resolved_fill, rounded_advance,
 };
 use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape};
 use serde_json::{Value, json};
@@ -45,10 +45,22 @@ pub struct OutlineIssue {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NamedOutlineIssue {
+    pub glyph: String,
+    pub index: usize,
+    pub message: String,
+    pub detail: String,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutlineAudit {
     pub issues: Vec<OutlineIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_issues: Vec<NamedOutlineIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variation_error: Option<String>,
     /// The weight master rules could not be read, so no master contours were compared.
     pub weight_error: Option<String>,
     /// A component recipe or anchor error that no mapped glyph can show. The recipes it affects are not compared.
@@ -116,28 +128,29 @@ fn weight_glyphs(mapped: &[(char, usize)], features: &Features, audit: Option<&O
         .collect())
 }
 
-struct Issues(BTreeSet<(char, &'static str, String)>);
+struct Issues<K = char>(BTreeSet<(K, &'static str, String)>);
 
-impl Issues {
-    fn add(&mut self, ch: char, message: &'static str) {
+impl<K: Copy + Ord + std::fmt::Display> Issues<K> {
+    fn add(&mut self, ch: K, message: &'static str) {
         self.0.insert((ch, message, String::new()));
     }
 
-    fn add_error(&mut self, ch: char, error: &str) {
+    fn add_error(&mut self, ch: K, error: &str) {
         let (message, detail) = error.split_once('\n').unwrap_or((error, ""));
         // Export errors name the glyph on their second line; the issue already carries it.
-        let detail = detail.strip_prefix(ch).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map_or(detail, str::trim_start);
+        let detail =
+            detail.strip_prefix(ch.to_string().as_str()).filter(|rest| rest.is_empty() || rest.starts_with(' ')).map_or(detail, str::trim_start);
         match known_message(message) {
             Some(message) => self.0.insert((ch, message, detail.into())),
             None => self.0.insert((ch, "The outline cannot be exported.", error.replace('\n', " "))),
         };
     }
 
-    fn blocks(&self, ch: char) -> bool {
+    fn blocks(&self, ch: K) -> bool {
         self.0.range((ch, "", String::new())..).take_while(|(issue, _, _)| *issue == ch).any(|(_, message, _)| !NON_BLOCKING.contains(message))
     }
 
-    fn has(&self, ch: char) -> bool {
+    fn has(&self, ch: K) -> bool {
         self.0.range((ch, "", String::new())..).next().is_some_and(|(issue, _, _)| *issue == ch)
     }
 }
@@ -206,14 +219,21 @@ pub fn outline_audit(
     }
     let doc = &*doc.without_edit_modes();
     let mapped = glyph_artboards(doc, sequence)?;
-    if mapped.is_empty() {
+    let named = named_glyph_artboards(doc)?;
+    if mapped.is_empty() && named.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
     let indices: BTreeMap<_, _> = mapped.iter().copied().collect();
-    let mut issues = Issues(BTreeSet::new());
+    let variation_error = features.check_variation_mappings(|ch| indices.contains_key(&ch), |name| named.contains_key(name)).err();
     let metric_glyphs: BTreeSet<char> = features.glyph_metrics.keys().copied().collect();
-    let (advances, boards) = measure_artboards(doc, &mapped, baseline, auto_space, &metric_glyphs, &mut issues);
-    let shapes = collect_shapes(doc, &boards, &mut issues);
+    let (advances, shapes, mut issues, named_issues) = if named.is_empty() {
+        let mut issues = Issues(BTreeSet::new());
+        let (advances, boards) = measure_artboards(doc, &mapped, baseline, auto_space, &metric_glyphs, &mut issues);
+        let shapes = collect_shapes(doc, &boards, &mut issues);
+        (advances, shapes, issues, Vec::new())
+    } else {
+        audit_named_artboards(doc, &mapped, &named, baseline, auto_space, margin, &metric_glyphs)
+    };
     // Component recipes build these glyphs, so their artboards may stay empty.
     let (composed, mut component_error) = match crate::font_components::targets(&features.components) {
         Ok(composed) => (composed, None),
@@ -232,7 +252,8 @@ pub fn outline_audit(
         }
     };
     let glyphs = advances.into_iter().map(|(ch, advance)| (ch, (BezPath::new(), advance))).collect();
-    let mut letters = Letters { baseline: baseline as i16, glyphs, plan: Default::default(), fitted_offsets: Default::default() };
+    let mut letters =
+        Letters { baseline: baseline as i16, glyphs, named_glyphs: Default::default(), plan: Default::default(), fitted_offsets: Default::default() };
     build_glyphs(&mut letters, shapes, &composed, auto_space, margin, features, &mut issues);
     // Export gives glyphs with custom metrics their advance before it builds components.
     let mut metric_error = None;
@@ -264,6 +285,7 @@ pub fn outline_audit(
     .then(|| Letters {
         baseline: letters.baseline,
         glyphs: letters.glyphs.clone(),
+        named_glyphs: Default::default(),
         plan: Default::default(),
         fitted_offsets: letters.fitted_offsets.clone(),
     });
@@ -340,20 +362,82 @@ pub fn outline_audit(
         .map(|(character, message, detail)| OutlineIssue { character, index: indices[&character], message: message.into(), detail })
         .collect();
     issues.sort_by(|a, b| (a.index, &a.message, &a.detail).cmp(&(b.index, &b.message, &b.detail)));
-    Ok(OutlineAudit { issues, weight_error, component_error })
+    Ok(OutlineAudit { issues, named_issues, variation_error, weight_error, component_error })
 }
 
-type Boards = Vec<(char, Rect, Affine)>;
-
-/// Reads each glyph artboard's advance and font transform, and reports artboards with an invalid size.
-fn measure_artboards(
+/// Audit named and nominal artwork with the same source traversal, then return the nominal data for
+/// the existing character-based OpenType feature checks.
+fn audit_named_artboards(
     doc: &Document,
     mapped: &[(char, usize)],
+    named: &BTreeMap<&str, usize>,
     baseline: u16,
     auto_space: bool,
+    margin: u16,
     metric_glyphs: &BTreeSet<char>,
-    issues: &mut Issues,
-) -> (BTreeMap<char, u16>, Boards) {
+) -> (BTreeMap<char, u16>, Shapes, Issues, Vec<NamedOutlineIssue>) {
+    let mut all: Vec<_> = mapped.iter().map(|&(character, index)| (GlyphIdentity::Nominal(character), index)).collect();
+    all.extend(named.iter().map(|(&name, &index)| (GlyphIdentity::Named(name), index)));
+    let metrics = metric_glyphs.iter().copied().map(GlyphIdentity::Nominal).collect();
+    let mut issues = Issues(BTreeSet::new());
+    let (advances, boards) = measure_artboards(doc, &all, baseline, auto_space, &metrics, &mut issues);
+    let mut shapes = collect_shapes(doc, &boards, &mut issues);
+    for &name in named.keys() {
+        let identity = GlyphIdentity::Named(name);
+        if issues.blocks(identity) {
+            continue;
+        }
+        let Some(paths) = shapes.remove(&identity) else {
+            issues.add(identity, NO_OUTLINE);
+            continue;
+        };
+        let result = resolved_fill(identity, &paths).and_then(|outline| {
+            if outline.is_empty() {
+                return Err(NO_OUTLINE.to_owned());
+            }
+            let outline = if auto_space { crate::font_spacing::spacing_from_visible(&outline, &outline, margin)?.0 } else { outline };
+            crate::font_design::outline(&outline).map(|_| ())
+        });
+        if let Err(error) = result {
+            if error == NO_OUTLINE {
+                issues.add(identity, NO_OUTLINE);
+            } else {
+                issues.add_error(identity, &error);
+            }
+        }
+    }
+    let nominal = |identity| match identity {
+        GlyphIdentity::Nominal(character) => Some(character),
+        GlyphIdentity::Named(_) => None,
+    };
+    let advances = advances.into_iter().filter_map(|(identity, advance)| nominal(identity).map(|character| (character, advance))).collect();
+    let shapes = shapes.into_iter().filter_map(|(identity, paths)| nominal(identity).map(|character| (character, paths))).collect();
+    let mut character_issues = Issues(BTreeSet::new());
+    let mut named_issues = Vec::new();
+    for (identity, message, detail) in issues.0 {
+        match identity {
+            GlyphIdentity::Nominal(character) => {
+                character_issues.0.insert((character, message, detail));
+            }
+            GlyphIdentity::Named(name) => {
+                named_issues.push(NamedOutlineIssue { glyph: name.to_owned(), index: named[name], message: message.to_owned(), detail })
+            }
+        }
+    }
+    named_issues.sort_by(|a, b| (a.index, &a.message, &a.detail).cmp(&(b.index, &b.message, &b.detail)));
+    (advances, shapes, character_issues, named_issues)
+}
+type Boards<K = char> = Vec<(K, Rect, Affine)>;
+
+/// Reads each glyph artboard's advance and font transform, and reports artboards with an invalid size.
+fn measure_artboards<K: Copy + Ord + std::fmt::Display>(
+    doc: &Document,
+    mapped: &[(K, usize)],
+    baseline: u16,
+    auto_space: bool,
+    metric_glyphs: &BTreeSet<K>,
+    issues: &mut Issues<K>,
+) -> (BTreeMap<K, u16>, Boards<K>) {
     let mut advances = BTreeMap::new();
     let mut boards = Vec::new();
     for &(ch, index) in mapped {
@@ -376,10 +460,10 @@ fn measure_artboards(
     (advances, boards)
 }
 
-type Shapes = BTreeMap<char, Vec<(PathData, FillRule)>>;
+type Shapes<K = char> = BTreeMap<K, Vec<(PathData, FillRule)>>;
 
 /// Assigns artwork to glyphs as export does and reports artwork export cannot use.
-fn collect_shapes(doc: &Document, boards: &Boards, issues: &mut Issues) -> Shapes {
+fn collect_shapes<K: Copy + Ord + std::fmt::Display>(doc: &Document, boards: &Boards<K>, issues: &mut Issues<K>) -> Shapes<K> {
     let mut shapes = Shapes::new();
     for source in outline_sources(doc, &doc.symbol_boxes(), |_| {}, |source, _| source) {
         if let Some((ch, shape)) = source_shape(doc, boards, &source, issues) {
@@ -390,7 +474,12 @@ fn collect_shapes(doc: &Document, boards: &Boards, issues: &mut Issues) -> Shape
 }
 
 /// The glyph a piece of artwork belongs to and its outline in font units, or `None` after reporting why export skips it.
-fn source_shape(doc: &Document, boards: &Boards, source: &OutlineSource<'_>, issues: &mut Issues) -> Option<(char, (PathData, FillRule))> {
+fn source_shape<K: Copy + Ord + std::fmt::Display>(
+    doc: &Document,
+    boards: &Boards<K>,
+    source: &OutlineSource<'_>,
+    issues: &mut Issues<K>,
+) -> Option<(K, (PathData, FillRule))> {
     let &OutlineSource { bounds, rule, node, clipped, filled } = source;
     let center = bounds.center();
     let Some(&(ch, board, matrix)) = boards.iter().find(|(_, r, _)| r.contains(center)) else {
@@ -563,6 +652,7 @@ fn failing_recipes(letters: &Letters, features: &Features, remaining: &[(char, S
             plan: Default::default(),
             baseline: letters.baseline,
             glyphs: letters.glyphs.clone(),
+            named_glyphs: Default::default(),
             fitted_offsets: letters.fitted_offsets.clone(),
         };
         crate::font_components::apply(&mut copy, text, &features.base_anchors, &features.mark_anchors, None, true, placement).err()
@@ -816,11 +906,11 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         Some(Value::Object(features)) => {
             if features.keys().any(|key| {
                 !TEXT_FEATURES.iter().any(|(name, _)| name == key)
-                    && !matches!(key.as_str(), "intermediateMasters" | "glyphMetrics" | "trueTypeBearings")
+                    && !matches!(key.as_str(), "intermediateMasters" | "glyphMetrics" | "trueTypeBearings" | "variationSequences")
             }) {
                 return Err(bad(
                     CMD,
-                    "The audit accepts only weightMasters, intermediateMasters, glyphMetrics, components, baseAnchors, markAnchors and trueTypeBearings as features.",
+                    "The audit accepts only weightMasters, intermediateMasters, glyphMetrics, components, baseAnchors, markAnchors, trueTypeBearings and variationSequences as features.",
                 ));
             }
             Some(features)
@@ -869,6 +959,10 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
         if let Some(value) = source.get("glyphMetrics") {
             features.glyph_metrics =
                 serde_json::from_value(value.clone()).map_err(|_| bad(CMD, "glyphMetrics must map characters to an advance and a left bearing."))?;
+        }
+        if let Some(value) = source.get("variationSequences") {
+            features.variation_sequences = serde_json::from_value(value.clone())
+                .map_err(|_| bad(CMD, "variationSequences must be a list of base, selector and optional glyph mappings."))?;
         }
         features.true_type_bearings = match source.get("trueTypeBearings") {
             None | Some(Value::Null) => None,
@@ -921,6 +1015,75 @@ mod tests {
 
     fn audit(doc: &Document, auto_space: bool, features: &Features) -> crate::Result<OutlineAudit> {
         outline_audit(doc, "", 800, auto_space, 50, features).map_err(|error| bad("audit", error))
+    }
+
+    #[test]
+    fn named_glyph_audit_reports_every_outline_and_invalid_variation_mapping() -> crate::Result<()> {
+        let mut open = BezPath::new();
+        open.move_to((2020., 100.));
+        open.line_to((2220., 100.));
+        open.line_to((2220., 300.));
+        let doc = glyph_doc(
+            &["A", "glyph:A.alt", "glyph:empty", "glyph:open"],
+            vec![
+                shapes::rectangle(Rect::new(100., 100., 300., 300.)),
+                shapes::rectangle(Rect::new(740., 100., 940., 300.)),
+                PathData::from_bezpath(&open),
+            ],
+        )?;
+        let features = Features {
+            variation_sequences: vec![crate::font_opentype::VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("missing".into()) }],
+            ..Default::default()
+        };
+        let result = audit(&doc, false, &features)?;
+        assert!(result.issues.is_empty());
+        assert_eq!(
+            result.named_issues.iter().map(|issue| (issue.glyph.as_str(), issue.index, issue.message.as_str())).collect::<Vec<_>>(),
+            vec![("empty", 2, NO_OUTLINE), ("open", 3, "Close all paths on this artboard.")]
+        );
+        assert!(result.variation_error.as_deref().is_some_and(|error| error.contains("missing")));
+        let valid = Features {
+            variation_sequences: vec![crate::font_opentype::VariationSequence { base: 'A', selector: '\u{FE00}', glyph: Some("A.alt".into()) }],
+            ..Default::default()
+        };
+        assert!(audit(&doc, true, &valid)?.variation_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn audit_command_checks_saved_and_explicit_variation_mappings() -> crate::Result<()> {
+        let doc = glyph_doc(
+            &["A", "glyph:A.alt"],
+            vec![shapes::rectangle(Rect::new(100., 100., 300., 300.)), shapes::rectangle(Rect::new(740., 100., 940., 300.))],
+        )?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let features = json!({"variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.alt"}]});
+        session.execute("document.setFontSettings", &json!({"family": "Variation Audit", "features": features}))?;
+        assert!(session.execute("document.auditFontOutlines", &json!({}))?["variationError"].is_null());
+        session.edit("Rename alternate", |doc, _| {
+            doc.artboards[1].name = "glyph:A.renamed".into();
+            Ok(())
+        })?;
+        let saved = session.execute("document.auditFontOutlines", &json!({}))?;
+        assert!(saved["variationError"].as_str().is_some_and(|error| error.contains("A.alt")));
+        let explicit = session.execute(
+            "document.auditFontOutlines",
+            &json!({"features": {
+                "variationSequences": [{"base": "A", "selector": "\u{FE01}", "glyph": "A.renamed"}]
+            }}),
+        )?;
+        assert!(explicit["variationError"].is_null());
+        let missing_base = session.execute(
+            "document.auditFontOutlines",
+            &json!({"features": {
+                "variationSequences": [{"base": "Z", "selector": "\u{FE00}"}]
+            }}),
+        )?;
+        assert!(missing_base["variationError"].is_string());
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": {}}))?["variationError"].is_null());
+        assert!(session.execute("document.auditFontOutlines", &json!({"features": {"variationSequences": "invalid"}})).is_err());
+        Ok(())
     }
 
     #[test]
