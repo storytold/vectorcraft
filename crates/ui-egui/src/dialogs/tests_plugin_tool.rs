@@ -22,7 +22,7 @@ fn app(id: &str, group: &str, params: Value) -> VectorcraftApp {
 fn install(app: &mut VectorcraftApp, id: &str, group: &str, params: Value) {
     let permissions = json!(["doc.write", "ui.tool"]);
     let manifest = json!({
-        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 6, "kind": "tool", "toolGroup": group, "permissions": permissions, "params": params,
+        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 7, "kind": "tool", "toolGroup": group, "permissions": permissions, "params": params,
     });
     app.session.allow_plugin_grants_from_requests();
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &[("down", "{}"), ("up", "{}")])).unwrap());

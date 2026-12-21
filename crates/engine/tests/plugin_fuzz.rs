@@ -647,7 +647,7 @@ proptest! {
         s.allow_plugin_grants_from_requests();
         let permissions = json!(["doc.read", "doc.write", "ui.tool"]);
         let manifest = json!({
-            "id": "fuzz.tool", "name": "Fuzz", "version": "1", "abi": 1, "api": 6, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+            "id": "fuzz.tool", "name": "Fuzz", "version": "1", "abi": 1, "api": 7, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
         });
         let paths: Vec<u64> = editable_paths(&s.doc().unwrap().doc, None).into_iter().map(|id| id.0).collect();
         let texts: Vec<String> = answers.iter().map(|(objects, more)| {

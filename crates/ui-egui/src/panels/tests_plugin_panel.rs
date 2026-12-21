@@ -850,3 +850,4 @@ fn a_plug_in_panel_shows_only_for_a_panel_plug_in_outside_presentation_mode() {
 }
 
 mod events;
+mod tests_rich;

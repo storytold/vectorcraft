@@ -397,11 +397,26 @@ the panel, with the app's own controls:
 | `button` | a button: a `click` event | `id`, `label`, `enabled`? (default true) |
 | `file` | a button that opens a file dialog: a `file` event | `id`, `label`, `extensions`? (lower-case, without the dot; default: any file), `enabled`? |
 | `string` | a text field | `id`, `label`?, `value`?, `multiline`? |
-| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change) | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`? |
+| `number`, `int` | a number field (`int`: whole numbers within `min` and `max`; with none between them, it sends no change), or a native slider beside it with `widget: "slider"` | `id`, `label`?, `value`?, `min`?, `max`?, `step`?, `unit`?, `widget`? |
 | `bool` | a checkbox | `id`, `label`, `value`? |
 | `choice` | a dropdown | `id`, `label`?, `options` (strings), `value`? |
 | `row` | its `items` side by side | `items` |
 | `group` | its `items` under a heading that folds | `label`, `items`, `open`? (default true) |
+
+Numeric panel sliders were added at API level 6. A panel that requires them declares `"api": 6`, so older hosts
+refuse it rather than silently showing a number field alone. They use the shared native slider and number field,
+with the same name and unit. Typing keeps up to 12 decimal places independently of the slider's step; integers stay
+whole. A held slider does not run the plug-in's action: its committed value sends one `change` event through the
+existing panel transaction path. A change of the document, the selection or the active artboard discards a held
+value. Number-only rows keep their previous behavior.
+
+An explicitly requested slider needs finite `min` and `max` with a finite positive span, an `id` of 1–64 printable
+UTF-8 bytes and, if supplied, a text `label` of at most 256 printable characters (empty uses the id). An integer
+slider's bounds stay within −2^53 to 2^53 and must contain at least two whole numbers; its step is rounded to at
+least one. A supplied `step` must be finite and positive, and the span divided by it must be finite. The host validates the slider descriptions among the same
+500 items and 6 nesting levels it takes, folded groups included, before accepting the answer's commands or state.
+Malformed slider output fails the event and leaves the previous valid view in place. This adds no permissions or
+command authority. The host-drawn layout follows [1425sd's design proposal in #8278](https://github.com/storytold/vectorcraft/pull/8278).
 
 A control without a `label` is named by its `id`. A field takes the `value` the answer gives it, else keeps the one it
 had. The `id` that a `click`, `change` or `file` event names is 1 to 64 bytes of UTF-8: a control with a longer one is
@@ -417,12 +432,12 @@ host's own commands from its `commandAllowlist`, rather than to commands the plu
 
 ### Tools
 
-A tool plug-in (`"kind": "tool"`, `"api": 6`) is a tool in the toolbar, and its answers can draw and change paths. It
+A tool plug-in (`"kind": "tool"`, `"api": 7`) is a tool in the toolbar, and its answers can draw and change paths. It
 never runs a command, and it sees a press, a drag, a release, an arrow key or a double click only while it is chosen.
 A tool is a WebAssembly module: a [JavaScript plug-in](#javascript-filters) can't be one.
 
 ```json
-{"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 6,
+{"id": "org.example.burst", "name": "Burst", "version": "1.0.0", "kind": "tool", "api": 7,
  "permissions": ["doc.write", "ui.tool"], "toolGroup": "rectangle", "icon": "sparkles", "cursor": "crosshair",
  "params": {"rays": {"type": "int", "label": "Rays", "min": 3, "max": 200, "default": 12}}}
 ```
@@ -651,7 +666,7 @@ capability model proposed for PhotoCraft plug-ins
 | `commands` | filter, panel | Run the commands its `commandAllowlist` lists on the document ([command calls](#command-calls), [panels](#panels)). Needs `api` 2. |
 | `events` | all but tool | Run on its own when the selection, a document or a layer changes, for the `events` it names ([events](#events-api-level-2)). Needs `api` 2. |
 | `ui.panel` | panel | Show a panel of its own in Window › Plug-ins ([panels](#panels)). |
-| `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 6. |
+| `ui.tool` | tool | Add a tool to the toolbar and follow clicks and drags on the canvas while it is chosen ([tools](#tools)). Needs `api` 7. |
 
 - A manifest without `permissions` gets the ones its kind implies, as plug-ins did before the key existed: a filter
   `doc.read`, `doc.write` and `state`; an effect `doc.read` and `effect.render`, and also `doc.write` and `state`
@@ -780,7 +795,8 @@ capability model proposed for PhotoCraft plug-ins
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
-  `5`, which adds a live effect's [overlay](#output); or `6`, which adds [tools](#tools). A higher one is refused.
+  `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; or `7`, which adds
+  [tools](#tools). A higher one is refused.
   `plugin.list` and `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in

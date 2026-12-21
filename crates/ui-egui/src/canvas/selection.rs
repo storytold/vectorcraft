@@ -271,7 +271,7 @@ fn edit_path(key: u64, path: &PathData, color: Color32) -> EditPath {
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
 }
 
-/// The points of a gradient mesh or an envelope's mesh, each an open subpath of one corner anchor.
+/// The points of a gradient mesh, an envelope's mesh or a top object's outline, each an open subpath of one corner anchor.
 fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> EditPath {
     let subpaths = points.map(|p| EditSubpath::new(vec![Knot::corner(p)], false)).collect();
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
@@ -322,6 +322,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             };
             if let Some(grid) = grid {
                 out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                return;
+            }
+            // A top object envelope's points are the anchors of its outline.
+            if let Some(path) = vectorcraft_doc::live::envelope_outline(c) {
+                out.paths.push(grid_path(c.id.0, path.anchors().map(|(.., a)| a.p), color));
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };

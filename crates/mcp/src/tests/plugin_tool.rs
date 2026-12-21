@@ -25,7 +25,7 @@ fn with_tool() -> Headless {
     h.session.allow_plugin_grants_from_requests();
     let permissions = ["doc.write", "ui.tool"];
     let manifest = json!({
-        "id": ID, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 6, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": ID, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 7, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
         "params": {"rays": {"type": "int", "min": 1, "max": 9, "default": 3}},
     });
     let drawn = json!({"objects": [{"path": {"subpaths": [{"closed": true, "anchors": [{"p": [10, 10]}, {"p": [40, 10]}, {"p": [10, 50]}]}]}}]});

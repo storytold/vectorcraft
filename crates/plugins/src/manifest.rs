@@ -2010,7 +2010,7 @@ mod tests {
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["progress"]}"#, "`progress` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["settings"]}"#, "`settings` needs plug-in API level 2"),
             (r#"{"id":"a","name":"x","kind":"filter","api":1,"permissions":["doc.read","cache"]}"#, "`cache` needs plug-in API level 2"),
-            (r#"{"id":"a","name":"x","kind":"filter","api":7}"#, "`api` is 7; this host implements plug-in API levels 1 to 6"),
+            (r#"{"id":"a","name":"x","kind":"filter","api":8}"#, "`api` is 8; this host implements plug-in API levels 1 to 7"),
             (r#"{"id":"a","name":"x","kind":"filter","api":0}"#, "`api` is 0"),
             (r#"{"id":"a","name":"x","kind":"filter","api":-1}"#, "manifest"),
         ] {
@@ -2019,13 +2019,13 @@ mod tests {
         }
     }
 
-    /// A tool at `api` 6 lists its permissions and names its toolbar group; its icon and pointer
+    /// A tool at `api` 7 lists its permissions and names its toolbar group; its icon and pointer
     /// come from the host's lists. Each error names the key it is about, the keys of other kinds
     /// are refused, and a manifest for an earlier level may still hold keys of those names.
     #[test]
     fn a_tool_names_its_group_icon_and_cursor() {
         let tool = |extra: Value| {
-            let mut m = json!({"id": "a", "name": "x", "kind": "tool", "api": 6, "permissions": ["ui.tool"], "toolGroup": "rectangle"});
+            let mut m = json!({"id": "a", "name": "x", "kind": "tool", "api": 7, "permissions": ["ui.tool"], "toolGroup": "rectangle"});
             for (k, v) in extra.as_object().unwrap() {
                 m[k] = v.clone();
             }
@@ -2049,7 +2049,7 @@ mod tests {
             (json!({"cursor": "none"}), "`cursor` names an unknown pointer `none`"),
             (json!({"permissions": null}), "a tool lists its `permissions`"),
             (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
-            (json!({"api": 5}), "a tool needs plug-in API level 6"),
+            (json!({"api": 6}), "a tool needs plug-in API level 7"),
             (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
             (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
             (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
@@ -2071,10 +2071,10 @@ mod tests {
                 m[key] = json!("rectangle");
                 Manifest::parse(m.to_string().as_bytes())
             };
-            let e = filter(6).unwrap_err().to_string();
+            let e = filter(7).unwrap_err().to_string();
             assert!(e.contains(&format!("only a tool (`kind` \"tool\") declares `{key}`")), "{e}");
-            let old = filter(5).unwrap();
-            assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 6");
+            let old = filter(6).unwrap();
+            assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 7");
         }
     }
 
