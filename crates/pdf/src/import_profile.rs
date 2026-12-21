@@ -25,7 +25,15 @@ const MAX_STREAMS: usize = 64;
 pub const MIXED_CMYK_PROFILES: &str = "CMYK colours in the file use different ICC profiles: they show through the working CMYK space";
 /// Warning when the file's one CMYK profile can't be used.
 fn unusable(e: &cms::CmsError) -> String {
-    format!("the CMYK ICC profile the file's colours use can't be used ({e}): they show through the working CMYK space")
+    format!("{UNUSABLE} ({e}): they show through the working CMYK space")
+}
+/// How the warning that the file's one CMYK profile can't be used starts.
+const UNUSABLE: &str = "the CMYK ICC profile the file's colours use can't be used";
+
+/// Whether `w` is a warning on the CMYK profile of the file's `ICCBased` spaces (they differ, or
+/// the one can't be used), which holds for a document read from the file another way too.
+pub fn is_cmyk_profile_note(w: &str) -> bool {
+    w == MIXED_CMYK_PROFILES || w.starts_with(UNUSABLE)
 }
 
 /// What the file's `ICCBased` CMYK spaces hold.

@@ -989,11 +989,14 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
-                            Some((mut doc, warnings)) => {
-                                // The CMYK profile the PDF part's colours carry is the editing data's too.
+                            Some((mut doc, mut warnings)) => {
+                                // The CMYK profile the PDF part's colours carry is the editing data's too,
+                                // and so are the notes on why it couldn't be taken.
                                 if doc.color_profiles.cmyk.is_none() {
                                     doc.color_profiles.cmyk.clone_from(&r.document.color_profiles.cmyk);
                                     doc.profile_owners.clone_from(&r.document.profile_owners);
+                                    let notes = r.warnings.iter().filter(|w| vectorcraft_pdf::is_cmyk_profile_note(w) && !warnings.contains(w));
+                                    warnings.extend(notes.cloned().collect::<Vec<_>>());
                                 }
                                 (doc, warnings, true)
                             }
