@@ -1387,6 +1387,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }

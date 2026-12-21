@@ -216,6 +216,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn content_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::icons::ToolIcons::of(&app.session.prefs).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     if let Some(st) = app.session.active() {
         let selection = &st.selection;
@@ -302,7 +303,9 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
+    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke"]));
     let rtl = app.ui_direction().is_rtl();
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
@@ -313,7 +316,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl));
+            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl, tools));
         }
         unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
@@ -509,6 +512,17 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
             *on = crate::menus::enabled(app, a.command);
         }
     }
+    let priority: &[&str] = match quick_actions::kind(app) {
+        Some("type") => &["ui.findAndReplace", "type.createOutlines", "ui.retype"],
+        Some("image") => {
+            &["ui.cropImage", "object.maskImage", crate::addons::image::REMOVE_BACKGROUND, "ui.retype", crate::panels::concept_vector::OPEN]
+        }
+        Some("path") => &["object.expandShape", "object.path.offsetPath", "object.path.simplify", "ui.recolorDialog"],
+        Some("group") => &["object.isolate", "object.ungroup", "ui.recolorDialog"],
+        Some("multiple") => &["object.group", "object.clippingMask.make", quick_actions::UNITE, "livePaint.merge"],
+        _ => &[],
+    };
+    actions.sort_by_key(|(action, _)| priority.iter().position(|command| *command == action.command).unwrap_or(priority.len()));
     actions
 }
 
