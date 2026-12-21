@@ -11964,7 +11964,8 @@ edit, which can move its other points when a segment becomes horizontal or verti
 the same canvas offset. `path.join` takes no `drawn`: it always joins the ends where the canvas shows the paths. It
 joins the ends that `ends` names, or the direct-selected ends when there is neither `ends` nor `ids`, and otherwise the
 nearest pair. `path.average` and `path.averageJoin` take no `drawn` either: they average the places where the canvas
-shows the anchors. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
+shows the anchors. As with `object.align`, when the edit changes the direction of the spine at a key, the key turns
+with the spine and its averaged points end up off the line. `path.removeAnchor`, `path.removeAnchors`, `addon.pen.removePoint`,
 `path.deleteAnchors`, deleting selected anchors with `edit.clear`, `path.convertAnchors`, `path.editSegment`,
 `object.path.simplify` and `object.path.smooth` take no `drawn` either, and leave the rest of
 the path or of a top object envelope's outline where it is drawn. A path or compound path that is itself a key of a
