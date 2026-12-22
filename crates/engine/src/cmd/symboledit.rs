@@ -25,6 +25,10 @@ use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
 
+/// How many symbol editing returns are held at once, the current one included. Entering again after
+/// undoing the entry adds one, and no step limit counts them.
+pub(crate) const MAX_RETURNS: usize = 32;
+
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
@@ -144,7 +148,10 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     // can still enter through that step, and leaving it again without an edit gives its redo steps back.
     let saved = &st.history.symbol_edit_return;
     let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
-    let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
+    let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
+    if back.chain().nth(MAX_RETURNS).is_some() {
+        back.cut_after(MAX_RETURNS);
+    }
     let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let layer = s.edit(ENTER, |d, sel| {

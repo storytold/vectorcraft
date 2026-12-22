@@ -1078,35 +1078,22 @@ impl History {
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the
     /// step that entered symbol editing for the return now is gone. If the current return is for the
     /// same entry, restores its saved redo steps and `outer` chain, including any trimmed parked
-    /// redo, while keeping the current `before` states of matching links.
+    /// redo, and moves its `before` states to the ones that replaced them since.
     pub(crate) fn restore_symbol_edit_return(&mut self, mut saved: crate::cmd::symboledit::Return) {
         let now = &self.symbol_edit_return;
         // An entry's redo steps change only when the memory budget lets them go.
         let same = now.entry == saved.entry && (now.entry.is_some() || Arc::ptr_eq(&now.redo, &saved.redo));
         if same {
-            let before_changed = |(live, snapshot): (&crate::cmd::symboledit::Return, &crate::cmd::symboledit::Return)| {
-                live.before.as_ref().map(Arc::as_ptr) != snapshot.before.as_ref().map(Arc::as_ptr)
-            };
-            // Copy only the path through the last changed state, leaving the saved tail shared.
-            let last = now
+            // A saved link that was trimmed since follows the replaced state it shares with a live one.
+            let moved: Vec<(Arc<Document>, Arc<Document>)> = now
                 .chain()
                 .zip(saved.chain())
-                .enumerate()
-                .skip(1)
-                .take_while(|(_, (live, snapshot))| live.entry == snapshot.entry)
-                .filter(|&(_, pair)| before_changed(pair))
-                .map(|(depth, _)| depth)
-                .last();
-            if let Some(last) = last {
-                let mut outer = &mut saved.outer;
-                for live in now.chain().skip(1).take(last) {
-                    let Some(snapshot) = outer.as_mut() else { break };
-                    let snapshot = Arc::make_mut(snapshot);
-                    if before_changed((live, snapshot)) {
-                        snapshot.before = live.before.clone();
-                    }
-                    outer = &mut snapshot.outer;
-                }
+                .take_while(|(live, snapshot)| live.entry == snapshot.entry)
+                .filter_map(|(live, snapshot)| Some((snapshot.before.clone()?, live.before.clone()?)))
+                .filter(|(was, to)| !Arc::ptr_eq(was, to))
+                .collect();
+            for (was, to) in &moved {
+                saved.rebind(Arc::as_ptr(was), to);
             }
             self.symbol_edit_return.redo = saved.redo;
             self.symbol_edit_return.outer = saved.outer;

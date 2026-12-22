@@ -366,6 +366,53 @@ fn canceling_a_group_that_undid_the_entry_restores_its_trimmed_redo() {
     assert_redo_goes_through_the_entry(&mut s, &rectangle);
 }
 
+/// A grid change replaces the state the entries started from while the group is open. The return
+/// the budget let go of comes back on the replacement, so leaving its entry still takes its step back.
+#[test]
+fn canceling_a_group_moves_a_trimmed_return_to_the_replaced_state() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    let spacing = s.prefs.gridline_every + 10.0;
+    run(&mut s, "prefs.set", json!({"values": {"gridlineEvery": spacing}}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+
+    let st = s.doc_mut().unwrap();
+    assert_eq!(st.history.symbol_edit_return.chain().count(), 3);
+    let budget = st.history.byte_budget;
+    st.history.byte_budget = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+    st.trim_history();
+    assert_eq!(st.history.symbol_edit_return.chain().count(), 2, "the oldest return is let go");
+    st.history.byte_budget = budget;
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+
+    // Leave the third, second and first entries, each without an edit.
+    run(&mut s, "symbol.exitEditing", json!({}));
+    for _ in 0..2 {
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Redo enters the mode");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let h = &s.doc().unwrap().history;
+        assert_eq!((h.undo.len(), h.redo.len()), (steps, 1));
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "the last redo step is the rectangle");
+}
+
+#[test]
+fn entering_again_and_again_holds_a_limited_number_of_returns() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    for _ in 0..crate::cmd::symboledit::MAX_RETURNS + 2 {
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc().unwrap().history.symbol_edit_return.chain().count(), crate::cmd::symboledit::MAX_RETURNS);
+}
+
 #[test]
 fn the_shared_history_budget_drops_parked_redo_before_live_steps() {
     let (mut s, first, _) = undone_entry_over_a_redo_step();
