@@ -913,21 +913,130 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
     }
 }
 
-/// A legacy version 7 `.ai` file writes the art of template layers, so its page of the art's bounds
-/// holds what the effects of the layers around them make of them.
+/// The page of the art's bounds, which a legacy version 7 `.ai` file is written from, is measured
+/// without the template sublayers of a layer with an appearance and still holds their art.
 #[test]
-fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
-    let doc = dressed_layer("distort.transform", Sublayer::Template).0;
-    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
-    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
-    assert_eq!(page.artboards[0].rect, held);
-    assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
+fn a_page_of_the_arts_bounds_measures_no_template_sublayers_and_holds_them() {
+    for look in LOOKS {
+        let page = |sublayer| {
+            let (doc, _, blue) = dressed_layer(look, sublayer);
+            let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+            (page.artboards[0].rect, page.node(blue).is_some())
+        };
+        let (template, holds) = page(Sublayer::Template);
+        assert!(holds, "{look}");
+        assert_eq!(template, page(Sublayer::EmptyTemplate).0, "{look}: a template sublayer is left out");
+        assert_ne!(template, page(Sublayer::Art).0, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// The paths of `doc` that a legacy version 7 `.ai` file of it holds, back to front: the sRGB color
+/// and the bounds of each, on the page of the document, and whether it is visible.
+fn legacy_paths(doc: &vectorcraft_doc::Document) -> Vec<([u8; 3], craft_geom::Rect, bool)> {
+    use vectorcraft_color::Paint;
+
+    let bytes = super::encode::encode(doc, "ai", &json!({"aiVersion": "7"})).unwrap();
+    let read = vectorcraft_eps::import(&bytes).unwrap().document;
+    let mut paths = vec![];
+    read.walk(|n| {
+        if let (NodeKind::Path { path, .. }, Some(Paint::Solid { color, .. })) = (&n.kind, n.appearance.fill().map(|f| &f.paint)) {
+            let [r, g, b, _] = color.to_rgba8(1.0);
+            paths.push(([r, g, b], path.bounds().unwrap(), read.is_visible(n.id)));
+        }
+    });
+    paths
+}
+
+/// A legacy version 7 `.ai` file holds the art of a template sublayer as the document holds it, and
+/// the own fill or effect of the layer around it is expanded as if the sublayer were empty.
+#[test]
+fn a_legacy_file_expands_a_layers_appearance_without_its_template_sublayers() {
+    let looks = [
+        ("fill", json!({})),
+        ("distort.transform", json!({"scaleH": 50, "scaleV": 50})),
+        ("distort.transform", json!({"moveH": 5, "copies": 1})),
+        ("pathfinder.add", json!({})),
+        ("stylize.feather", json!({"radius": 2})),
+    ];
+    let blue = craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0);
+    let is_blue = |(color, _, _): &([u8; 3], craft_geom::Rect, bool)| color[2] > 100 && color[2] > color[0] && color[2] > color[1];
+    for (look, params) in looks {
+        let file = |sublayer| {
+            let (mut doc, layer, _) = dressed_layer(look, sublayer);
+            if let Some(effect) = doc.node_mut(layer).unwrap().appearance.effects.first_mut() {
+                effect.params = params.clone();
+            }
+            legacy_paths(&doc)
+        };
+        let (template, rest): (Vec<_>, Vec<_>) = file(Sublayer::Template).into_iter().partition(is_blue);
+        let [(_, bounds, true)] = template.as_slice() else { panic!("{look} {params}: {template:?}") };
+        let moved = [bounds.x0 - blue.x0, bounds.y0 - blue.y0, bounds.x1 - blue.x1, bounds.y1 - blue.y1];
+        assert!(moved.iter().all(|d| d.abs() < 0.01), "{look} {params}: {bounds:?}");
+        assert_eq!(rest, file(Sublayer::EmptyTemplate), "{look} {params}: the rest of the layer");
+    }
+}
+
+/// A template sublayer of a clipping layer that an effect makes into an image stays clipped, and
+/// one in a hidden sublayer stays hidden.
+#[test]
+fn a_legacy_file_keeps_the_clip_and_visibility_of_template_sublayers() {
+    use vectorcraft_doc::{Appearance, Effect, LayerColor, Node};
+
+    let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+    let clip = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::default());
+    let art = doc.node_mut(layer).unwrap();
+    art.appearance = Default::default();
+    art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+    art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
+    art.set_clips(true);
+    let written = |doc: &vectorcraft_doc::Document| {
+        let mut d = doc.clone();
+        super::legacy_ai::expand_appearances(&mut d);
+        d
+    };
+    let shown = written(&doc);
+    let around = shown.ancestry(blue).unwrap();
+    assert!(!shown.node(layer).unwrap().clips(), "the layer holds the image");
+    assert!(around.iter().any(|id| shown.node(*id).unwrap().clips()), "the template is clipped");
+    assert!(shown.is_visible(blue));
+
+    let mut hidden = Node::layer(doc.alloc_id(), "Hidden", LayerColor::Preset(2));
+    hidden.visible = false;
+    let notes = doc.node_mut(layer).unwrap().children_mut().unwrap().pop().unwrap();
+    *hidden.children_mut().unwrap() = vec![notes];
+    doc.insert(Some(layer), usize::MAX, hidden).unwrap();
+    let out = written(&doc);
+    assert!(out.node(blue).is_some() && !out.is_visible(blue));
+}
+
+/// The art of a template sublayer goes above the image that an effect makes of the layer around it
+/// when only templates were above it, and below the image when other art was, also art above a
+/// container of the template.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
+    use vectorcraft_doc::{Effect, LayerColor, Node};
+
+    for above in [false, true] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
+        let art = doc.node_mut(layer).unwrap();
+        art.appearance = Default::default();
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        let children = art.children_mut().unwrap();
+        *inner.children_mut().unwrap() = vec![children.pop().unwrap()];
+        children.insert(if above { 0 } else { children.len() }, std::sync::Arc::new(inner));
+        super::legacy_ai::expand_appearances(&mut doc);
+        let members = doc.node(layer).unwrap().children().unwrap();
+        let notes = doc.ancestry(blue).unwrap()[1];
+        let at = members.iter().position(|c| c.id == notes).unwrap();
+        assert_eq!((members.len(), at), (2, usize::from(!above)), "art above: {above}");
+    }
 }
 
 /// Full Document in Export for Screens writes the same legacy `.ai` art as Export does for the art's
-/// bounds, template sublayers included.
+/// bounds.
 #[test]
-fn legacy_full_document_screens_export_holds_the_template_sublayers_it_draws() {
+fn legacy_full_document_screens_export_draws_the_art_that_export_does() {
     let mut s = session_of(&dressed_layer("distort.transform", Sublayer::Template).0);
     let direct = b64(&s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "useArtboards": false})).unwrap());
     let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
@@ -940,20 +1049,22 @@ fn legacy_full_document_screens_export_holds_the_template_sublayers_it_draws() {
     assert!(has_visible_path);
 }
 
-/// Full Document exports a document whose only art is in a template sublayer that a layer effect
-/// reads as a legacy `.ai` file, which draws it, and refuses it with a format that draws nothing.
+/// A document whose only art is in a template sublayer has no visible art to measure, whatever the
+/// layer around it paints: Full Document and an export of the art's bounds refuse it as a legacy
+/// `.ai` file, as they do in the other formats.
 #[test]
-fn legacy_full_document_screens_export_with_only_template_art() {
-    let (mut doc, layer, _) = dressed_layer("distort.transform", Sublayer::Template);
-    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
-    let mut s = session_of(&doc);
-    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
-    assert!(!b64(&screens["files"][0]).is_empty());
-    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "pdf"}]});
-    let screens = s.execute("document.exportForScreens", &mixed).unwrap();
-    assert_eq!(screens["files"].as_array().unwrap().len(), 2);
-    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "png"}]});
-    assert!(s.execute("document.exportForScreens", &mixed).is_err());
+fn legacy_exports_of_the_arts_bounds_refuse_only_template_art() {
+    for look in LOOKS {
+        let (mut doc, layer, _) = dressed_layer(look, Sublayer::Template);
+        doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+        let mut s = session_of(&doc);
+        for format in [json!({"format": "ai", "aiVersion": "7"}), json!({"format": "png"})] {
+            let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [format]}));
+            assert!(screens.unwrap_err().to_string().contains("no visible art"), "{look}: {format}");
+        }
+        let page = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "useArtboards": false}));
+        assert!(page.unwrap_err().to_string().contains("no visible art"), "{look}");
+    }
 }
 
 /// A document whose one object is an instance of a symbol with the art of [`dressed_layer`]. → the
@@ -971,6 +1082,46 @@ fn dressed_instance(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Documen
     let id = instance.id;
     doc.insert(Some(layer_id), 0, instance).unwrap();
     (doc, id, blue)
+}
+
+/// A legacy version 7 `.ai` file writes symbol art as the document holds it, template sublayers
+/// included. The art that an instance's own effect is expanded into, and an image flattened with the
+/// instance under it, are drawn without them.
+#[test]
+fn a_legacy_file_expands_and_flattens_symbol_art_without_its_template_sublayers() {
+    use vectorcraft_doc::{Effect, ImageBlob, ImageObject, Node};
+
+    let blue = craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0);
+    let plain = legacy_paths(&dressed_instance("fill", Sublayer::Template).0);
+    assert!(plain.iter().any(|(_, r, _)| (r.x0 - blue.x0).abs() < 0.01 && (r.y1 - blue.y1).abs() < 0.01), "{plain:?}");
+
+    let expanded = |sublayer| {
+        let (mut doc, id, _) = dressed_instance("fill", sublayer);
+        let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(effect);
+        legacy_paths(&doc)
+    };
+    assert_eq!(expanded(Sublayer::Template), expanded(Sublayer::EmptyTemplate));
+    assert_ne!(expanded(Sublayer::Art), expanded(Sublayer::EmptyTemplate));
+
+    let flattened = |sublayer| {
+        let (mut doc, _, _) = dressed_instance("fill", sublayer);
+        let png = vectorcraft_render::Rendered { width: 2, height: 2, pixels: [90, 90, 90, 255].repeat(4) }.to_png().unwrap();
+        doc.images.insert("gray".into(), ImageBlob::new("image/png", png));
+        let xf = craft_geom::Affine::scale_non_uniform(50.0, 40.0);
+        let image = ImageObject { key: "gray".into(), width: 2, height: 2, xf, link: None, placement: Default::default(), pixels: None };
+        let mut image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
+        image.opacity = 0.5;
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, image).unwrap();
+        let bytes = super::encode::encode(&doc, "ai", &json!({"aiVersion": "7"})).unwrap();
+        let read = vectorcraft_eps::import(&bytes).unwrap().document;
+        read.images.values().map(|blob| blob.bytes.to_vec()).collect::<Vec<_>>()
+    };
+    let empty = flattened(Sublayer::EmptyTemplate);
+    assert_eq!(empty.len(), 1);
+    assert_eq!(flattened(Sublayer::Template), empty);
+    assert_ne!(flattened(Sublayer::Art), empty);
 }
 
 /// Whether the art of the first symbol of `doc` holds the object `id`.
@@ -1027,7 +1178,7 @@ fn an_exported_full_document_keeps_template_sublayers_for_editing_only() {
     let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "vectorcraft"}]})).unwrap();
     let carried = vectorcraft_format::load(&b64(&screens["files"][0])).unwrap();
     assert!(carried.node(blue).is_some());
-    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
+    let held = vectorcraft_render::encode::art_bounds(&dressed_layer("distort.transform", Sublayer::Art).0).unwrap();
     let page = carried.artboards[0].rect;
     assert!(page.width() < held.width() && page.height() < held.height());
 }

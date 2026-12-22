@@ -495,14 +495,15 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// with one artboard, the bounds of its visible art, and `p` without the artboard choice. `None`
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
-/// other visible art is refused. A format that draws no template sublayers passes `doc` without them
-/// ([`Document::without_template_sublayers`]).
+/// other visible art is refused. A layer's own appearance is measured without its template sublayers
+/// ([`Document::without_template_sublayers`]), which the page holds as `doc` does.
 pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);
     }
     let doc = &*doc.without_edit_modes();
-    let bounds = bounds_without(doc, &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
+    let bounds =
+        bounds_without(&doc.without_template_sublayers(), &left_out).ok_or_else(|| bad(cmd, "nothing to export: the document has no visible art"))?;
     let mut q = super::export::without_artboards(p);
     if let Some(o) = q.as_object_mut() {
         o.remove("useArtboards");
@@ -622,7 +623,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         })
         .collect();
     if layers.is_none() && symbols.is_empty() {
-        return vectorcraft_render::encode::art_bounds_as_held(src);
+        return vectorcraft_render::encode::art_bounds(src);
     }
     let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
     if let Some(layers) = layers {
@@ -633,7 +634,7 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
             s.art = art;
         }
     }
-    vectorcraft_render::encode::art_bounds_as_held(&d)
+    vectorcraft_render::encode::art_bounds(&d)
 }
 
 /// Give symbol `to` of `d` the 9-slice guides and the natural size that symbol `from` has.

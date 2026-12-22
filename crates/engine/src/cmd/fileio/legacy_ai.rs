@@ -34,6 +34,7 @@
 //! lays out again, in the fonts it names; `outlineText` writes its outlines instead (as type that
 //! 8-bit text can't hold and type with rotated characters always are).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use craft_geom::{Anchor, FillRule, PathData, Point, Rect, SubPath};
@@ -205,16 +206,108 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 }
 
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
+/// A layer's or group's own fills, strokes and effects are expanded without the template sublayers
+/// in it ([`Document::without_template_sublayers`]). Those are then put back ([`put_back_templates`])
+/// and expanded by themselves.
 /// The budget counts objects left as they are.
-fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
+pub(super) fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
+    let emptied = match d.without_template_sublayers() {
+        Cow::Owned(emptied) => Some(emptied),
+        Cow::Borrowed(_) => None,
+    };
+    let held = emptied.map(|emptied| std::mem::replace(d, emptied));
+    // The template layers that were emptied: the others are the same nodes in both documents.
+    let mut templates = vec![];
+    if let Some(held) = &held {
+        held.walk(|n| {
+            if n.is_template() && d.node(n.id).is_some_and(|emptied| !std::ptr::eq(emptied, n)) {
+                templates.push(n.id);
+            }
+        });
+    }
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
     let mut out = vec![];
     let mut raster = super::super::effectcmd::RasterBudget::new();
     for id in layers {
         super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
     }
+    if let Some(held) = held {
+        put_back_templates(d, &held, &templates);
+        for id in templates {
+            super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
+        }
+        // The writer draws the art of symbols and pattern tiles as the document holds it.
+        for (symbol, was) in d.symbols.iter_mut().zip(held.symbols) {
+            symbol.art = was.art;
+        }
+        for (pattern, was) in d.patterns.iter_mut().zip(held.patterns) {
+            pattern.art = was.art;
+        }
+    }
     raster
+}
+
+/// Put the layers `templates` of `held`, listed in paint order, back into `d`: `held` with those
+/// layers emptied and its appearances expanded. Each takes the place of its emptied layer. One whose
+/// place is gone (the art around it became an image, or copies) goes into the innermost layer or
+/// group around it that is left, next to what the rest of the art there became: above it when no
+/// other art was above the template, else below it. It is then hidden and locked as the containers
+/// that are gone were, and clipped as those that no longer clip did.
+fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId]) {
+    let mut put: Vec<NodeId> = vec![];
+    for &id in templates {
+        let (Some(up), Some(template)) = (held.ancestry(id), held.node(id)) else { continue };
+        let Some((_, around)) = up.split_last() else { continue };
+        let mut art = template.clone();
+        if d.ancestry(id).as_ref() == Some(&up) {
+            if let Some(slot) = d.node_mut(id) {
+                *slot = art;
+            }
+            continue;
+        }
+        // The emptied layer is in a copy or a new group.
+        let _ = d.remove(id);
+        let left = |i: &usize| {
+            d.ancestry(around[*i]).is_some_and(|a| a == around[..=*i])
+                && d.node(around[*i]).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
+        };
+        let Some(at) = (0..around.len()).rev().find(left) else { continue };
+        let Some(into) = d.node(around[at]) else { continue };
+        let clips = into.clips();
+        let children = into.children().map_or(&[][..], Vec::as_slice);
+        let rest = up.get(at + 1).and_then(|c| children.iter().position(|m| m.id == *c));
+        // In each container whose members became one with the art around the template.
+        let on_top = around.iter().zip(up.iter().skip(1)).skip(at + usize::from(rest.is_some())).all(|(container, inside)| {
+            let members = held.node(*container).and_then(Node::children).into_iter().flatten();
+            members.skip_while(|c| c.id != *inside).skip(1).all(|c| c.is_template() || c.is_guide())
+        });
+        let mut index = match (rest, on_top) {
+            (Some(i), on_top) => i + usize::from(on_top),
+            (None, true) => Node::guide_run_start(children),
+            (None, false) => usize::from(clips),
+        };
+        while children.get(index).is_some_and(|c| put.contains(&c.id)) {
+            index += 1;
+        }
+        for (i, container) in around.iter().enumerate().skip(at).rev() {
+            let Some(n) = held.node(*container) else { continue };
+            if i > at {
+                art.visible &= n.visible && n.opacity > 0.0;
+                art.locked |= n.locked;
+            }
+            if n.clips()
+                && (i > at || !clips)
+                && let Some((outline, rule)) = n.children().and_then(|ch| ch.first()).and_then(|c| vectorcraft_render::effects::clip_outline(c))
+            {
+                let visible = art.visible;
+                art = super::super::rasterfx::clip_group(d, PathData::from_bezpath(&outline), rule, art);
+                art.visible = visible;
+            }
+        }
+        put.push(art.id);
+        let _ = d.insert(Some(around[at]), index, art);
+    }
 }
 
 /// Expand every layer's pattern fills that paint an image with see-through pixels, a colorize paint,
@@ -344,8 +437,8 @@ fn flattened(src: &Document, at: usize, id: NodeId) -> Result<Option<Flat>> {
     without.remove(id)?;
     let mut r = vectorcraft_render::Renderer::new();
     let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
-    let shown = r.render_region_with(&with, region, scale, &opts);
-    let under = r.render_region_with(&without, region, scale, &opts);
+    let shown = r.render_region_with(&with.without_template_sublayers(), region, scale, &opts);
+    let under = r.render_region_with(&without.without_template_sublayers(), region, scale, &opts);
     let (w, h) = (shown.width as usize, shown.height as usize);
     if w == 0 || h == 0 || shown.pixels.len() != w * h * 4 || under.pixels.len() != shown.pixels.len() {
         return Ok(None);
