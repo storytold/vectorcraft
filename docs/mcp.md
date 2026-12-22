@@ -12079,7 +12079,8 @@ setting.
 `useLab` does not change a spot color defined in RGB. PDF export of an RGB document gives its Separation space an RGB
 alternate, and a CMYK one in a gradient or image that mixes it with process inks or with a spot color not defined in
 RGB. A CMYK document, a PDF/X file and an export that converts colors to a CMYK destination always use a CMYK alternate,
-and so does a spot color named Cyan, Magenta, Yellow or Black, which prints on that process plate.
+and so does a spot color named Cyan, Magenta, Yellow or Black, which prints on that process plate. A gradient that PDF
+export writes as an image in process colors, such as a dithered fill, has no spot ink and no alternate space.
 
 ## Attributes, URLs and image maps
 

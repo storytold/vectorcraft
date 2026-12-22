@@ -17,10 +17,12 @@ use crate::*;
 const PURPLE: Color = Color::Rgb { r: 74.0 / 255.0, g: 0.0, b: 123.0 / 255.0 };
 const TEAL: Color = Color::Rgb { r: 0.0, g: 0.6, b: 0.4 };
 
-/// A document of `mode` with the spot swatches "Team Purple" and "Teal", both defined in RGB.
+/// A document of `mode` with the spot swatches "Team Purple" and "Deep Teal", both defined in RGB,
+/// and no default swatches, since art links to the first swatch of a name.
 fn doc(mode: ColorMode) -> Document {
     let mut d = Document::new_with_mode(200.0, 100.0, mode);
-    for (name, color) in [("Team Purple", PURPLE), ("Teal", TEAL)] {
+    d.swatches.clear();
+    for (name, color) in [("Team Purple", PURPLE), ("Deep Teal", TEAL)] {
         d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
     }
     d
@@ -122,7 +124,7 @@ fn an_rgb_spot_fill_has_the_color_of_the_same_plain_fill() {
 #[test]
 fn gradients_and_images_in_rgb_spot_inks_keep_their_colors() {
     let purple = || spot("Team Purple", PURPLE);
-    let teal = || spot("Teal", TEAL);
+    let teal = || spot("Deep Teal", TEAL);
     let mut tint = doc(ColorMode::Rgb);
     rect(&mut tint, gradient(purple(), Paint::solid(Color::WHITE)));
     let mut picture = doc(ColorMode::Rgb);
@@ -133,7 +135,7 @@ fn gradients_and_images_in_rgb_spot_inks_keep_their_colors() {
         for (what, d, space) in [
             ("a gradient of one ink", &tint, "[/Separation/Team#20Purple"),
             ("an image", &picture, "[/DeviceN[/Team#20Purple]"),
-            ("a gradient of two inks", &both, "[/DeviceN[/Team#20Purple/Teal]"),
+            ("a gradient of two inks", &both, "[/DeviceN[/Team#20Purple/Deep#20Teal]"),
         ] {
             let out = pdf(d, settings.clone());
             let written = text(&out);
@@ -145,7 +147,7 @@ fn gradients_and_images_in_rgb_spot_inks_keep_their_colors() {
         let written = text(&pdf(&picture, settings.clone()));
         let function = "/Range[0 1 0 1 0 1]/C0[1 1 1]/C1[0.2901961 0 0.48235294]/N 1";
         assert_eq!(written.matches(function).count(), 2, "{settings}: {written}");
-        let color = reopened(&pdf(&both, settings.clone()), "Teal");
+        let color = reopened(&pdf(&both, settings.clone()), "Deep Teal");
         assert!(near(color, TEAL), "{settings}: {color:?}");
     }
 }
