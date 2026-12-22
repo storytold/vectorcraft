@@ -943,6 +943,11 @@ impl Node {
         {
             Arc::make_mut(&mut m.art).transform_scaled(a, sc);
         }
+        if self.extras().graph.is_some() {
+            for c in self.children_mut().into_iter().flatten() {
+                crate::pattern::place_design_masks(Arc::make_mut(c), a, *sc);
+            }
+        }
         // The area where an Intertwine member is drawn over the others moves with it, and so do a
         // distorted image's corners.
         if let Some(e) = self.extras_if_any() {

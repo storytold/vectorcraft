@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect};
 
 use crate::image_quad::max_stretch;
-use crate::pattern::MIN_GRID_PITCH;
+use crate::pattern::{MIN_GRID_PITCH, MaskScope};
 use crate::symbol_nine_slice::transformed;
 use crate::{AppearanceItem, Document, MAX_SYMBOL_NODES, NineSliceMap, Node, NodeKind, RepeatKind, SYMBOL_HALF, Symbol};
 
@@ -1295,21 +1295,30 @@ pub(crate) fn geometric_measurement_cost(node: &Node, measure_copies: bool) -> u
 /// [`geometric_measurement_cost`] for a placed copy of `node`, which also transforms the art of
 /// its unlinked opacity masks ([`crate::pattern::place_art`]).
 pub(crate) fn copy_measurement_cost(node: &Node, measure_copies: bool) -> u64 {
-    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node))
+    geometric_measurement_cost(node, measure_copies).saturating_add(unlinked_mask_work(node, MaskScope::default()))
 }
 
-/// The geometry of the unlinked masks of `node` and its descendants, masks inside mask art included.
-fn unlinked_mask_work(node: &Node) -> u64 {
+/// The geometry of the masks of `node`, in `outer`, and its descendants that
+/// [`geometric_measurement_cost`] leaves out because they do not move with their objects, masks
+/// inside mask art included.
+fn unlinked_mask_work(node: &Node, outer: MaskScope) -> u64 {
+    let scope = outer.at(node);
     let mask = node.extras().mask.as_ref().map_or(0, |m| {
         // The mask's art moves as authored: its Repeats are not expanded.
-        let own = if m.linked { 0 } else { placement_work(&m.art, true, true, true) };
-        own.saturating_add(unlinked_mask_work(&m.art))
+        let own = if scope.moves(m) { 0 } else { placement_work(&m.art, true, true, true) };
+        own.saturating_add(unlinked_mask_work(&m.art, scope.mask_art()))
     });
-    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child)))
+    node.children().into_iter().flatten().fold(mask, |total, child| total.saturating_add(unlinked_mask_work(child, scope)))
 }
 
 // Sliced placements reserve their expanded node count, including masks, before placing art.
 fn placement_work(node: &Node, measure_copies: bool, count_nodes: bool, count_geometry: bool) -> u64 {
+    scoped_placement_work(node, MaskScope::default(), measure_copies, count_nodes, count_geometry)
+}
+
+/// [`placement_work`] for a `node` in `outer`.
+fn scoped_placement_work(node: &Node, outer: MaskScope, measure_copies: bool, count_nodes: bool, count_geometry: bool) -> u64 {
+    let scope = outer.at(node);
     let repeats = match &node.kind {
         NodeKind::Repeat(_) if measure_copies => 0,
         NodeKind::Repeat(repeat) => repeat.kind.count() as u64,
@@ -1319,16 +1328,20 @@ fn placement_work(node: &Node, measure_copies: bool, count_nodes: bool, count_ge
     // change a geometric query into an enclosing-rectangle estimate.
     let geometry = if count_geometry { geometry_work(node) } else { 0 };
     let own = u64::from(count_nodes && !node.is_ruler_guide()).saturating_add(repeats).saturating_add(geometry);
-    // When counting transformed geometry, an unlinked mask stays in place and shares its art.
-    let mask =
-        node.extras().mask.as_ref().filter(|m| !count_geometry || m.linked).map_or(0, |m| placement_work(&m.art, false, count_nodes, count_geometry));
+    // When counting transformed geometry, a mask that stays in place shares its art.
+    let mask = node
+        .extras()
+        .mask
+        .as_ref()
+        .filter(|m| !count_geometry || scope.moves(m))
+        .map_or(0, |m| scoped_placement_work(&m.art, scope.mask_art(), false, count_nodes, count_geometry));
     let child_measures_copies = measure_copies
         && matches!(
             node.kind,
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Intertwine { .. } | NodeKind::Repeat(_)
         );
     node.children().into_iter().flatten().fold(own.saturating_add(mask), |total, child| {
-        total.saturating_add(placement_work(child, child_measures_copies, count_nodes, count_geometry))
+        total.saturating_add(scoped_placement_work(child, scope, child_measures_copies, count_nodes, count_geometry))
     })
 }
 
