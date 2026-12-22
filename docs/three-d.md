@@ -689,7 +689,9 @@ Wireframe retains the editable effect and shows its edges.
 The desktop Materials panel can search the public [ambientCG catalog](https://ambientcg.com/) after you connect
 explicitly. It sends search terms and asset requests only to the material provider. The results offer a preview and
 available JPG/PNG texture archive resolutions within the import size limit. Search, preview and archive decoding
-run in the background. Cancel stops an outstanding request. While an archive is being read, Cancel takes effect before
+run in the background. Cancel discards the result of an outstanding request. The
+panel shows Cancelling… until the background work stops. A request that waits for the network stops when data arrives
+or when it times out, after at most two minutes. While an archive is being read, Cancel takes effect before
 the next texture. An archive is applied only to the drawing that started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
 before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
 when saved in the drawing or exported as a ZIP material package. No provider account is needed. Disconnect stops further requests.
