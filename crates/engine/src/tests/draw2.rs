@@ -610,6 +610,93 @@ fn pencil_samples_spanning_two_strokes_decide_again_after_the_press() {
     assert!(drawn(&batched) == drawn(&individual), "document, selection and new-art paints match");
 }
 
+/// Presses on the first of two selected rectangles with `tool` and optionally holds Cmd through the release.
+/// Feeds eight drags in one [`Session::pointer_samples`] call or one at a time, with the two opening drags optionally
+/// included. Returns the preview count, whether the open move counts as the selection tool's, the interaction label,
+/// and what [`drawn`] gives after the release.
+fn move_two_rects(tool: &str, cmd: bool, by_frame: bool, include_opening: bool) -> (usize, bool, Option<String>, Drawn) {
+    let mut s = session();
+    let v = view();
+    let a = rect(&mut s, 50.0, 50.0, 40.0, 40.0);
+    let b = rect(&mut s, 110.0, 50.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.select_tool(tool, v).unwrap();
+    let event = |kind, x, y| {
+        let mut ev = PointerEvent::new(kind, x, y);
+        ev.mods.cmd = cmd;
+        ev
+    };
+    s.pointer(&event(PointerKind::Down, 70.0, 70.0), v).unwrap();
+    let opening = [event(PointerKind::Drag, 80.0, 75.0), event(PointerKind::Drag, 90.0, 75.0)];
+    let mut drags = vec![];
+    if include_opening {
+        assert!(!s.tool_moves_selection(), "the move has yet to open");
+        drags.extend(opening);
+    } else {
+        for ev in &opening {
+            s.pointer(ev, v).unwrap();
+        }
+    }
+    drags.extend((1..=8).map(|i| event(PointerKind::Drag, 90.0 + 10.0 * f64::from(i), 75.0 + 7.0 * f64::from(i % 3))));
+    let before = crate::session::previews_run();
+    if by_frame {
+        let (fed, r) = s.pointer_samples(&drags, v);
+        r.unwrap();
+        assert_eq!(fed, drags.len(), "every drag fed");
+    } else {
+        for ev in &drags {
+            s.pointer(ev, v).unwrap();
+        }
+    }
+    let previews = crate::session::previews_run() - before;
+    let label = s.doc().unwrap().interaction.as_ref().map(|it| it.label.clone());
+    let moves = s.tool_moves_selection();
+    s.pointer(&event(PointerKind::Up, 170.0, 77.0), v).unwrap();
+    (previews, moves, label, drawn(&s))
+}
+
+/// The drags of one frame of the selection tool's move of two selected objects run one preview, the last drag's, and
+/// leave the document and selection as handing them over one at a time does. Cmd can lend the selection tool, and a
+/// batch that opens the move can also preview its opening drag. Direct Selection and Group Selection preview every drag.
+#[test]
+fn selection_tool_move_of_several_objects_runs_one_preview_per_frame() {
+    let (one_by_one, moves, label, separate) = move_two_rects("selection", false, false, false);
+    assert!(moves, "the selection tool's open move counts");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("selection", false, true, false);
+    assert_eq!(batched, 1, "the frame's drags run one preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (one_by_one, moves, label, separate) = move_two_rects("directSelection", false, false, false);
+    assert!(!moves, "a Direct Selection move is not the selection tool's");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each Direct Selection drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("directSelection", false, true, false);
+    assert_eq!(batched, one_by_one, "each Direct Selection drag runs its preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (one_by_one, moves, label, separate) = move_two_rects("groupSelection", false, false, false);
+    assert!(!moves, "a Group Selection move is not the selection tool's");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(one_by_one, 8, "each Group Selection drag handed over alone runs its preview");
+    let (batched, _, _, grouped) = move_two_rects("groupSelection", false, true, false);
+    assert_eq!(batched, one_by_one, "each Group Selection drag runs its preview");
+    assert!(grouped == separate, "document and selection match");
+
+    let (batched, moves, label, _) = move_two_rects("rectangle", true, true, false);
+    assert!(moves, "the selection tool's open move counts when lent by Cmd");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert_eq!(batched, 1, "the lent tool's batched drags run one preview");
+
+    let (_, _, _, separate) = move_two_rects("selection", false, false, true);
+    let (batched, moves, label, grouped) = move_two_rects("selection", false, true, true);
+    assert!(moves, "the batch opens the selection tool's move");
+    assert_eq!(label.as_deref(), Some("Move"));
+    assert!(batched <= 2, "the opening and last drags account for at most two previews, got {batched}");
+    assert!(grouped == separate, "document and selection match when the batch opens the move");
+}
+
 /// Connect two paths: with two open paths selected, a Pencil stroke from an end of one to an end
 /// of the other joins them into one path, the first one's, in one undo step. A path that is not
 /// selected is not joined.
@@ -1053,6 +1140,165 @@ fn blob_brush_size_follows_the_pen_pressure() {
     s.pointer(&ev(PointerKind::Up, 20), v).unwrap();
     let (drawn, _) = paths(&s).into_iter().find(|(_, p)| p.control_bounds().is_some_and(|b| b.y0 > 650.0)).unwrap();
     assert!(inside(&s, drawn, 290.0, 707.0) && !inside(&s, drawn, 110.0, 703.0), "the tool's stroke follows the pen");
+}
+
+/// The pressure-sized Blob Brush keeps the swept tip of a tight gesture regardless of stroke trimming.
+#[test]
+fn blob_brush_pressure_fill_ignores_stroke_trimming() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let points: Vec<_> = (0..=36)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::PI / 24.0;
+            let pressure = 1.0 - ((f64::from(i) - 18.0) / 18.0).abs();
+            json!([200.0 + 30.0 * angle.cos(), 200.0 + 30.0 * angle.sin(), pressure])
+        })
+        .collect();
+    let params = json!({"points": points, "size": 75, "sizeMode": "pressure", "sizeVariation": 70, "fidelity": 0.05, "merge": false});
+    let mut s = session();
+    let mut draw = |trim| {
+        let result = with_trim_inner_lobes(trim, || s.execute("path.blob", &params)).unwrap();
+        path(&s, NodeId(result["id"].as_u64().unwrap()))
+    };
+    let swept = draw(false);
+    let lobe = Point::new(214.0, 186.0);
+    assert!(craft_geom::hit::fill_contains(&swept.to_bezpath(), FillRule::NonZero, lobe), "the swept tip paints past the center of the turn");
+    assert_eq!(draw(true), swept);
+}
+
+/// Rapid pressure changes along a Blob Brush stroke keep the full swept disk at each sample
+/// (including around the sides where a perpendicular width offset would pinch or kink) and
+/// duplicate positions produced by rounding stay smooth without dropping the peak disk.
+#[test]
+fn blob_brush_pressure_transitions_contain_full_swept_disks() {
+    let mut s = session();
+    let samples = [(100.0, 200.0, 0.0), (125.0, 200.0, 1.0), (150.0, 200.0, 0.0), (180.0, 200.0, 0.0), (205.0, 200.0, 1.0), (230.0, 200.0, 0.2)];
+    let points: Vec<_> = samples.iter().map(|&(x, y, p)| json!([x, y, p])).collect();
+    let (size, variation) = (20.0, 18.0);
+    let id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "fidelity": 0.05, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let bp = path(&s, id).to_bezpath();
+    assert!(!bp.elements().is_empty());
+    // Every sample's disk must be contained inside the swept region.
+    for &(x, y, p) in &samples {
+        let r = vectorcraft_tools::draw2::pressure_size(size, variation, p) * 0.5;
+        let check_r = (r - 0.5).max(0.0);
+        for k in 0..16 {
+            let ang = f64::from(k) * std::f64::consts::TAU / 16.0;
+            let q = Point::new(x + check_r * ang.cos(), y + check_r * ang.sin());
+            assert!(
+                craft_geom::hit::fill_contains(&bp, FillRule::NonZero, q),
+                "sample ({x}, {y}) p={p} r={r} should contain ({:.2}, {:.2})",
+                q.x,
+                q.y
+            );
+        }
+    }
+    // Check that near-coincident samples whose normalized positions round to the same `1e-4`
+    // bucket keep the larger disk and do not collapse or produce empty output.
+    let close_points = json!([[100.0, 400.0, 0.1], [200.0, 400.0, 0.1], [200.001, 400.0, 1.0], [300.0, 400.0, 0.1],]);
+    let close_id = NodeId(
+        s.execute("path.blob", &json!({"points": close_points, "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let close_bp = path(&s, close_id).to_bezpath();
+    assert!(
+        craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(200.0, 418.0)),
+        "near-coincident peak pressure disk must remain inside the blob"
+    );
+    assert!(
+        !craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(150.0, 410.0)),
+        "low-pressure span before a step must not widen into the peak disk"
+    );
+    assert!(!craft_geom::hit::fill_contains(&close_bp, FillRule::NonZero, Point::new(100.0, 410.0)), "light-pressure end should stay thin");
+    // A tiny pressure-sized eraser drag whose endpoints merge into one sampled disk still erases.
+    rect(&mut s, 90.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[100.0, 100.0, 0.5], [100.0000005, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let still_filled = paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(100.0, 100.0)));
+    assert!(!still_filled, "tiny single-disk pressure eraser drag must still erase");
+    // Repeated identical pressure-sized eraser samples collapse to one point and still erase.
+    rect(&mut s, 290.0, 90.0, 20.0, 20.0);
+    s.execute(
+        "path.eraseRegion",
+        &json!({"points": [[300.0, 100.0, 0.5], [300.0, 100.0, 0.5]], "size": 20, "sizeMode": "pressure", "sizeVariation": 18}),
+    )
+    .unwrap();
+    let repeated_filled =
+        paths(&s).iter().any(|(_, pd)| craft_geom::hit::fill_contains(&pd.to_bezpath(), FillRule::NonZero, Point::new(300.0, 100.0)));
+    assert!(!repeated_filled, "repeated identical pressure eraser samples must still erase");
+    // Pressure crossing MIN_BRUSH_SIZE between profile knots places a station at the crossing.
+    let floor_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 300.0, 0.0], [200.0, 300.0, 1.0]], "size": 2, "sizeMode": "pressure", "sizeVariation": 8, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let floor_bp = path(&s, floor_id).to_bezpath();
+    assert!(craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 300.8)), "midpoint should contain radius 0.8");
+    assert!(!craft_geom::hit::fill_contains(&floor_bp, FillRule::NonZero, Point::new(150.0, 301.2)), "midpoint radius is 1.0, not ~2.5");
+    // Full disks emitted by containment obey SWEEP_TOL (fixed 4-cubic reaches ~1000.27 near 19.44°).
+    let big_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.9], [110.0, 100.0, 1.0]], "size": 1000, "sizeMode": "pressure", "sizeVariation": 1000, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let big_bp = path(&s, big_id).to_bezpath();
+    let ang = 19.44_f64.to_radians();
+    assert!(
+        !craft_geom::hit::fill_contains(&big_bp, FillRule::NonZero, Point::new(110.0 + 1000.1 * ang.cos(), 100.0 + 1000.1 * ang.sin())),
+        "large full disk must stay within SWEEP_TOL of radius 1000"
+    );
+    // Combined center displacement and radius excess exceeding SWEEP_TOL must keep the station.
+    let combined_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 100.0, 0.5], [150.0, 100.049, 0.549], [200.0, 100.0, 0.5]], "size": 10, "sizeMode": "pressure", "sizeVariation": 1, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    assert!(
+        craft_geom::hit::fill_contains(&path(&s, combined_id).to_bezpath(), FillRule::NonZero, Point::new(150.0, 105.09)),
+        "middle station with combined center+radius error 0.098 > 0.05 must be kept"
+    );
+    // A light-pressure valley between two heavy ends must not be simplified away.
+    let valley_id = NodeId(
+        s.execute(
+            "path.blob",
+            &json!({"points": [[100.0, 200.0, 1.0], [200.0, 200.0, 0.0], [300.0, 200.0, 1.0]], "size": size, "sizeMode": "pressure", "sizeVariation": variation, "merge": false}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    let valley_bp = path(&s, valley_id).to_bezpath();
+    assert!(!craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(165.0, 209.0)), "light-pressure valley must stay narrow");
+    assert!(craft_geom::hit::fill_contains(&valley_bp, FillRule::NonZero, Point::new(100.0, 218.0)), "heavy-pressure end must stay wide");
+    // Coordinates outside the input bound are rejected before pressure_region flattens the spine.
+    let before = paths(&s).len();
+    assert!(s.execute("path.blob", &json!({"points": [[1e10, 0.0], [1e10 + 10.0, 0.0]]})).is_err());
+    assert_eq!(paths(&s).len(), before);
 }
 
 /// Blob Brush Tool Options' Size set to Stylus Wheel: the brush is Size − Variation wide where an
@@ -1719,6 +1965,117 @@ fn scissors_with_alt_adds_an_anchor_point() {
     let p = path(&s, id);
     assert!(!p.is_closed());
     assert_eq!(p.anchor_count(), 7);
+}
+
+#[test]
+fn scissors_alt_shift_preference_defaults_off_and_splits_when_enabled() {
+    let mut s = session();
+    assert!(!s.prefs.scissors_cut_width_profile);
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Default off: Alt+Shift behaves like Alt (PenAdd cursor, inserts an anchor without splitting).
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::PenAdd);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    assert_eq!(paths(&s).len(), 1);
+    assert_eq!(path(&s, id).anchor_count(), 3);
+    s.execute("edit.undo", &json!({})).unwrap();
+    // Enabled: Alt+Shift shows Scissors and splits the width profile.
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
+    assert_eq!(s.cursor(Point::new(200.0, 100.0), alt_shift, v), vectorcraft_tools::Cursor::Scissors);
+    gesture(&mut s, &[(200.0, 100.0)], alt_shift);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    let left_prof = s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    let right_prof = s.doc().unwrap().doc.node(ps[1].0).unwrap().appearance.stroke().unwrap().profile.clone().unwrap();
+    let orig = vectorcraft_doc::WidthProfile { points: lens.to_vec() };
+    assert_eq!(left_prof.points.first(), Some(&(0.0, 0.0, 0.0)));
+    assert_eq!(left_prof.points.last(), Some(&(1.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.first(), Some(&(0.0, 1.0, 1.0)));
+    assert_eq!(right_prof.points.last(), Some(&(1.0, 0.0, 0.0)));
+    assert!((left_prof.at(0.5).0 - orig.at(0.25).0).abs() <= 0.005);
+    assert!((right_prof.at(0.5).0 - orig.at(0.75).0).abs() <= 0.005);
+    // Undo restores the single path and original profile.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.node(ps[0].0).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_alt_shift_rotates_closed_path_width_profile() {
+    let mut s = session();
+    s.execute("prefs.set", &json!({"key": "scissorsCutWidthProfile", "value": true})).unwrap();
+    // Square perimeter 400: anchors (100,100) [0.0], (200,100) [0.25], (200,200) [0.5], (100,200) [0.75].
+    let id = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let bulge = [(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": bulge.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.setStart", &json!({"id": id.0, "start": 0.25})).unwrap();
+    let v = view();
+    s.select_tool("scissors", v).unwrap();
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+    // Cut at anchor 2 (200, 200), path_t = 0.5 -> profile u = 0.25.
+    gesture(&mut s, &[(200.0, 200.0)], alt_shift);
+    let p = path(&s, id);
+    assert!(!p.is_closed());
+    let st = s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().unwrap().clone();
+    assert_eq!(st.profile_start, 0.0);
+    let orig = vectorcraft_doc::WidthProfile { points: bulge.to_vec() };
+    let w25 = orig.at(0.25);
+    let prof = st.profile.unwrap();
+    assert_eq!(prof.points.first(), Some(&(0.0, w25.0, w25.1)));
+    assert_eq!(prof.points.last(), Some(&(1.0, w25.0, w25.1)));
+    assert!((prof.at(0.125).0 - orig.at(0.375).0).abs() <= 0.005);
+    assert!((prof.at(0.25).0 - orig.at(0.5).0).abs() <= 0.005);
+    assert!((prof.at(0.75).0 - orig.at(0.0).0).abs() <= 0.005);
+}
+
+#[test]
+fn scissors_without_alt_shift_and_multi_subpath_keep_vsw_unchanged() {
+    let mut s = session();
+    let id = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [id.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    click(&mut s, "scissors", 200.0, 100.0);
+    let ps = paths(&s);
+    assert_eq!(ps.len(), 2);
+    for (nid, _) in ps {
+        assert_eq!(s.doc().unwrap().doc.node(nid).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+    }
+
+    // Multi-subpath path with Alt+Shift leaves shared VSW unchanged.
+    let multi = two_subpaths(&mut s);
+    s.execute("select.set", &json!({"ids": [multi.0]})).unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [multi.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("path.split", &json!({"id": multi.0, "subpath": 0, "anchor": 1, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(multi).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, lens);
+}
+
+#[test]
+fn scissors_cut_width_profile_preserves_global_edit_peer_profile() {
+    let mut s = session();
+    let a = line(&mut s, 100.0, 100.0, 300.0, 100.0);
+    let b = line(&mut s, 100.0, 200.0, 300.0, 200.0);
+    let lens = [(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)];
+    let taper = [(0.0, 0.0, 0.0), (1.0, 1.0, 1.0)];
+    s.execute("stroke.widthProfile.set", &json!({"ids": [a.0], "points": lens.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("stroke.widthProfile.set", &json!({"ids": [b.0], "points": taper.iter().map(|&(t, l, r)| json!([t, l, r])).collect::<Vec<_>>()}))
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    s.execute("path.split", &json!({"id": a.0, "segment": 0, "t": 0.5, "cutWidthProfile": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node(b).unwrap().appearance.stroke().unwrap().profile.as_ref().unwrap().points, taper);
 }
 
 #[test]
@@ -6251,6 +6608,48 @@ fn pen_with_cmd_borrows_direct_selection_and_goes_on_drawing() {
     assert_eq!(s.tool_id(), "rectangle");
 }
 
+#[test]
+fn borrowed_direct_selection_labels_a_pen_direction_handle_on_hover() {
+    let (none, cmd) = (Mods::default(), Mods { cmd: true, ..Mods::default() });
+    let mut s = session();
+    let v = view();
+    s.select_tool("pen", v).unwrap();
+    gesture(&mut s, &[(100.0, 300.0)], none);
+    gesture(&mut s, &[(200.0, 300.0), (250.0, 300.0)], none);
+    let v = ViewInfo { smart_guides: true, ..v };
+    s.prefs.anchor_path_labels = true;
+    s.prefs.keep_drawing_tool_during_selection_hold = true;
+    let move_at = PointerEvent::new(PointerKind::Move, 250.0, 300.0);
+    let label = |s: &mut Session| {
+        s.overlays(v).iter().any(|o| {
+            matches!(o,
+                vectorcraft_tools::Overlay::Label { p, text, .. } if *p == Point::new(250.0, 300.0) && text == "handle"
+            )
+        })
+    };
+    s.pointer(&move_at, v).unwrap();
+    assert!(!label(&mut s));
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert_eq!(s.tool_id(), "pen", "hover does not lend the press");
+    assert!(label(&mut s));
+    assert_eq!(s.switch_lent_selection_tool(&cmd, true), Some("pen"));
+    assert!(!label(&mut s), "switching to Selection clears the cached handle");
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert!(!label(&mut s));
+    assert_eq!(s.switch_lent_selection_tool(&cmd, true), Some("pen"));
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert!(label(&mut s), "switching back and hovering picks the handle again");
+    s.prefs.perspective_widget.show = !s.prefs.perspective_widget.show;
+    assert!(!label(&mut s), "the old label expires when the widget changes");
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    assert!(label(&mut s));
+    s.pointer(&move_at, v).unwrap();
+    assert!(!label(&mut s));
+    s.pointer(&move_at.with_mods(cmd), v).unwrap();
+    s.tool_hover_ended(v);
+    assert!(!label(&mut s));
+}
+
 /// #6123: anchors that Cmd (Ctrl) held with the Pen selects with the Direct Selection it lends are
 /// what Copy and Cut take, as with Direct Selection chosen; the last anchor the Pen leaves selected
 /// while drawing is not, Copy taking the whole path (#2122), nor after a Cmd gesture that picks
@@ -7012,6 +7411,42 @@ fn the_marks_follow_this_frames_pointer_with_cmd_held() {
     assert_eq!(s.hover_tool_at(None, &cmd, v), "directSelection", "off the canvas");
     assert_eq!(s.hover_tool_id(&cmd), "directSelection", "kept while the view moves");
     assert_eq!(s.hover_tool_at(None, &Mods::default(), v), "selection", "without Cmd");
+}
+
+/// A saved hover lend decision expires when stroke trimming removes its selected hit.
+#[test]
+fn a_hovers_lend_decision_expires_when_stroke_trimming_changes() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session();
+    let v = ViewInfo { show_bbox: false, ..view() };
+    rect(&mut s, 175.0, 125.0, 70.0, 55.0);
+    let k = 30.0 * 0.552_284_749_8;
+    let arc = s
+        .execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 230, "y": 150, "out": [230, 150.0 + k]},
+                {"x": 200, "y": 180, "in": [200.0 + k, 180], "out": [200.0 - k, 180]},
+                {"x": 170, "y": 150, "in": [170, 150.0 + k], "out": [170, 150.0 - k]},
+                {"x": 200, "y": 120, "in": [200.0 - k, 120]}
+            ]}),
+        )
+        .unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 150, "cap": "butt"})).unwrap();
+    arm_select_behind(&mut s, v);
+    s.execute("select.set", &json!({"ids": [arc["id"]]})).unwrap();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let lobe = Point::new(214.0, 136.0);
+    with_trim_inner_lobes(false, || {
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "selection");
+        assert_eq!(s.hover_tool_id(&cmd), "selection");
+    });
+    with_trim_inner_lobes(true, || {
+        assert_eq!(s.hover_tool_id(&cmd), "directSelection");
+        assert_eq!(s.hover_tool_at(Some(lobe), &cmd, v), "directSelection");
+    });
 }
 
 #[test]

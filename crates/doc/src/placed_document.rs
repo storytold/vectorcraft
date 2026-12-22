@@ -135,12 +135,27 @@ impl PlacedDocument {
 
     /// The placed artwork, using the reads retained by a prepared document when available.
     pub fn art_in(&self, n: &Node, doc: Option<&Document>) -> Vec<Node> {
+        self.art_in_budget(n, doc, None).into_iter().collect()
+    }
+
+    /// Reserve the read artwork before copying and transforming it for live expansion.
+    pub(crate) fn art_in_budget(&self, n: &Node, doc: Option<&Document>, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
         if crossed() {
-            return vec![self.crossed_art(n)];
+            return reserve.is_none_or(|charge| charge(2)).then(|| self.crossed_art(n));
         }
-        let prefix = prefix(&self.key);
         let (read, scoped_brushes) = self.art_read(doc);
-        read.and_then(|e| self.art_node(n, &e, &prefix, scoped_brushes.then_some(self.key.as_str()))).into_iter().collect()
+        let read = read?;
+        let xf = self.art_xf(read.frame)?;
+        if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
+            return None;
+        }
+        Some(self.art_node(n, &read, xf, &prefix(&self.key), scoped_brushes.then_some(self.key.as_str())))
+    }
+
+    /// This object as it is in the art that `outer` shows, which a prepared document keeps under a
+    /// key of its own ([`Self::art_read`]).
+    pub fn within(&self, outer: &PlacedDocument) -> PlacedDocument {
+        PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
     }
 
     /// The effective read and brush scope used by live expansion.
@@ -180,15 +195,15 @@ impl PlacedDocument {
     }
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`.
-    fn art_node(&self, n: &Node, e: &ReadDocument, prefix: &str, brush_owner: Option<&str>) -> Option<Node> {
-        let m = self.art_xf(e.frame)?;
+    /// `prefix`. Its unlinked opacity masks move with it: the canvas draws the file's art and masks
+    /// together, under the placement.
+    fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = (*e.art).clone();
         rename_resources(&mut g, prefix, brush_owner);
-        g.transform(m, true);
+        crate::pattern::place_art(&mut g, m, true);
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
-        Some(g)
+        g
     }
 
     /// An image object showing preview `bytes` (stored under this object's key) in this object's
@@ -902,8 +917,15 @@ fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
                 }
             }
         }
+        let remap_materials = |appearance: &mut crate::Appearance| {
+            appearance.map_material_texture_keys(|key| *key = format!("{prefix}{key}"));
+        };
+        remap_materials(&mut n.appearance);
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(paint) = t.type_path_paint.as_deref_mut() {
+                    remap_materials(paint);
+                }
                 for inline in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
                     inline.symbol.insert_str(0, prefix);
                 }
@@ -1343,6 +1365,109 @@ mod tests {
         assert_eq!(stored_source, &source);
         assert_eq!(stored_rebased, &drawn);
         assert_ne!(Affine::translate(origin) * drawn, source);
+    }
+
+    #[test]
+    fn live_expansion_reserves_placed_art_before_transforming_it() {
+        let placement = placed("budgeted-art");
+        let mut source = Document::new(100.0, 100.0);
+        // The image keeps the same pixel payload across cloning and resource renaming.
+        let pixels = Arc::new(crate::ImageBlob::new("image/png", Vec::new()));
+        let image = Node::new(
+            source.alloc_id(),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "budget-image".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: Some(pixels.clone()),
+            })),
+        );
+        let mut art = Node::group(source.alloc_id(), vec![Arc::new(image)]);
+        art.extras_mut().mask = Some(Box::new(crate::OpacityMask::new(Node::group(source.alloc_id(), vec![]), true)));
+        let art = Arc::new(art);
+        let read = Arc::new(ReadDocument {
+            key: placement.key.clone(),
+            preview: false,
+            bytes: Arc::new(vec![]),
+            frame: Rect::new(0.0, 0.0, 100.0, 100.0),
+            art: art.clone(),
+            doc: Arc::new(source),
+        });
+        let mut doc = Document::new(100.0, 100.0);
+        Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
+        let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placement.clone())));
+        let count = art.count_with_masks();
+        let refs = Arc::strong_count(&pixels);
+        let charge = |nodes| {
+            assert_eq!(Arc::strong_count(&pixels), refs);
+            assert!(nodes == 0 || nodes == count);
+            nodes == 0
+        };
+        let hooks = crate::live::Hooks { symbols: Some(&doc), reserve: Some(&charge), ..Default::default() };
+        assert!(crate::live::expand_live_hooks(&node, hooks).is_empty());
+        let left = std::cell::Cell::new(count);
+        let charge = |nodes| {
+            left.get().checked_sub(nodes).is_some_and(|remaining| {
+                left.set(remaining);
+                true
+            })
+        };
+        let hooks = crate::live::Hooks { reserve: Some(&charge), ..hooks };
+        assert_eq!(crate::live::expand_live_hooks(&node, hooks), placement.art_in(&node, Some(&doc)));
+        assert_eq!(left.get(), 0);
+    }
+
+    /// Every opacity mask in the file's art, linked or not and at any depth, takes the placement once,
+    /// its strokes and pattern tiles included.
+    #[test]
+    fn placed_art_moves_and_scales_unlinked_opacity_masks_with_it() {
+        let placement = placed("unlinked-masks");
+        let square = |id| {
+            let look = crate::Appearance::basic(crate::pattern::pattern_paint("Tile"), Paint::solid(vectorcraft_color::Color::WHITE), 1.0);
+            Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)), look)
+        };
+        for links in [[true, true], [true, false], [false, true], [false, false]] {
+            let mut art = square(3);
+            for (linked, id) in links.into_iter().zip([2, 1]) {
+                let mut masked = square(id);
+                let mut mask = crate::OpacityMask::new(art, true);
+                mask.linked = linked;
+                masked.extras_mut().mask = Some(Box::new(mask));
+                art = masked;
+            }
+            let source = Document::new(40.0, 20.0);
+            let read = Arc::new(ReadDocument {
+                key: placement.key.clone(),
+                preview: false,
+                bytes: Arc::new(vec![]),
+                frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+                art: Arc::new(Node::group(NodeId(0), vec![Arc::new(art)])),
+                doc: Arc::new(source),
+            });
+            let mut doc = Document::new(100.0, 100.0);
+            Arc::make_mut(&mut doc.placed_reads.files).insert(placement.key.clone(), Some(read));
+            let node = Node::new(doc.alloc_id(), NodeKind::PlacedDocument(Box::new(placement.clone())));
+            let shown = placement.art_in(&node, Some(&doc));
+            let mut n = shown[0].children().unwrap()[0].as_ref();
+            let mut masks = 0;
+            loop {
+                assert_eq!(n.geometric_bounds(), Some(Rect::new(20.0, 20.0, 40.0, 40.0)), "{links:?}, mask {masks}");
+                assert_eq!(n.appearance.stroke().unwrap().width, 2.0, "{links:?}, mask {masks}: the stroke scales with the placement");
+                let Some(Paint::Pattern { xf, .. }) =
+                    n.appearance.items.iter().map(AppearanceItem::paint).find(|p| matches!(p, Paint::Pattern { .. }))
+                else {
+                    panic!("the pattern fill")
+                };
+                assert_eq!(*xf, Affine::translate((10.0, 10.0)) * Affine::scale(2.0), "{links:?}, mask {masks}: tiles move once");
+                let Some(mask) = n.extras().mask.as_ref() else { break };
+                n = &mask.art;
+                masks += 1;
+            }
+            assert_eq!(masks, 2);
+        }
     }
 
     /// Nested open checks skip both new and cached art, and restore ordinary reads afterward.

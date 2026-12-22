@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Pick, Stretches};
 
-use super::super::super::draw2::replace_with_pieces;
+use super::super::super::draw2::{pieces_in_place, replace_with_pieces};
 use super::super::super::pathops::Beside;
 use super::super::super::{CommandSpec, bad, cmd, finite_numbers, has_doc, number_or, switch_or};
 use super::{anchor_in_pieces, key_on};
@@ -27,7 +27,7 @@ const TOLERANCE: f64 = 3.0;
 const MAX_TOLERANCE: f64 = 100.0;
 /// Most points of `points`.
 const MAX_POINTS: usize = 100_000;
-/// The farthest coordinate the command takes.
+/// The farthest coordinate the command takes on a standard canvas.
 const MAX_COORD: f64 = 1e7;
 
 pub(super) fn specs() -> Vec<CommandSpec> {
@@ -45,7 +45,9 @@ pub(super) fn specs() -> Vec<CommandSpec> {
 fn pick(p: &Value) -> Result<Pick> {
     const C: &str = "addon.pathtools.trim";
     let given = |key: &str| p.get(key).filter(|v| !v.is_null());
-    let within = |v: &[f64]| v.iter().all(|x| x.abs() <= MAX_COORD);
+    // An infinite canvas takes coordinates up to its own, larger limit.
+    let limit = crate::coord_limit().max(MAX_COORD);
+    let within = |v: &[f64]| v.iter().all(|x| x.abs() <= limit);
     match (given("at"), given("rect"), given("points")) {
         (Some(at), None, None) => {
             let [x, y] = finite_numbers(at).filter(|v| within(v)).ok_or_else(|| bad(C, "`at` must be a point [x, y]"))?;
@@ -56,7 +58,10 @@ fn pick(p: &Value) -> Result<Pick> {
             Ok(Pick::At(Point::new(x, y), tolerance))
         }
         (None, Some(rect), None) => {
-            let [x, y, w, h] = finite_numbers(rect).filter(|v| within(v)).ok_or_else(|| bad(C, "`rect` must be [x, y, width, height]"))?;
+            // A rectangle across the whole canvas is twice as wide as the farthest coordinate.
+            let [x, y, w, h] = finite_numbers(rect)
+                .filter(|[x, y, w, h]| within(&[*x, *y, w / 2.0, h / 2.0]))
+                .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height]"))?;
             Ok(Pick::Rect(Rect::new(x, y, x + w, y + h).abs()))
         }
         (None, None, Some(points)) => {
@@ -110,6 +115,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         let mut gone: Vec<NodeId> = vec![];
         for plan::Trimmed { id, pieces, from, .. } in plan {
             let selected = selected_ids.contains(&id);
+            let pieces = pieces_in_place(d, id, pieces);
             // A key anchor the trim leaves stays on its anchor.
             let spot = key_on(sel, id).and_then(|r| anchor_in_pieces(d.node(id)?.path_data()?, r, &pieces, &from));
             sel.select_path_whole(id);

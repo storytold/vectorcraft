@@ -1,0 +1,266 @@
+use craft_geom::{Affine, Point, Rect};
+use vectorcraft_doc::repeater_template::template_name;
+
+use super::*;
+
+fn spec(session: &Session, id: NodeId) -> &vectorcraft_doc::RepeatSpec {
+    let document = &session.doc().unwrap().doc;
+    let NodeKind::Repeat(spec) = &document.node(id).unwrap().kind else { panic!("a Repeater") };
+    spec
+}
+
+fn name(session: &mut Session, id: NodeId, name: &str) {
+    session
+        .edit("Name template fixture", |doc, _| {
+            doc.node_mut(id).unwrap().name = Some(name.into());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn shape_repeater_offsets_its_guide_once_per_ring() {
+    let mut s = session();
+    let (_, source) = shapes(&mut s);
+    let center = s.doc().unwrap().doc.node(source).unwrap().geometric_bounds().unwrap().center();
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "geometry": "shapes", "clipped": false,
+                "pathOptions": {"fixedCount": 8},
+                "shapeOptions": {"guide": "circle", "radius": 12, "ringSpacing": 10, "rings": 2}
+            }),
+        )
+        .unwrap(),
+    );
+    let radii = |s: &Session| -> Vec<f64> {
+        spec(s, id).transforms(Some(&s.doc().unwrap().doc)).iter().map(|m| (*m * center).distance(Point::new(50.0, 50.0))).collect()
+    };
+    let before = radii(&s);
+    assert_eq!(before.len(), 16);
+    assert!(before[..8].iter().all(|r| (*r - 12.0).abs() < 0.1), "{before:?}");
+    assert!(before[8..].iter().all(|r| (*r - 22.0).abs() < 0.25), "{before:?}");
+    s.execute("object.repeater.options", &json!({"shapeOptions": {"rings": 3}})).unwrap();
+    assert_eq!(radii(&s).len(), 24);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(radii(&s), before);
+}
+
+#[test]
+fn template_repeater_uses_one_matching_source_per_area_and_survives_reopen() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let small = rect(&mut s, 105.0, 0.0, 5.0, 10.0);
+    name(&mut s, small, "Tall");
+    let square = rect(&mut s, 120.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[square]);
+    let symbol = id_of(&s.execute("symbol.new", &json!({"name": "Square Tile"})).unwrap());
+    s.edit("Edit the symbol's authored art", |doc, _| {
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).transform(Affine::translate((15.0, 18.0)) * Affine::scale_non_uniform(0.25, 1.5), false);
+        Ok(())
+    })
+    .unwrap();
+    let unused = rect(&mut s, 135.0, 0.0, 12.0, 8.0);
+    name(&mut s, unused, "Unused");
+    let left = rect(&mut s, 150.0, 0.0, 8.0, 20.0);
+    let right = rect(&mut s, 158.0, 0.0, 12.0, 20.0);
+    name(&mut s, left, "Tall");
+    name(&mut s, right, "Square Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [left.0, right.0]})).unwrap());
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({
+                "ids": [boundary.0, small.0, symbol.0, unused.0, template.0],
+                "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+            }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(info(&mut s)["templateAreas"], 2);
+    assert!(s.doc().unwrap().doc.node(template).is_some(), "the authored template remains editable");
+
+    let copies = |s: &Session| -> Vec<(String, Rect)> {
+        let document = &s.doc().unwrap().doc;
+        let symbols = document.symbol_boxes();
+        spec(s, id)
+            .expand(Some(document))
+            .iter()
+            .map(|copy| {
+                let children = copy.children().unwrap();
+                assert_eq!(children.len(), 1);
+                let source = &children[0];
+                (template_name(source).unwrap().to_owned(), source.geometric_bounds_with(&symbols).unwrap())
+            })
+            .collect()
+    };
+    let placed = copies(&s);
+    assert!(placed.iter().any(|(name, _)| name == "Tall") && placed.iter().any(|(name, _)| name == "Square Tile"), "{placed:?}");
+    assert!(placed.iter().all(|(name, bounds)| name != "Unused" && Rect::new(0.0, 0.0, 80.0, 40.0).contains(bounds.center())), "{placed:?}");
+
+    for (_, bounds) in placed.iter().filter(|(name, _)| name == "Square Tile") {
+        // The right area is four points to the right of the central 20-point tile's center.
+        let tile = (bounds.center() - Point::new(44.0, 20.0)) / 20.0;
+        assert!((tile.x - tile.x.round()).abs() < 1e-9, "{bounds:?}");
+        assert!((tile.y - tile.y.round()).abs() < 1e-9, "{bounds:?}");
+        assert!((bounds.height() - 20.0).abs() < 1e-9, "{bounds:?}");
+        assert!(bounds.width() < 4.0, "{bounds:?}");
+    }
+    let doc = &s.doc().unwrap().doc;
+    let visible = placed.iter().map(|(_, bounds)| *bounds).reduce(|a, b| a.union(b)).unwrap();
+    let bounds = doc.node(id).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+    assert!(bounds.inflate(1e-9, 1e-9).contains_rect(visible), "{bounds:?} should enclose {visible:?}");
+
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "template.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(copies(&opened), placed);
+    assert!(s.execute("object.repeater.options", &json!({"templateId": null})).is_err(), "a Template needs its areas");
+    assert_eq!(copies(&s), placed, "an incomplete update leaves the layout intact");
+}
+
+#[test]
+fn a_nested_repeater_cannot_lose_its_templates_only_source() {
+    let mut s = session();
+    let outer_boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let area = rect(&mut s, 150.0, 0.0, 20.0, 20.0);
+    name(&mut s, area, "Tile");
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let inner_boundary = rect(&mut s, 200.0, 0.0, 50.0, 50.0);
+    let art = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
+    let inner = id_of(&s.execute("object.repeater.make", &json!({"ids": [inner_boundary.0, art.0], "boundary": inner_boundary.0})).unwrap());
+    name(&mut s, inner, "Tile");
+    // A ring wider than the boundary places no copies.
+    let params = json!({
+        "ids": [inner.0], "geometry": "shapes", "clipped": false,
+        "shapeOptions": {"guide": "circle", "radius": 500, "ringSpacing": 10, "rings": 1}
+    });
+    s.execute("object.repeater.options", &params).unwrap();
+    assert!(spec(&s, inner).expand(Some(&s.doc().unwrap().doc)).is_empty(), "the layout is valid and places nothing by itself");
+    let packet = s.execute("object.repeater.geometry.copy", &json!({"id": inner.0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [outer_boundary.0, inner.0, template.0],
+            "boundary": outer_boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    let refused = [
+        s.execute("object.repeater.options", &params).is_err(),
+        s.execute("object.repeater.geometry.paste", &json!({"id": inner.0, "data": packet})).is_err(),
+    ];
+    assert_eq!(refused, [true; 2], "options, then paste");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    s.execute("object.repeater.options", &json!({"ids": [inner.0], "spaceX": 5})).unwrap();
+}
+
+#[test]
+fn template_areas_leave_out_compound_clipping_paths() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let source = rect(&mut s, 105.0, 0.0, 10.0, 10.0);
+    name(&mut s, source, "Tile");
+    let area = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    name(&mut s, area, "Tile");
+    let outer = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let inner = rect(&mut s, 220.0, 20.0, 20.0, 20.0);
+    let clip = id_of(&s.execute("object.compoundPath.make", &json!({"ids": [outer.0, inner.0]})).unwrap());
+    name(&mut s, clip, "Clip");
+    // The compound, on top, becomes the group's clipping path.
+    let template = id_of(&s.execute("object.clippingMask.make", &json!({"ids": [area.0, clip.0]})).unwrap());
+    let document = &s.doc().unwrap().doc;
+    let Some(NodeKind::Group { children, clip: true }) = document.node(template).map(|n| &n.kind) else { panic!("a clip group") };
+    assert!(children.iter().any(|child| matches!(child.kind, NodeKind::Compound { .. }) && child.is_clipping_path()));
+    s.execute(
+        "object.repeater.make",
+        &json!({
+            "ids": [boundary.0, source.0, template.0],
+            "boundary": boundary.0, "geometry": "template", "templateId": template.0, "clipped": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(info(&mut s)["templateAreas"], 1, "a compound clipping path is not an area, as a plain one is not");
+}
+
+#[test]
+fn template_uses_actual_symbol_area_dimensions_and_rejects_unplaceable_sources() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 80.0, 40.0);
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 105, "y1": 0, "x2": 120, "y2": 0})).unwrap());
+    name(&mut s, line, "Symbol Area");
+    let source = rect(&mut s, 125.0, 0.0, 10.0, 10.0);
+    name(&mut s, source, "Symbol Area");
+    let artwork = rect(&mut s, 150.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[artwork]);
+    let area = id_of(&s.execute("symbol.new", &json!({"name": "Symbol Area"})).unwrap());
+    s.edit("Resize the template symbol art", |doc, _| {
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).transform(Affine::scale_non_uniform(0.5, 2.0), false);
+        Ok(())
+    })
+    .unwrap();
+    let expected = {
+        let doc = &s.doc().unwrap().doc;
+        doc.node(area).unwrap().geometric_bounds_with(&doc.symbol_boxes()).unwrap().size()
+    };
+    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+    let mut params = json!({"geometry": "template", "boundary": boundary.0, "templateId": template.0});
+    params["ids"] = json!([boundary.0, line.0, template.0]);
+    let before = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &params).is_err());
+    assert_eq!(undo_steps(&s), before);
+    assert!(s.doc().unwrap().doc.node(line).is_some());
+
+    params["ids"] = json!([boundary.0, source.0, template.0]);
+    let id = id_of(&s.execute("object.repeater.make", &params).unwrap());
+    let RepeatKind::Repeater(grid) = &spec(&s, id).kind else { panic!("a Repeater") };
+    let areas = grid.template.as_ref().unwrap().areas();
+    assert_eq!(areas.len(), 1);
+    assert_eq!(areas[0].bounds.size(), expected);
+}
+
+#[test]
+fn recursion_merges_tiles_by_boundary_tone_before_optional_coloring() {
+    let mut s = session();
+    let (boundary, source) = shapes(&mut s);
+    let gradient = json!({
+        "kind": "linear", "start": [0, 50], "end": [100, 50],
+        "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]
+    });
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "gradient": gradient})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [boundary.0, source.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#ff00ff"})).unwrap();
+    let id = id_of(
+        &s.execute(
+            "object.repeater.make",
+            &json!({"geometry": "recursion", "recursionOptions": {"minSize": 6.25, "maxSize": 50, "tolerance": 0.03}}),
+        )
+        .unwrap(),
+    );
+    let RepeatKind::Repeater(grid) = &spec(&s, id).kind else { panic!("a Repeater") };
+    assert!(grid.backdrop.sample.is_some(), "geometry alone requests a sample");
+    let detailed = info(&mut s)["copies"].as_u64().unwrap();
+
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"tolerance": 1}})).unwrap();
+    let merged = info(&mut s)["copies"].as_u64().unwrap();
+    assert_eq!(merged, 4);
+    assert!(detailed > merged, "an intensity gradient gives smaller tiles");
+    let frame = render(&s);
+    let left = frame.pixel(25, 25);
+    assert!(left[0] > 220 && left[1] < 40 && left[2] > 220, "leave the source color: {left:?}");
+
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"sampleColors": true}})).unwrap();
+    let frame = render(&s);
+    let (dark, light) = (frame.pixel(25, 25), frame.pixel(75, 25));
+    assert!(dark[0] < 110 && light[0] > 170 && dark[3] > 200 && light[3] > 200, "{dark:?}, {light:?}");
+    assert_eq!(info(&mut s)["copies"], merged, "coloring leaves placements unchanged");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ffffff"})).unwrap();
+    s.execute("object.repeater.options", &json!({"recursionOptions": {"tolerance": 0.03}})).unwrap();
+    assert_eq!(info(&mut s)["copies"], merged, "a live boundary edit refreshes the intensity sample");
+}

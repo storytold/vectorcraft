@@ -257,6 +257,28 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
     }
 }
 
+/// In a translated interface Define Grid's Units menu shows the units in that language.
+#[test]
+fn define_grid_shows_its_units_in_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+    let millimeters = crate::i18n::tr(pt, "Millimeters");
+    assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+    crate::i18n::set_current(pt);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "units", json!("millimeters")).unwrap();
+    panel.frame();
+    panel.frame();
+    let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, (true, false), "{:?}", panel.values());
+}
+
 /// Leaving a Define Grid number field on text that is not a number cancels the typing, and the field goes back to the
 /// value it had before it.
 #[test]
@@ -282,6 +304,49 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
         panel.frame();
         assert_eq!(kind(&panel.app()).as_deref(), Some(super::perspective_grid::KIND), "leaving {name} keeps the dialog open");
         assert_eq!(fields(&panel), before, "leaving {name} on text that is not a number restores its value");
+    }
+}
+
+/// An assistive blank replacement commits in one pass. Required grid numbers must restore the
+/// value from before typing, just as they do when a keyboard edit is canceled.
+#[test]
+fn a_blank_define_grid_accessible_edit_restores_required_numbers() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.run("perspective.grid.preset", json!({"kind": 3})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "scale", json!([1, 3])).unwrap();
+    panel.frame();
+    let fields = |panel: &Panel| host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+    for name in ["Gridline every:", "Viewing Angle:", "Viewing Distance:", "Horizon Height:", "X:", "Y:"] {
+        let before = fields(&panel);
+        let displayed = panel.value_role(name, Role::SPIN_BUTTON).expect("the spinner reports a value");
+        panel.click_role(name, Role::SPIN_BUTTON);
+        let focused = panel.value_role(name, Role::SPIN_BUTTON).expect("the focused spinner reports a value");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("7");
+        assert_ne!(fields(&panel), before, "typing into {name} proposes a value");
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: panel.node_role(name, Role::SPIN_BUTTON),
+            data: Some(egui::accesskit::ActionData::Value("".into())),
+        };
+        panel.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        assert_eq!(fields(&panel), before, "a blank accessible replacement restores {name}");
+        // The shared text editor may publish the rejected draft in the input pass. The
+        // restored value must be painted by the next requested frame without another action.
+        if panel.value_role(name, Role::SPIN_BUTTON).as_deref() != Some(focused.as_str()) {
+            assert!(panel.next_frame_asked(), "restoring {name} requests its next frame");
+            panel.frame();
+        }
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(focused.as_str()), "the restored {name} is displayed");
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(fields(&panel), before, "leaving {name} after the blank replacement keeps the original value");
+        assert_eq!(panel.value_role(name, Role::SPIN_BUTTON).as_deref(), Some(displayed.as_str()), "leaving {name} displays its original value");
     }
 }
 
@@ -438,6 +503,51 @@ fn custom(parts: [&str; 2]) -> (String, Option<[String; 2]>) {
 /// [`shown_scale`] of a named scale.
 fn named(scale: &str) -> (String, Option<[String; 2]>) {
     (scale.into(), None)
+}
+
+/// Custom scale fields accept the small positive parts that a script can set.
+#[test]
+fn define_grid_preserves_and_edits_small_scale_parts() {
+    for (opening, typed, expected, shown) in [
+        (json!([0.0005, 1.0]), "0.0003", json!([0.0003, 1.0]), ["0.0005", "1"]),
+        (json!([5e-15, 5e-15]), "0.000000000000003", json!([3e-15, 5e-15]), ["0.000000000000005", "0.000000000000005"]),
+    ] {
+        let mut panel = scale_panel();
+        set(&mut panel.app(), "scale", opening.clone()).unwrap();
+        panel.frame();
+        assert_eq!(shown_scale(&panel), custom(shown));
+        assert_eq!(scale(&panel), opening);
+
+        type_scale(&mut panel, "Artboard:", typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(scale(&panel), expected);
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(kind(&panel.app()), None);
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+}
+
+#[test]
+fn define_grid_accepts_small_scale_from_ordinary_custom_ratio() {
+    for name in ["Artboard:", "Real World:"] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(scale(&panel), json!([1.0, 1.0]));
+        type_scale(&mut panel, name, "0.0003");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let expected = if name == "Artboard:" { json!([0.0003, 1.0]) } else { json!([1.0, 0.0003]) };
+        assert_eq!(scale(&panel), expected);
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+    }
 }
 
 /// Choosing Custom shows the Artboard and Real World fields on the scale there was, and typing a ratio the menu names
@@ -1251,9 +1361,16 @@ fn the_presets_manager_exports_to_a_file_named_after_the_preset() {
     app.run("perspective.presets.save", json!({"name": "Street"})).unwrap();
     app.run("ui.perspectivePresetsDialog", json!({"selected": "Street"})).unwrap();
     frame(&mut app);
-    for (preset, file) in [("Street", "Street.vcperspective"), ("[2P-High View]", "2P-High View.vcperspective")] {
+    for (preset, stem) in [("Street", "Street"), ("[2P-High View]", "2P-High View")] {
         perspective_presets::run(&mut app, Action::Export, preset).unwrap();
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some(file), "{preset}");
+        assert!(
+            picker.requests().last().and_then(|r| r.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+                name,
+                stem,
+                "vcperspective"
+            )),
+            "{preset}"
+        );
         picker.cancel();
         frame(&mut app);
     }
@@ -1388,11 +1505,18 @@ fn digit_keys_switch_planes_and_the_widget_follows_the_window() {
     assert_eq!(grid(&app).plane.id(), "right");
     key(&mut app, egui::Key::Num2);
     assert_eq!(grid(&app).plane.id(), "ground");
-    // The window the widget stays in: none before the canvas is laid out.
+    // The window the widget stays in, with the scroll bars' strips: none before the canvas is laid out.
+    let (bar_x, bar_y) = app.canvas.scroll_bar_strips;
+    assert!(bar_x > 0.0 && bar_y > 0.0, "the canvas pass measures the scroll bars: {bar_x} {bar_y}");
     app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
     let f = app.screen_frame().unwrap();
     assert_eq!(f.size, (800.0, 600.0));
+    assert_eq!(f.bars, (f64::from(bar_x), f64::from(bar_y)));
     let z = app.view().unwrap().zoom;
     assert!((f.right.x - 1.0 / z).abs() < 1e-9 && f.right.y.abs() < 1e-9);
     assert_eq!(app.view_info().screen, Some(f));
+    // Full Screen Mode shows no scroll bars: the window is the whole canvas.
+    app.ui.screen_mode = 2;
+    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.canvas.scroll_bar_strips, (0.0, 0.0));
 }

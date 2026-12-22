@@ -13,8 +13,11 @@ use serde_json::{Value, json};
 use vectorcraft_doc::OrientedBox;
 
 use super::{BLUE, polygon, rect_corners};
-use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag};
+use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag};
+use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
+use crate::guides::level::LevelSnap;
+use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::select::{handle_cursor, matrix_json, screen_handle, selection_box};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -92,6 +95,8 @@ pub struct FreeTransformTool {
     targets: Option<PointSnap>,
     /// The lines of the current snap.
     guides: Vec<Overlay>,
+    /// The levels a rotation snaps to (Level Guides While Rotating).
+    level: Option<LevelSnap>,
 }
 
 /// Shear for dragging side `h` of `r` by `d` (about the opposite side, or the centre with Alt).
@@ -235,7 +240,7 @@ impl FreeTransformTool {
                 if bx.angle != 0.0 {
                     params["angle"] = json!(bx.angle);
                 }
-                return Action::Preview("object.distort".into(), params);
+                return Action::Preview("object.distort".into(), transform_on_canvas(cx, params));
             }
             Op::Move => {
                 let v = move_delta(d.start, p, shift, cx.constrain_angle);
@@ -258,13 +263,16 @@ impl FreeTransformTool {
                 bx.conjugate(a)
             }
             Op::Rotate => {
-                let (a, deg) = rotate_for_drag(bx.center(), d.start, p, shift);
+                let level = self.level.as_ref();
+                let (a, deg) = rotate_for_drag_ticked(bx.center(), d.start, p, shift, TickSnap::rotation(cx), level.and_then(|l| l.at(cx)));
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
+                self.guides = rotation_ticks(cx, bx.center(), d.start, p);
+                self.guides.extend(level.map(|l| l.overlays(cx, bx.center(), deg)).unwrap_or_default());
                 a
             }
         };
         self.quad = Some(bx.corners().map(|c| xf * c));
-        Action::Preview("object.transform".into(), json!({ "matrix": matrix_json(xf), "copy": false }))
+        Action::Preview("object.transform".into(), transform_on_canvas(cx, json!({ "matrix": matrix_json(xf), "copy": false })))
     }
 }
 
@@ -285,6 +293,7 @@ impl Tool for FreeTransformTool {
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
                     self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx));
+                    self.level = if matches!(op, Op::Rotate) { LevelSnap::begin(cx, false) } else { None };
                     self.drag = Some(Drag { op, bx, start: p, began: false });
                 }
                 vec![]
@@ -320,7 +329,7 @@ impl Tool for FreeTransformTool {
                 self.quad = None;
                 self.measure = None;
                 self.guides.clear();
-                self.targets = None;
+                (self.targets, self.level) = (None, None);
                 if d.is_some_and(|d| d.began) { vec![Action::Commit] } else { vec![] }
             }
             _ => vec![],
@@ -333,7 +342,7 @@ impl Tool for FreeTransformTool {
             self.quad = None;
             self.measure = None;
             self.guides.clear();
-            self.targets = None;
+            (self.targets, self.level) = (None, None);
             return vec![Action::Cancel];
         }
         vec![]
@@ -439,6 +448,60 @@ mod tests {
         let a = t.pointer(&cx, &ev(PointerKind::Drag, 160.0, 170.0));
         assert_eq!(a[0], Action::Begin("Move".into()));
         assert!(matches!(&a[1], Action::Preview(_, v) if v["matrix"][4] == 10.0 && v["matrix"][5] == 20.0));
+    }
+
+    /// #12272: with Smart Guides › Angle Ticks While Rotating on, a Free Transform rotation shows the
+    /// angle ticks around the box's center and a turn near one takes its angle; off, it does neither.
+    #[test]
+    fn a_rotation_snaps_to_angle_ticks_with_the_preference_on() {
+        let (d, id) = doc_with_rect();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
+        for (ticks_on, want, ticks) in [(true, 30.0, 72), (false, 31.0, 0)] {
+            let cx = ToolContext { rotation_angle_ticks: ticks_on, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(a[0], Action::Begin("Rotate".into()));
+            let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{ticks_on}: {m:?}");
+            let shown =
+                t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
+            assert_eq!(shown, ticks, "{ticks_on}");
+        }
+    }
+
+    /// #13044: with Smart Guides › Level Guides While Rotating on, a Free Transform rotation that
+    /// comes near putting a side of the selected triangle level takes that turn and shows a line
+    /// through the side; off, it does neither. The levels end with the release.
+    #[test]
+    fn a_rotation_snaps_to_a_level_with_the_preference_on() {
+        let (d, id) = doc_with_tilted_triangle();
+        let mut s = Selection::default();
+        s.add(id);
+        let p = paint();
+        let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
+        let to = center + Vec2::from_angle(28f64.to_radians()) * (press - center).hypot();
+        let level = -(30f64.atan2(100.0).to_degrees());
+        for (on, want, lines) in [(true, level, 1), (false, -17.0, 0)] {
+            let cx = ToolContext { rotation_level_guides: on, ..cx(&d, &s, &p) };
+            let mut t = FreeTransformTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y));
+            assert_eq!(a[0], Action::Begin("Rotate".into()));
+            let Action::Preview(_, v) = &a[1] else { panic!("{a:?}") };
+            let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{on}: {m:?}");
+            let shown =
+                t.overlays(&cx).iter().filter(|o| matches!(o, Overlay::Line { color, dashed: false, .. } if *color == cx.smart_guide_color)).count();
+            assert_eq!(shown, lines, "{on}");
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y)), vec![Action::Commit]);
+            assert_eq!(t.level, None, "{on}");
+        }
     }
 
     /// #2054: with Snap to Grid on, a handle drag lands the side it moves on the nearest gridline

@@ -122,7 +122,7 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 /// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
 /// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
-    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+    configured_face_scripts(true, &vectorcraft_text::CRAFT_FONTS, served_faces())
 }
 
 /// Catalog membership uses the declared faces, so a failure before the first lookup cannot
@@ -223,7 +223,7 @@ fn drawable_now() -> impl Fn(Lang) -> bool {
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), &vectorcraft_text::CRAFT_FONTS, served_faces())))
 }
 
 fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
@@ -535,6 +535,7 @@ fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     catalog.message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "first" if crate::sysclip::PASTED_WITH_LOSSES.contains(&m.english) => Some(note_in(catalog, lang, value)),
         "_1" if matches!(
             m.english,
             "Saved to User Defined: {_1}"
@@ -576,6 +577,23 @@ fn message_in(catalog: &I18n, lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
+/// dropped. A label shows by its exact message row, else by its plain row. The name in
+/// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
+pub(crate) fn note(lang: Lang, s: &str) -> String {
+    note_in(i18n(), lang, s)
+}
+
+fn note_in(catalog: &I18n, lang: Lang, s: &str) -> String {
+    if let Some(before) = crate::sysclip::UNKNOWN_FEATURE.strip_suffix("{name}")
+        && let Some(name) = s.strip_prefix(before)
+    {
+        return catalog.message_keeping(lang, before, name, "");
+    }
+    let exact = catalog.message_exact(lang, s).or_else(|| catalog.get(lang, "", s).map(str::to_string));
+    exact.unwrap_or_else(|| message_in(catalog, lang, s))
 }
 
 /// File access errors from scripts put the app's reason before the literal path.
@@ -739,6 +757,12 @@ pub fn msg(s: &str) -> String {
 pub(crate) fn msg_list(warnings: &[String]) -> String {
     static LAST: LastMessage = Mutex::new(None);
     remembered_in(&LAST, warnings, |lang| warnings.iter().map(|warning| message(lang, warning)).collect::<Vec<_>>().join("; "))
+}
+
+/// Translate a print receipt and each warning it shows before joining them for display.
+pub(crate) fn msg_print_parts(parts: &[String]) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, parts, |lang| parts.iter().map(|part| message(lang, part)).collect::<Vec<_>>().join(" — "))
 }
 
 /// Translate an export status and its file-manager error with one status-bar cache entry.

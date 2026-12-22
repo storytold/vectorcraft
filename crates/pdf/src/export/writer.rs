@@ -174,7 +174,7 @@ impl Writer {
             if let Some(clip) = &clip {
                 s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
             }
-            if page_group || (cmyk_page_group && !Node::children_blend(&doc.layers, &mut |c| c.blends_through())) {
+            if page_group || (cmyk_page_group && !ex.blends_with_paper()) {
                 s.push_isolated();
             } else if cmyk_page_group {
                 let all = constant_mask(&mut s, r, 1.0);

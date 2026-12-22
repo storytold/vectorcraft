@@ -386,6 +386,62 @@ fn scatter_count_and_spacing() {
 }
 
 #[test]
+fn scatter_places_copy_holds_for_every_random_spacing() {
+    let doc = Document::new(1.0, 1.0);
+    let b = Brush {
+        name: "s".into(),
+        kind: BrushKind::Scatter(Scatter {
+            art: rect_art(10.0, 4.0),
+            spacing: (5000.0, 10000.0),
+            colorization: Colorization::None,
+            ..Default::default()
+        }),
+    };
+    let BrushKind::Scatter(sc) = &b.kind else { panic!("not a scatter brush") };
+    let width = scatter_art_width(sc).unwrap();
+    // The first copy sits between 25 and 50 art widths along the path, by the random spacing.
+    for length in (1..=60).map(|i| f64::from(i) * width) {
+        let places = scatter_places_copy(&b, width, &line(0.0, 0.0, length, 0.0), &stroke(1.0));
+        assert_eq!(places, length + 1e-9 >= 25.0 * width, "{length}");
+        // Each offset seeds different random values.
+        for y in 0..20 {
+            let y = f64::from(y);
+            let drawn = !stroke_pieces(&doc, &b, &line(0.0, y, length, y), &stroke(1.0)).is_empty();
+            assert!(places || !drawn, "{length} {y}");
+            assert!(drawn || length < 50.0 * width, "{length} {y}");
+        }
+    }
+    let blank = Scatter { art: Node::path(NodeId(0), craft_geom::PathData::new(vec![]), Appearance::default()), ..sc.clone() };
+    assert_eq!(scatter_art_width(&blank), None);
+}
+
+#[test]
+fn scatter_places_copy_uses_first_fixed_size_and_spacing() {
+    let doc = Document::new(1.0, 1.0);
+    let b = Brush {
+        name: "s".into(),
+        kind: BrushKind::Scatter(Scatter {
+            art: rect_art(10.0, 4.0),
+            size: (100.0, 50.0),
+            spacing: (10000.0, 100.0),
+            colorization: Colorization::None,
+            modes: Some([Variation::Fixed; 4]),
+            ..Default::default()
+        }),
+    };
+    let BrushKind::Scatter(sc) = &b.kind else { panic!("not a scatter brush") };
+    let width = scatter_art_width(sc).unwrap();
+    let stroke = stroke(1.0);
+    let first_copy = 50.0 * width;
+    let short = line(0.0, 0.0, first_copy - 1.0, 0.0);
+    let long = line(0.0, 0.0, first_copy, 0.0);
+    assert!(!scatter_places_copy(&b, width, &short, &stroke));
+    assert!(stroke_pieces(&doc, &b, &short, &stroke).is_empty());
+    assert!(scatter_places_copy(&b, width, &long, &stroke));
+    assert!(!stroke_pieces(&doc, &b, &long, &stroke).is_empty());
+}
+
+#[test]
 fn scatter_spaces_stroked_art_by_its_stroked_width() {
     let art = Node::path(
         NodeId(0),
@@ -3734,6 +3790,25 @@ fn rebased_brushes_preserve_random_seeds() {
         let large = remote.visual_bounds().unwrap().center();
         assert!(small.distance(large - origin) < 1e-7);
     }
+}
+
+/// Under a working RGB space other than sRGB, Hue Shift turns the hue a color shows and keeps the
+/// saturation and brightness it shows.
+#[test]
+fn hue_shift_turns_the_shown_hue_under_a_wide_working_space() {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let (art, key, to) = (Color::rgb(0.5, 0.3, 0.4), Color::rgb(0.6, 0.3, 0.2), Color::rgb(0.3, 0.6, 0.3));
+        let mut n = rect_art(10.0, 4.0);
+        n.appearance.set_fill(Paint::solid(art));
+        colorize(&mut n, Colorization::HueShift { key }, &Paint::solid(to));
+        let [h, s, v] = art.to_hsb();
+        let turned = (h + to.to_hsb()[0] - key.to_hsb()[0]).rem_euclid(360.0);
+        let want = vectorcraft_color::hsb_to_rgb([turned, s, v]);
+        let got = n.appearance.fill_paint().color().unwrap().to_rgb();
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{got:?}, not {want:?}");
+    });
 }
 
 #[test]

@@ -150,8 +150,10 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
 plutil -lint "$APP/Contents/Info.plist"
 printf 'APPL????' >"$APP/Contents/PkgInfo"
-# The licences of the craft-fonts fonts embedded in the binary (release builds).
+# The craft-fonts fonts' licenses go in Resources with the other documentation.
 copy_docs "$APP/Contents/Resources"
+# The fonts the programs in Contents/MacOS read from ../Resources/fonts.
+write_font_folder "$APP/Contents/Resources/fonts" "$APP/Contents/MacOS/VectorCraft" "$APP/Contents/MacOS/vectorcraft-cli"
 
 # Sign inside-out: nested code first, then the bundle itself (no --deep on the final signature).
 bash "$HERE/quicklook/stage.sh" "$APP" "$WORK/bin" "$VERSION"
@@ -231,6 +233,8 @@ CLI_DIR="$WORK/vectorcraft-cli-$VERSION-macos-$ARCH"
 mkdir -p "$CLI_DIR"
 cp "$WORK/bin/vectorcraft-cli" "$CLI_DIR/"
 copy_docs "$CLI_DIR"
+# The fonts the CLI reads from the `fonts` folder beside it.
+cp -R "$APP/Contents/Resources/fonts" "$CLI_DIR/fonts"
 sign --options runtime "$CLI_DIR/vectorcraft-cli"
 codesign --verify --strict --verbose=2 "$CLI_DIR/vectorcraft-cli"
 rm -f "$CLI_ZIP"

@@ -100,6 +100,9 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
             let mut places = vec![];
             for (i, &coarse) in (0..sp.segment_count()).zip(&mut lens) {
                 let k = pieces(coarse, spacing, MAX_ROUGHEN_POINTS);
+                if k <= 1 {
+                    continue;
+                }
                 let c = sp.segment(i);
                 let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
                 if len > 1e-9 && len.is_finite() {
@@ -153,6 +156,13 @@ pub fn transform_move(p: &Value) -> Option<(Vec2, usize)> {
     let o = TransformOptions::of(p);
     let plain = !flag(p, "random", false) && !o.patterns && (o.objects || !o.strokes);
     (plain && [a, b, c, d] == [1.0, 0.0, 0.0, 1.0]).then_some((Vec2::new(x, y), copies))
+}
+
+/// The displacement and copy count of a visible Transform that only translates its artwork.
+pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, usize)> {
+    (effect.visible && effect.id == "distort.transform")
+        .then(|| crate::merged_params(&effect.id, &effect.params))
+        .and_then(|params| transform_move(&params))
 }
 
 /// The offsets at which Transform effects with params `ps`, applied in order, place `path`, the

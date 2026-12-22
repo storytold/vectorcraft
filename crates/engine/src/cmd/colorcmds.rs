@@ -17,15 +17,16 @@ use vectorcraft_color::cms::Model;
 use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
-use vectorcraft_color::{BlendMode, Color, Paint, keep_model};
+use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model};
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
 use vectorcraft_doc::recolor::{ColorVisitor, Reach, map_links, recolor_node};
-use vectorcraft_doc::{Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, Document, ImageBlob, MAX_RASTER_ALLOC, Node, NodeId, NodeKind};
 use vectorcraft_render::effects;
 use vectorcraft_render::encode::png::{PngOptions, encode_indexed};
 use vectorcraft_render::encode::quantize::{Dither, Indexed, PaletteOptions, Reduction, quantize, quantize_to};
+use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
 use super::edit::selected_roots;
 use super::{
@@ -69,12 +70,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) → {changed, notChanged, warning?}",
             has_selection,
-            |s, p| {
-                recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| {
-                    let [r, g, b] = c.to_rgb();
-                    Color::rgb(r, g, b)
-                })
-            }
+            |s, p| { recolor(s, p, "edit.colors.toRGB", "Convert to RGB", &|c| c.in_model(Model::Rgb)) }
         ),
         cmd!(
             "edit.colors.toIndexed",
@@ -434,7 +430,8 @@ impl<'a> Recolor<'a> {
         let new = if let Some(remake) = self.remake {
             remake(blob)
         } else if self.gray_images {
-            blob.map_gray(|[r, g, b]| f(Color::rgb8(r, g, b)).to_rgba8(1.0)[0])
+            // The pass makes grays, so it takes each pixel as the gray of the display color it is.
+            blob.map_gray(|rgb| f(Color::from_display_rgb_in(rgb.map(|v| f32::from(v) / 255.0), Model::Gray)).to_rgba8(1.0)[0])
         } else {
             blob.map_colors(use_embedded_profile, f)
         };
@@ -887,7 +884,7 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
         if sat <= 0.0 || to == sat {
             return c;
         }
-        keep_model(c, Color::from_hsb(h, to, v))
+        Color::from_display_rgb_in(hsb_to_rgb([h, to, v]), c.model())
     })
 }
 
@@ -911,7 +908,10 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
             let (dr, dg, db) = (g("r"), g("g"), g("b"));
             Box::new(move |c| {
                 let [r, gg, b] = c.to_rgb();
-                Color::rgb(cl(r + dr), cl(gg + dg), cl(b + db))
+                let to = [cl(r + dr), cl(gg + dg), cl(b + db)];
+                // The kept model takes the display numbers themselves: the working RGB space may
+                // not hold them.
+                if convert { c.in_model(Model::Rgb).showing(to) } else { c.showing(to) }
             })
         }
         "cmyk" => {
@@ -956,11 +956,19 @@ enum BlendOrder {
     Vertical,
 }
 
-/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order).
+/// Leaf objects with a solid fill, and gradient meshes, among the selection (paint order), those in
+/// groups and layers and the key objects of blends included. A Live Paint group gives its faces and
+/// edges only, also in a compound shape, so its hidden source paths are left out.
 fn filled_leaves(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
     fn visit(n: &Node, out: &mut Vec<NodeId>) {
         match &n.kind {
-            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            NodeKind::Group { children, .. } if is_live_paint(n) => {
+                let parts: HashSet<NodeId> = faces(n).into_iter().chain(edges(n)).map(|part| part.id).collect();
+                for c in children.iter().filter(|c| parts.contains(&c.id)) {
+                    visit(c, out);
+                }
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Blend { children, .. } => {
                 for c in children {
                     visit(c, out);
                 }
@@ -989,7 +997,7 @@ fn fill_color(n: &Node) -> Option<Color> {
         NodeKind::Mesh(m) => {
             let k = m.points.len() as f32;
             let sum = m.points.iter().map(|p| p.color.to_rgb()).reduce(|a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]])?;
-            Some(Color::rgb(sum[0] / k, sum[1] / k, sum[2] / k))
+            Some(Color::from_display_rgb(sum.map(|v| v / k)))
         }
         _ => n.appearance.fill_paint().color(),
     }
@@ -1033,7 +1041,7 @@ fn blend(s: &mut Session, order: BlendOrder) -> Result<Value> {
                     let ([cr, cg, cb], [mr, mg, mb]) = (c.to_rgb(), mean.to_rgb());
                     Box::new(move |p| {
                         let [r, g, b] = p.to_rgb();
-                        keep_model(p, Color::rgb((r + cr - mr).clamp(0.0, 1.0), (g + cg - mg).clamp(0.0, 1.0), (b + cb - mb).clamp(0.0, 1.0)))
+                        p.showing([r + cr - mr, g + cg - mg, b + cb - mb].map(|v| v.clamp(0.0, 1.0)))
                     })
                 }
                 _ => Box::new(move |_| c),
@@ -1886,16 +1894,16 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
     // Selected objects that share a color but draw it differently have no one answer. While the
     // active tool paints with the proxy's color, the selection does not draw it.
     if let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none() && !s.tool_paints(stroke)) {
-        let item = s.appearance_item();
-        // Every painted object inside a selected group counts, as the proxy's color comes from all,
-        // except hidden ones and those inside a hidden group, which draw nothing. The first shown
-        // one gives the opacity and blend modes the answer uses.
+        let active = active_paint_row(s, stroke);
+        // Without an active row, every painted object inside a subject group or layer counts. Hidden
+        // objects and those inside hidden groups draw nothing. The first shown object gives the
+        // opacity and blend modes the answer uses.
         let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
         let mut drawn = vec![];
         let mut adjusted = vec![];
         let spots = effects::addons::duotone::swatch_kinds(&st.doc);
         for n in st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id)) {
-            for (n, item) in shown_sources(&st.doc, n, item, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
+            for (n, item) in shown_sources(st, n, active, stroke).into_iter().filter(|(c, _)| shown(c.id)) {
                 let d = drawn_settings(s, n, item, stroke)?;
                 let paint = super::paint::proxy_paint(n, stroke, item);
                 // Picked mesh points have their own colors instead of an appearance row's paint.
@@ -1988,15 +1996,26 @@ fn picked_opacities(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<f32> {
 }
 
 /// The objects whose fill or stroke the proxy shows for selected object `n`, with the appearance
-/// item each shows: `n` itself when it holds such an item, else every painted object inside it, or
-/// the compound a selected member is in ([`Session::proxy_source`] shows the first).
-fn shown_sources<'a>(d: &'a Document, n: &'a Node, item: Option<usize>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
-    if n.appearance.item_of_kind(item, !stroke).is_some() {
-        return vec![(n, item)];
+/// item each shows. With an `active` row (the first object's stack and the row's index in it), the
+/// object that draws `n` shows its equal row, else its topmost one of the kind. Without an active row,
+/// or when that object has no row of the kind, every painted object inside `n` counts, or the compound
+/// a selected member is in ([`Session::proxy_source`] shows the first).
+fn shown_sources<'a>(st: &'a crate::DocState, n: &'a Node, active: Option<(&Appearance, usize)>, stroke: bool) -> Vec<(&'a Node, Option<usize>)> {
+    if let Some((first, index)) = active
+        && let Some(source) = super::paint::active_paint_source(super::appearance::selected_appearance_owner(st, n), first, index, stroke)
+    {
+        return vec![source];
     }
     let mut nodes = vec![];
-    super::paint::painted(super::appearance_owner(d, n), true, stroke, &mut nodes);
+    super::paint::painted(super::appearance_owner(&st.doc, n), true, stroke, &mut nodes);
     nodes.into_iter().map(|c| (c, None)).collect()
+}
+
+/// The active Appearance row when it is a stroke (`stroke`) or a fill: the stack the panel lists and the row's index in it.
+fn active_paint_row(s: &Session, stroke: bool) -> Option<(&Appearance, usize)> {
+    let first = s.first_appearance_subject()?;
+    let index = first.appearance.item_of_kind(s.appearance_item(), !stroke)?;
+    Some((&first.appearance, index))
 }
 
 /// How object `n` draws its fill or stroke (`item`, else the proxy's row), as [`Drawn`] gives it. An
@@ -2188,14 +2207,15 @@ fn color_below(
     let stack = Stack::of(&st.doc, ids, picked.map(|(sp, _)| sp), !s.fill_active, layer_row);
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
-    let (stroke, item) = (!s.fill_active, s.appearance_item());
+    let stroke = !s.fill_active;
+    let active = active_paint_row(s, stroke);
     let shown = |id: NodeId| st.doc.ancestry(id).unwrap_or_default().iter().all(|a| st.doc.node(*a).is_some_and(|x| x.visible));
     let painted = match picked {
         Some(_) => vec![],
         None => {
             let nodes = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).filter(|n| shown(n.id));
             let mut painted: Vec<_> =
-                nodes.flat_map(|n| shown_sources(&st.doc, n, item, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
+                nodes.flat_map(|n| shown_sources(st, n, active, stroke)).filter(|(c, _)| shown(c.id)).map(|(c, item)| (c.id, item)).collect();
             // Two selected paths of one compound show the compound's one row: listed once, its rows are hidden once.
             let mut seen = HashSet::new();
             painted.retain(|p| seen.insert(*p));

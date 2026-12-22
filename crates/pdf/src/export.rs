@@ -37,6 +37,7 @@ mod links;
 mod nodes;
 mod paint;
 mod text;
+mod transparency;
 mod writer;
 
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
@@ -50,6 +51,15 @@ pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
+
+/// Layout against the document's current inline symbol dimensions.
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    (text, layout)
+}
+
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
@@ -99,8 +109,12 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer shows transparency (found out on the first page that asks).
+    /// Whether a layer or symbol art shows transparency ([`Self::shows_transparency`], found out on
+    /// the first page that asks).
     transparent: Option<bool>,
+    /// Whether blending on the page reaches the paper ([`Self::blends_with_paper`], found out on
+    /// the first page that asks).
+    blends: Option<bool>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
