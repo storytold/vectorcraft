@@ -1796,7 +1796,8 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current
                     PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, face)
                 })
                 .collect()
-        });
+        })
+        .can_rename(|_, _| false);
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
         let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
         let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)

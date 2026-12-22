@@ -254,6 +254,19 @@ pub(crate) fn file_face_names_within(path: &Path, max_faces: u32, max_read: u64)
     }
 }
 
+/// [`file_face_names_within`] for an open file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn opened_face_names(font: &super::OpenedFont, max_faces: u32, max_read: u64) -> Vec<FaceStyle> {
+    let Some(fork) = &font.fork else { return reader_face_names_within(&font.file, max_faces, max_read, false) };
+    if fork.metadata().is_ok_and(|m| m.len() > max_read) {
+        return vec![];
+    }
+    crate::suitcase::fonts_within(fork, max_read)
+        .into_iter()
+        .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, false))
+        .collect()
+}
+
 /// The styles of at most `max_faces` faces in the font file `file` reads, reading at most
 /// `max_read` bytes of it, and the `cmap` table of a face that may set Thai when `read_cmap` is true.
 #[cfg(not(target_arch = "wasm32"))]
