@@ -157,7 +157,7 @@ fn editable_eps_keeps_the_print_and_dim_images_settings_of_template_layers() {
     let settings = [(false, None), (true, None), (true, Some(30)), (false, Some(80))];
     let mut doc = doc_with(|d| vec![red_rect(d)]);
     for (i, (print, dim)) in settings.into_iter().enumerate() {
-        let mut layer = Node::layer(doc.alloc_id(), format!("Template {i}"), vectorcraft_doc::LayerColor::Preset(0));
+        let mut layer = Node::layer(doc.alloc_id(), &format!("Template {i}"), vectorcraft_doc::LayerColor::Preset(0));
         let NodeKind::Layer { template, printable, dim_images, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
         (*template, *printable, *dim_images) = (true, print, dim);
         let layer = doc.insert(None, usize::MAX, layer).unwrap();

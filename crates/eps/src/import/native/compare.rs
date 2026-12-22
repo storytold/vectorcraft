@@ -1043,7 +1043,8 @@ impl<'a> TypeAreas<'a> {
     fn collect(&mut self, nodes: &[Arc<Node>], xf: Affine, nesting: usize) {
         let (region, scale) = (self.region, self.scale);
         for n in nodes {
-            if self.visible_only && !n.visible {
+            // What is at 0% opacity draws nothing.
+            if self.visible_only && !(n.visible && n.opacity > 0.0) {
                 continue;
             }
             if nesting > 0 {
@@ -1442,30 +1443,36 @@ mod tests {
         Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more: areas[1..].iter().map(|r| (*r, *r)).collect() }
     }
 
-    /// Type on a template layer isn't on the page: a difference in its box is one of the art's.
+    /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a
+    /// difference in its box is one of the art's.
     #[test]
-    fn type_on_a_template_layer_hides_no_difference() {
+    fn type_the_page_never_draws_hides_no_difference() {
         let page = Document::new(100.0, 100.0);
         let mut layers = Document::new(100.0, 100.0);
         let first = layers.layers[0].id;
         let square = Rect::new(30.0, 35.0, 40.0, 45.0);
         filled(&mut layers, first, square, 0.5);
-        let mut template = Node::layer(layers.alloc_id(), "Template", vectorcraft_doc::LayerColor::Preset(0));
-        let NodeKind::Layer { template: is_template, .. } = &mut template.kind else { panic!("the fixture must be a layer") };
-        *is_template = true;
-        let template = layers.insert(None, usize::MAX, template).unwrap();
+        let typed = Node::layer(layers.alloc_id(), "Typed", vectorcraft_doc::LayerColor::Preset(0));
+        let typed = layers.insert(None, usize::MAX, typed).unwrap();
         let style = vectorcraft_doc::CharStyle { size: 60.0, ..Default::default() };
         let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 60.0), "MM", style);
         let text = Node::new(layers.alloc_id(), NodeKind::Text(Box::new(text)));
-        let text = layers.insert(Some(template), 0, text).unwrap();
+        let text = layers.insert(Some(typed), 0, text).unwrap();
         assert!(layers.node(text).unwrap().visual_bounds().unwrap().contains_rect(square), "the type's box holds the square");
+        let mut as_template = layers.clone();
+        let NodeKind::Layer { template, .. } = &mut as_template.node_mut(typed).unwrap().kind else { panic!("the fixture must be a layer") };
+        *template = true;
+        let mut clear = layers;
+        clear.node_mut(typed).unwrap().opacity = 0.0;
 
         let area = Rect::new(0.0, 0.0, 100.0, 100.0);
-        for non_printing in [false, true] {
-            let frame = frame_of(&page, &[area]);
-            let mut view = PageView::new(&frame).with_non_printing(non_printing);
-            let diff = view.difference_on_every_page(&layers, area, false);
-            assert!(diff.solid > MAX_SOLID_DIFFERENCE, "the square isn't on the page: {}", diff.solid);
+        for (layers, what) in [(&as_template, "template"), (&clear, "clear")] {
+            for non_printing in [false, true] {
+                let frame = frame_of(&page, &[area]);
+                let mut view = PageView::new(&frame).with_non_printing(non_printing);
+                let diff = view.difference_on_every_page(layers, area, false);
+                assert!(diff.solid > MAX_SOLID_DIFFERENCE, "{what} layer: the square isn't on the page: {}", diff.solid);
+            }
         }
     }
 
