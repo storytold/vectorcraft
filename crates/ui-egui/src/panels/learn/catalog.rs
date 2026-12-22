@@ -39,8 +39,13 @@ impl Step {
         Self::link_parts(self.shown()).or_else(|| self.tool_name())
     }
 
-    /// The displayed text without the brackets around the tool's name.
+    /// The English command payload without the brackets around the tool's name.
     pub fn plain(&self) -> String {
+        self.text.replace(['[', ']'], "")
+    }
+
+    /// The displayed text without the brackets around the tool's name, for accessible checkbox labels.
+    pub fn shown_plain(&self) -> String {
         self.shown().replace(['[', ']'], "")
     }
 }

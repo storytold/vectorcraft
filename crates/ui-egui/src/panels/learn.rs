@@ -209,7 +209,7 @@ fn steps(app: &mut VectorcraftApp, ui: &mut Ui, tutorial: &'static catalog::Tuto
         // PLAN: assumed the row aligns its members to the top by default or by a `Row` option; a wrapped step
         // text should keep its number and box on its first line.
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
-            let name = format!("{}. {}", i + 1, step.plain());
+            let name = format!("{}. {}", i + 1, step.shown_plain());
             // PLAN: assumed `Field::id_salt` takes any hashable value.
             let next = Field::new(name)
                 .side(SideLabel::new().kind(LabelKind::Hidden))

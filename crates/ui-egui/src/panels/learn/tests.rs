@@ -189,7 +189,7 @@ fn spanish_tutorials_keep_their_links_ids_and_search_results() {
     let (skill, tutorial) = catalog::tutorial("draw-and-color").unwrap();
     crate::i18n::set_current(es);
     let shown_link = tutorial.steps[0].shown_tool_name().map(|(_, name, _)| name.to_owned());
-    let shown_plain = tutorial.steps[0].plain();
+    let shown_plain = tutorial.steps[0].shown_plain();
     let found = app.run("help.discover.search", json!({"query": tr(es, tutorial.title)}));
     let opened = app.run("learn.show", json!({"tutorial": tutorial.id}));
     let english_search = app.run("help.discover.search", json!({"query": tutorial.title}));
@@ -197,7 +197,10 @@ fn spanish_tutorials_keep_their_links_ids_and_search_results() {
     let refreshed = app.run("help.discover.back", json!({})).unwrap();
     assert_eq!(shown_link.as_deref(), Some("herramienta Rectángulo"));
     assert_eq!(shown_plain, "Elige la herramienta Rectángulo en la barra de herramientas.");
-    assert_eq!(opened.unwrap()["title"], tutorial.title);
+    let opened = opened.unwrap();
+    assert_eq!(opened["title"], tutorial.title);
+    assert_eq!(opened["steps"][0], "Choose the Rectangle tool in the toolbar.");
+    assert_eq!(opened["steps"], json!(tutorial.steps.iter().map(catalog::Step::plain).collect::<Vec<_>>()));
     let hit = |results: Value| {
         results["results"]
             .as_array()
