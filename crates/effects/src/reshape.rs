@@ -2629,10 +2629,10 @@ fn reshape_leaves_checked(
 
 /// Run `f` on `art` with the unlinked opacity masks of the graphs' copies of designs in it linked,
 /// so that they follow what `f` does to the art as linked masks do, then unlink them again. `art`
-/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by the ids
-/// of the objects they mask, which the copies that effects make share. In generated art, whose
-/// objects can share an id, a design's object with the id of one that has another mask gets an id
-/// of its own while `f` runs.
+/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by their
+/// [`MaskIds`], which the copies that effects make share. In generated art, whose objects can share
+/// an id, a design's object whose mask has the ids of another mask gets an id of its own while `f`
+/// runs. Masks that `f` makes, such as those of the pieces of a warped image, stay linked.
 fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T {
     let scope = MaskScope::default().at(art);
     let mut masks = DesignMasks::default();
@@ -2642,7 +2642,7 @@ fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T 
     if masks.design.is_empty() {
         return f(art);
     }
-    masks.others.retain(|id| masks.design.contains(id));
+    masks.others.retain(|ids| masks.design.contains(ids));
     if !masks.others.is_empty() {
         vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
             masks.used.insert(n.id);
@@ -2658,13 +2658,16 @@ fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T 
     out
 }
 
+/// The id of an object with an opacity mask, and the id of the mask's art.
+type MaskIds = (NodeId, NodeId);
+
 /// The masks [`linking_design_masks`] links.
 #[derive(Default)]
 struct DesignMasks {
-    /// The ids of the objects they mask.
-    design: HashSet<NodeId>,
-    /// The ids of objects with other masks.
-    others: HashSet<NodeId>,
+    /// Their ids.
+    design: HashSet<MaskIds>,
+    /// The ids of the other masks.
+    others: HashSet<MaskIds>,
     /// Every id in the art, when an object in `design` needs an id of its own.
     used: HashSet<NodeId>,
     /// The ids given to objects for the time, with their own.
@@ -2678,7 +2681,7 @@ impl DesignMasks {
         let scope = outer.at(n);
         if let Some(m) = n.extras().mask.as_deref() {
             let ids = if !m.linked && scope.moves(m) { &mut self.design } else { &mut self.others };
-            ids.insert(n.id);
+            ids.insert((n.id, m.art.id));
             self.find(&m.art, scope.mask_art());
         }
         for c in n.children().into_iter().flatten() {
@@ -2689,13 +2692,15 @@ impl DesignMasks {
     /// Link the masks of designs that [`Self::find`] lists.
     fn link(&mut self, n: &mut Node, outer: MaskScope) {
         let scope = outer.at(n);
-        let mut linked = false;
+        let mut shared = false;
+        let owner = n.id;
         if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-            linked = !m.linked && scope.moves(m);
+            let linked = !m.linked && scope.moves(m);
             m.linked |= linked;
+            shared = linked && self.others.contains(&(owner, m.art.id));
             self.link(Arc::make_mut(&mut m.art), scope.mask_art());
         }
-        if linked && self.others.contains(&n.id) {
+        if shared {
             let mut id = u64::MAX - self.given.len() as u64;
             while !self.used.insert(NodeId(id)) {
                 id -= 1;
@@ -2708,15 +2713,17 @@ impl DesignMasks {
         }
     }
 
-    /// Undo [`Self::link`] in `n`, and in every copy of what it linked there.
+    /// Undo [`Self::link`] in `n`, and in every copy of what it linked there. A mask made for a
+    /// piece of an object has the object's id on its art too: it stays linked.
     fn unlink(&self, n: &mut Node) {
-        let given = self.given.get(&n.id).copied();
-        let linked = given.is_some() || (self.design.contains(&n.id) && !self.others.contains(&n.id));
-        if let Some(id) = given {
-            n.id = id;
-        }
+        let owner = n.id;
+        let given = self.given.get(&owner).copied();
+        n.id = given.unwrap_or(owner);
+        let (id, piece) = (n.id, given.is_some() || n.extras().warp_piece);
         if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-            m.linked &= !linked;
+            let ids = (id, self.given.get(&m.art.id).copied().unwrap_or(m.art.id));
+            let made = piece && m.art.id == owner;
+            m.linked &= made || !self.design.contains(&ids) || (given.is_none() && self.others.contains(&ids));
             self.unlink(Arc::make_mut(&mut m.art));
         }
         for c in n.children_mut().into_iter().flatten() {

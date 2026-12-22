@@ -419,6 +419,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.rotateBoundingBox",
     "object.scale",
     "object.setBounds",
+    "object.setLength",
     "object.setLiveShape",
     "object.setPixelAligned",
     "object.setProps",
