@@ -615,8 +615,10 @@ fn reshaped_inline_edit(warped: bool, edited: usize) {
     let outer = |d: &mut Document, rgb| {
         let xf = Affine::scale_non_uniform(4.0, 1.0);
         let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf });
-        let beside = square(d, 40.0, rgb);
-        Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(beside)])
+        // Over the left end of the stretched instance, nearest the letters: with the Warp the art
+        // farther right bends out of the frame.
+        let over = square(d, 0.0, rgb);
+        Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(over)])
     };
     let art = outer(&mut d, (0.0, 0.0, 1.0));
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });

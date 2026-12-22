@@ -519,6 +519,15 @@ impl CanvasTool for SessionTool<'_> {
         // The release goes to the session after the samples of its pass, which preview the stroke once before it.
         self.send_sample(up);
         self.send_samples();
+        // The Puppet tool drops its stale idle turn ring when a drag ends at a different point.
+        // Ask for a new hover only if the release is available to this canvas.
+        if pointer.button == craft::behavior::PointerButton::Primary && !given_up && !covered && cx.rect.contains(pointer.pos) {
+            let mut app = self.app();
+            if app.session.tool_id() == "puppetWarp" && app.session.tool_wants_rehover() {
+                app.canvas.tool_hover = ToolHover::Pending;
+                self.ctx.request_repaint();
+            }
+        }
         // The value box's keys after the release reach it now, before this pass's Enter or Escape.
         if pointer.button == craft::behavior::PointerButton::Primary {
             self.value_delivered(super::value_box::ValueKey::Pointer { pressed: false });
@@ -552,7 +561,7 @@ impl CanvasTool for SessionTool<'_> {
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
-        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels, tool_mods(pointer.mods, cx.held(Key::Space)));
         drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
@@ -1091,7 +1100,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels, super::held_mods(ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }

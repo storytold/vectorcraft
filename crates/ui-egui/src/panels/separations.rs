@@ -6,6 +6,9 @@
 //! target, gamut check).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource};
 use craft::host::{PickRequest, Picked};
@@ -29,6 +32,7 @@ use craft::ui::runtime::env::Label;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Policy, ProfileKind};
+use vectorcraft_doc::Document;
 use vectorcraft_render::proof;
 
 use crate::VectorcraftApp;
@@ -128,6 +132,38 @@ fn chip(rgb: [f32; 3]) -> Color32 {
     Color32::from_rgb(q(rgb[0]), q(rgb[1]), q(rgb[2]))
 }
 
+/// The plate catalog and display colors depend on document content and color settings, while
+/// each eye's visibility is read from the current preview independently.
+struct PlateCatalog {
+    document: Weak<Document>,
+    revision: u64,
+    colors: u64,
+    plates: Rc<Vec<proof::Plate>>,
+}
+
+fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<Vec<proof::Plate>> {
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return Rc::new(proof::plates(doc));
+    }
+    thread_local! {
+        static CATALOG: RefCell<Option<PlateCatalog>> = const { RefCell::new(None) };
+    }
+    let colors = super::color_key();
+    CATALOG.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(doc)
+            && cached.revision == revision
+            && cached.colors == colors
+        {
+            return Rc::clone(&cached.plates);
+        }
+        let plates = Rc::new(proof::plates(doc));
+        *held = Some(PlateCatalog { document: Arc::downgrade(doc), revision, colors, plates: Rc::clone(&plates) });
+        plates
+    })
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let v = proof::view();
@@ -135,14 +171,14 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
     }
-    let Some((document, doc)) = app.session.active().map(|d| (d.uid, d.doc.clone())) else {
+    let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
     if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
         act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
     }
-    let plates = proof::plates(&doc);
+    let plates = panel_plates(app, &doc, revision);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {
@@ -229,11 +265,28 @@ pub(crate) fn profile_entries(kind: ProfileKind, extra: Option<&str>) -> Vec<(St
         .map(str::to_string)
         .into_iter()
         .chain(cms::profiles().into_iter().filter(|p| p.kind == kind).map(|p| p.name))
-        .map(|n| {
-            let shown = super::label_or_name(&n, extra == Some(n.as_str())).to_string();
-            (n, shown)
-        })
+        .map(|n| profile_entry(n, extra))
         .collect()
+}
+
+fn profile_entry(name: String, extra: Option<&str>) -> (String, String) {
+    let shown = super::label_or_name(&name, extra == Some(name.as_str())).to_string();
+    (name, shown)
+}
+
+/// The RGB and CMYK picker entries, listed from one ordered profile inventory. Each picker can prepend
+/// its own localized built-in choice, as [`profile_entries`] does for an individual picker.
+pub(crate) fn rgb_cmyk_profile_entries(extras: [Option<&str>; 2]) -> [Vec<(String, String)>; 2] {
+    let mut entries = extras.map(|extra| extra.into_iter().map(|name| profile_entry(name.to_owned(), extra)).collect::<Vec<_>>());
+    for profile in cms::profiles() {
+        let at = match profile.kind {
+            ProfileKind::Rgb => 0,
+            ProfileKind::Cmyk => 1,
+            ProfileKind::Gray => continue,
+        };
+        entries[at].push(profile_entry(profile.name, extras[at]));
+    }
+    entries
 }
 
 /// The Color Settings section's rows: the RGB and CMYK working spaces, intent, black point
@@ -247,8 +300,9 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The rows of [`settings_rows`].
 fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = cms::working_settings();
-    for (key, name, kind, current) in [("rgb", tl!("RGB:"), ProfileKind::Rgb, &st.rgb), ("cmyk", tl!("CMYK:"), ProfileKind::Cmyk, &st.cmyk)] {
-        if let Some(n) = pick(ui, name, true, true, current.clone(), profile_entries(kind, None)) {
+    let working = [("rgb", tl!("RGB:"), &st.rgb), ("cmyk", tl!("CMYK:"), &st.cmyk)];
+    for ((key, name, current), entries) in working.into_iter().zip(rgb_cmyk_profile_entries([None, None])) {
+        if let Some(n) = pick(ui, name, true, true, current.clone(), entries) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }

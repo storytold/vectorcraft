@@ -2277,7 +2277,13 @@ pub(crate) fn replace_leaves(
     for l in lv {
         let Some(new) = f(d, &l)? else { continue };
         let nid = new.id;
+        let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
+        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
+        {
+            *paint = nid;
+        }
         changed += 1;
         if l.id == root {
             replacement = nid;

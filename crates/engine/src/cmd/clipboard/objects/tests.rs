@@ -822,10 +822,16 @@ fn projected_type_with_a_graphic_that_shows_itself_copies() {
     let (mut s, _, text) = in_perspective();
     let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Loop".into(), art: Arc::new(square.clone()), dynamic: false });
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Loop"})).unwrap();
+    // Edits refuse a symbol that holds itself (too deep to draw), so the document is given one
+    // directly, as an opened file can.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let itself = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::translate((12.0, 0.0)) });
     let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(itself)]));
-    d.symbols.push(vectorcraft_doc::Symbol { name: "Loop".into(), art, dynamic: false });
-    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Loop"})).unwrap();
+    let loop_symbol = d.symbols.iter_mut().find(|sym| sym.name == "Loop").unwrap();
+    loop_symbol.art = art;
+    d.resolve_inline_art();
     let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
     assert_eq!(back.nodes.len(), 1);
 }

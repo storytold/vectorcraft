@@ -461,24 +461,21 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         });
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
             egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
-                if cache.error.is_none() {
-                    let stale: Vec<_> =
-                        palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
-                    for key in stale {
-                        let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
-                        if remove.gained_focus() {
-                            remove.scroll_to_me(None);
-                        }
-                        if remove.clicked() {
-                            palette.remove(&key);
-                            changed = true;
-                        }
+                let (replacements, stale) = palette_rows(palette, colors, cache.error.is_none());
+                for key in stale {
+                    let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
+                    if remove.gained_focus() {
+                        remove.scroll_to_me(None);
+                    }
+                    if remove.clicked() {
+                        palette.remove(&key);
+                        changed = true;
                     }
                 }
                 for (key, original) in colors {
                     ui.horizontal(|ui| {
                         ui.label(format!("#{key}"));
-                        let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(key).then_some(*rgb)).unwrap_or(*original);
+                        let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
                             let label = ui.label(format!("{} #{key}", tr(name)));
@@ -504,6 +501,28 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
     });
     changed
 }
+
+/// Index a displayed palette against its sorted uppercase source colors. Keep the first matching
+/// replacement in stored key order, and list unused keys with their original spelling only when
+/// all source colors have been collected successfully.
+fn palette_rows(
+    palette: &std::collections::BTreeMap<String, [u8; 3]>,
+    colors: &[(String, [u8; 3])],
+    sources_complete: bool,
+) -> (std::collections::HashMap<String, [u8; 3]>, Vec<String>) {
+    let mut replacements = std::collections::HashMap::with_capacity(palette.len());
+    let mut stale = Vec::new();
+    for (key, color) in palette {
+        let normalized = key.to_ascii_uppercase();
+        if sources_complete && colors.binary_search_by(|(source, _)| source.cmp(&normalized)).is_err() {
+            stale.push(key.clone());
+        } else {
+            replacements.entry(normalized).or_insert(*color);
+        }
+    }
+    (replacements, stale)
+}
+
 fn metric_label(metric: Metric) -> &'static str {
     match metric {
         Metric::Advance => "Advance",
@@ -2470,7 +2489,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
                 }
                 if !f.weight_masters.is_empty() {
-                    ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
+                    ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2."));
                     changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
                 }
                 ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
@@ -2912,6 +2931,9 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
 }
 
 #[cfg(test)]
+pub(crate) use tests::ReadLimits;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
@@ -2930,6 +2952,24 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn palette_rows_keep_the_first_case_insensitive_replacement_and_order_unused_keys() {
+        let palette = std::collections::BTreeMap::from([
+            ("123456".into(), [1, 2, 3]),
+            ("ABCDEF".into(), [4, 5, 6]),
+            ("abcdef".into(), [7, 8, 9]),
+            ("ffffff".into(), [10, 11, 12]),
+        ]);
+        let colors = [("ABCDEF".into(), [171, 205, 239])];
+        let (replacements, stale) = palette_rows(&palette, &colors, true);
+        assert_eq!(replacements.get("ABCDEF"), Some(&[4, 5, 6]));
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(stale, ["123456", "ffffff"]);
+        let (replacements, stale) = palette_rows(&palette, &colors, false);
+        assert!(stale.is_empty(), "incomplete collection does not mark a replacement unused");
+        assert_eq!(replacements.get("ABCDEF"), Some(&[4, 5, 6]));
     }
 
     #[test]
@@ -3209,8 +3249,8 @@ mod tests {
         assert!(studio.error.is_empty(), "{}", studio.error);
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
-        studio.perform_action(&mut app, "otf");
-        assert_eq!(studio.error, "Choose TTF, WOFF or WOFF2 for variable fonts.");
+        studio.perform_action(&mut app, "svg");
+        assert_eq!(studio.error, "Use a binary font format to preserve OpenType features.");
         assert!(studio.spacing.as_ref().is_some_and(|rows| !rows.is_empty()));
         assert!(studio.preview.is_some());
 
@@ -4615,13 +4655,17 @@ mod tests {
     }
 
     /// A file service that records the read limit of each pick and leaves the answers to a [`ScriptedFiles`].
-    struct ReadLimits {
+    pub(crate) struct ReadLimits {
         files: std::sync::Arc<craft::host::ScriptedFiles>,
         limits: std::sync::Mutex<Vec<Option<usize>>>,
     }
 
     impl ReadLimits {
-        fn limits(&self) -> Vec<Option<usize>> {
+        pub(crate) fn new(files: std::sync::Arc<craft::host::ScriptedFiles>) -> Self {
+            Self { files, limits: Default::default() }
+        }
+
+        pub(crate) fn limits(&self) -> Vec<Option<usize>> {
             self.limits.lock().map(|limits| limits.clone()).unwrap_or_default()
         }
 
@@ -4680,7 +4724,7 @@ mod tests {
         crate::i18n::set_current(crate::i18n::Lang::EN);
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let picker = Arc::new(ScriptedFiles::held().in_browser());
-        let files = Arc::new(ReadLimits { files: Arc::clone(&picker), limits: Default::default() });
+        let files = Arc::new(ReadLimits::new(Arc::clone(&picker)));
         let ctx = app.ui_ctx.get_or_insert_with(crate::testing::ui_context).clone();
         app.host.with_files(files.clone()).install(&ctx);
         app.run("type.createFont", json!({})).unwrap();

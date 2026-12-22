@@ -505,6 +505,51 @@ fn named(scale: &str) -> (String, Option<[String; 2]>) {
     (scale.into(), None)
 }
 
+/// Custom scale fields accept the small positive parts that a script can set.
+#[test]
+fn define_grid_preserves_and_edits_small_scale_parts() {
+    for (opening, typed, expected, shown) in [
+        (json!([0.0005, 1.0]), "0.0003", json!([0.0003, 1.0]), ["0.0005", "1"]),
+        (json!([5e-15, 5e-15]), "0.000000000000003", json!([3e-15, 5e-15]), ["0.000000000000005", "0.000000000000005"]),
+    ] {
+        let mut panel = scale_panel();
+        set(&mut panel.app(), "scale", opening.clone()).unwrap();
+        panel.frame();
+        assert_eq!(shown_scale(&panel), custom(shown));
+        assert_eq!(scale(&panel), opening);
+
+        type_scale(&mut panel, "Artboard:", typed);
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        assert_eq!(scale(&panel), expected);
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(kind(&panel.app()), None);
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+}
+
+#[test]
+fn define_grid_accepts_small_scale_from_ordinary_custom_ratio() {
+    for name in ["Artboard:", "Real World:"] {
+        let mut panel = scale_panel();
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(scale(&panel), json!([1.0, 1.0]));
+        type_scale(&mut panel, name, "0.0003");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.frame();
+        let expected = if name == "Artboard:" { json!([0.0003, 1.0]) } else { json!([1.0, 0.0003]) };
+        assert_eq!(scale(&panel), expected);
+        panel.click("OK");
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], expected);
+    }
+}
+
 /// Choosing Custom shows the Artboard and Real World fields on the scale there was, and typing a ratio the menu names
 /// keeps them. OK defines the grid with the ratio in one undo step, and Cancel changes nothing.
 #[test]
@@ -1316,9 +1361,16 @@ fn the_presets_manager_exports_to_a_file_named_after_the_preset() {
     app.run("perspective.presets.save", json!({"name": "Street"})).unwrap();
     app.run("ui.perspectivePresetsDialog", json!({"selected": "Street"})).unwrap();
     frame(&mut app);
-    for (preset, file) in [("Street", "Street.vcperspective"), ("[2P-High View]", "2P-High View.vcperspective")] {
+    for (preset, stem) in [("Street", "Street"), ("[2P-High View]", "2P-High View")] {
         perspective_presets::run(&mut app, Action::Export, preset).unwrap();
-        assert_eq!(picker.requests().last().and_then(|r| r.file_name.clone()).as_deref(), Some(file), "{preset}");
+        assert!(
+            picker.requests().last().and_then(|r| r.file_name.as_deref()).is_some_and(|name| crate::io::has_dated_settings_filename(
+                name,
+                stem,
+                "vcperspective"
+            )),
+            "{preset}"
+        );
         picker.cancel();
         frame(&mut app);
     }

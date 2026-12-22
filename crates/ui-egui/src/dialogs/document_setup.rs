@@ -31,7 +31,6 @@ use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use craft::ui::text::{HexField, LinkMode, LinkedFields, LinkedLayout};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::ProfileKind;
 use vectorcraft_doc::setup::{GRID_COLOR_PRESETS, LANGUAGES, MAX_BLEED, bleed_in_range, language_quotes};
 use vectorcraft_doc::{CanvasKind, ColorMode, DocSetup, GridSize, Quotes, Unit};
 use vectorcraft_engine::cmd::colormgmt::doc_profiles;
@@ -81,7 +80,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         if built.0 != lang {
             *built = (lang, tabs(mode, setup.clone(), presets.clone(), display.clone()));
         }
-        PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values)
+        PropertiesDialog::new(KIND, tl!("Document Setup"), built.1.clone(), values).collection_body(false)
     });
     super::host::open_held(app, dialog, |app, fields| confirm(app, fields).map(|_| ())).ok_or("no window to show the dialog in")?;
     app.document_setup_source = Some(source);
@@ -584,10 +583,9 @@ fn color(mode: ColorMode) -> Vec<PropertyRow> {
         PropertyRow::field(Param::new("convertColors", convert, ParamKind::bool(true)).enabled_when_in("colorMode", others)),
         section(tl!("Assign Profile")),
     ];
-    for (key, label, kind, working) in
-        [("rgbProfile", tl!("RGB:"), ProfileKind::Rgb, WORKING_RGB), ("cmykProfile", tl!("CMYK:"), ProfileKind::Cmyk, WORKING_CMYK)]
-    {
-        rows.push(choice(key, label, crate::panels::separations::profile_entries(kind, Some(working))));
+    let profiles = crate::panels::separations::rgb_cmyk_profile_entries([Some(WORKING_RGB), Some(WORKING_CMYK)]);
+    for ((key, label), entries) in [("rgbProfile", tl!("RGB:")), ("cmykProfile", tl!("CMYK:"))].into_iter().zip(profiles) {
+        rows.push(choice(key, label, entries));
     }
     rows
 }
@@ -1465,6 +1463,9 @@ mod tests {
 
     #[test]
     fn grid_picker_preserves_display_rgb_in_working_space() {
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_picker_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
