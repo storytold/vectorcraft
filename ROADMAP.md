@@ -1,6 +1,6 @@
 # VectorCraft Roadmap
 
-**Stage: alpha** · next: beta, ~8 points (ready for real work ~67% → ~75%, and reliable `.ai` exchange) and ~170–270 h away
+**Stage: alpha.** The last scored assessment estimated beta at ~170–270 h of work and ~8 points of readiness improvement (ready for real work ~67% → ~75%, and reliable `.ai` exchange).
 
 > **Last reviewed:** 2026-10-10 · **Last updated:** 2026-12-08 · **Change:** minor (Tamil (`ta`) catalog complete under the translation tests, AI-assisted, reviewed by native speakers; the web build fetches Noto Sans Tamil when the interface needs it; previously: Upcoming: G11 names what is left (#864's unit preference, #885), not the fixed Shape Builder regions and Asset Export borders, with docs/roadmap.md's 6–13 h, and the Essentials row names Shape Builder's remaining depth, #8314; previously: G5: built-in Neon & Glow graphic style library (Cyan Neon, Magenta Laser, Amber Tube, Electric Lime, Pulse Violet, Cobalt Phosphor); G5 estimate unchanged (3–13 h); previously: Tech Circuit brush library, G5; previously: docs tidy-up, no content change: stray notes at the top moved into the revision table; scores and estimates unchanged; previously minor: Raster effects 85% → 88%, gallery thumbnails and in-dialog preview in; headline numbers unchanged; Symbols area ~87% → ~88%: dynamic instance parts take opacity, blend, gradient and pattern on the canvas; G5 docs sync for Overlap and Pattern auto corners; previously minor: Tools stays beside the canvas with left-side panels; Hindi catalog draft complete under the translation tests; contributor loanword terminology reviewed; wider proofreading welcome; Compound Shapes add-on, beyond Illustrator; scores and estimates unchanged; Contour add-on, beyond Illustrator; scores and estimates unchanged; new gradients follow document color mode; scores and estimates unchanged) · **Target:** Adobe Illustrator 2026 (30.x)
 
@@ -19,6 +19,23 @@ production, file exchange) work end to end on macOS with save and reopen, and on
 blocking it ([Alpha gate](docs/roadmap.md#alpha-gate)).
 
 > **Gujarati status (2026-11-14, #6613):** 4,673 catalog rows: the original 4,286 remain unchanged; all 387 additions are contributor-reviewed and approved, with 11 wording corrections. Status and error messages: 4,946 `@msg` and 56 `@msgplural` rows (2026-12-02); with 155 menu, label and undo rows added the same day the catalog has 10,890 rows; all machine-assisted, native review pending; `gu` is in `COMPLETE_MESSAGES`. The pinned CI/release fonts include Noto Sans Gujarati as an optional `Gujr` fallback, and since 2026-12-02 the web build fetches it when the interface needs it (`crates/text/web-fonts.txt`, `demand`), so a web build made with `CRAFT_FONTS_DIR` pointing at a craft-fonts checkout that has Noto Sans Gujarati offers Gujarati; a web build without it does not. Scores and estimates unchanged.
+
+## Current status review (2026-12-22 UTC)
+
+Seven of nine tracked feature requests are closed; the transparency grid
+default visibility and full SVG/XML editing requests remain partially
+implemented. Recent main merges include the standalone Quick Actions panel,
+canvas context Expand actions, guide-label color in Properties, and raster font
+ranking in Retype. The [feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+identifies each issue and its associated merged or open pull request. The
+[open work snapshot](docs/roadmap.md#open-work-snapshot-2026-12-22-utc) records
+first-party PRs in review, including remaining material, font, clipboard,
+interface and geometry work.
+
+The headline percentages and time estimates below are the existing scored
+assessment. The nine-request closure count measures a different set of
+features. A new full-area assessment and current-build verification are needed
+to revise readiness, breadth, depth and time estimates.
 
 ## Headline numbers
 
