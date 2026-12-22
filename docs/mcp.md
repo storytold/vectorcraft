@@ -22522,7 +22522,13 @@ and with Distort Appearance the strokes of paths (as their filled outlines) and 
 Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
-group and the outlined strokes; a clipping path whose only stroke has a brush stays one path with that stroke.
+group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
+Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
+brush, as a path of its own over the clip group.
+There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
+transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
+art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
+characters. An envelope around the instance bends its tiles in that print too.
 Type's strokes (its characters'
 and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
 outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them

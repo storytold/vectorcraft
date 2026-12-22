@@ -316,7 +316,16 @@ mod tests {
         // Distort Appearance does not outline a brushed stroke, so it stays on the clipping path.
         let mut brushed = square(10, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
         brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
-        holds_its_paint(&bent(&doc, clipping(brushed), options), (false, true));
+        holds_its_paint(&bent(&doc, clipping(brushed.clone()), options), (false, true));
+
+        // A pattern fill that bends takes the brushed stroke out too: it stays a stroke with its brush, over the clip group.
+        brushed.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0).into();
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        let group = bent(&doc, clipping(brushed), options);
+        let [clipped, stroke] = group.children().unwrap().as_slice() else { panic!("a clip group and its stroke: {group:?}") };
+        assert!(!group.clips() && clipped.clips(), "{group:?}");
+        assert!(matches!(stroke.kind, NodeKind::Path { .. }), "{stroke:?}");
+        assert_eq!(stroke.appearance.stroke().unwrap().brush.as_deref(), Some("Test brush"));
     }
 
     /// An envelope around a clip group whose clipping path, `clip`, has an opacity mask that holds
