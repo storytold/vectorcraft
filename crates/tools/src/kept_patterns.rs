@@ -17,8 +17,9 @@ use super::{Document, Paint, PaintDefaults};
 const MOST_KEPT: usize = 32;
 
 /// The patterns taken out of [`PaintDefaults`] and what they were painted with before, and whether the
-/// fill and stroke are still the defaults of the last reset. It travels with the paints, so whatever puts earlier paints back puts this back too, and it does not count when
-/// two [`PaintDefaults`] are compared.
+/// fill and stroke are still the defaults of the last reset. It travels with the paints, so whatever
+/// puts earlier paints back puts this back too, and it does not count when two [`PaintDefaults`] are
+/// compared.
 #[derive(Clone, Debug, Default)]
 pub struct KeptPatterns {
     fill: Slot<Paint>,
