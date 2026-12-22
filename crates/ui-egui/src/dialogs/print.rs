@@ -130,6 +130,8 @@ struct Open {
     document: Option<u64>,
     /// The preset the settings were loaded from last (the Print Preset row's selection).
     preset: String,
+    /// UI language, shown preset and saved names last supplied to the Print Preset row.
+    preset_rows: Option<(crate::i18n::Lang, Option<String>, Vec<String>)>,
     /// The saved preset the editor edits (empty: a new one).
     editing: String,
     /// The picture of the art, with what it was made for.
@@ -637,6 +639,7 @@ fn start(
         mode,
         document,
         preset,
+        preset_rows: None,
         editing,
         art: None,
         marked: None,
@@ -1009,11 +1012,21 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let same = serde_json::from_value::<PrintSettings>(d.settings.clone())
             .ok()
             .is_some_and(|s| app.session.print_preset_settings(&open.preset) == Some(s));
-        let held = same.then(|| open.preset.clone());
-        let rows: Vec<PresetRow<String>> = std::iter::once(PresetRow::item(DEFAULT_PRESET.to_string(), tl!(DEFAULT_PRESET), 0))
-            .chain(app.session.prefs.print_presets.iter().map(|p| PresetRow::item(p.name.clone(), p.name.clone(), 0)))
-            .collect();
-        on(dialogs, |p| p.set_presets(rows, held, vec![DEFAULT_PRESET.to_string()]));
+        let held = same.then_some(open.preset.as_str());
+        let language = crate::i18n::current();
+        let presets = &app.session.prefs.print_presets;
+        let listed = open.preset_rows.as_ref().is_some_and(|(lang, name, names)| {
+            *lang == language && name.as_deref() == held && names.iter().map(String::as_str).eq(presets.iter().map(|p| p.name.as_str()))
+        });
+        if !listed {
+            let names: Vec<_> = presets.iter().map(|p| p.name.clone()).collect();
+            let held = held.map(str::to_owned);
+            let rows: Vec<PresetRow<String>> = std::iter::once(PresetRow::item(DEFAULT_PRESET.to_string(), tl!(DEFAULT_PRESET), 0))
+                .chain(names.iter().map(|name| PresetRow::item(name.clone(), name.clone(), 0)))
+                .collect();
+            on(dialogs, |p| p.set_presets(rows, held.clone(), vec![DEFAULT_PRESET.to_string()]));
+            open.preset_rows = Some((language, held, names));
+        }
     }
     if d.refresh {
         if open.discovery.is_none() {
