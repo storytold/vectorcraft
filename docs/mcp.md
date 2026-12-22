@@ -2722,7 +2722,8 @@ way. `document.exportPdf {useArtboards: false}` writes that one page as well, an
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
-gradient meshes whose every point is at 0% opacity, and paths without effects whose fills and strokes paint nothing.
+gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
+A gradient whose every stop is at 0% opacity paints nothing, except on a stroke with a scatter, art or pattern brush.
 An image or a mesh with a Crop Marks effect, or with a Vector Halftone effect that makes dots, is measured.
 Such objects in the art of a symbol are left out of its instances too, and an instance whose symbol holds nothing
 else is left out. In the art of a dynamic symbol, an object that an instance's fill, stroke or opacity makes

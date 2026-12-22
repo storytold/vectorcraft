@@ -522,6 +522,121 @@ fn plot_on_layer(d: &mut vectorcraft_doc::Document, n: vectorcraft_doc::Node) {
     std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(n));
 }
 
+/// A visible stroke of a group paints paths that have no visible paint, including in nested
+/// groups. Rows without paint leave those paths out of the bounds, as does a clear gradient unless
+/// the stroke's brush supplies its own art.
+/// Placed images stay out of the bounds even with a visible stroke on the group.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_what_a_group_strokes() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut clear = GradientPaint::new(Default::default());
+    clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    for fill in [Paint::None, Paint::Gradient(Box::new(clear.clone()))] {
+        for nested in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(square);
+            let far = Rect::new(300.0, 300.0, 320.0, 320.0);
+            let path = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(far), Appearance::basic(fill.clone(), Paint::None, 0.0)));
+            let image = vectorcraft_doc::ImageObject {
+                key: "raster-1".into(),
+                width: 4,
+                height: 2,
+                xf: Affine::translate((600.0, 600.0)) * Affine::scale(5.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let members = vec![path, Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))))];
+            let members = if nested { vec![Arc::new(Node::group(d.alloc_id(), members))] } else { members };
+            let group = Node::group(d.alloc_id(), members);
+            let id = group.id;
+            plot_on_layer(&mut d, group);
+            let b = super::export_art_bounds(&d, "hpgl").unwrap();
+            assert!(b.x1 < far.x0 && b.y1 < far.y0, "{b:?}");
+
+            for (stroke, brush, painted) in [
+                (Paint::None, None, false),
+                (Paint::Gradient(Box::new(clear.clone())), None, false),
+                (Paint::Gradient(Box::new(clear.clone())), Some("3 pt. Round"), false),
+                (Paint::Gradient(Box::new(clear.clone())), Some("Leaves"), true),
+                (Paint::solid(Color::BLACK), None, true),
+            ] {
+                let mut appearance = Appearance::basic(Paint::None, stroke, 2.0);
+                appearance.stroke_mut().unwrap().brush = brush.map(str::to_owned);
+                d.node_mut(id).unwrap().appearance = appearance.into();
+                let b = super::export_art_bounds(&d, "hpgl").unwrap();
+                if painted {
+                    assert!(b.x1 >= far.x1 && b.y1 >= far.y1, "{brush:?}: {b:?}");
+                    assert!(b.x1 < 600.0 && b.y1 < 600.0, "{brush:?}: {b:?}");
+                } else {
+                    assert!(b.x1 < far.x0 && b.y1 < far.y0, "{brush:?}: {b:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A group in symbol art keeps the paths its own stroke paints when the plot measures the art.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_what_a_group_strokes_in_symbol_art() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document};
+
+    let mut d = Document::new(400.0, 400.0);
+    let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+    let far = Rect::new(300.0, 300.0, 320.0, 320.0);
+    let path = plot_rect(&mut d, far, false);
+    plot_symbol(&mut d, "Mixed", vec![square, path], false);
+    let instance = plot_instance(&mut d, "Mixed", Affine::IDENTITY);
+    plot_on_layer(&mut d, instance);
+
+    let mut clear = GradientPaint::new(Default::default());
+    clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(clear)), 2.0).into();
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    assert!(b.x1 < far.x0 && b.y1 < far.y0, "{b:?}");
+
+    Arc::make_mut(&mut d.symbols[0].art).appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    assert!(b.x1 >= far.x1 && b.y1 >= far.y1, "{b:?}");
+}
+
+/// A group's geometry effect outlines its symbol instances, whose shapes the group's stroke paints.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_symbol_shapes_stroked_by_a_group_with_an_effect() {
+    use craft_geom::{Affine, Rect, shapes};
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, GradientPaint, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+    let mut d = Document::new(400.0, 400.0);
+    let square = plot_rect(&mut d, Rect::new(10.0, 10.0, 30.0, 30.0), true);
+    let far = Rect::new(300.0, 300.0, 320.0, 320.0);
+    let mut clear = GradientPaint::new(Default::default());
+    clear.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    let path = Arc::new(Node::path(d.alloc_id(), shapes::rectangle(far), Appearance::basic(Paint::Gradient(Box::new(clear)), Paint::None, 0.0)));
+    plot_symbol(&mut d, "Mixed", vec![square, path], false);
+    let instance = plot_instance(&mut d, "Mixed", Affine::IDENTITY);
+    let group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let id = group.id;
+    plot_on_layer(&mut d, group);
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    assert!(b.x1 < far.x0 && b.y1 < far.y0, "{b:?}");
+
+    let group = d.node_mut(id).unwrap();
+    group.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0).into();
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.0}), visible: true });
+    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+    assert!(b.x1 >= far.x1 && b.y1 >= far.y1, "{b:?}");
+}
+
 /// The art of a symbol with 9-slice guides, static or dynamic, is placed whole and measured
 /// without what the plot leaves out: a frame that paints nothing sets where the guides place the
 /// painted art inside it, and is not measured itself.

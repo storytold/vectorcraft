@@ -16,6 +16,16 @@ pub fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
     points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0))
 }
 
+/// Whether `p` draws a color: a paint other than none, and not a gradient whose every stop (or
+/// freeform point) is at 0% opacity. A gradient without stops or points counts as drawing.
+pub fn draws_color(p: &Paint) -> bool {
+    match p {
+        Paint::None => false,
+        Paint::Gradient(g) => gradient_has_positive_opacity(g) || (g.gradient.stops.is_empty() && !g.has_freeform_points()),
+        Paint::Solid { .. } | Paint::Pattern { .. } => true,
+    }
+}
+
 /// Give every stop and point full opacity when a gradient has any visible color.
 pub fn normalize_paint(paint: &mut Paint) {
     if let Paint::Gradient(g) = paint

@@ -192,15 +192,69 @@ fn meshes_in_blends_are_outlines_and_clear_meshes_draw_nothing() {
     assert_eq!(t.matches("PD").count(), 3, "{t}");
 }
 
+/// A path whose stroke has a gradient of only clear stops and `brush`.
+fn clear_brushed(d: &mut Document, brush: &str) -> Node {
+    let paint = Paint::Gradient(Box::new(clear_gradient()));
+    let mut n = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::None, paint, 1.0));
+    if let Some(s) = n.appearance.stroke_mut() {
+        s.brush = Some(brush.into());
+    }
+    n
+}
+
 /// `plots_nothing` picks the objects and layers that a plot draws nothing of: a path that paints
-/// nothing, objects at 0% opacity, placed images, meshes with every point at 0% opacity and
-/// non-printing layers, and not a painted path or a mesh.
+/// nothing (one with a gradient of only clear stops included, unless a brush draws its own art
+/// along it), type that paints nothing, objects at 0% opacity, placed images, meshes with every
+/// point at 0% opacity and non-printing layers. Painted paths, type and meshes stay in the plot.
 #[test]
 fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
     type Make = fn(&mut Document) -> Node;
-    let cases: [(&str, Make, bool); 7] = [
+    let cases: [(&str, Make, bool); 14] = [
         ("stroked", |d| stroked(d, rect(10.0, 10.0, 40.0, 40.0), Color::BLACK), false),
         ("unpainted", |d| Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::None, Paint::None, 1.0)), true),
+        (
+            "clear gradients",
+            |d| {
+                let paint = Paint::Gradient(Box::new(clear_gradient()));
+                Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(paint.clone(), paint, 1.0))
+            },
+            true,
+        ),
+        (
+            "gradient with one shown stop",
+            |d| {
+                let mut g = clear_gradient();
+                g.gradient.stops[1].opacity = 0.5;
+                Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0))
+            },
+            false,
+        ),
+        ("brush art under a clear gradient", |d| clear_brushed(d, "Leaves"), false),
+        ("calligraphic brush in a clear gradient", |d| clear_brushed(d, "3 pt. Round"), true),
+        (
+            "type in a clear gradient",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::Gradient(Box::new(clear_gradient())), ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            true,
+        ),
+        (
+            "unpainted type",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            true,
+        ),
+        (
+            "type with a solid fill",
+            |d| {
+                let style = CharStyle { size: 30.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            },
+            false,
+        ),
         (
             "clear",
             |d| {
@@ -263,16 +317,16 @@ fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
             vec![n]
         });
         let Some(n) = held else { panic!("{name}") };
-        assert_eq!(plots_nothing(&d, &n), nothing, "{name}");
+        assert_eq!(plots_nothing(&d, &Default::default(), &n), nothing, "{name}");
         assert_eq!(text(&plot(&d, &opts(&d))) == "IN;PU;SP0;", nothing, "{name}");
     }
     let mut d = doc_with(|d| vec![stroked(d, rect(10.0, 10.0, 40.0, 40.0), Color::BLACK)]);
     let layer = d.layers[0].id;
-    assert!(!plots_nothing(&d, &d.layers[0]));
+    assert!(!plots_nothing(&d, &Default::default(), &d.layers[0]));
     if let Some(NodeKind::Layer { printable, .. }) = d.node_mut(layer).map(|n| &mut n.kind) {
         *printable = false;
     }
-    assert!(plots_nothing(&d, &d.layers[0]));
+    assert!(plots_nothing(&d, &Default::default(), &d.layers[0]));
     assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
 }
 
@@ -440,6 +494,81 @@ fn a_gradient_takes_the_average_of_its_stops() {
     let d =
         doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0))]);
     assert_eq!(plot(&d, &opts(&d)).pens, [[128, 0, 128]]);
+}
+
+/// A white to black gradient with both stops at 0% opacity.
+fn clear_gradient() -> vectorcraft_color::GradientPaint {
+    let mut g = vectorcraft_color::GradientPaint::new(Default::default());
+    g.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.0);
+    g
+}
+
+/// A fill or stroke whose gradient has only stops at 0% opacity plots as one without a paint: it
+/// draws no line, gives no color and closes no open path.
+#[test]
+fn a_gradient_of_clear_stops_plots_as_no_paint() {
+    let doc = |clear: Paint| {
+        doc_with(|d| {
+            let (red, blue) = (Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)));
+            let mut open = BezPath::new();
+            open.move_to((100.0, 10.0));
+            open.line_to((120.0, 10.0));
+            open.line_to((120.0, 30.0));
+            let paths = [
+                (rect(10.0, 10.0, 20.0, 20.0), clear.clone(), Paint::None),
+                (rect(30.0, 10.0, 40.0, 20.0), Paint::None, clear.clone()),
+                (rect(50.0, 10.0, 60.0, 20.0), blue, clear.clone()),
+                (PathData::from_bezpath(&open), clear.clone(), red),
+            ];
+            paths.into_iter().map(|(p, fill, stroke)| Node::path(d.alloc_id(), p, Appearance::basic(fill, stroke, 1.0))).collect()
+        })
+    };
+    let (clear, none) = (doc(Paint::Gradient(Box::new(clear_gradient()))), doc(Paint::None));
+    let (clear, none) = (plot(&clear, &opts(&clear)), plot(&none, &opts(&none)));
+    assert_eq!(clear.pens, [[0, 0, 255], [255, 0, 0]]);
+    assert_eq!(text(&clear), text(&none));
+}
+
+/// A freeform gradient with points of its own draws by their opacity, not its stops', also when it
+/// has no stops.
+#[test]
+fn a_freeform_gradient_plots_when_one_of_its_points_shows() {
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
+    for (stop, point) in [(Some(0.0), 1.0), (Some(1.0), 0.0), (None, 0.0)] {
+        let mut g = clear_gradient();
+        g.gradient.kind = GradientKind::Freeform;
+        match stop {
+            Some(opacity) => g.gradient.stops.iter_mut().for_each(|s| s.opacity = opacity),
+            None => g.gradient.stops.clear(),
+        }
+        let points = vec![FreeformPoint { opacity: point, ..FreeformPoint::new(Point::new(30.0, 20.0), Color::BLACK) }];
+        g.freeform = Some(Freeform { points, ..Freeform::default() });
+        let appearance = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0);
+        let d = doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), appearance)]);
+        assert_eq!(text(&plot(&d, &opts(&d))) != "IN;PU;SP0;", point > 0.0, "stops at {stop:?}, point at {point}");
+    }
+}
+
+/// A clipping path, or clipping type, whose stroke is a gradient of only clear stops is drawn in
+/// its fill, below the art it clips.
+#[test]
+fn a_clear_gradient_stroke_leaves_a_clipping_path_to_its_fill() {
+    let (blue, clear) = (Paint::solid(Color::rgb8(0, 0, 255)), Paint::Gradient(Box::new(clear_gradient())));
+    for is_type in [false, true] {
+        let d = doc_with(|d| {
+            let clip = if is_type {
+                let style = CharStyle { size: 30.0, fill: blue.clone(), stroke: clear.clone(), stroke_width: 1.0, ..CharStyle::default() };
+                Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 60.0), "O", style))))
+            } else {
+                Node::path(d.alloc_id(), rect(20.0, 20.0, 60.0, 60.0), Appearance::basic(blue.clone(), clear.clone(), 1.0))
+            };
+            let clipped = stroked(d, line((0.0, 50.0), (200.0, 50.0)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(clipped)]);
+            group.set_clips(true);
+            vec![group]
+        });
+        assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255], [0, 0, 0]], "type: {is_type}");
+    }
 }
 
 /// An object or group at 0% opacity shows nothing, and a fill or stroke at 0% opacity gives a
