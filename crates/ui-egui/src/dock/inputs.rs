@@ -112,7 +112,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                session.recent_colors.clone(),
+                borrowed(ctx, "recent-colors", &session.recent_colors),
                 session.selected_freeform_point(),
                 session.shown_stop(),
                 session.previews_stop(),
@@ -245,7 +245,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ),
         ),
         // Browser state itself is in BodyInputs. The recent strip and option link read session state.
-        "swatches" => generation(ctx, id, (session.recent_colors.clone(), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover)),
+        "swatches" => generation(
+            ctx,
+            id,
+            (borrowed(ctx, "recent-colors", &session.recent_colors), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover),
+        ),
         _ => 0,
     }
 }
