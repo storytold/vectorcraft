@@ -221,6 +221,7 @@ mod script_include;
 mod script_io;
 mod script_modules;
 mod script_palettes;
+mod script_plugins;
 mod script_print;
 mod script_raster_capture;
 mod script_run;

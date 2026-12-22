@@ -9,7 +9,9 @@ use super::analysis::{
     OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
     outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
-use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, grown_clip, smooth_region};
+use super::compose::{
+    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
+};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
@@ -87,7 +89,11 @@ pub(super) struct Area {
     pub(super) whole: bool,
     /// The clipped paths where a gradient or mesh shows in this raster.
     pub(super) gradients: Vec<PathData>,
-    /// The bounds of the art whose gaps the clip can cover ([`Builder::silhouette`]).
+    /// The bounds of the parts of the clip that the art can leave open ([`Builder::leaves_open`]). The
+    /// opaque image is clipped to the pixels the art paints when there are any.
+    gapped: Vec<PathData>,
+    /// The bounds of the art whose gaps the image can cover ([`Builder::silhouette`]), and
+    /// [`Self::gapped`] when the outline of its painted pixels has too many corners.
     loose: Vec<PathData>,
     /// The part of this raster's outline on the first region noted for decode failures that counts
     /// one. Without such regions, a decode failure marks the whole outline.
@@ -120,6 +126,17 @@ struct Raster {
     height: u32,
     xf: Affine,
     clip: Option<PathData>,
+    /// The outline of the pixels the art paints, when the image's [`ImageClip::gapped`] is set.
+    /// `None` when that outline has too many corners.
+    painted: Option<PathData>,
+}
+
+/// What a group's image is clipped to.
+struct ImageClip {
+    path: PathData,
+    /// The opaque image can cover gaps in its art inside `path`, so it is clipped to the pixels the
+    /// art paints too.
+    gapped: bool,
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
@@ -212,9 +229,14 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
-    let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
+    let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
+    // Effects and envelopes replace the placed documents in them with their files' art, whose
+    // colors name the files' swatches.
+    tmp.separate_placed_swatches();
+    let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let placed_swatches = baked.private_placed_swatches().clone();
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
     // Mounted resource definitions are not destination swatches. Resolve only definitions
@@ -223,6 +245,7 @@ fn plan_keeping(
     resources.swatch_groups = src.swatch_groups.clone();
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
+    sc.placed_swatches = placed_swatches;
     let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
@@ -232,6 +255,7 @@ fn plan_keeping(
         })
         .unzip();
     sc.prepare_patterns();
+    drop(reads);
     sc.refresh_image_alpha();
     let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
@@ -350,7 +374,8 @@ fn plan_keeping(
                 // around its art.
                 let drawn = shown(&art);
                 let failed = vectorcraft_render::decode_failures();
-                let raster = render_raster(&baked, &drawn, a.rect, a.ppi, a.clip.clone(), o)?;
+                let clip = a.clip.clone().map(|path| ImageClip { path, gapped: !a.gapped.is_empty() });
+                let raster = render_raster(&baked, &drawn, a.rect, a.ppi, clip, o)?;
                 if vectorcraft_render::decode_failures() > failed {
                     a.undecoded_anywhere = true;
                     let outline = a.outline();
@@ -379,7 +404,18 @@ fn plan_keeping(
                         a.undecoded = vec![outline];
                     }
                 }
-                Some(raster)
+                if raster.painted.is_none() {
+                    a.loose.append(&mut a.gapped);
+                } else {
+                    a.loose.clear();
+                }
+                // Art that paints no pixel has no image.
+                if raster.painted.as_ref().is_some_and(PathData::is_empty) {
+                    a.gradients.clear();
+                    None
+                } else {
+                    Some(raster)
+                }
             }
             None => None,
         };
@@ -915,7 +951,7 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
 /// composited; `cmyk`: in a CMYK document); `None` when it paints nothing.
 fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Regions, Option<Area>)> {
-    let mut b = Builder { cmyk, ..Default::default() };
+    let mut b = Builder { cmyk, see_through_images: o.no_transparency.as_ref(), ..Default::default() };
     let elems: Vec<Elem> = plain.iter().filter_map(|n| b.elem(n)).collect();
     if b.shapes.is_empty() {
         return None;
@@ -1005,6 +1041,18 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
             })
             .collect()
     };
+    // An opaque image covers its clip. The art leaves nothing open where a covering shape paints.
+    let gapped: Vec<PathData> = if silhouette.is_some() {
+        b.gapped_bounds(&elems)
+    } else if o.clips_opaque_images() {
+        let paints = b.painting(&elems);
+        let leaves_open = b.leaves_open(&elems);
+        let covers = |i: usize, sources: &[usize]| paints[i] && !leaves_open[i] && !(clips_count() && b.hidden(i, sources));
+        let open = complex.iter().map(|&k| &regions[k]).filter(|r| !r.sources.iter().any(|&i| covers(i, &r.sources)));
+        open.filter_map(|r| r.path.bounds()).map(shapes::rectangle).collect()
+    } else {
+        vec![]
+    };
     let area = raster_rect.map(|rect| {
         let of_regions = || PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect());
         let clip = silhouette.or_else(|| o.clip_complex_regions.then(of_regions));
@@ -1015,6 +1063,7 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
             clip: clip.filter(|c| !c.is_empty()),
             whole: all,
             gradients,
+            gapped,
             loose: loose.unwrap_or_default(),
             undecoded: vec![],
             undecoded_anywhere: false,
@@ -1321,7 +1370,7 @@ fn split(
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
 /// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
 /// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
-fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
+fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<ImageClip>, o: &FlattenOptions) -> Result<Raster> {
     if !vectorcraft_render::tracks_band_fallback_images() {
         return draw_raster(doc, art, rect, ppi, clip, o);
     }
@@ -1336,17 +1385,45 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
 }
 
 /// [`render_raster`] without noting its Rasterize band fallbacks.
-fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
-    let scale = raster_scale(rect, ppi);
+fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<ImageClip>, o: &FlattenOptions) -> Result<Raster> {
+    let gapped = clip.as_ref().is_some_and(|c| c.gapped);
+    let mut raster = draw_image(doc, art, rect, ppi, clip.map(|c| c.path), o)?;
+    if gapped {
+        raster.painted = painted_pixels(doc, art, rect, ppi, o)?;
+    }
+    Ok(raster)
+}
+
+/// The area an image of `rect` covers at `scale` pixels per point: a pixel further on each side, in
+/// whole pixels.
+fn raster_region(rect: Rect, scale: f64) -> Rect {
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
-    let clip = clip.map(|c| grown_clip(c, px));
-    let region = Rect::new(
-        rect.x0,
-        rect.y0,
-        rect.x0 + (rect.width() * scale).ceil().max(1.0) / scale,
-        rect.y0 + (rect.height() * scale).ceil().max(1.0) / scale,
-    );
+    Rect::new(rect.x0, rect.y0, rect.x0 + (rect.width() * scale).ceil().max(1.0) / scale, rect.y0 + (rect.height() * scale).ceil().max(1.0) / scale)
+}
+
+/// The outline of the pixels `art` paints in its image of `rect` at `ppi` ([`painted_outline`]),
+/// `None` when it has too many corners. Fails on cancellation.
+fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, o: &FlattenOptions) -> Result<Option<PathData>> {
+    let scale = raster_scale(rect, ppi);
+    let region = raster_region(rect, scale);
+    let tmp = isolated_doc(doc, art.to_vec());
+    let opts = vectorcraft_render::RenderOptions { background: None, ..undecoded_options(o) };
+    let img = vectorcraft_render::Renderer::new().render_region_with(&tmp, region, scale, &opts);
+    vectorcraft_doc::cancel::check()?;
+    let width = img.width as usize;
+    let mask: Vec<bool> = img.pixels.as_chunks::<4>().0.iter().map(|p| p[3] > 0).collect();
+    drop(img);
+    let outline = painted_outline(&mask, width, region.origin(), 1.0 / scale, OUTLINE_CORNERS);
+    vectorcraft_doc::cancel::check()?;
+    Ok(outline)
+}
+
+/// [`draw_raster`] without the outline of its painted pixels.
+fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
+    let scale = raster_scale(rect, ppi);
+    let clip = clip.map(|c| grown_clip(c, 1.0 / scale));
+    let region = raster_region(rect, scale);
     let xf = Affine::translate(region.origin().to_vec2()) * Affine::scale(1.0 / scale);
     let tmp = isolated_doc(doc, art.to_vec());
     let mut r = vectorcraft_render::Renderer::new();
@@ -1365,7 +1442,7 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<
         let (width, height) = vectorcraft_render::region_pixels(region, scale);
         // Past the size of a CMYK image: drawn in screen colours, below.
         if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff(&i)) {
-            return Ok(Raster { blob, width, height, xf, clip });
+            return Ok(Raster { blob, width, height, xf, clip, painted: None });
         }
     }
     let mut img = r.render_region_with(&tmp, region, scale, &opts);
@@ -1426,7 +1503,7 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
-    Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip })
+    Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None })
 }
 
 /// Whether drawing `part` at the flattening raster's scale counts an image decode failure.
@@ -2938,8 +3015,8 @@ pub(super) fn apply_with_repeat_placement(
     for f in plan.flat {
         // A group always has objects.
         let Some(top) = place_of(d, &f.roots) else { continue };
-        // Art hidden entirely is removed.
-        if f.regions.is_empty() && f.area.is_none() {
+        // Art that is hidden entirely or paints nothing is removed.
+        if f.regions.is_empty() && f.raster.is_none() {
             if one_pass {
                 flat.extend(f.roots.iter().map(|r| (*r, vec![])));
             } else {
@@ -3196,6 +3273,10 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
             pixels: None,
         })),
     );
+    let image = match r.painted {
+        Some(painted) => crate::cmd::rasterfx::clip_group(d, painted, FillRule::NonZero, image),
+        None => image,
+    };
     let Some(path) = r.clip else { return image };
     crate::cmd::rasterfx::clip_group(d, path, FillRule::NonZero, image)
 }
