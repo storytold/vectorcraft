@@ -2796,7 +2796,8 @@ snapped to pixels) and, for PNG, `interlaced`. `width` or `height` sets the size
 (with `useArtboards`, each file), `rect` or art bounds gets the scale that makes it that wide or high, within 0.01–64
 pixels per point, and the file stores the resolution that results, as with `ppi`. `width` wins over `height`, and
 either one wins over `ppi` and `scale`. A value that is not a positive number is refused. When that range keeps a
-file from the requested size, the reply's `warnings` name the requested and the written size. CLI `run --export` and
+file from the requested size, the reply's `warnings` name the requested and the written size; they do the same for a
+`ppi` or `scale` of more than 64 pixels per point, which is written at 64. CLI `run --export` and
 `convert` pass `--width N`, `--height N` and `--background V` on as these options for raster outputs. Export for Screens rows keep
 their own size (`scale: "512w"`).
 
