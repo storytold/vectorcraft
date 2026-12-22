@@ -62,6 +62,9 @@ use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
 use crate::text::TextObject;
 
 mod contours;
+mod keys;
+
+pub use keys::rekeyed_spec;
 
 // =====================================================================================
 // Colour / paint interpolation
@@ -6114,12 +6117,16 @@ impl Rail {
         let stops = match anchors {
             Some(ka) => {
                 let mut v: Vec<f64> = Vec::with_capacity(k);
+                let mut used = HashSet::new();
                 for a in ka {
                     let mut s = spine.anchor_length(a).unwrap_or(0.0);
-                    // On a closed spine the key back at the start sits at its far end.
+                    let back = !used.insert(a);
+                    // On a closed spine the key back at the start sits at its far end. One on an
+                    // anchor of its own in the same place sits there with the key before it.
                     if spine.closed
                         && let Some(prev) = v.last()
                         && s <= *prev + 1e-9
+                        && (back || s < *prev - 1e-9)
                     {
                         s += total;
                     }
