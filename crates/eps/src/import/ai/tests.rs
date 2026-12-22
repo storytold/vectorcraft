@@ -8103,6 +8103,67 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
+/// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
+/// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
+/// placed file that shows only its preview.
+#[test]
+fn art_that_loses_its_mixed_inks_is_noted() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let foreign_pdf = |inks: &str, resources: &str, content: &str| {
+        let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
+        let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
+        let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+        pdf_with(&[page], &[function], None)
+    };
+    let foreign = |pdf: &[u8]| {
+        let data = ascii85_comment_lines(pdf);
+        layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
+    };
+    let solid = |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
+    // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
+    // the art is placed.
+    let gradient = |inks: &str, from: &str, to: &str| {
+        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
+        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
+        let pdf = foreign_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q");
+        let r = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)), "{inks} {from} to {to}: {:?}", r.warnings);
+        foreign(&pdf)
+    };
+    let mesh = |other: &str| {
+        let corners: String =
+            [(0, 0), (0, 40), (40, 40), (40, 0)].iter().map(|(x, y)| format!("%_[{other} 0.5 1 {x} {y} {x} {y} 1 {x} {y} 1] /N X#\n")).collect();
+        let inks = "[1 0 0 0 /DeviceCMYK (Harbor) /Separation] [0 1 0 0 /DeviceCMYK (Berry) /Separation] 2 /NChannel";
+        format!("/Mesh X!\n%_[{inks}] /CS X#\n%_[0 0] /P X#\n{corners}%_0 /E X#\n/End X!\n")
+    };
+    let pattern = |art: &str| format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 40 40\n%_0 A\n%_0 Xw\n%_0 Ae\n{art}E\n%AI3_EndPattern\n{}", layer(""));
+    let symbol = |art: &str| format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Patch", art, 5)), layer(""));
+    let brush = |art: &str, kept: bool| {
+        let object = if kept { plugin_object(ART_BRUSH, "Ribbon", RIBBON) } else { String::new() };
+        format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{art}%AI8_EndBrushPattern\n{object}{}", layer(""))
+    };
+    for (what, body, other) in [
+        ("a placed PDF", solid("0.5 1"), solid("0 1")),
+        ("a placed PDF's gradient between inks", gradient("/Harbor /Berry", "1 0", "0 1"), gradient("/Harbor /Berry", "0 0", "0 1")),
+        ("a placed PDF's gradient over a plate", gradient("/Cyan /Harbor", "0.3 0.5", "0.3 1"), gradient("/Cyan /Harbor", "0 0.5", "0 1")),
+        ("a mesh", layer(&mesh("0.5")), layer(&mesh("0"))),
+        ("a pattern's mesh", pattern(&mesh("0.5")), pattern(&mesh("0"))),
+        ("a symbol's mesh", symbol(&mesh("0.5")), symbol(&mesh("0"))),
+        ("a brush's mesh", brush(&mesh("0.5"), true), brush(&mesh("0.5"), false)),
+    ] {
+        let r = read_ok(&body);
+        assert!(r.mixed_inks, "{what}: {:?} {:?}", r.warnings, r.doc);
+        assert!(!read_ok(&other).mixed_inks, "{what}");
+    }
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    let r = read(&placed(true, "[5 0 0 -5 0 200]", "/pics/shape.eps", Some(&preview), "")).unwrap();
+    assert!(r.mixed_inks, "a placed file showing its preview: {:?}", r.warnings);
+    let (_, _, _, r) = one_placed(&placed_eps_file(&red_eps(80, 50, "\n")));
+    assert!(!r.mixed_inks, "a placed EPS with included bytes: {:?}", r.warnings);
+}
+
 /// The usual placement, `/RTransform` `1 0 0 -1 …`, doesn't mirror (with the origin's flip its
 /// determinant is positive), so the art shows upright, as the file's own PDF part draws it: the
 /// PDF's top (red) at the top. Bounds
