@@ -59,6 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    pub fn takes_width_profile(&self) -> bool {
+        matches!(self, Self::Art(_) | Self::Pattern(_))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             BrushKind::Calligraphic(_) => "Calligraphic",
@@ -1900,12 +1904,9 @@ pub fn has_brush(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
 }
 
-/// Does `stroke` draw with a brush of `lib` (the document's [`library`])? [`stroke_pieces`] sizes
-/// brush art from the brush and the stroke weight and does not read the stroke's width profile, so
-/// the profile does not change what such a stroke draws. A stroke without a brush, or one that
-/// names a brush `lib` lacks, draws a plain stroke, which follows the profile.
+/// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
-    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
+    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
 }
 
 /// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
@@ -1920,7 +1921,15 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
+    let w = items()
+        .filter_map(|i| {
+            if let AppearanceItem::Stroke(s) = i {
+                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
+            } else {
+                None
+            }
+        })
+        .fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 

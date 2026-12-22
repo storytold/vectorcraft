@@ -112,6 +112,11 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ease = ease_param(p, C, ease0)?;
     let color_shift = percent_param(p, C, "colorShift", color0, -100.0)?;
+    let rings0 = match base.as_ref().map(|n| &n.kind) {
+        Some(NodeKind::Blend { spec, .. }) => spec.rings,
+        _ => defaults.rings,
+    };
+    let rings = switch_or(p, "rings", rings0, C)?;
     let id = s.edit("Make Blend", |d, sel| {
         wrap(d, sel, &roots, |id, nodes| {
             let (children, starts, matches) = merge_keys(nodes, &starts);
@@ -123,7 +128,7 @@ pub(super) fn blend_make(s: &mut Session, p: &Value) -> Result<Value> {
                 n
             });
             // Pairs of keys that were neighbors in a blend taken in keep their matches.
-            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, matches, ..Default::default() };
+            let mut spec = BlendSpec { spacing, orientation, ease, color_shift, starts, no_spine, rings, matches, ..Default::default() };
             if let NodeKind::Blend { children: old, spec: old_spec } = &n.kind {
                 extend_spine(&mut spec, old, old_spec, &children);
             }
@@ -541,7 +546,8 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         let d = s.prefs.blend_options.unwrap_or_default();
         let spacing = spacing_param(p, C, d.spacing)?;
         let orientation = orientation_param(p, C, d.orientation)?;
-        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation, ..d });
+        let rings = switch_or(p, "rings", d.rings, C)?;
+        s.prefs.blend_options = Some(BlendDefaults { spacing, orientation, rings, ..d });
         return Ok(json!({ "defaults": true }));
     };
     let no_spine = if id.is_some() { cur.no_spine } else { any_without_spine(s) };
@@ -558,7 +564,9 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
     let orientation = orientation_param(p, C, cur.orientation)?;
     let ease = ease_param(p, C, cur.ease)?;
     let color_shift = percent_param(p, C, "colorShift", cur.color_shift, -100.0)?;
+    let rings = switch_or(p, "rings", cur.rings, C)?;
     let (has_orientation, has_kind, has_ramp, has_shift) = (given("orientation"), given("easingType"), given("ramp"), given("colorShift"));
+    let has_rings = given("rings");
     let set = |spec: &mut BlendSpec| {
         // A spacing mode without a count keeps the count of a blend already in that mode.
         let same_mode = std::mem::discriminant(&spacing) == std::mem::discriminant(&spec.spacing);
@@ -576,6 +584,9 @@ pub(super) fn blend_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if has_shift {
             spec.color_shift = color_shift;
+        }
+        if has_rings {
+            spec.rings = rings;
         }
         let picked: Vec<(usize, u32)> =
             starts.iter().enumerate().filter_map(|(i, a)| a.filter(|&a| spec.start(i) != Some(a as usize)).map(|a| (i, a))).collect();
@@ -713,6 +724,7 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
             v["starts"] = json!((0..keys.len()).map(|i| spec.start(i)).collect::<Vec<_>>());
             v["keys"] = json!(keys.iter().map(|k| k.0).collect::<Vec<_>>());
             v["hasSpine"] = json!(!spec.no_spine);
+            v["rings"] = json!(spec.rings);
             if let Some(NodeKind::Blend { children, .. }) = s.doc()?.doc.node(id).map(|n| &n.kind)
                 && let Some((path, anchors)) = live::blend_spine(children, &spec)
                 && let Some(sp) = path.subpaths.first()
@@ -727,6 +739,7 @@ pub(super) fn blend_info(s: &mut Session, _: &Value) -> Result<Value> {
             let d = s.prefs.blend_options.unwrap_or_default();
             let mut v = blend_options_json(d.spacing, d.orientation);
             v["target"] = json!("defaults");
+            v["rings"] = json!(d.rings);
             v
         }
     })

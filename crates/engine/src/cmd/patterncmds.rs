@@ -20,7 +20,7 @@ use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_pai
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::frame_marker;
-use super::edit::{outermost, selected_roots};
+use super::edit::{outermost, outermost_once, selected_roots};
 use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::{
@@ -972,8 +972,7 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = s.edit("Transform Patterns", |d, _| {
         // An object given twice, or with a group that holds it, moves its tiles once.
-        let mut seen = HashSet::new();
-        let moves: Vec<(NodeId, Affine)> = outermost(d, ids).into_iter().filter(|id| seen.insert(*id)).map(|id| (id, m)).collect();
+        let moves: Vec<(NodeId, Affine)> = outermost_once(d, ids).into_iter().map(|id| (id, m)).collect();
         let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
         let mut count = 0;
         for (id, _) in &moves {

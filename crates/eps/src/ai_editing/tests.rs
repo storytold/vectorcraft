@@ -957,6 +957,52 @@ fn layers_have_fourteen_operands() {
     assert!(text.contains("%AI5_BeginLayer\n0 1 0 0 1 0 1 -1 10 200 30 0 70 0 Lb\n(Sub) Ln\n"), "{text}");
 }
 
+/// A template layer comes back as one, and an ordinary layer that is dimmed and doesn't print as an
+/// ordinary layer, at the top, as a sublayer and in a symbol's group.
+#[test]
+fn template_layers_are_told_from_dimmed_layers_that_do_not_print() {
+    let layers = |doc: &mut Document| -> Vec<Arc<Node>> {
+        let mut layer = |name: &str, dim: Option<u8>, is_template: bool| {
+            let square =
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(solid(BRAND), Paint::None, 0.0));
+            let mut n = Node::layer(doc.alloc_id(), name, LayerColor::Preset(0));
+            if let NodeKind::Layer { template, printable, dim_images, children, .. } = &mut n.kind {
+                (*template, *printable, *dim_images) = (is_template, is_template, dim);
+                children.push(Arc::new(square));
+            }
+            Arc::new(n)
+        };
+        vec![layer("Notes", None, true), layer("Draft", Some(30), false)]
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let mut holder = Node::layer(doc.alloc_id(), "Holder", LayerColor::Preset(1));
+    *holder.children_mut().unwrap() = layers(&mut doc);
+    let held = layers(&mut doc);
+    let art = Arc::new(Node::group(doc.alloc_id(), held));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+    doc.layers = layers(&mut doc);
+    doc.layers.push(Arc::new(holder));
+
+    let back = read_back(&doc);
+    let options = |roots: &[Arc<Node>]| {
+        let mut found = vec![];
+        for root in roots {
+            root.walk(&mut |n| {
+                if let NodeKind::Layer { template, printable, dim_images, .. } = n.kind
+                    && n.name.as_deref() != Some("Holder")
+                {
+                    found.push((n.name.clone().unwrap_or_default(), template, printable, dim_images));
+                }
+            });
+        }
+        found
+    };
+    let want = [("Notes".to_string(), true, false, Some(50)), ("Draft".to_string(), false, false, Some(30))];
+    assert_eq!(options(&back.layers[..2]), want, "at the top");
+    assert_eq!(options(&back.layers[2..]), want, "sublayers");
+    assert_eq!(options(std::slice::from_ref(&back.symbols[0].art)), want, "in a symbol");
+}
+
 #[test]
 fn layers_are_named_as_xml_ids_after_their_names() {
     let mut doc = sample();
@@ -1885,6 +1931,196 @@ fn a_layer_with_crop_marks_keeps_its_art_and_gets_the_marks() {
         let marks = members[1].visual_bounds().unwrap();
         assert!(marks.x0 < at.x0 - 1.0 && marks.x1 > at.x1 + 1.0, "clipping {clipping}: {marks:?}");
     }
+}
+
+/// A layer dressed by `look` (red `fill`, or a Transform effect with those params) that holds a
+/// green square and the template sublayer `Notes`, which holds a blue square when `drawn`.
+fn dressed(doc: &mut Document, look: Option<serde_json::Value>, drawn: bool) -> Node {
+    let mut square = |r: Rect, c: Color| Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(solid(c), Paint::None, 0.0));
+    let green = square(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+    let blue = square(Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.extend(drawn.then(|| Arc::new(blue)));
+    }
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    *art.children_mut().unwrap() = vec![Arc::new(green), Arc::new(notes)];
+    match look {
+        None => art.appearance.set_fill(solid(Color::rgb(1.0, 0.0, 0.0))),
+        Some(params) => art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }),
+    }
+    art
+}
+
+/// The boxes of the paths in `n` that print, in order, to a hundredth of a point, and the layers
+/// that don't print.
+fn printed_boxes(n: &Arc<Node>) -> (Vec<[i64; 4]>, Vec<Arc<Node>>) {
+    fn walk(n: &Arc<Node>, boxes: &mut Vec<[i64; 4]>, kept: &mut Vec<Arc<Node>>) {
+        if matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return kept.push(n.clone());
+        }
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 100.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, boxes, kept);
+        }
+    }
+    let (mut boxes, mut kept) = (vec![], vec![]);
+    walk(n, &mut boxes, &mut kept);
+    (boxes, kept)
+}
+
+/// A layer's own fill and geometry effects are written as the pages draw them, without the art of
+/// its template sublayers, on the layers and in a symbol's art. The template sublayer keeps its art.
+#[test]
+fn a_layers_appearance_is_written_without_its_template_sublayers() {
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    let copies = serde_json::json!({"moveH": 5, "copies": 2});
+    // Each look and the template's blue square as the canvas shows it: in its place, scaled about the
+    // center of all the layer's art, (45, 35), and the copy farthest from the original.
+    let looks = [(None, [6000, 4000, 8000, 6000]), (Some(half), [5250, 3750, 6250, 4750]), (Some(copies), [7000, 4000, 9000, 6000])];
+    for (look, blue) in looks {
+        for in_symbol in [false, true] {
+            let read = |drawn: bool| {
+                let mut doc = Document::new(100.0, 80.0);
+                let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+                if in_symbol {
+                    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+                } else {
+                    doc.layers = vec![art];
+                }
+                let back = read_back(&doc);
+                printed_boxes(if in_symbol { &back.symbols[0].art } else { &back.layers[0] })
+            };
+            let ((boxes, kept), (without, _)) = (read(true), read(false));
+            assert_eq!(boxes, without, "{look:?}, in a symbol {in_symbol}: the art that prints");
+            if look.is_none() {
+                let green = [1000, 1000, 3000, 3000];
+                assert_eq!(boxes, [green, green], "in a symbol {in_symbol}: the layer's fill and the square");
+            }
+            let [notes] = kept.as_slice() else { panic!("{look:?}, in a symbol {in_symbol}: {} layers that don't print", kept.len()) };
+            assert!(notes.is_template() && notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
+            let held: Vec<_> = notes.children().unwrap().iter().flat_map(|c| printed_boxes(c).0).collect();
+            assert_eq!(held, [blue], "{look:?}, in a symbol {in_symbol}: the template's art");
+        }
+    }
+}
+
+/// A layer with a fill or an effect inside a template layer, also one that is itself in a filled
+/// layer: its own template sublayer keeps its art, and the layer's appearance is baked without it.
+#[test]
+fn template_sublayers_inside_a_template_layer_keep_their_art() {
+    /// The boxes of the paths in `n`, in order: those outside the layer `Notes`, then those in it.
+    fn boxes(n: &Node, in_notes: bool, found: &mut [Vec<[f64; 4]>; 2]) {
+        let in_notes = in_notes || n.name.as_deref() == Some("Notes");
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            found[usize::from(in_notes)].push([b.x0, b.y0, b.x1, b.y1]);
+        }
+        for c in n.children().into_iter().flatten() {
+            boxes(c, in_notes, found);
+        }
+    }
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    // The template layer inside a layer that a Transform effect scales keeps its art together.
+    let mut doc = Document::new(100.0, 80.0);
+    let art = Arc::new(dressed(&mut doc, None, true));
+    let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+    if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+        (*children, *template) = (vec![art], true);
+    }
+    let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+    around.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: half.clone(), visible: true });
+    *around.children_mut().unwrap() = vec![Arc::new(outer)];
+    doc.layers = vec![Arc::new(around)];
+    let mut found = [vec![], vec![]];
+    boxes(&baked(&doc).unwrap().layers[0], false, &mut found);
+    // The green square comes before the layer's fill, which also paints the shape of the blue one.
+    let (green, blue) = (found[0].first().unwrap(), found[1].last().unwrap());
+    let apart = [blue[0] - green[0], blue[1] - green[1]];
+    assert!((apart[0] - 25.0).abs() < 1e-6 && (apart[1] - 15.0).abs() < 1e-6, "the squares at half their distance: {apart:?}");
+
+    for (look, in_filled) in [(None, false), (Some(half.clone()), false), (None, true), (Some(half), true)] {
+        let [[art, notes], [without, empty]] = [true, false].map(|drawn| {
+            let mut doc = Document::new(100.0, 80.0);
+            let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+            let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+            if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+                (*children, *template) = (vec![art], true);
+            }
+            if in_filled {
+                let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+                around.appearance.set_fill(solid(Color::rgb(1.0, 1.0, 0.0)));
+                *around.children_mut().unwrap() = vec![Arc::new(outer)];
+                outer = around;
+            }
+            doc.layers = vec![Arc::new(outer)];
+            let baked = baked(&doc).unwrap();
+            let mut found = [vec![], vec![]];
+            boxes(&baked.layers[0], false, &mut found);
+            found
+        });
+        assert!(!art.is_empty(), "{look:?}, in a filled layer {in_filled}: the layer's art");
+        assert_eq!(art, without, "{look:?}, in a filled layer {in_filled}: the layer's appearance");
+        assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}, in a filled layer {in_filled}: the template sublayer's art");
+        // The Transform scales the square about the center of all the layer's art, (45, 35).
+        let blue = if look.is_none() { [60.0, 40.0, 80.0, 60.0] } else { [52.5, 37.5, 62.5, 47.5] };
+        assert_eq!(notes, [blue], "{look:?}, in a filled layer {in_filled}: the template sublayer's square");
+    }
+}
+
+/// The template sublayer of a filled layer keeps its art inside an Intertwine object, whose members keep
+/// their order.
+#[test]
+fn a_template_sublayer_in_an_intertwine_object_keeps_its_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    let members = std::mem::take(art.children_mut().unwrap());
+    let ids: Vec<NodeId> = members.iter().map(|n| n.id).collect();
+    let twined = Node::new(doc.alloc_id(), NodeKind::Intertwine { children: members });
+    let id = twined.id;
+    art.children_mut().unwrap().push(Arc::new(twined));
+    doc.layers = vec![Arc::new(art)];
+    let baked = baked(&doc).unwrap();
+    let held = baked.node(id).unwrap().children().unwrap();
+    assert_eq!(held.iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    assert!(held[1].is_template() && held[1].visible, "the template sublayer");
+    let art: Vec<_> = held[1].children().unwrap().iter().map(|n| n.geometric_bounds()).collect();
+    assert_eq!(art, [Some(Rect::new(60.0, 40.0, 80.0, 60.0))], "the template sublayer's art");
+}
+
+/// The objects of a template sublayer that is put back have ids that no other object has, and the
+/// layers of a template layer beside it, a hidden one without art included, stay.
+#[test]
+fn template_sublayers_put_back_keep_the_ids_apart() {
+    let template = |doc: &mut Document, visible: bool, held: Vec<Arc<Node>>| {
+        let mut n = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(2));
+        n.visible = visible;
+        if let NodeKind::Layer { children, template, .. } = &mut n.kind {
+            (*children, *template) = (held, true);
+        }
+        Arc::new(n)
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5, "copies": 2})), true);
+    let notes = art.children().unwrap()[1].id;
+    let empty = template(&mut doc, false, vec![]);
+    let beside = template(&mut doc, true, vec![empty.clone()]);
+    doc.layers = vec![Arc::new(art), beside.clone()];
+    let baked = baked(&doc).unwrap();
+    let (mut ids, mut objects, mut templates) = (HashSet::new(), 0, vec![]);
+    baked.walk(|n| {
+        ids.insert(n.id);
+        objects += 1;
+        if n.is_template() {
+            templates.push((n.id, n.visible));
+        }
+    });
+    assert_eq!(ids.len(), objects);
+    assert_eq!(templates, [(notes, true), (beside.id, true), (empty.id, false)]);
 }
 
 #[test]
@@ -3622,6 +3858,25 @@ fn copies_of_images_past_the_image_data_limit_are_left_out() {
     }
 }
 
+/// An image mask counts with its packed samples: 10 × 2 pixels are two rows of two bytes and a line
+/// end of two.
+#[test]
+fn image_masks_count_toward_the_image_data_limit_as_packed() {
+    let mut doc = Document::new(200.0, 100.0);
+    let im = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    for _ in 0..3 {
+        let mut copy = im.clone();
+        copy.id = doc.alloc_id();
+        put(&mut doc, copy);
+    }
+    for (limit, written) in [(18, 3), (17, 2)] {
+        let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(limit));
+        let out = export_ai_editing(&doc, &opts());
+        writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+        assert_eq!(String::from_utf8_lossy(&out.unwrap().program).matches("%AI5_BeginRaster").count(), written, "{limit}");
+    }
+}
+
 /// Linked images count with the previews of their placed files: the copies past the limit are left
 /// out, the first copy of each file is kept.
 #[test]
@@ -4642,14 +4897,30 @@ fn colorized_image_doc(paint: Paint, overprint: bool) -> Document {
     let mut doc = Document::new(200.0, 100.0);
     doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
     doc.swatches.push(Swatch { name: "Navy".into(), paint: solid(Color::cmyk(1.0, 0.8, 0.0, 0.3)), global: true, spot: true });
-    let gray = image::GrayAlphaImage::from_raw(3, 1, vec![0, 255, 128, 255, 255, 128]).unwrap();
-    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let im = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 128)], 3, paint, overprint);
     let layer = doc.layers[0].id;
-    let mut im = image_node(&mut doc, ImageBlob::png(png), (3, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
-    im.extras_mut().colorize = Some(Box::new(paint));
-    im.extras_mut().colorize_overprint = overprint;
     doc.insert(Some(layer), usize::MAX, im).unwrap();
     doc
+}
+
+/// A grayscale image of `pixels` (each a gray level and its alpha), `width` a row, 10 points a pixel
+/// at (10, 10), colorized with `paint`, its color overprinting with `overprint`.
+fn colorized_image(doc: &mut Document, pixels: &[(u8, u8)], width: u32, paint: Paint, overprint: bool) -> Node {
+    let height = pixels.len() as u32 / width;
+    let gray = image::GrayAlphaImage::from_raw(width, height, pixels.iter().flat_map(|(g, a)| [*g, *a]).collect()).unwrap();
+    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let mut im = image_node(doc, ImageBlob::png(png), (width, height), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(paint));
+    im.extras_mut().colorize_overprint = overprint;
+    im
+}
+
+/// The gray levels of a black-and-white image of 10 × 2 pixels, wider than a byte of 1-bit samples.
+const LINES: [u8; 20] = [0, 255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 0, 255, 0, 255];
+
+/// [`LINES`] as opaque pixels.
+fn lines_pixels() -> Vec<(u8, u8)> {
+    LINES.iter().map(|g| (*g, 255)).collect()
 }
 
 /// The program written from `doc`, its binary samples read as text with replacement characters.
@@ -4710,16 +4981,429 @@ fn a_colorized_image_keeps_its_spot_ink() {
     assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
 }
 
-/// An image colorized with a process color is written in its own gray levels, as before, with a
-/// warning: the data has no form for it that the reader colorizes again.
+/// A black-and-white image colorized with a process or global color is written as an image mask with
+/// that color as the fill before it: 1 bit a pixel, 0 where the color paints, each row padded to a
+/// whole byte. It reads back colorized with the same pixels, its overprint, name and opacity mask
+/// kept, and the art under it shows between its lines.
 #[test]
-fn a_process_colorized_image_is_written_gray_with_a_warning() {
-    let doc = colorized_image_doc(solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+fn a_black_and_white_image_keeps_its_process_color() {
+    // GUARDS: it was written as an opaque gray image, a white box over the art under it (#13934).
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    for (paint, overprint, fill) in [(solid(blue), false, " 0 0 1 Xa\n0 O\n"), (linked("Brand", blue, 0.5), true, " 0 0 1 (Brand) 0.5 1 Xk\n1 O\n")] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Brand".into(), paint: solid(blue), global: true, spot: false });
+        let layer = doc.layers[0].id;
+        let mut im = named(colorized_image(&mut doc, &lines_pixels(), 10, paint.clone(), overprint), "Lines");
+        let cover = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
+        im.extras_mut().mask = Some(Box::new(OpacityMask::new(cover, false)));
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{fill}: {:?}", out.warnings);
+        let text = image_program(&doc);
+        assert!(text.contains(&format!("{fill}%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n")), "{text}");
+        assert!(text.contains(" 0 0 10 2 10 2 1 1 0 0 1 1 4 4 0 0\n%%BeginData: 8\n"), "{text}");
+        assert!(text.contains("%%EndData\nXH\n%AI5_EndRaster\nF\n"), "{text}");
+        let samples = [0b0100_1110, 0b1000_0000, 0b1011_0001, 0b0100_0000];
+        let marked = [b"XI\r\n".as_slice(), &samples, b"%%EndData"].concat();
+        assert!(out.program.windows(marked.len()).any(|w| w == marked), "{text}");
+
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+        let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(pixels, LINES);
+        assert_eq!(n.name.as_deref(), Some("Lines"));
+        assert!(n.extras().mask.is_some(), "{fill}: the opacity mask is lost");
+        assert_eq!(n.extras().colorize_overprint, overprint);
+        let Some(Paint::Solid { color, swatch, tint }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+        let Paint::Solid { color: want, swatch: want_swatch, tint: want_tint } = &paint else { panic!("{paint:?}") };
+        assert_eq!((color.to_rgba8(1.0), swatch, tint), (want.to_rgba8(1.0), want_swatch, want_tint));
+    }
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let under = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::rgb(1.0, 1.0, 0.0));
+    doc.insert(Some(layer), usize::MAX, under).unwrap();
+    let im = colorized_image(&mut doc, &lines_pixels(), 10, solid(blue), false);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(pixels_apart(&doc, &read_back(&doc)), 0);
+}
+
+/// Pixels that are clear stay clear in an image mask, whatever their gray level.
+#[test]
+fn a_black_and_white_images_clear_pixels_stay_clear() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = colorized_image(&mut doc, &[(0, 255), (0, 0), (255, 0), (255, 255)], 4, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, mask) = colorized_read_back(&doc);
+    assert!(n.extras().colorize.is_some() && mask.is_none(), "{:?}", n.extras());
+    assert_eq!(pixels, [0, 255, 255, 255]);
+}
+
+/// A second copy of a black-and-white image, cut to a small clipping path, is written as an image
+/// mask of the part the path shows.
+#[test]
+fn a_part_of_a_black_and_white_image_is_an_image_mask() {
+    let pixels: Vec<_> = (0..64u32 * 64).map(|i| (if (i / 64 + i % 64 * 3) % 5 < 2 { 0 } else { 255 }, 255)).collect();
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut whole = colorized_image(&mut doc, &pixels, 64, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(im) = &mut whole.kind else { panic!("{:?}", whole.kind) };
+    im.xf = Affine::translate((10.0, 10.0));
+    let mut part = whole.clone();
+    part.id = doc.alloc_id();
+    let NodeKind::Image(im) = &mut part.kind else { panic!("{:?}", part.kind) };
+    im.xf = Affine::translate((100.0, 10.0));
+    let edge = clipping(&mut doc, shapes::rectangle(Rect::new(120.0, 30.0, 129.0, 39.0)));
+    let cut = group(&mut doc, vec![edge, part], true);
+    for n in [whole, cut] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    // The part is the 9 × 9 pixels the path shows and 2 more on each side: 13 pixels, 2 bytes a row.
+    assert_eq!(sample_sizes(&doc), [64 * 8 + 4, 13 * 2 + 4]);
+    let back = read_back(&doc);
+    let st = vectorcraft_testkit::raster::perceptual_diff(
+        &vectorcraft_testkit::raster::render_artboard(&doc),
+        &vectorcraft_testkit::raster::render_artboard(&back),
+        8.0,
+    );
+    assert!((st.bad_pixels as f64) < 0.002 * st.pixels as f64, "{} of {} pixels differ", st.bad_pixels, st.pixels);
+    let mut colorized = 0;
+    back.walk(|n| colorized += usize::from(n.extras().colorize.is_some()));
+    assert_eq!(colorized, 2);
+}
+
+/// A copy of a black-and-white image written as the part its opacity mask shows is written as an
+/// image mask of all its pixels when the mask is left out for the object limit.
+#[test]
+fn a_masked_black_and_white_copy_whose_mask_is_left_out_is_a_whole_image_mask() {
+    let pixels: Vec<_> = (0..64u32 * 64).map(|i| (if (i / 64 + i % 64 * 3) % 5 < 2 { 0 } else { 255 }, 255)).collect();
+    let mut doc = Document::new(700.0, 700.0);
+    let layer = doc.layers[0].id;
+    let whole = colorized_image(&mut doc, &pixels, 64, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let mut masked = whole.clone();
+    masked.id = doc.alloc_id();
+    let squares =
+        (0..6).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0 + 10.0, 10.0, f64::from(i) * 10.0 + 15.0, 50.0), Color::WHITE)).collect();
+    let art = group(&mut doc, squares, false);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    for n in [whole, masked] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let all = 64 * 8 + 4;
+    let (mut left_out, mut kept) = (0, 0);
+    for (max, mask, _, shown) in samples_within_each_limit(&doc) {
+        if shown.len() < 2 {
+            continue;
+        }
+        if mask {
+            assert!(shown[1] < all, "room for {max}: {shown:?}");
+            kept += 1;
+            continue;
+        }
+        left_out += 1;
+        assert_eq!(shown, [all, all], "room for {max}");
+        let program = export_within(&doc, &opts(), max).unwrap().program;
+        let text = String::from_utf8_lossy(&program).replace("\r\n", "\n");
+        assert_eq!(text.matches(" 0 0 64 64 64 64 1 1 0 0 1 1 4 4 0 0\n").count(), 2, "room for {max}");
+        let (back, _) = crate::ai_alone(&program).unwrap();
+        let mut colorized = 0;
+        back.walk(|n| colorized += usize::from(n.extras().colorize.is_some()));
+        assert_eq!(colorized, 2, "room for {max}");
+    }
+    assert!(left_out > 0 && kept > 0, "{left_out} limits left the mask out, {kept} kept it");
+}
+
+/// Copies of one image colorized with different colors, opaque or not and overprinting or not, are
+/// each written in their own way, one after another.
+#[test]
+fn copies_of_an_image_are_each_colorized_in_their_own_way() {
+    let mut doc = Document::new(400.0, 100.0);
+    let layer = doc.layers[0].id;
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let first = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 255)], 3, solid(blue), false);
+    // The color, whether white is opaque, and whether the color overprints.
+    let copies = [(blue, false, false), (blue, false, true), (Color::rgb(1.0, 0.0, 0.0), false, false), (blue, true, false), (blue, false, false)];
+    for (color, opaque, overprint) in copies {
+        let mut copy = first.clone();
+        copy.id = doc.alloc_id();
+        copy.extras_mut().colorize = Some(Box::new(solid(color)));
+        copy.extras_mut().colorize_opaque = opaque;
+        copy.extras_mut().colorize_overprint = overprint;
+        doc.insert(Some(layer), usize::MAX, copy).unwrap();
+    }
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED, writer::COLORIZED_OVERPRINT]);
+    let back = read_back(&doc);
+    let shown: Vec<Vec<u8>> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            back.images[&im.key].rgba().unwrap().2
+        })
+        .collect();
+    let in_color = |[r, g, b]: [u8; 3]| vec![r, g, b, 255, r, g, b, 127, r, g, b, 0];
+    let (clear, red) = (in_color([0, 0, 255]), in_color([255, 0, 0]));
+    // White less blue's red and green at 127 of 255.
+    let tinted = vec![0, 0, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255];
+    assert_eq!(shown, [clear.clone(), clear.clone(), red, tinted, clear]);
+}
+
+/// How much of the color a colored, partly transparent pixel shows is rounded once, as the canvas
+/// rounds it.
+#[test]
+fn a_colorized_images_alpha_is_the_coverage_the_canvas_draws() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let px = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 40, 0, 0, 0, 255]).unwrap();
+    let blob = ImageBlob::png(png_of(px.into()));
+    let cover = blob.coverage().unwrap().2;
+    assert_eq!(cover, [31, 255]);
+    let mut im = image_node(&mut doc, blob, (2, 1), Affine::translate((10.0, 10.0)), None);
+    im.extras_mut().colorize = Some(Box::new(solid(Color::rgb(0.0, 0.0, 1.0))));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    let back = read_back(&doc);
+    let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let alpha: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[3]).collect();
+    assert_eq!(alpha, cover);
+}
+
+/// Black-and-white images colorized with a process color in a symbol's art and a pattern's tile read
+/// back colorized there.
+#[test]
+fn black_and_white_images_in_symbols_and_tiles_keep_their_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    let picture = colorized_image(&mut doc, &lines_pixels(), 10, blue.clone(), false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(picture) });
+    let one = instance(&mut doc, "Picture", Affine::translate((50.0, 10.0)));
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    let art = colorized_image(&mut doc, &lines_pixels(), 10, blue, false);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 120.0, 40.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 50.0, 200.0, 100.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+
+    fn images<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            out.push(n);
+        }
+        for c in n.children().into_iter().flatten() {
+            images(c, out);
+        }
+    }
+    let back = read_back(&doc);
+    let tile = back.pattern("Pic").expect("the pattern is defined");
+    for (place, art) in [("symbol", vec![&back.symbols[0].art]), ("tile", tile.art.iter().collect())] {
+        let mut found = vec![];
+        for n in art {
+            images(n, &mut found);
+        }
+        let [n] = found[..] else { panic!("{place}: {found:#?}") };
+        let NodeKind::Image(im) = &n.kind else { panic!("{place}: {:?}", n.kind) };
+        let color = n.extras().colorize.as_deref().and_then(Paint::color).map(|c| c.to_rgba8(1.0));
+        assert_eq!(color, Some(Color::rgb(0.0, 0.0, 1.0).to_rgba8(1.0)), "{place}");
+        let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(pixels, LINES, "{place}");
+    }
+}
+
+/// A grayscale image colorized with a process color, which the data has no form for that the reader
+/// colorizes again, is written in that color, with a warning. How much of the color each pixel shows
+/// is its alpha channel, so the art under it still shows.
+#[test]
+fn a_process_colorized_gray_image_is_written_in_its_color_with_a_warning() {
+    let doc = colorized_image_doc(solid(Color::rgb(0.0, 0.0, 1.0)), false);
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
-    assert!(image_program(&doc).contains("/DeviceGray XN\n"));
+    let text = image_program(&doc);
+    assert!(text.contains("/DeviceRGB XN\n") && text.contains(" 0 0 3 1 3 1 8 3 1 17 1 0 4 4 0 0\n"), "{text}");
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    assert!(n.extras().colorize.is_none());
+    let NodeKind::Image(from) = &doc.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let cover = doc.images[&from.key].coverage().unwrap().2;
+    assert_eq!(cover, [255, 127, 0]);
+    let want: Vec<u8> = cover.iter().flat_map(|a| [0, 0, 255, *a]).collect();
+    assert_eq!(back.images[&im.key].rgba().unwrap().2, want);
+
+    let overprinting = colorized_image_doc(solid(Color::rgb(0.0, 0.0, 1.0)), true);
+    assert_eq!(export_ai_editing(&overprinting, &opts()).unwrap().warnings, [writer::COLORIZED, writer::COLORIZED_OVERPRINT]);
+
+    // A CMYK color keeps its inks, a gray one its level.
+    for (color, space, operands, pixel) in [
+        (Color::cmyk(0.0, 1.0, 1.0, 0.0), "/DeviceCMYK XN\n", " 8 4 1 18 1 0 4 4 0 0\n", vec![0u8, 255, 255, 0]),
+        (Color::gray(0.6), "/DeviceGray XN\n", " 8 1 1 16 1 0 4 4 0 0\n", vec![102]),
+    ] {
+        let doc = colorized_image_doc(solid(color), false);
+        let text = image_program(&doc);
+        assert!(text.contains(space) && text.contains(operands), "{text}");
+        let program = export_ai_editing(&doc, &opts()).unwrap().program;
+        let samples = [b"XI\r\n".to_vec(), pixel.repeat(3), cover.clone(), b"%%EndData".to_vec()].concat();
+        assert!(program.windows(samples.len()).any(|w| w == samples), "{text}");
+    }
+}
+
+/// An opaque colorized image, whose white pixels knock out, is written as opaque pixels of its color
+/// tinted to each pixel's darkness, also when they are all black or white.
+#[test]
+fn an_opaque_colorized_image_stays_opaque() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut im = colorized_image(&mut doc, &[(0, 255), (255, 255)], 2, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    im.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    assert!(n.extras().colorize.is_none());
+    assert_eq!(back.images[&im.key].rgba().unwrap().2, [0, 0, 255, 255, 255, 255, 255, 255]);
+}
+
+/// A CMYK image colorized with a color, as a colorized image relinked to a CMYK file is, shows the
+/// color where it is dark: its pixels with no ink are clear.
+#[test]
+fn a_colorized_cmyk_image_is_clear_where_it_has_no_ink() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, vec![0, 0, 0, 0, 255, 0, 0, 0]).unwrap();
+    let mut im = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(solid(Color::rgb(0.0, 0.0, 1.0))));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    let back = read_back(&doc);
+    let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let pixels = back.images[&im.key].rgba().unwrap().2;
+    assert_eq!(pixels[..4], [0, 0, 255, 0], "{pixels:?}");
+    assert!(pixels[4..7] == [0, 0, 255] && pixels[7] > 0, "{pixels:?}");
+
+    // A spot ink stays the image's ink, as it does for a grayscale image.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+    let mut im = doc.layers[0].children().unwrap()[0].as_ref().clone();
+    im.extras_mut().colorize = Some(Box::new(linked("Red Ink", red, 1.0)));
+    doc.remove(im.id).unwrap();
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert!(matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"), "{:?}", n.extras().colorize);
+    assert!(pixels[0] == 255 && pixels[1] < 255, "{pixels:?}");
+}
+
+/// An opaque image colorized with a spot ink, gray or CMYK, reads back in the ink and opaque: its
+/// white pixels still hide the art under it, also when a clipping path cuts it.
+#[test]
+fn an_opaque_spot_colorized_image_stays_opaque() {
+    // GUARDS: the ink's tints read back see-through, so white pixels showed the art under them.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, vec![0, 0, 0, 0, 0, 0, 0, 255]).unwrap();
+    // Whether the image is CMYK, whether it is cut, and whether white is clear on the canvas.
+    for (cmyk, cut, clear) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
+        let case = format!("CMYK {cmyk}, cut {cut}, clear {clear}");
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let layer = doc.layers[0].id;
+        let under = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::rgb(1.0, 1.0, 0.0));
+        doc.insert(Some(layer), usize::MAX, under).unwrap();
+        let mut im = colorized_image(&mut doc, &[(255, 255), (0, 255)], 2, linked("Red Ink", red, 1.0), clear);
+        if cmyk {
+            let place = Affine::translate((10.0, 10.0)) * Affine::scale(10.0);
+            let mut other = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), place, None);
+            other.extras_mut().colorize = im.extras().colorize.clone();
+            im = other;
+        }
+        im.extras_mut().colorize_opaque = true;
+        im.extras_mut().colorize_clear_on_screen = clear;
+        if cut {
+            let edge = clipping(&mut doc, shapes::rectangle(Rect::new(5.0, 5.0, 25.0, 18.0)));
+            im = group(&mut doc, vec![edge, im], true);
+        }
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty(), "{case}");
+        let back = read_back(&doc);
+        let mut found = vec![];
+        back.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                found.push((n.colorize_opaque(), n.colorize_clear_on_screen(), n.extras().colorize.as_deref().cloned()));
+            }
+        });
+        let [(opaque, on_screen, Some(Paint::Solid { swatch: Some(ink), .. }))] = &found[..] else { panic!("{case}: {found:?}") };
+        assert_eq!((*opaque, *on_screen, ink.as_str()), (true, clear, "Red Ink"), "{case}");
+        // The CMYK image's black shows as its display color's darkness, rounded to a tint.
+        if !cmyk {
+            assert_eq!(pixels_apart(&doc, &back), 0, "{case}");
+        }
+    }
+}
+
+/// An image whose alpha channel reads back as an opacity mask, as a CMYK image's and an ink image's
+/// do, keeps it beside the opacity mask it was saved with: the one hides what the other shows.
+#[test]
+fn an_images_alpha_and_its_opacity_mask_both_read_back() {
+    // GUARDS: the mask in the dictionary replaced the alpha channel's, so its clear pixels showed.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let process = solid(Color::cmyk(0.0, 1.0, 1.0, 0.0));
+    // What colorizes the image, whether its opacity mask is off, and whether that mask's art holds an
+    // image with an alpha channel of its own.
+    for (paint, disabled, picture) in
+        [(process.clone(), false, false), (linked("Red Ink", red, 1.0), false, false), (process.clone(), true, false), (process, false, true)]
+    {
+        let case = format!("{paint:?}, disabled {disabled}, picture {picture}");
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let layer = doc.layers[0].id;
+        // Blocks of 4 black pixels: clear, half clear, opaque and opaque.
+        let pixels: Vec<_> = [0, 128, 255, 255].into_iter().flat_map(|a| [(0, a); 4]).collect();
+        let mut im = colorized_image(&mut doc, &pixels, 16, paint, false);
+        // The opacity mask shows the first three blocks.
+        let mut cover = square(&mut doc, Rect::new(0.0, 0.0, 130.0, 40.0), Color::WHITE);
+        if picture {
+            // Below the artboard, so that it covers nothing.
+            let mut art = colorized_image(&mut doc, &[(0, 255), (0, 128)], 2, solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+            let NodeKind::Image(place) = &mut art.kind else { panic!("{:?}", art.kind) };
+            place.xf = Affine::translate((10.0, 150.0));
+            cover = group(&mut doc, vec![cover, art], false);
+        }
+        im.extras_mut().mask = Some(Box::new(OpacityMask { disabled, ..OpacityMask::new(cover, true) }));
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let back = read_back(&doc);
+        let again = read_back(&back);
+        for (step, d) in [("saved", &doc), ("read back", &back), ("read back twice", &again)] {
+            let art = vectorcraft_testkit::raster::render_artboard(d);
+            let [clear, half, full, masked] = [30, 70, 110, 150].map(|x| art.pixel(x, 15));
+            let paper = art.pixel(5, 5);
+            assert_eq!(clear, paper, "{case}, {step}: a clear pixel shows");
+            assert!(half != paper && half != full && full != paper, "{case}, {step}: {half:?} {full:?}");
+            assert_eq!(masked, if disabled { full } else { paper }, "{case}, {step}: the opacity mask");
+        }
+    }
+}
+
+/// A linked colorized image stays a placed file in its own gray, with a warning that says so.
+#[test]
+fn a_linked_colorized_image_is_written_gray_with_a_warning() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut im = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(image) = &mut im.kind else { panic!("{:?}", im.kind) };
+    image.link = Some(vectorcraft_doc::LinkInfo::new("/tmp/lines.png"));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED_LINKS]);
+    assert!(image_program(&doc).contains("%AI5_BeginPlace\n"));
     let (n, pixels, _) = colorized_read_back(&doc);
     assert!(n.extras().colorize.is_none());
-    assert_eq!(pixels, [0, 128, 255]);
+    assert_eq!(pixels, LINES);
 }
 
 /// A 200 × 100 document of images: on a layer `Pictures`, an RGB image `Photo` turned, scaled and
@@ -5121,6 +5805,40 @@ fn linked_images_in_masks_and_tiles_are_embedded() {
     assert_eq!(out.warnings, [writer::LINKS_EMBEDDED]);
     let text = program_shown(&doc);
     assert!(!text.contains("BeginPlace") && text.contains("%_%AI5_BeginRaster"), "{text}");
+}
+
+/// A linked black-and-white image in a symbol's art is embedded as an image mask, still colorized.
+#[test]
+fn a_linked_colorized_image_in_a_symbol_is_embedded_in_its_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut art = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(im) = &mut art.kind else { panic!("{:?}", art.kind) };
+    im.link = Some(vectorcraft_doc::LinkInfo::new("/tmp/lines.png"));
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Picture", Affine::translate((50.0, 10.0)));
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::LINKS_EMBEDDED]);
+    let mut colorized = 0;
+    read_back(&doc).symbols[0].art.walk(&mut |n| colorized += usize::from(n.extras().colorize.is_some()));
+    assert_eq!(colorized, 1);
+}
+
+/// An image mask in an opacity mask's art is on `%_` lines: its color before it, its 1-bit samples
+/// without `%_`, and the `F` that ends it.
+#[test]
+fn an_image_mask_in_an_opacity_mask_is_on_hidden_lines() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let art = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(group(&mut doc, vec![art], false), false)));
+    doc.insert(Some(layer), usize::MAX, masked).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let text = program_shown(&doc);
+    assert!(text.contains("%_0 O\n%_%AI5_File:\n"), "{text}");
+    assert!(text.contains(" 0 0 10 2 10 2 1 1 0 0 1 1 4 4 0 0\n%_%%BeginData: 8\n"), "{text}");
+    assert!(text.contains("XI\n<4 bytes>%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_F\n"), "{text}");
 }
 
 /// An image in an opacity mask's art inside a pattern's tile is hidden once: its samples end
@@ -6918,14 +7636,17 @@ fn type_that_keeps_a_postscript_name_is_written_under_it() {
     let kept: Vec<(&str, &str, Option<&str>)> =
         t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
     assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
-    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    // A kept name in a family that isn't installed is kept again when the family and style don't give
+    // it back; one that they do, which the reader doesn't keep, is reported lost.
     let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
     let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
     assert!(!lossy(&lost), "without a kept name");
-    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
-    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
-    assert!(lossy(&lost), "with a kept name the reader drops");
+    for (name, dropped) in [("KeptlostInk-Regular", false), ("KeptlostInk", true)] {
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.font_postscript = Some(name.into());
+        assert_eq!(lossy(&lost), dropped, "with the kept name {name}");
+    }
     // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
     // reported lost.
     let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
@@ -17052,8 +17773,8 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, start points, a kept contour start other than the one
-/// the keys match best (a kept start that is the best one comes back live), an opacity mask, an
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
@@ -17111,6 +17832,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("live", Box::new(live)),
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
+        ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
