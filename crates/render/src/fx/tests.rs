@@ -1497,6 +1497,44 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// Feather fades the object out to nothing at its outline, with no hard edge left there, and in to
+/// the full object a radius inside it, darkening all the way in (#9761).
+#[test]
+fn feather_fades_to_nothing_at_the_outline() {
+    let feather = render(&doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, vec![("stylize.feather", json!({"radius": 10}))]));
+    let row: Vec<u32> = (20..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row[0] > WHITE * 9 / 10, "the pixel on the outline is nearly clear: {row:?}");
+    assert!(row[10] < WHITE / 10, "a radius in, the object is nearly solid: {row:?}");
+    assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
+}
+
+/// Drawn on a grid under half the view's resolution, as a large object zoomed out is, Feather
+/// still fades to nothing at the outline on every side.
+#[test]
+fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let budget = PIXEL_CONTENT_BUDGET.replace(400.0);
+    let feather = render(&doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, vec![("stylize.feather", json!({"radius": 10}))]));
+    PIXEL_CONTENT_BUDGET.set(budget);
+    for (name, at) in [("left", (19, 50)), ("right", (80, 50)), ("top", (50, 19)), ("bottom", (50, 80))] {
+        let edge = lum(feather.pixel(at.0, at.1));
+        assert!(edge > WHITE * 9 / 10, "the {name} outline is nearly clear: {edge}");
+    }
+    let row: Vec<u32> = (17..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row.len() > 1, "the row reaches inside the object: {row:?}");
+    assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
+}
+
+#[test]
+fn feather_keeps_a_silhouette_thinner_than_a_pixel() {
+    // A strip under half a pixel wide covers no pixel half: it still shows, not wiped out as all outline.
+    let strip = Rect::new(20.0, 20.0, 20.4, 80.0);
+    let ink = |fx: Vec<(&str, serde_json::Value)>| WHITE - lum(render(&doc_with(strip, Color::BLACK, fx)).pixel(20, 50));
+    let (plain, feathered) = (ink(vec![]), ink(vec![("stylize.feather", json!({"radius": 0.1}))]));
+    assert!(plain > 0, "the strip draws: {plain}");
+    assert!(feathered > plain / 4, "feathered it keeps its ink: {feathered} of {plain}");
+}
+
 /// Shadows, outer glows, blurs and pixel effects filter the stroke's paint. Effects that clip
 /// their result or need Rasterize's image bounds still take the stroke outline.
 #[test]
@@ -2492,6 +2530,235 @@ fn rasters_drawn_from_a_kept_rasterize_image_count_the_images_it_could_not_decod
     assert_eq!((r.shadows.len(), r.pixel_fx.len()), (1, 1), "the later frames draw from the rasters kept");
 }
 
+/// An image that there is no room to decode, with Rasterize, a drop shadow and a blur: every
+/// frame names it ([`crate::DecodeFailures`]), also when the shadow and the blurred content are
+/// drawn from the rasters kept, and the store doesn't note it.
+#[test]
+fn kept_rasters_name_the_images_there_was_no_room_to_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(40, 40, image::Rgba([23, 147, 89, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let blob = ImageBlob::new("image/png", png);
+    let other = ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec());
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert("green".into(), blob.clone());
+    let im = ImageObject {
+        key: "green".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((30.0, 30.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.appearance.effects = [
+        ("rasterize", json!({"background": "white"})),
+        ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 1, "color": "#0000ff"})),
+        ("blur.gaussian", json!({"radius": 4.0})),
+    ]
+    .into_iter()
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let frames = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        crate::with_decode_room(0, || {
+            [0, 1, 2].map(|_| {
+                let (before, decodes) = (crate::decode_failures(), crate::image_decodes());
+                r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+                (crate::DecodeFailures::since(before), crate::image_decodes() - decodes)
+            })
+        })
+    });
+    for (frame, (failed, decodes)) in frames.iter().enumerate() {
+        assert_eq!(*decodes > 0, frame == 0, "frame {frame}: the later frames draw from the rasters kept");
+        assert!(failed.any() && failed.no_room_for(&blob) && !failed.no_room_for(&other), "frame {frame}");
+        assert!(failed.no_room_outside([&other]) && !failed.no_room_outside([&other, &blob]), "frame {frame}");
+    }
+    assert_eq!(crate::image_known_decodable(&blob), None, "it may be decoded once there is room");
+}
+
+/// An image that there is no room to decode, with a drop shadow, a blur or both: the rasters kept
+/// without it are made again when there is more room, and then show what a new renderer draws. With
+/// the same room the blurred content is drawn from the raster kept.
+#[test]
+fn rasters_that_left_out_an_image_are_made_again_when_there_is_more_room() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let shadow = ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 6, "y": 6, "blur": 1, "color": "#0000ff"}));
+    let blur = ("blur.gaussian", json!({"radius": 4.0}));
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let mut run = 0;
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+        let names = effects.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let (frames, last, new) = with_fonts_unchanged(|| {
+            // Each run has an image that nothing has decoded.
+            run += 1;
+            let mut png = vec![];
+            image::RgbaImage::from_pixel(40, 40, image::Rgba([181, 64, run, 255]))
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let blob = ImageBlob::new("image/png", png);
+            let mut d = Document::new(100.0, 100.0);
+            d.images.insert("clay".into(), blob.clone());
+            let im = ImageObject {
+                key: "clay".into(),
+                width: 40,
+                height: 40,
+                xf: Affine::translate((30.0, 30.0)),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+            n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let mut r = Renderer::new();
+            let mut last = vec![];
+            // The image takes 6,400 bytes as RGBA.
+            let frames = [0, 0, 6_399, 6_399, 6_400].map(|room| {
+                crate::with_decode_room(room, || {
+                    let (before, decodes) = (crate::decode_failures(), crate::image_decodes());
+                    last = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+                    (crate::image_decodes() > decodes, crate::DecodeFailures::since(before).no_room_for(&blob))
+                })
+            });
+            (frames, last, Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels)
+        });
+        assert_eq!(frames.map(|(_, named)| named), [true, true, true, true, false], "{names:?}");
+        // A shadow alone leaves the image itself to be drawn, and decoded, in every frame.
+        if names.contains(&"blur.gaussian") {
+            assert_eq!(frames.map(|(decoded, _)| decoded), [true, false, true, false, true], "{names:?}");
+        }
+        assert!(last == new, "{names:?}: the last frame shows the image and its effects");
+    }
+}
+
+/// A square with a drop shadow and a blur, whose rasters are made at each new zoom: a redraw doesn't
+/// add up the bytes of the shared store's images. With an image in it, decoding the image does.
+#[test]
+fn effect_rasters_without_images_do_not_read_the_image_store() {
+    use crate::images::PINNED_SCANS;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let mut run = 0;
+    let mut draw = |with_image: bool| {
+        with_fonts_unchanged(|| {
+            let mut d = Document::new(100.0, 100.0);
+            let square = shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0));
+            let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0));
+            let mut art = vec![Arc::new(square)];
+            if with_image {
+                // Each run has an image that nothing has decoded.
+                run += 1;
+                let mut png = vec![];
+                image::RgbaImage::from_pixel(20, 20, image::Rgba([77, 143, run, 255]))
+                    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                    .unwrap();
+                d.images.insert("moss".into(), ImageBlob::new("image/png", png));
+                let im = ImageObject {
+                    key: "moss".into(),
+                    width: 20,
+                    height: 20,
+                    xf: Affine::translate((50.0, 50.0)),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                art.push(Arc::new(Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))));
+            }
+            let mut n = Node::group(d.alloc_id(), art);
+            n.appearance.effects = [
+                ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 6, "y": 6, "blur": 1, "color": "#0000ff"})),
+                ("blur.gaussian", json!({"radius": 4.0})),
+            ]
+            .into_iter()
+            .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+            .collect();
+            d.insert(Some(d.layers[0].id), 0, n).unwrap();
+            let mut r = Renderer::new();
+            let (scans, silhouettes) = (PINNED_SCANS.get(), super::renderer::silhouettes());
+            for zoom in [1.0, 2.0, 3.0] {
+                r.render(&d, 300, 300, Affine::scale(zoom), &opts);
+            }
+            assert!(!r.shadows.is_empty() && !r.pixel_fx.is_empty(), "the rasters are kept");
+            (PINNED_SCANS.get() - scans, super::renderer::silhouettes() - silhouettes)
+        })
+    };
+    let (scans, silhouettes) = draw(false);
+    assert!(silhouettes >= 3, "each zoom makes the shadow again");
+    assert_eq!(scans, 0);
+    let (scans, _) = draw(true);
+    assert!(scans > 0, "decoding the image reads the store");
+}
+
+/// A group with a drop shadow, a blur or both, holding a square and an image that there is no room
+/// to decode. Given another image there is no room for, it draws the same pixels, so while
+/// interacting its rasters are moved: a frame that draws them names the new image only
+/// ([`crate::DecodeFailures`]).
+#[test]
+fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let png = |color: [u8; 4]| {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(20, 20, image::Rgba(color)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        ImageBlob::new("image/png", png)
+    };
+    let (old, new) = (png([201, 34, 77, 255]), png([12, 88, 203, 255]));
+    let mut base = Document::new(100.0, 100.0);
+    base.images.insert("old".into(), old.clone());
+    base.images.insert("new".into(), new.clone());
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+    let square = Node::path(base.alloc_id(), square, Appearance::basic(Paint::solid(Color::rgb(0.9, 0.4, 0.1)), Paint::None, 0.0));
+    let im = ImageObject {
+        key: "old".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((50.0, 50.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let image = Node::new(base.alloc_id(), NodeKind::Image(Box::new(im)));
+    let (image_id, group_id, layer) = (image.id, base.alloc_id(), base.layers[0].id);
+    let group = Node::group(group_id, vec![std::sync::Arc::new(square), std::sync::Arc::new(image)]);
+    base.insert(Some(layer), 0, group).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let live = RenderOptions { interacting: true, ..still.clone() };
+    let shadow = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2}));
+    let blur = ("blur.gaussian", json!({"radius": 2.0}));
+    let _fonts = fonts_steady();
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+        let mut before = base.clone();
+        before.node_mut(group_id).unwrap().appearance.effects =
+            effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        let mut after = before.clone();
+        let NodeKind::Image(im) = &mut after.node_mut(image_id).unwrap().kind else { panic!("not an image") };
+        im.key = "new".into();
+        let frames = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            crate::with_decode_room(0, || {
+                [(&before, &still), (&after, &live), (&after, &live)].map(|(d, opts)| {
+                    let failures = crate::decode_failures();
+                    r.render(d, 100, 100, Affine::IDENTITY, opts);
+                    let failed = crate::DecodeFailures::since(failures);
+                    (r.stats.moved, failed.no_room_for(&old), failed.no_room_for(&new))
+                })
+            })
+        });
+        let (count, names) = (effects.len(), effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        assert_eq!(frames[0], (0, true, false), "{names:?}: the first frame names its image");
+        assert_eq!(frames[1], (count, false, true), "{names:?}: the frame that moves the rasters names the new image only");
+        assert_eq!(frames[2], (count, false, true), "{names:?}: and so does the next frame");
+    }
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.
@@ -3389,6 +3656,43 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
     });
 }
 
+/// Both passes of a transparent Bitmap have to fit a tile that only one of them could reuse. The
+/// tiles they charge are free in both passes of a later Bitmap with the same kind of passes.
+#[test]
+fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
+    let mut tile = BandPixels::default();
+    tile.reserve(20);
+    let mut r = Renderer::new();
+    let kept = r.charge_shared_draw(tile.clone(), false);
+
+    let start = r.band_pixels.clone();
+    let (reused_left, reused) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
+        r.replay_band_pixels(&kept);
+        r.band_pixels.left()
+    });
+    let (drawn_left, drawn) = r.bitmap_band_pass(&start, BitmapPasses::Inks, |r| {
+        r.charge_shared_draw(tile, false);
+        r.band_pixels.left()
+    });
+    r.charge_bitmap_passes(start, BitmapPasses::Inks, [reused, drawn]);
+    let left = r.band_pixels.left();
+
+    // Leave less than the tile's 20 pixels.
+    r.band_pixels.reserve(40);
+    let start = r.band_pixels.clone();
+    let [inks, coverage] =
+        [BitmapPasses::Inks, BitmapPasses::Coverage].map(|passes| r.bitmap_band_pass(&start, passes, |r| r.band_pixels.admits(&kept)).0);
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!([reused_left, drawn_left], [50, 50], "both passes have the same pixels left after the tile");
+    assert_eq!(left, 50, "the kept tile is charged once and the tile drawn again is charged again");
+    assert!(inks, "a later Bitmap reuses the tiles of both ink planes");
+    assert!(!coverage, "live and coverage passes have not both charged the tile");
+}
+
 /// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy
 /// past it is drawn at the frame's resolution and reported.
 #[test]
@@ -3427,6 +3731,58 @@ fn transform_placements_share_the_frame_banded_pixel_allowance() {
     assert_eq!(band_work_fallbacks() - work_fallbacks, 1, "the fallback marks the raster as frame-dependent");
     assert_eq!(got.pixel(50, 50), [0, 0, 0, 255], "the original placement draws");
     assert_eq!(got.pixel(175, 50), [0, 0, 0, 255], "the translated placement draws");
+}
+
+/// Transform placements of a shared Rasterize grid all account for the bands in its pattern tile.
+#[test]
+fn shared_rasterize_grid_respects_a_smaller_frame_banded_pixel_allowance() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let mut d = Document::new(250.0, 100.0);
+    let mut art =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    art.opacity = 0.4;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    let mut pattern = PatternDef::new("Tile", vec![Arc::new(group)]);
+    pattern.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    d.patterns.push(pattern);
+
+    let mut path =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0));
+    path.appearance.effects.extend([
+        Effect {
+            id: "rasterize".into(),
+            params: json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72}),
+            visible: true,
+        },
+        Effect { id: "distort.transform".into(), params: json!({"moveH": 125, "copies": 1}), visible: true },
+    ]);
+    d.insert(Some(d.layers[0].id), 0, path).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(150_000);
+    let draw = |r: &mut Renderer| {
+        let before = crate::rasterize_band_fallbacks();
+        let image = r.render(&d, 250, 100, Affine::IDENTITY, &opts);
+        (image, crate::rasterize_band_fallbacks() - before)
+    };
+    let mut r = Renderer::new();
+    let (large, large_fallbacks) = draw(&mut r);
+    FRAME_BANDED_PIXEL_BUDGET.set(50_000);
+    let (warm, warm_fallbacks) = draw(&mut r);
+    let (fresh, fresh_fallbacks) = draw(&mut Renderer::new());
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(large_fallbacks, 0, "the shared tile fits in the larger allowance");
+    assert!(fresh_fallbacks > 0, "the smaller allowance requires a fallback");
+    assert_ne!(large.pixels, fresh.pixels, "the fallback changes the shared image");
+    assert_eq!(warm_fallbacks, fresh_fallbacks);
+    assert_eq!(warm.pixels, fresh.pixels);
 }
 
 /// A renderer that exported a larger region makes the same band decisions for a smaller one as a
@@ -3575,6 +3931,73 @@ fn cmyk_ink_passes_replay_cached_rasterize_band_pixel_charges() {
 
     assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 2, "the second image draws at frame resolution in both ink passes");
     assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, 2, "each ink pass reports the second image's band fallback");
+}
+
+/// Both ink passes of a transparent Bitmap charge the frame for the bands they draw, so a later
+/// image has only what both leave.
+#[test]
+fn transparent_bitmap_ink_passes_both_charge_their_band_pixels() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let mut d = cmyk_rasterized_symbol_group();
+    let layer = Some(d.layers[0].id);
+    let first = d.children_mut(layer).unwrap().remove(0);
+    let mut bitmap = Node::group(d.alloc_id(), vec![first]);
+    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 72});
+    bitmap.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(layer, 0, bitmap).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    // Each plane of the Bitmap and the later image draw about 40,000 source pixels.
+    for (frame_budget, expected) in [(100_000, 2), (100_000, 2), (130_000, 0)] {
+        let budget = RASTERIZE_BUDGET.replace(20_000.0);
+        let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        r.render_region_inks(&d, Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, &opts);
+        FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+        RASTERIZE_BUDGET.set(budget);
+        assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, expected, "later images drawn at frame resolution in both ink passes");
+    }
+}
+
+/// The live and coverage draws of a Bitmap that falls back to the frame's resolution both charge the
+/// frame for the bands they draw.
+#[test]
+fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
+
+    let mut d = Document::new(250.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let mut rasterized_path = |rect| {
+        let mut path = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+        path.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+        path
+    };
+    let child = rasterized_path(Rect::new(0.0, 0.0, 100.0, 100.0));
+    let later = rasterized_path(Rect::new(125.0, 0.0, 225.0, 100.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    let params = json!({"background": "transparent", "colorModel": "bitmap", "useDocumentResolution": false, "resolution": 288});
+    group.appearance.effects.extend([
+        Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true },
+        Effect { id: "rasterize".into(), params, visible: true },
+    ]);
+    d.insert(layer, 0, group).unwrap();
+    d.insert(layer, 1, later).unwrap();
+
+    let opts = RenderOptions { rasterize_bands: true, coverage_opacity: true, background: None, artboards: false, ..Default::default() };
+    // The Bitmap's own image needs about 160,000 source pixels, more than either allowance, so it always falls back.
+    // Each draw of the child and the later image take about 40,000.
+    for (frame_budget, expected) in [(100_000, 2), (130_000, 1)] {
+        let budget = RASTERIZE_BUDGET.replace(20_000.0);
+        let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
+        let band_fallbacks = crate::rasterize_band_fallbacks();
+        Renderer::new().render(&d, 250, 100, Affine::IDENTITY, &opts);
+        FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+        RASTERIZE_BUDGET.set(budget);
+        assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, expected, "later images drawn at frame resolution");
+    }
 }
 
 /// A drop shadow reused from its cache charges the band pixels of its silhouette again.

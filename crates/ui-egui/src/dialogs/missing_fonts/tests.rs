@@ -13,32 +13,32 @@ fn host<R>(app: &VectorcraftApp, f: impl FnOnce(&mut DialogHost) -> R) -> R {
 }
 
 /// One frame's pump of the dialogs.
-fn pump(app: &mut VectorcraftApp) {
+pub(super) fn pump(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().expect("a window context");
     crate::dialogs::host::pump(app, &ctx);
 }
 
-fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
+pub(super) fn is_open<D: StackDialog>(app: &VectorcraftApp) -> bool {
     host(app, |h| h.is_open::<D>())
 }
 
 /// The Missing Fonts dialog's fields, while it is open.
-fn fields(app: &VectorcraftApp) -> Option<Value> {
+pub(super) fn fields(app: &VectorcraftApp) -> Option<Value> {
     host(app, |h| h.open_dialogs().into_iter().find(|d| d.id == dialog_id(KIND)).and_then(|d| d.fields))
 }
 
 /// The family of the first missing font the open dialog lists.
-fn family(app: &VectorcraftApp) -> Option<String> {
+pub(super) fn family(app: &VectorcraftApp) -> Option<String> {
     fields(app).and_then(|f| f["fonts"][0]["family"].as_str().map(str::to_string))
 }
 
-fn set_field(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
+pub(super) fn set_field(app: &VectorcraftApp, field: &str, value: Value) -> Result<(), String> {
     let ctx = app.ui_ctx.clone().expect("a window context");
     host(app, |h| h.set_json_field(&ctx, dialog_id(KIND), field, value))
 }
 
 /// OK on the dialog (Add Fonts, or what its fields ask), then the frame's pump.
-fn answer_ok(app: &mut VectorcraftApp) -> bool {
+pub(super) fn answer_ok(app: &mut VectorcraftApp) -> bool {
     let ctx = app.ui_ctx.clone().expect("a window context");
     let done = host(app, |h| h.confirm_by_id(&ctx, dialog_id(KIND)));
     pump(app);
@@ -46,7 +46,7 @@ fn answer_ok(app: &mut VectorcraftApp) -> bool {
 }
 
 /// Close on the dialog, then the frame's pump.
-fn answer_cancel(app: &mut VectorcraftApp) {
+pub(super) fn answer_cancel(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().expect("a window context");
     host(app, |h| h.cancel_by_id(&ctx, dialog_id(KIND)));
     pump(app);
@@ -63,13 +63,13 @@ fn cancel_others(app: &mut VectorcraftApp) {
 }
 
 /// A fresh temporary folder (canonical, as a search reports it), removed when dropped.
-fn folder(tag: &str) -> Folder {
+pub(super) fn folder(tag: &str) -> Folder {
     let dir = vectorcraft_testkit::temp_dir(&format!("missing-fonts-{tag}"));
     Folder::adopt(vectorcraft_engine::cmd::findfiles::plain(std::fs::canonicalize(&dir).unwrap()))
 }
 
 /// An app that reads files and whose searches may go anywhere in `root`, on two threads.
-fn app_for(root: &Path) -> VectorcraftApp {
+pub(super) fn app_for(root: &Path) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.adopt_context(&crate::testing::ui_context());
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
@@ -120,7 +120,7 @@ fn png() -> Vec<u8> {
 
 /// Save a new document with type in `font` at `path`, with a linked image that is then deleted
 /// when `link`.
-fn save_doc(app: &mut VectorcraftApp, path: &Path, font: &str, link: bool) {
+pub(super) fn save_doc(app: &mut VectorcraftApp, path: &Path, font: &str, link: bool) {
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let pic = path.with_extension("png");
     if link {
@@ -136,7 +136,7 @@ fn save_doc(app: &mut VectorcraftApp, path: &Path, font: &str, link: bool) {
     app.run("file.close", json!({})).unwrap();
 }
 
-fn open(app: &mut VectorcraftApp, path: &Path) {
+pub(super) fn open(app: &mut VectorcraftApp, path: &Path) {
     crate::io::open_path(app, &path.to_string_lossy()).unwrap();
 }
 
@@ -475,6 +475,7 @@ fn reopening_an_open_document_does_not_ask_about_its_fonts_again() {
 /// once for both.
 #[test]
 fn the_frame_after_an_open_works_out_the_missing_fonts_once() {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let root = folder("once");
     let mut app = app_for(&root);
     let doc = root.join("doc.vectorcraft");

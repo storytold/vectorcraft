@@ -4843,6 +4843,28 @@ fn hovers_past_plain_paths_read_each_paths_effects_once() {
     assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
 }
 
+/// A compound shape in a clipping path needs its area measured though nothing has an effect; one
+/// that is hidden, or that a clip group clips, does not.
+#[test]
+fn a_compound_shape_in_a_clipping_path_needs_its_region_measured() {
+    let mut d = Document::new(300.0, 300.0);
+    let members = vec![Arc::new(square(&mut d, 0.0, 0.0)), Arc::new(square(&mut d, 20.0, 0.0))];
+    let mut shape = Node::group(d.alloc_id(), members);
+    assert!(!needs_region(&shape), "a plain group");
+    shape.extras_mut().compound_shape = true;
+    assert!(needs_region(&shape));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(shape.clone())]);
+    assert!(needs_region(&group), "a member of a group");
+    if let Some(ch) = group.children_mut() {
+        Arc::make_mut(&mut ch[0]).visible = false;
+    }
+    assert!(!needs_region(&group), "a hidden member");
+    let mask = Arc::new(square(&mut d, 0.0, 0.0));
+    let mut nested = Node::group(d.alloc_id(), vec![mask, Arc::new(shape)]);
+    nested.set_clips(true);
+    assert!(!needs_region(&nested), "art that a clip group clips");
+}
+
 /// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
 /// object found with one: the members after it are not read.
 #[test]
