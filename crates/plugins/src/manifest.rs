@@ -1112,6 +1112,14 @@ impl Manifest {
         if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
         }
+        // A tool starts with its defaults, which can take more room written out than in the manifest.
+        if self.kind == Kind::Tool {
+            let most = crate::tool::MAX_PARAMS_BYTES;
+            let defaults: Map<String, Value> = self.params.iter().map(|(k, p)| (k.clone(), p.spec.default_value())).collect();
+            if serde_json::to_vec(&defaults).map_or(usize::MAX, |b| b.len()) > most {
+                return Err(Error::Manifest(format!("the defaults of `params` are larger than the {most} bytes a tool keeps")));
+            }
+        }
         Ok(())
     }
 
@@ -2072,6 +2080,14 @@ mod tests {
             let e = tool(extra.clone()).unwrap_err().to_string();
             assert!(e.contains(says), "{extra}: {e}");
         }
+        // Each 0 of the defaults is 0.0 in the options, so they outgrow the limit the manifest is within.
+        let lists = |n: usize| {
+            let list = json!({"type": "numberList", "min": 0, "max": 1, "maxItems": MAX_LIST, "default": vec![0; MAX_LIST]});
+            tool(json!({"params": (0..n).map(|i| (format!("list{i}"), list.clone())).collect::<Map<_, _>>()}))
+        };
+        assert!(lists(32).is_ok());
+        let e = lists(64).unwrap_err().to_string();
+        assert!(e.contains("the defaults of `params` are larger than the 65536 bytes"), "{e}");
         for key in ["toolGroup", "icon", "cursor"] {
             let filter = |api: u32| {
                 let mut m = json!({"id": "a", "name": "x", "kind": "filter", "api": api});

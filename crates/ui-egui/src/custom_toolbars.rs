@@ -800,7 +800,7 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
                             "name": b.name,
                             "shown": panel_docking::visible(app, &panel),
                             "double": double,
-                            "slots": b.slots,
+                            "slots": crate::edit_toolbar::known_slots(&b.slots),
                             "commands": b.commands,
                             "labels": b.labels,
                             "floating": docked.is_none(),

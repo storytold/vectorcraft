@@ -603,7 +603,8 @@ and `toolbar.reset` drop a button's label with it.
 of several tools in the current layout starts with the strip's first tool.
 `window.toolbar.list` returns the toolbars (`ui.custom_toolbars` in `ui.inspect`: name, slots, commands, labels,
 shown flag, two-column flag, top-left corner, the groups torn off it, and `dock` and `dock_right` while docked or once
-docked).
+docked). Its `slots` are the ones the toolbar shows, numbered as `slot` of `toolbar.addTool` counts them: the tools of a
+plug-in that is not installed are left out.
 `window.toolbar.dock {name, side?, order?}` docks a toolbar as a column of the dock along the window's left or right
 edge, and `window.toolbar.float {name, x?, y?}` floats it again; dragging its title bar does the same (see the docking section in `docs/mcp.md`). They are kept with the workspace they were made in:
 switching workspaces shows that workspace's toolbars, Reset Workspace keeps them, and New Workspace starts the new

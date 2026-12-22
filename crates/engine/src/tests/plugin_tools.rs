@@ -236,6 +236,13 @@ fn an_outside_edit_ends_the_gesture_at_once() {
     assert!(s.tool_busy() && s.in_interaction() && paths(&s).len() == 2);
     release(&mut s);
     assert_eq!((paths(&s).len(), steps(&s).len()), (2, moved.len() + 2));
+    // The object a command draws stays selected.
+    press(&mut s);
+    let new = square(&mut s);
+    assert!(!s.tool_busy() && !s.in_interaction());
+    assert_eq!(selected(&s), [new]);
+    release(&mut s);
+    assert_eq!((paths(&s).len(), selected(&s)), (3, vec![new]));
 }
 
 /// A plug-in that stops, or returns what the document can't take, ends the gesture: the preview is

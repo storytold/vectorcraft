@@ -317,8 +317,9 @@ fn is_shown(slot: &[String]) -> bool {
     slot.iter().any(|id| tool_info(id).is_some())
 }
 
-/// The slots of `slots` a toolbar shows ([`is_shown`]), with the tools there are now.
-fn known_slots(slots: &[Vec<String>]) -> Vec<Vec<&'static str>> {
+/// The slots of `slots` a toolbar shows ([`is_shown`]), with the tools there are now, as the `slot`
+/// param of `toolbar.addTool` counts them.
+pub(crate) fn known_slots(slots: &[Vec<String>]) -> Vec<Vec<&'static str>> {
     slots.iter().filter(|s| is_shown(s)).map(|s| s.iter().filter_map(|id| tool_info(id).map(|t| t.id)).collect()).collect()
 }
 

@@ -533,7 +533,7 @@ does not run again until it is chosen again or its plug-in is replaced.
 | Linear memory | 64 MiB |
 | Answer | 1 MiB of JSON, 1,000 `objects`, 256 `guides` with 10,000 points together |
 | `state` | 64 KiB of JSON |
-| Options | 64 KiB of JSON |
+| Options | 64 KiB of JSON; a manifest whose defaults take more is refused |
 | `objects` in the input | 64, with 64 KiB of JSON together |
 
 **Automation.** `tool.select {"tool": "plugin.<id>"}` chooses the tool, `tool.setOption {"key": "params", "value":

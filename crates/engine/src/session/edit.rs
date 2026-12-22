@@ -1309,9 +1309,12 @@ impl Session {
         else {
             return;
         };
+        // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
+        let gesture_ends = self.plugin_tool_gesture_outdated();
         // A selection command loaded the paints of the selection it made into the fill and stroke
         // proxies. The drag goes on with its own selection, so they show its paints again.
         if !it.dialog
+            && !gesture_ends
             && self.paint != paint
             && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
         {
@@ -1429,7 +1432,6 @@ impl Session {
             self.clear_deferred_overlay_cache();
             return;
         }
-        let gesture_ends = self.plugin_tool_gesture_outdated();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
@@ -1457,7 +1459,7 @@ impl Session {
             }
         } else {
             // An unchanged selection keeps its `Arc`, by which a dialog knows its own live preview.
-            let kept = drag_selection(&it.selection, &st.doc);
+            let kept = if gesture_ends { st.selection.clone() } else { drag_selection(&it.selection, &st.doc) };
             if kept != *it.selection {
                 it.selection = Arc::new(kept);
             }

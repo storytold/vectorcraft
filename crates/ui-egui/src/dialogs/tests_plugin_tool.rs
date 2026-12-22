@@ -132,7 +132,8 @@ fn a_toolbar_keeps_the_place_of_a_tool_whose_plugin_is_away() {
     assert_eq!(first(&app), ["selection"]);
     let saved = serde_json::to_value(&app.ui).unwrap();
     app.ui = serde_json::from_value::<crate::state::UiState>(saved).unwrap().sanitized();
-    // Slot numbers count the slots that show.
+    // Slot numbers count the slots that show, which are the ones listed.
+    assert_eq!(app.run("window.toolbar.list", json!({})).unwrap()[0]["slots"], json!([["pen"]]));
     app.run("toolbar.addTool", json!({"tool": "artboard", "slot": 0})).unwrap();
     assert_eq!(first(&app), ["artboard"]);
     let shown = app.run("toolbar.addTool", json!({"tool": "curvature", "toolbar": "Mine", "slot": 0})).unwrap();
