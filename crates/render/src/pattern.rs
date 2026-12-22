@@ -59,14 +59,16 @@ type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize, u64, bool), bool, bool, bool
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
-/// document's other data (which holds its brushes), and the fonts and hyphenation exceptions
-/// ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
+/// document's swatches (which name the spot inks a gradient mixes) and other data (which holds its
+/// brushes), and the fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
 /// of a pattern that shows it as it was, so the art alone kept the tile from before (#1723). Held
 /// weakly: a weak reference keeps the allocation, so no other value gets one of these addresses
 /// while the tile is kept.
 struct Deps {
     art: Vec<Weak<Node>>,
     pixels: Vec<Weak<Vec<u8>>>,
+    swatches: Weak<Vec<vectorcraft_color::Swatch>>,
+    swatch_groups: Weak<Vec<vectorcraft_color::SwatchGroup>>,
     /// shortcut: any change to the document's other data draws the tile again, not only a brush
     /// edit; compare the brush library alone if that ever costs a frame.
     unknown: Weak<vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>>,
@@ -86,6 +88,8 @@ impl Deps {
         Self {
             art: Self::art(doc).map(Arc::downgrade).collect(),
             pixels: Self::pixels(doc).map(Arc::downgrade).collect(),
+            swatches: vectorcraft_doc::Shared::downgrade(&doc.swatches),
+            swatch_groups: vectorcraft_doc::Shared::downgrade(&doc.swatch_groups),
             unknown: vectorcraft_doc::Shared::downgrade(&doc.unknown),
             fonts: vectorcraft_text::layout_inputs(),
         }
@@ -94,6 +98,8 @@ impl Deps {
     /// Does `doc` hold what the tile was drawn from?
     fn current(&self, doc: &Document) -> bool {
         self.fonts == vectorcraft_text::layout_inputs()
+            && std::ptr::eq(self.swatches.as_ptr(), &*doc.swatches)
+            && std::ptr::eq(self.swatch_groups.as_ptr(), &*doc.swatch_groups)
             && std::ptr::eq(self.unknown.as_ptr(), &*doc.unknown)
             && self.art.iter().map(Weak::as_ptr).eq(Self::art(doc).map(Arc::as_ptr))
             && self.pixels.iter().map(Weak::as_ptr).eq(Self::pixels(doc).map(Arc::as_ptr))

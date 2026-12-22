@@ -39,6 +39,7 @@ mod previewbounds;
 mod rasterize;
 mod setup;
 mod sourceicc;
+mod spotgradient;
 mod stackedmasks;
 mod strokegradient;
 mod strokeunion;

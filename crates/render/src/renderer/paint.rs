@@ -515,18 +515,24 @@ impl Renderer {
         g: &vectorcraft_color::Gradient,
     ) {
         let level = (f.px * 0.25).log2().floor() as i32;
+        // The cache keys include a hash of the mixed stops and of how they are cut, because the
+        // frame and swatch kinds can change the colors of the slices.
+        let mixed = f.spot_mixes(g);
+        let in_inks = mixed.is_some() && f.ink.is_plane();
+        let mixes = mixed.as_ref().map_or(0, |g| stops_key(g, in_inks));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
             let tol = 2f64.powi(level);
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
-            let unrolled = g.unrolled();
+            let unrolled = mixed.as_ref().unwrap_or(g).unrolled();
             Arc::new(
                 slices
                     .into_iter()
                     .map(|s| {
-                        let (b, paint) = (s.shape.bounding_box(), s.paint(&unrolled));
+                        let b = s.shape.bounding_box();
+                        let paint = if in_inks { s.paint_in_inks(&unrolled) } else { s.paint(&unrolled) };
                         (s.shape, paint, b)
                     })
                     .collect(),
@@ -534,7 +540,7 @@ impl Renderer {
         };
         let (slices, by) = match self.cur.clone().filter(|n| owns_stroke(n, st)) {
             Some(node) => {
-                let key = (self.stroke_owner(Arc::as_ptr(&node) as usize), st as *const StrokeLayer as usize, level);
+                let key = (self.stroke_owner(Arc::as_ptr(&node) as usize), st as *const StrokeLayer as usize, level, mixes);
                 match self.stroke_slices.get_mut(&key) {
                     Some(e) if Arc::ptr_eq(&e.node, &node) => {
                         e.stamp = self.stamp;
@@ -545,7 +551,7 @@ impl Renderer {
                         // of the stroke's latest slices is kept, except for art made again in every
                         // frame.
                         let place = node.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(s) if std::ptr::eq(s, st)));
-                        let moved = place.filter(|_| !self.made_again).map(|place| (node.id.0, place, level));
+                        let moved = place.filter(|_| !self.made_again).map(|place| (node.id.0, place, level, mixes));
                         let kept = moved.and_then(|mk| self.moved_slices(mk, &node, st, rule, bp));
                         let (made, slices, by, own) = match kept {
                             Some((made, slices, by)) => (made, slices, by, true),
@@ -800,6 +806,17 @@ impl Renderer {
     fn stroke_owner(&self, address: usize) -> usize {
         if self.made_again { 0 } else { address }
     }
+}
+
+/// The stops of `g`, cut into slices as inks (`in_inks`) or in display colors, as a cache key.
+fn stops_key(g: &vectorcraft_color::Gradient, in_inks: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    in_inks.hash(&mut h);
+    for s in &g.stops {
+        (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// The stroke lines with more path elements than this are outlined in and around the view only

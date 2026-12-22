@@ -22,7 +22,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
         // Diamond gradients are painted as pixels. Every original stop appears in the expanded
         // stops, so an empty source can be rejected here without preparing unused vector stops.
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond => {
-            !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false)
+            !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f, false)
         }
         Paint::Gradient(g) => {
             // A gradient that repeats or reflects: one run of its stops over its period, which
@@ -34,7 +34,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
                 vectorcraft_color::GradientSpread::Reflect => peniko::Extend::Reflect,
                 _ => peniko::Extend::Repeat,
             };
-            let adjusted = f.ink.gradient(&g.gradient);
+            let adjusted = f.gradient(&g.gradient);
             let gradient = adjusted.as_ref().unwrap_or(&g.gradient);
             let ink = if adjusted.is_some() { f.ink.base() } else { f.ink };
             let stops: Vec<ColorStop> = gradient.expanded_stops().iter().map(|(o, c, a)| ColorStop::from((*o, ink.color(c, *a)))).collect();
@@ -83,7 +83,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
 pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.dither && g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => {
-            crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, true)
+            crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f, true)
         }
         _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
     }
@@ -102,7 +102,7 @@ pub(crate) fn set_stroke_paint(
 ) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond && !g.gradient.stops.is_empty() => {
-            crate::dither::set_dithered_paint(ctx, g, bounds, area(), f.ink, false)
+            crate::dither::set_dithered_paint(ctx, g, bounds, area(), f, false)
         }
         _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
     }

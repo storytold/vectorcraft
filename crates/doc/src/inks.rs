@@ -2,13 +2,15 @@
 //! colour into them ([`inks`]), and visiting every colour of the art with its swatch link (the
 //! Separations Preview recolours the art with these; print separates it into plates).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use vectorcraft_color::cms::{Cms, Intent, PROCESS_PLATES};
+use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
 
-use crate::{Document, Node, NodeKind};
+use crate::{ColorMode, Document, Node, NodeKind};
 
 /// Ink coverage of one paint colour.
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +164,76 @@ pub fn mixed_stop_color(doc: &Document, cms: &Cms, name: &str, tint: f32, plates
     Some(Color::cmyk(c, m, y, k))
 }
 
+/// The spot inks a gradient's stops are linked to, which [`Self::mixed`] prints over each other. It
+/// borrows nothing, so a closure that outlives the document can keep it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpotInks {
+    /// Each ink's name and color ([`spot_color`]).
+    inks: Vec<(String, Color)>,
+    /// Do the inks overlap in CMYK, as a CMYK document draws them?
+    cmyk: bool,
+}
+
+impl SpotInks {
+    /// The spot inks of `doc` among the stops of gradient `g`, side by side or not, so they still
+    /// serve once the stops are moved; `None` when it has fewer than two.
+    pub fn of(doc: &Document, g: &Gradient) -> Option<Self> {
+        let mut inks: Vec<(String, Color)> = Vec::new();
+        for name in g.stops.iter().filter_map(|s| s.swatch.as_ref()) {
+            if inks.iter().all(|(n, _)| n != name)
+                && let Some(color) = spot_color(doc, name)
+            {
+                inks.push((name.clone(), color));
+            }
+        }
+        (inks.len() > 1).then(|| Self { inks, cmyk: doc.color_mode == ColorMode::Cmyk })
+    }
+
+    /// Whether the document draws the mixed gradient in CMYK ink planes.
+    pub fn is_cmyk(&self) -> bool {
+        self.cmyk
+    }
+
+    /// `g` with the stops that show two of these inks printed over each other
+    /// ([`Gradient::with_spot_mixes`]), separated for a CMYK document by the active color settings.
+    /// `None` when `g` shows as it is.
+    pub fn mixed(&self, g: &Gradient) -> Option<Gradient> {
+        let cms = vectorcraft_color::cms::active();
+        let intent = cms.settings().intent;
+        let amounts = |c: &Color| cms.to_cmyk(c, intent);
+        let spot_ink = |name: &str| self.inks.iter().find(|(n, _)| n == name).map(|(_, color)| *color);
+        g.with_spot_mixes(spot_ink, if self.cmyk { SpotMix::Inks(&amounts) } else { SpotMix::Color })
+    }
+}
+
+/// Gradient `g` as `doc` shows it, with two spot inks side by side printed over each other
+/// ([`SpotInks`]); `None` when it shows as it is.
+pub fn shown_gradient(doc: &Document, g: &Gradient) -> Option<Gradient> {
+    if !g.links_two_inks() {
+        return None;
+    }
+    SpotInks::of(doc, g)?.mixed(g)
+}
+
+/// `g` with its gradient as [`shown_gradient`] gives it.
+pub fn shown_gradient_paint<'g>(doc: &Document, g: &'g GradientPaint) -> Cow<'g, GradientPaint> {
+    match shown_gradient(doc, &g.gradient) {
+        Some(gradient) => Cow::Owned(GradientPaint { gradient, ..g.clone() }),
+        None => Cow::Borrowed(g),
+    }
+}
+
+/// `paint` with a gradient as [`shown_gradient`] gives it.
+pub fn shown_paint<'p>(doc: &Document, paint: &'p Paint) -> Cow<'p, Paint> {
+    match paint {
+        Paint::Gradient(g) => match shown_gradient_paint(doc, g) {
+            Cow::Owned(g) => Cow::Owned(Paint::Gradient(Box::new(g))),
+            Cow::Borrowed(_) => Cow::Borrowed(paint),
+        },
+        _ => Cow::Borrowed(paint),
+    }
+}
+
 /// Visits one colour: the colour, its swatch link, its tint and its process plates
 /// ([`StopPlates`]), all of which it may change.
 pub type ColorVisitor<'a> = dyn FnMut(&mut Color, &mut Option<String>, &mut f32, &mut StopPlates) + 'a;
@@ -234,7 +306,7 @@ mod tests {
     use super::*;
     use crate::{NodeId, SymbolOverride};
     use craft_geom::Affine;
-    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint, GradientStop, Swatch, SwatchGroup};
+    use vectorcraft_color::{Freeform, FreeformPoint, GradientKind, GradientStop, Swatch, SwatchGroup};
 
     /// A document with spot swatch `Gold` and process swatch `Teal`.
     fn gold_doc() -> Document {
@@ -242,6 +314,54 @@ mod tests {
         d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
         d.swatches.push(Swatch { name: "Teal".into(), paint: Paint::solid(Color::cmyk(0.8, 0.0, 0.3, 0.0)), global: true, spot: false });
         d
+    }
+
+    /// A gradient between two linked swatches mixes as overlapping inks when both are spot inks of
+    /// the document, in display RGB in an RGB document and in CMYK in a CMYK one.
+    #[test]
+    fn a_gradient_shows_two_spot_inks_printed_over_each_other() {
+        let mut d = gold_doc();
+        let (red, sky) = (Color::rgb(1.0, 0.2, 0.0), Color::rgb(0.2, 0.6, 1.0));
+        d.swatches.push(Swatch { name: "Sky".into(), paint: Paint::solid(sky), global: true, spot: true });
+        let linked = |c: Color, name: &str, at: f32| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };
+        let g = Gradient::new(GradientKind::Linear, vec![linked(red, "Gold", 0.0), linked(sky, "Sky", 1.0)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(g.clone())));
+
+        let middle = shown_gradient(&d, &g).unwrap().sample(0.5).0.to_rgb();
+        // Half of each ink: what half of red lets through times what half of sky does.
+        for (got, want) in middle.into_iter().zip([1.0 * 0.6, 0.6 * 0.8, 0.5 * 1.0]) {
+            assert!((got - want).abs() < 0.005, "{middle:?}");
+        }
+        let Cow::Owned(Paint::Gradient(shown)) = shown_paint(&d, &paint) else { panic!("the paint shows the mix") };
+        assert_eq!(Some(shown.gradient), shown_gradient(&d, &g));
+
+        let freeform = GradientPaint::new(Gradient { kind: GradientKind::Freeform, ..g.clone() });
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(shown_gradient_paint(&d, &freeform).freeform_on(bounds), freeform.freeform_on(bounds));
+
+        d.color_mode = ColorMode::Cmyk;
+        let cms = vectorcraft_color::cms::active();
+        let [a, b] = [red, sky].map(|c| cms.to_cmyk(&c, cms.settings().intent));
+        let inked = shown_gradient(&d, &g).unwrap().sample_keep_model(0.5).0;
+        let Color::Cmyk { c, m, y, k } = inked else { panic!("a CMYK document mixes inks: {inked:?}") };
+        for (i, got) in [c, m, y, k].into_iter().enumerate() {
+            let want = 1.0 - (1.0 - a[i] / 2.0) * (1.0 - b[i] / 2.0);
+            assert!((got - want).abs() < 0.005, "ink {i}: {got} against {want}");
+        }
+
+        // The inks of a gradient with white between them still serve once the white is gone.
+        let mut apart = g.clone();
+        apart.stops.insert(1, GradientStop::new(0.5, Color::WHITE));
+        let spots = SpotInks::of(&d, &apart).unwrap();
+        assert_eq!((spots.mixed(&apart), spots.mixed(&g)), (None, shown_gradient(&d, &g)));
+
+        // Teal is a process swatch, and Sky is one once its spot flag is off.
+        let mut teal = g.clone();
+        teal.stops[0].swatch = Some("Teal".into());
+        assert_eq!(shown_gradient(&d, &teal), None);
+        d.swatches.iter_mut().filter(|w| w.name == "Sky").for_each(|w| w.spot = false);
+        assert_eq!(shown_gradient(&d, &g), None);
+        assert!(matches!(shown_paint(&d, &paint), Cow::Borrowed(_)));
     }
 
     #[test]

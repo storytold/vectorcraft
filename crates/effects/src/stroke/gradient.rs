@@ -599,7 +599,16 @@ impl Slice {
     /// all the slices), so one that repeats or reflects runs its stops that many times along (or
     /// across) the stroke.
     pub fn paint(&self, unrolled: &Gradient) -> Paint {
-        let gradient = unrolled.span(self.span.0 as f32, self.span.1 as f32);
+        self.placed(unrolled.span(self.span.0 as f32, self.span.1 as f32))
+    }
+
+    /// [`Self::paint`] for ink planes ([`Gradient::span_in_inks`]).
+    pub fn paint_in_inks(&self, unrolled: &Gradient) -> Paint {
+        self.placed(unrolled.span_in_inks(self.span.0 as f32, self.span.1 as f32))
+    }
+
+    /// `gradient` as a paint placed from `from` to `to`.
+    fn placed(&self, gradient: Gradient) -> Paint {
         let end = if self.from.distance(self.to) > 1e-9 { self.to } else { self.from + Vec2::new(1.0, 0.0) };
         let geom = GradientGeom { start: self.from, end, aspect: 1.0, focal: None };
         Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), angle: geom.angle_deg(), ..GradientPaint::new(gradient) }))
