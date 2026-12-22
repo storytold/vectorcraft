@@ -1,22 +1,29 @@
 //! Installed Type 1 fonts (`.pfb`, `.pfa` and `.t1` files). The font engine reads only OpenType
 //! and TrueType fonts, so the font scan leaves these out and type can't be set in them (#6311).
-//! Their names are read here only so that a warning can say why type in one shows in another font.
+//! Their names are read here only so that a warning can name the Type 1 font type asks for.
 //! Not on the web, which has no font folders.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use super::build::{answers_style, is_regular_style};
 use super::names::norm;
 
-/// The names of an installed Type 1 font, from its font dictionary.
+/// The names of an installed Type 1 font, from its font dictionary, with the keys
+/// [`type1_for`] compares (normalized once, [`norm`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Type1Names {
     /// `/FontName`.
     pub(super) postscript: String,
-    /// `/FamilyName`, empty when the font has none.
-    pub(super) family: String,
-    /// `/FullName`, empty when the font has none.
-    pub(super) full: String,
+    /// `/FamilyName`, normalized; empty when the font has none.
+    family: String,
+    /// `/FullName`, normalized; empty when the font has none.
+    full: String,
+    /// The PostScript name, normalized.
+    bare: String,
+    /// The PostScript name split at each of its hyphens: the part before, normalized, and the part
+    /// after as a style name ([`style_name`]).
+    splits: Vec<(String, String)>,
 }
 
 /// The deepest folder read below a font folder.
@@ -35,14 +42,19 @@ fn is_type1_file(path: &Path) -> bool {
 
 /// The Type 1 fonts in `paths` (folders, read with their subfolders at most [`MAX_DEPTH`] deep,
 /// and files), sorted. The paths are followed when they are links; links inside the folders are
-/// not. At most [`MAX_ENTRIES`] folder entries are listed and [`MAX_FONTS`] Type 1 files read;
-/// files that aren't Type 1 fonts, or are longer than [`MAX_FONT_BYTES`], are skipped.
+/// not (the font scan follows them). At most [`MAX_ENTRIES`] folder entries are listed and
+/// [`MAX_FONTS`] Type 1 files read; files that aren't Type 1 fonts, or are longer than
+/// [`MAX_FONT_BYTES`], are skipped. A cancel of the work on this thread
+/// ([`vectorcraft_doc::cancel`]) ends the walk with the fonts read so far.
 pub(super) fn installed_type1_fonts(paths: &[PathBuf]) -> Vec<Type1Names> {
     let mut out = Vec::new();
     let (mut entries, mut fonts) = (0, 0);
     let mut seen = HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = paths.iter().rev().map(|p| (p.clone(), 0)).collect();
     while let Some((path, depth)) = stack.pop() {
+        if vectorcraft_doc::cancel::check().is_err() {
+            break;
+        }
         let meta = if depth == 0 { std::fs::metadata(&path) } else { std::fs::symlink_metadata(&path) };
         let Ok(meta) = meta else { continue };
         if meta.is_dir() {
@@ -72,36 +84,88 @@ pub(super) fn installed_type1_fonts(paths: &[PathBuf]) -> Vec<Type1Names> {
 fn type1_names(data: &[u8]) -> Option<Type1Names> {
     let font = skrifa::raw::ps::type1::Type1Font::new(data).ok()?;
     let postscript = font.name().filter(|n| !n.is_empty())?.to_string();
-    Some(Type1Names { postscript, family: font.family_name().unwrap_or_default().into(), full: font.full_name().unwrap_or_default().into() })
+    let splits =
+        postscript.char_indices().filter(|(_, c)| *c == '-').map(|(i, _)| (norm(&postscript[..i]), style_name(&postscript[i + 1..]))).collect();
+    Some(Type1Names {
+        family: norm(font.family_name().unwrap_or_default()),
+        full: norm(font.full_name().unwrap_or_default()),
+        bare: norm(&postscript),
+        splits,
+        postscript,
+    })
+}
+
+/// The style a PostScript name's part after a hyphen, or a style name, names: its words (split at
+/// hyphens and where a capital follows a small letter) with the short names PostScript names use
+/// spelled out, in any case (`BoldIt` is Bold Italic, `Cn` Condensed), and `Plain` as Regular.
+fn style_name(part: &str) -> String {
+    let mut words = vec![String::new()];
+    let mut prev_lower = false;
+    for ch in part.chars() {
+        if ch == '-' || (ch.is_ascii_uppercase() && prev_lower) {
+            words.push(String::new());
+        }
+        prev_lower = ch.is_ascii_lowercase();
+        if ch != '-'
+            && let Some(word) = words.last_mut()
+        {
+            word.push(ch);
+        }
+    }
+    let spelled: Vec<&str> = words
+        .iter()
+        .filter(|w| !w.is_empty())
+        .map(|w| match w.to_ascii_lowercase().as_str() {
+            "lt" => "Light",
+            "md" | "med" => "Medium",
+            "bd" => "Bold",
+            "xbd" => "Extra Bold",
+            "blk" => "Black",
+            "hv" => "Heavy",
+            "th" => "Thin",
+            "bk" => "Book",
+            "rg" | "reg" | "plain" => "Regular",
+            "sb" | "smbd" => "Semibold",
+            "cn" | "cond" => "Condensed",
+            "ext" | "ex" => "Extended",
+            "it" | "ital" => "Italic",
+            "obl" => "Oblique",
+            _ => w,
+        })
+        .collect();
+    spelled.join(" ")
 }
 
 /// The font of `fonts` that type in `family` and `style`, whose font a file named `postscript`,
 /// asks for. In this order: the one of that PostScript name (ignoring ASCII case); else one whose
 /// full name is the family and style, or the family alone for a regular style; else one whose
-/// PostScript name splits at a hyphen into the family (or whose family name is the family) and the
-/// style (`CharterBT-Roman` for Charter BT Regular, as PDF import names a font from its PostScript
-/// name), or, without a hyphen, is the family itself for a regular style. Names are compared
-/// without case, spaces and punctuation.
+/// PostScript name splits at one of its hyphens into the family and a style that answers the
+/// style ([`answers_style`], both spelled out by [`style_name`]), or at its first hyphen when its
+/// family name is the family: `CharterBT-Roman` for Charter BT Regular, `Sans-Serif-Roman` for
+/// Sans Serif Regular, as PDF and EPS import name a font from its PostScript name; or, without a
+/// hyphen, whose PostScript name is the family, for a regular style. Names are compared without
+/// case, spaces and punctuation.
 pub(super) fn type1_for<'a>(fonts: &'a [Type1Names], family: &str, style: &str, postscript: Option<&str>) -> Option<&'a Type1Names> {
-    let regular = |s: &str| ["", "regular", "roman", "normal", "plain"].contains(&norm(s).as_str());
-    let (family_key, style_key) = (norm(family), norm(style));
+    let family_key = norm(family);
     if family_key.is_empty() {
         return None;
     }
+    let asked = style_name(style);
+    let regular = is_regular_style(&asked);
     let by_name = || postscript.and_then(|name| fonts.iter().find(|f| f.postscript.eq_ignore_ascii_case(name)));
     let by_full = || {
-        fonts.iter().find(|f| {
-            let full = norm(&f.full);
-            !full.is_empty() && (full == format!("{family_key}{style_key}") || (regular(style) && full == family_key))
-        })
+        let wanted = format!("{family_key}{}", norm(style));
+        fonts.iter().find(|f| !f.full.is_empty() && (f.full == wanted || (regular && f.full == family_key)))
     };
     let by_split = || {
-        fonts.iter().find(|f| match f.postscript.split_once('-') {
-            Some((ps_family, ps_style)) => {
-                [f.family.as_str(), ps_family].iter().any(|n| norm(n) == family_key)
-                    && (norm(ps_style) == style_key || (regular(ps_style) && regular(style)))
+        fonts.iter().find(|f| {
+            if f.splits.is_empty() {
+                return regular && f.bare == family_key;
             }
-            None => regular(style) && norm(&f.postscript) == family_key,
+            f.splits
+                .iter()
+                .enumerate()
+                .any(|(i, (ps_family, ps_style))| (*ps_family == family_key || (i == 0 && f.family == family_key)) && answers_style(ps_style, &asked))
         })
     };
     by_name().or_else(by_full).or_else(by_split)

@@ -1,7 +1,7 @@
 //! The fonts an imported document's type names that aren't available, and the notes importers give
 //! on them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
@@ -25,8 +25,10 @@ pub const CARRIED_STYLES_NOTE: &str = "font styles that aren't available show as
 /// before ": " and their PostScript names, each with the font it shows in.
 pub const OTHER_FACES_NOTE: &str = "fonts that aren't available show in an installed font of a similar name until their font is changed";
 /// The start of the note on fonts type names that are installed as Type 1 fonts, which can't be
-/// read, before ": " and the family and style each with the Type 1 font's PostScript name.
-pub const TYPE1_FONTS_NOTE: &str = "fonts installed as Type 1 files (.pfb, .pfa, .t1), which can't be read yet, show in another font";
+/// read, before ": " and the family and style each with the Type 1 font's PostScript name. It says
+/// nothing of what the type shows in: the other notes on the same fonts do (the fonts the file
+/// carries, or another font).
+pub const TYPE1_FONTS_NOTE: &str = "fonts installed only as Type 1 files (.pfb, .pfa, .t1), which can't be read yet";
 
 /// Most fonts each note names.
 const MAX_NAMED: usize = 64;
@@ -93,6 +95,7 @@ impl FontDb {
         let mut out = UnavailableFonts::default();
         // The family, style and kept PostScript name of each listed run, once.
         let mut listed: Vec<(&str, &str, Option<&str>)> = Vec::new();
+        let mut listed_once = HashSet::new();
         // Each family and style's match, and the displayed version's PostScript names.
         let mut matches = HashMap::new();
         for_each_text(d, |t| {
@@ -140,7 +143,7 @@ impl FontDb {
                     list.push(name);
                 }
                 let key = (family, style, run.style.font_postscript.as_deref());
-                if !listed.contains(&key) {
+                if listed_once.insert(key) {
                     listed.push(key);
                 }
             }
@@ -150,9 +153,12 @@ impl FontDb {
             let dirs = self.type1_dirs.clone().unwrap_or_else(super::system_font_dirs);
             let fonts = installed_type1_fonts(&dirs);
             for (family, style, postscript) in listed {
+                if out.type1.len() >= MAX_NAMED || vectorcraft_doc::cancel::check().is_err() {
+                    break;
+                }
                 let Some(font) = type1_for(&fonts, family, style, postscript) else { continue };
                 let name = format!("{} ({})", format!("{family} {style}").trim(), font.postscript);
-                if out.type1.len() < MAX_NAMED && !out.type1.contains(&name) {
+                if !out.type1.contains(&name) {
                     out.type1.push(name);
                 }
             }
@@ -369,8 +375,9 @@ mod tests {
 
     /// Type whose font is installed only as a Type 1 font (PFB or PFA), which the font scan can't
     /// read, is named in a note of its own with that font, found by the PostScript name the file
-    /// kept, by its full name, or by its PostScript name split at the hyphen into the family (or
-    /// its family name) and the style. Type in a font that is nowhere isn't, nor is type in
+    /// kept, by its full name, or by its PostScript name split at any of its hyphens into the
+    /// family (or its family name) and the style: a Book or Plain face for Regular, and short style
+    /// names (`It`, `Cn`) spelled out. Type in a font that is nowhere isn't, nor is type in
     /// another style of an installed Type 1 family, nor a regular style of a family whose only
     /// Type 1 font has a PostScript name without a hyphen that isn't the family's.
     #[cfg(not(target_arch = "wasm32"))]
@@ -386,6 +393,12 @@ mod tests {
             ("thin.t1", "UnavtestThin-Roman", "Another Name", "Another Name"),
             ("fam.pfa", "Zzfam-Roman", "Unavtest Fam", ""),
             ("cmbx.pfb", "UnavtestCmbx", "Unavtest Cm", "Unavtest Cm Bold Extended"),
+            ("book.pfb", "UnavtestBk-Book", "Unavtest Bk", "Unavtest Bk Book"),
+            ("serif.pfa", "Unavtest-Serif-Roman", "", ""),
+            ("short-it.pfb", "UnavtestShort-BoldIt", "", ""),
+            ("short-cn.pfb", "UnavtestShort-Cn", "", ""),
+            ("plain.pfa", "UnavtestPl-Plain", "", ""),
+            ("bold-italic.pfa", "UnavtestFb-Bold-Italic", "Unavtest Fb", ""),
         ];
         for (file, postscript, family, full) in fonts {
             let pfb = file.to_ascii_lowercase().ends_with("pfb");
@@ -402,6 +415,13 @@ mod tests {
             ("Unavtest Full", "Bold", "Full name only"),
             ("Unavtest Fam", "Regular", "Family name"),
             ("Unavtest Cm", "Regular", "No hyphen"),
+            ("Unavtest Bk", "Regular", "Book face"),
+            ("Unavtest Serif", "Regular", "Two hyphens"),
+            ("Unavtest Short", "Bold Italic", "Short style"),
+            ("Unavtest Short", "Condensed", "Short style"),
+            ("Unavtest Pl", "Regular", "Plain face"),
+            ("Unavtest Pl", "Plain", "Plain asked"),
+            ("Unavtest Fb", "Italic", "Another style's tail"),
             ("Unavtest Nowhere", "Bold", "Nowhere"),
         ]);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
@@ -418,13 +438,46 @@ mod tests {
             "Unavtest Thin Regular (UnavtestThin-Roman)",
             "Unavtest Full Bold (UTFullB)",
             "Unavtest Fam Regular (Zzfam-Roman)",
+            "Unavtest Bk Regular (UnavtestBk-Book)",
+            "Unavtest Serif Regular (Unavtest-Serif-Roman)",
+            "Unavtest Short Bold Italic (UnavtestShort-BoldIt)",
+            "Unavtest Short Condensed (UnavtestShort-Cn)",
+            "Unavtest Pl Regular (UnavtestPl-Plain)",
+            "Unavtest Pl Plain (UnavtestPl-Plain)",
         ] {
             assert!(type1[0].contains(named), "{named} in {notes:?}");
         }
-        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm"] {
+        for unnamed in ["Unavtest Wide Bold", "Unavtest Nowhere", "Unavtest Cm", "Unavtest Fb"] {
             assert!(!type1[0].contains(unnamed), "{unnamed} in {notes:?}");
         }
         assert!(notes.iter().any(|n| n.starts_with(MISSING_FONTS_NOTE) && n.contains("Unavtest Nowhere")), "{notes:?}");
+    }
+
+    /// Type drawn in a font the file carries, whose font is installed only as a Type 1 font, gets
+    /// the carried note and the Type 1 note, and the two agree: the Type 1 note doesn't say the
+    /// type shows in another font.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn carried_type_in_an_installed_type1_font_gets_notes_that_agree() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-carried-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("carry.pfb"), type1_font("UnavtestCarry-Black", "Unavtest Carry", "Unavtest Carry Black", true)).unwrap();
+        let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 400.0, 700.0).to_path(0.1), advance: 500.0 };
+        let info = FileFontInfo { family: "Unavtest Carry".into(), style: "Black".into(), ..Default::default() };
+        let mut d = document(&[("Unavtest Carry", "Black", "x")]);
+        d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap()));
+        let NodeKind::Text(t) = &mut Arc::make_mut(d.layers.last_mut().unwrap()).kind else { panic!("text") };
+        let font = FileFont { family: "Unavtest Carry".into(), style: "Black".into(), key: "carried".into() };
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![font], "x")));
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        assert!(db.bind_document_file_fonts(&mut d).is_empty());
+        let notes = db.unavailable_fonts(&d).notes();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(notes.iter().any(|n| n.starts_with(CARRIED_FONTS_NOTE) && n.contains("Unavtest Carry")), "{notes:?}");
+        let type1 = notes.iter().find(|n| n.starts_with(TYPE1_FONTS_NOTE)).unwrap_or_else(|| panic!("{notes:?}"));
+        assert!(type1.contains("Unavtest Carry Black (UnavtestCarry-Black)"), "{notes:?}");
+        assert!(!type1.contains("show"), "the carried note says what the type shows in: {notes:?}");
     }
 
     #[test]
