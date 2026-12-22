@@ -21844,7 +21844,9 @@ in the art of the opacity masks that move with an object, and generated art keep
 `plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects with a pattern in that
 mask art. When neither the objects, the objects inside them nor that mask art has a pattern, or with the identity
 matrix, `pattern.transform` changes nothing and records no undo step; generated art without a pattern still keeps the
-move for the art it draws next, as one undo step when that changes the transform it keeps. With
+move for the art it draws next, as one undo step when that changes the transform it keeps. A command that
+would give a pattern placement a number too large to store (`[1e200,0,0,1e200,0,0]` twice, say) is refused with
+`result would exceed the canvas (coordinates out of range)`, and the document stays as it was. With
 `objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
 Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
