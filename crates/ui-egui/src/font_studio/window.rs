@@ -894,7 +894,8 @@ mod tests {
         }
     }
 
-    /// The contrast of the painted `text` with the topmost opaque fill under it. `shapes` come last painted first.
+    /// The contrast of the painted `text` with the last opaque rectangle painted before it over its center. `shapes` come
+    /// last painted first.
     fn text_contrast(shapes: &[egui::Shape], text: &str) -> f64 {
         let rgba = |color: egui::Color32| craft::theme::Rgba(color.to_srgba_unmultiplied());
         let (at, shape) = shapes

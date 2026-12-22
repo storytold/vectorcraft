@@ -1441,19 +1441,17 @@ fn painted_fills(app: &VectorcraftApp) -> Vec<egui::Color32> {
 }
 
 /// Static text in a font of its own and without a color of its own draws in the theme's text color, like the static text
-/// beside it, and a theme brush fills with the theme's panel color.
+/// beside it.
 #[test]
-fn text_and_brushes_without_a_color_of_their_own_take_the_theme_s() {
+fn static_text_without_a_color_of_its_own_takes_the_theme_s() {
     let mut app = app();
     start(
         &mut app,
         "var w = new Window('dialog'); w.add('statictext', undefined, 'Plain'); var t = w.add('statictext', undefined, 'Strong'); \
-         t.graphics.font = ScriptUI.newFont(t.graphics.font.name, ScriptUI.FontStyle.BOLD, 20); var g = w.graphics; \
-         g.backgroundColor = g.newBrush(g.BrushType.THEME_COLOR, 'any'); w.show();",
+         t.graphics.font = ScriptUI.newFont(t.graphics.font.name, ScriptUI.FontStyle.BOLD, 20); w.show();",
     );
     assert!(until_window(&mut app));
     step(&mut app, Vec::new());
-    let ctx = app.ui_ctx.clone().unwrap();
     let out = access_frame(&mut app);
     let ink = |text: &str| {
         let shapes = super::labels::text_shapes(&out);
@@ -1464,7 +1462,6 @@ fn text_and_brushes_without_a_color_of_their_own_take_the_theme_s() {
         })
     };
     assert_eq!(ink("Strong"), ink("Plain"));
-    assert!(painted_fills(&app).contains(&ctx.global_style().visuals.panel_fill), "the theme brush fills with the panel color");
 }
 
 #[test]

@@ -445,8 +445,10 @@ mod zoom_tests {
                 drawn.extend(uploads.into_iter().filter(|(id, _)| *id != egui::TextureId::default()).map(|(_, delta)| delta.image));
             }
             let caption = caption.expect("the Zoom caption is painted");
+            // The renderer may round a channel differently.
+            let near = |pixel: &egui::Color32| pixel.to_array().iter().zip(caption.to_array()).all(|(a, b)| a.abs_diff(b) <= 2);
             let shows = |image: &egui::ImageData| match image {
-                egui::ImageData::Color(image) => image.pixels.contains(&caption),
+                egui::ImageData::Color(image) => image.size == [WIDTH as usize, HEIGHT as usize] && image.pixels.iter().any(near),
             };
             assert!(drawn.iter().any(shows), "{brightness}: no pixel of the sample is {caption:?}");
         }

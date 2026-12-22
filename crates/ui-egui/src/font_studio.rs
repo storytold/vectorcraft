@@ -1599,7 +1599,7 @@ fn number_field<N: egui::emath::Numeric>(
     (shown.edit.response.clone(), *value != before)
 }
 
-/// A [`number_field`] after its caption in a wrapping row. A field that takes the focus scrolls the list around it.
+/// A [`number_field`] after its caption, laid out as `ui` lays out its widgets. A field that takes the focus scrolls the list around it.
 /// → whether the value changed.
 fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, value: &mut N, range: std::ops::RangeInclusive<N>) -> bool {
     Text::new(caption.to_owned()).show(ui);
@@ -2133,10 +2133,10 @@ fn glyph_label(ch: char) -> String {
 }
 
 /// The button of `ch` in a list of glyphs: it paints the character and its code point, and reads `action` after them. Its
-/// id belongs to the character, so the focus stays on it when the list changes.
+/// id belongs to the character and `action`, so the focus stays on it when the list changes.
 fn glyph_button(ui: &mut egui::Ui, ch: char, action: &str, enabled: bool) -> ButtonOutput {
     let label = glyph_label(ch);
-    Button::new(format!("{label} {action}")).painted(label).tooltip(action.to_owned()).enabled(enabled).id_salt(ch).show(ui)
+    Button::new(format!("{label} {action}")).painted(label).tooltip(action.to_owned()).enabled(enabled).id_salt((ch, action)).show(ui)
 }
 
 fn matches_glyph(ch: char, filter: &str) -> bool {
@@ -3760,6 +3760,25 @@ mod tests {
         assert!(d_kept_focus, "Go to D lost focus when C entered the list before it");
         assert_eq!(action.get(), (Some(d), None));
         Ok(())
+    }
+
+    /// The outline comparison shows one glyph on a row that chooses it and on a row that goes to its artboard.
+    #[test]
+    fn one_glyph_s_buttons_with_two_actions_are_two_controls() {
+        use crate::tests::panel_harness::Panel;
+
+        let ids = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let shown = std::rc::Rc::clone(&ids);
+        let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let mut panel = Panel::showing(app, move |_, ui| {
+            *shown.borrow_mut() = ["Compare masters", "Go to glyph artboard"]
+                .map(|action| ui.horizontal_wrapped(|ui| glyph_button(ui, 'A', action, true).id).inner)
+                .to_vec();
+        });
+        panel.frame();
+        let ids = ids.borrow();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
     }
 
     #[test]
