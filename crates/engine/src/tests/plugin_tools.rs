@@ -320,8 +320,9 @@ fn a_plugin_removed_or_replaced_mid_drag_ends_the_gesture() {
     send(&mut s, PointerKind::Down, 100.0, 100.0);
     assert_eq!(paths(&s).len(), 1);
     install(&mut s, &module::tool(&manifest("engine.tool.gone", ALL), &texts), ALL);
+    assert!(paths(&s).is_empty() && !s.tool_busy(), "the preview goes at once");
     let said = [send(&mut s, PointerKind::Drag, 150.0, 120.0), send(&mut s, PointerKind::Up, 150.0, 120.0)].concat();
-    assert!(said.iter().all(|t| t.contains("replaced")), "{said:?}");
+    assert!(said.is_empty(), "{said:?}");
     assert!(paths(&s).is_empty() && steps(&s) == before);
     // The new module draws from the next press on.
     gesture(&mut s);
@@ -399,6 +400,22 @@ fn a_tool_reads_the_objects_near_it_only_with_the_permission() {
         let listed = kept.get("objects").map(|o| o.as_array().unwrap().iter().map(|o| o["id"].clone()).collect::<Vec<_>>());
         assert_eq!(listed, reads.then(|| vec![json!(near.0)]), "{id}");
     }
+}
+
+/// A plug-in removed while Cmd lends the press to a selection tool doesn't get its tool back.
+#[test]
+fn a_plugin_removed_while_its_tool_lends_a_press_stays_away() {
+    let mut s = session();
+    square(&mut s);
+    choose(&mut s, "engine.tool.lends", &[("down", &json!({})), ("up", &json!({}))]);
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let send = |s: &mut Session, kind, x| s.pointer(&PointerEvent::new(kind, x, 120.0).with_mods(cmd), ViewInfo::default()).unwrap();
+    send(&mut s, PointerKind::Down, 120.0);
+    send(&mut s, PointerKind::Drag, 130.0);
+    assert_eq!(s.tool_id(), "selection", "lent");
+    run(&mut s, "plugin.remove", json!({"id": "engine.tool.lends"}));
+    send(&mut s, PointerKind::Up, 130.0);
+    assert_eq!(s.tool_id(), "selection");
 }
 
 /// A plug-in of another kind installed over the active tool's leaves the Selection tool active.

@@ -1709,7 +1709,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     }
     drop(turn);
     s.plugins_changed_for_events();
-    leave_missing_tool(s, installed.id())?;
+    end_plugin_tool(s, installed.id())?;
     let mut v = describe_installed(&installed);
     if !unknown.is_empty() {
         v["unknownCommands"] = json!(unknown);
@@ -2586,16 +2586,22 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.plugins_changed_for_events();
     s.panel_states.remove(id);
-    leave_missing_tool(s, id)?;
+    end_plugin_tool(s, id)?;
     Ok(json!({"removed": id}))
 }
 
-/// Chooses the Selection tool when the active tool is the one plug-in `id` added and adds no more: the
-/// plug-in was removed, or one of another kind was installed over it.
-fn leave_missing_tool(s: &mut Session, id: &str) -> Result<()> {
-    let tool = s.tool_id();
-    if vectorcraft_tools::plugin_tool::plugin_id(tool) == Some(id) && vectorcraft_tools::tool_info(tool).is_none() {
+/// Ends what the tool of plug-in `id` was doing when it is the active tool, or the one behind a
+/// selection tool that Cmd lends, after the plug-in was removed or installed again. Its gesture keeps
+/// nothing, and the Selection tool is chosen when the plug-in adds no tool now.
+fn end_plugin_tool(s: &mut Session, id: &str) -> Result<()> {
+    let tool = s.lender.as_deref().map_or_else(|| s.tool_id(), |lender| lender.id());
+    if vectorcraft_tools::plugin_tool::plugin_id(tool) != Some(id) {
+        return Ok(());
+    }
+    if vectorcraft_tools::tool_info(tool).is_none() {
         s.switch_tool("selection", s.last_view)?;
+    } else if s.plugin_tool_gesture() {
+        s.drop_plugin_tool_gesture();
     }
     Ok(())
 }
