@@ -207,6 +207,7 @@ pub(crate) enum Reads {
 pub(crate) struct KeptKey {
     symbols: Vec<(String, std::sync::Weak<Node>)>,
     guides: Option<serde_json::Value>,
+    placed_guides: Arc<std::collections::BTreeMap<String, crate::SymbolNineSlice>>,
     inputs: (u64, bool),
 }
 
@@ -218,6 +219,7 @@ impl KeptKey {
         KeptKey {
             symbols: doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect(),
             guides: doc.unknown.get(Self::GUIDES).cloned(),
+            placed_guides: doc.placed_reads.symbol_guides.clone(),
             inputs,
         }
     }
@@ -228,6 +230,7 @@ impl KeptKey {
             && self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)) && *name == s.name)
             && self.guides.as_ref() == doc.unknown.get(Self::GUIDES)
+            && self.placed_guides == doc.placed_reads.symbol_guides
     }
 
     fn same(&self, other: &KeptKey) -> bool {
@@ -235,6 +238,7 @@ impl KeptKey {
             && self.symbols.len() == other.symbols.len()
             && self.symbols.iter().zip(&other.symbols).all(|((n, a), (m, b))| a.ptr_eq(b) && n == m)
             && self.guides == other.guides
+            && self.placed_guides == other.placed_guides
     }
 }
 
@@ -393,7 +397,8 @@ impl Document {
                 let i = k.iter().position(|e| e.key.is_of(self, inputs))?;
                 if copy {
                     let e = k.get(i)?;
-                    let key = KeptKey { symbols: e.key.symbols.clone(), guides: e.key.guides.clone(), inputs };
+                    let key =
+                        KeptKey { symbols: e.key.symbols.clone(), guides: e.key.guides.clone(), placed_guides: e.key.placed_guides.clone(), inputs };
                     Some(Kept {
                         key,
                         names: e.names.clone(),

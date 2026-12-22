@@ -68,6 +68,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
     crate::group::members_as_drawn(Some(&host), &mut art);
     members_as_art(&host, &mut art, &drawn, nodes, shown, 0);
     masks_as_art(&host, &mut art, &drawn, nodes, 0);
+    file.show_unsliced(&mut art);
     place_from_file(&mut art, file.xf, effect_scale(file.xf));
     art.children_mut()?.pop().map(Arc::unwrap_or_clone)
 }
@@ -81,7 +82,7 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let resized = resized(file);
     let sized = resized && holds_sized_effect(&file.read.art);
-    let placed = doc.filter(|_| file.xf != Affine::IDENTITY).map(|doc| (doc, symbols_to_place(&file.read.doc, &file.read.art, resized)));
+    let placed = doc.filter(|_| file.xf != Affine::IDENTITY).map(|doc| (doc, symbols_to_place(file)));
     let placed = placed.filter(|(_, symbols)| !symbols.is_empty());
     if !sized && placed.is_none() {
         return None;
@@ -98,6 +99,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     } else {
         art
     };
+    file.show_unsliced(&mut art);
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
     if resized {
@@ -106,11 +108,12 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     Some(art)
 }
 
-/// The symbols of `doc` that `art` shows, in the art of other symbols too, whose art depends on
+/// The symbols that the art of `file` shows, in the art of other symbols too, whose art depends on
 /// more of a placement than its instances carry: their art or that of symbols within them has
-/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances. So do
-/// the symbols with an instance that puts a pattern paint of its own on their art.
-fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool) -> HashSet<&'d str> {
+/// pattern paints, unlinked opacity masks, or, when [`resized`], effects that have distances, or
+/// they have 9-slice guides and the placement scales them. So do the symbols with an instance that
+/// puts a pattern paint of its own on their art.
+fn symbols_to_place<'d>(file: &FileArt<'d>) -> HashSet<&'d str> {
     fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>, found: &mut HashSet<&'d str>) {
         walk_with_masks(n, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
@@ -121,17 +124,21 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool) -> Hash
             }
         });
     }
+    let read = file.read;
+    let doc = &read.doc;
+    let resized = resized(file);
     let mut left = vec![];
     let mut found = HashSet::new();
-    shown(art, &mut left, &mut found);
+    shown(&read.art, &mut left, &mut found);
     if left.is_empty() {
         return HashSet::new();
     }
+    let sliced = if file.changes_slices() { doc.symbols_with_slices() } else { HashSet::new() };
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
     let mut shows: HashMap<&str, Vec<&str>> = HashMap::new();
     while let Some(name) = left.pop() {
         let Some(art) = symbols.get(name).filter(|_| !shows.contains_key(name)) else { continue };
-        let mut depends = resized && holds_sized_effect(art);
+        let mut depends = sliced.contains(name) || resized && holds_sized_effect(art);
         walk_with_masks(art, &mut |n| {
             depends |= n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
                 || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));

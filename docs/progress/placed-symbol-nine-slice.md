@@ -1,0 +1,1 @@
+In exports, blends and envelopes, the symbols of a placed document are cut at the 9-slice guides its file gives them, as on the canvas: a resized instance keeps its corners at their size in the file, and the whole takes the scale, turn and reflection of the placement.
