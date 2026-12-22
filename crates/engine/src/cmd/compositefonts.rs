@@ -181,6 +181,11 @@ impl CompositeImport {
         self.names.is_empty()
     }
 
+    /// Leave type in the families that `fonts` define in them.
+    pub(super) fn keep(&mut self, fonts: &[CompositeFont]) {
+        self.names.retain(|family, _| CompositeFont::named(fonts, family).is_none());
+    }
+
     /// The incoming families (lowercased) that take another name, with that name.
     pub(super) fn renamed(&self) -> impl Iterator<Item = (&str, &str)> {
         self.names.iter().filter(|(from, to)| **from != to.to_lowercase()).map(|(from, to)| (from.as_str(), to.as_str()))

@@ -1015,6 +1015,101 @@ fn pasted_type_brings_its_composite_font_under_a_free_name() {
     assert_eq!(names(&s), [NAME]);
 }
 
+/// Pasted back into the document it was copied from, type brings back its composite font when the
+/// document no longer has it: under its own name when nothing else has the name, else under a free
+/// name, which a second paste shares. A font the document still has stays as it is now.
+#[test]
+fn type_pasted_back_brings_back_a_removed_composite_font() {
+    const NAME: &str = "CF Pasted Back";
+    let (bytes, id, width) = full_roman_file(NAME);
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    let exported = s.execute("type.compositeFonts.export", &json!({})).unwrap();
+    let paste = |s: &mut Session| {
+        let reply = s.execute("edit.paste", &json!({})).unwrap();
+        let pasted = text(s, reply["ids"][0].as_u64().unwrap());
+        (reply["renamed"].clone(), pasted.runs[0].style.font_family.clone(), pasted.cached_bounds.unwrap().width())
+    };
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // Edited since the copy: the document's font stays.
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(NAME)]})).unwrap();
+    let (renamed, family, narrow) = paste(&mut s);
+    assert_eq!((renamed, family.as_str(), names(&s)), (json!([]), NAME, vec![NAME.to_string()]));
+    assert!(narrow < width - 1e-6, "the type follows the document's font");
+    // Removed while other type names it: that type stays in the missing font.
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let missing = text(&s, id);
+    let free = format!("{NAME} 2");
+    for _ in 0..2 {
+        let (renamed, family, back) = paste(&mut s);
+        assert_eq!(names(&s), [free.as_str()], "the removed font comes back once");
+        assert_eq!((renamed, &family), (json!([{"kind": "compositeFont", "from": NAME, "to": free}]), &free));
+        assert!((back - width).abs() < 1e-6, "drawn in the font it was copied in");
+    }
+    assert_eq!(text(&s, id), missing);
+    // Removed with nothing else naming it.
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let start = steps(&s);
+    let (renamed, family, back) = paste(&mut s);
+    assert_eq!((renamed, family.as_str(), names(&s)), (json!([]), NAME, vec![NAME.to_string()]));
+    assert!((back - width).abs() < 1e-6);
+    assert_eq!(s.execute("type.compositeFonts.export", &json!({})).unwrap()["data"], exported["data"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((steps(&s), names(&s).len()), (start, 0));
+}
+
+/// A removed composite font comes back with a part in a font that the document has made a composite
+/// font since the copy: the part takes another name, and type pasted in that font draws in the
+/// document's composite font.
+#[test]
+fn a_part_of_a_font_brought_back_does_not_rename_pasted_type() {
+    const NAME: &str = "CF Back Holds Part";
+    const PART: &str = "CF Back Part";
+    let mut s = session();
+    let mut with_part = font(NAME);
+    with_part["parts"]["roman"]["font"] = json!(PART);
+    s.execute("type.compositeFonts.set", &json!({"fonts": [with_part]})).unwrap();
+    let ids = [NAME, PART].map(|family| {
+        let r = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "size": 20, "font": family})).unwrap();
+        r["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(PART)]})).unwrap();
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    let family = |i: usize| text(&s, reply["ids"][i].as_u64().unwrap()).runs[0].style.font_family.clone();
+    assert_eq!([family(0), family(1)], [NAME, PART], "type keeps the document's composite font");
+    assert_eq!(reply["renamed"], json!([]));
+    assert_eq!(names(&s), [PART, NAME]);
+    assert_eq!(s.doc().unwrap().doc.composite_fonts[1].parts.roman.font, format!("{PART} 2"));
+}
+
+/// An instance pasted back into the document it was copied from places the document's symbol, so a
+/// composite font that only the symbol's type names does not come back while the document has the
+/// symbol. When the symbol was deleted too, both come back.
+#[test]
+fn an_instance_pasted_back_brings_back_a_composite_font_with_its_symbol_only() {
+    const NAME: &str = "CF Pasted Symbol";
+    let (bytes, id, _) = full_roman_file(NAME);
+    let mut s = session();
+    open_bytes(&mut s, &bytes);
+    let instance = s.execute("symbol.new", &json!({"name": "CF Back Mark", "ids": [id]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.cut", &json!({})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": []})).unwrap();
+    let reply = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!((&reply["renamed"], names(&s).len()), (&json!([]), 0), "the document's symbol is used as it is");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("symbol.delete", &json!({"name": "CF Back Mark"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(names(&s), [NAME], "the symbol's font comes back with it");
+}
+
 /// Type in the installed font, pasted into a document whose composite font has that name, names the
 /// installed font by another spelling and keeps its glyphs. A font of the same name and definition
 /// is shared, and one named like no installed font keeps its name.

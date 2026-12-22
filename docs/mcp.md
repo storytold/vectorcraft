@@ -16155,6 +16155,10 @@ reused, and no rename is reported. When its name is taken and the document has t
 the objects use that one, `renamed` reports it, and a later edit of it also changes the pasted type (with the
 limit for dimension labels that `file.place` gives). A family that is no composite font where it was copied and is one in the document takes
 another spelling that still names the installed font, or a free name when there is no such font or spelling.
+Objects pasted back into the document they were copied from use its composite fonts as they are now. One removed since
+the copy comes back by the same rules: under its own name, or a free name while other type in the document still names
+it. A symbol, pattern, brush or text style the document still has is used as it is, so a removed composite font that
+only its type names does not come back.
 `edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
 composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,
 to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.

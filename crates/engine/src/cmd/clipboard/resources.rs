@@ -1556,8 +1556,10 @@ impl Clipboard {
         if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
             return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
         }
-        if !same_doc_images {
-            self.import_composite_fonts(d, used, &mut out)?;
+        if same_doc_images {
+            self.restore_composite_fonts(d, used, same_doc, &mut out)?;
+        } else {
+            self.import_composite_fonts(d, used, false, &mut out)?;
         }
         // Art that is measured or drawn again below is set in the composite fonts `d` has now.
         let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
@@ -1761,8 +1763,9 @@ impl Clipboard {
     /// named like another font of `d` or an installed font takes `d`'s font of the same definition
     /// under another name, or comes in under a free name. A family that is no composite font here
     /// and is one in `d` takes another spelling that names the same installed font, or a free name
-    /// when none is installed. An error, with `d` unchanged, when `d` has no room for them.
-    fn import_composite_fonts(&self, d: &mut Document, used: &Used, out: &mut Imported) -> Result<()> {
+    /// when none is installed; with `keep_own`, only a part of a font that comes in does, and type
+    /// draws in `d`'s font. An error, with `d` unchanged, when `d` has no room for them.
+    fn import_composite_fonts(&self, d: &mut Document, used: &Used, keep_own: bool, out: &mut Imported) -> Result<()> {
         let fonts: Vec<CompositeFont> = self.composite_fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect();
         // With no fonts of its own, only a family that `d` defines needs another name.
         if fonts.is_empty() && !used.families.iter().any(|family| CompositeFont::named(&d.composite_fonts, family).is_some()) {
@@ -1772,6 +1775,9 @@ impl Clipboard {
         let written: Vec<String> = fonts.iter().chain(d.composite_fonts.iter()).map(|f| f.name.clone()).collect();
         let had = d.composite_fonts.len();
         let mut plan = plan_import(fonts, used.families.clone(), used.dimension_families.clone(), d, "edit.paste")?;
+        if keep_own {
+            plan.keep(&d.composite_fonts);
+        }
         let combined = std::mem::take(&mut plan.combined);
         out.added += combined.len() - had;
         for (from, to) in plan.renamed() {
@@ -1783,6 +1789,42 @@ impl Clipboard {
             d.composite_fonts = combined.into();
         }
         Ok(())
+    }
+
+    /// [`Self::import_composite_fonts`] for `d`, the document the objects were copied from: type
+    /// keeps the composite fonts `d` has as they are now, and those taken out since the copy come
+    /// back. With `same_doc`, the definitions `d` has are its own (their type is not pasted), so
+    /// only the fonts of the objects and of the definitions `d` lacks come back.
+    fn restore_composite_fonts(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        let held = |fonts: &[CompositeFont], name: &str| CompositeFont::named(fonts, name).is_some();
+        if self.composite_fonts.iter().all(|f| held(&d.composite_fonts, &f.name)) {
+            return Ok(());
+        }
+        let own = same_doc.then(|| self.lacked_by(d).used(d));
+        let used = own.as_ref().unwrap_or(used);
+        let lacking = |families: &BTreeSet<String>| families.iter().filter(|f| !held(&d.composite_fonts, f)).cloned().collect();
+        let wanted = Used { families: lacking(&used.families), dimension_families: lacking(&used.dimension_families), ..Used::default() };
+        self.import_composite_fonts(d, &wanted, true, out)
+    }
+
+    /// The clipboard without the text styles, graphic styles, symbols, patterns and brushes that
+    /// `d`, the document it was copied from, still has.
+    fn lacked_by(&self, d: &Document) -> Self {
+        fn drop_held<T, U>(list: &mut Vec<T>, name: impl Fn(&T) -> &str, held: &[U], held_name: impl Fn(&U) -> &str) {
+            let held: HashSet<&str> = held.iter().map(held_name).collect();
+            list.retain(|x| !held.contains(name(x)));
+        }
+        let mut clip = self.clone();
+        drop_held(&mut clip.char_styles, |s| &s.name, &d.char_styles, |s| &s.name);
+        drop_held(&mut clip.para_styles, |s| &s.name, &d.para_styles, |s| &s.name);
+        drop_held(&mut clip.symbols, |s| &s.name, &d.symbols, |s| &s.name);
+        drop_held(&mut clip.patterns, |p| &p.name, &d.patterns, |p| &p.name);
+        clip.graphic_styles.retain(|g| !d.graphic_styles.iter().any(|x| x.id == g.id));
+        drop_held(&mut clip.graphic_styles, |g| &g.name, &d.graphic_styles, |g| &g.name);
+        if !clip.brushes.is_empty() {
+            drop_held(&mut clip.brushes, |b| &b.name, &vectorcraft_brush::library(d), |b| &b.name);
+        }
+        clip
     }
 
     /// Add the custom Kinsoku sets that the pasted paragraphs and the used paragraph styles hold
