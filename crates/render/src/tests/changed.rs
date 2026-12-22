@@ -1164,9 +1164,9 @@ fn drag_bounds_fall_back_for_a_hairline_in_a_nine_slice_symbol() {
     }
 }
 
-/// Stroked type in a radial repeat needs a whole frame.
+/// Stroked type in a repeat or blend needs a whole frame.
 #[test]
-fn drag_bounds_fall_back_for_a_hairline_in_a_radial_repeat() {
+fn drag_bounds_fall_back_for_a_hairline_in_a_repeat_or_blend() {
     use vectorcraft_doc::text::{CharStyle, TextObject};
 
     let mut old = Document::new(160.0, 120.0);
@@ -1174,17 +1174,25 @@ fn drag_bounds_fall_back_for_a_hairline_in_a_radial_repeat() {
     let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
     let below = old.insert(Some(layer), 0, below).unwrap();
     let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
-    let mut t = TextObject::point(Point::new(40.0, 60.0), "A", style);
-    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
-    let text = Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))));
-    let repeat = vectorcraft_doc::RepeatSpec::radial(vec![text], 4, Some(20.0));
+    let mut text = |x| {
+        let mut t = TextObject::point(Point::new(x, 60.0), "A", style.clone());
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+        Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))))
+    };
+    let first = text(40.0);
+    let second = text(100.0);
+    let repeat = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![first.clone()], 4, Some(20.0)));
+    let blend = NodeKind::Blend { children: vec![first, second], spec: Default::default() };
     let id = old.alloc_id();
-    old.insert(Some(layer), 1, Node::new(id, NodeKind::Repeat(repeat))).unwrap();
+    for kind in [repeat, blend] {
+        let mut old = old.clone();
+        old.insert(Some(layer), 1, Node::new(id, kind)).unwrap();
 
-    let new = moved_by(&old, &[below], (4.0, 3.0));
-    let moved = moved_rigidly(&old, &new).unwrap();
-    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
-    assert!(around.above[0].x0 <= -1e9);
+        let new = moved_by(&old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert!(around.above[0].x0 <= -1e9);
+    }
 }
 
 /// A new scale walks the symbol again and shares the budget with earlier walks.
@@ -1305,10 +1313,10 @@ fn drag_bounds_allow_a_hairline_brush_miter_above_500() {
     stroke.join = vectorcraft_doc::LineJoin::Miter;
     stroke.miter_limit = 1000.0;
     let zero_width = vectorcraft_doc::StrokeLayer { width: 0.0, miter_limit: 1e9, ..stroke.clone() };
+    art.appearance.items.insert(1, vectorcraft_doc::AppearanceItem::Stroke(zero_width));
     let brush = Brush { name: "Hairline".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
     let mut brushed = rect(&mut old, Rect::new(4000.0, 4000.0, 8000.0, 5000.0), Color::BLACK);
     brushed.appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
-    brushed.appearance.items.insert(1, vectorcraft_doc::AppearanceItem::Stroke(zero_width));
     vectorcraft_brush::store(&mut old, &[brush]);
     let brushed = old.insert(Some(layer), 1, brushed).unwrap();
 

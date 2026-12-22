@@ -177,6 +177,8 @@ struct DragLayers {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     /// The objects that move ([`vectorcraft_render::moved_rigidly`]).
     moved: vectorcraft_render::Moved,
+    /// The font and hyphenation inputs before the layers were measured.
+    layout_inputs: u64,
     /// The key, render options, view and size of the frame the objects were measured for.
     key: CacheKey,
     opts: vectorcraft_render::RenderOptions,
@@ -219,13 +221,13 @@ enum Past {
 }
 
 impl DragLayers {
-    /// Do the layers show the frame of `job` but for where the objects that move are: its key but
-    /// for the revision, its render options, its view and its size?
+    /// Can the layers show `job` with the moved objects in their new positions?
     fn shows(&self, job: &crate::render_worker::Job) -> bool {
         CacheKey { revision: self.key.revision, ..job.key.clone() } == self.key
             && job.opts == self.opts
             && job.view == self.view
             && (job.w, job.h) == (self.w, self.h)
+            && self.layout_inputs == vectorcraft_text::layout_inputs()
     }
 
     /// The frame with the objects that move moved by `by`, in points, from where they are in
@@ -423,6 +425,7 @@ fn drag_layers(
     #[cfg(test)]
     counted(&DRAG_MEASURES);
     let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
+    let layout_inputs = vectorcraft_text::layout_inputs();
     let around = r.drawn_around(&job.doc, &moved, &job.opts, px);
     let art = around.art.filter(|_| !around.stacked).and_then(|a| device_box(view, a));
     let above = around.above.into_iter().map(|b| device_box(view, b)).collect::<Option<Vec<_>>>();
@@ -431,7 +434,7 @@ fn drag_layers(
         return None;
     };
     let (key, opts) = (job.key.clone(), job.opts.clone());
-    let mut layers = DragLayers { doc: job.doc.clone(), moved, key, opts, view, w, h, art, above, pixels: None };
+    let mut layers = DragLayers { doc: job.doc.clone(), moved, layout_inputs, key, opts, view, w, h, art, above, pixels: None };
     if matches!(layers.frame(Vec2::ZERO), Err(Past::Whole)) {
         *drag = Some(Drag::Layers(Box::new(layers)));
         return None;

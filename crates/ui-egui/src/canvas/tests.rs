@@ -3712,7 +3712,7 @@ fn a_drag_over_a_wide_blur() {
 /// is a controlled one ([`WorkerSide`]).
 #[test]
 fn a_drag_of_flat_art_renders_the_canvas_once_on_the_worker() {
-    keeping_color_settings(a_drag_of_flat_art_on_the_worker);
+    keeping_fonts_and_color_settings(a_drag_of_flat_art_on_the_worker);
 }
 
 fn a_drag_of_flat_art_on_the_worker() {
@@ -9523,6 +9523,13 @@ fn worker_frames_match_a_fresh_render() {
     }
 }
 
+/// [`keeping_color_settings`] with the fonts held steady: a drag's layers are rendered again when
+/// the fonts change, and the background scan of the installed fonts changes them once.
+fn keeping_fonts_and_color_settings(test: fn()) {
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+    keeping_color_settings(test);
+}
+
 /// A document for the render worker's drag tests, 256 × 128 pt: a gray backdrop, a red rectangle,
 /// a blue one at half opacity, and in a second layer above, a green one; the ids of the red, blue
 /// and green rectangles.
@@ -9603,7 +9610,7 @@ fn a_drag_layer_and_its_frame_together_stay_within_the_bytes_kept() {
 /// renderer draws it.
 #[test]
 fn a_drag_that_only_moves_flat_art_renders_the_canvas_once() {
-    keeping_color_settings(a_drag_renders_once);
+    keeping_fonts_and_color_settings(a_drag_renders_once);
 }
 
 fn a_drag_renders_once() {
@@ -9630,14 +9637,48 @@ fn a_drag_renders_once() {
     assert_eq!(drag_step(&mut r, &mut kept, &end), (1, 0, false, 0), "the frame after the drag renders whole");
 }
 
+/// A drag renders new layers when the available fonts change.
+#[test]
+fn a_drag_renders_new_layers_after_a_font_change() {
+    keeping_fonts_and_color_settings(|| {
+        let (_, key) = pan_doc();
+        let fonts = vectorcraft_text::FontDb::global();
+        let (doc, [_, blue, _]) = drag_doc();
+        let mut r = vectorcraft_render::Renderer::new();
+        let mut kept = None;
+        render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
+
+        let first = drag_job(&moved_in(&doc, &[blue], (2.0, 0.0)), &key, key.revision + 1, (0.0, 0.0));
+        assert!(render_job(&mut r, &mut kept, &first).reused);
+        let layers = super::raster::LAYER_RENDERS.get();
+
+        let inputs = vectorcraft_text::layout_inputs();
+        let font = vectorcraft_doc::CompositeFont::new("Drag Layer Composite", "Inter", "Regular");
+        let _lent = fonts.lend_composite_fonts(&[font]);
+        assert_ne!(vectorcraft_text::layout_inputs(), inputs);
+
+        let next = drag_job(&moved_in(&doc, &[blue], (4.0, 0.0)), &key, key.revision + 2, (0.0, 0.0));
+        assert!(render_job(&mut r, &mut kept, &next).reused);
+        assert_eq!(super::raster::LAYER_RENDERS.get(), layers + 1);
+    });
+}
+
 /// A drag gets its layers once the background stacks are ready.
 #[test]
 fn a_drag_gets_its_layers_after_deferred_stacks() {
     use vectorcraft_color::{Color, Paint};
 
-    keeping_color_settings(|| {
+    keeping_fonts_and_color_settings(|| {
         let (_, key) = pan_doc();
         let mut doc = crate::testing::two_stacks();
+        // Give these stacks their own pixels in the shared image cache.
+        for blob in doc.images.values_mut() {
+            let mut gray = image::load_from_memory_with_format(blob.bytes.as_slice(), image::ImageFormat::Png).unwrap().into_luma8();
+            gray.get_pixel_mut(0, 0).0[0] ^= u8::MAX;
+            let mut png = std::io::Cursor::new(Vec::new());
+            gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            *blob = vectorcraft_doc::ImageBlob::new("image/png", png.into_inner());
+        }
         let layer = doc.layers[0].id;
         let rect = Node::path(
             doc.alloc_id(),
@@ -9670,7 +9711,7 @@ fn a_drag_gets_its_layers_after_deferred_stacks() {
 /// again, until little enough of it is in the frame.
 #[test]
 fn a_drag_over_the_most_bytes_gets_layers_once_it_fits() {
-    keeping_color_settings(a_drag_that_comes_to_fit);
+    keeping_fonts_and_color_settings(a_drag_that_comes_to_fit);
 }
 
 fn a_drag_that_comes_to_fit() {
@@ -9696,7 +9737,7 @@ fn a_drag_that_comes_to_fit() {
 /// A drag renders new layers when it brings a cut part into view, then uses those layers again.
 #[test]
 fn a_drag_renders_new_layers_when_cut_art_comes_into_view() {
-    keeping_color_settings(|| {
+    keeping_fonts_and_color_settings(|| {
         let (_, key) = pan_doc();
         let (doc, [red, _, _]) = drag_doc();
         let pan = (0.5, 0.25);
@@ -9718,7 +9759,7 @@ fn a_drag_renders_new_layers_when_cut_art_comes_into_view() {
 /// frame's size: an inner glow that runs past the frame's edge.
 #[test]
 fn a_paused_drag_renders_whole_and_goes_on_from_its_layers() {
-    keeping_color_settings(a_drag_pauses);
+    keeping_fonts_and_color_settings(a_drag_pauses);
 }
 
 fn a_drag_pauses() {
@@ -9781,7 +9822,7 @@ fn a_drag_of_blending_art() {
 /// again and renders the layers, and the next one draws from them.
 #[test]
 fn a_drag_that_starts_under_other_art_is_measured_once_until_it_is_clear() {
-    keeping_color_settings(a_drag_from_under);
+    keeping_fonts_and_color_settings(a_drag_from_under);
 }
 
 fn a_drag_from_under() {
@@ -9810,7 +9851,7 @@ fn a_drag_from_under() {
 /// measures them again.
 #[test]
 fn a_drag_of_three_translucent_objects_over_each_other_renders_each_frame_whole() {
-    keeping_color_settings(a_drag_of_a_translucent_stack);
+    keeping_fonts_and_color_settings(a_drag_of_a_translucent_stack);
 }
 
 fn a_drag_of_a_translucent_stack() {
@@ -9843,7 +9884,7 @@ fn a_drag_of_a_translucent_stack() {
 /// are drawn together.
 #[test]
 fn drag_layers_follow_a_scroll_a_zoom_a_recolor_and_two_layers() {
-    keeping_color_settings(drag_layers_follow);
+    keeping_fonts_and_color_settings(drag_layers_follow);
 }
 
 fn drag_layers_follow() {

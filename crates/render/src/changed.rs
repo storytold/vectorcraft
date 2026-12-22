@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ColorMode, Document, Knockout, MAX_INLINE_DEPTH, Node, NodeExtras, NodeId, NodeKind, StrokeLayer, SymbolBoxes,
+};
 
 use crate::placed_document::{LayerMode, enter_layer};
 
@@ -411,7 +413,7 @@ fn widened_reach(
     let px = known.px;
     let xf = symbol_xf.unwrap_or(Affine::IDENTITY);
     let mut depends_on_placement = false;
-    let mut has_repeat = false;
+    let mut has_live_art = false;
     let mut shown = Vec::new();
     let complete = walk_drawn_art(n, &mut |m| {
         if symbol_xf.is_some() {
@@ -421,8 +423,8 @@ fn widened_reach(
             known.nodes_left -= 1;
         }
         reach = reach.max(path_reach(&m.appearance, stored, symbols.document(), known));
+        has_live_art |= vectorcraft_doc::live::is_drawn_live(m);
         match &m.kind {
-            NodeKind::Repeat(_) => has_repeat = true,
             NodeKind::Text(t) => {
                 shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), None)));
                 if m.extras().perspective.is_none()
@@ -498,11 +500,15 @@ fn widened_reach(
         reach = reach.max(of_symbol);
         depends_on_placement |= depends;
     }
-    // Each copy applies its own transform.
-    if has_repeat && depends_on_placement {
+    // Live art can transform its source when it draws.
+    if has_live_art && depends_on_placement {
         return (UNMEASURED_REACH, false);
     }
     (reach, depends_on_placement)
+}
+
+fn skips_stroke(st: &StrokeLayer) -> bool {
+    !st.visible || st.paint.is_none() || st.width <= 0.0
 }
 
 /// Reach of widened path strokes. Placement transforms their geometry before they are stroked.
@@ -513,7 +519,7 @@ fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut
     let px = known.px;
     for item in &appearance.items {
         let AppearanceItem::Stroke(st) = item else { continue };
-        if !st.visible || st.paint.is_none() || st.width <= 0.0 {
+        if skips_stroke(st) {
             continue;
         }
         if stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
@@ -544,7 +550,9 @@ fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64) -> f64 {
                 return;
             }
             for item in &n.appearance.items {
-                if let AppearanceItem::Stroke(st) = item {
+                if let AppearanceItem::Stroke(st) = item
+                    && !skips_stroke(st)
+                {
                     reach = reach.max(crate::renderer::crop_reach(st, px / 2.0, px, 0.0));
                 }
             }
