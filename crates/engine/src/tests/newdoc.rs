@@ -1779,6 +1779,10 @@ fn profile_names_are_checked_and_editing_needs_the_folder() {
 
 #[test]
 fn a_new_document_keeps_the_cmyk_profile_its_profile_document_carried() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !super::in_own_process("tests::newdoc::a_new_document_keeps_the_cmyk_profile_its_profile_document_carried") {
+        return;
+    }
     // GUARDS: a New Document profile tagged with a profile its file carried passes the profile's
     // bytes on to the new document, not only its name.
     use vectorcraft_color::cms;

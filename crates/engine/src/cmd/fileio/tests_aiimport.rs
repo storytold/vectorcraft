@@ -84,6 +84,10 @@ fn an_illustrator_ai_file_opens_from_its_editing_data() {
 
 #[test]
 fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part") {
+        return;
+    }
     // GUARDS: the CMYK profile the PDF part's `ICCBased` colours carry tags the document read from
     // the editing data too.
     let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Layered CMY");
@@ -100,6 +104,10 @@ fn an_ai_file_opened_from_its_layers_keeps_the_cmyk_profile_of_its_pdf_part() {
 
 #[test]
 fn an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part() {
+    // Opening it registers a profile, which changes the generation other tests read.
+    if !crate::tests::in_own_process("cmd::fileio::tests_aiimport::an_ai_file_read_from_its_layers_alone_keeps_the_cmyk_profile_of_its_pdf_part") {
+        return;
+    }
     // GUARDS: a `.ai` whose layers are read without importing its PDF part is tagged with the CMYK
     // profile the PDF part's `ICCBased` colours carry.
     let icc = vectorcraft_testkit::pdf::made_up_cmyk_profile("Alone CMY");
