@@ -241,7 +241,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
-                    "addToolMenuBeside",
                     "addToolSubmenus",
                     "uiToolIcons",
                     "__taskBar",
