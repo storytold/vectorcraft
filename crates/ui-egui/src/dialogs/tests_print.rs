@@ -2054,6 +2054,41 @@ fn a_simulated_composite_preview_darkens_character_overprints() {
     assert!(p.r() < 100 && p.g() > p.b() + 40, "yellow overprinting cyan previews as green, as it prints: {p:?}");
 }
 
+/// The preview pictures a layer's own fill without the shapes of its template sublayers, which
+/// never print: as composite art, with simulated overprints and as an ink's plate, including symbol instances.
+#[test]
+fn the_preview_leaves_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_doc::{Node, NodeKind, Symbol};
+
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    for symbol in [false, true] {
+        for (plate, simulate) in [(false, false), (false, true), (true, false)] {
+            let picture = |template| {
+                let mut doc = crate::testing::filled_layer_with_sublayer(template);
+                if symbol {
+                    let art = doc.layers.pop().unwrap();
+                    doc.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+                    let layer = doc.add_layer(None);
+                    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+                    doc.insert(Some(layer), 0, instance).unwrap();
+                }
+                super::print::art_image(&doc, set.print_layers, area, plate.then_some((&set, "Magenta")), simulate)
+            };
+            let template = picture(true);
+            assert!(!template.pixels.is_empty(), "the preview has pixels");
+            assert!(
+                template.pixels.iter().all(|p| *p == egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: the template prints nothing"
+            );
+            assert!(
+                picture(false).pixels.iter().any(|p| *p != egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: an ordinary sublayer prints"
+            );
+        }
+    }
+}
+
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether
 /// the Resolution field takes input (`None` without the field), and whether the note on the raster
 /// effects resolution shows.
