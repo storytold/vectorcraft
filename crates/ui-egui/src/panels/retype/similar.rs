@@ -79,8 +79,8 @@ pub(crate) struct Similar {
     /// Whether a search returned results successfully since the last reset.
     searched: bool,
     rows: Vec<Row>,
-    /// Whether downloads are allowed; `None` where there are none.
-    access: Option<Access>,
+    /// Whether this search can offer font downloads.
+    has_store: bool,
     /// The window's focus when the panel was last drawn.
     focused: bool,
     wanted: Option<Wanted>,
@@ -93,6 +93,10 @@ pub(crate) struct Similar {
 }
 
 impl Similar {
+    fn access(&self, downloads: &font_downloads::Runtime) -> Option<Access> {
+        if self.has_store { downloads.last_access() } else { None }
+    }
+
     /// Does it need the font list, which nothing may release meanwhile?
     pub(crate) fn reads_list(&self) -> bool {
         !self.found.is_empty() || self.wanted.is_some()
@@ -137,8 +141,8 @@ pub(super) fn look(app: &mut VectorcraftApp) {
     if view.fonts.first().is_some_and(|f| f.matched >= view.shapes) {
         return;
     }
-    app.similar_fonts.access = app.font_downloads.access();
-    if app.similar_fonts.access.is_none() {
+    app.similar_fonts.has_store = app.font_downloads.access().is_some();
+    if !app.similar_fonts.has_store {
         return;
     }
     let Ok(search) = SimilarSearch::prepare(&app.session) else { return };
@@ -215,7 +219,7 @@ pub(crate) fn poll(app: &mut VectorcraftApp) {
     app.similar_fonts.rows.extend(listed);
     if let Some(Wanted { font, caller, shown }) = app.similar_fonts.wanted.take() {
         let started = app.font_downloads.start(caller, shown, vec![font]);
-        app.similar_fonts.access = app.font_downloads.access();
+        app.font_downloads.access();
         match started {
             Ok(id) => app.similar_fonts.job = Some(id),
             Err(e) => {
@@ -238,7 +242,6 @@ fn download(app: &mut VectorcraftApp, caller: Caller, shown: Option<Access>, fon
         return Err(font_downloads::BUSY.into());
     }
     let access = app.font_downloads.access();
-    app.similar_fonts.access = access;
     let Some(row) = app.similar_fonts.row(font) else {
         return Err(crate::i18n::fmt("{family} {style} isn't one of the similar fonts listed", &[("family", &font.family), ("style", &font.style)]));
     };
@@ -310,7 +313,7 @@ pub(super) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Result<(
     }
     let text = |key: &str| p.get(key).and_then(Value::as_str).map(str::to_string).ok_or_else(|| format!("`{key}` must be a string"));
     let font = Font { family: text("family")?, style: text("style")? };
-    let shown = app.similar_fonts.access;
+    let shown = app.similar_fonts.access(&app.font_downloads);
     download(app, Caller::Agent, shown, &font)
 }
 
@@ -333,7 +336,7 @@ pub(super) fn list(app: &VectorcraftApp) -> Value {
         "searching": similar.searching(),
         "truncated": similar.truncated,
         "fonts": similar.rows.iter().map(row).collect::<Vec<_>>(),
-        "downloadAccess": download::access_name(similar.access),
+        "downloadAccess": download::access_name(similar.access(&app.font_downloads)),
         "downloading": similar.wanted.is_some() || progress.is_some(),
         "downloadProgress": progress.map(|p| json!({ "done": p.done, "total": p.total })),
         "error": similar.refusal,
@@ -352,13 +355,14 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let focused = ui.input(|i| i.focused);
     // Another app may have changed the shared setting.
     if focused && !app.similar_fonts.focused && !app.similar_fonts.rows.is_empty() {
-        app.similar_fonts.access = app.font_downloads.access();
+        app.font_downloads.access();
     }
     app.similar_fonts.focused = focused;
     let progress = app.font_downloads.progress();
     let similar = &app.similar_fonts;
+    let access = similar.access(&app.font_downloads);
     let own = progress.filter(|p| similar.job == Some(p.id));
-    let status = if similar.access.is_none() {
+    let status = if access.is_none() {
         None
     } else if similar.searching() {
         Some(tl!("Looking for similar fonts to download…").to_string())
@@ -390,11 +394,11 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(status) = status {
         Notice::new(Tone::Neutral, status).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
     }
-    if similar.rows.iter().any(|row| row.state != State::Installed) && download::consent(ui, similar.access) {
+    if similar.rows.iter().any(|row| row.state != State::Installed) && download::consent(ui, access) {
         ask = Some(Ask::TurnOn);
     }
     let live = super::live_text_selected(app);
-    let may_start = progress.is_none() && similar.wanted.is_none() && similar.access != Some(Access::Off);
+    let may_start = progress.is_none() && similar.wanted.is_none() && access != Some(Access::Off);
     for row in &similar.rows {
         let name = download::name(&row.font);
         let id = format!("{} {}", row.font.family, row.font.style);
@@ -442,13 +446,13 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(refusal) = &similar.refusal {
         Notice::new(Tone::Bad, download::translated(refusal)).announce(Politeness::Assertive).show(ui);
     }
-    let (caller, shown) = (download::caller(ui), similar.access);
+    let caller = download::caller(ui);
     if focus_used {
         app.similar_fonts.download_focus = None;
     }
     let Some(ask) = ask else { return };
     let done = match ask {
-        Ask::Download(font, focus) => download(app, caller, shown, &font).map(|()| {
+        Ask::Download(font, focus) => download(app, caller, access, &font).map(|()| {
             app.similar_fonts.download_focus = focus.map(|id| (font, id));
         }),
         Ask::Apply(font) => {
@@ -460,11 +464,7 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             stop(app);
             Ok(())
         }
-        Ask::TurnOn => {
-            let done = app.font_downloads.turn_on(caller);
-            app.similar_fonts.access = app.font_downloads.access();
-            done
-        }
+        Ask::TurnOn => app.font_downloads.turn_on(caller),
     };
     if let Err(e) = done {
         app.similar_fonts.refusal = Some(e);
@@ -472,4 +472,4 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

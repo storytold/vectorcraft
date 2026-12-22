@@ -38,9 +38,9 @@ fn frame(app: &mut VectorcraftApp) {
 }
 
 /// An app whose search found `fonts`, listed.
-fn listed(store: &Arc<Fake>, fonts: &[(&str, &str)]) -> VectorcraftApp {
+pub(crate) fn listed(store: &Arc<Fake>, fonts: &[(&str, &str)]) -> VectorcraftApp {
     let mut app = app(store);
-    app.similar_fonts.access = app.font_downloads.access();
+    app.similar_fonts.has_store = app.font_downloads.access().is_some();
     app.similar_fonts.found = fonts
         .iter()
         .map(|(family, style)| SimilarFont { source: "google/fonts".into(), family: (*family).into(), style: (*style).into(), likeness: 0.876 })
@@ -271,7 +271,7 @@ fn a_download_runs_until_it_ends_or_is_stopped() {
 fn a_search_announces_its_progress_and_the_number_of_fonts_found() {
     let store = Fake::new(Access::On);
     let mut app = app(&store);
-    app.similar_fonts.access = app.font_downloads.access();
+    app.similar_fonts.has_store = app.font_downloads.access().is_some();
     let (tx, done) = channel();
     app.similar_fonts.search = Some(Search { token: CancelToken::new(), done });
     let mut panel = Panel::new(app, show);
@@ -295,7 +295,7 @@ fn a_search_announces_its_progress_and_the_number_of_fonts_found() {
 fn an_empty_search_announces_no_fonts_until_reset() {
     let store = Fake::new(Access::On);
     let mut app = app(&store);
-    app.similar_fonts.access = app.font_downloads.access();
+    app.similar_fonts.has_store = app.font_downloads.access().is_some();
     let mut panel = Panel::new(app, show);
     let empty = "No similar fonts to download were found";
     assert!(!panel.shows(empty));
@@ -316,7 +316,7 @@ fn an_empty_search_announces_no_fonts_until_reset() {
 fn a_search_that_fails_says_why() {
     let store = Fake::new(Access::On);
     let mut app = app(&store);
-    app.similar_fonts.access = app.font_downloads.access();
+    app.similar_fonts.has_store = app.font_downloads.access().is_some();
     for (sent, error) in [(true, "no letters to read"), (false, "the search for similar fonts ended unexpectedly")] {
         let (tx, done) = channel();
         if sent {

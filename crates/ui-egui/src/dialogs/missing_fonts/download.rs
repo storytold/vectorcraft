@@ -136,13 +136,13 @@ pub(crate) fn running(ui: &mut Ui, progress: Progress) -> bool {
     let fraction = if progress.total == 0 { 0.0 } else { (progress.done as f64 / progress.total as f64) as f32 };
     let mut stop = false;
     Row::new().wrap(true).show(ui, |ui, _| {
-        ProgressBar::new(fraction).show(ui);
-        let text = if progress.stopping {
-            tl!("Stopping…").to_string()
-        } else {
-            crate::i18n::fmt(tl!("Downloading… {percent}%"), &[("percent", &(fraction * 100.0).floor().to_string())])
-        };
-        Text::new(text).show(ui);
+        ProgressBar::new(fraction).label(tl!("Font download")).show(ui);
+        let status = if progress.stopping { tl!("Stopping…") } else { tl!("Downloading…") };
+        Notice::new(Tone::Neutral, status).announce(Politeness::Polite).show(ui);
+        if !progress.stopping {
+            let percent = (fraction * 100.0).floor().to_string();
+            Text::new(crate::i18n::fmt(tl!("{percent}%"), &[("percent", &percent)])).show(ui);
+        }
         stop = clicked(&Button::new(tl!("Stop Download")).id_salt("stop-download").enabled(!progress.stopping).show(ui));
     });
     stop
@@ -363,6 +363,15 @@ fn set_fonts(state: &mut State, fonts: Vec<Value>) {
 /// After a download ended: the open documents are laid out in the fonts it installed, as after Add Fonts, and the
 /// dialog lists the fonts still missing, or closes when none is.
 pub(super) fn finish(app: &mut VectorcraftApp) {
+    if app.session.script_running() {
+        let Some(needs_rescan) = app.font_downloads.end_needs_rescan() else { return };
+        if needs_rescan {
+            if let Some(ctx) = &app.ui_ctx {
+                ctx.request_repaint_after(POLL);
+            }
+            return;
+        }
+    }
     let Some(End { id, fonts, stopped }) = app.font_downloads.take_end() else { return };
     let mut warning = None;
     if fonts.iter().any(|(_, result)| result.is_ok()) {

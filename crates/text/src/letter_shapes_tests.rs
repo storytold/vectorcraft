@@ -1,4 +1,4 @@
-use kurbo::{Affine, BezPath, Circle, Rect, Shape as _, Triangle};
+use kurbo::{Affine, BezPath, Circle, Rect, Triangle};
 use vectorcraft_doc::cancel::{self, CancelToken};
 
 use super::*;

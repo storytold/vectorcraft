@@ -378,6 +378,7 @@ pub(crate) struct End {
 pub struct Runtime {
     /// The store, opened when first needed; `Some(None)` when there is none.
     store: Option<Option<Arc<dyn Store>>>,
+    last_access: Option<Access>,
     list: List,
     job: Option<Job>,
     last_id: u64,
@@ -400,7 +401,13 @@ impl Runtime {
 
     /// Whether downloads are allowed; `None` without a store.
     pub(crate) fn access(&mut self) -> Option<Access> {
-        self.store().map(|store| store.access())
+        self.last_access = self.store().map(|store| store.access());
+        self.last_access
+    }
+
+    /// The last observed setting, shared by the dialog and the panel.
+    pub(crate) fn last_access(&self) -> Option<Access> {
+        self.last_access
     }
 
     /// The font list and its PostScript lookup table. The first call starts preparing them on a worker.
@@ -446,7 +453,9 @@ impl Runtime {
             return Err(ONLY_THE_PERSON.to_string());
         }
         let store = self.store().ok_or(NO_STORE)?;
-        store.turn_on(caller).map_err(|e| failure(&e))
+        store.turn_on(caller).map_err(|e| failure(&e))?;
+        self.last_access = Some(Access::On);
+        Ok(())
     }
 
     fn ready_store(&self) -> Result<&Arc<dyn Store>, String> {
@@ -527,6 +536,12 @@ impl Runtime {
         if let Some(job) = &self.job {
             job.cancel.cancel();
         }
+    }
+
+    /// Whether a finished download installed a font; `None` while there is no finished download.
+    pub(crate) fn end_needs_rescan(&self) -> Option<bool> {
+        let job = self.job.as_ref().filter(|job| job.worker.is_finished())?;
+        Some(lock(&job.shared).results.iter().any(Result::is_ok))
     }
 
     /// The download that ended since the last call.

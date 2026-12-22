@@ -279,8 +279,7 @@ impl LetterShapes {
         if faces.len() > MAX_FACES || shapes.len() != faces.len() * LETTERS * VALUES {
             return None;
         }
-        let shapes =
-            shapes.chunks_exact(VALUES).filter_map(|c| <[u8; VALUES]>::try_from(c).ok().map(|c| c.map(|v| i8::from_le_bytes([v])))).collect();
+        let shapes = shapes.as_chunks::<VALUES>().0.iter().map(|c| c.map(|v| i8::from_le_bytes([v]))).collect();
         Some(LetterShapes { faces, shapes })
     }
 
