@@ -417,10 +417,10 @@ fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
 }
 
-/// The target of X, Y, W and H includes the document, selected objects, anchors, ruler guides,
-/// the selected symbol part or Objects on Path member, and selected type paths.
+/// The target of X, Y, W and H, and of the Path Length panel's field, includes the document, selected objects,
+/// anchors, segments, ruler guides, the selected symbol part or Objects on Path member, and selected type paths.
 /// The cache uses the active document's ID and revision.
-fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+pub(super) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
     if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
@@ -434,6 +434,7 @@ fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
         document,
         selection.objects.as_slice(),
         &selection.anchors,
+        &selection.segments,
         selection.guides.as_slice(),
         &selection.symbol_part,
         selection.on_path_member,

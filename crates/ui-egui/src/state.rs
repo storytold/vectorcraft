@@ -369,6 +369,7 @@ pub const ICON_PANELS: &[(&str, &str, &str)] = &[
     ("graphicStyles", "Graphic Styles", "dc-graphic-styles"),
     ("artboards", "Artboards", "dc-artboards"),
     ("transform", "Transform", "dc-transform-panel"),
+    (crate::panels::path_length::ID, "Path Length", "ruler"),
     ("align", "Align", "dc-align"),
     ("pathfinder", "Pathfinder", "dc-pathfinder"),
     (crate::panels::blend::ID, "Blend", "dc-blend"),
@@ -1316,6 +1317,9 @@ pub struct UiState {
     /// The Transform panel's reference point and popover. Not saved.
     #[serde(skip)]
     pub transform_panel: crate::panels::transform::TransformUi,
+    /// The length being typed in the Path Length panel. Not saved.
+    #[serde(skip)]
+    pub path_length_panel: crate::panels::path_length::PathLengthUi,
     /// The panel parts a panel menu's Hide Options turned off. Not saved.
     #[serde(skip)]
     pub hidden_parts: BTreeSet<&'static str>,
@@ -1952,6 +1956,7 @@ impl Default for UiState {
             text_styles: Default::default(),
             properties_panel: Default::default(),
             transform_panel: Default::default(),
+            path_length_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             popup_views: Default::default(),
             paint_popover: None,

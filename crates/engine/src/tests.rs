@@ -155,6 +155,7 @@ mod params;
 mod params_cache;
 mod path_menu_enabled;
 mod pathfinder_clip;
+mod pathlength;
 mod pathops;
 mod pathtype;
 mod pattern;
