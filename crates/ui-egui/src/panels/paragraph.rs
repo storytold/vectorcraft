@@ -259,13 +259,16 @@ fn story_texts(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextObject>
     )
 }
 
-/// Visit every paragraph the Paragraph panel acts on.
-fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
+/// Visit paragraphs in the Paragraph panel's scope until the caller has its answer.
+/// Return early when the visitor returns false.
+fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle) -> bool) {
     let Some(st) = app.session.active() else { return };
     if let Some(texts) = story_texts(app) {
         for t in texts {
             for i in 0..t.paragraph_count() {
-                f(t.para_at(i));
+                if !f(t.para_at(i)) {
+                    return;
+                }
             }
         }
         return;
@@ -274,7 +277,9 @@ fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
         for (id, a, b) in pieces {
             if let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind) {
                 for i in text.paragraphs_in(a, b) {
-                    f(text.para_at(i));
+                    if !f(text.para_at(i)) {
+                        return;
+                    }
                 }
             }
         }
@@ -282,7 +287,9 @@ fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
     }
     for t in super::character::selected_story_texts(app) {
         for i in 0..t.paragraph_count() {
-            f(t.para_at(i));
+            if !f(t.para_at(i)) {
+                return;
+            }
         }
     }
 }
@@ -294,6 +301,7 @@ pub(crate) fn shared_para_field(app: &VectorcraftApp, field: impl Fn(&ParaStyle)
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(Metric(field(p)));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| field(&p));
@@ -308,6 +316,7 @@ pub(crate) fn shared_justification_f64(app: &VectorcraftApp, f: impl Fn(&Justifi
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(Metric(f(&p.justification)));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| f(&p.justification));
@@ -327,6 +336,7 @@ pub(crate) fn shared_para<T: PartialEq>(app: &VectorcraftApp, field: impl Fn(&Pa
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(field(p));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| field(&p));
@@ -840,6 +850,7 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut has_override = false;
     visit_paragraphs(app, |p| {
         has_override |= p.mojikumi_before_roman.is_some() || p.mojikumi_after_roman.is_some();
+        !has_override
     });
     for (label, key, before) in [(tl!("Before Latin Text"), "mojikumiBeforeRoman", true), (tl!("After Latin Text"), "mojikumiAfterRoman", false)] {
         let shown = shared_para(app, |p| {
@@ -1160,9 +1171,12 @@ fn bunri_kinshi_item(app: &VectorcraftApp) -> (bool, bool) {
 fn shared_kinsoku_name(app: &VectorcraftApp) -> Option<String> {
     let mut first: Option<String> = None;
     let mut differ = false;
-    visit_paragraphs(app, |p| match &first {
-        None => first = Some(p.kinsoku_name().to_string()),
-        Some(n) => differ |= n != p.kinsoku_name(),
+    visit_paragraphs(app, |p| {
+        match &first {
+            None => first = Some(p.kinsoku_name().to_string()),
+            Some(n) => differ |= n != p.kinsoku_name(),
+        }
+        !differ
     });
     match first {
         None => text_style(app).map(|(_, p)| p.kinsoku_name().to_string()),
