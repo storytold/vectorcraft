@@ -6175,7 +6175,8 @@ app's own errors, syntax errors and limits. The status bar shows a `script` mess
   text.
 - `dialogs` lists the run's dialogs in the order they opened, as `{kind, message, title, errorIcon, answer}` for
   `alert`, `{kind, message, title, noAsDefault, answer}` for `confirm`, `{kind, message, title, preset, answer}`
-  for `prompt` and `{kind, title, controls, events, answer}` for a ScriptUI dialog's `show()` (kind `window`).
+  for `prompt` and `{kind, title, controls, events, answer}` for a ScriptUI dialog's `show()` (kind `window`),
+  with `drawErrors` when a control's `onDraw` threw or its `graphics` set a color or font it is not drawn with.
   `answer` is `"ok"`, `true`, `false`, the prompt's text, `null` for Cancel, the number `show()` returned, `"stop"`
   for a dialog the run ended at, `"missing"` for a dialog `answers` had no answer or no step for, or `"error"` for a
   `show()` that ended with an error. `app.showColorPicker` is listed as `{kind: "colorPicker", color, answer}`, with
@@ -6358,6 +6359,54 @@ list was read, or adds or removes a control after the controls were read, it rea
 is above 0 takes the place of `preferredSize`'s), `minimumSize`, `maximumSize` and `bounds`, which places it in its
 container. A control whose `visible` is false, and every control in it, takes no room in the layout. Sizes and places
 are kept within 8,192 pixels. These limits are VectorCraft's own.
+
+The dialog and each control have a `graphics` object
+(https://extendscript.docsforadobe.dev/user-interface-tools/graphic-customization-objects/):
+
+- `newBrush(type, color)` and `newPen(type, color[, lineWidth])` make a brush or a pen. `type` is
+  `graphics.BrushType.SOLID_COLOR` or `graphics.BrushType.THEME_COLOR` (`graphics.PenType` for a pen; `ScriptUIGraphics.BrushType` and
+  `ScriptUIGraphics.PenType` hold the same values). A solid color is an array of red, green, blue and an optional
+  opacity, each from 0 to 1 (1 when the opacity is left out), and a theme color is a name. A theme brush paints with
+  the dialog's background color and a theme pen with its text color (VectorCraft's own rule). `lineWidth` is 1 when
+  left out. An unknown brush or pen type throws an `Error`. A solid color that is not an array of numbers throws a
+  `TypeError`. An array with fewer than three or more than four values, a channel outside 0 to 1, an empty theme
+  name or a negative width throws a `RangeError`.
+- `backgroundColor` and `disabledBackgroundColor` take brushes. `foregroundColor` and `disabledForegroundColor` take
+  pens. `null` resets either, and `font` takes a font. A value of another kind throws a `TypeError`. The background
+  fills the control's place (a solid one fills a button's face), and a static text is drawn in the foreground color and the font, and measured in the
+  font's size. Other controls draw their own label in the interface's text color and font: a foreground color or font
+  set on one does not change the label, and a note saying so uses the drawing diagnostics below. Its font
+  is still the one `drawString` uses when given none. Edit fields and lists keep their own
+  background, so a background set on one shows only around it, with a note in the same way. A disabled control uses the disabled
+  colors, or the others when they are not set.
+- `ScriptUI.newFont(name, style, size)` makes a font. `style` is one of
+  `ScriptUI.FontStyle`'s `REGULAR`, `BOLD`, `ITALIC` and `BOLDITALIC` (in any case; `REGULAR` when left out) and
+  `size` is above 0 and at most 1,024 points (12 when left out); another style throws an `Error` and another size a
+  `RangeError`. The app draws every font in its interface face, at the size and style given, and a font with
+  another name than the default one adds a drawing note.
+- `onDraw(drawState)` runs when the app reads the controls to show or refresh a dialog or palette. A dialog is read
+  before it opens and again before waiting for an event. A change event can run several handlers before the next
+  read. Hidden controls and controls inside hidden containers are skipped. `drawState`'s key and mouse properties are all false. In it, the element's own graphics
+  object draws: `newPath()`, `moveto(x, y)`, `lineto(x, y)`, `rectPath(left, top[, width, height])`,
+  `ellipsePath(left, top[, width, height])` and `closePath()` build the current path, in pixels from the control's
+  top left corner (a width or height left out reaches the control's edge; a `closePath()` right after another one
+  adds nothing), `fillPath(brush[, path])` fills it by the
+  nonzero rule, `strokePath(pen[, path])` strokes it, `drawString(text, pen, x, y[, font])` draws a string with its
+  top left corner at `x`, `y` (an empty string draws nothing), and `drawOSControl()` draws the control's own look
+  over what was drawn before the first call. Later calls do not change the order. `currentPath` and `currentPoint` give the path and its last point. `lineto` without
+  a point to start from and a negative width or height throw an `Error` or `RangeError`. A button, check box, radio
+  button, static text or panel whose `onDraw` does not call `drawOSControl()` shows only its drawing; screen readers
+  read the strings the drawing shows, or else its text, and a button, check box or radio button still takes clicks and the keyboard focus; the
+  other controls always draw their own look. Drawing outside the
+  element's own `onDraw` throws an `Error`.
+- `measureString(text[, font, boundingWidth])` returns the width and height the text takes, as an array with `width`
+  and `height`, from an estimate of the font's size; with `boundingWidth`, the text wraps at that width.
+  `drawFocusRing` and `drawImage` throw that they are not available yet.
+- A path holds at most 1,024 points (an ellipse counts 32, a rectangle 4), and one dialog's drawings at most 4,096
+  operations and 65,536 points; past these, drawing throws a `RangeError`, and `show()` throws one when filling the
+  dialog's paths would take more than 67,108,864 steps. An `onDraw` that throws leaves its control in its own look:
+  the window stays usable. The run's console prints up to 16 distinct drawing errors or notes per dialog or palette.
+  The dialog also lists those entries in its report's `drawErrors`. These limits are VectorCraft's own.
 
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
 which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`
