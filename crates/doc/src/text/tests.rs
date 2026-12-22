@@ -1255,6 +1255,17 @@ fn fragment_scaling_keeps_character_paints_and_strokes_as_drawn() {
         assert_eq!(t.fragment_from_document(shown), own, "{sx} x {sy}");
     }
 
+    // Both the head with its glyph choice and the tail without it keep their stored paints.
+    let mut style = own.runs.last().unwrap().style.clone();
+    style.glyph_alternate = Some(GlyphChoice { ch: 'a', gid: 1, font: "Test".into(), version: String::new() });
+    let mut t = TextObject::point(Point::ZERO, "ab", style.clone());
+    t.xf = Affine::scale_non_uniform(8.0, 2.0);
+    let tail_style = CharStyle { glyph_alternate: None, ..style.clone() };
+    for (at, run) in [(0, TextRun::new("a", style)), (1, TextRun::new("b", tail_style))] {
+        let part = TypeFragment { runs: vec![run], ..Default::default() };
+        assert_eq!(t.fragment_from_document_at(t.fragment_to_document(part.clone()), at), part);
+    }
+
     // Distinct contour settings can have equal document attributes. Each pasted run gets its own
     // stored style, including when both runs are pasted together.
     let mut explicit_contour = gradient(GradientKind::Contour);

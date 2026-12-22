@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::object::transform_placed_paint;
-use super::{Affine, Paint, ParaStyle, Point, RubySpan, TextObject, TextRun, TextStyleScale};
+use super::{Affine, CharStyle, Paint, ParaStyle, Point, RubySpan, TextObject, TextRun, TextStyleScale};
 
 /// A copied range of type: its styled runs with the paragraph attributes and the ruby they had.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -221,10 +221,16 @@ impl TextObject {
             remaining -= run.text.len();
             run_from += 1;
         }
-        let matches = matching_indices(shown.runs.iter().map(|r| (&r.style, &r.inline)), copied.runs.iter().map(|r| (&r.style, &r.inline)), run_from);
+        // A glyph choice belongs to the first character of a run, so match the other attributes.
+        let without_glyph = |style: &CharStyle| CharStyle { glyph_alternate: None, ..style.clone() };
+        let matches = matching_indices(
+            shown.runs.iter().map(|r| (without_glyph(&r.style), &r.inline)),
+            copied.runs.iter().map(|r| (without_glyph(&r.style), &r.inline)),
+            run_from,
+        );
         for (run, matched) in stored.runs.iter_mut().zip(matches) {
             if let Some(r) = matched.and_then(|i| own.runs.get(i)) {
-                run.style.clone_from(&r.style);
+                run.style = CharStyle { glyph_alternate: run.style.glyph_alternate.take(), ..r.style.clone() };
                 if run.inline.is_some() {
                     run.inline.clone_from(&r.inline);
                 }
