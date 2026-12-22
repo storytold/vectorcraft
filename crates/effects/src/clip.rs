@@ -242,7 +242,7 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
 /// other than Trap ([`crate::group::cuts_members`]), with its members replaced by the shapes the
 /// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay. A
 /// symbol instance takes no part in the operation, as it adds nothing to a region
-/// ([`Node::clip_shapes`]).
+/// ([`Node::clip_shapes`]), and neither does the painted frame of type, which clips by its glyphs.
 /// `None` for any other object and when the operation passes its budget, as its members are then
 /// drawn, and clipped by, as they are.
 fn members_cut(n: &Node) -> Option<Node> {
@@ -257,6 +257,7 @@ fn members_cut(n: &Node) -> Option<Node> {
     {
         ch.remove(0);
     }
+    clear_type_path_paint(&mut m);
     let hook = |c: &Node| crate::outline_object(None, c);
     let shapes = crate::pathfinder_children(None, &m, Some(&hook))?;
     // An operation past its budget gives the members themselves back.
@@ -270,6 +271,23 @@ fn members_cut(n: &Node) -> Option<Node> {
     (extras.compound_shape, extras.clip_intersect, extras.shaper) = (false, false, None);
     drop(extras);
     Some(m)
+}
+
+/// Clear painted type frames, keeping members without them shared.
+fn clear_type_path_paint(n: &mut Node) {
+    fn has_type_path_paint(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())
+            || n.children().is_some_and(|ch| ch.iter().any(|c| has_type_path_paint(c)))
+    }
+
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+    }
+    if let Some(ch) = n.children_mut() {
+        for c in ch.iter_mut().filter(|c| has_type_path_paint(c)) {
+            clear_type_path_paint(std::sync::Arc::make_mut(c));
+        }
+    }
 }
 
 /// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect

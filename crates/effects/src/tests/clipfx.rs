@@ -1095,6 +1095,30 @@ fn a_symbol_instance_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
     assert_extent(extent(&baked_clip(&d)), whole, "exported");
 }
 
+/// A Pathfinder effect on a clipping group takes only the glyphs of area type, even with a geometry effect.
+#[test]
+fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
+    let (frame, around) = (Rect::new(0.0, 0.0, 300.0, 100.0), Rect::new(-20.0, -20.0, 320.0, 120.0));
+    for offset in [false, true] {
+        let mut area = painted_type(4, true, false);
+        if let NodeKind::Text(t) = &mut area.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(blue(), Paint::None, 0.0)));
+        }
+        if offset {
+            area.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        }
+        let glyph_area = extent(&area).1;
+        assert!(glyph_area > 0.0 && glyph_area < 15000.0, "the glyphs cover {glyph_area}");
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(area)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, 47600.0 - glyph_area);
+        assert_extent(extent(&clip), want, "on the canvas");
+        assert_extent(extent(&exported_clip(&clip).1), want, "exported");
+    }
+}
+
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
 /// clips by its members' overlap.
 #[test]
