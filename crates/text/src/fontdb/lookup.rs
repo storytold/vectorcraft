@@ -279,8 +279,7 @@ impl FontDb {
         self.postscript_faces_with_status(name).0
     }
 
-    /// The faces from [`Self::postscript_faces`] and whether either lookup limit was reached.
-    /// A family selected before the limit can contribute no face if its file becomes unreadable.
+    /// The faces from [`Self::postscript_faces`] and whether a limit was reached or a selected file is missing.
     pub fn postscript_faces_with_status(&self, name: &str) -> (Vec<Arc<FontFace>>, bool) {
         let Some(first) = self.find_postscript(name) else { return (vec![], false) };
         let key = norm(name);
@@ -294,12 +293,56 @@ impl FontDb {
         for family in &families {
             self.load_family_files(family);
         }
+        // A family can be marked as scanned before its files are published, or when just
+        // one loaded. Compare every expected path with the same snapshot as the result.
+        let catalog = self.catalog();
+        let expected: std::collections::HashSet<_> =
+            families.iter().flat_map(|family| catalog.styles(family)).flat_map(|f| catalog.versions(&f)).filter_map(|f| f.path).collect();
         let mut out = vec![first.clone()];
         let faces = self.read_faces();
         let others = faces.iter().filter(|f| f.id != first.id && f.keys.postscript.contains(&key));
         out.extend(others.take(Self::MAX_POSTSCRIPT_FACES - 1).cloned());
         let limited = families.len() == Self::MAX_POSTSCRIPT_FACES || out.len() == Self::MAX_POSTSCRIPT_FACES;
-        (out, limited)
+        let incomplete = limited || expected.iter().any(|p| !faces.iter().any(|f| f.path.as_ref() == Some(p)));
+        (out, incomplete)
+    }
+
+    /// Could a variable font have an instance alias for `name` missing from `found`?
+    /// Check only before changing a font: the catalog exposes one PostScript name per face,
+    /// but the default instance can answer to a generated name too.
+    pub fn may_have_unlisted_instance(&self, name: &str, found: &[Arc<FontFace>]) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // Bound the entire check to 16 files and 8 MiB of metadata. Check the file count
+            // first. A variable face after the first one in a collection is outside this check.
+            const MAX_METADATA: u64 = 512 << 10;
+            let catalog = self.catalog();
+            let mut paths = std::collections::HashSet::new();
+            for face in catalog.faces().iter().filter(|f| f.variable && f.variations.is_empty()) {
+                for file in catalog.versions(face).into_iter().filter(|f| f.variable) {
+                    let Some(path) = file.path else { continue };
+                    paths.insert(path);
+                    if file.index != 0 || paths.len() > Self::MAX_POSTSCRIPT_FACES {
+                        return true;
+                    }
+                }
+            }
+            let key = norm(name);
+            for path in paths {
+                let styles = super::scan::file_face_names_within(&path, 1, MAX_METADATA);
+                if !styles.iter().any(|s| s.traits.variable) {
+                    return true;
+                }
+                for s in styles.iter().filter(|s| s.keys.postscript.contains(&key)) {
+                    if !found.iter().any(|f| f.path.as_ref() == Some(&path) && f.family == s.family && f.style == s.style) {
+                        return true;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (name, found);
+        false
     }
 
     /// The (family, style) of the installed face whose PostScript name is `name` (ignoring ASCII

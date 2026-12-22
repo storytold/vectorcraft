@@ -215,7 +215,7 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 /// differs in punctuation is another font (`Machine-Bold` isn't the face named `MachineBold`):
 /// admit only faces that match `version` or match nonempty page `widths` ([`sets_page_widths`],
 /// which compares up to 512 characters). Among aliases of the requested version, use page widths
-/// to break a tie only for a unique match when neither lookup limit was reached. Otherwise take
+/// to break a tie only for a unique match in a complete set of candidates. Otherwise take
 /// the first face in `version` if available, or the first matching `widths` when no version is
 /// supplied. Fall back to the first face in the selected group.
 /// Returns `None` if no face qualifies.
@@ -242,7 +242,7 @@ pub(super) fn postscript_face_in(
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let (faces, limited) = db.postscript_faces_with_status(name);
+    let (faces, incomplete) = db.postscript_faces_with_status(name);
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
     let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
     let exact = !named.is_empty();
@@ -252,25 +252,27 @@ pub(super) fn postscript_face_in(
         in_case
     } else {
         let same_font = |f: &vectorcraft_text::FontFace| version.is_some_and(|v| v == f.version) || page.is_some_and(|w| sets_page_widths(f, w));
-        let confirmed: Vec<_> = faces.into_iter().filter(|f| same_font(f)).collect();
+        let confirmed: Vec<_> = faces.iter().filter(|f| same_font(f)).cloned().collect();
         if confirmed.is_empty() {
             return None;
         }
         confirmed
     };
+    let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
     if !exact
-        && !limited
-        && let (Some(v), Some(w)) = (version, page)
-        && pool.iter().filter(|f| f.version == v).nth(1).is_some()
+        && !incomplete
+        && let (Some(first), Some(w)) = (&in_version, page)
+        && pool.iter().filter(|f| f.version == first.version).nth(1).is_some()
     {
-        let mut matched = pool.iter().filter(|f| f.version == v && sets_page_widths(f, w));
+        let mut matched = pool.iter().filter(|f| f.version == first.version && sets_page_widths(f, w));
         if let Some(only) = matched.next()
+            && first.id() != only.id()
             && matched.next().is_none()
+            && !db.may_have_unlisted_instance(name, &faces)
         {
             return Some(only.clone());
         }
     }
-    let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
     let by_widths = || pool.iter().find(|f| on_page(f)).cloned();
     in_version.or_else(by_widths).or_else(|| pool.into_iter().next())
 }

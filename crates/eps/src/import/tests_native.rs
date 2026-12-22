@@ -4825,6 +4825,88 @@ fn a_short_face_list_from_a_capped_family_scan_cannot_prove_a_unique_width_match
     assert_eq!(chosen.family, first.family);
 }
 
+/// A family can be marked as scanned even when just one of its files loaded.
+/// Scanning and loading the test fonts can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_partly_loaded_alias_family_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::{FontDb, test_fonts::named_copy};
+    let dir = vectorcraft_testkit::TempDir::new("alias-file");
+    let regular = dir.join("regular.ttf");
+    let bold = dir.join("bold.ttf");
+    let name = "Partial---Reg";
+    let font = |style, alias| named_copy(false, ("Partial B", style, "1.0", alias)).unwrap();
+    std::fs::write(&regular, font("Regular", "Partial-Reg")).unwrap();
+    std::fs::write(&bold, font("Bold", "Partial--Reg")).unwrap();
+    let db = FontDb::with_font_dirs(vec![regular, bold.clone()]);
+    db.add_font(named_copy(true, ("Partial A", "Regular", "1.0", "PartialReg")).unwrap());
+    let first = db.find_postscript(name).unwrap();
+    assert!(db.catalog().faces().iter().any(|f| f.path.as_ref() == Some(&bold)));
+    std::fs::remove_file(bold).unwrap();
+    let faces = db.postscript_faces(name);
+    assert_eq!(faces.len(), 2);
+    let widths = "Hamburg".chars().map(|c| (c, advance(&faces[1], c) as f32)).collect();
+    let chosen = super::text::postscript_face_in(&db, name, Some("1.0"), Some(&widths)).unwrap();
+    assert_eq!(chosen.family, first.family);
+}
+
+/// Varitest Sans's default instance answers to Normal as well as Regular.
+/// Building the variable test font can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_unloaded_default_instance_can_also_match_the_page_widths() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{VARIABLE_FAMILY, named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("alias-instance");
+    let file = dir.join("variable.ttf");
+    std::fs::write(&file, variable_font().unwrap()).unwrap();
+    let db = FontDb::with_font_dirs(vec![file]);
+    let name = "VaritestSans---Normal";
+    let v = "Version 1.000";
+    db.add_font(named_copy(true, ("Instance A", "Regular", v, "VaritestSansNormal")).unwrap());
+    db.add_font(named_copy(false, ("Instance B", "Regular", v, "VaritestSans--Normal")).unwrap());
+    let first = db.find_postscript(name).unwrap();
+    let fitting = db.face("Instance B", "Regular").unwrap();
+    let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+    let chosen = || super::text::postscript_face_in(&db, name, Some(v), Some(&widths)).unwrap();
+    let before = chosen();
+    db.face(VARIABLE_FAMILY, "Regular").unwrap();
+    assert_eq!(db.postscript_faces(name).len(), 3);
+    assert_eq!(chosen().family, first.family);
+    assert_eq!(before.family, first.family);
+}
+
+/// A known unrelated variable font leaves a unique match usable. More files than
+/// the metadata check can cover leave the first choice in place. Preparing and
+/// scanning the copies of the test font can take over 0.1 s in debug.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_variable_font_lookup_respects_the_file_budget() {
+    use vectorcraft_text::{
+        FontDb,
+        test_fonts::{named_copy, variable_font},
+    };
+    let dir = vectorcraft_testkit::TempDir::new("alias-files");
+    let variable = variable_font().unwrap();
+    let choose = |count| {
+        let paths = (0..count).map(|i| dir.join(format!("{i}.ttf"))).collect::<Vec<_>>();
+        for path in &paths {
+            std::fs::write(path, &variable).unwrap();
+        }
+        let db = FontDb::with_font_dirs(paths);
+        db.add_font(named_copy(true, ("Budget A", "Regular", "1.0", "BudgetReg")).unwrap());
+        db.add_font(named_copy(false, ("Budget B", "Regular", "1.0", "Budget-Reg")).unwrap());
+        let fitting = db.face("Budget B", "Regular").unwrap();
+        let widths = "Hamburg".chars().map(|c| (c, advance(&fitting, c) as f32)).collect();
+        let chosen = super::text::postscript_face_in(&db, "Budget--Reg", Some("1.0"), Some(&widths)).unwrap();
+        chosen.family.clone()
+    };
+    assert_eq!(choose(1), "Budget B");
+    assert_eq!(choose(FontDb::MAX_POSTSCRIPT_FACES + 1), "Budget A");
+}
+
 /// Two installed copies of one font can share its PostScript name, family and style, and differ
 /// in their glyphs' widths alone. Type from the text document of a `.ai` whose font record keeps no
 /// version is set in the copy that sets the characters its PDF part draws at the widths the PDF
