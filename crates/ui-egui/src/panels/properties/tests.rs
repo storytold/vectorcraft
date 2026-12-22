@@ -886,6 +886,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
 }
 
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
+}
+
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 200, "height": 100, "artboards": count})).unwrap();
