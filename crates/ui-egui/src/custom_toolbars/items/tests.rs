@@ -530,6 +530,34 @@ fn numbered_commands_share_their_familys_icon() {
 }
 
 #[test]
+fn user_library_slots_share_their_family_icons() {
+    for (prefix, name) in [
+        ("window.userSwatchLibrary", "dc-user-swatch-library"),
+        ("window.userGraphicStyleLibrary", "dc-user-style-library"),
+        ("window.userSymbolLibrary", "dc-user-symbol-library"),
+        ("window.userBrushLibrary", "dc-user-brush-library"),
+    ] {
+        let ids = [1, 10].map(|slot| format!("{prefix}{slot}"));
+        let panel = shown(&ids.each_ref().map(String::as_str), |app, ui| {
+            let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+            ui.scope(|ui| {
+                ui.set_width(width);
+                draw(app, ui);
+            });
+        });
+        for label in ["1", "10"] {
+            assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{prefix}{label}");
+        }
+        for id in &ids {
+            assert!(can_hold(id), "{id}");
+            assert_eq!(icon(id, ToolIcons::Current), Some(name), "{id}");
+        }
+        assert_eq!(icon(prefix, ToolIcons::Current), None, "{prefix}");
+        assert_eq!(icon(&format!("{prefix}11"), ToolIcons::Current), None, "{prefix}");
+    }
+}
+
+#[test]
 fn recent_file_slots_show_their_numbers_in_one_column() {
     let panel = shown(&["file.openRecent1", "file.openRecent30"], |app, ui| {
         let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
