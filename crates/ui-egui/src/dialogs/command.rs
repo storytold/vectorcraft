@@ -364,7 +364,10 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
     let params = command_params(&open.command, &open.opening, Setting::of(app));
     let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
     let result = if open.previews {
-        open.centerline.finish(app, &value);
+        // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
+        if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
+            open.centerline.finish(app, &value);
+        }
         open.centerline.with_found(app, |app| open.preview.clone().commit(app, &open.command, value))
     } else {
         // A tool's click-to-size shape (Flare) goes on the active perspective plane while the grid shows.
@@ -2722,6 +2725,113 @@ mod tests {
         assert_ne!(art(&app), before);
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
         assert_eq!(app.ui.status, "");
+    }
+
+    /// OK on other values than the ones being traced lets the canceled trace end and keeps the final values.
+    #[test]
+    fn centerline_ok_on_new_values_ends_the_canceled_trace_first() {
+        let mut app = centerline(100.0, 16.0);
+        let undo = app.session.active().unwrap().history.undo.len();
+        let gate = tracing(&mut app).gate.clone();
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let holder = std::thread::spawn({
+            let freed = freed.clone();
+            move || {
+                let _held = gate.lock().unwrap();
+                locked.send(()).unwrap();
+                released.recv().unwrap();
+                freed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        is_locked.recv().unwrap();
+        set(&mut app, "preview", json!(true));
+        let token = tracing(&mut app).token().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        assert!(token.is_cancelled());
+        release.send(()).unwrap();
+        answer_ok(&mut app);
+        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "the canceled trace had ended");
+        holder.join().unwrap();
+        assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
+    }
+
+    /// OK during a gesture that suspended the preview is refused at once and leaves the trace in progress.
+    #[test]
+    fn centerline_ok_during_a_gesture_waits_for_no_trace() {
+        let mut app = centerline(100.0, 16.0);
+        set(&mut app, "preview", json!(true));
+        if tracing(&mut app).token().is_some() {
+            tracing(&mut app).wait();
+        }
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "tolerance", json!(1.0));
+        let trace = tracing(&mut app).token().unwrap();
+        app.session.active_mut().unwrap().interaction.as_mut().unwrap().over_dialog_preview = true;
+        let (id, token) = (id_of(&app), app.command_dialog.open.as_ref().unwrap().token.clone());
+        let fields = app.dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).unwrap().fields().clone());
+        assert!(confirm(&mut app, &token, &fields).is_err());
+        assert!(!trace.is_cancelled());
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+    }
+
+    /// OK takes the result of the trace in progress: here that trace was canceled, which tracing again would not give.
+    #[test]
+    fn centerline_ok_takes_the_result_of_the_trace_in_progress() {
+        let mut app = centerline(100.0, 16.0);
+        let before = art(&app);
+        let gate = tracing(&mut app).gate.clone();
+        let held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        tracing(&mut app).token().unwrap().cancel();
+        drop(held);
+        answer_ok(&mut app);
+        let dialog = id_of(&app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("cancelled")
+        ));
+        assert_eq!((art(&app), tracing(&mut app).started), (before, 1));
+    }
+
+    /// A thread that ends without a result leaves the trace to the command.
+    #[test]
+    fn centerline_preview_traces_at_once_after_a_lost_result() {
+        let mut app = centerline(100.0, 16.0);
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(shown_tolerance(&app), None);
+        tracing(&mut app).lose_result();
+        pump(&mut app);
+        assert_eq!(shown_tolerance(&app), Some(0.5));
+        assert_eq!((tracing(&mut app).started, app.ui.status.as_str()), (1, ""));
+    }
+
+    /// Another document in front and a dialog that takes this one's place each cancel the trace.
+    #[test]
+    fn centerline_trace_stops_with_its_document_and_its_dialog() {
+        for replaced in [false, true] {
+            let mut app = centerline(100.0, 16.0);
+            let gate = tracing(&mut app).gate.clone();
+            let _held = gate.lock().unwrap();
+            set(&mut app, "preview", json!(true));
+            let token = tracing(&mut app).token().unwrap();
+            if replaced {
+                open(&mut app, "object.path.cleanUp", "Clean Up", Map::new()).unwrap();
+                assert_eq!(app.ui.status, "");
+            } else {
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                pump(&mut app);
+                assert!(tracing(&mut app).token().is_none(), "nothing is selected in the new document");
+            }
+            assert!(token.is_cancelled(), "replaced: {replaced}");
+        }
     }
 
     /// The preview and OK apply the result the thread handed back, and trace nothing on the UI thread: here that

@@ -1,6 +1,6 @@
 //! A centerline traced away from its command, off the UI thread.
 use super::{COMMAND, Settings, Strokes, trace};
-use crate::cmd::{bad, edit};
+use crate::cmd::{bad, brushsym, edit};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use std::sync::Arc;
@@ -50,8 +50,9 @@ impl CenterlineRun {
     /// Would [`CenterlineRun::prepare`] with `p` give this run again? Found without looking for the shapes in the
     /// document, for a check on every frame.
     pub fn is_for(&self, s: &Session, p: &Value) -> bool {
-        baseline(s).is_ok_and(|(doc, selection)| Arc::ptr_eq(doc, &self.shapes.doc) && selection.objects == self.selected)
-            && p.get("ids") == self.ids.as_ref()
+        baseline(s).is_ok_and(|(doc, selection)| {
+            Arc::ptr_eq(doc, &self.shapes.doc) && selection.objects == self.selected && (self.ids.is_some() || selection.symbol_part.is_none())
+        }) && p.get("ids") == self.ids.as_ref()
             && Settings::of(p).is_ok_and(|settings| settings == self.shapes.settings)
     }
 
@@ -63,9 +64,12 @@ impl CenterlineRun {
         let roots = match p.get("ids") {
             Some(ids) => {
                 let ids: Option<Vec<_>> = ids.as_array().and_then(|ids| ids.iter().map(|id| id.as_u64().map(NodeId)).collect());
-                let ids = ids.filter(|ids| ids.iter().all(|id| doc.node(*id).is_some())).ok_or_else(|| bad(COMMAND, "no such object id"))?;
+                let ids = ids
+                    .filter(|ids| ids.iter().all(|id| doc.node(*id).is_some_and(|node| !node.is_ruler_guide())))
+                    .ok_or_else(|| bad(COMMAND, "`ids` must name objects of the document"))?;
                 edit::outermost(doc, ids)
             }
+            None if selection.symbol_part.is_some() => return Err(brushsym::part_only()),
             None => edit::roots_in_paint_order(doc, &selection.objects),
         };
         if roots.is_empty() {
@@ -85,7 +89,7 @@ impl CenterlineRun {
 /// What a [`CenterlineRun`] traced, or the error it ended with.
 pub struct CenterlineFound {
     shapes: Shapes,
-    strokes: Result<Strokes>,
+    pub(super) strokes: Result<Strokes>,
 }
 
 impl CenterlineFound {
@@ -110,6 +114,7 @@ impl CenterlineFound {
         (self.shapes == *shapes).then(|| match &self.strokes {
             Ok(strokes) => Ok(strokes.clone()),
             Err(EngineError::BadParams { cmd, msg }) => Err(bad(cmd, msg.clone())),
+            Err(EngineError::Internal { cmd, msg }) => Err(EngineError::Internal { cmd: cmd.clone(), msg: msg.clone() }),
             Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
             Err(other) => Err(EngineError::Other(other.to_string())),
         })

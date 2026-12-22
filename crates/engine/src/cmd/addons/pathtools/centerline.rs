@@ -41,7 +41,9 @@ struct Settings {
 }
 
 impl Settings {
+    /// The settings in the command's params `p`, whose `keepOriginal` is checked as well.
     fn of(p: &Value) -> Result<Self> {
+        switch_or(p, "keepOriginal", false, COMMAND)?;
         let tolerance = number_or(p, "tolerance", 0.5, COMMAND)?;
         let minimum = number_or(p, "minimumBranchLength", 1.0, COMMAND)?;
         if !tolerance.is_finite() || !(0.01..=10.0).contains(&tolerance) || !minimum.is_finite() || !(0.0..=1e6).contains(&minimum) {

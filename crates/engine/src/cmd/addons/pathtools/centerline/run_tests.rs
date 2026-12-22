@@ -89,6 +89,14 @@ fn a_handed_in_refusal_or_cancellation_ends_the_command_without_a_change() {
     let (answer, traces) = execute(&mut s, &json!({"tolerance":2}));
     assert!(matches!(answer, Err(EngineError::Cancelled)), "{answer:?}");
     assert_eq!(traces, 0);
+
+    // A panic on the thread.
+    let mut found = CenterlineRun::prepare(&s, &json!({})).unwrap().run(&token);
+    found.strokes = Err(EngineError::Internal { cmd: COMMAND.into(), msg: "boom".into() });
+    Arc::new(found).hand_in(&mut s);
+    let (answer, traces) = execute(&mut s, &json!({}));
+    assert!(matches!(&answer, Err(EngineError::Internal { msg, .. }) if msg == "boom"), "{answer:?}");
+    assert_eq!(traces, 0);
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
@@ -126,10 +134,25 @@ fn a_run_is_for_its_own_settings_objects_and_art() {
 #[test]
 fn prepare_refuses_bad_values_and_objects() {
     let (mut s, source) = bar();
-    for p in [json!({"tolerance":0}), json!({"tolerance":"wide"}), json!({"variableWidth":1}), json!({"ids":null}), json!({"ids":[source, 999_999]})]
-    {
+    for p in [
+        json!({"tolerance":0}),
+        json!({"tolerance":"wide"}),
+        json!({"variableWidth":1}),
+        json!({"keepOriginal":1}),
+        json!({"ids":null}),
+        json!({"ids":[source, 999_999]}),
+    ] {
         assert!(CenterlineRun::prepare(&s, &p).is_err(), "{p}");
     }
+    let run = CenterlineRun::prepare(&s, &json!({})).unwrap();
+    s.doc_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: NodeId(source), path: vec![0] });
+    assert!(CenterlineRun::prepare(&s, &json!({})).is_err(), "a part of a symbol instance");
+    assert!(!run.is_for(&s, &json!({})));
+
+    s.execute("guide.add", &json!({"vertical":true,"pos":60})).unwrap();
+    let guide = s.doc().unwrap().doc.ruler_guides()[0].id.unwrap();
+    assert!(CenterlineRun::prepare(&s, &json!({"ids":[guide.0]})).is_err(), "a ruler guide");
+
     s.execute("select.none", &json!({})).unwrap();
     assert!(CenterlineRun::prepare(&s, &json!({})).is_err(), "nothing selected");
     assert!(CenterlineRun::prepare(&s, &json!({"ids":[source]})).is_ok());

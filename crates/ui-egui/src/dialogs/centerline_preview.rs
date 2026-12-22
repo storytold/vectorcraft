@@ -1,12 +1,12 @@
 //! The Centerline dialog's live preview off the UI thread. A fine tolerance or a large shape takes long enough to trace
 //! that a preview run at once held up the window. The dialog's values are traced on a thread of their own while the art
 //! or the last preview stays on show, and the result is handed to the command, which shows it as one preview. A change
-//! of a value, of the document or of the selection cancels the trace in progress. OK waits for the trace of its own
-//! values, or traces them at once when none is in progress. Where no thread can run it
-//! ([`crate::trace_runs::available`]), each preview runs at once.
+//! of the document, of the selection or of a value the trace depends on cancels the trace in progress (Keep Original does
+//! not change what is traced). OK waits for the trace of its own values, or traces them at once when none is in
+//! progress. Where no thread can run it ([`crate::trace_runs::available`]), each preview runs at once.
 
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use vectorcraft_doc::cancel::CancelToken;
@@ -25,7 +25,7 @@ pub(super) struct CenterlinePreview {
     asked: Option<CenterlineRun>,
     /// Held by a test to keep a trace from starting on its thread.
     #[cfg(test)]
-    pub(super) gate: Arc<std::sync::Mutex<()>>,
+    pub(super) gate: Arc<Mutex<()>>,
     /// How many traces were started on a thread.
     #[cfg(test)]
     pub(super) started: usize,
@@ -43,6 +43,9 @@ impl Drop for Running {
         self.token.cancel();
     }
 }
+
+/// Held by the thread that traces. The canceled trace of a closed dialog ends before the next dialog's begins.
+static TURN: Mutex<()> = Mutex::new(());
 
 /// The status bar's line while a trace is in progress.
 fn label() -> &'static str {
@@ -104,6 +107,7 @@ impl CenterlinePreview {
         let thread = std::thread::Builder::new().name("vectorcraft-centerline".into()).spawn(move || {
             #[cfg(test)]
             drop(gate.lock());
+            let _turn = TURN.lock();
             // The dialog may have closed meanwhile: nothing to hand it to.
             let _ = tx.send(work.run(&stop));
             // The next frame picks the result up, or starts the trace that waited for this one to end.
@@ -134,7 +138,8 @@ impl CenterlinePreview {
         }
     }
 
-    /// For OK with `params`: waits for the trace in progress when it traces them, and cancels it otherwise.
+    /// For OK with `params`: waits for the trace in progress when it traces them, and cancels it otherwise. A canceled
+    /// trace has ended when this returns, before the command traces for itself.
     pub(super) fn finish(&mut self, app: &mut VectorcraftApp, params: &Value) {
         let run = self.asked(app, params);
         if let Some(running) = &self.running
@@ -145,6 +150,9 @@ impl CenterlinePreview {
             self.running = None;
         }
         self.stop(app);
+        if let Some(stopping) = self.stopping.take() {
+            let _ = stopping.done.recv();
+        }
     }
 
     /// Runs `work`, whose Centerline command applies the last result instead of tracing again when it is for the same
@@ -179,5 +187,11 @@ impl CenterlinePreview {
         let (tx, done) = channel();
         let _ = tx.send(found);
         running.done = done;
+    }
+
+    /// Has the thread of the trace in progress end without a result.
+    #[cfg(test)]
+    pub(super) fn lose_result(&mut self) {
+        self.running.as_mut().expect("a trace is in progress").done = channel().1;
     }
 }
