@@ -378,6 +378,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    (
+        "snapMovedNearest",
+        "With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.",
+    ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
     ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),

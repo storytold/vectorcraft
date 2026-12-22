@@ -462,6 +462,10 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snap Moved Objects by Nearest Point: a selection dragged from inside its art
+    /// lands its nearest anchor or edge on the other art's paths
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_nearest: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,

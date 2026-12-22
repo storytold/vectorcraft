@@ -15126,8 +15126,8 @@ It returns the value set. The choice is kept with the UI state. A missing or oth
 Without a document, the readouts that need one show a dash.
 
 The Smart Guides preferences (Preferences › Smart Guides) apply to `pointer_gesture` with Smart Guides on (the
-default view) and to the mouse; they change what the tools show and how far a target pulls, and only Construction
-Guides change where a snapped point lands:
+default view) and to the mouse; they change what the tools show, how far a target pulls and what moved or drawn art
+lands on:
 
 - `allowSnapping` is on by default. Set it to `false` with `prefs.set` to suspend Smart Guides and snapping to
   points, the grid, pixels, and glyphs. Set it to `true` to use the selected snapping modes again. Move the
@@ -15229,6 +15229,20 @@ Guides change where a snapped point lands:
   where the move began while the move is no longer than `snappingTolerance`, labeled "last location"; farther, it
   snaps as before. An Alt copy is not pulled back onto its original, and with View › Snap to Grid or Snap to Pixel on
   the move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
+- `snapMovedNearest` (Snap Moved Objects by Nearest Point, on by default; also in the Snapping menu): with Smart
+  Guides on, a selection dragged from inside its art or by its center (Selection, Group Selection or Direct Selection
+  tool, `pointer_gesture`) also lands on the other art within `snappingTolerance`, wherever it was grabbed. One of the
+  selection's anchors, or a corner of its image, placed file, type or symbol instance, lands on an anchor or corner of
+  the other art ("anchor", "corner"). Else one of those lands on a path ("path"), or an edge of the selection lands on
+  an anchor or corner, whichever is nearer. Along a straight edge the selection then slides until its bounds line up.
+  The selection still lines up by its edges and center, with ruler guides, or by the grabbed point as it does with
+  this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
+  along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
+  it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
+  unless it lines up sooner. An Alt copy also lands on the original. Set it to `false` to line up only. A selection
+  grabbed by an anchor or by its edge lands that point, with this on or off. The contents of an envelope do not count as anchors or edges of the
+  selection, and with View › Snap to Grid (unless Prioritize Snap Targets Over Grid is on) or Snap to Pixel on, the
+  move snaps to the grid or to whole pixels instead. A value that is not a boolean is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path

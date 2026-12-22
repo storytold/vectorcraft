@@ -1429,6 +1429,46 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Snap Moved Objects by Nearest Point (on by default): a square dragged from inside
+/// it lands the corner nearest a slanted path on that path; with the option or View › Smart Guides
+/// off, it lands where it is dragged. Preferences saved without the option get it on. A value that is not a boolean is refused.
+#[test]
+fn snap_moved_nearest_lands_a_dragged_squares_corner_on_a_path() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    let slope = json!({"anchors": [{"x": 210, "y": 390}, {"x": 390, "y": 300}], "closed": false});
+    s.execute("path.create", &slope).unwrap();
+    let m = square(&mut s, 100.0, 100.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The bottom right corner is dropped at (315, 335.5), 2 pt above the path. No edge or center of
+    // the square is in line with the path's or the artboard's.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 135.0), (Drag, 200.0, 250.0), (Drag, 280.0, 320.5), (Up, 280.0, 320.5)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    let on = drag(&mut s, v);
+    assert!(near(on, (265.8, 287.1)), "on by default, the corner on the path at (315.8, 337.1): {on:?}");
+    let no_guides = drag(&mut s, ViewInfo { smart_guides: false, ..v });
+    assert!(near(no_guides, (265.0, 285.5)), "View › Smart Guides off: {no_guides:?}");
+    set_pref(&mut s, "snapMovedNearest", json!(false));
+    let off = drag(&mut s, v);
+    assert!(near(off, (265.0, 285.5)), "the option off: {off:?}");
+    let refused = s.execute("prefs.set", &json!({"key": "snapMovedNearest", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "snapMovedNearest"})).unwrap(), json!(false), "unchanged");
+
+    let mut saved = s.prefs.to_json();
+    let kept: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!kept.snap_moved_nearest, "a saved choice is kept");
+    assert_eq!(saved.as_object_mut().unwrap().remove("snapMovedNearest"), Some(json!(false)));
+    let older: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(older.snap_moved_nearest, "preferences saved without it");
+}
+
 /// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
 /// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
 /// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
