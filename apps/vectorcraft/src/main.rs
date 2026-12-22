@@ -820,6 +820,8 @@ fn main() -> std::process::ExitCode {
     // working while a pack downloads.
     prefs_dir::use_language_packs();
     vectorcraft_engine::packs::run_in_background(true);
+    // Missing Fonts offers downloads into the font store the Craft apps share.
+    vectorcraft_ui_egui::font_downloads::use_font_store();
     // The log file lives in the settings directory, next to the preferences; opened after the
     // arguments, so `--version` leaves no file behind. Records logged until now are written to it
     // first. Runs without preferences (agents' test runs) log to standard error only, so they

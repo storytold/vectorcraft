@@ -156,6 +156,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("keepEllipseAnchorsLive", "General", "Options", "Keep Ellipses with Other Anchor Counts Live", bool),
     p!("paintbrushClickDrawsDot", "General", "Options", "Paintbrush Click Draws a Dot", bool),
     p!("repeatOptionsOnMake", "General", "Repeat", "Open Repeat Options After Making a Repeat", bool),
+    p!("repeaterLastSettings", "General", "Repeat", "Start New Repeaters From the Last Settings", bool),
     p!("repeatPreviewRadialMirror", "General", "Repeat", "Preview in Radial and Mirror Repeat Options", bool),
     p!("usePreciseCursors", "General", "Options", "Use Precise Cursors", bool),
     p!("showToolTips", "General", "Options", "Show Tool Tips", bool),
@@ -396,6 +397,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("hyphenationExceptions", "Hyphenation", "", "Exceptions", text),
     // Plug-ins & Scratch Disks
     p!("pluginsFolder", "Plug-ins & Scratch Disks", "Plug-ins", "Additional Plug-ins Folder", text),
+    p!("pluginZipArchives", "Plug-ins & Scratch Disks", "Plug-ins", "Look Inside ZIP Archives", bool),
     p!("showCenterlineCommand", "Plug-ins & Scratch Disks", "Plug-ins", "Show Centerline Command", bool),
     // The instructions each object filter run gets: Large gives at least 250 M besides those for each byte of input.
     p!(
@@ -477,6 +479,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // File Handling
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
+    p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
     p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
@@ -959,12 +962,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Preference",
             [],
             None,
-            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, and when invertTextSelection is turned on without a window that can invert the colors under selected text",
+            "{key, value} or {values: {key: value, …}, documentUnits?: bool=true} set preferences (validated; see prefs.list; lengths in pt or strings with a unit; unitsGeneral also sets the active document's units, one undo step, unless documentUnits is false; the eyedropper group takes a partial object, as eyedropper.setOptions, and a group given anything but an object is an error; a new recoveryFolder must be a folder that can be listed and written in, and a new pluginsFolder a folder that can be listed: otherwise an error, and nothing changes; an empty value is not checked) → {key: stored value, …, warnings?: [string]}; warnings is present when regularWidthTabTitles is set on a build without the condensed tab-title font, where the preference is stored but cannot change tab titles, when pluginZipArchives is set on the web build, where the preference is stored but .zip archives are not read, or when invertTextSelection is turned on without a window that can invert the colors under selected text",
             always,
             set
         ),
         cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
-        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string], as the invertTextSelection row has while it is on without a window that can invert colors", always, list),
+        cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null; on a build without the condensed tab-title font, the regularWidthTabTitles row also has warnings: [string]; on the web build the pluginZipArchives row has warnings because the web build does not read .zip archives; the invertTextSelection row has warnings while it is on without a window that can invert colors", always, list),
         cmd!(
             query "prefs.export",
             "Export Preferences",
@@ -979,7 +982,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Preferences",
             [],
             None,
-            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, or invertTextSelection to true without a window that can invert the colors under selected text.",
+            "{path? | data?: the file's text} apply the preferences of a file prefs.export wrote (at most 1 MB). Every value is checked first, as prefs.set checks it: another format, a newer version, an unknown preference, a value of the wrong type or out of range, or a folder preference (for scratchPrimary and scratchSecondary, a folder; the choices Startup and None are read) is an error, and nothing changes. A preference an earlier version had (addToolMenuBeside) is skipped and not counted; a file that holds nothing else is an error, as an empty one is. Preferences the file leaves out keep their values; the open document's units stay as they are; no undo step; not a command.batch step or a dialog's preview → {imported: count, warnings?: [string]}. The reply includes warnings when the file sets regularWidthTabTitles to true on a build without the condensed tab-title face, includes pluginZipArchives on the web build, which does not read .zip archives, or sets invertTextSelection to true without a window that can invert the colors under selected text.",
             always,
             import
         ),
@@ -1077,10 +1080,11 @@ fn read_prefs_file(bytes: &[u8]) -> std::result::Result<Map<String, Value>, Stri
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    import_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    import_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
+/// Imports preferences and reports warnings for the given build.
+pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     const C: &str = "prefs.import";
     let too_large = || bad(C, "the file is larger than 1 MB");
     let bytes = match (text_param(p, "path", C)?, text_param(p, "data", C)?) {
@@ -1097,10 +1101,10 @@ pub(crate) fn import_with_tab_title_face(s: &mut Session, p: &Value, face_embedd
     next.set_values(&values).map_err(|e| bad(C, e))?;
     s.apply_prefs_with_trimming(next, values.contains_key("trimInnerStrokeLobes"));
     let mut out = json!({ "imported": values.len() });
-    let warnings: Vec<&str> = [("invertTextSelection", s.prefs.invert_text_selection), ("regularWidthTabTitles", s.prefs.regular_width_tab_titles)]
-        .into_iter()
-        .filter(|(key, enabled)| *enabled && values.contains_key(*key))
-        .filter_map(|(key, _)| inactive_warning(s, key, face_embedded))
+    let warnings: Vec<&str> = values
+        .keys()
+        .filter(|k| k.as_str() != "regularWidthTabTitles" || s.prefs.regular_width_tab_titles)
+        .filter_map(|k| preference_warning(s, k, face_embedded, web_build))
         .collect();
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -1148,30 +1152,27 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
-/// The warning `prefs.set`, `prefs.list` and `prefs.import` give for `key` when it cannot take effect: Regular-Width Tab
-/// Titles ([`tab_title_warning`]), or Invert Colors Under Selected Text turned on without a window that can invert them.
-fn inactive_warning(s: &Session, key: &str, face_embedded: bool) -> Option<&'static str> {
-    if key == "invertTextSelection" && s.prefs.invert_text_selection && !s.can_invert_text_selection {
-        return Some(
-            "invertTextSelection is stored but selected text keeps the tint: this session has no window that can invert the colors under it.",
-        );
+/// Explains why a stored preference has no effect in this build or, for Invert Colors Under Selected Text while it is on,
+/// in this session's window.
+fn preference_warning(s: &Session, key: &str, face_embedded: bool, web_build: bool) -> Option<&'static str> {
+    match key {
+        "invertTextSelection" if s.prefs.invert_text_selection && !s.can_invert_text_selection => {
+            Some("invertTextSelection is stored but selected text keeps the tint: this session has no window that can invert the colors under it.")
+        }
+        "regularWidthTabTitles" if !face_embedded => {
+            Some("regularWidthTabTitles is stored but does not change tab titles: this build does not embed the condensed tab-title font.")
+        }
+        "pluginZipArchives" if web_build => Some("pluginZipArchives is stored but has no effect: the web build does not read .zip archives."),
+        _ => None,
     }
-    tab_title_warning(key, face_embedded)
-}
-
-/// The warning for `key` when it is Regular-Width Tab Titles on a build that does not embed the condensed tab-title face (`face_embedded` false), whose tab titles already draw in the
-/// label's semibold face.
-fn tab_title_warning(key: &str, face_embedded: bool) -> Option<&'static str> {
-    (key == "regularWidthTabTitles" && !face_embedded)
-        .then_some("regularWidthTabTitles is stored but does not change tab titles: this build does not embed the condensed tab-title font.")
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {
-    set_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    set_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-/// `prefs.set` with `face_embedded` saying whether the build embeds the condensed tab-title face.
-pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded: bool) -> Result<Value> {
+/// Sets preferences and reports warnings for the given build.
+pub(crate) fn set_for_build(s: &mut Session, p: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     let mut values = p.get("values").and_then(Value::as_object).cloned().unwrap_or_default();
     if let Some(k) = str_param(p, "key") {
         values.insert(k.to_string(), p.get("value").cloned().ok_or_else(|| bad("prefs.set", "missing `value`"))?);
@@ -1193,8 +1194,8 @@ pub(crate) fn set_with_tab_title_face(s: &mut Session, p: &Value, face_embedded:
     }
     let all = shown_prefs(&s.prefs);
     let mut out: serde_json::Map<String, Value> = values.keys().map(|k| (k.clone(), all[k.as_str()].clone())).collect();
-    // A preference that this build or window cannot show is still stored; the reply says so beside the values.
-    let warnings: Vec<&str> = values.keys().filter_map(|k| inactive_warning(s, k, face_embedded)).collect();
+    // A preference that cannot take effect in this build or window is still stored; the reply says so beside the values.
+    let warnings: Vec<&str> = values.keys().filter_map(|k| preference_warning(s, k, face_embedded, web_build)).collect();
     if !warnings.is_empty() {
         out.insert("warnings".into(), json!(warnings));
     }
@@ -1217,10 +1218,11 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    list_with_tab_title_face(s, p, vectorcraft_text::craft_fonts::has_tab_title_face())
+    list_for_build(s, p, vectorcraft_text::craft_fonts::has_tab_title_face(), cfg!(target_arch = "wasm32"))
 }
 
-pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded: bool) -> Result<Value> {
+/// Lists preferences with warnings for the given build.
+pub(crate) fn list_for_build(s: &mut Session, _: &Value, face_embedded: bool, web_build: bool) -> Result<Value> {
     s.refresh_stroke_trimming();
     let all = shown_prefs(&s.prefs);
     Ok(Value::Array(
@@ -1255,7 +1257,7 @@ pub(crate) fn list_with_tab_title_face(s: &mut Session, _: &Value, face_embedded
                     PrefKind::Color => o["kind"] = json!("color"),
                     PrefKind::Text => o["kind"] = json!("text"),
                 }
-                if let Some(warning) = inactive_warning(s, sp.key, face_embedded) {
+                if let Some(warning) = preference_warning(s, sp.key, face_embedded, web_build) {
                     o["warnings"] = json!([warning]);
                 }
                 o
