@@ -2,9 +2,11 @@ use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
     Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FillLayer, HALF, Node, NodeId, NodeKind, Paint, Point, Result,
-    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, bad, brush, color_param, ids_json, json,
-    name_param, number_or, ok, remove_each, roots, selection_art, separate, set_unknown, str_param, switch_or,
+    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, art_of, bad, brush,
+    color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, selection_art, separate, set_unknown,
+    str_param, switch_or,
 };
+use crate::cmd::edit::roots_in_paint_order;
 
 // ---------- symbols ----------
 
@@ -336,6 +338,55 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
         "type": type_id(dynamic),
         "alignToPixelGrid": pixel,
     }))
+}
+
+/// Create a second linked instance, converting ordinary selected art to a static symbol when needed.
+pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "symbol.duplicateLinked";
+    // The objects are taken in paint order, and one in a compound path or compound shape, at any
+    // depth, as that compound, which does not draw instances inside it. Layers are left out before
+    // the objects on them are looked at.
+    let listed = named_ids(p)?.map_or_else(|| selected_roots(s), Ok)?;
+    let d = &s.doc()?.doc;
+    let objects = listed.iter().filter_map(|id| d.node(*id)).filter(|n| !n.is_layer());
+    let owners: Vec<NodeId> = objects.map(|n| appearance_owner(d, n).id).collect();
+    let ids = roots_in_paint_order(d, &owners);
+    let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
+    let st = s.doc()?;
+    let existing = match ids.as_slice() {
+        [id] => st.doc.node(*id).and_then(|node| match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some((*id, symbol.clone())),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let (name, art) = match &existing {
+        Some((_, name)) => (name.clone(), None),
+        None => {
+            // A symbol instance gives a clip group or clipping layer nothing to clip with.
+            if ids.iter().any(|id| crate::cmd::flatten::in_clipping_path(&st.doc, *id)) {
+                return Err(bad(C, "a clipping path can't become a linked symbol: select the clip group, or release its mask"));
+            }
+            let mut art = art_of(&st.doc, &ids).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+            crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
+            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?))
+        }
+    };
+    let (original, id) = s.edit("Duplicate Linked", |d, sel| {
+        let original = if let Some((art, size, center)) = art {
+            store_symbol(d, &art, &name, size);
+            let position = place_xf(center, size, SymbolRegistration::CENTER);
+            instance_in_place(d, &ids, &name, position)?
+        } else {
+            existing.as_ref().map(|(id, _)| *id).ok_or_else(|| bad(C, "nothing selected"))?
+        };
+        let id = crate::cmd::edit::duplicate_in(d, sel, &[original], Affine::translate(offset))?
+            .into_iter()
+            .next()
+            .ok_or(EngineError::NoNode(original))?;
+        Ok((original, id))
+    })?;
+    Ok(json!({"name": name, "original": original.0, "id": id.0}))
 }
 
 pub(super) fn symbol_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1008,15 +1059,33 @@ fn samples(p: &Value, cmd: &str) -> Result<Vec<(Point, f64)>> {
     Ok(v)
 }
 
-/// The fill of the graphic style `p` names with `style`, else (no name, or one the document has no
-/// style for, such as the Symbol Styler's style from another document) of the document's first
-/// style after the default one.
+/// The fill of the graphic style `p` names with `style`. None with no name, or with one the
+/// document has no style for: no style is applied then.
 fn style_paint(d: &Document, p: &Value) -> Option<Paint> {
-    str_param(p, "style")
-        .and_then(|n| d.graphic_styles.iter().find(|g| g.name == n))
-        .or(d.graphic_styles.get(1))
-        .or(d.graphic_styles.first())
-        .map(|g| g.appearance.fill_paint())
+    str_param(p, "style").and_then(|n| d.graphic_styles.iter().find(|g| g.name == n)).map(|g| g.appearance.fill_paint())
+}
+
+/// The fill of the graphic style the Symbol Styler applies: the style `style` names, which the
+/// Graphic Styles panel's selection sets. A name the document has no style for, or a value that is
+/// neither a name nor null, is an error. With `optional` (Average, which moves the amount each
+/// instance already has) no name (left out or null), or a style without a fill, gives None;
+/// otherwise both are errors, since the instance's fill is the only part of a style an instance
+/// draws.
+fn chosen_style_fill(d: &Document, p: &Value, optional: bool, cmd: &str) -> Result<Option<Paint>> {
+    let fill = match p.get("style") {
+        None | Some(Value::Null) if optional => return Ok(None),
+        None | Some(Value::Null) => return Err(bad(cmd, "no graphic style chosen: select one in the Graphic Styles panel")),
+        Some(Value::String(n)) => {
+            let style = d.graphic_styles.iter().find(|g| g.name == *n).ok_or_else(|| bad(cmd, format!("unknown graphic style `{n}`")))?;
+            (style.appearance.fill_paint(), n)
+        }
+        Some(v) => return Err(bad(cmd, format!("`style` must be a graphic style's name, not {v}"))),
+    };
+    match fill {
+        (Paint::None, _) if optional => Ok(None),
+        (Paint::None, n) => Err(bad(cmd, format!("graphic style `{n}` has no fill to apply"))),
+        (paint, _) => Ok(Some(paint)),
+    }
 }
 
 /// Deterministic per-point jitter in [-1, 1]² (so previews re-applied on the snapshot agree).
@@ -1220,7 +1289,9 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         Some(c) => crate::cmd::paint::new_color(s, p, c),
         None => s.paint.fill.color().unwrap_or(Color::BLACK),
     };
-    let style_paint = style_paint(&st.doc, p);
+    // The Symbol Styler applies the fill of the style chosen in the Graphic Styles panel, and
+    // applies nothing without one.
+    let style_fill = if tool == "style" { chosen_style_fill(&st.doc, p, method == Method::Average && !shift, C)? } else { None };
     let candidates: Vec<NodeId> = {
         let d = &st.doc;
         let mut v =
@@ -1267,13 +1338,15 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     // keeps the instances where they are, Resizing Affects Density included.
     let recolor = match tool.as_str() {
         "stain" if shift => Some((Paint::solid(color), 0.15)),
-        "style" if shift => Some((style_paint.clone().unwrap_or(Paint::solid(color)), 1.0)),
+        "style" if shift => style_fill.clone().map(|f| (f, 1.0)),
         _ => None,
     };
     let spread = affects_density && !shift;
     // No undo step when no instance changes (none under the brush, or Average with each at the mean).
     let count = crate::cmd::colorcmds::edit_if_changed(s, label, |orig, d| {
         let mut touched = std::collections::BTreeSet::new();
+        // The instances whose top fill this stroke took off: Alt leaves the fills under it alone.
+        let mut taken_off = std::collections::BTreeSet::new();
         let mut sides = Sides::new();
         for (j, (q, pressure)) in pts.iter().enumerate() {
             let delta = j.checked_sub(1).and_then(|i| pts.get(i)).map_or(Vec2::ZERO, |(prev, _)| *q - *prev);
@@ -1386,23 +1459,32 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                         n.transform(about(Affine::rotate(if alt && avg.is_none() { -a } else { a })), false);
                     }
                     "stain" | "style" => {
-                        let paint = if tool == "style" { style_paint.clone().unwrap_or(Paint::solid(color)) } else { Paint::solid(color) };
+                        // The Styler's paint is the chosen style's fill; Average, which may have
+                        // none, takes the paint the instances already have.
+                        let paint = if tool == "style" { style_fill.clone() } else { Some(Paint::solid(color)) };
                         let (paint, o) = match &avg {
                             // Toward the mean amount, keeping the stain or style the instance has
                             // (one at no opacity is none).
                             Some((t, look)) => {
                                 let (own, cur) = look.fill.clone().filter(|(_, o)| *o > 0.0).map_or((None, 0.0), |(p, o)| (Some(p), o));
-                                (own.or(t.paint.clone()).unwrap_or(paint), (cur + (t.amount - cur) * w.min(1.0)) as f32)
-                            }
-                            // Alt with the Symbol Styler removes the instance's appearance.
-                            None if tool == "style" && alt => {
-                                n.appearance.items.clear();
-                                (paint, 0.0)
+                                let Some(paint) = own.or(t.paint.clone()).or(paint) else { continue };
+                                (paint, (cur + (t.amount - cur) * w.min(1.0)) as f32)
                             }
                             None => {
-                                let cur = n.appearance.fill().filter(|f| f.paint == paint).map(|f| f.opacity).unwrap_or(0.0);
+                                let Some(paint) = paint else { continue };
+                                if alt && taken_off.contains(id) {
+                                    continue;
+                                }
+                                let top = n.appearance.fill().filter(|f| f.visible && f.paint == paint).map(|f| f.opacity);
+                                // Alt with the Styler takes off only the style: an instance whose fill
+                                // is another paint (a stain) keeps it.
+                                if tool == "style" && alt && top.is_none() {
+                                    continue;
+                                }
+                                let cur = top.unwrap_or(0.0);
                                 // The style goes on gradually, by the brush's strength there: in
-                                // full at the center at full intensity or pressure.
+                                // full at the center at full intensity or pressure. Alt takes it off
+                                // the same way.
                                 let step = match (tool.as_str(), method) {
                                     ("style", Method::Random) => (w * share / 2.0) as f32,
                                     ("style", _) => w as f32,
@@ -1411,12 +1493,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                                 (paint, if alt { cur - step } else { cur + step })
                             }
                         };
-                        n.appearance.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
-                        if o > 0.0 {
-                            let mut f = FillLayer::new(paint);
-                            f.opacity = o.min(1.0);
-                            n.appearance.items.insert(0, AppearanceItem::Fill(f));
-                        }
+                        taken_off.extend(set_fill_amount(&mut n.appearance, paint, o).then_some(*id));
                     }
                     _ => {
                         let step = (0.1 * w * share) as f32;
@@ -1439,6 +1516,30 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((touched.len(), !touched.is_empty()))
     })?;
     Ok(json!({ "count": count }))
+}
+
+/// Give an instance's stain or style the paint `paint` at `amount`. A visible top fill that already
+/// has the paint only changes its amount, and is taken off alone at 0. Otherwise the paint replaces
+/// every fill. Returns whether the top fill was taken off alone.
+fn set_fill_amount(look: &mut vectorcraft_doc::Appearance, paint: Paint, amount: f32) -> bool {
+    let top = look.items.iter().rposition(|i| matches!(i, AppearanceItem::Fill(_)));
+    if let Some(at) = top.filter(|_| look.fill().is_some_and(|f| f.visible && f.paint == paint)) {
+        if amount <= 0.0 {
+            look.items.remove(at);
+            return true;
+        }
+        if let Some(AppearanceItem::Fill(f)) = look.items.get_mut(at) {
+            f.opacity = amount.min(1.0);
+        }
+        return false;
+    }
+    look.items.retain(|i| !matches!(i, AppearanceItem::Fill(_)));
+    if amount > 0.0 {
+        let mut f = FillLayer::new(paint);
+        f.opacity = amount.min(1.0);
+        look.items.insert(0, AppearanceItem::Fill(f));
+    }
+    false
 }
 
 /// Move the paint of instance `id`'s stain or style (`fill`, its topmost fill with the amount)
@@ -1501,6 +1602,113 @@ fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_duplicates_share_one_definition_and_can_be_unlinked() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 50, "y": 40, "width": 20, "height": 30})).unwrap();
+        let undo = session.doc().unwrap().history.undo.len();
+        let result = session.execute("symbol.duplicateLinked", &json!({"dx": 100, "dy": 0})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let copy = NodeId(result["id"].as_u64().unwrap());
+        let name = result["name"].as_str().unwrap();
+        let st = session.doc().unwrap();
+        assert_eq!(st.history.undo.len(), undo + 1);
+        assert_eq!(st.doc.symbols.len(), 1);
+        let source_xf = match &st.doc.node(original).unwrap().kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == name => *xf,
+            other => panic!("expected linked source, got {other:?}"),
+        };
+        let copy_xf = match &st.doc.node(copy).unwrap().kind {
+            NodeKind::SymbolInstance { symbol, xf } if symbol == name => *xf,
+            other => panic!("expected linked copy, got {other:?}"),
+        };
+        assert_eq!(copy_xf, Affine::translate(Vec2::new(100.0, 0.0)) * source_xf);
+        assert_eq!(st.selection.objects, vec![copy]);
+        let again = session.execute("symbol.duplicateLinked", &json!({"dx": 100, "dy": 0})).unwrap();
+        assert_eq!(again["name"], name);
+        assert_eq!(session.doc().unwrap().doc.symbols.len(), 1, "duplicating an instance keeps its definition");
+        let unlinked = session.execute("symbol.breakLink", &json!({})).unwrap();
+        let unlinked = NodeId(unlinked["ids"][0].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        assert!(!matches!(d.node(unlinked).unwrap().kind, NodeKind::SymbolInstance { .. }));
+        assert!(matches!(d.node(original).unwrap().kind, NodeKind::SymbolInstance { .. }));
+        assert!(matches!(d.node(copy).unwrap().kind, NodeKind::SymbolInstance { .. }));
+    }
+
+    /// Objects listed front to back with their layer, one of them twice, keep their stacking order in the symbol,
+    /// and the instance goes where the frontmost one was, in front of the unselected object
+    /// between them, as Group places its group.
+    #[test]
+    fn linked_duplicates_of_listed_ids_keep_the_stacking_order() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let [back, between, front, above] = [50, 60, 70, 80].map(|x| {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 30, "height": 30})).unwrap();
+            session.doc().unwrap().selection.objects[0]
+        });
+        let layer = session.doc().unwrap().doc.layers[0].id;
+        let result = session.execute("symbol.duplicateLinked", &json!({"ids": [layer.0, front.0, back.0, front.0]})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        let lefts: Vec<f64> = d.symbols[0].art.children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().x0).collect();
+        assert_eq!(lefts.len(), 2, "each listed object is taken once");
+        assert!(lefts[0] < lefts[1], "the back object stays behind the front one: {lefts:?}");
+        let place = |id| d.position(id).unwrap().1;
+        assert!(place(between) < place(original) && place(original) < place(above));
+    }
+
+    /// A listed path in a compound path nested in another stands for the outer one, so the instance
+    /// goes on the layer and not inside a compound, where it would not be drawn.
+    #[test]
+    fn a_linked_duplicate_of_a_compound_member_takes_the_outermost_compound() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let (layer, compound, member) = {
+            let d = Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+            let mut rect = |x: f64| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 30.0, 70.0));
+                Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default())
+            };
+            let (inner_art, loose) = (rect(50.0), rect(90.0));
+            let member = inner_art.id;
+            let mut compound = |children: Vec<Node>| {
+                let kind = NodeKind::Compound { children: children.into_iter().map(Arc::new).collect(), rule: craft_geom::FillRule::NonZero };
+                Node::new(d.alloc_id(), kind)
+            };
+            let inner = compound(vec![inner_art]);
+            let outer = compound(vec![inner, loose]);
+            let layer = d.layers[0].id;
+            (layer, d.insert(Some(layer), usize::MAX, outer).unwrap(), member)
+        };
+        let result = session.execute("symbol.duplicateLinked", &json!({"ids": [member.0]})).unwrap();
+        let original = NodeId(result["original"].as_u64().unwrap());
+        let d = &session.doc().unwrap().doc;
+        assert!(d.node(compound).is_none(), "the outer compound became the instance");
+        assert!(matches!(d.symbols[0].art.kind, NodeKind::Compound { .. }));
+        assert_eq!(d.position(original).unwrap().0, Some(layer));
+    }
+
+    /// A clipping path is refused and the document stays as it was; its whole clip group is taken.
+    #[test]
+    fn a_linked_duplicate_of_a_clipping_path_is_refused() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids = [50, 60].map(|x| {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 30, "height": 30})).unwrap();
+            session.doc().unwrap().selection.objects[0].0
+        });
+        session.execute("select.set", &json!({"ids": ids})).unwrap();
+        let group = NodeId(session.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let before = session.doc().unwrap().doc.clone();
+        let clip = before.node(group).unwrap().children().unwrap()[0].id;
+        let err = session.execute("symbol.duplicateLinked", &json!({"ids": [clip.0]})).unwrap_err().to_string();
+        assert!(err.contains("a clipping path can't become a linked symbol"), "{err}");
+        assert!(Arc::ptr_eq(&before, &session.doc().unwrap().doc), "nothing changed");
+        session.execute("symbol.duplicateLinked", &json!({"ids": [group.0]})).unwrap();
+        assert!(session.doc().unwrap().doc.symbols[0].art.clips());
+    }
 
     #[test]
     fn over_budget_placement_skips_later_cost_estimates() {

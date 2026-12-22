@@ -68,7 +68,7 @@ pub struct ParamUi {
     /// Shown only while each parameter named here has one of the values listed for it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub visible_when: BTreeMap<String, Vec<Value>>,
-    /// The control that shows a number: [`Widget::Slider`] adds a slider beside its field.
+    /// The slider presentation beside the number field or in a popup opened from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub widget: Option<Widget>,
 }
@@ -83,31 +83,44 @@ fn is_false(value: &bool) -> bool {
 pub enum Widget {
     /// A slider over `min..max`, beside the number field.
     Slider,
+    /// A native floating slider opened from the number field, instead of an inline track.
+    PopupSlider,
 }
 
 /// The largest whole number an `f64` holds exactly, which bounds an `int` slider's range.
 const EXACT_INT: i64 = 1 << 53;
 
+/// This existing API level guarantees that a host refuses unknown numeric widget names.
+const POPUP_SLIDER_API: u32 = 5;
+
 impl ParamUi {
     /// The range a slider shows `spec`'s value over, when the parameter asks for one
-    /// ([`Widget::Slider`]) and `spec` is a `number` or `int` the manifest checks allow it on.
+    /// ([`Widget::Slider`] or [`Widget::PopupSlider`]) and the manifest checks allow it on `spec`.
     pub fn slider_range(&self, spec: &ParamSpec) -> Option<std::ops::RangeInclusive<f64>> {
-        if self.widget != Some(Widget::Slider) {
+        if !matches!(self.widget, Some(Widget::Slider | Widget::PopupSlider)) {
             return None;
         }
         match spec {
-            ParamSpec::Number { min, max, .. } if min < max => Some(*min..=*max),
+            ParamSpec::Number { min, max, .. } if min < max && (self.widget != Some(Widget::PopupSlider) || (max - min).is_finite()) => {
+                Some(*min..=*max)
+            }
             ParamSpec::Int { min, max, .. } if min < max && -EXACT_INT <= *min && *max <= EXACT_INT => Some(*min as f64..=*max as f64),
             _ => None,
         }
     }
 
     /// Checks `widget` against parameter `spec`; `bad` builds the error.
-    fn validate_slider(&self, spec: &ParamSpec, bad: impl Fn(&str) -> Result<()>) -> Result<()> {
+    fn validate_slider(&self, spec: &ParamSpec, api: u32, bad: impl Fn(&str) -> Result<()>) -> Result<()> {
+        if self.widget == Some(Widget::PopupSlider) && api < POPUP_SLIDER_API {
+            return bad("`widget: \"popupSlider\"` needs plug-in API level 5");
+        }
         if self.widget.is_none() || self.slider_range(spec).is_some() {
             return Ok(());
         }
         match spec {
+            ParamSpec::Number { .. } if self.widget == Some(Widget::PopupSlider) => {
+                bad("a popup slider needs finite increasing `min` and `max` with a finite span")
+            }
             ParamSpec::Number { .. } | ParamSpec::Int { .. } => {
                 bad(&format!("a slider needs `min` below `max`, and an `int` slider a range within ±{EXACT_INT}"))
             }
@@ -152,7 +165,7 @@ impl ParamUi {
             }
         }
         if let Some((_, p)) = m.params.get(index) {
-            self.validate_slider(&p.spec, bad)?;
+            self.validate_slider(&p.spec, m.api, bad)?;
         }
         if self.visible_when.len() > MAX_CONDITIONS {
             return bad(&format!("`visibleWhen` names at most {MAX_CONDITIONS} parameters"));
@@ -255,6 +268,9 @@ impl Manifest {
         out
     }
 }
+
+#[cfg(test)]
+mod popup_tests;
 
 #[cfg(test)]
 mod tests {

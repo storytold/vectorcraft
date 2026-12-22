@@ -210,8 +210,8 @@ impl DisplayOrder<u64> for Assets<'_> {
 impl ItemSource<u64> for Assets<'_> {}
 
 /// The tile of asset `id`: its art, name, and a 3D badge for a 3D asset.
-fn tile(st: &DocState, id: u64) -> Tile<'_> {
-    let Some(a) = st.doc.asset(id) else { return Tile::new("") };
+fn tile(st: &DocState, id: u64, at: usize) -> Tile<'_> {
+    let Some(a) = st.doc.assets.get(at).filter(|a| a.id == id).or_else(|| st.doc.asset(id)) else { return Tile::new("") };
     let mut tile = Tile::new(a.name.clone())
         .tooltip(TooltipSpec::new(format!("{}\n{}", a.name, tl!("Double-click to rename"))))
         .thumb(ThumbAspect::SQUARE, move |cx, r| paint_thumb(&cx.painter, (st.uid, st.revision), &st.doc, a, r));
@@ -670,7 +670,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 let items = Assets(&st.doc.assets);
                 let grid =
                     TileGrid::<u64>::new(tl!("Assets")).id(grid_id).select(SelectMode::Multi).selection(Bind::bound(&mut *selection)).rename(true);
-                let out = grid.show_items(ui, &items, &mut |id, _| tile(st, *id));
+                let out = grid.show_items(ui, &items, &mut |id, item| tile(st, *id, item.at));
                 opener = Some(out.response.response.clone());
                 events = out.response.events;
             })
