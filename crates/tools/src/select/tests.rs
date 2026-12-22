@@ -2,6 +2,8 @@ use super::*;
 use crate::testutil::*;
 use vectorcraft_doc::{Document, NodeKind, Selection};
 
+mod turned;
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.

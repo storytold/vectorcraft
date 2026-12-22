@@ -166,7 +166,7 @@ impl GridHandles {
         if !cx.show_bbox || !finite(p) {
             return None;
         }
-        let g = Self::of(cx.doc, cx.selection, crate::select::selection_box(cx), cx.zoom)?;
+        let g = Self::of(cx.doc, cx.selection, crate::select::stored_selection_box(cx), cx.zoom)?;
         let reach = cx.tol(REACH);
         let part = g.part_at(cx, p, reach)?;
         Some((g, part))
@@ -295,6 +295,30 @@ mod tests {
             Action::Preview(cmd, v) if cmd == "object.repeat.options" => Some(v),
             _ => None,
         })
+    }
+
+    /// A grid that a blend draws turned keeps its handles round the grid where it is stored, the
+    /// frame its drags count rows and columns in, and a press on them takes them.
+    #[test]
+    fn a_grid_in_a_turned_blend_key_keeps_its_handles_where_it_is_stored() {
+        let mut doc = Document::new(500.0, 500.0);
+        let (id, source) = (doc.alloc_id(), doc.alloc_id());
+        let tile = vectorcraft_doc::Node::path(
+            source,
+            craft_geom::shapes::rectangle(Rect::new(50.0, 90.0, 70.0, 110.0)),
+            vectorcraft_doc::Appearance::default_art(),
+        );
+        let mut spec = RepeatSpec::grid(vec![Arc::new(tile)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, .. } = &mut spec.kind else { panic!("a grid") };
+        *rows = 1;
+        crate::testutil::add_turned_blend_key(&mut doc, vectorcraft_doc::Node::new(id, NodeKind::Repeat(spec)));
+        let mut selection = Selection::default();
+        selection.set([id]);
+        let paint = paint();
+        let c = cx(&doc, &selection, &paint);
+        let g = GridHandles::of(&doc, &selection, None, 1.0).unwrap();
+        assert_eq!(g.cols_at, Point::new(150.0 + HANDLE_GAP, 100.0), "right of the stored grid");
+        assert!(GridDrag::hit(&c, g.cols_at, Mods::default()).is_some(), "a press on the columns handle takes it");
     }
 
     #[test]

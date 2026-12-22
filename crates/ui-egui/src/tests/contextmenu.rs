@@ -48,13 +48,22 @@ fn retype_menus_open_the_panel_without_converting_the_artwork() {
 }
 
 #[test]
-fn image_only_selection_keeps_conversion_without_offering_outline_matching() {
+fn readable_image_selection_offers_matching_and_conversion() {
     let mut app = app();
     let image =
         craft_image_codecs::Image::from_raw(8, 8, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 8 * 8 * 4])
             .unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+    assert!(has_command(&app, "ui.retype"));
+    assert!(menus::enabled(&app, "type.retype"));
+    assert!(menus::enabled(&app, "type.retypeFonts"));
+    // A readable image may have no letters. The panel remains available, with no matches.
+    let result = app.run("type.retypeFonts", json!({"installed": false})).unwrap();
+    assert_eq!(result["fonts"], json!([]));
+    assert_eq!(result["shapes"], 0);
+
+    app.run("effect.apply", json!({"effect": "stylize.dropShadow"})).unwrap();
     assert!(!has_command(&app, "ui.retype"));
     assert!(menus::enabled(&app, "type.retype"));
     assert!(!menus::enabled(&app, "type.retypeFonts"));

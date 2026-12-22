@@ -2736,3 +2736,28 @@ fn review11_clipping_container_keeps_own_paint() {
     art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
     assert!(found, "container fill survives the frame-first wrapper");
 }
+
+#[test]
+fn a_symbol_in_linked_mask_art_follows_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    let square = white_square(4);
+    let mut projected_square = square.clone();
+    crate::reshape::project_leaves(&mut projected_square, &h, None);
+    for (owner, linked) in [(white_square(1), true), (image_node(1), true), (white_square(1), false)] {
+        for inner_linked in [true, false] {
+            let symbol = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: craft_geom::Affine::IDENTITY });
+            let symbol = masked_by(symbol, square.clone(), inner_linked);
+            let art = masked_by(owner.clone(), symbol, linked);
+            let mut group = Node::group(NodeId(3), vec![Arc::new(art)]);
+            crate::reshape::project_leaves(&mut group, &h, None);
+            let [owner] = group.children().unwrap().as_slice() else { panic!("the projected group keeps its one member") };
+            let mask = owner.extras().mask.as_ref().expect("the opacity mask is retained");
+            assert_eq!(mask.art.projection().map(|p| p.to_array()), linked.then_some(projection));
+            let inner = mask.art.extras().mask.as_ref().expect("the symbol mask is retained");
+            let expected = if linked && inner_linked { &projected_square } else { &square };
+            assert_eq!(inner.art.path_data(), expected.path_data(), "outer link {linked}, inner link {inner_linked}");
+        }
+    }
+}
