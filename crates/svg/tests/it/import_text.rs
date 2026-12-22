@@ -1693,3 +1693,14 @@ fn text_length_fits_the_advance() {
     let t = open(r#"<text x="20" y="100" font-size="20" textLength="-5">Hello World</text>"#);
     assert!(close(advance(only_text(&t)), natural, 1e-6));
 }
+
+/// Every character of a text keeps its own copy of its font family, so a name longer than any
+/// font's is left out (the text keeps the default family) while an ordinary one is kept.
+#[test]
+fn an_overlong_font_family_is_not_copied_onto_every_character() {
+    let long = "A".repeat(5000);
+    let d = open(&format!(r#"<text y="10" font-family="{long}">abc</text><text y="40" font-family="Inter">abc</text>"#));
+    let t = texts(&d);
+    assert!(t[0].first_style().font_family.len() < 1000, "the long name is left out");
+    assert_eq!(t[1].first_style().font_family, "Inter");
+}

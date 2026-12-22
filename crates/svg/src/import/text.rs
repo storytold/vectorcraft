@@ -49,6 +49,11 @@ use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
+/// The most bytes of a `font-family` name the import keeps: every character of a text holds its
+/// own copy of it, so a longer one (no font has one; names stop at a few hundred bytes) is left
+/// out and the text keeps the default family.
+const MAX_FAMILY_BYTES: usize = 1024;
+
 /// Most line breaks one absolutely positioned character adds before itself.
 const MAX_LINE_GAP: f64 = 10_000.0;
 
@@ -954,7 +959,8 @@ impl Ctx {
         let mut st = CharStyle::default();
         if let Some(f) = self.prop(n, "font-family") {
             let fam = f.split(',').next().unwrap_or("").trim().trim_matches(|c| c == '\'' || c == '"').to_string();
-            if !fam.is_empty() {
+            // A family name that long is no font's: each character of the text keeps a copy of it.
+            if !fam.is_empty() && fam.len() <= MAX_FAMILY_BYTES {
                 st.font_family = fam;
             }
         }
