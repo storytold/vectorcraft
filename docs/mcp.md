@@ -12311,8 +12311,10 @@ steps between the pieces. `object.mesh.addLine` takes its point in stored coordi
 offset, the origin, the corners, the bounds and the bounding box's angle are those of what the canvas shows, for a key,
 an object inside a key, and any mix of them with other objects, in one undo step. Without it they are in stored
 coordinates. An object listed twice in the `ids` of `object.transform`, `object.distort` or `object.puppetWarp` changes
-once; with `copy`, `object.transform` copies it once for each time it is listed. An object listed with a group that
-holds it changes, or is copied, only with the group. These are VectorCraft's own rules.
+once; with `copy`, `object.transform` copies it once for each time it is listed. An object listed with a group, compound
+path or other object that holds it changes, or is copied, only with that object. `object.puppetWarp` with `rest: true`
+warps both once too, but keeps both ids with its pins, and `object.puppetWarp.pins` needs both to read them. These are
+VectorCraft's own rules.
 The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
 `drawn`. A key moved off the line the spine ends with lands where it is sent, and the blend then aligns it to the
 spine again, which follows its keys. For a recorded matrix, `object.transformAgain` reuses the recorded `drawn`
@@ -15424,7 +15426,9 @@ undo step is added.
 The Puppet Warp tool's pins live in the document while the same art stays selected (never saved; Undo and Redo take
 them back with the art). `object.puppetWarp.pins {ids?}` reads them: `pins` (where each sits on the shape the pins
 started from), `moved` (where it is now), `angles`, and `auto: true` while none was placed (the tool's automatic pins:
-the centre and the end of each limb). Edit `moved`, `angles` or the lists and pass the result back to
+the centre and the end of each limb). The pins belong to the objects in the reply's `ids`, in that order: give the same
+ids in the same order to read or change them (an id given again is left out). Art given by other ids has no pins of its
+own yet, so its reply has the automatic ones. Edit `moved`, `angles` or the lists and pass the result back to
 `object.puppetWarp`: with `rest: true` the warp always starts from that rest shape, so warps don't stack and putting
 a pin back restores the original; every pin must be on the art's mesh, and empty lists remove the pins.
 
