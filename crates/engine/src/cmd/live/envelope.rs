@@ -2,8 +2,8 @@ use super::super::object::choice;
 use super::super::pathops::with_trim_param;
 use super::common::{fix_ids, ids_json, is_envelope, keep_own_look, roots_param, selected_of, wrap};
 use super::mesh::{
-    check_edited_mesh_bounds, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point, warp_point_stays,
-    whole,
+    check_edited_mesh_bounds, contents_edited, envelope_edit_grid, handle_param, index_param, is_top_object, mesh_envelope, place_outline_point,
+    warp_point_stays, whole,
 };
 use super::{
     Affine, Appearance, Arc, Beside, Color, Document, EngineError, EnvelopeKind, EnvelopeMap, EnvelopeOptions, Node, NodeId, NodeKind, Paint,
@@ -343,15 +343,21 @@ pub(super) fn env_options(s: &mut Session, p: &Value) -> Result<Value> {
 /// The error for an envelope whose Distort Appearance needs a stroke outline that cannot be made.
 pub(in super::super) const ENVELOPE_STROKE_TOO_COMPLEX: &str = "Expand Envelope: the stroke is too complex to outline";
 
+/// The error for an envelope whose content has a geometry effect that could not be applied in full.
+pub(in super::super) const ENVELOPE_EFFECT_INCOMPLETE: &str = "Expand Envelope: a geometry effect could not be applied in full";
+
 /// Replace envelope `id` by a group of its distorted content (type outlined) with its id, name,
 /// transparency, opacity mask, object effects and object attributes ([`keep_own_look`]); the
 /// generated pieces get ids of their own. An error, with the envelope unchanged, when Distort
-/// Appearance needs the outline of a stroke too complex to outline completely.
+/// Appearance needs the outline of a stroke too complex to outline completely, or when a geometry
+/// effect that the distorted content replaces could not be applied in full.
 fn expand_envelope(d: &mut Document, id: NodeId) -> Result<()> {
+    use vectorcraft_render::effects::{expanded_live_group, try_live_outlines, try_whole_effects};
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
     let doc = &*d;
-    let mut g = vectorcraft_render::effects::try_live_outlines(|| vectorcraft_render::effects::expanded_live_group(Some(doc), &n))
-        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?;
+    let mut g = try_live_outlines(|| try_whole_effects(|| expanded_live_group(Some(doc), &n)))
+        .map_err(|_| EngineError::Other(ENVELOPE_STROKE_TOO_COMPLEX.into()))?
+        .map_err(|_| EngineError::Other(ENVELOPE_EFFECT_INCOMPLETE.into()))?;
     keep_own_look(&n, &mut g);
     // Edit Contents keeps this for the envelope only.
     if g.extras().envelope_edit_margin.is_some() {
@@ -464,21 +470,30 @@ pub(super) fn env_set_mesh_point(s: &mut Session, p: &Value) -> Result<Value> {
         return ok();
     }
     s.edit("Move Envelope Point", |d, _| {
-        // A warp's first edited point makes it a mesh envelope on its grid, in the same step.
-        if let Some(n) = d.node(id)
-            && matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { .. }))
-        {
-            let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
-            if let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-                **kind = mesh_envelope(&grid);
-            }
+        let Some(n) = d.node(id) else { return Err(bad(C, "not a mesh envelope point")) };
+        let NodeKind::Envelope { kind, editing, .. } = &n.kind else { return Err(bad(C, "not a mesh envelope point")) };
+        if *editing {
+            return Err(contents_edited(C));
         }
+        // A warp's first edited point makes it a mesh envelope on its grid, in the same step.
+        let converted = if matches!(**kind, EnvelopeKind::Warp { .. }) {
+            let grid = envelope_edit_grid(n, C).ok_or_else(|| bad(C, "not a mesh envelope point"))??;
+            Some(mesh_envelope(&grid))
+        } else {
+            None
+        };
         let Some(NodeKind::Envelope { kind, .. }) = d.node_mut(id).map(|n| &mut n.kind) else {
             return Err(bad(C, "not a mesh envelope point"));
         };
+        if let Some(converted) = converted {
+            **kind = converted;
+        }
         let EnvelopeKind::Mesh { rows, cols, points, handles } = &mut **kind else {
             return Err(bad(C, "not a mesh envelope point"));
         };
+        if !live::valid_envelope_grid_size(*rows, *cols, points.len()) {
+            return Err(bad(C, "the envelope's mesh is malformed"));
+        }
         let at = *points.get(index).ok_or_else(|| bad(C, "not a mesh envelope point"))?;
         match handle {
             // The handles are offsets: they follow.

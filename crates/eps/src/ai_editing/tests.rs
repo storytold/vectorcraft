@@ -6418,6 +6418,42 @@ fn type_in_a_font_beside_a_family_spelled_alike_keeps_its_font() {
     assert_eq!(back, [("Kept".to_string(), "Casesave Ink".to_string(), Some("Version 2.000".to_string()))]);
 }
 
+/// Type that keeps the PostScript name an opened file gave a font that isn't installed (its family
+/// and style another installed font's) is written under that name and read back keeping it, so
+/// nothing about its font is reported lost; type without a kept name is written under the
+/// installed face's name (#12937).
+#[test]
+fn type_that_keeps_a_postscript_name_is_written_under_it() {
+    install_copies(&[(false, ("Keptsave Ink", "Regular", "1.0", "KeptsaveInkRegular"))]);
+    let mut doc = runs_doc(&[("Kept", "Keptsave Ink", None), ("Own", "Keptsave Ink", None)]);
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptsaveInk-Regular".into());
+    let written = text_document(&program(&doc));
+    assert!(written.contains("(KeptsaveInk-Regular)") && written.contains("(KeptsaveInkRegular)"), "both names are in the font set");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let back = read_back(&doc);
+    let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+    let kept: Vec<(&str, &str, Option<&str>)> =
+        t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
+    assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
+    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
+    let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
+    assert!(!lossy(&lost), "without a kept name");
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
+    assert!(lossy(&lost), "with a kept name the reader drops");
+    // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
+    // reported lost.
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_axes.insert("wght".into(), 700.0);
+    assert!(!text_document(&program(&doc)).contains("(KeptsaveInk-Regular)"), "the face it is drawn in");
+    assert!(lossy(&doc), "with Variable Font settings");
+}
+
 /// Type in a static font's version that the family and style don't resolve to (two installed
 /// copies of one PostScript name, family and style) is written with that version (`/5`) and comes
 /// back in it, without a note; two runs in two versions are two fonts of the set.
@@ -6826,8 +6862,8 @@ fn the_isolation_and_knockout_of_type_come_back() {
     }
 }
 
-/// The end marker of the text document stays on one line wherever the ASCII85 ends: the reader
-/// looks for `~>` in the lines as they are, before it joins them.
+/// The end marker of the text document stays on one line wherever the ASCII85 ends: earlier
+/// versions of the reader look for `~>` in the lines as they are, before they join them.
 #[test]
 fn the_end_marker_of_the_text_document_stays_on_one_line() {
     let mut at_the_boundary = 0;
@@ -7644,7 +7680,7 @@ fn scaled_instances_of_symbols_drawn_only_at_their_own_size_are_written_as_their
     doc.symbols.push(Symbol { dynamic: false, name: "Thin".into(), art: Arc::new(thin) });
     let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
     doc.symbols.push(Symbol { dynamic: false, name: "Plain".into(), art: Arc::new(plain) });
-    let oval = vectorcraft_doc::LiveShape::Ellipse { w: 10.0, h: 6.0, pie: (0.0, 360.0), xf: Affine::IDENTITY };
+    let oval = vectorcraft_doc::LiveShape::Ellipse { w: 10.0, h: 6.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 };
     let mut ellipse = Node::new(
         doc.alloc_id(),
         NodeKind::Path { path: oval.to_path(), rule: FillRule::NonZero, live: Some(Box::new(oval)), clipping: false, guide: false },

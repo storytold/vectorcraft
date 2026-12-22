@@ -116,6 +116,15 @@ impl Appearance {
     pub fn default_art() -> Self {
         Self::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0)
     }
+
+    /// The default fill and stroke in the document's color mode.
+    pub fn default_art_for_mode(mode: crate::ColorMode) -> Self {
+        if mode == crate::ColorMode::Cmyk {
+            Self::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0)
+        } else {
+            Self::default_art()
+        }
+    }
     /// The topmost fill (what the Fill proxy shows).
     pub fn fill(&self) -> Option<&FillLayer> {
         self.items.iter().rev().find_map(|i| if let AppearanceItem::Fill(f) = i { Some(f) } else { None })

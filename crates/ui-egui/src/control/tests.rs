@@ -1616,15 +1616,17 @@ fn next_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
 }
 
 /// A frame with a key records one sample of the work before its UI pass (`perf.inputRuns`), which
-/// `frameMs` leaves out, and the next frame's input reports a frame of one pass with no discards.
+/// `frameMs` leaves out. After a key that runs no command (F13 has no shortcut), the next frame's input
+/// reports a frame of one pass with no discards. After a key whose command runs in its frame (A chooses
+/// the Direct Selection tool), it reports the pass egui ran again to show it, with its reason.
 #[test]
 fn a_frame_with_a_key_records_one_input_span() {
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
     let ctx = app.ui_ctx.clone().unwrap();
     host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
     let before = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
-    let key = |pressed| egui::Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
-    let raw = egui::RawInput { events: vec![key(true), key(false)], ..Default::default() };
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![key(egui::Key::F13, true), key(egui::Key::F13, false)], ..Default::default() };
     host_frame(&mut app, &ctx, raw, |_| {});
     let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
     let runs = |perf: &Value| perf["inputRuns"].as_u64().unwrap_or_else(|| panic!("inputRuns is a count: {perf}"));
@@ -1637,6 +1639,17 @@ fn a_frame_with_a_key_records_one_input_span() {
     for key in ["frameMs", "inputMs", "dockMs", "canvasMs", "passesMs"] {
         assert!(perf[key].is_number(), "{key}: {perf}");
     }
+    let before = perf;
+    let raw = egui::RawInput { events: vec![key(egui::Key::A, true), key(egui::Key::A, false)], ..Default::default() };
+    host_frame(&mut app, &ctx, raw, |_| {});
+    assert_eq!(app.session.tool_id(), "directSelection", "A chose the Direct Selection tool in its frame");
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(runs(&perf), runs(&before) + 1, "one sample for the frame, not one per pass: {before} then {perf}");
+    next_input(&mut app, &ctx);
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(perf["passes"], 2, "{perf}");
+    let reasons = perf["discardReasons"].as_array().unwrap_or_else(|| panic!("discardReasons is a list: {perf}"));
+    assert!(reasons.len() == 1 && reasons[0].as_str().is_some_and(|r| r.ends_with(" app commands ran")), "{perf}");
 }
 
 /// A frame whose first pass egui discards reports both passes and the reason once the next frame's

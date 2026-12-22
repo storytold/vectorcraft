@@ -2625,6 +2625,34 @@ fn create_outlines_keeps_the_objects_transparency_and_opacity_mask() {
     assert_eq!(g.extras().mask, before.extras().mask, "the group keeps the type's opacity mask");
 }
 
+/// Create Outlines and Expand of a group leave its hidden type hidden, its locked type locked and
+/// its other type shown and unlocked, in one undo step.
+#[test]
+fn outlining_grouped_type_keeps_it_hidden_or_locked() {
+    let states = [(true, false), (false, false), (true, true), (false, true)];
+    for command in ["type.createOutlines", "object.expand"] {
+        let mut s = session();
+        let texts = states.map(|_| text(&mut s, "Hi", 36.0));
+        s.execute("select.set", &json!({"ids": texts.map(|t| t.0)})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        for (t, (visible, locked)) in texts.iter().zip(states) {
+            let n = d.node_mut(*t).unwrap();
+            (n.visible, n.locked) = (visible, locked);
+        }
+        let before = node(&s, group);
+        let undo = s.doc().unwrap().history.undo.len();
+        s.execute(command, &json!({})).unwrap();
+        let after = node(&s, group);
+        let members = after.children().unwrap();
+        assert!(members.iter().all(|c| c.extras().type_outlines && !c.children().unwrap().is_empty()), "{command}: all four are outlined");
+        assert_eq!(members.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>(), states, "{command}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{command}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, group), before, "{command}");
+    }
+}
+
 /// Colour bitmap glyphs (emoji) become embedded images where they sat; glyphs showing one image
 /// share its pixels.
 #[test]

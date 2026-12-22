@@ -96,7 +96,7 @@ fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
     let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
     assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
     assert!(
-        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
         "the caret is drawn where the projected text is edited"
     );
 
@@ -189,7 +189,37 @@ fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
     let (a, b) = caret(1);
     assert_ne!((a, b), caret(2), "the interior caret is distinct from the end of the marked text");
     assert_eq!(s.tool_ime_caret(v), Some((a, b)));
-    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if *p == a && *q == b)));
+    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if *p == a && *q == b)));
+}
+
+#[test]
+fn projected_point_type_skips_a_direction_tick_without_its_caret() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, _) = persp_session();
+    let text = "abc שלום";
+    let at = text.find('ש').unwrap();
+    let id = s.execute("text.create", &json!({"x": 430, "y": 400, "text": text, "size": 48})).unwrap()["id"].as_u64().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [id], "plane": "right"})).unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": id, "anchor": at, "caret": at}));
+    let marks = |s: &mut Session| s.overlays(v).into_iter().filter(|mark| matches!(mark, Overlay::TextCaret { .. })).count();
+    assert_eq!(marks(&mut s), 3, "both caret strokes and the direction tick are visible");
+
+    let text = node(&s, NodeId(id));
+    let NodeKind::Text(t) = &text.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (top, bottom) = vectorcraft_text::caret_position(&layout, at);
+    let horizon = Homography([[40.0, 0.0, 0.0], [0.0, 40.0, 0.0], [0.0, -1.0, (t.xf * bottom).y]]);
+    assert!(horizon.apply(t.xf * top).is_some() && horizon.apply(t.xf * bottom).is_none());
+    let doc = &mut s.doc_mut().unwrap().doc;
+    let mut extras = std::sync::Arc::make_mut(doc).node_mut(NodeId(id)).unwrap().extras_mut();
+    extras.perspective.as_deref_mut().unwrap().projection = Some(horizon.to_array());
+    drop(extras);
+    assert!(s.tool_ime_caret(v).is_none());
+    assert_eq!(marks(&mut s), 0, "the tick does not appear by itself");
 }
 
 #[test]
@@ -231,7 +261,7 @@ fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
     set_projection(&mut s, h);
     s.set_tool_option("select", &json!({"start": end, "end": end}));
     assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
-    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { color: [0, 0, 0], .. })));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { .. })));
     s.set_tool_option("select", &json!({"start": 0, "end": end}));
     assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
     s.tool_preedit("AB", Some(0..2), v).unwrap();
@@ -373,6 +403,24 @@ fn outlining_type_in_perspective_keeps_it_on_its_plane() {
         assert_eq!(undo_len(&s), undo + 1, "{command}");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(node(&s, id), before, "{command}");
+    }
+}
+
+/// Type on a plane that is hidden or locked in a selected group stays so as outlines on the plane.
+#[test]
+fn outlining_grouped_type_in_perspective_keeps_it_hidden_or_locked() {
+    for (visible, locked) in [(false, false), (true, true)] {
+        let (mut s, rect) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [rect.0, id.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        (n.visible, n.locked) = (visible, locked);
+        assert!(n.projection().is_some(), "drawn on the plane");
+        let r = s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!((out.visible, out.locked), (visible, locked));
+        assert_eq!(attached(&s, out.id), Some((Plane::Right, 0.0)));
     }
 }
 
@@ -708,12 +756,17 @@ fn check_inline_masks_random_transform(grouped: bool, command: &str) {
     assert!(got.iter().zip(&want).all(|(a, b)| a.distance(*b) < 1e-6), "the mask keeps the geometry drawn with its original id");
 }
 
-/// Warped type in perspective keeps its inline graphic a symbol instance when outlined as a
-/// clipping path or as part of one, so only its glyphs contribute to the clipping region.
+/// Warped type in perspective that clips, alone or in a group, clips by its glyphs alone once it is
+/// outlined. When its characters paint, their art holds the inline graphic bent as the canvas draws
+/// it, and no symbol instance.
 #[test]
-fn outlining_warped_clipping_type_in_perspective_keeps_its_inline_graphic_an_instance() {
-    for nested in [false, true] {
+fn outlining_warped_clipping_type_in_perspective_clips_without_its_inline_graphic() {
+    use vectorcraft_render::effects::clip_outline;
+
+    for (nested, painted) in [(false, false), (true, false), (false, true)] {
+        let case = format!("nested {nested}, painted {painted}");
         let (mut s, rect) = persp_session();
+        s.execute("paint.setStroke", &json!({"ids": [rect.0], "none": true})).unwrap();
         s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
         let art = s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 300, "height": 250})).unwrap()["id"].as_u64().unwrap();
         let id = persp_text(&mut s);
@@ -726,16 +779,36 @@ fn outlining_warped_clipping_type_in_perspective_keeps_its_inline_graphic_an_ins
         };
         let mask = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap());
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
-        assert!(vectorcraft_render::effects::has_geometry(&node(&s, id).appearance.effects), "nested {nested}: the Warp is visible");
+        assert!(vectorcraft_render::effects::has_geometry(&node(&s, id).appearance.effects), "{case}: the Warp is visible");
+        let mut bent = vec![];
+        if painted {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("{case}: type") };
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            }
+            let fill = node(&s, id).clip_paint().fill.unwrap();
+            let doc = s.doc().unwrap().doc.clone();
+            let (_, graphics) = split_inlines(&vectorcraft_render::effects::reshape(Some(&doc), &fill, None).unwrap());
+            assert_eq!(graphics.len(), 1, "{case}: the canvas draws one graphic");
+            bent = path_points(&graphics[0]);
+            assert!(!bent.is_empty(), "{case}: the graphic has paths");
+        }
+        let want = clip_outline(&node(&s, NodeId(clip))).unwrap().0.bounding_box();
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         s.execute("type.createOutlines", &json!({})).unwrap();
-        let mut clip_instances = 0;
-        node(&s, mask).walk(&mut |c| {
-            if c.is_clipping_path() {
-                c.walk(&mut |m| clip_instances += usize::from(matches!(&m.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Box")));
-            }
+        let out = node(&s, mask);
+        out.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_)), "{case}: outlined");
+            assert!(!matches!(c.kind, NodeKind::SymbolInstance { .. }), "{case}: no instance of the graphic");
         });
-        assert_eq!(clip_instances, 1, "nested {nested}: the clipping outlines hold the graphic as an instance");
+        let got = clip_outline(&out.children().unwrap()[0]).unwrap().0.bounding_box();
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.01), "{case}: {got:?}, clipped to {want:?}");
+        let drawn = path_points(&out);
+        for p in &bent {
+            assert!(drawn.iter().any(|q| q.distance(*p) < 1e-6), "{case}: {p:?} of the bent graphic in the painted art");
+        }
     }
 }
 
