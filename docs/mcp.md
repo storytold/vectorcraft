@@ -22565,21 +22565,18 @@ starts it at another anchor), while caps, joins, alignment, arrowheads and brush
 closed path of one contour each, the points of profiles and recordings keep their places between the anchors, so a
 line's wide end stays at the corner it opens into. They keep their places by length instead where a closed key's dashes
 are kept as drawn, or where the closed key has such points and a segment takes up less than 0.01% of the folded contour
-and a smaller share than in the closed contour. When pen recordings follow the anchors, interior anchor readings are
-added only if the recording's sample count plus the interior anchor count is at most half the limit for thinning before
-simplification. Between anchors, the readings follow the corresponding portion of each key's contour. Both interpolated
-and copied pen samples are simplified and rounded after their positions move to the step, preserving whole turns in angle
-recordings. When strokes blend and either has a width profile, readings between the closed key's moved knots come
-from its original contour. Missing interior anchor readings are added when there are at most 512 interior anchors.
-Copied width profiles keep their moved knots. Matching appearance stacks pair strokes by row. Different stacks pair
-the top strokes.
-In a mitered stroke, a corner that an open contour's end opens into is beveled when its miter is longer
-than the stroke's width plus the closed key's miter there times the step's distance from the open key (0 to 1). That miter
-contributes only when the corresponding closed-key stroke uses a miter join and its limit allows it. When the stacks
-differ, the top stroke uses the closed key's top stroke for this check, and each lower stroke uses its own join and limit.
-The step's `miterLimit` is lowered for that and stays at or above the longest miter of its other corners, so such a corner
-with a shorter miter than theirs stays mitered. Gradients of one kind with different stop counts resample to a common
-set of stops, keeping each step (two stops at one offset). When
+and a smaller share than in the closed contour. Width profiles and pen recordings with room for more samples pick up
+readings at interior anchors before their points move, including on stroke rows copied whole. A closed key's width
+profile is placed from the start of its path, and blended readings between its moved knots use its original curve.
+Pressure, tilt and wheel are simplified in the step's coordinates. Copied angle recordings keep their moved samples
+and whole turns. Matching appearance stacks pair strokes by row. Different stacks pair the top strokes.
+In a mitered stroke, a corner that an open contour's end opens into is beveled when its miter is longer than the stroke's
+width plus the closed key's miter there times the step's distance from the open key (0 to 1). The closed key's miter
+contributes when the corresponding stroke uses a miter join and its limit allows it. With different stacks, the top
+stroke uses the closed key's top stroke for this check, and each lower stroke uses its own join and limit. The step's
+`miterLimit` preserves the miters its other corners already had. Corners already beveled by the step's own limit leave
+room to lower it. Gradients of one kind with different stop counts resample to a common set of stops, keeping each step
+(two stops at one offset). When
 both keys are paths or compound paths and either one is a single point (a one-click path or a zero-size rectangle), the
 steps are plain paths, even when the keys are compound paths (the steps between two zero-size live
 rectangles that pair as above stay live rectangles). When only one of them is a point, it takes the other key's fills and strokes, keeping its own
