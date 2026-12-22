@@ -296,6 +296,9 @@ fn lenient_repeats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Err
 /// How far (display RGB, 0..1) the straight line between a Perceptual gradient's neighbouring
 /// expanded stops may stray from the perceptual mix: under half a colour level.
 const PERCEPTUAL_TOLERANCE: f32 = 0.4 / 255.0;
+/// How far (0..1) rounding an expanded stop's offset may change its mix position before
+/// [`curve_stops`] places it by the rounded offset.
+const ROUNDED_MIX: f32 = 1e-4;
 /// Most times each half of a Perceptual gradient's segment (either side of its midpoint) is
 /// halved to keep within [`PERCEPTUAL_TOLERANCE`].
 const PERCEPTUAL_DEPTH: u32 = 10;
@@ -358,13 +361,7 @@ fn perceptual_mixes(method: GradientMethod, a: &GradientStop, b: &GradientStop) 
 /// (`v` = ½ at the midpoint) as [`Gradient::sample`] maps it.
 fn curve_offset(a: &GradientStop, b: &GradientStop, v: f32) -> f32 {
     let m = a.midpoint.clamp(0.01, 0.99);
-    let u = if v == 0.5 {
-        a.midpoint
-    } else if v < 0.5 {
-        2.0 * v * m
-    } else {
-        m + (v - 0.5) * 2.0 * (1.0 - m)
-    };
+    let u = if v < 0.5 { 2.0 * v * m } else { m + (v - 0.5) * 2.0 * (1.0 - m) };
     a.offset + (b.offset - a.offset) * u
 }
 
@@ -374,6 +371,48 @@ fn curve_offset(a: &GradientStop, b: &GradientStop, v: f32) -> f32 {
 /// backwards have no room between them, so any `t` does.
 fn apart_from_ends(a: &GradientStop, b: &GradientStop, t: f32) -> bool {
     a.offset >= b.offset || (a.offset < t && t < b.offset)
+}
+
+/// The stops at mix positions `mixes` (in order) between stops `a` and `b`: the offset, the mix
+/// position there and whether the stop stands for the midpoint (½). Between stops so close that
+/// rounding an offset changes its mix position by more than [`ROUNDED_MIX`], a position gives the
+/// offsets on either side of it, each with the mix position [`Gradient::sample`] has there, so
+/// straight lines between the stops follow the curve at every offset. The midpoint alone gives one
+/// stop when it is centered or `a` and `b` have the same color and opacity: the mix is one
+/// straight line then. No two stops share an offset or have one of `a`'s or `b`'s
+/// ([`apart_from_ends`]).
+fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32, f32, bool)> {
+    if a.offset >= b.offset {
+        return mixes.into_iter().map(|v| (curve_offset(a, b, v), v, v == 0.5)).collect();
+    }
+    let one = mixes.len() == 1 && (a.midpoint == 0.5 || (a.color == b.color && a.opacity == b.opacity));
+    let mut stops: Vec<(f32, f32, bool)> = Vec::with_capacity(mixes.len());
+    let mut add = |t: f32, v: f32, mid: bool| {
+        if !apart_from_ends(a, b, t) {
+            return;
+        }
+        if stops.last().is_none_or(|s| s.0 < t) {
+            stops.push((t, v, mid));
+        } else if mid && let Some(s) = stops.iter_mut().rev().find(|s| s.0 == t) {
+            s.2 = true;
+        }
+    };
+    for v in mixes {
+        let (t, mid) = (curve_offset(a, b, v), v == 0.5);
+        let there = mix_position(a, b, t);
+        if (there - v).abs() <= ROUNDED_MIX {
+            add(t, v, mid);
+        } else if one {
+            add(t, there, mid);
+        } else if there < v {
+            add(t, there, mid);
+            add(t.next_up(), mix_position(a, b, t.next_up()), false);
+        } else {
+            add(t.next_down(), mix_position(a, b, t.next_down()), false);
+            add(t, there, mid);
+        }
+    }
+    stops
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -416,14 +455,19 @@ impl GradientStop {
     }
 }
 
-/// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
-/// maps to `v` = ½), mixed by `mix`.
-fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+/// The mix position (`v`, 0..1) at `t` between stops `a` and `b`, through `a`'s midpoint (`u` =
+/// midpoint maps to `v` = ½).
+fn mix_position(a: &GradientStop, b: &GradientStop, t: f32) -> f32 {
     let span = b.offset - a.offset;
     let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
-    let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
+    if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+}
+
+/// The colour and opacity at `t` between stops `a` and `b` ([`mix_position`]), mixed by `mix`.
+fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+    let v = mix_position(a, b, t);
     (mix(&a.color, &b.color, v), a.opacity + (b.opacity - a.opacity) * v)
 }
 
@@ -739,12 +783,9 @@ impl Gradient {
             // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
             // [`Self::sample`] maps them.
             let perceptual = next.filter(|_| !self.method.is_classic()).map(|n| {
-                perceptual_mixes(self.method, s, n).into_iter().filter_map(move |v| {
-                    let mid = v == 0.5;
-                    let t = curve_offset(s, n, v);
+                curve_stops(s, n, perceptual_mixes(self.method, s, n)).into_iter().map(move |(t, v, mid)| {
                     let o = s.opacity + (n.opacity - s.opacity) * v;
-                    apart_from_ends(s, n, t)
-                        .then(|| (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v))))
+                    (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
                 })
             });
             std::iter::once((s.offset, s.color, s.opacity, None, Some(i), None)).chain(classic).chain(perceptual.into_iter().flatten())
@@ -837,11 +878,7 @@ impl Gradient {
                     monotonic
                 })
             };
-            for v in perceptual_mixes(self.method, s, n) {
-                let t = curve_offset(s, n, v);
-                if !apart_from_ends(s, n, t) {
-                    continue;
-                }
+            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, s, n)) {
                 let weight = if by_position {
                     v
                 } else {

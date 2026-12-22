@@ -1,11 +1,11 @@
 //! The document's stroke bounds and clicks (`vectorcraft_doc` reach) against the geometry the
 //! stroke really paints: every painted point is inside the visual bounds and hits.
 
+use crate::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 use craft_geom::hit::fill_contains;
 use craft_geom::{FillRule, PathData};
 use kurbo::{BezPath, Point, Rect, Shape};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 use super::outline_region;
 
@@ -141,7 +141,7 @@ fn custom_heads() -> Vec<Arrowhead> {
     let head = |name: &str, pts: &[(f64, f64)]| {
         let pts: Vec<P> = pts.iter().map(|&(x, y)| P::new(x, y)).collect();
         let path = PathData::single(SubPath::polyline(&pts, true));
-        Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new(name.into(), path)))
+        Arrowhead::Custom(std::sync::Arc::new(crate::CustomArrowhead::new(name.into(), path)))
     };
     vec![head("Wedge", &[(0.0, 0.0), (3.0, 2.0), (3.0, -1.0)]), head("Spindle", &[(-10.0, 0.0), (0.0, 2.0), (10.0, 0.0), (0.0, -2.0)])]
 }
