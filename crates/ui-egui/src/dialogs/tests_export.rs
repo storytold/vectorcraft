@@ -708,24 +708,28 @@ fn export_as_refuses_artboard_choices_of_the_wrong_type() {
     }
 }
 
-/// An Export As that asked a question carries its scope through the answer: SVG Options confirmed meanwhile stay.
+/// An Export As that asks before it replaces files carries its scope through the answer: SVG Options confirmed meanwhile stay.
 #[test]
-fn an_export_confirmed_before_newer_svg_options_leaves_them_the_default() {
+fn svg_options_confirmed_while_an_export_asks_stay_the_default() {
     use super::export_as::{Scope, scoped};
-    let (mut app, written) = app(1);
-    let export = |app: &mut VectorcraftApp, scope| {
-        scoped(app, Some(scope), |app| app.run("file.export.svg", json!({"path": "/out/Art.svg", "svg": {"decimals": 1}}))).unwrap();
-        frame(app);
-    };
-    let before = Scope::new(&app, false);
-    app.ui.svg_options = json!({"decimals": 5});
-    app.ui.svg_options_generation += 1;
-    export(&mut app, before);
-    assert_eq!(written.borrow().len(), 1);
-    assert_eq!(app.ui.svg_options["decimals"], 5);
-    let after = Scope::new(&app, false);
-    export(&mut app, after);
-    assert_eq!(app.ui.svg_options["decimals"], 1);
+    for confirmed_meanwhile in [true, false] {
+        let (mut app, written) = app(2);
+        app.session.prefs.background_export = false;
+        app.services.exists = Some(std::sync::Arc::new(|_: &str| true));
+        app.ui.svg_options = json!({"decimals": 5});
+        let scope = Scope::new(&app, true);
+        let params = json!({"path": "/out/Art.svg", "svg": {"decimals": 1, "useArtboards": true, "range": "1-2"}});
+        let asked = scoped(&mut app, Some(scope), |app| app.run("file.export.svg", params)).unwrap();
+        assert_eq!(asked["pending"], super::confirm::REPLACE_FILES);
+        assert!(written.borrow().is_empty());
+        if confirmed_meanwhile {
+            // What OK of SVG Options opened by another command does.
+            app.ui.svg_options_generation += 1;
+        }
+        confirm(&mut app);
+        assert!(!written.borrow().is_empty(), "the answer writes the files");
+        assert_eq!(app.ui.svg_options["decimals"], if confirmed_meanwhile { 5 } else { 1 });
+    }
 }
 
 #[test]
