@@ -924,7 +924,9 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Artboard Options' Show Center Mark and Show Cross Hairs draw on the canvas only (exports and print leave them out), regression-tested;
 
-- Artboard Options' Show Video Safe Areas and Video Ruler Pixel Aspect Ratio (per artboard, native format) are done ([video display options](#evidence-what-ships-today-by-area)), score unchanged
+- Artboard Options' Show Video Safe Areas and Video Ruler Pixel Aspect Ratio (per artboard, native format) are done ([video display options](#evidence-what-ships-today-by-area)), score unchanged;
+
+- with the Artboard tool, the Properties panel has these settings and Artboard Options' two Global checkboxes, regression-tested ([Artboard Options in Properties](progress/properties-artboard-options.md)), score unchanged
 
 <a id="parity-area-view-navigation"></a>
 
