@@ -604,7 +604,7 @@ that are identical, such as matching outlines, and keep their own names and
 character maps. The collection can be at most 128 MiB. When a drawing cannot be
 exported, the error names its style.
 
-A successful collection export to a file is recorded as an Actions step while recording is active (#13452).
+A successful desktop collection export to a file is recorded as an Actions step while recording is active (#13452). Browser collection saves and downloads do not record a collection-export step.
 
 `document.exportFontCollection` accepts `format` as `ttc` or `otc`, an optional
 `documents` array of zero-based open drawing indices in face order, `path` and
