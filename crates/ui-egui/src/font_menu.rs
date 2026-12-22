@@ -130,6 +130,9 @@ pub(crate) fn family_sets<'a>(document: Option<&'a [String]>, recently_added: &'
     ]
 }
 
+/// Shared dropdown size for the text family fields, including the Character and Properties controls.
+pub(crate) const FONT_FAMILY_POPUP: SaveKey = SaveKey::new("vectorcraft.font_family_popup");
+
 /// The standalone font family picker of the app. Related text fields share their remembered dropdown size.
 pub(crate) fn family_picker<'a>(
     label: impl Into<Label>,
@@ -138,7 +141,7 @@ pub(crate) fn family_picker<'a>(
     filters: Bind<'a, FontFilters>,
     sets: &'a [FamilySet<'a>],
 ) -> FontPicker<'a> {
-    configured_picker(label, family, sets).settings(settings).filters(filters).remember_popup_size(SaveKey::new("vectorcraft.font_family_popup"))
+    configured_picker(label, family, sets).settings(settings).filters(filters).remember_popup_size(FONT_FAMILY_POPUP)
 }
 
 /// The common picker over shared preferences, for returned table-cell components.
