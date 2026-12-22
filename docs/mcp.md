@@ -20757,7 +20757,8 @@ panel offers both automatic modes.
 
 Manual kerning, tracking and Insert Aki are thousandths of the em at the Horizontal Scale in horizontal type. In
 vertical type a character that stands upright takes them at its Vertical Scale, which also sets its length down the
-column: at 50% each is half as long. Characters lying on their side take them at the unscaled em there.
+column: at 50% each is half as long. Characters lying on their side and Tate-chu-yoko characters take them at the
+unscaled em there, and a Tate-chu-yoko block is one unscaled em long.
 
 ## Small Caps, Superscript and Subscript
 `text.setFormat {smallCaps, position}` (the selected type, or `ids`) and `text.setRangeStyle {id, start, end, smallCaps,

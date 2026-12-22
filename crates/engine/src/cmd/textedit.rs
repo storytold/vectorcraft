@@ -1678,7 +1678,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let points = t.style_scale().ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?.points;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let holds = |g: &&vectorcraft_text::PositionedGlyph| g.byte <= start && start < g.byte + g.len;
-    lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
+    let first = lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
     // A character before an open path's start is not drawn; one whose glyphs straddle the start
     // is changed by its first drawn glyph.
     let g = lay
@@ -1703,7 +1703,8 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let prev = lay.glyphs.iter().find(|h| h.line == g.line && h.len > 0 && h.byte + h.len == a && h.rtl == g.rtl);
     let pr = prev.map(|h| (h.byte, h.byte + h.len));
     let db = vectorcraft_text::FontDb::global();
-    let em = glyph_em(db, &t, g).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
+    // A combining mark has no cell of its own in vertical type: the letter it is set on has the em.
+    let em = glyph_em(db, &t, first).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
     let em_prev = match prev {
         Some(h) => Some(glyph_em(db, &t, h).ok_or_else(|| bad(C, "the character's size can't be measured"))?),
         None if dx != 0.0 => return Err(bad(C, "the first character of a line has no character before it to kern: it moves only up and down (dy)")),
