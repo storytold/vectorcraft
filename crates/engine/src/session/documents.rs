@@ -32,14 +32,14 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
-        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
                 &symbols.document().inline_bounds(),
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |_, _| Ok(None),
+                |art, xf| Ok(place_inline(art, xf)),
             )
             .ok()
             .flatten()
@@ -142,6 +142,8 @@ impl Session {
             pending_paint: None,
             swatch_libraries: Default::default(),
             material_library_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_material_source: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),
@@ -303,6 +305,22 @@ impl Session {
         self.active_mut().ok_or(EngineError::NoDocument)
     }
 
+    /// Persist measured-unit defaults without copying the whole tool style into the document.
+    pub(crate) fn save_dimension_measurement(&mut self, options: &vectorcraft_doc::dimension::DimensionOptions) -> Result<()> {
+        if !self.prefs.dimension_options_per_document {
+            return Ok(());
+        }
+        let measurement = vectorcraft_doc::dimension::DimensionMeasurement::from_options(options);
+        let Some(active) = self.active() else { return Ok(()) };
+        if active.doc.dimension_measurement.as_ref() == Some(&measurement) {
+            return Ok(());
+        }
+        self.edit("Dimension Tool Options", |doc, _| {
+            doc.dimension_measurement = Some(measurement);
+            Ok(())
+        })
+    }
+
     /// Finish the tool's pending work in the current document and give it fresh state, so nothing
     /// (e.g. uncommitted typing) leaks into the document we are switching to. Draw Inside ends as
     /// well: the object it draws into belongs to the document being left, and node ids start again
@@ -427,6 +445,9 @@ impl Session {
     /// settings change. New art is left no paint of a pattern that document lacks
     /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
+        if self.prefs.dimension_options_per_document {
+            self.refresh_dimension_style();
+        }
         cmd::colormgmt::use_front_profiles(self);
         self.settle_new_art_patterns(false);
     }

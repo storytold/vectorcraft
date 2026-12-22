@@ -33,6 +33,8 @@ in `crates/engine/src/cmd/plugin.rs`).
 
 ## Using plug-ins
 
+The existing plug-in interface includes dedicated dockable panels, native number sliders, grouped parameter dialogs and tabs, and toolbar icons for plug-in commands (#10981, #13041, #13038, #13095). Additional toolbar tools implemented by plug-ins and saved parameter presets in hosted dialogs remain in open pull requests #13127 and #13413. The command and manifest descriptions below reflect the current implementation.
+
 | Command | Params | What it does |
 |---|---|---|
 | `plugin.list` | `{}` | `{"plugins": [{id, name, version, kind, author, description, params, paramsSchema, effect?, format?, extensions?, budget?, commands?, commandAllowlist?, context?, size, source, api, paintOutput?, appearanceOutput?, outputKinds?, permissions, hash, cacheBytes}], "folder": report}` (`api` is the manifest's [plug-in API level](#permissions); `context` lists the [document information](#document-information) it reads; `budget: "heavy"` for a [heavy filter](#heavy-filters); `commands` lists its [commands](#commands); `commandAllowlist` lists the commands it may [call](#command-calls); `paintOutput: true` marks a [painted live effect](#painted-live-effects), and `appearanceOutput: true` one whose pieces carry [opacity, blending and effects](#opacity-blending-and-effects-on-pieces); `outputKinds` lists what an importer returns besides paths ([importer output kinds](#importer-output-kinds)); `permissions` lists what it [may do](#permissions), `hash` is the module's SHA-256; `runtime: "js"` and `script` mark a [JavaScript filter](#javascript-filters); `cacheBytes` is the size of its [cache](#settings-and-cache)), `"failed": [{file, error, from}]` (the plug-in files that [didn't load](#plug-ins-that-didnt-load)) |
@@ -40,6 +42,7 @@ in `crates/engine/src/cmd/plugin.rs`).
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
 | `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop) or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
+| `plugin.capabilities` | `{}` | Reports supported manifest API levels, the WebAssembly ABI version, plug-in kinds, permission names, events and WebAssembly host imports. Works without an open document or an installed module. Use `plugin.inspect` to validate a specific module. A supported permission name does not grant that permission. |
 | `plugin.inspect` | as `plugin.install`: `{"path"}` or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
 | `plugin.clearCache` | `{"id"?}` | Deletes every entry in the [cache](#settings-and-cache) of plug-in `id`, or of every installed plug-in; settings stay. Returns `{"cleared": [id], "bytesFreed"}`. |
@@ -123,8 +126,9 @@ of numbers and colors, labelled, explained and sorted into sections as its manif
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
 else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
-**Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters, its OK running it as a
-new run. Once a filter has run they read **Apply** followed by the filter's name and the filter's name with an
+**Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
+Switching to a different document closes the dialog.
+Once a filter has run they read **Apply** followed by the filter's name and the filter's name with an
 ellipsis. A run counts once it succeeds: from its menu item, its dialog's OK, a shortcut, `plugin.run` or a
 `command.batch` step (each such step in the order the batch ran them, so the last one runs again), an Action Batch (`action.batch`) step once a file or data set
 ran it, and a background run once its
@@ -689,8 +693,9 @@ capability model proposed for PhotoCraft plug-ins
   symbols](#reading-type-images-and-symbols)) and a live effect's [`paintOutput`](#painted-live-effects); `3`, which
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
-  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds); or
-  `5`, which adds a live effect's [overlay](#output). A higher one is refused. `plugin.list` and `plugin.info` give it
+  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
+  `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; and `7`, which adds
+  filter and command [input scopes](#input). A higher level is refused. `plugin.list` and `plugin.info` give it
   as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1164,7 +1169,9 @@ Each parameter may also say how dialogs show it:
 | `help` | Shows what the parameter does when the pointer rests on its label (1–1,000 characters; line breaks allowed). |
 | `helpUrl` | Opens this `https://` page (at most 512 bytes) from a button after the field. |
 | `visibleWhen` | `{"pattern": ["lines", "crosshatch"], "outline": [true]}` shows the parameter only while each parameter it names (a checkbox or a choice declared before it) has one of the values listed and is shown itself. |
-| `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install. |
+| `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install, except for `"popupSlider"` on API 5 or later as described below. |
+
+With `"api": 5` or later, `widget: "popupSlider"` puts the slider in a native popup opened from the number field. It supports bounded `number` and `int` parameters. You can still type a value directly, including fractional values for a `number`. Hosts without popup support reject the widget name at install.
 
 Within each section, fields keep their declaration order. A pair uses at most two columns when both controls fit,
 and wraps to successive rows in a narrow dialog. If a condition hides one member, the visible member uses its own
@@ -1242,6 +1249,14 @@ objects). A live effect gets one object: its geometry (`type`, `path`, `fillRule
 `strokes`, as a filter gets them (hosts from before these give geometry only). The paints are read only: an effect may
 draw as wide as a stroke or use a fill's colour to decide its shape, but it changes only the geometry, unless it
 declares `paintOutput` ([painted live effects](#painted-live-effects)).
+
+At API level 7, a filter can declare `"inputScope": "activeLayer"` or `"inputScope": "document"`
+with an explicit `doc.read` permission. The default is `"selection"`. Scoped filters can run without a
+selection and receive eligible objects in paint order. The active layer scope includes its groups and
+sublayers. Both scopes respect isolation and exclude hidden, locked, template, guide, and clipping
+artwork. A command can override the manifest's scope, including by choosing `"selection"`. Explicit
+`ids` take precedence, including an empty array. Replaying a newly recorded scoped run evaluates the scope again
+against the current document. Switching documents closes an open scoped filter dialog.
 
 An **exporter** gets something else: the native `.vectorcraft` document JSON without indentation, optional preview/PDF
 renditions or save-preference metadata (the format is documented in
@@ -1706,6 +1721,9 @@ error names the kind. An importer that lists no kinds is read as before, and the
   width × height bytes in padded base64), `transform` (from pixel space, one unit a pixel, into the document) and
   `name`. All the images of one output hold at most 33,554,432 bytes of RGBA. The host checks both limits from the
   sizes the images give, and the length of `pixelsBase64`, before it decodes any pixels.
+  Optional `linkedPath` names an image beside the imported file or in a subfolder, using forward slashes. The supplied
+  pixels serve as its preview. The host follows the link through the normal document link rules. When the import has
+  no source path, the supplied pixels are embedded. Older hosts reject the unknown field.
 - `transform` is six finite numbers `[a, b, c, d, e, f]` within ±4,000,000 that don't flatten the object; left out,
   the identity. Type or an image that then reaches more than 4,000,000 pt from the origin is refused.
 - `layers` (kind `layer`): one or more top-level layers, bottom first, with at most 256 layers total including
@@ -1905,10 +1923,7 @@ per change of their input, parameters or paints (results are cached), not per fr
 ## Not in v1
 
 - Tool plug-ins (pointer events on the canvas, a guide line or rectangle, geometry back), a drawing surface a panel
-  paints itself, importers
-  that make linked images (an importer at `api` 4 makes point type, rectangular area type, type on a path,
-  embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
-  importer files that stay linked to their file.
+  paints itself, and placed importer files that stay linked to their source file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
 - Scripts can't run object filters (`plugin.*` commands are refused there), so a script doesn't change what Apply

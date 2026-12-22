@@ -12,7 +12,8 @@ use std::{
 
 use craft::behavior::PartRef;
 use craft::ui::contract::Role;
-use craft::ui::runtime::frame::take_output;
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::{frame::take_output, measure};
 use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
@@ -32,6 +33,29 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
         _ => false,
     };
     shapes.iter().filter(shows).count()
+}
+
+/// Opens an sRGB drawing in front of the one drawing of `app`, whose RGB profile is another one. Gives what `stored`, a
+/// color of the drawing now behind, shows as through that drawing's profile and through the front one's.
+///
+/// Activating a drawing changes the process's color settings: the caller runs in a process of its own
+/// ([`crate::testing::in_own_process`]).
+pub(crate) fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) -> [Color; 2] {
+    use vectorcraft_color::cms;
+
+    let own = stored.to_hex();
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    let front = stored.to_hex();
+    assert_ne!(own, front, "the two profiles show {stored:?} differently");
+    [own, front].map(|hex| Color::from_hex(&hex).unwrap())
+}
+
+/// Whether a hex field of the panel shows `color`.
+pub(crate) fn shows_hex(panel: &Panel, color: Color) -> bool {
+    let hex = color.to_hex();
+    panel.shows_value_with(|value| value.trim_start_matches('#').eq_ignore_ascii_case(hex.trim_start_matches('#')))
 }
 
 /// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
@@ -91,6 +115,22 @@ impl Panel {
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
     pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         Self::with_paint(app, draw, false)
+    }
+
+    /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
+    /// panel's content changes. A container keeps a measure over frames that change nothing it knows of, so this
+    /// measures the panel itself.
+    pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, move |app, ui| {
+            let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+            measure::run(&ctx, || {
+                measure_slot(ui, room.x, |unseen| {
+                    unseen.set_max_height(room.y);
+                    draw(app, unseen);
+                })
+            });
+            draw(app, ui);
+        })
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.

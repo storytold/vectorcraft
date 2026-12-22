@@ -1,4 +1,4 @@
-use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, plain_chars_before, plain_floor_boundary, plain_len};
+use super::plain::{char_range_to_bytes, surrounding_byte_ranges};
 use super::ports::{ported, ports, ports_shown};
 use super::{
     Action, BezPath, Cursor, DrawingSelection, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect,
@@ -379,40 +379,15 @@ impl Tool for TypeTool {
         // Walk the runs in place: joining the whole edited text here would copy a large document
         // for every IME deletion event, though only the characters next to the selection matter.
         let Some(segments) = self.plain_segments(cx) else { return vec![] };
-        let len = plain_len(&segments);
-        // The text the IME's following commit replaces (the selection, or the marked text while
-        // composing). The surrounding deletion never removes it: it deletes only the bytes/characters
-        // before and after it, preserving the selection direction and the composition.
-        let (raw_start, raw_end) = match &self.preedit {
-            Some(p) => (p.range.start.min(len), p.range.end.min(len)),
-            None => (self.caret.min(self.anchor).min(len), self.caret.max(self.anchor).min(len)),
-        };
-        let (before_start, start, end, after_end) = match unit {
-            SurroundingUnit::Bytes => {
-                // Inward rounding: a count ending inside a scalar leaves that scalar whole. The
-                // preceding side moves its start forward (ceil), the following side moves its end
-                // backward (floor). Do not reverse these: that would delete part of a character.
-                let start = plain_floor_boundary(&segments, raw_start);
-                let end = plain_ceil_boundary(&segments, raw_end);
-                let before_start = plain_ceil_boundary(&segments, start.saturating_sub(before));
-                let after_end = plain_floor_boundary(&segments, end.saturating_add(after));
-                (before_start, start, end, after_end)
-            }
-            SurroundingUnit::Chars => {
-                let start = plain_floor_boundary(&segments, raw_start);
-                let end = plain_ceil_boundary(&segments, raw_end);
-                let before_start = plain_chars_before(&segments, start, before);
-                let after_end = plain_chars_after(&segments, end, after);
-                (before_start, start, end, after_end)
+        let protected = match &self.preedit {
+            Some(p) => p.range.clone(),
+            None => {
+                let (start, end) = self.sel();
+                start..end
             }
         };
-        let mut ranges = Vec::with_capacity(2);
-        if before_start < start {
-            ranges.push((before_start, start));
-        }
-        if end < after_end {
-            ranges.push((end, after_end));
-        }
+        let ranges: Vec<_> =
+            surrounding_byte_ranges(&segments, protected, before, after, unit).into_iter().filter(|(start, end)| start < end).collect();
         if ranges.is_empty() {
             return vec![];
         }
@@ -497,8 +472,9 @@ impl Tool for TypeTool {
             self.caret = t.map_or(0, |t| edit::runs_len(&t.runs));
         }
     }
-    /// `{editing, start, end, caret, anchor, typing, composing, story?}` — the Character panel styles
-    /// `start..end`; `story` lists the frames of a threaded story whose whole text Select All selected.
+    /// `{editing, start, end, caret, anchor, typing, composing, markedRange?, story?}` — the Character panel styles
+    /// `start..end`; `markedRange` is the IME's marked text; `story` lists the frames of a threaded story whose whole
+    /// text Select All selected.
     fn options(&self) -> Value {
         match self.editing {
             Some(id) => {
@@ -514,6 +490,9 @@ impl Tool for TypeTool {
                     "composing": self.preedit.is_some(),
                     "prevTool": self.prev_tool,
                 });
+                if let Some(p) = &self.preedit {
+                    o["markedRange"] = json!({"start": p.range.start, "end": p.range.end});
+                }
                 // After Select All in threaded text, the frames whose whole text is selected too.
                 if !self.story.is_empty() {
                     o["story"] = json!(self.story.iter().map(|f| f.0).collect::<Vec<_>>());
@@ -590,6 +569,17 @@ impl Tool for TypeTool {
                 }
                 self.anchor = 0;
                 self.caret = usize::MAX / 4;
+            }
+            "unmark" => self.preedit = None,
+            "markedRange" if self.preedit.is_some() => {
+                let at = |key: &str| usize::try_from(v.get(key)?.as_u64()?).ok();
+                if let Some(p) = &mut self.preedit
+                    && let (Some(start), Some(end)) = (at("start"), at("end"))
+                {
+                    p.range = start..end;
+                    self.anchor = end;
+                    self.caret = end;
+                }
             }
             "select" if self.editing.is_some() => {
                 let g = |k: &str| v.get(k).and_then(Value::as_u64).map(|x| x as usize);
@@ -692,7 +682,7 @@ impl Tool for TypeTool {
         let line = |a, b| Some((page(a)?, page(b)?));
         let caret_line = |at| {
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
-            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false })
+            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false, at })
         };
         // Frame / baseline path of the edited object.
         let frame: Option<BezPath> = match &t.kind {
@@ -729,7 +719,7 @@ impl Tool for TypeTool {
             o.extend(primary);
             if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
                 if let Some((a, b)) = line(top, bottom) {
-                    o.push(Overlay::TextCaret { a, b, dashed: true });
+                    o.push(Overlay::TextCaret { a, b, dashed: true, at });
                 }
                 let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
                 let d = bottom - top;
@@ -738,7 +728,7 @@ impl Tool for TypeTool {
                     && let Some((a, b)) = line(top, toward)
                     && (b - a).hypot2() > 1e-12
                 {
-                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false });
+                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false, at });
                 }
             }
         } else {

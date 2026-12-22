@@ -1358,7 +1358,10 @@ impl LinkAction {
         match self {
             LinkAction::Embed => crate::panels::links::embed_images(app, vec![id]),
             LinkAction::EditOriginal => crate::menus::invoke(app, "links.editOriginal", json!({ "id": id })),
-            LinkAction::Unembed => crate::panels::links::unembed(app, id, name),
+            LinkAction::Unembed => {
+                let done = crate::panels::links::unembed(app, id, name);
+                crate::panels::links::say_failure(app, done);
+            }
         }
     }
 }
@@ -1433,9 +1436,13 @@ impl SeveralImages {
             (LinkAction::Unembed, [one]) => {
                 let info = app.session.execute("image.info", &json!({ "id": one })).unwrap_or_default();
                 let (name, _) = image_summary(&info);
-                crate::panels::links::unembed(app, *one, &name);
+                let done = crate::panels::links::unembed(app, *one, &name);
+                crate::panels::links::say_failure(app, done);
             }
-            (LinkAction::Unembed, ids) => crate::panels::links::unembed_several(app, ids.to_vec()),
+            (LinkAction::Unembed, ids) => {
+                let done = crate::panels::links::unembed_several(app, ids.to_vec());
+                crate::panels::links::say_failure(app, done);
+            }
         }
     }
 }

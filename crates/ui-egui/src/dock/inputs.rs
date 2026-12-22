@@ -112,7 +112,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                session.recent_colors.clone(),
+                borrowed(ctx, "recent-colors", &session.recent_colors),
                 session.selected_freeform_point(),
                 session.shown_stop(),
                 session.previews_stop(),
@@ -143,8 +143,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                ui.glyphs_panel.clone(),
-                ui.glyphs_font.clone(),
+                borrowed(ctx, "glyphs-panel-settings", &ui.glyphs_panel),
+                borrowed(ctx, "glyphs-panel-font", &ui.glyphs_font),
                 ui.glyphs_marked,
                 session.tool_wants_text(),
                 prefs.show_character_alternates,
@@ -191,7 +191,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 |previous: &Vec<_>, heads| previous.as_slice() == *heads,
                 |heads| heads.to_vec(),
             );
-            generation(ctx, id, (stroke_profiles(app), arrowheads, text_context(app, ctx)))
+            generation(ctx, id, (stroke_profiles(app, ctx), arrowheads, text_context(app, ctx)))
         }
         "layers" => generation(
             ctx,
@@ -235,8 +235,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     session.tool_wants_text(),
                     prefs.show_contour_gradient,
                     prefs.override_char_color,
+                    prefs.fade_region_outside_artboard,
+                    prefs.artboard_update_while_dragging,
+                    (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
-                (character(app, ctx), stroke_profiles(app), length_format(app)),
+                (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),
                 panels::properties::memo_quick_actions(app),
                 (session.global_edit_options.clone(), st.is_some_and(|st| st.global_edit.is_some()), session.trace_presets_revision()),
@@ -254,7 +257,11 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ),
         ),
         // Browser state itself is in BodyInputs. The recent strip and option link read session state.
-        "swatches" => generation(ctx, id, (session.recent_colors.clone(), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover)),
+        "swatches" => generation(
+            ctx,
+            id,
+            (borrowed(ctx, "recent-colors", &session.recent_colors), ui.swatches_view, ui.swatches_show_recent_colors, ui.paint_popover),
+        ),
         _ => 0,
     }
 }
@@ -380,9 +387,14 @@ pub(crate) fn transform(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 
     )
 }
 
-pub(crate) fn stroke_profiles(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+/// Keep the same exact profile and order readings for all their displays in this viewport.
+pub(crate) fn stroke_profiles(app: &VectorcraftApp, ctx: &Context) -> (bool, u64, u64) {
     let prefs = &app.session.prefs;
-    (prefs.new_art_basic, prefs.width_profiles.clone(), prefs.width_profile_order.clone())
+    (
+        prefs.new_art_basic,
+        borrowed(ctx, "stroke-width-profiles", &prefs.width_profiles),
+        borrowed(ctx, "stroke-width-profile-order", &prefs.width_profile_order),
+    )
 }
 
 /// Paint, selection and units can change independently of the document revision. Keeping these
