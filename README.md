@@ -241,7 +241,17 @@ VectorCraft is under active development. [**ROADMAP.md**](ROADMAP.md) has the st
 and what's next; [`docs/target-app-parity.md`](docs/target-app-parity.md) the full parity assessment and
 [`docs/gaps.md`](docs/gaps.md) the ranked list of what's missing.
 
-**Where we are (2026-11-30): alpha.** About 96% of core menu items, tools, effects and formats exist
+**Current main status (2026-12-22 UTC):** recent merged work includes the standalone
+Quick Actions panel, Expand in the canvas context menu, timed Hold shortcuts,
+smart connectors, SVG Source editing for selected attributes, and Retype font
+ranking for readable raster lettering. Of nine tracked feature requests, seven
+are closed and two have partial implementations. See the
+[current feature review](docs/target-app-parity.md#current-status-review-2026-12-22)
+and [open pull requests](docs/roadmap.md#open-work-snapshot-2026-12-22-utc).
+These describe the source on main and work in review; check the release notes
+for the features in a distributed build.
+
+**Last scored assessment (2026-11-30): alpha.** About 96% of core menu items, tools, effects and formats exist
 (99.9% of menu items do something), feature depth is ~79%, and we estimate ~65% ready for real work for a mainstream illustrator (~67% across all tracked features): everyday
 vector illustration is close to usable: drawing and path tools,
 Pathfinder and Shape Builder, paint, gradients, appearance and transparency, type with styles, threading and Hebrew/Arabic bidirectional layout, and
@@ -267,7 +277,7 @@ All 57 approximated Photoshop-style raster filters are available. The Effect Gal
 - an interaction-fidelity pass covering every tool's modifiers and small behaviours;
 - the rest of 3D and Materials (Adobe Substance materials, adding or deleting materials, shadows from lights after the first, ray-traced rendering, Turntable; the base material's Roughness and Metallic are built; see [docs/three-d.md](docs/three-d.md));
 - CJK composition for vertical type (vertical type itself has initial support, with a Japanese interface);
-- scripting, and the rest of Variables (image and graph kinds, dataset import);
+- remaining scripting compatibility and advanced workflow coverage; text, visibility, image and graph variables, CSV/TSV data set import and Actions Batch data set sources already exist. Direct workbook import and dedicated print-merge layout remain open ([#6029](https://github.com/storytold/vectorcraft/issues/6029));
 - generative AI features.
 
 **Where we're going:** next is the interaction-fidelity pass, `.ai` files from real users and start-up stability,
