@@ -461,24 +461,21 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
         });
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
             egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
-                if cache.error.is_none() {
-                    let stale: Vec<_> =
-                        palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
-                    for key in stale {
-                        let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
-                        if remove.gained_focus() {
-                            remove.scroll_to_me(None);
-                        }
-                        if remove.clicked() {
-                            palette.remove(&key);
-                            changed = true;
-                        }
+                let (replacements, stale) = palette_rows(palette, colors, cache.error.is_none());
+                for key in stale {
+                    let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
+                    if remove.gained_focus() {
+                        remove.scroll_to_me(None);
+                    }
+                    if remove.clicked() {
+                        palette.remove(&key);
+                        changed = true;
                     }
                 }
                 for (key, original) in colors {
                     ui.horizontal(|ui| {
                         ui.label(format!("#{key}"));
-                        let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(key).then_some(*rgb)).unwrap_or(*original);
+                        let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
                             let label = ui.label(format!("{} #{key}", tr(name)));
@@ -504,6 +501,28 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
     });
     changed
 }
+
+/// Index a displayed palette against its sorted uppercase source colors. Keep the first matching
+/// replacement in stored key order, and list unused keys with their original spelling only when
+/// all source colors have been collected successfully.
+fn palette_rows(
+    palette: &std::collections::BTreeMap<String, [u8; 3]>,
+    colors: &[(String, [u8; 3])],
+    sources_complete: bool,
+) -> (std::collections::HashMap<String, [u8; 3]>, Vec<String>) {
+    let mut replacements = std::collections::HashMap::with_capacity(palette.len());
+    let mut stale = Vec::new();
+    for (key, color) in palette {
+        let normalized = key.to_ascii_uppercase();
+        if sources_complete && colors.binary_search_by(|(source, _)| source.cmp(&normalized)).is_err() {
+            stale.push(key.clone());
+        } else {
+            replacements.entry(normalized).or_insert(*color);
+        }
+    }
+    (replacements, stale)
+}
+
 fn metric_label(metric: Metric) -> &'static str {
     match metric {
         Metric::Advance => "Advance",
@@ -2933,6 +2952,24 @@ mod tests {
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(doc, None);
         VectorcraftApp::new(session, Default::default())
+    }
+
+    #[test]
+    fn palette_rows_keep_the_first_case_insensitive_replacement_and_order_unused_keys() {
+        let palette = std::collections::BTreeMap::from([
+            ("123456".into(), [1, 2, 3]),
+            ("ABCDEF".into(), [4, 5, 6]),
+            ("abcdef".into(), [7, 8, 9]),
+            ("ffffff".into(), [10, 11, 12]),
+        ]);
+        let colors = [("ABCDEF".into(), [171, 205, 239])];
+        let (replacements, stale) = palette_rows(&palette, &colors, true);
+        assert_eq!(replacements.get("ABCDEF"), Some(&[4, 5, 6]));
+        assert_eq!(replacements.len(), 1);
+        assert_eq!(stale, ["123456", "ffffff"]);
+        let (replacements, stale) = palette_rows(&palette, &colors, false);
+        assert!(stale.is_empty(), "incomplete collection does not mark a replacement unused");
+        assert_eq!(replacements.get("ABCDEF"), Some(&[4, 5, 6]));
     }
 
     #[test]
