@@ -306,6 +306,7 @@ impl crate::Renderer {
 }
 
 fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     // Art flush with an edge from outside can overlap it by a rounding error (#1295).
     let rect = rect.inflate(-1e-6, -1e-6);
     fn is_placement(n: &Node, parent: vectorcraft_doc::NodeId) -> bool {
@@ -660,6 +661,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
 /// except in a group or layer with effects of its own that keep all its members (`without_undrawn`
 /// lists them). Symbol instances are measured by their art in `symbols`.
 pub fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = vectorcraft_doc::placed_document::BrushOwners::name();
     drawn_bounds_with(symbols, n, None, None)
 }
 

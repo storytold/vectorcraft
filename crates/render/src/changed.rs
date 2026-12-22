@@ -76,7 +76,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
                 add_placed(symbols, c, files, area);
             }
         }
-        _ if shows(n, files) => *area = craft_geom::union_opt(*area, crate::brush_fx::cull_bounds(symbols, n)),
+        _ if shows(n, files) => *area = craft_geom::union_opt(*area, crate::painted_bounds_with(symbols, n)),
         _ => {}
     }
 }

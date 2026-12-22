@@ -171,12 +171,15 @@ impl PlacedDocument {
         PlacedDocument { key: format!("{}{}", prefix(&outer.key), self.key), ..self.clone() }
     }
 
-    /// The effective read and brush scope used by live expansion.
+    /// The effective read used by live expansion, and whether the brushed strokes of its art name
+    /// this placement ([`crate::StrokeLayer::brush_placement`]): in a document prepared with
+    /// [`Document::scope_placed_brushes`], and while [`BrushOwners`] is alive on this thread.
     pub fn art_read(&self, doc: Option<&Document>) -> (Option<Arc<ReadDocument>>, bool) {
-        match doc.and_then(|d| d.placed_reads.get(&self.key)) {
+        let (read, scoped_brushes) = match doc.and_then(|d| d.placed_reads.get(&self.key)) {
             Some((read, scoped_brushes)) => (read.clone(), scoped_brushes),
             None => (read_cached(self), false),
-        }
+        };
+        (read, scoped_brushes || BRUSH_OWNERS.with(Cell::get))
     }
 
     /// Mounted art rebased to the file's frame in f64, its placement transform and source origin.
@@ -693,9 +696,9 @@ impl Document {
     }
 }
 
-fn prepared_read(p: &PlacedDocument, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
+fn prepared_read(key: &str, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {
     PREPARED.with_borrow(|reads| {
-        prepared_entry(&reads.as_ref()?.verified, &p.key, MAX_DEPTH).filter(|e| bytes.is_none_or(|b| Arc::ptr_eq(b, &e.bytes))).cloned()
+        prepared_entry(&reads.as_ref()?.verified, key, MAX_DEPTH).filter(|e| bytes.is_none_or(|b| Arc::ptr_eq(b, &e.bytes))).cloned()
     })
 }
 
@@ -935,7 +938,7 @@ pub fn read(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument
     if PREVIEWS_ONLY.with(std::cell::Cell::get) {
         return None;
     }
-    if let Some(e) = prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
+    if let Some(e) = prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes))) {
         return Some(e);
     }
     let loader = LOADER.get()?;
@@ -1022,18 +1025,52 @@ pub fn crossed() -> bool {
     CROSSED.with(Cell::get)
 }
 
+thread_local! {
+    /// Whether [`PlacedDocument::art`] names the file of each brushed stroke on this thread
+    /// ([`BrushOwners`]).
+    static BRUSH_OWNERS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, the brushed strokes in the art that [`PlacedDocument::art`] gives on this thread,
+/// and in the symbols and patterns added for it ([`FileArt::resources`]), name the placement whose
+/// file holds their brush ([`crate::StrokeLayer::brush_placement`]), and
+/// [`Document::placed_brush_owner`] gives that file; once dropped, the setting before it applies
+/// again. A renderer holds one while it draws or measures, so that the art effects and live objects
+/// make of a placed document is drawn with the brushes of its file.
+/// A document that a renderer draws after [`Document::with_placed_art`] is prepared with a guard
+/// alive as well, so that the strokes in its mounted symbols and patterns name their file.
+#[must_use]
+pub struct BrushOwners(bool);
+
+impl BrushOwners {
+    pub fn name() -> Self {
+        Self(BRUSH_OWNERS.with(|b| b.replace(true)))
+    }
+}
+
+impl Drop for BrushOwners {
+    fn drop(&mut self) {
+        BRUSH_OWNERS.with(|b| b.set(self.0));
+    }
+}
+
 /// `p`'s file as read already (else its preview's), without reading it.
 pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+    read_cached_key(&p.key)
+}
+
+/// [`read_cached`] for the placed document of `key`.
+fn read_cached_key(key: &str) -> Option<Arc<ReadDocument>> {
     // Vector output can only expand art whose resources its collection pass mounted.
     if let Some(read) = PREPARED.with_borrow(|reads| {
         let collected = reads.as_ref()?.collected.as_ref()?;
-        Some(collected.get(&p.key).cloned().flatten())
+        Some(collected.get(key).cloned().flatten())
     }) {
         return read;
     }
-    prepared_read(p, None).or_else(|| {
+    prepared_read(key, None).or_else(|| {
         let mut c = cache();
-        c.get(&p.key, false, None).or_else(|| c.get(&p.key, true, None))
+        c.get(key, false, None).or_else(|| c.get(key, true, None))
     })
 }
 
@@ -1041,7 +1078,7 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
 /// A preview has different bytes and is deliberately excluded. Callers must sample the preview
 /// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
 pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
-    prepared_read(p, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes)))
+    prepared_read(&p.key, Some(bytes)).or_else(|| cache().get(&p.key, false, Some(bytes)))
 }
 
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
@@ -1075,6 +1112,14 @@ pub fn rename(n: &mut Node, prefix: &str) {
 /// Qualify a mounted brush's resource references and assign its file as their brush owner.
 pub fn rename_with_brushes(n: &mut Node, key: &str) {
     rename_resources(n, &prefix(key), Some(key));
+}
+
+/// Whether `n` refers to an image, a symbol, a pattern, a placed file or another resource that
+/// [`rename`] names.
+pub fn uses_resources(n: &Node) -> bool {
+    let mut renamed = n.clone();
+    rename(&mut renamed, RESOURCE_PREFIX);
+    renamed != *n
 }
 
 fn rename_resources(n: &mut Node, prefix: &str, brush_owner: Option<&str>) {
@@ -1346,10 +1391,24 @@ impl Document {
         scoped.into_iter().flat_map(|files| files.iter()).filter_map(|(key, read)| Some((key.as_str(), read.as_ref()?.doc.as_ref())))
     }
 
-    /// The source document of a mounted brush.
-    pub fn placed_brush_owner(&self, key: &str) -> Option<&Document> {
-        self.placed_reads.brush_dependencies?;
-        Some(&self.placed_reads.files.get(key)?.as_ref()?.doc)
+    /// The document that holds the brushes of the art placed under `key`: that of the file mounted
+    /// here, or, when none was mounted under `key`, that of the file as read already.
+    pub fn placed_brush_owner(&self, key: &str) -> Option<Arc<Document>> {
+        let read = match self.placed_reads.files.get(key) {
+            Some(read) => read.clone(),
+            None => read_cached_key(key),
+        };
+        Some(read?.doc.clone())
+    }
+
+    /// Whether this document holds the resources of the file placed under `key` under the names its
+    /// art asks for ([`RESOURCE_PREFIX`]).
+    pub fn holds_placed_resources(&self, key: &str) -> bool {
+        let prefix = prefix(key);
+        self.prepared_placement(key)
+            || self.symbols.iter().any(|s| s.name.starts_with(&prefix))
+            || self.patterns.iter().any(|p| p.name.starts_with(&prefix))
+            || self.images.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
     }
 
     /// Link the colors of `art`, the art of a brush of the file placed under `key`, as the other art
@@ -1422,9 +1481,10 @@ pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLink
 }
 
 /// The resources of `src` (a read file's) added to `d` under `prefix`: symbols, patterns, images;
-/// swatches by name, when `d` has none of that name.
+/// swatches by name, when `d` has none of that name. The brushed strokes in the symbols and patterns
+/// name `key` where those of the placed art do ([`PlacedDocument::art_read`]).
 fn add_resources(d: &mut Document, src: &Document, key: &str, prefix: &str) {
-    let brush_owner = d.placed_reads.brush_dependencies.is_some().then_some(key);
+    let brush_owner = (d.placed_reads.brush_dependencies.is_some() || BRUSH_OWNERS.with(Cell::get)).then_some(key);
     for s in &src.symbols {
         let name = format!("{prefix}{}", s.name);
         if !d.symbols.iter().any(|x| x.name == name) {
@@ -1704,6 +1764,43 @@ mod tests {
 
         let (art, _, _) = p.mounted_art(&host).unwrap();
         assert_eq!(owner(&art).as_deref(), Some(p.key.as_str()));
+    }
+
+    #[test]
+    fn placed_art_names_its_brushes_owner_while_the_guard_is_alive() {
+        let mut host = Document::new(40.0, 20.0);
+        let frame = host.artboards[0].rect;
+        let p = placed("named-brush-owner");
+        assert!(host.placed_brush_owner(&p.key).is_none(), "the file is not read yet");
+        let mut look = crate::Appearance::basic(Paint::None, Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Scatter".into());
+        let art = Node::path(NodeId(1), craft_geom::shapes::line((0.0, 10.0).into(), (40.0, 10.0).into()), look);
+        let mut file = Document::new(40.0, 20.0);
+        file.symbols.push(Symbol { name: "Badge".into(), art: Arc::new(art.clone()), dynamic: false });
+        let blob = ImageBlob::new("application/json", b"named-brush-owner".to_vec());
+        prime(&p, blob.bytes.clone(), (file, art, frame));
+        host.images.insert(p.key.clone(), blob);
+        let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
+        host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
+        let owner = || p.art_in(&n, Some(&host))[0].appearance.stroke().unwrap().brush_placement.clone();
+        let mounted_owner = || {
+            let mounted = host.with_placed_art();
+            let badge = mounted.symbols.iter().find(|s| s.name == "placed:named-brush-owner/Badge").unwrap();
+            badge.art.appearance.stroke().unwrap().brush_placement.clone()
+        };
+
+        assert_eq!(owner(), None);
+        assert_eq!(mounted_owner(), None);
+        {
+            let _outer = BrushOwners::name();
+            drop(BrushOwners::name());
+            assert_eq!(owner().as_deref(), Some(p.key.as_str()));
+            assert_eq!(mounted_owner().as_deref(), Some(p.key.as_str()));
+        }
+        assert_eq!(owner(), None, "once the guard is dropped");
+        assert_eq!(mounted_owner(), None, "once the guard is dropped");
+        let read = read_cached(&p).unwrap();
+        assert!(host.placed_brush_owner(&p.key).is_some_and(|d| Arc::ptr_eq(&d, &read.doc)));
     }
 
     #[test]

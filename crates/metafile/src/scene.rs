@@ -141,7 +141,7 @@ pub(crate) struct Scene<'a> {
     warnings: Vec<String>,
     /// Decoded images by key (`None`: can't be decoded, left out).
     images: HashMap<String, Option<Arc<Image>>>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols, brush art and pattern tiles being written inside one another.
@@ -169,7 +169,7 @@ impl<'a> Scene<'a> {
             ops: vec![],
             warnings: vec![],
             images: HashMap::new(),
-            brushes: None,
+            brushes: Default::default(),
             opacity: 1.0,
             nest: 0,
             tiles_left: MAX_TILES,
@@ -605,9 +605,8 @@ impl<'a> Scene<'a> {
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let b = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))?;
-        Some(vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
     /// A placed image, decoded once per image.

@@ -152,7 +152,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
         let one = super::save::artboard_doc(doc, b);
         let (full, placed) = crate::cmd::place::document::full_documents(&one);
         let _reads = full.use_prepared_placed_reads();
-        let mut d = full.into_owned();
+        // Expanding makes art of the reshaped placed files, drawn with their own brushes and resources.
+        let mut d = vectorcraft_brush::with_placed_brushes(&full).with_placed_art().into_owned();
         let (raster, fallback) = vectorcraft_render::effects::stroke::with_lobe_fallback(|| expand_appearances(&mut d));
         if raster.left > 0 {
             note(&mut enc.warnings, super::super::effectcmd::RASTER_EFFECTS_LEFT);

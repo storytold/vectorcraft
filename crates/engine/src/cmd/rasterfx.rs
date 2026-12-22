@@ -1306,6 +1306,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let doc = scoped.as_ref();
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);

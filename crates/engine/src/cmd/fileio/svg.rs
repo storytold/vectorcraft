@@ -643,7 +643,7 @@ fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOption
     use std::sync::Arc;
 
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
-    let mut artwork = over.with_placed_art().into_owned();
+    let mut artwork = vectorcraft_brush::with_placed_brushes(&over).with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
     let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
     artwork.layers = written.nodes.into_iter().map(Arc::new).collect();

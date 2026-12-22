@@ -51,6 +51,10 @@ fn definitions(doc: &Document) -> impl Iterator<Item = (&str, &Arc<Node>)> {
     doc.patterns.iter().flat_map(|p| p.art.iter().map(|a| (p.name.as_str(), a))).chain(doc.symbols.iter().map(|s| (s.name.as_str(), &s.art)))
 }
 
+/// The document of a placed file as read, and the brushes looked up in it by name (`None`: it has
+/// none of that name), each with whether its art uses the file's images, patterns or symbols.
+type FileBrushes = (Weak<Document>, HashMap<String, Option<(Arc<Brush>, bool)>>);
+
 /// Parsed brush library and generated brush art.
 pub(crate) struct BrushCache {
     /// The document value the library was parsed from (`None` = defaults).
@@ -63,6 +67,9 @@ pub(crate) struct BrushCache {
     checked: (u64, usize),
     lib: HashMap<String, Arc<Brush>>,
     mounted: HashMap<String, HashMap<String, Arc<Brush>>>,
+    /// The brushes drawn from placed files that the document does not mount, by placement, each
+    /// with the file's document as read ([`Self::file_brush`]).
+    files: HashMap<String, FileBrushes>,
     /// Whether brush art or an opacity mask there has a visible plug-in effect.
     plugins: bool,
     /// Whether brush art or an opacity mask there holds a placed document, whose art can have
@@ -87,6 +94,7 @@ impl Default for BrushCache {
             checked: (0, 0),
             lib: HashMap::new(),
             mounted: HashMap::new(),
+            files: HashMap::new(),
             plugins: false,
             placed: false,
             definitions: Vec::new(),
@@ -138,13 +146,36 @@ impl BrushCache {
         self.placed = brushes().any(|b| b.art().into_iter().any(crate::holds_placed_document));
     }
 
-    fn stroke(&self, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
-        let name = stroke.brush.as_deref()?;
-        let library = match &stroke.brush_placement {
-            Some(key) => self.mounted.get(key.as_ref())?,
-            None => &self.lib,
-        };
-        library.get(name).cloned()
+    /// The brush `stroke` draws with in `doc`, whose library was validated last ([`Self::library`]),
+    /// and the stroke to draw ([`vectorcraft_brush::resolve_stroke`]).
+    fn stroke<'a>(&mut self, doc: &Document, stroke: &'a StrokeLayer) -> Option<(Arc<Brush>, std::borrow::Cow<'a, StrokeLayer>)> {
+        vectorcraft_brush::resolve_stroke(doc, stroke, |key, name| {
+            let library = match key {
+                Some(key) => match self.mounted.get(key.as_ref()) {
+                    Some(library) => library,
+                    None => return self.file_brush(doc, key, name),
+                },
+                None => &self.lib,
+            };
+            library.get(name).cloned().map(|brush| (brush, false))
+        })
+    }
+
+    /// Brush `name` of the file placed under `key` and not mounted in `doc`, and whether its art uses
+    /// the file's images, patterns or symbols, kept while the read of the file stays the same.
+    fn file_brush(&mut self, doc: &Document, key: &str, name: &str) -> Option<(Arc<Brush>, bool)> {
+        let file = doc.placed_brush_owner(key)?;
+        if self.files.get(key).is_none_or(|(kept, _)| !std::ptr::eq(kept.as_ptr(), Arc::as_ptr(&file))) {
+            self.files.retain(|_, (kept, _)| kept.strong_count() > 0);
+            self.files.insert(key.to_owned(), (Arc::downgrade(&file), HashMap::new()));
+        }
+        let (_, brushes) = self.files.get_mut(key)?;
+        if let Some(brush) = brushes.get(name) {
+            return brush.clone();
+        }
+        let brush = vectorcraft_brush::placed_brush_with_resources(doc, key, name);
+        brushes.insert(name.to_owned(), brush.clone());
+        brush
     }
 
     /// [`Self::key`] for the brush library `doc` holds (checked once a frame, `stamp`).
@@ -250,7 +281,9 @@ fn path_key(bp: &BezPath) -> u64 {
 
 impl Renderer {
     /// Paint stroke `st` of `n` (outline `bp`) with its brush. Returns false when the brush is
-    /// unknown (the caller then draws a plain stroke).
+    /// unknown (the caller then draws a plain stroke). The brush of a placed file whose art uses
+    /// images, patterns or symbols that the document does not hold gives way to the document's own
+    /// brush of that name.
     pub(crate) fn draw_brush(
         &mut self,
         ctx: &mut RenderContext,
@@ -264,7 +297,8 @@ impl Renderer {
             return false;
         }
         self.brushes.library(f.doc, self.stamp);
-        let Some(brush) = self.brushes.stroke(st) else { return false };
+        let Some((brush, st)) = self.brushes.stroke(f.doc, st) else { return false };
+        let st = st.as_ref();
         // Coverage drawing can normalize an owned copy of a stroke. Identify its original item
         // so two brushed rows of the same node still have independent cached pieces.
         let idx = n.appearance.items.iter().position(|i| std::ptr::eq(i, source)).unwrap_or(usize::MAX);
@@ -397,11 +431,11 @@ mod tests {
         st.brush_placement = Some(Arc::from(p.key.as_str()));
         let mut cache = BrushCache::default();
         let ordinary = cache.library_key(&doc, 1);
-        assert!(cache.stroke(&st).is_none());
+        assert!(cache.stroke(&doc, &st).is_none());
         vectorcraft_brush::scope_placed_brushes(&mut doc);
         let empty = cache.library_key(&doc, 2);
         assert_ne!(ordinary, empty);
-        assert!(cache.stroke(&st).is_none());
+        assert!(cache.stroke(&doc, &st).is_none());
 
         let blob = ImageBlob::new("application/json", b"brush-cache".to_vec());
         prime(&p, blob.bytes.clone(), (Document::new(20.0, 20.0), Node::group(NodeId(0), vec![]), frame));
@@ -409,12 +443,12 @@ mod tests {
         doc.mount_placed_resources([p.clone()]);
         let mounted = cache.library_key(&doc, 3);
         assert_ne!(empty, mounted);
-        let brush = cache.stroke(&st).unwrap();
+        let (brush, _) = cache.stroke(&doc, &st).unwrap();
         assert_eq!(mounted, cache.library_key(&doc.clone(), 4));
-        assert!(Arc::ptr_eq(&brush, &cache.stroke(&st).unwrap()));
+        assert!(Arc::ptr_eq(&brush, &cache.stroke(&doc, &st).unwrap().0));
         doc.mount_placed_resources([p.clone()]);
         assert_eq!(mounted, cache.library_key(&doc, 5), "mounting the same read retains the library");
-        assert!(Arc::ptr_eq(&brush, &cache.stroke(&st).unwrap()));
+        assert!(Arc::ptr_eq(&brush, &cache.stroke(&doc, &st).unwrap().0));
 
         let blob = ImageBlob::new("application/json", b"brush-cache-updated".to_vec());
         let mut updated = Document::new(20.0, 20.0);
@@ -423,10 +457,10 @@ mod tests {
         doc.images.insert(p.key.clone(), blob);
         doc.mount_placed_resources([p]);
         assert_ne!(mounted, cache.library_key(&doc, 6), "a replacement read drops stale brushes");
-        assert!(cache.stroke(&st).is_none());
+        assert!(cache.stroke(&doc, &st).is_none());
         doc.drop_placed_resources();
         assert_eq!(ordinary, cache.library_key(&doc, 7));
-        assert!(cache.stroke(&st).is_none());
+        assert!(cache.stroke(&doc, &st).is_none());
     }
 
     #[test]

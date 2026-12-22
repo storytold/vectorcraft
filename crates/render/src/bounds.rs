@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use vectorcraft_doc::placed_document::BrushOwners;
+
 use super::{BezPath, Document, FillRule, Node, NodeKind, Rect, SymbolBoxes, brush_fx, fx};
 
 /// Bounds of everything `n` paints, as the renderer culls it: its members, strokes, brush art and
@@ -12,6 +14,7 @@ pub fn painted_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 /// [`painted_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]).
 pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     brush_fx::cull_bounds(symbols, n)
 }
 
@@ -25,6 +28,7 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// it. Symbol instances are measured by their art in `symbols`; branching external art uses
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     effect_bounds_with(symbols, n, None, None)
 }
 
@@ -41,6 +45,7 @@ impl crate::Renderer {
         if crate::effects::plugin_revision() != self.plugin_revision {
             self.check_plugins(symbols.document());
         }
+        let _brushes = BrushOwners::name();
         effect_bounds_with(symbols, n, Some(n), Some(self))
     }
 }
@@ -320,6 +325,7 @@ pub fn drawn_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 /// [`drawn_bounds`] with symbol instances measured by their art in `symbols` (made with
 /// [`Document::symbol_boxes`]).
 pub fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let _brushes = BrushOwners::name();
     fx::painted_reach(symbols, n)
 }
 

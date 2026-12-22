@@ -124,7 +124,7 @@ pub fn export_regions(doc: &Document, regions: &[Rect], kind: Kind) -> Result<Ve
         |doc| {
             // The scene writes layers that do not print and leaves hidden layers and objects out.
             let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-            vectorcraft_effects::bake_document_placing_symbols(doc, kind == Kind::Emf, layers)
+            vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), kind == Kind::Emf, layers)
         },
         write_region,
     )
@@ -228,7 +228,7 @@ pub fn painted_layers(doc: &Document, region: Rect) -> Result<PaintedLayers, Str
 fn painted_layers_inner(doc: &Document, region: Rect) -> Result<PaintedLayers, String> {
     check_regions(&[region])?;
     let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, false, layers);
+    let baked = vectorcraft_effects::bake_document_placing_symbols(&vectorcraft_brush::with_placed_brushes(doc), false, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let (by_layer, mut warnings) = scene::Scene::new(doc, region.abs(), false).run_by_layer();
     let mut out = PaintedLayers::default();

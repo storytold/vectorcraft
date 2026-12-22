@@ -914,6 +914,93 @@ fn a_placed_documents_spot_color_stays_a_spot_color_in_a_cmx_file() {
     assert!(fills.iter().any(|c| matches!(c, craft_cdr::model::Color::Spot { name, .. } if name == "Gold")), "{fills:?}");
 }
 
+/// The round calligraphic brush `Nib`, `size` points across.
+fn nib(size: f64) -> vectorcraft_brush::Brush {
+    let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+    vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) }
+}
+
+/// A document whose 48 pt brush `Nib` draws nothing of its own, with a placed file moved by a
+/// Transform effect: its 80 pt line is drawn with the 8 pt brush of the same name in the file.
+fn reshaped_nib(dir: &Folder) -> Session {
+    let src = dir.file("nib.vectorcraft");
+    let mut d = Document::new(100.0, 60.0);
+    vectorcraft_brush::store(&mut d, &[nib(8.0)]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let line = Node::path(d.alloc_id(), shapes::line((10.0, 30.0).into(), (90.0, 30.0).into()), look);
+    d.insert(Some(d.layers[0].id), 0, line).unwrap();
+    write(&src, &vectorcraft_format::save_file(&d));
+    let mut s = session();
+    let id = place(&mut s, &src);
+    vectorcraft_brush::store(std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc), &[nib(48.0)]);
+    s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+    s
+}
+
+/// The box around the dark pixels of `region` of `doc`, drawn 400 pixels wide on white, in the
+/// document's space.
+fn ink(doc: &Document, region: Rect) -> Rect {
+    let scale = 400.0 / region.width();
+    let img = vectorcraft_render::Renderer::new().render_region(doc, region, scale, true);
+    let mut ink: Option<Rect> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            if img.pixel(x, y)[0] < 128 {
+                let px = Rect::new(f64::from(x), f64::from(y), f64::from(x) + 1.0, f64::from(y) + 1.0);
+                ink = Some(ink.map_or(px, |r| r.union(px)));
+            }
+        }
+    }
+    let ink = ink.expect("the line is drawn");
+    let at = |x: f64, y: f64| (region.x0 + x / scale, region.y0 + y / scale);
+    Rect::from_points(at(ink.x0, ink.y0), at(ink.x1, ink.y1))
+}
+
+/// Every vector format draws a reshaped placed file's stroke with the brush of that file: 88 points
+/// long and 8 high. The document's brush of the same name is 48 high, a stroke without a brush 1.
+/// With a shadow elsewhere in the document, the writer is given art whose effects are applied.
+#[test]
+fn vector_exports_draw_a_reshaped_placed_file_with_its_own_brushes() {
+    let dir = Folder::new("placed-nib-exports");
+    for (format, options, shadow) in [
+        ("eps", json!({}), false),
+        ("svg", json!({}), false),
+        ("emf", json!({}), false),
+        ("emf", json!({}), true),
+        ("wmf", json!({}), false),
+        ("cmx", json!({}), false),
+        ("dxf", json!({}), false),
+        ("ai", json!({"aiVersion": "7"}), false),
+    ] {
+        let case = format!("{format}, a shadow in the document: {shadow}");
+        let mut s = reshaped_nib(&dir);
+        if shadow {
+            // Off the artboard, which the file covers.
+            let r = s.execute("shape.rectangle", &json!({"x": -300, "y": 20, "width": 20, "height": 20})).unwrap();
+            let params = json!({"x": 5, "y": 5, "blur": 0});
+            s.execute("effect.apply", &json!({"ids": [r["id"]], "item": null, "effect": "stylize.dropShadow", "params": params})).unwrap();
+        }
+        let mut params = options;
+        params["format"] = json!(format);
+        let out = s.execute("document.export", &params).unwrap();
+        let back = if format == "eps" {
+            // What the page prints, not the document that the file carries.
+            vectorcraft_eps::import_with(&decode(&out), false).unwrap().document
+        } else {
+            let data = out["text"].as_str().map_or_else(|| decode(&out), |text| text.as_bytes().to_vec());
+            let mut opened = Session::new();
+            let file = json!({"name": format!("art.{format}"), "dataBase64": vectorcraft_format::base64_encode(&data)});
+            opened.execute("document.open", &file).unwrap();
+            Document::clone(&opened.doc().unwrap().doc)
+        };
+        let art = back.art_bounds().unwrap();
+        let ink = ink(&back, art.inflate(art.width() * 0.05, art.width() * 0.05));
+        let share = ink.height() / ink.width();
+        assert!((share - 8.0 / 88.0).abs() < 0.03, "{case}: {ink:?}");
+    }
+}
+
 #[test]
 fn the_preview_is_saved_so_the_document_shows_it_without_its_file() {
     let dir = Folder::new("placed-saved");
