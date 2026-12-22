@@ -242,9 +242,10 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
 /// other than Trap ([`crate::group::cuts_members`]), with its members replaced by the shapes the
 /// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay. A
 /// symbol instance takes no part in the operation, as it adds nothing to a region
-/// ([`Node::clip_shapes`]), and neither does the painted frame of type, which clips by its glyphs.
-/// `None` for any other object and when the operation passes its budget, as its members are then
-/// drawn, and clipped by, as they are.
+/// ([`Node::clip_shapes`]), and type takes part as what it clips by: its glyphs ([`glyph_runs`]), or
+/// the shapes its own geometry effects make of its outlines, without its painted frame or the area
+/// that the character strokes of stretched type paint. `None` for any other object and when the
+/// operation passes its budget, as its members are then drawn, and clipped by, as they are.
 fn members_cut(n: &Node) -> Option<Node> {
     if !crate::group::cuts_members(n) {
         return None;
@@ -257,9 +258,8 @@ fn members_cut(n: &Node) -> Option<Node> {
     {
         ch.remove(0);
     }
-    clear_type_path_paint(&mut m);
-    let hook = |c: &Node| crate::outline_object(None, c);
-    let shapes = crate::pathfinder_children(None, &m, Some(&hook))?;
+    clear_paint_beside_glyphs(&mut m);
+    let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;
     if shapes.len() == members.len() && shapes.iter().zip(members.iter()).all(|(a, b)| std::sync::Arc::ptr_eq(a, b)) {
@@ -273,19 +273,50 @@ fn members_cut(n: &Node) -> Option<Node> {
     Some(m)
 }
 
-/// Clear painted type frames, keeping members without them shared.
-fn clear_type_path_paint(n: &mut Node) {
-    fn has_type_path_paint(n: &Node) -> bool {
-        matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some())
-            || n.children().is_some_and(|ch| ch.iter().any(|c| has_type_path_paint(c)))
+/// Type `n` as the shapes of the region it clips to ([`outline_clip_glyphs`]), one path per run in
+/// the run's paint: without its underline and strikethrough bars and the art of its color glyphs,
+/// and projected onto its plane when it has one. `None` for any other object.
+fn glyph_runs(n: &Node) -> Option<Node> {
+    let mut n = n.clone();
+    let NodeKind::Text(t) = &mut n.kind else { return None };
+    for r in &mut t.runs {
+        (r.style.underline, r.style.strikethrough) = (false, false);
+    }
+    let mut runs = crate::reshape::outline_text_with_frame(&n, false)?;
+    // A color glyph is a group or an image among the paths of the runs.
+    if let Some(ch) = runs.children_mut() {
+        ch.retain(|c| matches!(c.kind, NodeKind::Path { .. }));
+    }
+    if let Some(h) = n.projection() {
+        crate::reshape::project_leaves(&mut runs, &h, None);
+    }
+    Some(runs)
+}
+
+/// Clear the paint of type in `n`, at every depth, that its outlines would hold as shapes beside its
+/// glyphs: that of its frame, and the character strokes of type whose transform is not a similarity,
+/// which become filled paths ([`crate::reshape::paint_type_piece`]). Members without such paint stay
+/// shared.
+fn clear_paint_beside_glyphs(n: &mut Node) {
+    fn strokes_become_paths(t: &vectorcraft_doc::TextObject) -> bool {
+        !crate::reshape::is_similarity(t.xf) && t.runs.iter().any(|r| !r.style.stroke.is_none())
+    }
+    fn has_paint_beside_glyphs(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.is_some() || strokes_become_paths(t))
+            || n.children().is_some_and(|ch| ch.iter().any(|c| has_paint_beside_glyphs(c)))
     }
 
     if let NodeKind::Text(t) = &mut n.kind {
         t.type_path_paint = None;
+        if strokes_become_paths(t) {
+            for r in &mut t.runs {
+                r.style.stroke = Paint::None;
+            }
+        }
     }
     if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut().filter(|c| has_type_path_paint(c)) {
-            clear_type_path_paint(std::sync::Arc::make_mut(c));
+        for c in ch.iter_mut().filter(|c| has_paint_beside_glyphs(c)) {
+            clear_paint_beside_glyphs(std::sync::Arc::make_mut(c));
         }
     }
 }

@@ -1119,6 +1119,68 @@ fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
     }
 }
 
+/// The character strokes of stretched type, which are outlined as filled paths beside the glyphs, take
+/// no part in a Pathfinder effect on a clipping group, even with a geometry effect on the type and
+/// with the type in a group inside.
+#[test]
+fn the_strokes_of_stretched_type_take_no_part_in_a_clipping_groups_pathfinder_effect() {
+    for (offset, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut stretched = painted_type(4, true, true);
+        if let NodeKind::Text(t) = &mut stretched.kind {
+            t.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0) * t.xf;
+        }
+        if offset {
+            stretched.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        }
+        let (glyphs, glyph_area) = extent(&stretched);
+        assert!(glyph_area > 0.0, "the glyphs cover {glyph_area}");
+        let around = glyphs.inflate(20.0, 20.0);
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let front = if nested { Node::group(NodeId(5), vec![Arc::new(stretched)]) } else { stretched };
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(front)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, around.area() - glyph_area);
+        let case = format!("offset {offset}, nested {nested}");
+        assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
+    }
+}
+
+/// Type without geometry effects takes part in a Pathfinder effect on a clipping group as the shapes
+/// it clips by alone: without its underline and its color glyphs, and projected onto its plane.
+#[test]
+fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips_by() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let with_runs = |change: &dyn Fn(&mut vectorcraft_doc::TextRun)| {
+        let mut n = painted_type(4, true, true);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs.iter_mut().for_each(change);
+        }
+        n
+    };
+    let underlined = with_runs(&|r| r.style.underline = true);
+    let color = with_runs(&|r| {
+        r.text = format!("{COLOUR_CHAR}I");
+        (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+    });
+    let mut projected = painted_type(4, true, true);
+    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    attachment.projection = Some([1.0, 0.2, 40.0, 0.1, 1.0, 12.0, 0.002, 0.001, 1.0]);
+    projected.extras_mut().perspective = Some(Box::new(attachment));
+    for (case, front) in [("underlined", underlined), ("a color glyph", color), ("projected", projected)] {
+        let (glyphs, glyph_area) = extent(&front);
+        assert!(glyph_area > 0.0, "{case}: the glyphs cover {glyph_area}");
+        let around = glyphs.inflate(20.0, 20.0);
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(front)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, around.area() - glyph_area);
+        assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
+    }
+}
+
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
 /// clips by its members' overlap.
 #[test]
