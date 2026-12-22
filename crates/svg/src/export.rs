@@ -23,7 +23,7 @@ use crate::{
 
 use craft_svg::write::SvgWriter;
 
-use crate::css::{self, Props, blend_css, css_string, font_descriptor};
+use crate::css::{self, Props, blend_css, css_string};
 
 mod nodes;
 mod output;
@@ -35,7 +35,7 @@ pub(crate) use nodes::{MASK_FLAGS, Reuse};
 use nodes::{MaskLog, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-use text::FontUse;
+use text::{FaceKey, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -205,6 +205,7 @@ fn write(
         symbol_nodes: 0,
         inline_graphic: false,
         fonts: Vec::new(),
+        face_names: HashMap::new(),
         shared_images: HashMap::new(),
         colorized_counts: HashMap::new(),
         colorized_hrefs: HashMap::new(),
@@ -478,6 +479,8 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
+    /// How each font that type names is written ([`Writer::face_names`]).
+    face_names: HashMap<FaceKey, Arc<css::FaceNames>>,
     /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
     shared_images: HashMap<SharedImageKey, String>,
     /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each

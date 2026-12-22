@@ -1,0 +1,381 @@
+//! Naming faces in CSS. A CSS font declaration gives a family with a weight, a slant and a width, and
+//! viewers pick the family's face nearest to them, so a style CSS has no word for (Skinny, Inline)
+//! needs a family name of its own: the face's legacy family name (name ID 1) or its PostScript name.
+//! Viewers may ignore PostScript names.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
+
+use craft::font_catalog::FaceInfo;
+use vectorcraft_doc::CharStyle;
+
+use super::build::{WEIGHT_WORDS, css_style_name, face_width, numbered_weight};
+use super::face::{FontFace, Variation, VariationAxis};
+use super::names::{name, norm};
+use super::traits::FontMatch;
+use super::{Arc, FontDb, StringId};
+
+/// Why a CSS font declaration can lead to a different face ([`FontDb::css_face`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CssFaceGap {
+    /// Another face of the family has the same weight, slant and width, and neither the face's
+    /// legacy family name nor its PostScript name tells the two apart.
+    Shared,
+    /// Only the PostScript name tells the face from another style of the family.
+    PostscriptOnly,
+    /// The style isn't installed, and its name says more than a weight and a slant.
+    NotInstalled,
+}
+
+/// How a CSS font declaration names the face of a character style ([`FontDb::css_face`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CssFace {
+    /// `font-style: italic`.
+    pub italic: bool,
+    /// The names to list before the family, the first one first. Empty when the family, weight,
+    /// slant and width lead to the face.
+    pub names: Vec<String>,
+    /// Why the declaration can lead to another face; `None` when family matching or a legacy
+    /// family name identifies this one.
+    pub gap: Option<CssFaceGap>,
+}
+
+/// The face a CSS font declaration asks a family for.
+#[derive(Clone, Copy)]
+struct Asked {
+    weight: f32,
+    /// Percent of the normal width.
+    width: f32,
+    italic: bool,
+}
+
+/// How far a face is from the one [`Asked`] for: its width first, then its slant, then its weight.
+type Rank = ((bool, f32), bool, (u8, f32));
+
+impl Asked {
+    /// The order of CSS Fonts 4 §5.2 (<https://www.w3.org/TR/css-fonts-4/#font-style-matching>):
+    /// widths on the asked side of normal before the others, and for a weight of 400 to 500 the
+    /// heavier ones up to 500, then the lighter ones, then the rest.
+    fn rank(&self, weight: f32, width: f32, italic: bool) -> Rank {
+        let other_side = if self.width <= 100.0 { width > self.width } else { width < self.width };
+        let heavier = weight >= self.weight;
+        let group = match self.weight {
+            w if (400.0..=500.0).contains(&w) => match (heavier, weight <= 500.0) {
+                (true, true) => 0,
+                (false, _) => 1,
+                (true, false) => 2,
+            },
+            w if w < 400.0 => u8::from(weight > self.weight),
+            _ => u8::from(!heavier),
+        };
+        ((other_side, (width - self.width).abs()), italic != self.italic, (group, (weight - self.weight).abs()))
+    }
+}
+
+/// The order of two [`Rank`]s, the nearer first.
+fn nearer(a: &Rank, b: &Rank) -> Ordering {
+    let ((side_a, width_a), slant_a, (group_a, weight_a)) = a;
+    let ((side_b, width_b), slant_b, (group_b, weight_b)) = b;
+    side_a.cmp(side_b).then(width_a.total_cmp(width_b)).then(slant_a.cmp(slant_b)).then(group_a.cmp(group_b)).then(weight_a.total_cmp(weight_b))
+}
+
+/// The width a declaration with the Variable Font settings `axes` asks for: `wdth`, else normal.
+fn asked_width(axes: &BTreeMap<String, f64>) -> f32 {
+    axes.get("wdth").filter(|w| w.is_finite() && **w > 0.0).map_or(100.0, |w| *w as f32)
+}
+
+/// A face of a family, loaded or only cataloged.
+enum Member {
+    Loaded(Arc<FontFace>),
+    Cataloged(Box<FaceInfo>, Vec<VariationAxis>),
+}
+
+impl Member {
+    fn style(&self) -> &str {
+        match self {
+            Member::Loaded(f) => &f.style,
+            Member::Cataloged(f, _) => &f.style,
+        }
+    }
+
+    /// Its weight, width and slant, with those of the Variable Font settings `axes` it has an axis
+    /// for in place of its own.
+    fn looks(&self, axes: &BTreeMap<String, f64>) -> (f32, f32, bool) {
+        let set = |tag: &[u8; 4], own: f32, ranges: &[VariationAxis]| {
+            let requested = axes.iter().find(|(key, value)| key.as_bytes() == tag && value.is_finite());
+            match (requested, ranges.iter().find(|axis| &axis.tag == tag)) {
+                (Some((_, value)), Some(axis)) => (*value as f32).clamp(axis.min.min(axis.max), axis.max.max(axis.min)),
+                _ => own,
+            }
+        };
+        match self {
+            Member::Loaded(f) => {
+                let ranges = f.axes();
+                (set(b"wght", f.weight, &ranges), set(b"wdth", face_width(f), &ranges), f.italic)
+            }
+            Member::Cataloged(f, ranges) => (set(b"wght", f.weight, ranges), set(b"wdth", f.width, ranges), f.italic),
+        }
+    }
+
+    fn rank(&self, asked: &Asked, axes: &BTreeMap<String, f64>) -> Rank {
+        let (weight, width, italic) = self.looks(axes);
+        asked.rank(weight, width, italic)
+    }
+
+    /// Its settings on axes other than weight, width and those of `axes`.
+    fn other_settings(&self, axes: &BTreeMap<String, f64>) -> Vec<Variation> {
+        let own: &[Variation] = match self {
+            Member::Loaded(f) => &f.variations,
+            Member::Cataloged(f, _) => &f.variations,
+        };
+        let set = |tag: &[u8; 4]| axes.iter().any(|(k, v)| k.as_bytes() == tag && v.is_finite());
+        own.iter().filter(|(tag, _)| tag != b"wght" && tag != b"wdth" && !set(tag)).copied().collect()
+    }
+
+    /// Whether both are named instances of one variable font that `axes` set to the same design.
+    fn same_design(&self, other: &Member, axes: &BTreeMap<String, f64>) -> bool {
+        let file = |m: &Member| match m {
+            Member::Loaded(f) => (f.path.clone(), if f.path.is_some() { 0 } else { f.data().as_ptr() as usize }, f.index),
+            Member::Cataloged(f, _) => (f.path.clone(), 0, f.index),
+        };
+        !axes.is_empty()
+            && file(self) == file(other)
+            && self.looks(axes) == other.looks(axes)
+            && self.other_settings(axes) == other.other_settings(axes)
+    }
+
+    /// Its legacy family name (name ID 1) when it isn't the family's; `None` for a named instance,
+    /// whose file has only the default face's.
+    fn legacy_family(&self) -> Option<String> {
+        let (family, legacy) = match self {
+            Member::Loaded(f) if f.variations.is_empty() => (&f.family, f.skrifa().and_then(|font| name(&font, &[StringId::FAMILY_NAME]))),
+            Member::Cataloged(f, _) if f.variations.is_empty() => (&f.family, f.legacy_family.clone()),
+            _ => return None,
+        };
+        legacy.filter(|n| !n.eq_ignore_ascii_case(family))
+    }
+
+    /// The first of its PostScript names that finds it ([`FontDb::canonical`]), when the font gives one.
+    fn postscript(&self) -> Option<String> {
+        match self {
+            Member::Loaded(f) => f.postscript_names().into_iter().find(|n| f.keys.postscript.contains(&norm(n))),
+            Member::Cataloged(f, _) => f.postscript_name.clone(),
+        }
+        .filter(|n| !n.is_empty())
+    }
+
+    /// Whether `key` (normalized) is one of its PostScript names or full names.
+    fn answers(&self, key: &str) -> bool {
+        match self {
+            Member::Loaded(f) => f.keys.postscript.iter().chain(&f.keys.full_names).any(|k| k == key),
+            Member::Cataloged(f, _) => f.postscript_name.iter().chain(&f.full_name).any(|n| norm(n) == key),
+        }
+    }
+}
+
+/// Whether style name `style` says more than a weight and a slant, which a CSS declaration then
+/// leaves out: Skinny, or Condensed Bold.
+fn beyond_css(style: &str) -> bool {
+    let mut rest: String = style.split(|c: char| !c.is_alphanumeric()).filter(|part| numbered_weight(part).is_none()).map(norm).collect();
+    if let Some((word, _)) = WEIGHT_WORDS.iter().find(|(word, _)| rest.contains(word)) {
+        rest = rest.replacen(word, "", 1);
+    }
+    for word in ["italic", "oblique", "regular", "normal", "roman", "book"] {
+        rest = rest.replacen(word, "", 1);
+    }
+    !rest.is_empty()
+}
+
+impl FontDb {
+    /// The faces of `family` (its own name), loaded or installed, each style once.
+    fn family_members(&self, family: &str, axes: &BTreeMap<String, f64>) -> Vec<Member> {
+        let mut members: Vec<Member> = Vec::new();
+        let mut styles = HashSet::new();
+        for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
+            if styles.insert(norm(&f.style)) {
+                members.push(Member::Loaded(f.clone()));
+            }
+        }
+        let mut file_axes = BTreeMap::new();
+        for f in self.catalog().styles(family) {
+            if f.family.eq_ignore_ascii_case(family) && styles.insert(norm(&f.style)) {
+                // Read axis ranges once per variable font file and face index when settings matter.
+                let ranges = if f.variable && !axes.is_empty() {
+                    f.path.as_ref().map_or_else(Vec::new, |path| {
+                        file_axes
+                            .entry((path.clone(), f.index))
+                            .or_insert_with(|| {
+                                if let Some(Member::Loaded(face)) = members.iter().find(
+                                    |member| matches!(member, Member::Loaded(face) if face.path.as_ref() == Some(path) && face.index == f.index),
+                                ) {
+                                    return face.axes();
+                                }
+                                self.read_unloaded_file(path, f.file_bytes.unwrap_or(0).min(256 << 20))
+                                    .faces
+                                    .iter()
+                                    .find(|face| face.index == f.index)
+                                    .map_or_else(Vec::new, |face| face.axes())
+                            })
+                            .clone()
+                    })
+                } else {
+                    Vec::new()
+                };
+                members.push(Member::Cataloged(Box::new(f), ranges));
+            }
+        }
+        members
+    }
+
+    /// How a CSS declaration of weight `weight`, slant `italic` and the width of `st`'s `wdth`
+    /// setting (else normal) names the face of character style `st`. The family alone does when
+    /// those lead to the face among the family's installed faces and import resolves the CSS style
+    /// name without choosing another face. Otherwise the names are the face's
+    /// legacy family name, when the declaration leads to the face among the faces sharing it, and
+    /// its PostScript name, each left out when it finds another family. A face that is italic though
+    /// its style name doesn't say so is asked for as italic when needed to identify it. When no
+    /// legacy family name identifies the face and CSS matching alone cannot, a gap is reported,
+    /// even when its PostScript name is listed. The requested font version supplies the names.
+    ///
+    /// A composite font and a generic family have no names and no gap.
+    pub fn css_face(&self, st: &CharStyle, weight: u16, italic: bool) -> CssFace {
+        let plain = CssFace { italic, names: Vec::new(), gap: None };
+        if super::is_generic_family(&st.font_family) || self.composite_font(&st.font_family).is_some() {
+            return plain;
+        }
+        let Some((face, FontMatch::Exact)) = self.resolve(&st.font_family, &st.font_style) else {
+            return CssFace { gap: beyond_css(&st.font_style).then_some(CssFaceGap::NotInstalled), ..plain };
+        };
+        let face = if let Some(version) = st.font_version.as_deref() {
+            self.face_version(&st.font_family, &st.font_style, Some(version)).unwrap_or(face)
+        } else {
+            face
+        };
+        let axes = &st.font_axes;
+        let width = asked_width(axes);
+        let (family, own) = (face.family.clone(), norm(&face.style));
+        let slants_unsaid = face.italic && !italic;
+        let target = Member::Loaded(face);
+        let mut others = self.family_members(&family, axes);
+        others.retain(|m| norm(m.style()) != own && !m.same_design(&target, axes));
+        let leads = |italic: bool, among: &[&Member]| {
+            let asked = Asked { weight: f32::from(weight), width, italic };
+            let rank = target.rank(&asked, axes);
+            among.iter().all(|m| nearer(&m.rank(&asked, axes), &rank).is_gt())
+        };
+        let slants: &[bool] = if slants_unsaid { &[false, true] } else { &[italic] };
+        let all: Vec<&Member> = others.iter().collect();
+        if let Some(italic) = slants.iter().copied().find(|&slant| {
+            leads(slant, &all)
+                && !self.resolve(&family, &css_style_name(weight, slant)).is_some_and(|(face, _)| {
+                    let style = norm(&face.style);
+                    others.iter().any(|m| norm(m.style()) == style)
+                })
+        }) {
+            return CssFace { italic, ..plain };
+        }
+        let finds_family = |name: &String| self.canonical(name, "").0.eq_ignore_ascii_case(&family);
+        let mut names = Vec::new();
+        let mut italic = italic || slants_unsaid;
+        if let Some(legacy) = target.legacy_family().filter(finds_family) {
+            let sharing: Vec<&Member> = others.iter().filter(|m| m.legacy_family().is_some_and(|l| l.eq_ignore_ascii_case(&legacy))).collect();
+            if let Some(slant) = slants.iter().find(|i| leads(**i, &sharing)) {
+                italic = *slant;
+                names.push(legacy);
+            }
+        }
+        let has_legacy = !names.is_empty();
+        if let Some(postscript) = target.postscript().filter(finds_family) {
+            let key = norm(&postscript);
+            let shared = others.iter().any(|m| m.postscript().is_some_and(|p| norm(&p) == key));
+            if !shared && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&postscript)) {
+                names.push(postscript);
+            }
+        }
+        if names.is_empty()
+            && let Some(italic) = slants.iter().copied().find(|&slant| leads(slant, &all))
+        {
+            return CssFace { italic, ..plain };
+        }
+        let gap = if names.is_empty() {
+            Some(CssFaceGap::Shared)
+        } else if !has_legacy && !slants.iter().any(|&slant| leads(slant, &all)) {
+            Some(CssFaceGap::PostscriptOnly)
+        } else {
+            None
+        };
+        CssFace { italic, names, gap }
+    }
+
+    /// The family and style of the installed face that a CSS declaration of family `name`, `weight`,
+    /// `italic` and the Variable Font settings `axes` leads to when `name` is a face's PostScript
+    /// name, legacy family name or full name, as [`Self::css_face`] lists them. `None` for a
+    /// family's own name and for an unknown name.
+    pub fn css_named_face(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>) -> Option<(String, String)> {
+        if self.composite_font(name).is_some() {
+            return None;
+        }
+        let (family, style) = self.canonical(name, "");
+        if family.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let members = self.family_members(&family, axes);
+        let key = norm(name);
+        let asked = Asked { weight: f32::from(weight), width: asked_width(axes), italic };
+        let found = members.iter().find(|m| m.postscript().is_some_and(|p| p.eq_ignore_ascii_case(name))).or_else(|| {
+            members
+                .iter()
+                .filter(|m| m.legacy_family().is_some_and(|l| norm(&l) == key))
+                .min_by(|a, b| nearer(&a.rank(&asked, axes), &b.rank(&asked, axes)))
+                .or_else(|| members.iter().find(|m| m.answers(&key)))
+        });
+        match found {
+            Some(member) => Some((family, member.style().to_string())),
+            None if !style.is_empty() => Some((family, style)),
+            None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variable_face_looks_use_supported_axis_ranges() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let bytes = crate::test_fonts::variable_font().expect("synthetic variable font");
+        assert!(db.add_font(bytes) > 0);
+        let face = db.face(crate::test_fonts::VARIABLE_FAMILY, "Regular").expect("regular face");
+        let bold = db.face(crate::test_fonts::VARIABLE_FAMILY, "Bold").expect("bold face");
+        let axes = BTreeMap::from([("wght".to_string(), 900.0), ("wdth".to_string(), 75.0)]);
+        let instanced = db.instance(&face, &axes);
+        let width = face_width(&face);
+        let member = Member::Loaded(face);
+        let bold = Member::Loaded(bold);
+        assert_eq!(member.looks(&axes), (instanced.axis_value(*b"wght").unwrap(), width, instanced.italic));
+        assert!(member.same_design(&bold, &axes));
+    }
+
+    #[test]
+    fn style_names_that_css_words_cover_say_nothing_more() {
+        for (style, beyond) in [("", false), ("Semi Bold Italic", false), ("W3", false), ("Book", false), ("Skinny", true), ("Condensed Bold", true)]
+        {
+            assert_eq!(beyond_css(style), beyond, "{style}");
+        }
+    }
+
+    /// A Regular asked of a family of Book (350) and Medium (500) gets the Medium, and a Black gets
+    /// the lighter face only when none is as heavy.
+    #[test]
+    fn weights_are_matched_in_the_order_css_gives() {
+        let first = |asked: f32, weights: &[f32]| {
+            let asked = Asked { weight: asked, width: 100.0, italic: false };
+            weights.iter().copied().min_by(|a, b| nearer(&asked.rank(*a, 100.0, false), &asked.rank(*b, 100.0, false)))
+        };
+        assert_eq!(first(400.0, &[350.0, 500.0, 600.0]), Some(500.0));
+        assert_eq!(first(400.0, &[350.0, 600.0]), Some(350.0));
+        assert_eq!(first(300.0, &[100.0, 350.0]), Some(100.0));
+        assert_eq!(first(600.0, &[500.0, 900.0]), Some(900.0));
+    }
+}

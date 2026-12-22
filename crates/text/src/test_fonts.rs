@@ -2584,6 +2584,47 @@ pub fn named_copy(inter: bool, (family, style, version, postscript): CopyNames<'
     Some(builder.build())
 }
 
+/// How [`family_style`] names and describes a face.
+#[derive(Clone, Copy)]
+pub struct FamilyStyle<'a> {
+    /// Its style (name ID 17).
+    pub style: &'a str,
+    /// Its legacy family and style (name IDs 1 and 2).
+    pub legacy: (&'a str, &'a str),
+    /// Its PostScript name (name ID 6).
+    pub postscript: &'a str,
+    /// Its OS/2 weight class.
+    pub weight: u16,
+    /// Whether its OS/2 table says italic.
+    pub italic: bool,
+}
+
+/// The bundled Source Sans 3 Regular as the face `face` of `family` (name ID 16), as families with
+/// styles beyond Regular, Italic, Bold and Bold Italic are: each such style has a legacy family of
+/// its own. `None` when it can't be built.
+pub fn family_style(family: &str, face: FamilyStyle<'_>) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
+    let full = format!("{family} {}", face.style);
+    let (legacy_family, legacy_style) = face.legacy;
+    let names = [(1, legacy_family), (2, legacy_style), (4, &full), (6, face.postscript), (16, family), (17, face.style)];
+    let mut os2 = font.table_data(skrifa::Tag::new(b"OS/2"))?.as_bytes().to_vec();
+    os2.get_mut(4..6)?.copy_from_slice(&face.weight.to_be_bytes());
+    // fsSelection: bit 0 is italic, bit 6 regular.
+    let selection: u16 = if face.italic { 1 } else { 1 << 6 };
+    os2.get_mut(62..64)?.copy_from_slice(&selection.to_be_bytes());
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name_table(&names)?);
+    builder.add_raw(Tag::new(b"OS/2"), os2);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The bundled Source Sans 3 Regular as an installed face of `family` in `style` with PostScript
 /// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
 /// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.

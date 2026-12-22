@@ -2,7 +2,7 @@ use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
     NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
-    font_descriptor, xml_escape,
+    xml_escape,
 };
 
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
@@ -18,8 +18,11 @@ fn unicode_range(chars: &BTreeSet<char>) -> String {
     runs.into_iter().map(one).collect::<Vec<_>>().join(",")
 }
 
-/// The characters type uses from one face, under one `@font-face` description: the family the
-/// type names and the weight, italic and width its style asks for.
+/// A font type names: its family, style, version and Variable Font settings, their values as bits.
+pub(super) type FaceKey = (String, String, Option<String>, Vec<(String, u64)>);
+
+/// The characters type uses from one face, under one `@font-face` description: the first family
+/// the type names ([`css::FaceNames::first`]) and the weight, italic and width its style asks for.
 pub(super) struct FontUse {
     family: String,
     weight: u16,
@@ -31,6 +34,22 @@ pub(super) struct FontUse {
 }
 
 impl Writer<'_> {
+    /// How the face of character style `st` is named, looked up once for each font. The warning
+    /// for a face that viewers can take another for is given unless the file embeds the fonts, whose
+    /// `@font-face` rules then name the faces ([`Self::font_faces`] warns about those that clash).
+    fn face_names(&mut self, st: &CharStyle) -> Arc<css::FaceNames> {
+        let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
+        let names = self
+            .face_names
+            .entry((st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), axes))
+            .or_insert_with(|| Arc::new(css::FaceNames::of(st)))
+            .clone();
+        if let Some(warning) = names.warning.as_deref().filter(|_| !self.opts.embed_fonts || self.tiny()) {
+            self.warn(warning);
+        }
+        names
+    }
+
     /// The `<text>`/`<tspan>` properties of a character style. `space`: the text's layout bounds
     /// and the map from text space to user space, which character gradients resolve against
     /// (as on the canvas).
@@ -40,7 +59,8 @@ impl Writer<'_> {
         // length needs its unit, a user unit being a `px`: a browser drops `font-size:8.6` (#3209).
         let unit = if self.styling() == Styling::PresentationAttributes { "" } else { "px" };
         let len = |v: f64| format!("{}{unit}", fmt_num(v, decimals));
-        let mut p = css::font_props(st, &len);
+        let face = self.face_names(st);
+        let mut p = css::font_props(st, &face, &len);
         // Character paints resolve in the text's space (`to_user` maps it into user space).
         let (bounds, to_user) = space;
         let saved = std::mem::replace(&mut self.xf, to_user);
@@ -566,6 +586,8 @@ impl Writer<'_> {
         let db = FontDb::global();
         let plain = t.plain_text();
         let mut face: Option<Arc<FontFace>> = None;
+        // The names of the run the glyphs are in: a run's glyphs mostly follow each other.
+        let mut run_names: Option<(usize, Arc<css::FaceNames>)> = None;
         for (i, g) in lay.glyphs.iter().enumerate() {
             let Some(st) = t.runs.get(g.run).map(|r| &r.style) else { continue };
             // A colour font's subset would hold no bitmaps or COLR layers: its emoji are left to the
@@ -578,15 +600,22 @@ impl Writer<'_> {
                 face = db.face_by_id(g.font_id);
             }
             let Some(f) = &face else { continue };
-            let (weight, italic) = font_descriptor(st);
+            let names = match &run_names {
+                Some((run, names)) if *run == g.run => names.clone(),
+                _ => {
+                    let names = self.face_names(st);
+                    run_names = Some((g.run, names.clone()));
+                    names
+                }
+            };
+            let (family, weight, italic) = (names.first(), names.weight, names.italic);
             let stretch = css::font_stretch(st).map(f64::to_bits);
             let at = self
                 .fonts
                 .iter()
-                .position(|u| u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && u.family == st.font_family);
+                .position(|u| u.face.id() == f.id() && (u.weight, u.italic, u.stretch) == (weight, italic, stretch) && u.family == family);
             let at = at.unwrap_or_else(|| {
-                let family = st.font_family.clone();
-                self.fonts.push(FontUse { family, weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
+                self.fonts.push(FontUse { family: family.to_string(), weight, italic, stretch, face: f.clone(), chars: BTreeSet::new() });
                 self.fonts.len() - 1
             });
             let Some(chars) = self.fonts.get_mut(at).map(|u| &mut u.chars) else { continue };

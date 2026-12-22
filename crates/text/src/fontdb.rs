@@ -22,6 +22,7 @@ mod alternates;
 mod build;
 mod cache;
 mod composite;
+mod css_face;
 mod db;
 mod dirs;
 mod face;
@@ -43,12 +44,13 @@ pub(crate) use added::recently_added_of;
 pub use added::{RECENTLY_ADDED_WITHIN, RecentlyAdded};
 pub use alternates::GlyphAlternate;
 pub(crate) use alternates::listed;
-pub use build::style_weight;
+pub use build::{css_style_name, style_weight};
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
+pub use css_face::{CssFace, CssFaceGap};
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
