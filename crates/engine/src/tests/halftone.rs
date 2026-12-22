@@ -204,7 +204,7 @@ fn exporting_a_halftone_to_svg_warns_when_white_strokes_stay_in_the_dots() {
 }
 
 #[test]
-fn a_pdf_warns_about_white_strokes_in_the_dots_only_for_the_art_it_shows() {
+fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
     use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
 
     let mut s = halftone_over_the_stroke_cut_limit();
@@ -214,10 +214,12 @@ fn a_pdf_warns_about_white_strokes_in_the_dots_only_for_the_art_it_shows() {
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
     s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
-    for (artboard, warns) in [(0, true), (1, false)] {
-        let result = s.execute("document.export", &json!({"format": "pdf", "artboards": [artboard]})).unwrap();
-        let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
-        assert_eq!(warned, warns, "artboard {artboard}: {}", result["warnings"]);
+    for format in ["pdf", "eps", "emf", "svg"] {
+        for (artboard, warns) in [(0, true), (1, false)] {
+            let result = s.execute("document.export", &json!({"format": format, "artboard": artboard})).unwrap();
+            let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+            assert_eq!(warned, warns, "{format}, artboard {artboard}: {}", result["warnings"]);
+        }
     }
 }
 

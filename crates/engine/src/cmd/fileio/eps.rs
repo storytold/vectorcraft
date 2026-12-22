@@ -393,6 +393,7 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
 
 /// Prepare the printable art and write the requested EPS files.
 fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let mut set = parse(p)?;
     // EPS flattens over white and keeps no alpha.
     set.flatten.preserve_alpha = false;
@@ -507,6 +508,11 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         }
     }
     enc.warnings.extend(band.map(str::to_owned));
+    // The dots are made for the whole document. The editing copy holds all of it; the pages only
+    // the art over them.
+    if !set.editable {
+        enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
+    }
     Ok(enc)
 }
 
