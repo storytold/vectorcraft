@@ -796,8 +796,21 @@ pub(crate) fn brushed_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rec
 }
 
 /// [`cull_bounds_in`] of `c`, a member of a group or layer; with `brush`, grown by the room its
-/// brushed strokes leave for brush art, as [`crate::brush_fx::cull_bounds`] measures it.
+/// brushed strokes leave for brush art, as [`crate::brush_fx::cull_bounds`] measures it. A hidden
+/// member is measured as [`measuring_left_out`] measures it.
 fn member_cull_bounds(symbols: &SymbolBoxes, c: &Node, after_reshape: bool, brush: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
+    measuring_left_out(c, || measured_member_cull_bounds(symbols, c, after_reshape, brush, painted_results, work))
+}
+
+/// [`member_cull_bounds`] of `c`, measured as its visibility asks.
+fn measured_member_cull_bounds(
+    symbols: &SymbolBoxes,
+    c: &Node,
+    after_reshape: bool,
+    brush: bool,
+    painted_results: bool,
+    work: &OutputWork,
+) -> Option<Rect> {
     if !brush {
         return cull_bounds_in(symbols, c, after_reshape, false, painted_results, work);
     }
@@ -841,8 +854,29 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// With `painted_results` true, unpainted Pathfinder result pieces are omitted, including through
 /// effect-bearing ancestors, except where a remaining Rasterize image still needs their source
 /// geometry. `work` is shared across recursive calls and limits external art placements expanded
-/// for output measurement.
+/// for output measurement. A hidden member, guide or template is measured as
+/// [`measuring_left_out`] measures it.
 fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
+    measuring_left_out(n, || measured_cull_bounds_in(symbols, n, after_reshape, brush, painted_results, work))
+}
+
+/// Measure `n` with `measure`. When `n` is hidden, a guide or a template, which drawing leaves out,
+/// a geometry effect left incomplete in its measurement does not fail an evaluation that requires
+/// whole effects ([`effects::measuring_effects`]). The measurement of other art reports it, as
+/// drawing that art would.
+pub(crate) fn measuring_left_out<T>(n: &Node, measure: impl FnOnce() -> T) -> T {
+    if !n.visible || n.is_guide() || n.is_template() { effects::measuring_effects(measure) } else { measure() }
+}
+
+/// [`cull_bounds_in`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds_in(
+    symbols: &SymbolBoxes,
+    n: &Node,
+    after_reshape: bool,
+    brush: bool,
+    painted_results: bool,
+    work: &OutputWork,
+) -> Option<Rect> {
     if painted_results && (!n.visible || n.is_guide() || n.is_template()) {
         return None;
     }

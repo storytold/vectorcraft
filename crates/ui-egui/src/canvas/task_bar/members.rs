@@ -41,6 +41,8 @@ pub(super) struct Shown {
     mixed: (bool, bool),
     /// The Lock button's name and whether it is on.
     lock: (String, bool),
+    /// Whether Connect or Join can run for the current selection.
+    join: bool,
     /// A generation of every value the members show ([`generation`]).
     values: u64,
     /// Whether a Fill or Stroke chip opens its color palette at the chip (Task Bar Fill and Stroke Popovers).
@@ -64,6 +66,7 @@ impl Shown {
             None => tl!("Lock").to_string(),
         };
         let lock = (name, crate::menus::enabled(app, "object.lock"));
+        let join = offer.actions.iter().any(|(_, _, cmd, _)| *cmd == "path.join") && crate::menus::enabled(app, "path.join");
         let type_shown = if offer.fonts { type_shown(app, ctx) } else { None };
         let offered = (offer.actions.clone(), offer.chips.clone(), offer.fidelity, offer.shape.is_some());
         // Only a chip that shows pictures its paint. The color conversions in use change how it does.
@@ -72,11 +75,11 @@ impl Shown {
             offer.chips.contains(&chip).then(|| (digest(), mixed, color_key(), app.session.fill_active, palettes))
         };
         let painted = (pictured(Chip::Fill, &fill, fill_mixed), pictured(Chip::Stroke, &stroke, stroke_mixed));
-        let values = generation(ctx, "task-bar", (offered, painted, lock.clone(), type_shown, crate::i18n::current()));
+        let values = generation(ctx, "task-bar", (offered, painted, lock.clone(), join, type_shown, crate::i18n::current()));
         let live = (offer.fonts && previewing_type(app)) || task_bar_paint_popover_open(app);
         #[cfg(test)]
         let live = live || runs::every_pass();
-        Shown { fill, stroke, mixed, lock, values, palettes, live }
+        Shown { fill, stroke, mixed, lock, join, values, palettes, live }
     }
 }
 
@@ -117,7 +120,7 @@ struct MembersProps<'a> {
     app: &'a mut VectorcraftApp,
     #[memo_props(covered_by = "values", reason = "`values` follows what the members show of the offer")]
     offer: &'a Offer,
-    #[memo_props(covered_by = "values", reason = "`values` follows the paints and the Lock button")]
+    #[memo_props(covered_by = "values", reason = "`values` follows the paints and the Lock and Join buttons")]
     shown: &'a Shown,
     /// [`Shown::values`].
     values: u64,
@@ -231,7 +234,8 @@ fn row(p: &mut MembersProps<'_>, ui: &mut Ui) -> bool {
                 p.picked.send(Picked::Run(cmd, params.clone(), false));
             }
         } else {
-            let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).show(ui);
+            let enabled = *cmd != "path.join" || shown.join;
+            let button = Button::new(*label).variant(Variant::SECONDARY).icon(IconSpec::svg(IconId::new(icon))).enabled(enabled).show(ui);
             if button.clicked() {
                 p.picked.send(Picked::Run(cmd, params.clone(), button.mods.alt));
             }

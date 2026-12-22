@@ -81,6 +81,7 @@ jobs:
       test-shards: 5
       shard-command: cargo xtask ci shard
       archive-command: cargo xtask ci archive
+      add-swap: true
       shard-archives: true
       after-archive-command: cargo xtask ci doctests
       lint-command: cargo xtask ci checks

@@ -19,6 +19,8 @@ use crate::dialogs::plugin::InstallPrompt;
 use crate::i18n::LangExt as _;
 use crate::{VectorcraftApp, dialogs, export_progress, plugin_runs};
 
+mod inspection;
+
 /// An app with a new 200 × 200 pt document.
 fn app() -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

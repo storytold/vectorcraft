@@ -599,8 +599,9 @@ impl CurvatureTool {
     }
 
     fn params(&self) -> Value {
-        let pts: Vec<Value> = self.pts.iter().map(|(p, c)| json!({"x": p.x, "y": p.y, "corner": c})).collect();
-        let mut v = json!({"points": pts, "closed": self.closed});
+        let pts = self.pts.iter().map(|(p, c)| json!({"x": p.x, "y": p.y, "corner": c})).collect();
+        let mut v = json!({"points": null, "closed": self.closed});
+        v["points"] = Value::Array(pts);
         if let Some(id) = self.id {
             v["id"] = json!(id.0);
         }

@@ -295,13 +295,20 @@ impl<'a> Reader<'a> {
         // Each nested clipping group adds a level over the nodes placed in it, the clipping paths included. Past the
         // document's limit, the document would merge the deepest groups and drop their clipping paths. Recover
         // with one path for their common area only when the replacement and surviving art fit. Refuse paths with
-        // paint, effects, unsupported or inconclusive geometry, and output that is still too deep.
+        // paint other than one fill they all share, effects, unsupported or inconclusive geometry, and output that is
+        // still too deep.
         let deepest =
             rest.iter().map(|(i, n)| level(*i, n) + depth(n)).chain(clip.iter().enumerate().map(|(k, (_, n))| k + depth(n))).max().unwrap_or(0);
         // Recovery replaces every compound clip with a path and keeps only the first clip's
         // opacity mask. Its discarded members do not contribute to the output depth.
         let replacement_depth = clip.first().and_then(|(_, n)| n.extras().mask.as_ref()).map_or(1, |m| 1 + depth(&m.art));
-        let output_depth = rest.iter().map(|(_, n)| depth(n)).fold(replacement_depth, usize::max);
+        // Clipping paths that share one fill keep the first path whole, painted, beside a group that holds a path of
+        // their common area and the art.
+        let rest_depth = rest.iter().map(|(_, n)| depth(n)).max().unwrap_or(0);
+        let output_depth = match clip.first() {
+            Some((_, first)) if !first.appearance.items.is_empty() => depth(first).max(1 + rest_depth.max(1)),
+            _ => replacement_depth.max(rest_depth),
+        };
         if at + deepest > MAX_DEPTH || at + deepest > vectorcraft_doc::MAX_DEPTH {
             let fits = at + output_depth <= vectorcraft_doc::MAX_DEPTH;
             let one = fits.then(|| self.clip_intersection(clip, rest)).flatten().ok_or("its clipping masks are nested too deeply")?;
@@ -334,15 +341,21 @@ impl<'a> Reader<'a> {
     }
 
     /// Clipping paths `clip` as one clipping path, the area they all cover, first, then the art `rest` they clip → the
-    /// children and whether they clip. `None` for guide clips, painted clips, unsupported shapes or compound members,
-    /// separately read fills, geometry effects, or refused checked geometry.
-    fn clip_intersection(&self, clip: Vec<Indexed>, rest: Vec<Indexed>) -> Option<(Vec<Arc<Node>>, bool)> {
+    /// children and whether they clip. Clipping paths that all paint one opaque solid fill ([`one_fill`]) paint, nested,
+    /// what the first one paints alone: each later path lies inside the ones before it. The first path then stays,
+    /// painted, and clips a group of the common area and the art. `None` for guide clips, other painted clips,
+    /// unsupported shapes or compound members, separately read fills, geometry effects, or refused checked geometry.
+    fn clip_intersection(&mut self, clip: Vec<Indexed>, rest: Vec<Indexed>) -> Option<(Vec<Arc<Node>>, bool)> {
         if rest.iter().any(|(_, n)| self.clip_fills.contains(&n.id)) {
+            return None;
+        }
+        let painted = clip.first().is_some_and(|(_, n)| !n.appearance.items.is_empty());
+        if painted && !one_fill(&clip) {
             return None;
         }
         let mut outlines = Vec::with_capacity(clip.len());
         for (_, n) in &clip {
-            if !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() {
+            if (!painted && !n.appearance.items.is_empty()) || !n.appearance.effects.is_empty() {
                 return None;
             }
             let path = match &n.kind {
@@ -379,8 +392,18 @@ impl<'a> Reader<'a> {
             }
         }
         let mut clips = clip.into_iter().map(|(_, n)| n);
-        let mut one = clips.next()?;
-        one.kind = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        let mut first = clips.next()?;
+        let common = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
+        if painted {
+            let inner = std::iter::once(Node::new(self.doc.alloc_id(), common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
+            let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children: inner, clip: true });
+            if let NodeKind::Path { clipping, .. } = &mut first.kind {
+                *clipping = true;
+            }
+            return Some((vec![Arc::new(first), Arc::new(group)], true));
+        }
+        let mut one = first;
+        one.kind = common;
         let children = std::iter::once(one).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
         Some((children, true))
     }
@@ -1199,6 +1222,25 @@ type Indexed = (usize, Node);
 pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
 
+/// Whether clipping paths `clip` all paint one opaque solid fill alone, with no stroke, opacity mask or transparency,
+/// the first of them shown:
+/// nested, each paints its fill inside the paths before it, so together they paint what the first one paints.
+fn one_fill(clip: &[Indexed]) -> bool {
+    // A hidden first path keeps its clipping area but paints nothing, so it can't paint for the others.
+    let Some((_, first)) = clip.first().filter(|(_, n)| n.visible) else { return false };
+    let opaque = |n: &Node| n.opacity >= 1.0 && n.blend == BlendMode::Normal && n.extras().mask.is_none();
+    let solid = match first.appearance.items.as_slice() {
+        [AppearanceItem::Fill(f)] => {
+            f.visible && f.opacity >= 1.0 && f.blend == BlendMode::Normal && f.effects.is_empty() && matches!(f.paint, Paint::Solid { .. })
+        }
+        _ => false,
+    };
+    solid
+        && clip
+            .iter()
+            .all(|(_, n)| opaque(n) && n.appearance == first.appearance && n.knockout_shape == first.knockout_shape && n.isolate == first.isolate)
+}
+
 /// The names of the symbols the instances in `node`, and in the art of its opacity masks, use.
 fn symbol_uses<'n>(node: &'n Node, out: &mut Vec<&'n str>, depth: usize) {
     if depth > MAX_DEPTH {
@@ -1361,6 +1403,59 @@ mod tests {
                 assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
             }
             assert_eq!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")), fits, "{label}");
+        }
+    }
+
+    #[test]
+    fn overflowing_clips_sharing_one_fill_keep_it_over_their_common_area() {
+        let rect = |id, x0: f64| {
+            let mut n = Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(x0, 0.0, 10.0, 10.0)), Default::default());
+            n.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+            n
+        };
+        let art = Node::path(NodeId(99), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());
+        let mut reader = Reader::new(&[]);
+        let (children, clipping) = reader
+            .clip_first(vec![rect(1, 0.0), rect(2, 4.0), rect(3, 2.0), art.clone()], &[0, 1, 2], false, vectorcraft_doc::MAX_DEPTH - 2)
+            .unwrap();
+        assert!(clipping);
+        let [first, group] = children.as_slice() else { panic!("expected the first clip and a clip group") };
+        // The first path still clips and paints its whole fill, as all the nested fills did together.
+        assert!(matches!(first.kind, NodeKind::Path { clipping: true, .. }));
+        assert_eq!(first.appearance, rect(1, 0.0).appearance);
+        let NodeKind::Group { children: inner, clip: true } = &group.kind else { panic!("expected a clip group") };
+        let [common, kept] = inner.as_slice() else { panic!("expected the common clip and the art") };
+        assert!(common.appearance.items.is_empty(), "the common area doesn't paint again");
+        let (outer, area) = (first.visual_bounds().unwrap(), common.visual_bounds().unwrap());
+        assert!(area.width() < outer.width() && area.min_x() >= outer.min_x() && area.max_x() <= outer.max_x(), "{area:?} in {outer:?}");
+        assert_eq!(kept.id, art.id);
+        assert!(reader.warnings.iter().any(|w| w.contains("read as one clipping path")));
+
+        // Fills that differ, or that let what is under them show, don't paint as one fill: the depth error stays.
+        let mut other = rect(2, 4.0);
+        other.appearance.set_fill(Paint::solid(vectorcraft_color::Color::WHITE));
+        let mut faint = rect(2, 4.0);
+        faint.opacity = 0.5;
+        let mut first_faint = rect(1, 0.0);
+        first_faint.opacity = 0.5;
+        // A hidden first path paints nothing, so the fill the later paths paint would be lost.
+        let mut first_hidden = rect(1, 0.0);
+        first_hidden.visible = false;
+        // A first path kept whole must fit too: a compound member's opacity mask is one level under the member.
+        let mut member = rect(4, 0.0);
+        member.appearance = Default::default();
+        member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(rect(5, 0.0), true)));
+        let mut masked_member = Node::new(NodeId(1), NodeKind::Compound { children: vec![Arc::new(member)], rule: FillRule::NonZero });
+        masked_member.appearance = rect(1, 0.0).appearance;
+        for (label, a, b) in [
+            ("another fill", rect(1, 0.0), other),
+            ("translucent", rect(1, 0.0), faint),
+            ("translucent first", first_faint, rect(2, 4.0)),
+            ("hidden first", first_hidden, rect(2, 4.0)),
+            ("masked compound member first", masked_member, rect(2, 4.0)),
+        ] {
+            let result = Reader::new(&[]).clip_first(vec![a, b, rect(3, 2.0), art.clone()], &[0, 1, 2], false, vectorcraft_doc::MAX_DEPTH - 2);
+            assert_eq!(result.unwrap_err(), "its clipping masks are nested too deeply", "{label}");
         }
     }
 

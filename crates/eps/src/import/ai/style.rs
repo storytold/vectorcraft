@@ -687,7 +687,8 @@ fn keep_block(lex: &mut Lexer, data_len: usize, filter: Option<&mut Filter>) {
 
 /// The bytes of the settings block whose `/Binary : /ASCII85Decode` `lex` (over `data_len` bytes)
 /// has just read: the rest of that line is its `,`, each line after it holds ASCII85 after a `%`
-/// until `~>`, and `; (data) ,` follows. `lex` is moved past the `~>` when the lines up to it are
+/// until `~>` (on one line or split across two, [`super::super::lex::ascii85_end`]), and
+/// `; (data) ,` follows. `lex` is moved past the `~>` when the lines up to it are
 /// the block's and fit in [`adapter::MAX_ENCODED`] bytes, and past `; (data)` when they follow.
 /// `None` when the block is malformed or decodes to more than [`adapter::MAX_DECODED`] bytes.
 fn binary_block(lex: &mut Lexer, data_len: usize) -> Option<Vec<u8>> {
@@ -709,9 +710,12 @@ fn binary_block(lex: &mut Lexer, data_len: usize) -> Option<Vec<u8>> {
         }
         // A line that isn't the block's ends it unread, the lexer left before it.
         let digits = line.strip_prefix(b"%")?;
-        if let Some(i) = super::super::lex::find(digits, b"~>") {
-            encoded.extend_from_slice(digits.get(..i + 2)?);
-            lex.seek(from + start + 1 + i + 2);
+        // The `~>` may be split: `~` ends this line and the next starts with `%>`.
+        let window = text.get(start..(start + line.len() + 4).min(text.len()))?;
+        if let Some(end) = super::super::lex::ascii85_end(window).filter(|e| e.start < line.len()) {
+            encoded.extend_from_slice(digits.get(..end.start)?);
+            encoded.push(b'>');
+            lex.seek(from + start + end.end);
             return block_data(lex, &encoded);
         }
         encoded.extend_from_slice(digits);

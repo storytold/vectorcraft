@@ -134,10 +134,16 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
 }
 
 /// Path Effect `id` with parameters `p` on `path`, which keeps to `max` anchors where anchors are
-/// added one by one. `path` as it is when `id` is no such effect or the path can't be measured.
+/// added one by one. `path` as it is when `id` is no such effect, and when the path can't be
+/// measured, has too many anchors to simplify or would pass `max`, which is reported as an incomplete
+/// effect ([`crate::try_whole_effects`]).
 pub(crate) fn apply(id: &str, p: &Value, path: &PathData, max: usize) -> PathData {
+    let incomplete = || {
+        crate::note_incomplete_effect();
+        path.clone()
+    };
     if !measurable(path) {
-        return path.clone();
+        return incomplete();
     }
     let edit = |change: &dyn Fn(&mut SubPath)| {
         let mut out = path.clone();
@@ -145,8 +151,8 @@ pub(crate) fn apply(id: &str, p: &Value, path: &PathData, max: usize) -> PathDat
         out
     };
     match id {
-        DASHES => dashes(path, p),
-        ADD_ANCHORS => add_anchors(path, p, max).unwrap_or_else(|| path.clone()),
+        DASHES => dashes(path, p).unwrap_or_else(incomplete),
+        ADD_ANCHORS => add_anchors(path, p, max).unwrap_or_else(incomplete),
         EXTEND => PathData::new(path.subpaths.iter().map(|sp| extend(sp, p)).collect()),
         CLOSE => {
             let mode = if text(p, "mode", "straight") == "smooth" { CloseMode::Smooth } else { CloseMode::Straight };
@@ -170,6 +176,7 @@ pub(crate) fn apply(id: &str, p: &Value, path: &PathData, max: usize) -> PathDat
             let tolerance = num(p, "tolerance", 10.0).clamp(0.0, MAX_TOLERANCE) * PT_PER_TOLERANCE;
             simplify_keep_shape(path, tolerance, flag(p, "protectCorners", true))
         }
+        SIMPLIFY => incomplete(),
         SPLIT => {
             let at = text(p, "anchors", "both");
             let (corners, smooth) = (at != "smooth", at != "corner");
@@ -186,16 +193,20 @@ fn measurable(path: &PathData) -> bool {
 }
 
 /// [`DASHES`]: the dashes of `path` as open subpaths, those of no length as subpaths that stay on
-/// their point; `path` as it is when the pattern draws no dashes.
-fn dashes(path: &PathData, p: &Value) -> PathData {
+/// their point; `path` as it is when the pattern has no length, and `None` when it is too fine to
+/// draw along `path` ([`stroke::dash`]).
+fn dashes(path: &PathData, p: &Value) -> Option<PathData> {
     let length = |key| num(p, key, 0.0).clamp(0.0, MAX_DASH);
     let pairs = DASH_PAIRS.iter().map(|(dash, gap)| (length(dash), length(gap)));
     let pattern = pairs.filter(|(d, g)| *d > 0.0 || *g > 0.0).flat_map(|(d, g)| [d, g]).collect();
     let dash = Dash { pattern, offset: num(p, "offset", 0.0).clamp(-MAX_DASH, MAX_DASH), align_corners: flag(p, "alignCorners", false) };
-    let Some(dashed) = stroke::dash(&path.to_bezpath(), &dash) else { return path.clone() };
+    if !dash.pattern.iter().any(|v| *v > stroke::MIN_DASH_ENTRY) {
+        return Some(path.clone());
+    }
+    let dashed = stroke::dash(&path.to_bezpath(), &dash)?;
     let mut out = PathData::from_bezpath(&dashed.path);
     out.subpaths.extend(dashed.dots.iter().map(|d| SubPath::polyline(&[d.at, d.at], false)));
-    out
+    Some(out)
 }
 
 /// [`ADD_ANCHORS`] within `max` anchors in all; `None` past them.
