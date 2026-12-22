@@ -964,16 +964,23 @@ fn a_saved_mesh_point_removal_requires_version_9() {
     assert_eq!(serde_json::from_str::<Value>(&files::write_set("Whole", &set)).unwrap()["version"], json!(1));
 }
 
+/// A saved Repeater make with data requires version 10, including a make in a batch preview.
 #[test]
 fn a_saved_repeater_make_with_data_requires_version_10() {
     let make = "object.repeater.make";
     let params = json!({
         "data": {"format": "vectorcraft.repeater.geometry", "geometry": {"extentW": 20, "extentH": 10, "spaceX": 7}}
     });
-    let nested = json!({"commands": [{"command": make, "params": params}]});
-    for (command, params, excluded) in
-        [(make, params.clone(), false), (make, params, true), ("command.batch", nested.clone(), false), ("action.batch", nested, true)]
-    {
+    let step = json!({"command": make, "params": params});
+    let nested = json!({"commands": [step]});
+    let preview = json!({"discard": true, "commands": [{"command": "select.all", "params": {}}], "preview": step});
+    for (command, params, excluded) in [
+        (make, params.clone(), false),
+        (make, params, true),
+        ("command.batch", nested.clone(), false),
+        ("command.batch", preview, false),
+        ("action.batch", nested, true),
+    ] {
         let mut a = action("A", &[(command, params)]);
         if excluded {
             a.disabled.insert(0);

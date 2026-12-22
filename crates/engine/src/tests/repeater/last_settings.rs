@@ -216,6 +216,25 @@ fn pasted_geometry_counts_for_the_repeater_it_changes() {
     assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(45.0)), "the Repeater the geometry was pasted on");
 }
 
+/// Applying a saved geometry preset makes its target the Repeater new Repeaters start from.
+#[test]
+fn applying_a_geometry_preset_counts_for_the_repeater_it_changes() {
+    let mut s = session();
+    shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 3})).unwrap());
+    s.execute("object.repeater.geometry.save", &json!({"id": older.0, "name": "Narrow", "scope": "preset"})).unwrap();
+    s.execute("object.repeater.options", &json!({"ids": [older.0], "spaceX": 5})).unwrap();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+
+    last_settings(&mut s, true);
+    let result = s.execute("object.repeater.geometry.apply", &json!({"id": older.0, "name": "Narrow", "scope": "preset"})).unwrap();
+    assert_eq!(result["changed"], json!(true));
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(3.0));
+}
+
 /// Each step of a batch takes the settings from before it: a batch that undoes a change and then
 /// deletes the Repeater leaves the settings from after the Undo.
 #[test]
@@ -351,6 +370,31 @@ fn make_starts_from_given_data_and_refuses_a_bad_packet() {
     s.execute("object.repeater.make", &json!({"data": packet, "angle": 10})).unwrap();
     let i = info(&mut s);
     assert_eq!((i["spaceX"].clone(), i["angle"].clone()), (json!(7.0), json!(10.0)));
+}
+
+/// Call options override backdrop values before validation. Invalid backdrop values and reversed
+/// scale bounds are refused without an undo step.
+#[test]
+fn make_validates_backdrop_values_after_call_overrides() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"scaleMax": 100})).unwrap();
+    let packet = s.execute("object.repeater.geometry.copy", &json!({})).unwrap();
+    let mut invalid = packet.clone();
+    invalid["geometry"]["backdrop"] = json!({"scaleMax": 2000});
+    shapes(&mut s);
+
+    let steps = undo_steps(&s);
+    for (params, message) in [
+        (json!({"data": invalid, "scaleMin": 10}), "invalid Repeater backdrop values"),
+        (json!({"data": packet, "scaleMin": 200}), "scaleMin must be at most scaleMax"),
+    ] {
+        let err = s.execute("object.repeater.make", &params).unwrap_err().to_string();
+        assert!(err.contains(message), "{err}");
+        assert_eq!(undo_steps(&s), steps, "{err}");
+    }
+    s.execute("object.repeater.make", &json!({"data": invalid, "scaleMax": 100})).unwrap();
+    assert_eq!(info(&mut s)["scaleMax"], json!(100.0));
 }
 
 /// A saved step with a null `data` makes the Repeater from the defaults. A live call with one is
@@ -740,6 +784,38 @@ fn a_make_called_by_a_plugin_uses_defaults_live_and_on_replay() {
     s.replay(&command, &params).unwrap();
     s.execute("select.all", &json!({})).unwrap();
     assert_eq!(info(&mut s)["spaceX"], json!(2.5), "the replayed filter run uses default spacing");
+    s.execute("plugin.remove", &json!({"id": id})).unwrap();
+}
+
+/// A make that a plug-in run calls with data uses the packet's spacing in the run and when its
+/// journal entry plays back.
+#[test]
+fn a_make_called_by_a_plugin_uses_explicit_data_live_and_on_replay() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let (boundary, square) = shapes(&mut s);
+    let input = rect(&mut s, 20.0, 20.0, 5.0, 5.0);
+    select(&mut s, &[input]);
+    let id = "test.engine.repeaterexplicitdata";
+    let params = json!({
+        "ids": [boundary.0, square.0],
+        "data": {"format": "vectorcraft.repeater.geometry", "geometry": {"extentW": 10, "extentH": 10, "spaceX": 11}}
+    });
+    install_make_repeater_then_remove(&mut s, id, &params);
+    s.execute("plugin.run", &json!({"id": id})).unwrap();
+    let (command, params) = s.journal.last().unwrap().clone();
+    assert_eq!(command, "plugin.run", "the journal records the filter run");
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(11.0), "the live filter run uses the packet's spacing");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[input]);
+    s.replay(&command, &params).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(11.0), "the replayed filter run uses the packet's spacing");
     s.execute("plugin.remove", &json!({"id": id})).unwrap();
 }
 

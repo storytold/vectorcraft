@@ -132,7 +132,11 @@ pub(crate) fn refresh(s: &mut Session) {
 /// Saved steps and makes called by a running filter plug-in use defaults without `data`.
 pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = given(p, "data") {
-        let geometry = copied(packet_geometry(packet, command)?);
+        let mut geometry = copied(packet_geometry(packet, command)?);
+        super::apply_backdrop_numbers(p, &mut geometry.backdrop, command)?;
+        if geometry.backdrop.scale_min > geometry.backdrop.scale_max {
+            return Err(super::bad(command, "scaleMin must be at most scaleMax"));
+        }
         if !geometry.backdrop.valid() {
             return Err(super::bad(command, "invalid Repeater backdrop values"));
         }

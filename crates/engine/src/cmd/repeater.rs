@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater::{
-    BACKDROP_SIDE, BackdropMode, BackdropSample, BoundaryDistortion, MIN_FIXED_SEGMENT_GAP, RepeaterGeometry, RepeaterGrid, RepeaterPath,
-    RepeaterRadial, RepeaterScatter,
+    BACKDROP_SIDE, BackdropMode, BackdropSample, BoundaryDistortion, MIN_FIXED_SEGMENT_GAP, RepeaterBackdrop, RepeaterGeometry, RepeaterGrid,
+    RepeaterPath, RepeaterRadial, RepeaterScatter,
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
@@ -936,6 +936,20 @@ fn refreshed_backdrop(
     Ok(result.map(Arc::new))
 }
 
+/// Set and clamp the backdrop numbers given by the call.
+fn apply_backdrop_numbers(p: &Value, backdrop: &mut RepeaterBackdrop, cmd: &str) -> Result<()> {
+    for (key, value, min, max) in [
+        ("scaleMin", &mut backdrop.scale_min, 0.0, 1000.0),
+        ("scaleMax", &mut backdrop.scale_max, 0.0, 1000.0),
+        ("toneRotation", &mut backdrop.tone_rotation, -360.0, 360.0),
+    ] {
+        if given(p, key).is_some() {
+            *value = number_or(p, key, *value, cmd)?.clamp(min, max);
+        }
+    }
+    Ok(())
+}
+
 /// Set the options `p` gives on `g`. An option of the wrong type, or values the layout does not
 /// take, is an error, and `g` is then left as it was.
 fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
@@ -969,10 +983,11 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     n.distorted = flag("distorted", n.distorted)?;
     n.backdrop.scaling = backdrop_mode(p, "scaling", n.backdrop.scaling, cmd)?;
     n.backdrop.colorizer = backdrop_mode(p, "colorizer", n.backdrop.colorizer, cmd)?;
-    n.backdrop.scale_min = num("scaleMin", n.backdrop.scale_min)?.clamp(0.0, 1000.0);
-    n.backdrop.scale_max = num("scaleMax", n.backdrop.scale_max)?.clamp(0.0, 1000.0);
+    n.backdrop.scale_min = n.backdrop.scale_min.clamp(0.0, 1000.0);
+    n.backdrop.scale_max = n.backdrop.scale_max.clamp(0.0, 1000.0);
     n.backdrop.rotate_by_tone = flag("rotateByTone", n.backdrop.rotate_by_tone)?;
-    n.backdrop.tone_rotation = num("toneRotation", n.backdrop.tone_rotation)?.clamp(-360.0, 360.0);
+    n.backdrop.tone_rotation = n.backdrop.tone_rotation.clamp(-360.0, 360.0);
+    apply_backdrop_numbers(p, &mut n.backdrop, cmd)?;
     if n.backdrop.scale_min > n.backdrop.scale_max {
         return Err(bad(cmd, "scaleMin must be at most scaleMax"));
     }
