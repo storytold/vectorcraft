@@ -5,9 +5,9 @@
 //! These are look-alikes: the font the lettering was set in may be another one. The suggestions,
 //! their order and their limits are VectorCraft's own.
 
-use std::sync::Arc;
+use std::{cell::OnceCell, sync::Arc};
 
-use kurbo::{BezPath, Rect, Shape as _};
+use kurbo::{BezPath, Line, PathEl, Point, Rect, Shape as _};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId, cancel};
 use vectorcraft_text::FontDb;
@@ -37,6 +37,8 @@ const MAX_COUNT: usize = 50;
 const MAX_PARTS: usize = 512;
 /// The most parts grouped with their marks, before plain shapes are left out.
 const MAX_SCAN_PARTS: usize = 4096;
+/// The most flattened edges scanned and edge pairs compared across the selection.
+const MAX_EDGE_COMPARISONS: usize = 4_000_000;
 /// A part at most this much of another one's height can be its dot or accent.
 const MARK_HEIGHT: f64 = 0.4;
 /// A dot or accent lies at most this much of the letter's height away from it.
@@ -128,10 +130,48 @@ struct Part {
     traced: bool,
 }
 
-/// Rejoin overlapping contours of the same glyph, within the splitter's group limit.
-fn join_overlapping_groups(mut groups: Vec<BezPath>) -> Result<Vec<BezPath>> {
+/// Whether two nonparallel edges meet within both finite segments.
+fn edges_cross(a: Line, b: Line) -> bool {
+    let (r, s) = (a.p1 - a.p0, b.p1 - b.p0);
+    let offset = b.p0 - a.p0;
+    let det = r.cross(s);
+    det != 0.0 && (0.0..=1.0).contains(&(offset.cross(s) / det)) && (0.0..=1.0).contains(&(offset.cross(r) / det))
+}
+
+/// Rejoin contours whose outlines cross, reporting when the edge budget stops the search.
+fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) -> Result<(Vec<BezPath>, bool)> {
     groups.retain(BezPath::is_finite);
     let bounds: Vec<_> = groups.iter().map(|path| path.bounding_box()).collect();
+    let outlines = vec![OnceCell::new(); groups.len()];
+    let edges = |i: usize| {
+        outlines[i].get_or_init(|| {
+            let mut edges = Vec::new();
+            let (mut start, mut last) = (Point::ZERO, Point::ZERO);
+            let mut push = |from, to| {
+                if from != to {
+                    edges.push((Line::new(from, to), Rect::from_points(from, to)));
+                }
+            };
+            let b = bounds[i];
+            kurbo::flatten(&groups[i], (b.width().max(b.height()) * 0.002).max(f64::MIN_POSITIVE), |el| match el {
+                PathEl::MoveTo(p) => {
+                    push(last, start);
+                    (start, last) = (p, p);
+                }
+                PathEl::LineTo(p) => {
+                    push(last, p);
+                    last = p;
+                }
+                PathEl::ClosePath => {
+                    push(last, start);
+                    last = start;
+                }
+                _ => {}
+            });
+            push(last, start);
+            edges
+        })
+    };
     let mut parents: Vec<_> = (0..groups.len()).collect();
     let root = |parents: &[usize], mut i: usize| {
         while parents[i] != i {
@@ -139,13 +179,52 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>) -> Result<Vec<BezPath>> {
         }
         i
     };
-    for (i, a) in bounds.iter().enumerate() {
+    let mut limited = false;
+    let mut candidates = Vec::new();
+    'groups: for (i, a) in bounds.iter().enumerate() {
         cancel::check()?;
-        for (j, b) in bounds[..i].iter().enumerate() {
+        'pairs: for (j, b) in bounds[..i].iter().enumerate() {
             let overlap = a.intersect(*b);
             if overlap.height() > 0.0 && overlap.width() > 0.0 && overlap.width() >= a.width().min(b.width()) * 0.5 {
+                cancel::check()?;
                 let (left, right) = (root(&parents, j), root(&parents, i));
-                parents[left.max(right)] = left.min(right);
+                if left == right {
+                    continue;
+                }
+                if *edge_budget == 0 {
+                    limited = true;
+                    break 'groups;
+                }
+                let (a_edges, b_edges) = (edges(i), edges(j));
+                let scan = a_edges.len() + b_edges.len();
+                if scan > *edge_budget {
+                    *edge_budget = 0;
+                    limited = true;
+                    break 'groups;
+                }
+                *edge_budget -= scan;
+                candidates.clear();
+                candidates.extend(b_edges.iter().filter(|(_, b)| b.overlaps(overlap)).map(|&(line, _)| line));
+                for &(line, b) in a_edges {
+                    cancel::check()?;
+                    if !b.overlaps(overlap) {
+                        continue;
+                    }
+                    for &other in &candidates {
+                        if *edge_budget == 0 {
+                            limited = true;
+                            break 'groups;
+                        }
+                        *edge_budget -= 1;
+                        if edge_budget.is_multiple_of(1024) {
+                            cancel::check()?;
+                        }
+                        if edges_cross(line, other) {
+                            parents[left.max(right)] = left.min(right);
+                            continue 'pairs;
+                        }
+                    }
+                }
             }
         }
     }
@@ -158,13 +237,14 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>) -> Result<Vec<BezPath>> {
             groups[first].extend(path);
         }
     }
-    Ok(groups.into_iter().enumerate().filter_map(|(i, path)| (parents[i] == i).then_some(path)).collect())
+    Ok((groups.into_iter().enumerate().filter_map(|(i, path)| (parents[i] == i).then_some(path)).collect(), limited))
 }
 
 /// How the letters of `pieces` look: compound paths of several letters split, dots and accents put
 /// with their letters, and what says nothing about a font left out. A cancel stops it between shapes.
 fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
     let mut budget = MAX_SPLIT_TOTAL_CONTOURS;
+    let mut edge_budget = MAX_EDGE_COMPARISONS;
     let mut parts: Vec<Part> = vec![];
     let mut truncated = false;
     'pieces: for piece in pieces {
@@ -173,7 +253,8 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
         let (groups, split_limited) = if from_image { (vec![], false) } else { split_groups_with_limit(&piece.path, &mut budget) };
         truncated |= split_limited;
         let whole = groups.is_empty().then(|| piece.path.clone());
-        let groups = join_overlapping_groups(groups)?;
+        let (groups, join_limited) = join_overlapping_groups(groups, &mut edge_budget)?;
+        truncated |= join_limited;
         for path in groups.into_iter().chain(whole) {
             let bounds = path.bounding_box();
             if bounds.width() > 0.0 && bounds.height() > 0.0 && path.is_finite() {

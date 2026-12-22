@@ -99,6 +99,38 @@ fn overlapping_bars_stay_together_and_a_kerned_neighbor_stays_separate() {
 }
 
 #[test]
+fn an_insufficient_edge_budget_leaves_crossing_bars_apart() {
+    let bar = Rect::new(0.0, 8.0, 20.0, 13.0).to_path(0.1);
+    let stem = Rect::new(8.0, 0.0, 13.0, 30.0).to_path(0.1);
+    let mut edge_budget = 1;
+    let (groups, limited) = join_overlapping_groups(vec![bar.clone(), stem.clone()], &mut edge_budget).unwrap();
+    assert_eq!(groups, [bar, stem]);
+    assert!(limited);
+}
+
+#[test]
+fn slanted_glyphs_with_overlapping_bounds_stay_separate() {
+    // Bevel one corner of each parallelogram so it has five straight edges.
+    let glyph = |offset: f64| {
+        let mut path = BezPath::new();
+        path.move_to((offset, 0.0));
+        for (x, y) in [(4.0, 0.0), (24.0, 40.0), (21.0, 40.0), (19.0, 38.0)] {
+            path.line_to((x + offset, y));
+        }
+        path.close_path();
+        path
+    };
+    let mut compound = glyph(0.0);
+    let neighbor = glyph(7.0);
+    let bounds = compound.bounding_box();
+    assert!(bounds.intersect(neighbor.bounding_box()).width() > bounds.width() * 0.5);
+    compound.extend(neighbor);
+    let (read, truncated) = letters(&[piece(1, compound, None)]).unwrap();
+    assert!(!truncated);
+    assert_eq!(read.len(), 2);
+}
+
+#[test]
 fn a_compound_past_the_group_limit_is_measured_whole_and_truncated() {
     let mut path = BezPath::new();
     for x in 0..257 {
