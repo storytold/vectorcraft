@@ -841,26 +841,14 @@ impl AnchorTool {
                 Some(from) => (State::Move { id, si, ai, from, start: p, began }, Some(SpaceResume::Handle { id, si, ai, out })),
                 None => (st, None),
             },
-            State::SpineConvert { id, ai, .. } => {
-                match crate::direct::spines(cx)
-                    .into_iter()
-                    .find(|(blend, _)| *blend == id)
-                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
-                {
-                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
-                    None => (st, None),
-                }
-            }
-            State::SpineHandle { id, ai, out, .. } => {
-                match crate::direct::spines(cx)
-                    .into_iter()
-                    .find(|(blend, _)| *blend == id)
-                    .and_then(|(_, path)| path.subpaths.first()?.anchors.get(ai).map(|a| a.p))
-                {
-                    Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
-                    None => (st, None),
-                }
-            }
+            State::SpineConvert { id, ai, .. } => match Self::spine_pos(cx, id, ai) {
+                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineConvert { id, ai })),
+                None => (st, None),
+            },
+            State::SpineHandle { id, ai, out, .. } => match Self::spine_pos(cx, id, ai) {
+                Some(from) => (State::SpineMove { id, ai, from, start: p, began }, Some(SpaceResume::SpineHandle { id, ai, out })),
+                None => (st, None),
+            },
             other => (other, None),
         }
     }

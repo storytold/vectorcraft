@@ -1044,6 +1044,29 @@ fn anchor_point_space_mid_drag_moves_the_anchor() {
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 370.0)), vec![Action::Commit]);
 }
 
+#[test]
+fn anchor_point_space_moves_the_original_spine_anchor_after_pinning() {
+    let (began, id, sel) = blend_spine_doc(true);
+    let mut shown = began.clone();
+    let vectorcraft_doc::NodeKind::Blend { spec, .. } = &mut shown.node_mut(id).unwrap().kind else {
+        panic!("expected a blend");
+    };
+    spec.spine.as_mut().unwrap().subpaths[0].anchors.insert(1, Anchor::corner(Point::new(145.0, 310.0)));
+    spec.key_anchors = vec![0, 3];
+    let paint = paint();
+    let initial = cx(&began, &sel, &paint);
+    let preview = ToolContext { interaction_doc: Some(&began), ..cx(&shown, &sel, &paint) };
+    let space = Mods { space: true, ..Mods::default() };
+    for down in [Point::new(160.0, 310.0), Point::new(190.0, 330.0)] {
+        let mut tool = AnchorTool::new("anchorPoint");
+        tool.pointer(&initial, &PointerEvent::new(PointerKind::Down, down.x, down.y));
+        let drag = PointerEvent::new(PointerKind::Drag, down.x + 5.0, down.y + 15.0);
+        assert!(matches!(&tool.pointer(&initial, &drag)[..], [Action::Begin(_), Action::Preview(..)]));
+        let actions = tool.pointer(&preview, &drag.with_mods(space));
+        assert_eq!(actions, [Action::Preview("object.blend.spine.moveAnchor".into(), json!({"id": id.0, "anchor": 1, "x": 160.0, "y": 310.0}))],);
+    }
+}
+
 /// Escape during a drag cancels it, whatever the drag does, and the release after it does
 /// nothing; Enter leaves the drag alone. After a press that has not moved, Escape drops the press,
 /// so its release does not make the smooth anchor a corner.
