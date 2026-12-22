@@ -430,7 +430,24 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
 /// The Quick Actions the selection offers, in order.
 #[cfg(test)]
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
-    default_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+    prioritized_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+}
+
+/// The order used on the panel and when initializing a custom list.
+fn prioritized_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
+    let mut actions = default_actions(app);
+    let priority: &[&str] = match quick_actions::kind(app) {
+        Some("type") => &["ui.findAndReplace", "type.createOutlines", "ui.retype"],
+        Some("image") => {
+            &["ui.cropImage", "object.maskImage", crate::addons::image::REMOVE_BACKGROUND, "ui.retype", crate::panels::concept_vector::OPEN]
+        }
+        Some("path") => &["object.expandShape", "object.path.offsetPath", "object.path.simplify", "ui.recolorDialog"],
+        Some("group") => &["object.isolate", "object.ungroup", "ui.recolorDialog"],
+        Some("multiple") => &["object.group", "object.clippingMask.make", quick_actions::UNITE, "livePaint.merge"],
+        _ => &[],
+    };
+    actions.sort_by_key(|(action, _)| priority.iter().position(|command| *command == action.command).unwrap_or(priority.len()));
+    actions
 }
 
 /// Every default Quick Action in order, paired with whether the selection offers it.
@@ -512,17 +529,6 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
             *on = crate::menus::enabled(app, a.command);
         }
     }
-    let priority: &[&str] = match quick_actions::kind(app) {
-        Some("type") => &["ui.findAndReplace", "type.createOutlines", "ui.retype"],
-        Some("image") => {
-            &["ui.cropImage", "object.maskImage", crate::addons::image::REMOVE_BACKGROUND, "ui.retype", crate::panels::concept_vector::OPEN]
-        }
-        Some("path") => &["object.expandShape", "object.path.offsetPath", "object.path.simplify", "ui.recolorDialog"],
-        Some("group") => &["object.isolate", "object.ungroup", "ui.recolorDialog"],
-        Some("multiple") => &["object.group", "object.clippingMask.make", quick_actions::UNITE, "livePaint.merge"],
-        _ => &[],
-    };
-    actions.sort_by_key(|(action, _)| priority.iter().position(|command| *command == action.command).unwrap_or(priority.len()));
     actions
 }
 

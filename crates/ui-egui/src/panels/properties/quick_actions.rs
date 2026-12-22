@@ -85,11 +85,13 @@ pub(crate) fn kind(app: &VectorcraftApp) -> Option<&'static str> {
 
 /// The selection's Quick Actions in the order the panel shows them.
 pub(crate) fn shown(app: &mut VectorcraftApp) -> Vec<Shown> {
-    let defaults = super::default_actions(app);
-    let arranged = kind(app).and_then(|kind| app.ui.quick_actions.get(kind));
-    let Some(arranged) = arranged else {
-        return defaults.iter().filter(|(_, on)| *on).map(|(action, _)| default_shown(action)).collect();
+    let kind = kind(app);
+    let defaults = if kind.is_some_and(|kind| app.ui.quick_actions.contains_key(kind)) {
+        super::default_actions(app)
+    } else {
+        return super::prioritized_actions(app).iter().filter(|(_, on)| *on).map(|(action, _)| default_shown(action)).collect();
     };
+    let Some(arranged) = kind.and_then(|kind| app.ui.quick_actions.get(kind)) else { return vec![] };
     let lang = crate::i18n::current();
     let trace = trace_button_run(app).map(|run| run.key());
     let mut seen = HashSet::new();
@@ -779,7 +781,7 @@ fn selected_kind(app: &VectorcraftApp) -> Result<&'static str, String> {
 
 /// The default Quick Actions of every kind, in order, as a kind's list starts when the user first changes it.
 fn default_ids(app: &mut VectorcraftApp) -> Vec<String> {
-    super::default_actions(app).into_iter().map(|(action, _)| action.command.to_string()).collect()
+    super::prioritized_actions(app).into_iter().map(|(action, _)| action.command.to_string()).collect()
 }
 
 /// The list `kind` keeps: the user's, or the default one when the user has not changed it.
