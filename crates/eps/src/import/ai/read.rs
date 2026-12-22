@@ -763,6 +763,9 @@ struct Reader<'a> {
     /// The groups whose type took their place, each with that type's slot id
     /// ([`Self::ungrouped_type`]).
     ungrouped: HashMap<NodeId, NodeId>,
+    /// The joined objects (groups and type) that were individually hidden before their visibility
+    /// was combined, by the type's slot id ([`Self::ungrouped_type`]).
+    ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// [`Structure::xml_ids`].
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
@@ -1015,6 +1018,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             type_groups: HashSet::new(),
             ungrouped: HashMap::new(),
+            ungrouped_hidden: HashMap::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
             story_slots: HashMap::new(),

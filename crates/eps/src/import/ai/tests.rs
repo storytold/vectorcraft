@@ -5153,23 +5153,29 @@ fn clipping_type_keeps_what_its_group_had() {
     assert_eq!((r.xml_ids.get("type"), r.xml_ids.get("group")), (Some(&Some(slot.id)), Some(&Some(slot.id))));
     // A group that is isolated, or that blends, sets the type's blending mode; another leaves it.
     // Its isolation, and whether its opacity defines a knockout shape, are the type's too.
-    for (state, blend, isolate, shape) in [
-        ("0 1 0 0 0", BlendMode::Multiply, false, false),
-        ("0 1 1 0 0", BlendMode::Normal, true, false),
-        ("2 1 0 0 1", BlendMode::Screen, false, true),
+    // A note says when the type's own blending mode is lost: not in an isolated group, where it blends with nothing.
+    for (state, blend, isolate, shape, noted) in [
+        ("0 1 0 0 0", BlendMode::Multiply, false, false, false),
+        ("0 1 1 0 0", BlendMode::Normal, true, false, false),
+        ("2 1 1 0 0", BlendMode::Screen, true, false, false),
+        ("2 1 0 0 1", BlendMode::Screen, false, true, true),
     ] {
         let r = read_ok(&layer(&format!("q\n{square}u\n1 1 0 0 0 Xy\n{text}U\n{state} Xy\n0 0 Xd\n6 () XW\nQ\n")));
         let slot = clipped(&r);
         assert_eq!((slot.blend, slot.isolate, slot.knockout_shape), (blend, isolate, shape), "{state}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the type keeps the group's only")), noted, "{state}: {:?}", r.warnings);
     }
     // With tags on both, the type has them all, and its own URL.
     let url = |u: &str| format!("/AdobeURL (https://example.com/{u}) XT\n");
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\n{}U\n/Kind (group) XT\n{}Q\n", url("type"), url("group"))));
     let slot = clipped(&r);
     assert_eq!(tags(&slot), ("https://example.com/type".to_string(), vec![tag("Kind", "group"), tag("Role", "type")]));
-    // One object has at most 64: the type's all stay, and the group's last ones go.
+    // One object has at most 64: the type's all stay, and the group's last ones go, with a note.
+    let noted = |r: &Structure| r.warnings.iter().any(|w| w.contains("more object tags than it can take on"));
+    assert!(!noted(&r), "{:?}", r.warnings);
     let many: String = (0..64).map(|i| format!("/t{i} ({i}) XT\n")).collect();
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\nU\n{many}Q\n")));
+    assert!(noted(&r), "{:?}", r.warnings);
     let (_, data) = tags(&clipped(&r));
     assert_eq!((data.len(), data.get(62), data.last()), (64, Some(&tag("t62", "62")), Some(&tag("Role", "type"))));
     let wrap = "%_/ArtDictionary :\n%_6 /Real (AI11TextWrapOffset) ,\n%_;\n";

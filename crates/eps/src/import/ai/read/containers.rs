@@ -1,4 +1,4 @@
-use super::document::slot_of;
+use super::document::{BindingRef, slot_of};
 use super::ops::{paints_apart, path_rule, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope};
 use super::{
@@ -6,7 +6,7 @@ use super::{
     Reader, V, obj,
 };
 use kurbo::Point;
-use vectorcraft_doc::{TextKind, TextObject, TextWrap};
+use vectorcraft_doc::{TextKind, TextObject, TextWrap, VariableKind};
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
 const FRAME_TRANSPARENCY: &str =
@@ -15,6 +15,13 @@ const FRAME_TRANSPARENCY: &str =
 /// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
 const TYPE_UNCLIPPED: &str =
     "some type in a group that has a style, or an opacity mask beside another, doesn't clip the art it is a clipping mask of";
+
+/// The note for type that takes the place of its group when both have a blending mode.
+const GROUPED_TYPE_BLENDS: &str =
+    "some type that clips a group has a blending mode and is in a group that has one too: the type keeps the group's only";
+
+/// The note for type that takes the place of its groups when they and it have more tags than one object can.
+const GROUPED_TYPE_TAGS: &str = "some type that clips a group is in groups with more object tags than it can take on: the last ones are left out";
 
 impl<'a> Reader<'a> {
     // ---- frames ----------------------------------------------------------------------------
@@ -245,6 +252,7 @@ impl<'a> Reader<'a> {
     /// mask, text wrap and attributes, and a group's name where the type has none. `None` when
     /// `group` isn't such a group, or when a group has an appearance or there is more than one
     /// opacity mask, which the type alone can't have: a note says that such type doesn't clip.
+    /// Records the individually hidden objects before combining their visibility.
     fn ungrouped_type(&mut self, group: &Node) -> Option<Node> {
         let mut groups = vec![];
         let mut slot = group;
@@ -264,6 +272,7 @@ impl<'a> Reader<'a> {
             self.warn(TYPE_UNCLIPPED);
             return None;
         }
+        self.ungrouped_hidden.insert(slot.id, groups.iter().copied().chain([slot]).filter(|n| !n.visible).map(|n| n.id).collect());
         let mut slot = slot.clone();
         if self.painted_frames.contains_key(&slot.id) {
             self.ungrouped_looks.insert(slot.id, look_of(&slot));
@@ -274,8 +283,11 @@ impl<'a> Reader<'a> {
             slot.locked |= g.locked;
             slot.opacity *= g.opacity;
             // Type has one blending mode: that of a group that blends or is isolated takes the place of
-            // its own.
+            // its own. In an isolated group the type's has nothing below it to blend with.
             if g.blend != BlendMode::Normal || g.isolate {
+                if slot.blend != BlendMode::Normal && !g.isolate {
+                    self.warn(GROUPED_TYPE_BLENDS);
+                }
                 slot.blend = g.blend;
             }
             // Knockout Group is left: it is between a group's objects, and there is one.
@@ -290,9 +302,12 @@ impl<'a> Reader<'a> {
             }
             // The type's URL stays, and both objects' tags: the type's all, and as many of the group's
             // first ones as one object can have beside them.
-            if of.attrs.is_some() {
+            if let Some(attrs) = &of.attrs {
                 let own = slot.clone();
                 let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
+                if attrs.data.len() > room {
+                    self.warn(GROUPED_TYPE_TAGS);
+                }
                 slot.extras_mut().attrs = of.attrs.clone();
                 slot.edit_attrs(|a| a.data.truncate(room));
                 take_attributes(&mut slot, &own);
@@ -315,6 +330,7 @@ impl<'a> Reader<'a> {
         if self.ungrouped.is_empty() {
             return;
         }
+        self.join_visibility_variables();
         let renamed = |id: &mut NodeId| {
             if let Some(slot) = self.ungrouped.get(id) {
                 *id = *slot;
@@ -322,6 +338,39 @@ impl<'a> Reader<'a> {
         };
         self.xml_ids.values_mut().flatten().for_each(renamed);
         self.assets.members_mut().for_each(renamed);
+    }
+
+    /// Type that took the place of its groups has one visibility, where the file has one for each of
+    /// them and for the type. A binding stays if the first object bound has that variable and every
+    /// other individually hidden joined object also has it. Other bindings are skipped and counted
+    /// in the note on bindings.
+    fn join_visibility_variables(&mut self) {
+        let slots: HashSet<NodeId> = self.ungrouped.values().copied().collect();
+        let library = &mut self.variables;
+        // The object a visibility variable's binding names and the slot that stands for it, where that
+        // slot took the place of groups.
+        let joined = |b: &BindingRef| -> Option<(NodeId, NodeId)> {
+            let object = b.target.as_ref().and_then(|t| self.xml_ids.get(t).copied().flatten())?;
+            let slot = self.ungrouped.get(&object).copied().unwrap_or(object);
+            let visibility = library.variables.variable(&b.variable)?.kind == VariableKind::Visibility;
+            (visibility && slots.contains(&slot)).then_some((object, slot))
+        };
+        // The object first bound for each slot, and the variables of every joined object.
+        let mut first_bound = HashMap::new();
+        let mut bound: HashMap<NodeId, HashSet<String>> = HashMap::new();
+        for b in &library.bindings {
+            let Some((object, slot)) = joined(b) else { continue };
+            first_bound.entry(slot).or_insert(object);
+            bound.entry(object).or_default().insert(b.variable.clone());
+        }
+        let before = library.bindings.len();
+        library.bindings.retain(|b| {
+            let Some((object, slot)) = joined(b) else { return true };
+            let has_variable = |id: &NodeId| bound.get(id).is_some_and(|variables| variables.contains(&b.variable));
+            let first_matches = first_bound.get(&slot).is_some_and(|first| *first == object || has_variable(first));
+            first_matches && self.ungrouped_hidden.get(&slot).into_iter().flatten().all(|id| *id == object || has_variable(id))
+        });
+        library.bindings_skipped += before - library.bindings.len();
     }
 
     /// Is the innermost open frame a compound path (`*u`), or a group in one with only groups between them?
