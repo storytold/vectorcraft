@@ -413,7 +413,8 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         cx: &mut Reading<'_, '_>,
     ) -> Result<(), String> {
         spend(cx.work, 1)?;
-        if !n.visible || n.is_guide() {
+        // Level 1 is the root of the graphic's art, which draws whatever its visibility.
+        if (!n.visible && level > 1) || n.is_guide() {
             return Ok(());
         }
         if level > MAX_LEVELS {
@@ -499,8 +500,7 @@ fn pieces_in(doc: &Document, symbol: &Symbol, cx: &mut Reading<'_, '_>) -> Resul
         Ok(())
     }
     let mut out = vec![];
-    let art = vectorcraft_doc::symbol_overrides::root_shown(&symbol.art);
-    walk(doc, &art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
+    walk(doc, &symbol.art, 1.0, doc.symbol_natural_xf(&symbol.name), (0, 1), &mut out, cx)?;
     Ok(out)
 }
 
