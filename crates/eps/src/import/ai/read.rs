@@ -643,7 +643,8 @@ struct Reader<'a> {
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
-    /// Nodes read from `%_` lines.
+    /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
+    /// what those hold, apart from its text slots ([`Self::kept_type`]).
     hidden_ids: HashSet<NodeId>,
     /// The blend part each object's dictionary names (`ShapeBlendPathType`, `ShapeBlendPathID`).
     blend_roles: super::blend::Roles,

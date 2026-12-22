@@ -11215,6 +11215,11 @@ fn words_and_paths(d: &Document) -> (Vec<String>, usize) {
     (words, paths)
 }
 
+/// The words of the text objects directly in `n`.
+fn words_in(n: &Node) -> Vec<String> {
+    text_of(n).iter().map(|t| t.plain_text()).collect()
+}
+
 #[test]
 fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
     // GUARDS: the type was taken for a copy on `%_` lines and removed when the drawn look of the
@@ -11229,6 +11234,9 @@ fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
         let styled = format!("u\n{look}U\n{state}0 0 Xd\n6 () XW\n{own}1 (Bent) XW\n");
         let (d, notes) = open_in_unread_group("", &styled);
         assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        let mut half = 0;
+        d.walk(|n| half += usize::from((n.opacity - 0.5).abs() < 1e-6 && words_in(n) == ["Bang"]));
+        assert_eq!(half, usize::from(!state.is_empty()), "the group of the look and the type has the transparency: {notes:?}");
         // The same story written plainly too: the copy on `%_` lines still goes.
         let (d, notes) = open_in_unread_group(&text_object(0), &styled);
         assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
@@ -11240,19 +11248,25 @@ fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
 fn a_group_with_its_style_keeps_its_contents_in_a_group_with_an_unread_style() {
     // GUARDS: the inner group came in with its style and empty: its contents, on `%_` lines, were
     // removed as copies with those of the group around it.
-    let contents = on_comment_lines(&format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(30, 30)));
-    let styled = format!("u\n{}\nU\n9 () XW\n{contents}1 (Add) XW\n", square(30, 30));
-    let (d, notes) = open_in_unread_group("", &styled);
-    assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], 2), "{notes:?}");
-    let mut added = vec![];
-    d.walk(|n| {
-        if n.appearance.effects.iter().any(|e| e.id == "pathfinder.add") {
-            let mut held = kinds(n);
-            held.sort_unstable();
-            added.push(held);
-        }
-    });
-    assert_eq!(added, [["path", "text"]], "{notes:?}");
+    // Its type plain, and type with a look and a style of its own that isn't read, all on `%_` lines.
+    let plain = text_object(0);
+    let unread =
+        format!("u\n/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n{}\nU\n0 0 Xd\n6 () XW\n{plain}1 (Bent) XW\n", square(50, 50));
+    for (own, paths, want) in [(plain, 2, vec!["path", "text"]), (unread, 3, vec!["group[1]", "path", "text"])] {
+        let contents = on_comment_lines(&format!("0 Ae\nu\n{own}{}\nU\n", square(30, 30)));
+        let styled = format!("u\n{}\nU\n9 () XW\n{contents}1 (Add) XW\n", square(30, 30));
+        let (d, notes) = open_in_unread_group("", &styled);
+        assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{own} {notes:?}");
+        let mut added = vec![];
+        d.walk(|n| {
+            if n.appearance.effects.iter().any(|e| e.id == "pathfinder.add") {
+                let mut held = kinds(n);
+                held.sort_unstable();
+                added.push(held);
+            }
+        });
+        assert_eq!(added, [want], "{own} {notes:?}");
+    }
 }
 
 /// An art style section with style `Bent`: a blue fill over the characters, and effect `name`, its
