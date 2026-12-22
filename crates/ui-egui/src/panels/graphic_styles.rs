@@ -1906,6 +1906,25 @@ mod tests {
         assert_eq!(style(&app), Value::Null, "no style selected, no style");
     }
 
+    /// At start the panel has no style selected, so the style the last session saved is not restored: the Symbol
+    /// Styler and the Symbol Sprayer start with none. The brush they share is.
+    #[test]
+    fn a_restart_leaves_the_symbolism_tools_without_a_style() {
+        let mut last = app();
+        let style = names(&last)[1].clone();
+        last.run("tool.setOption", json!({"tool": "symbolStyler", "values": {"style": style, "diameter": 120}})).unwrap();
+        crate::prefs_dialog::snapshot(&mut last);
+        let mut next = app();
+        next.ui.engine_prefs = last.ui.engine_prefs.clone();
+        crate::prefs_dialog::restore(&mut next);
+        assert!(selected(&next).is_empty(), "the panel starts with nothing selected");
+        for tool in ["symbolStyler", "symbolSprayer"] {
+            let options = next.session.tool_options_of(tool);
+            assert_eq!(options["style"], Value::Null, "{tool}");
+            assert_eq!(options["diameter"].as_f64(), Some(120.0), "{tool}");
+        }
+    }
+
     /// The context menu's rows run their commands; Duplicate acts on the whole selection.
     #[test]
     fn the_row_menu_extras_run_their_commands() {
