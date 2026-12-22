@@ -199,11 +199,11 @@ pub(crate) fn export(app: &mut VectorcraftApp, command: &str, ext: &str, name: &
 
 /// The file name Export… suggests for the preset `name`: the name without a built-in preset's brackets
 /// (`[Default]`), made safe as a file name as Export Library… makes a library's
-/// (`library::file_stem_for`), with the extension `ext`; "Preset" when no name is left.
+/// (`library::file_stem_for`), today's date and the extension `ext`; "Preset" when no name is left.
 pub(crate) fn export_file_name(name: &str, ext: &str) -> String {
     let stem = name.trim().trim_start_matches('[').trim_end_matches(']').trim();
     let stem = if stem.is_empty() { "Preset" } else { stem };
-    format!("{}.{ext}", vectorcraft_engine::cmd::library::file_stem_for(stem))
+    crate::io::dated_settings_filename(&vectorcraft_engine::cmd::library::file_stem_for(stem), ext)
 }
 
 /// Opens the manager of `source` on the preset `selected` (the first one when none has that name).

@@ -1,10 +1,10 @@
 //! Imported colours keep their model: CMYK, Gray, spot inks (Separation, DeviceN) at a tint, in
 //! solid paints and shading stops; a CMYK file opens as a CMYK document.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::swatch::REGISTRATION;
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind};
+use vectorcraft_color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
 
 use crate::import_color::{Colors, Space};
@@ -257,6 +257,536 @@ fn a_spot_ink_only_between_a_shadings_stops_keeps_its_swatch() {
     let d = &r.document;
     let varnish = d.swatch("Varnish").unwrap_or_else(|| panic!("no Varnish swatch: {:?}", d.swatches));
     assert!(varnish.spot && varnish.global, "{varnish:?}");
+    // The middle is a stop, though the color there is the color of the ends.
+    let stops = gradient_stops(d);
+    let [first, middle, last] = stops.as_slice() else { panic!("not three stops: {stops:?}") };
+    assert_eq!((first.swatch.as_deref(), middle.swatch.as_deref(), last.swatch.as_deref()), (None, Some("Varnish"), None), "{stops:?}");
+    assert!((middle.offset - 0.5).abs() <= Q && (middle.tint - 1.0).abs() <= Q, "{middle:?}");
+    assert!(middle.plates.is_some_and(|p| (p[0] - 0.3).abs() <= Q), "{middle:?}");
+}
+
+/// A shading of `entries` (its type, coordinates and function) in DeviceN inks Harbor and Berry,
+/// which `tint` (a calculator function's program) maps to CMYK, painted on a square and imported.
+fn harbor_berry(entries: &str, tint: &str) -> ImportReport {
+    let space = format!("[/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R]", first_extra(1));
+    let func = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{tint}\nendstream", tint.len());
+    let resources = format!("/Shading << /Sh0 << {entries} /ColorSpace {space} >> >>");
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+    import_with_report(&pdf_with(&[page], &[&func], None), &ImportOptions::default()).unwrap()
+}
+
+/// Harbor is cyan and Berry magenta: a mix of the two is not on the RGB line between them.
+const CYAN_MAGENTA: &str = "{ 0 0 }";
+/// Harbor and Berry are both cyan: a ramp from one to the other is one color.
+const BOTH_CYAN: &str = "{ add 0 0 0 }";
+const AXIAL: &str = "/ShadingType 2 /Coords [0 0 100 0] /Extend [true true]";
+
+/// A function running straight through the Harbor and Berry tints `points`, at even steps.
+fn ink_ramp(points: &[[f32; 2]]) -> String {
+    let pieces: Vec<String> = points
+        .windows(2)
+        .map(|w| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{} {}] /C1 [{} {}] /N 1 >>", w[0][0], w[0][1], w[1][0], w[1][1]))
+        .collect();
+    let bounds: String = (1..pieces.len()).map(|i| format!("{} ", i as f32 / pieces.len() as f32)).collect();
+    format!(
+        "/Function << /FunctionType 3 /Domain [0 1] /Functions [{}] /Bounds [{bounds}] /Encode [{}] >>",
+        pieces.join(" "),
+        "0 1 ".repeat(pieces.len())
+    )
+}
+
+/// Asserts that the stops of `r`'s gradient are, in order, these offsets, swatches and tints, with
+/// no process plates, and that nothing was read as RGB.
+fn assert_linked(r: &ImportReport, want: &[(f32, &str, f32)], what: &str) {
+    let stops = gradient_stops(&r.document);
+    assert_eq!(stops.len(), want.len(), "{what}: {stops:?}");
+    for (s, (offset, ink, tint)) in stops.iter().zip(want) {
+        assert!((s.offset - offset).abs() <= Q && (s.tint - tint).abs() <= Q, "{what}: {s:?}");
+        assert_eq!((s.swatch.as_deref(), s.plates), (Some(*ink), None), "{what}: {s:?}");
+    }
+    assert!(!r.warnings.iter().any(|w| w.contains("several inks")), "{what}: {:?}", r.warnings);
+}
+
+/// A stitched function of straight pieces through the Harbor and Berry tints `points` at offsets
+/// `bounds` (one for each point between the first and the last).
+fn ink_ramp_at(bounds: &[f32], points: &[[f32; 2]]) -> String {
+    let even = ink_ramp(points);
+    let (head, rest) = even.split_once("/Bounds [").unwrap();
+    let (_, tail) = rest.split_once(']').unwrap();
+    format!("{head}/Bounds [{}]{tail}", bounds.iter().map(|b| format!("{b} ")).collect::<String>())
+}
+
+#[test]
+fn spot_ink_tints_that_turn_between_samples_have_their_stops_at_the_turns() {
+    // Harbor to Berry at 30 %, back to Harbor at 71 % and to Berry: no turn is at a sample, where
+    // both inks would paint. With inks of one color, only the tints tell the turns.
+    let ramp = ink_ramp_at(&[0.3, 0.71], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
+    for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+        let r = harbor_berry(&format!("{AXIAL} {ramp}"), tint);
+        assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.3, "Berry", 1.0), (0.71, "Harbor", 1.0), (1.0, "Berry", 1.0)], tint);
+    }
+}
+
+#[test]
+fn spot_ink_tints_that_turn_near_either_end_keep_one_stop_at_the_turn() {
+    // A turn can fall outside one sample's bracket, or beside a sample that already fits.
+    for offset in [0.029, 0.971, 0.023_125, 0.984_687_5] {
+        let ramp = ink_ramp_at(&[offset], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]);
+        for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+            let r = harbor_berry(&format!("{AXIAL} {ramp}"), tint);
+            assert_linked(&r, &[(0.0, "Harbor", 1.0), (offset, "Berry", 1.0), (1.0, "Harbor", 1.0)], tint);
+        }
+    }
+    // A stitching function for each ink.
+    let one = |a: f32, b: f32| {
+        let part = |a: f32, b: f32| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a}] /C1 [{b}] /N 1 >>");
+        format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>", part(a, b), part(b, a))
+    };
+    let r = harbor_berry(&format!("{AXIAL} /Function [{} {}]", one(1.0, 0.0), one(0.0, 1.0)), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.984_375, "Berry", 1.0), (1.0, "Harbor", 1.0)], "a function for each ink");
+    // A stitching function for one ink, steep to 0 at the end, and an exponential one, read
+    // exactly, for the other: each ink's end is read in its own way.
+    let steep = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"
+    );
+    // 0 up to 0.984375 (its input is held to its domain), then 64x - 63 to 1.
+    let rising = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>";
+    let r = harbor_berry(&format!("{AXIAL} /Function [{steep} {rising}]"), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.984_375, "Harbor", 1.0), (1.0, "Berry", 1.0)], "a stitching function for Harbor");
+    let r = harbor_berry(&format!("{AXIAL} /Function [{rising} {steep}]"), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Berry", 1.0), (0.984_375, "Berry", 1.0), (1.0, "Harbor", 1.0)], "a stitching function for Berry");
+    // Widening the bracket for one turn must still leave the nearby turns their own stops.
+    let ramp = ink_ramp_at(&[0.029, 0.041, 0.053, 0.971], &[[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]]);
+    for tint in [CYAN_MAGENTA, BOTH_CYAN] {
+        let r = harbor_berry(&format!("{AXIAL} {ramp}"), tint);
+        assert_linked(
+            &r,
+            &[
+                (0.0, "Harbor", 1.0),
+                (0.029, "Berry", 1.0),
+                (0.041, "Harbor", 1.0),
+                (0.053, "Berry", 1.0),
+                (0.971, "Harbor", 1.0),
+                (1.0, "Berry", 1.0),
+            ],
+            tint,
+        );
+    }
+}
+
+#[test]
+fn a_little_of_a_second_spot_ink_at_the_ends_of_a_gradient_is_not_dropped_without_a_warning() {
+    // The same tint all along, a steep ramp that starts with 1 % of the other ink, and one with
+    // 0.5 % of it along a domain of 0 to 1000.
+    let long = ink_ramp_at(&[1000.0 / 64.0], &[[0.995, 0.005], [0.0, 1.0], [0.0, 1.0]]);
+    let long = format!("/Domain [0 1000] {}", long.replace("/FunctionType 3 /Domain [0 1]", "/FunctionType 3 /Domain [0 1000]"));
+    let short = ink_ramp_at(&[1.0 / 64.0], &[[0.99, 0.01], [0.0, 1.0], [0.0, 1.0]]);
+    // An exponential function's ends are read exactly, along however short a domain: 1 % of the
+    // other ink here too, at 0 of 0 to 0.001.
+    let exact = "/Domain [0 0.001] /Function << /FunctionType 2 /Domain [0 0.001] /Range [0 1 0 1] /C0 [0.99 0.01] /C1 [-989.01 990.01] /N 1 >>";
+    for ramp in [ink_ramp(&[[1.0, 0.015], [0.5, 0.015]]), short, long, exact.into()] {
+        let r = harbor_berry(&format!("{AXIAL} {ramp}"), CYAN_MAGENTA);
+        let stops = gradient_stops(&r.document);
+        assert!(stops.first().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    }
+    // The axis ends inside a stitching function's domain, steep but with 1/128 of Harbor still
+    // painting: that end is read exactly, so the Harbor tint there is not dropped.
+    let inside = format!(
+        "<< /FunctionType 3 /Domain [0 2] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [-63.4921875] /N 1 >>"
+    );
+    let rising = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>";
+    // Harbor reaches 1/256 at the axis end, then returns that same tint past the next bound.
+    let plateau = format!(
+        "<< /FunctionType 3 /Domain [0 2] /Bounds [0.984375 1.00048828125] /Encode [0 1 0 1.03125 0 1] /Functions [{} {} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [1] /N 1 >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0.00390625] /N 1 >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0.00390625] /C1 [0.00390625] /N 1 >>"
+    );
+    // Harbor clamps about 0.000122 before the axis end and keeps a tint of 0.004.
+    // The alternate color is constant throughout the gradient.
+    let clamped = format!(
+        "<< /FunctionType 3 /Domain [0 0.9998779296875] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.625] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0.625] /C1 [0.004] /N 1 >>"
+    );
+    let floored = clamped.replace("/Domain [0 0.9998779296875]", "/Domain [0 1] /Range [0.004 1]").replace("/C1 [0.004]", "/C1 [0]");
+    for (harbor, tint) in [(inside, CYAN_MAGENTA), (plateau, CYAN_MAGENTA), (clamped, "{ pop pop 0 0 0 1 }"), (floored, "{ pop pop 0 0 0 1 }")] {
+        let r = harbor_berry(&format!("{AXIAL} /Function [{harbor} {rising}]"), tint);
+        let stops = gradient_stops(&r.document);
+        assert!(stops.last().is_some_and(|s| s.swatch.is_none()), "{stops:?}");
+        assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    }
+}
+
+#[test]
+fn sampled_stitching_functions_keep_spot_colors_only_at_their_domain_ends() {
+    use super::import_fidelity::stream;
+
+    let tint_ref = first_extra(1);
+    let sampled_ref = tint_ref + 1;
+    let tint = stream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1]", CYAN_MAGENTA);
+    let falling = "<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>";
+    let harbor = format!("<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{sampled_ref} 0 R {falling}] >>");
+    let inside = harbor.replace("/FunctionType 3 /Domain [0 1]", "/FunctionType 3 /Domain [0 2]").replace("/C1 [0]", "/C1 [-63.75]");
+    let residual = harbor.replace("/C1 [0]", "/C1 [0.001]");
+    // Berry is 0 up to 0.984375, then rises to 1: an exponential function, or a stitching one.
+    let berry = "<< /FunctionType 2 /Domain [0.984375 1] /C0 [-63] /C1 [1] /N 1 >>".to_owned();
+    let stitched_berry = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.984375] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0] /N 1 >>", "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>"
+    );
+    let space = format!("[/DeviceN [/Harbor /Berry] /DeviceCMYK {tint_ref} 0 R]");
+    // The sampled sub-function gives full Harbor. For `inside`, Harbor still paints at the
+    // shading endpoint because the stitching function continues beyond it.
+    let cases = [
+        (&harbor, &berry, 2, Some("Berry")),
+        (&harbor, &berry, 16_384, Some("Berry")),
+        (&harbor, &stitched_berry, 2, Some("Berry")),
+        (&harbor, &stitched_berry, 16_384, Some("Berry")),
+        (&inside, &stitched_berry, 16_384, None),
+        (&residual, &stitched_berry, 2, None),
+    ];
+    for (harbor, berry, size, swatch) in cases {
+        let resources = format!("/Shading << /Sh0 << {AXIAL} /Function [{harbor} {berry}] /ColorSpace {space} >> >>");
+        let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, "q 0 0 100 100 re W n /Sh0 sh Q") };
+        let data = format!("{}>", "FF".repeat(size));
+        let sampled = stream(&format!("/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [{size}] /BitsPerSample 8 /Filter /ASCIIHexDecode"), &data);
+        let pdf = pdf_with(std::slice::from_ref(&page), &[&tint, &sampled], None);
+        let r = import_with_report(&pdf, &ImportOptions::default()).unwrap();
+        let stops = gradient_stops(&r.document);
+        assert_eq!(stops.last().expect("last stop").swatch.as_deref(), swatch, "{size} {berry}: {stops:?}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("several inks")), swatch.is_none(), "{size} {berry}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_gradient_in_spot_inks_folds_a_mask_into_its_stops_only_where_it_has_them() {
+    use crate::import_shading::fold_stop_opacity;
+    let ink = |offset: f32, name: &str, color: Color| GradientStop { swatch: Some(name.into()), ..GradientStop::new(offset, color) };
+    let (cyan, magenta) = (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let painted = |stops: Vec<GradientStop>| {
+        let mut g = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+        g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+        let mut fill = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0);
+        fill.items.retain(|i| matches!(i, AppearanceItem::Fill(_)));
+        Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill)
+    };
+    let mask = |offsets: &[f32]| OpacityMask::new(painted(offsets.iter().map(|&t| GradientStop::new(t, Color::gray(t))).collect()), true);
+    let inks = painted(vec![ink(0.0, "Harbor", cyan), ink(0.5, "Harbor", cyan), ink(0.5, "Berry", magenta), ink(1.0, "Berry", magenta)]);
+    // Every stop keeps its ink, the two at the hard change too.
+    let folded = fold_stop_opacity(&inks, &mask(&[0.0, 1.0])).unwrap();
+    let [AppearanceItem::Fill(f)] = folded.appearance.items.as_slice() else { panic!("{folded:?}") };
+    let Paint::Gradient(g) = &f.paint else { panic!("{f:?}") };
+    let names: Vec<_> = g.gradient.stops.iter().map(|s| (s.offset, s.swatch.as_deref())).collect();
+    assert_eq!(names, [(0.0, Some("Harbor")), (0.5, Some("Harbor")), (0.5, Some("Berry")), (1.0, Some("Berry"))]);
+    assert!(g.gradient.stops[0].opacity > 0.99 && g.gradient.stops[3].opacity < 0.01, "{:?}", g.gradient.stops);
+    // A hard change of the mask stays one, at a hard change of the ink and at a single stop.
+    let step = OpacityMask::new(
+        painted([(0.0, 0.0), (0.5, 0.2), (0.5, 0.8), (1.0, 1.0)].map(|(t, black)| GradientStop::new(t, Color::gray(black))).to_vec()),
+        true,
+    );
+    let one = painted(vec![ink(0.0, "Harbor", cyan), ink(0.5, "Harbor", cyan), ink(1.0, "Berry", magenta)]);
+    for content in [&inks, &one] {
+        let folded = fold_stop_opacity(content, &step).unwrap();
+        let [AppearanceItem::Fill(f)] = folded.appearance.items.as_slice() else { panic!("{folded:?}") };
+        let Paint::Gradient(g) = &f.paint else { panic!("{f:?}") };
+        let [_, before, after, _] = g.gradient.stops.as_slice() else { panic!("{:?}", g.gradient.stops) };
+        assert!(before.swatch.is_some() && after.swatch.is_some() && before.opacity > 0.7 && after.opacity < 0.3, "{before:?} {after:?}");
+    }
+    // A mask with a stop of its own stays a mask, unless the gradient is in no spot ink.
+    assert!(fold_stop_opacity(&inks, &mask(&[0.0, 0.3, 1.0])).is_none());
+    let plain = painted(vec![GradientStop::new(0.0, cyan), GradientStop::new(1.0, magenta)]);
+    assert!(fold_stop_opacity(&plain, &mask(&[0.0, 0.3, 1.0])).is_some());
+}
+
+#[test]
+fn a_mix_of_spot_inks_the_color_does_not_show_is_imported_with_a_warning() {
+    // Half of each ink at 30 %, in inks of one color: the look is straight from end to end.
+    let r = harbor_berry(&format!("{AXIAL} {}", ink_ramp_at(&[0.3], &[[1.0, 0.0], [0.5, 0.5], [0.0, 1.0]])), BOTH_CYAN);
+    let stops = gradient_stops(&r.document);
+    assert_eq!(stops.iter().map(|s| s.swatch.as_deref()).collect::<Vec<_>>(), [Some("Harbor"), Some("Berry")], "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_between_two_spot_inks_keeps_both_inks() {
+    // #12933: 100 % Harbor to 100 % Berry (ISO 32000-1:2008, 8.6.6.5 and 8.7.4.5). Each end links to
+    // its own ink, and PDF export writes the two again as a DeviceN shading.
+    let ramp = ink_ramp(&[[1.0, 0.0], [0.0, 1.0]]);
+    let radial = "/ShadingType 3 /Coords [50 50 0 50 50 50] /Extend [true true]";
+    let by_function = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (what, kind, r) in [
+        ("axial", GradientKind::Linear, harbor_berry(&format!("{AXIAL} {ramp}"), CYAN_MAGENTA)),
+        ("radial", GradientKind::Radial, harbor_berry(&format!("{radial} {ramp}"), CYAN_MAGENTA)),
+        ("function-based", GradientKind::Linear, harbor_berry_by_function(&by_function, "{ pop dup 1 exch sub exch }", CYAN_MAGENTA)),
+    ] {
+        assert_linked(&r, &[(0.0, "Harbor", 1.0), (1.0, "Berry", 1.0)], what);
+        let d = &r.document;
+        assert!(has_gradient(d, kind), "{what}");
+        for (name, color) in [("Harbor", Color::cmyk(1.0, 0.0, 0.0, 0.0)), ("Berry", Color::cmyk(0.0, 1.0, 0.0, 0.0))] {
+            let ink = d.swatch(name).unwrap_or_else(|| panic!("{what}: no {name} swatch"));
+            assert!(ink.spot && ink.global && near(ink.paint.color().unwrap(), color), "{what}: {ink:?}");
+        }
+        let out = export_with_report(d, &PdfOptions::uncompressed()).unwrap();
+        let text = String::from_utf8_lossy(&out.bytes);
+        assert!(text.contains("/DeviceN[/Harbor/Berry]"), "{what}: no DeviceN space of both inks");
+        assert!(text.contains("/C0[1 0]/C1[0 1]"), "{what}: Harbor falls as Berry rises");
+        assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{what}: {:?}", out.warnings);
+    }
+}
+
+/// [`harbor_berry`], with the shading's own function a calculator function (`program`, from a point
+/// to the two tints) that `entries` refers to as the second extra object.
+fn harbor_berry_by_function(entries: &str, program: &str, tint: &str) -> ImportReport {
+    harbor_berry_by_function_drawn(1, entries, program, tint)
+}
+
+/// [`harbor_berry_by_function`], drawn `times` times, each a point further right.
+fn harbor_berry_by_function_drawn(times: usize, entries: &str, program: &str, tint: &str) -> ImportReport {
+    let f = first_extra(1);
+    let domain = entries.split_once("/Domain [").unwrap().1.split_once(']').unwrap().0;
+    let calculator = |domain: &str, range: &str, program: &str| {
+        format!("<< /FunctionType 4 /Domain [{domain}] /Range [{range}] /Length {} >>\nstream\n{program}\nendstream", program.len())
+    };
+    let shading = |i: usize| {
+        let entries = entries.replace("100 0 0 100 0 0", &format!("100 0 0 100 {i} 0"));
+        format!("/Sh{i} << {entries} /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {f} 0 R] >> ")
+    };
+    let resources = format!("/Shading << {}>>", (0..times).map(shading).collect::<String>());
+    let content: String = (0..times).map(|i| format!("q 0 0 100 100 re W n /Sh{i} sh Q ")).collect();
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, &content) };
+    let extra = [calculator("0 1 0 1", "0 1 0 1 0 1 0 1", tint), calculator(domain, "0 1 0 1", program)];
+    import_with_report(&pdf_with(&[page], &[&extra[0], &extra[1]], None), &ImportOptions::default()).unwrap()
+}
+
+fn has_gradient(d: &Document, kind: GradientKind) -> bool {
+    let mut found = false;
+    d.walk(|n: &Node| found |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(g) if g.gradient.kind == kind)));
+    found
+}
+
+#[test]
+fn a_gradient_through_several_spot_inks_has_a_stop_where_its_tints_turn() {
+    // Harbor to Berry and back to 40 % Harbor.
+    let r = harbor_berry(&format!("{AXIAL} {}", ink_ramp(&[[1.0, 0.0], [0.0, 1.0], [0.4, 0.0]])), CYAN_MAGENTA);
+    assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.5, "Berry", 1.0), (1.0, "Harbor", 0.4)], "three stops");
+}
+
+#[test]
+fn an_alternate_color_visible_only_where_spot_inks_overlap_is_preserved() {
+    let ramp = "/Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >>";
+    let r = harbor_berry(&format!("{AXIAL} {ramp}"), "{ mul 0 exch 0 0 }");
+    let stops = gradient_stops(&r.document);
+    let first = stops.first().unwrap().color.to_rgb();
+    assert!(stops.iter().any(|s| s.swatch.is_none() && s.color.to_rgb()[1] < first[1] - 0.1), "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_sharp_change_between_spot_inks_of_one_color_keeps_both_inks() {
+    // The color never changes, only the ink: Harbor up to the middle, then Berry.
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let half = |tints: &str| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{tints}] /C1 [{tints}] /N 1 >>");
+    let axial =
+        format!("{AXIAL} /Function << /FunctionType 3 /Domain [0 1] /Functions [{} {}] /Bounds [0.5] /Encode [0 1 0 1] >>", half("1 0"), half("0 1"));
+    let by_function = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    for (what, r) in [
+        ("axial", harbor_berry(&axial, BOTH_CYAN)),
+        ("function-based", harbor_berry_by_function(&by_function, "{ pop 0.5 lt { 1 0 } { 0 1 } ifelse }", BOTH_CYAN)),
+    ] {
+        assert_linked(&r, &[(0.0, "Harbor", 1.0), (0.5, "Harbor", 1.0), (0.5, "Berry", 1.0), (1.0, "Berry", 1.0)], what);
+    }
+}
+
+#[test]
+fn a_function_based_shading_of_one_color_runs_along_the_axis_its_inks_change_along() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Harbor 1 - x, Berry x; then Harbor 1 - y, Berry y.
+    for (what, program, vertical) in [("across", "{ pop dup 1 exch sub exch }", false), ("up", "{ exch pop dup 1 exch sub exch }", true)] {
+        let r = harbor_berry_by_function(&entries, program, BOTH_CYAN);
+        assert_linked(&r, &[(0.0, "Harbor", 1.0), (1.0, "Berry", 1.0)], what);
+        let mut geoms = vec![];
+        r.document
+            .walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+        let [g] = geoms.as_slice() else { panic!("{what}: {geoms:?}") };
+        let along = g.end - g.start;
+        assert_eq!(along.y.abs() > along.x.abs(), vertical, "{what}: {g:?}");
+    }
+    // Inks that change along both axes have no one gradient.
+    let r = harbor_berry_by_function(&entries, "{ mul dup 1 exch sub exch }", BOTH_CYAN);
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_periodic_function_based_shading_of_one_color_runs_along_its_ink_axis() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Seventeen repeats up the page put every grid point in the same stripe.
+    let r = harbor_berry_by_function(&entries, "{ exch pop 17 mul dup truncate sub 0.5 lt { 1 0 } { 0 1 } ifelse }", BOTH_CYAN);
+    let mut geoms = vec![];
+    r.document
+        .walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+    let [g] = geoms.as_slice() else { panic!("{geoms:?}") };
+    let along = g.end - g.start;
+    assert!(along.y.abs() > along.x.abs(), "{g:?}");
+    let stops = gradient_stops(&r.document);
+    assert!(stops.iter().any(|s| s.swatch.as_deref() == Some("Harbor")));
+    assert!(stops.iter().any(|s| s.swatch.as_deref() == Some("Berry")));
+    assert!(!r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_function_based_shading_with_too_many_invisible_ink_changes_keeps_its_color_gradient() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Harbor rises along x while invisible Berry alternates 4096 times.
+    let r = harbor_berry_by_function(&entries, "{ pop dup 2048 mul dup truncate sub 0.5 lt { 0 } { 1 } ifelse }", "{ pop 0 0 0 }");
+    assert!(has_gradient(&r.document, GradientKind::Linear));
+    assert!(gradient_stops(&r.document).iter().any(|s| s.swatch.as_deref() == Some("Harbor") && (s.tint - 1.0).abs() <= Q));
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+    assert!(r.document.swatch("Berry").is_some_and(|s| s.spot));
+    // Berry alone, rising and falling 1024 times without a hard change: 2049 stops.
+    let r = harbor_berry_by_function(&entries, "{ pop 1024 mul dup truncate sub 2 mul 1 sub abs 0 exch }", "{ pop 0 0 0 }");
+    assert!(has_gradient(&r.document, GradientKind::Linear));
+    assert_eq!(gradient_stops(&r.document).len(), 2);
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn reading_ink_tints_leaves_enough_evaluations_to_read_the_color() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Berry changes 2000 times per shading without changing the color.
+    let copies = 10;
+    let program = "{ pop dup 1000 mul dup truncate sub 0.5 lt { 0 } { 1 } ifelse }";
+    let r = harbor_berry_by_function_drawn(copies, &entries, program, "{ pop 0 0 0 }");
+    let mut gradients = 0;
+    r.document.walk(|n: &Node| gradients += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
+    assert_eq!(gradients, copies, "{:?}", r.warnings);
+}
+
+#[test]
+fn a_function_based_shading_with_inks_changing_across_its_color_axis_warns() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Harbor changes the color along one axis. Berry is invisible and changes across that axis,
+    // with no tint on the center line where the stops are read.
+    for (program, vertical) in [("{ 0.5 sub abs }", false), ("{ exch 0.5 sub abs }", true)] {
+        let r = harbor_berry_by_function(&entries, program, "{ pop 0 0 0 }");
+        assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+        let mut geoms = vec![];
+        r.document
+            .walk(|n: &Node| geoms.extend(n.appearance.items.iter().filter_map(|i| if let Paint::Gradient(g) = i.paint() { g.geom } else { None })));
+        let [g] = geoms.as_slice() else { panic!("{geoms:?}") };
+        let along = g.end - g.start;
+        assert_eq!(along.y.abs() > along.x.abs(), vertical, "{g:?}");
+    }
+}
+
+#[test]
+fn a_conic_function_based_shading_warns_when_ink_tints_change_along_a_ray() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {} 0 R", first_extra(1) + 1);
+    // Berry is invisible and paints only outside the circle where the stops are read.
+    let tint = "{ pop 0 0 0 }";
+    let changing = "{ 2 copy exch atan 360 div 3 1 roll dup mul exch dup mul add 0.1 gt { 1 } { 0 } ifelse }";
+    let following = "{ exch atan 360 div dup 0.5 lt { 0 } { pop 0 1 } ifelse }";
+    for (program, lost) in [(changing, true), (following, false)] {
+        let r = harbor_berry_by_function(&entries, program, tint);
+        assert!(has_gradient(&r.document, GradientKind::Conic), "{program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), lost, "{program}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_conic_across_the_seam_with_too_many_invisible_ink_changes_keeps_its_color_gradient() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Seen from the side, on both sides of the seam: invisible Berry alternates some 1100 times
+    // on each, which together are more stops than a gradient may have.
+    let entries = format!("/ShadingType 1 /Domain [1 2 -1 1] /Matrix [50 0 0 50 0 50] /Function {} 0 R", first_extra(1) + 1);
+    let program = "{ exch atan 360 div dup 2250 mul dup truncate sub 0.5 lt { 1 } { 0 } ifelse }";
+    let r = harbor_berry_by_function(&entries, program, "{ pop 0 0 0 }");
+    assert!(has_gradient(&r.document, GradientKind::Conic));
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_diamond_function_based_shading_warns_when_ink_tints_change_along_a_square() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [-1 1 -1 1] /Matrix [50 0 0 50 50 50] /Function {} 0 R", first_extra(1) + 1);
+    // Berry is invisible and paints only on the half of the domain away from the stops.
+    let tint = "{ pop 0 0 0 }";
+    let changing = "{ 2 copy abs exch abs add 2 div 3 1 roll pop 0 lt { 1 } { 0 } ifelse }";
+    let following = "{ abs exch abs add 2 div dup 0.5 lt { 0 } { pop 0 1 } ifelse }";
+    for (program, lost) in [(changing, true), (following, false)] {
+        let r = harbor_berry_by_function(&entries, program, tint);
+        assert!(has_gradient(&r.document, GradientKind::Diamond), "{program}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), lost, "{program}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn a_function_based_shading_keeps_ink_stops_in_each_piece_that_can_keep_them() {
+    let _held = super::import_fidelity::SHADINGS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = format!("/ShadingType 1 /Domain [0 1 0 1] /Matrix [100 0 0 100 0 0] /Function {} 0 R", first_extra(1) + 1);
+    // Full Harbor to Berry and back, a hard change to half Harbor, then a curved ramp to half Berry.
+    // Both pieces have constant color, but only the first can keep its ink tints.
+    let program = concat!(
+        "{ pop dup 0.5 lt { dup 0.25 lt { 4 mul } { 4 mul 2 exch sub } ifelse dup 1 exch sub exch } ",
+        "{ 2 mul 1 sub dup mul 0.5 mul dup 0.5 exch sub exch } ifelse }"
+    );
+    let r = harbor_berry_by_function(&entries, program, BOTH_CYAN);
+    let stops = gradient_stops(&r.document);
+    let want = [(0.0, "Harbor", 1.0), (0.25, "Berry", 1.0), (0.5, "Harbor", 1.0), (0.5, "Harbor", 0.5), (1.0, "Berry", 0.5)];
+    assert_eq!(stops.len(), want.len(), "{stops:?}");
+    for (s, (offset, ink, tint)) in stops.iter().zip(want) {
+        assert_eq!(s.swatch.as_deref(), Some(ink), "{s:?}");
+        assert!((s.offset - offset).abs() <= Q && (s.tint - tint).abs() <= Q, "{s:?}");
+    }
+    assert!(r.warnings.iter().any(|w| w.contains("the inks of the stops only")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_gradient_that_turns_at_a_mix_of_two_spot_inks_is_rgb_there_with_a_warning() {
+    // Half Harbor and 80 % Berry together at the middle: one stop links to one swatch.
+    let r = harbor_berry(&format!("{AXIAL} {}", ink_ramp(&[[1.0, 0.0], [0.5, 0.8], [0.0, 1.0]])), CYAN_MAGENTA);
+    let stops = gradient_stops(&r.document);
+    assert!(stops.iter().any(|s| s.swatch.is_none() && matches!(s.color, Color::Rgb { .. })), "{stops:?}");
+    assert!(r.warnings.iter().any(|w| w.contains("several inks")), "{:?}", r.warnings);
+    assert!(["Harbor", "Berry"].iter().all(|n| r.document.swatch(n).is_some_and(|s| s.spot)), "both inks are still swatches");
+}
+
+#[test]
+fn one_gradient_stop_holds_one_spot_ink_with_process_plates_or_registration_alone() {
+    let func = "<< /FunctionType 4 /Domain [0 1 0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 5 >>\nstream\n{pop}\nendstream";
+    let names = ["Harbor", "Berry", "Cyan", "All", "None"].map(String::from);
+    let space = format!("/CS0 [/DeviceN [/Harbor /Berry /Cyan /All /None] /DeviceCMYK {} 0 R]", first_extra(1));
+    let file = craft::pdf::syntax::Pdf::new(pdf_with(&[page_with(&space, &[])], &[func], None)).unwrap();
+    let mut c = Colors::new(&file, vec![]);
+    let key = {
+        use craft::pdf::syntax::object::Object;
+        let tint = file.objects().into_iter().find(|o| matches!(o, Object::Stream(s) if s.dict().contains_key(b"FunctionType"))).unwrap();
+        format!("{:?}", craft::pdf::interpret::Function::new(&tint).unwrap())
+    };
+    let space = c.space_of(&format!("ColorSpace(DeviceN(DeviceN {{ tint_transform: {key} }}))"), 5, Some(&names));
+    assert_eq!(space, Space::Inks(0));
+    for (tints, fits) in [
+        ([0.0, 0.0, 0.0, 0.0, 0.0], true),
+        ([0.5, 0.0, 0.3, 0.0, 0.0], true),
+        ([0.5, 0.1, 0.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 0.0, 0.7, 0.0], true),
+        ([0.0, 0.0, 0.3, 0.7, 0.0], false),
+        ([0.5, 0.0, 0.0, 0.7, 0.0], false),
+    ] {
+        assert_eq!(c.fits_one_stop(space, &tints), fits, "{tints:?}");
+    }
+    // A colorant that paints nothing has no tint, and a tint stays within 0 to 1.
+    assert_eq!(c.ink_tints(space, &[1.5, -0.5, 0.2, 0.0, 0.9]).as_slice(), [1.0, 0.0, 0.2, 0.0, 0.0]);
+    assert!(c.ink_tints(Space::Cmyk, &[0.1, 0.2, 0.3, 0.4]).is_empty());
 }
 
 /// The spaces `/CS1` and `/CS2` of two inks (`[/{kind} {a} …]`, `[/{kind} {b} …]`) with the same

@@ -240,6 +240,11 @@ impl Recolor {
         self
     }
 
+    /// What one frame without input draws.
+    pub(crate) fn frame_shapes(&mut self) -> Vec<egui::Shape> {
+        self.fixture.frame_shapes()
+    }
+
     /// One frame with `events` and `modifiers` held.
     pub(crate) fn frame_with(&mut self, events: Vec<Event>, modifiers: Modifiers) -> &mut Self {
         self.fixture.hold(modifiers);

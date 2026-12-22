@@ -27,7 +27,7 @@ use crate::panels::{artboards, transform};
 /// Edit Artboards (the Artboard tool): a Transform section with the active artboard's reference
 /// point, position and size (a new W or H, preset or orientation goes to every selected artboard,
 /// in one undo step), its preset and orientation, and Move and Scale Artwork with Artboard; then an
-/// Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill
+/// Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill and Guide Label
 /// (also for every selected artboard), New Artboard and Delete Artboard; and Quick Actions:
 /// Rearrange All and Exit back to the Selection tool.
 pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -60,6 +60,7 @@ pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
                 });
             });
             artboard_fill_row(app, ui, i, ab.color);
+            crate::dialogs::artboard_guide_label::row(app, ui, i, ab.guide_label);
         }
         Grid::new(&HALVES).show(ui, |ui, _| {
             if Button::new(tl!("New Artboard")).sizing(Sizing::FillWidth).show(ui).clicked() {
@@ -71,14 +72,14 @@ pub(super) fn artboard_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     });
-    super::section(tl!("Quick Actions")).show(ui, |ui, _| {
-        Grid::new(&HALVES).show(ui, |ui, _| {
-            rearrange_button(ui, n);
-            Button::command(CommandRef::with_params("tool.select", json!({ "tool": "selection" })))
-                .label(tl!("Exit"))
-                .sizing(Sizing::FillWidth)
-                .show(ui);
-        });
+    super::section(tl!("Quick Actions")).show(ui, |ui, _| quick_actions_buttons(ui, n));
+}
+
+/// The Artboard tool's actions, shared with the standalone panel.
+pub(super) fn quick_actions_buttons(ui: &mut Ui, n: usize) {
+    Grid::new(&HALVES).show(ui, |ui, _| {
+        rearrange_button(ui, n);
+        Button::command(CommandRef::with_params("tool.select", json!({ "tool": "selection" }))).label(tl!("Exit")).sizing(Sizing::FillWidth).show(ui);
     });
 }
 
@@ -202,11 +203,13 @@ pub(crate) fn artboard_size_controls(
 }
 
 /// Artboard `i`'s Fill, its background `color`: the chip shows it (the None paint when the artboard
-/// has none) and a click on it opens the Color Picker for the artboard. The list sets None, White or
-/// Black (in the document's color mode) or opens the Color Picker.
+/// has none, the nearest printable color over a CMYK document) and a click on it opens the Color
+/// Picker for the artboard. The list sets None, White or Black (in the document's color mode) or
+/// opens the Color Picker.
 fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Option<Color>) {
     let fills = artboards::fill_colors(app);
     let shown = artboards::fill_name(app, color);
+    let drawn = color.map(|c| crate::panels::color::indicator_color(app, c));
     let mut entries: Vec<Entry<usize>> = artboards::FILLS.iter().enumerate().map(|(k, name)| Entry::new(k, *name)).collect();
     entries.push(Entry::new(artboards::FILLS.len(), "Color Picker…"));
     let current = artboards::FILLS.iter().position(|name| *name == shown).map_or(Mixed::Mixed, Mixed::Same);
@@ -214,7 +217,7 @@ fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Opt
     let mut pick = false;
     Field::new(tl!("Fill:")).show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
-            let paint = color.map_or(Paint::None, |c| Paint::Solid(Srgba::from_rgb_array(c.to_rgb())));
+            let paint = drawn.map_or(Paint::None, |c| Paint::Solid(Srgba::from_rgb_array(c.to_rgb())));
             // A click only reports: the app's Color Picker opens, not the chip's own popover. The chip is named apart from
             // the list beside it.
             let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Fill"))]);
