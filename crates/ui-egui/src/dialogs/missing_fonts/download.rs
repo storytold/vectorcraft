@@ -337,8 +337,12 @@ fn set_fonts(state: &mut State, fonts: Vec<Value>) {
 }
 
 /// After a download ended: the open documents are laid out in the fonts it installed, as after Add Fonts, and the
-/// dialog lists the fonts still missing, or closes when none is.
+/// dialog lists the fonts still missing, or closes when none is. While a script or a plug-in holds the documents, the
+/// ended download waits.
 pub(super) fn finish(app: &mut VectorcraftApp) {
+    if app.session.script_running() || app.session.plugin_calls_open() {
+        return;
+    }
     let Some(End { id, fonts, stopped }) = app.font_downloads.take_end() else { return };
     let mut warning = None;
     if fonts.iter().any(|(_, result)| result.is_ok()) {

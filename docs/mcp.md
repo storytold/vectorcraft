@@ -21872,9 +21872,10 @@ folder and no folder search.
 In the desktop app the Missing Fonts dialog (`ui.missingFontsDialog`) offers to download the missing fonts that the font
 list built into the app has under exactly the same family and style, or PostScript name, with their source and license,
 into the font store the Craft apps share. Looking the fonts up makes no request. Only the person using a Craft app turns
-font downloads on, with their own click. After that, a download starts when Download is pressed or when automation sets
-the dialog's `download` field and confirms it (`answer_dialog`). `docs/control-protocol.md` lists the dialog's fields.
-These are VectorCraft's own rules. The web build downloads no fonts.
+font downloads on, with their own click. After that, a download starts when Download is pressed or, in an app without
+automation roots, when automation sets the dialog's `download` field and confirms it (`answer_dialog`). With automation
+roots, only the person's own click downloads. `docs/control-protocol.md` lists the dialog's fields. These are
+VectorCraft's own rules. The web build downloads no fonts.
 
 A Type tool click, or a Selection or Direct Selection double-click, that would start editing type whose story (every
 frame threaded with it) is drawn in a font that isn't available as named, as `text.missingFonts` reads them, opens a

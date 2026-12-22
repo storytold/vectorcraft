@@ -42,6 +42,7 @@ fn test_index() -> Index {
             one_file_family("Halfway Sans3", "halfway", 2),
             one_file_family("Partial Sans3", "partial", 3),
             one_file_family("Refused Sans3", "refused", 4),
+            one_file_family("Scripts Sans3", "scripts", 7),
             { "family": "Zz Book", "license": "OFL", "license_path": null,
               "files": [file("ofl/book/Book.ttf", 16, "normal", 400, &["ZzBook-Book"])] },
             { "family": "Zz Display", "license": "OFL", "license_path": null,

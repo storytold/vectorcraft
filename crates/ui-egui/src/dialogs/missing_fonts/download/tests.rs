@@ -272,6 +272,28 @@ fn a_font_that_fails_stays_listed_with_the_reason() {
     assert_eq!(installed(&store), ["Partial Sans3", "Refused Sans3"]);
 }
 
+/// A running script holds the documents, so they take up the downloaded font once it ended.
+#[test]
+fn a_download_that_ends_during_a_script_waits_for_it() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("during-script"), &store);
+    dialog_on(&mut app, &["Scripts Sans3"]);
+    app.session.script_frames = true;
+    app.run("script.run", json!({"source": "$.writeln('running')", "name": "during-download.js"})).unwrap();
+    assert!(app.session.script_running());
+
+    set_field(&app, "download", json!(true)).unwrap();
+    answer_ok(&mut app);
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Scripts Sans3"]);
+    assert_eq!(family(&app).as_deref(), Some("Scripts Sans3"), "the dialog still lists the font");
+
+    assert!(app.session.script_abandon());
+    assert!(!app.session.script_running());
+    pump(&mut app);
+    assert!(!is_open::<MissingFontsDialog>(&app), "every font is available");
+}
+
 /// A file that installs but doesn't have the style the document names is not reported as a success.
 #[test]
 fn a_font_still_missing_after_its_download_says_so() {
