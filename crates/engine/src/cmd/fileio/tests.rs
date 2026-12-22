@@ -870,7 +870,7 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
 
     for look in LOOKS {
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_layer(look, s));
-        let web = |doc: &vectorcraft_doc::Document| webexport::render(doc, &webexport::WebSettings::default()).unwrap().rgba;
+        let web = |doc: &vectorcraft_doc::Document| webexport::render(doc, &webexport::WebSettings::default(), false).unwrap().rgba;
         assert_eq!(web(&template.0), web(&empty.0), "{look}: Save for Web");
         let preview = |doc: &vectorcraft_doc::Document| vectorcraft_render::encode::first_artboard(doc, 100).unwrap().pixels;
         assert_eq!(preview(&template.0), preview(&empty.0), "{look}: embedded preview");
