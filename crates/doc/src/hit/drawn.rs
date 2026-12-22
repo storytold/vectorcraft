@@ -19,7 +19,11 @@ pub(super) fn places_keys(n: &Node) -> bool {
 
 /// Object `id` of `doc` and the containers that hold it, the layer first.
 pub(super) fn lineage(doc: &Document, id: NodeId) -> Option<Vec<&Node>> {
-    let path = doc.index_path(id)?;
+    lineage_at(doc, &doc.index_path(id)?)
+}
+
+/// [`lineage`] of the object at the index path `path` of `doc`.
+fn lineage_at<'a>(doc: &'a Document, path: &[usize]) -> Option<Vec<&'a Node>> {
     let (first, rest) = path.split_first()?;
     let mut nodes: Vec<&Node> = vec![doc.layers.get(*first)?];
     for &i in rest {
@@ -60,6 +64,36 @@ pub fn drawn_object(doc: &Document, id: NodeId) -> Option<Cow<'_, Node>> {
     let (node, holders) = nodes.split_last()?;
     let here = if holders.iter().any(|n| places_keys(n)) { placed_chain(&nodes).pop()?.0 } else { Cow::Borrowed(*node) };
     Some(placed_within(&here).map_or(here, Cow::Owned))
+}
+
+/// The objects of `ids` that the blends that hold them draw away from where they are stored, each
+/// with its [`super::drawn_transform`]. Looks all of `ids` up in at most one walk of the tree, also
+/// those that `doc` does not hold.
+pub fn drawn_transforms(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Vec<(NodeId, Affine)> {
+    let paths = doc.index_paths(ids);
+    let moved = |(id, path): (NodeId, Vec<usize>)| Some((id, super::lineage_transform(&lineage_at(doc, &path)?)));
+    paths.into_iter().filter_map(moved).filter(|(_, m)| *m != Affine::IDENTITY).collect()
+}
+
+/// `doc` with the objects `ids` where the blends that hold them draw them ([`super::drawn_transform`]),
+/// for what measures a selection as the canvas shows it. `doc` itself when no blend moves one. An
+/// object inside another of `ids` goes with that one, and the keys of a blend in `ids` stay as
+/// stored ([`placed_within`] places them). The result is for measuring: the blends in it would turn
+/// a placed key again.
+pub fn drawn_document(doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> Cow<'_, Document> {
+    let ids: HashSet<NodeId> = ids.into_iter().collect();
+    let mut moved = drawn_transforms(doc, ids.iter().copied());
+    moved.retain(|(id, _)| doc.ancestry(*id).is_some_and(|up| !up.iter().any(|a| a != id && ids.contains(a))));
+    if moved.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let mut out = doc.clone();
+    for (id, m) in moved {
+        if let Some(n) = out.node_mut(id) {
+            n.transform(m, false);
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// A blend's key as the blend drew it before an edit of what the key holds.
@@ -108,6 +142,13 @@ impl HeldKeys {
         // A key inside another one settles first: it moves the bounds of the key around it.
         keys.sort_by_key(|k| std::cmp::Reverse(k.depth));
         Self(keys)
+    }
+
+    /// The keys among these that `copies` (each an object and its copy) were made of, as the copies:
+    /// a copy beside its key moves as the key itself would.
+    pub fn of_copies(self, copies: &[(NodeId, NodeId)]) -> Self {
+        let copy_of = |id: NodeId| copies.iter().find(|(from, _)| *from == id).map(|(_, to)| *to);
+        Self(self.0.into_iter().filter_map(|key| Some(HeldKey { id: copy_of(key.id)?, ..key })).collect())
     }
 
     /// Whether no key is turned, so [`HeldKeys::hold`] changes nothing.
