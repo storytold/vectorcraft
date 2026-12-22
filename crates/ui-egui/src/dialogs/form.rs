@@ -386,6 +386,10 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
         }
         ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
     };
+    if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
+        let decimals = if matches!(&p.spec, ParamSpec::Int { .. }) { 0 } else { 12 };
+        row = row.popup_slider_under_thumb().popup_slider_close_on_enter().typed_decimals(decimals);
+    }
     if let Some(unit) = unit {
         row = row.unit(unit);
     }

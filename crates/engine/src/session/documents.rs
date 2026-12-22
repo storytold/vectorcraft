@@ -142,6 +142,8 @@ impl Session {
             pending_paint: None,
             swatch_libraries: Default::default(),
             material_library_dir: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_material_source: None,
             graph_design_libraries: Default::default(),
             freeform_point: None,
             style_libraries: Default::default(),

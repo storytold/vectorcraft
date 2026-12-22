@@ -439,7 +439,7 @@ impl<'a> Writer<'a> {
                 self.warn(LIVE);
                 if self.nest < MAX_NEST {
                     let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
-                    let written = vectorcraft_effects::WrittenArt { hidden, clear: false, masks: false, patterns: true };
+                    let written = vectorcraft_effects::WrittenArt { hidden, clear: false, masks: false, nested: true };
                     if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }

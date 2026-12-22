@@ -1284,7 +1284,9 @@ Each parameter may also say how dialogs show it:
 | `help` | Shows what the parameter does when the pointer rests on its label (1–1,000 characters; line breaks allowed). |
 | `helpUrl` | Opens this `https://` page (at most 512 bytes) from a button after the field. |
 | `visibleWhen` | `{"pattern": ["lines", "crosshatch"], "outline": [true]}` shows the parameter only while each parameter it names (a checkbox or a choice declared before it) has one of the values listed and is shown itself. |
-| `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install. |
+| `widget` | `"slider"` shows an `int` parameter as a slider over `min..max` with its number field, moving by 1. A `number` parameter with `min` below `max` always shows a slider with its field, with or without the key. The key needs `min` below `max`, and an `int`'s range within ±9,007,199,254,740,992; on any other parameter, or with another value, the manifest is refused at install, except for `"popupSlider"` on API 5 or later as described below. |
+
+With `"api": 5` or later, `widget: "popupSlider"` puts the slider in a native popup opened from the number field. It supports bounded `number` and `int` parameters. You can still type a value directly, including fractional values for a `number`. Hosts without popup support reject the widget name at install.
 
 Within each section, fields keep their declaration order. A pair uses at most two columns when both controls fit,
 and wraps to successive rows in a narrow dialog. If a condition hides one member, the visible member uses its own
@@ -1827,6 +1829,9 @@ error names the kind. An importer that lists no kinds is read as before, and the
   width × height bytes in padded base64), `transform` (from pixel space, one unit a pixel, into the document) and
   `name`. All the images of one output hold at most 33,554,432 bytes of RGBA. The host checks both limits from the
   sizes the images give, and the length of `pixelsBase64`, before it decodes any pixels.
+  Optional `linkedPath` names an image beside the imported file or in a subfolder, using forward slashes. The supplied
+  pixels serve as its preview. The host follows the link through the normal document link rules. When the import has
+  no source path, the supplied pixels are embedded. Older hosts reject the unknown field.
 - `transform` is six finite numbers `[a, b, c, d, e, f]` within ±4,000,000 that don't flatten the object; left out,
   the identity. Type or an image that then reaches more than 4,000,000 pt from the origin is refused.
 - `layers` (kind `layer`): one or more top-level layers, bottom first, with at most 256 layers total including
@@ -2032,10 +2037,8 @@ per change of their input, parameters or paints (results are cached), not per fr
 ## Not in v1
 
 - Tools that make or change type, images or symbol instances, that delete objects, or that follow the pointer with no
-  button held, a drawing surface a panel paints itself, importers
-  that make linked images (an importer at `api` 4 makes point type, rectangular area type, type on a path,
-  embedded images, layers and artboards, see [importer output kinds](#importer-output-kinds)), and placed
-  importer files that stay linked to their file.
+  button held, a drawing surface a panel paints itself, and placed importer files that stay linked to their source
+  file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
 - Scripts can't run object filters (`plugin.*` commands are refused there), so a script doesn't change what Apply

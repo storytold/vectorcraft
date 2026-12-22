@@ -1806,6 +1806,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-http-url"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e#352e49044479550d90b81cc51db848ad80e4d21e"
+
+[[package]]
 name = "craft-i18n"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e#352e49044479550d90b81cc51db848ad80e4d21e"
@@ -1942,6 +1947,19 @@ dependencies = [
  "craft-ui",
  "egui",
  "serde",
+]
+
+[[package]]
+name = "craft-material-source"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e#352e49044479550d90b81cc51db848ad80e4d21e"
+dependencies = [
+ "craft-http-url",
+ "form_urlencoded",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]
@@ -8940,6 +8958,7 @@ dependencies = [
  "craft-geom",
  "craft-image-codecs",
  "craft-jxl",
+ "craft-material-source",
  "craft-materialx",
  "craft-mesh",
  "craft-mesh-ops",
