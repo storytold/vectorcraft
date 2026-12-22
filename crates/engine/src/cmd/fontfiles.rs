@@ -100,14 +100,18 @@ pub(crate) fn shown(path: &Path) -> String {
 }
 
 /// Whether the caller may be given the whole font file `face` is from: an installed or bundled font's
-/// always, a document's own font's only when a copy of it that a document uses may be read. A face
-/// released since it was found counts as a document's own.
+/// always, a document's own font's only when a copy of it that a document uses may be read, by the
+/// real path it was read from ([`super::openfont::may_give`]). A face released since it was found
+/// counts as a document's own.
 pub(crate) fn may_copy(face: &FontFace) -> bool {
+    use super::openfont::may_give;
+
     let db = FontDb::global();
-    let readable = |path: &Path| !path.as_os_str().is_empty() && crate::file_access::check_read(&path.to_string_lossy()).is_ok();
-    let copies = db.document_face_paths(face.id());
+    let copies = db.document_face_files(face.id());
     let installed = copies.is_none() && db.face_by_id(face.id()).is_some();
-    installed || face.path().is_some_and(readable) || copies.iter().flatten().any(|path| readable(path))
+    installed
+        || face.path().is_some_and(|path| may_give(path, face.real_path()))
+        || copies.iter().flatten().any(|file| may_give(&file.path, file.real.as_deref()))
 }
 
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those

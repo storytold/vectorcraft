@@ -17,9 +17,11 @@ use vectorcraft_doc::{Document, NodeKind, swatches::walk_with_masks};
 use vectorcraft_text::{DocumentFont, FontDb, FontFace, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Rules, Visitor};
-use super::fontfiles::{self, FontFiles, MAX_FONT_FILE, NOT_A_FILE, TOO_LARGE};
+use super::fontfiles::{self, FontFiles, MAX_FONT_FILE, TOO_LARGE};
+use super::openfont::{self, UNREADABLE};
 use super::{CommandSpec, EngineError, Result, Session, cmd, has_doc};
 use crate::DocState;
+use crate::file_access::ScopeHandle;
 
 /// The most bytes of font files read for a document at once.
 const MAX_READ_BYTES: u64 = 1 << 30;
@@ -36,8 +38,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(2);
 const NO_FOLDER: &str = "there is no Fonts folder next to the document";
 /// The note of a search that ended at one of its [`LIMITS`].
 const CUT_SHORT: &str = "the search of the document's Fonts folder stopped at its limit: some fonts may not have been found";
-/// Why a file isn't loaded.
-const UNREADABLE: &str = "the file can't be read as a font";
+/// Why a file isn't loaded, besides what [`openfont::open`] says.
 const TOO_LARGE_TO_SEARCH: &str = "its fonts are too large to search";
 const TOO_MUCH: &str = "the document's font files come to more than 1 GB";
 
@@ -126,11 +127,19 @@ struct AnySize {
     spent: AtomicBool,
     /// The files that couldn't be searched and why.
     failures: Mutex<Vec<(PathBuf, &'static str)>>,
+    /// What the caller may read: the files are looked at on other threads.
+    scope: ScopeHandle,
 }
 
 impl AnySize {
     fn new(wanted: &[WantedFont], bytes: u64) -> Self {
-        Self { fonts: FontFiles(WantedFonts::new(wanted)), bytes: AtomicU64::new(bytes), spent: AtomicBool::new(false), failures: Mutex::default() }
+        Self {
+            fonts: FontFiles(WantedFonts::new(wanted)),
+            bytes: AtomicU64::new(bytes),
+            spent: AtomicBool::new(false),
+            failures: Mutex::default(),
+            scope: ScopeHandle::capture_now(),
+        }
     }
 
     fn failures(&self) -> MutexGuard<'_, Vec<(PathBuf, &'static str)>> {
@@ -154,7 +163,14 @@ impl Visitor for AnySize {
             self.spent.store(true, Ordering::Relaxed);
             return vec![];
         }
-        let look = self.fonts.0.look_at(path);
+        let look = match self.scope.clone().run(|| openfont::open(path)) {
+            Ok(font) => self.fonts.0.look_at_opened(&font),
+            Err(why) => {
+                self.bytes.fetch_sub(LOOK_BYTES, Ordering::Relaxed);
+                self.failures().push((path.to_path_buf(), why));
+                return vec![];
+            }
+        };
         self.bytes.fetch_sub(LOOK_BYTES.saturating_sub(look.bytes), Ordering::Relaxed);
         if look.too_long {
             self.failures().push((path.to_path_buf(), TOO_LARGE_TO_SEARCH));
@@ -419,18 +435,18 @@ impl Search {
     /// The faces of the file at `path` that provide the fonts `items`, each with the font it
     /// provides; or why the file isn't used. `bytes`: what was read so far.
     fn faces_of(&self, path: &Path, items: &[usize], bytes: &mut u64) -> std::result::Result<Vec<(usize, Arc<FontFace>)>, String> {
-        crate::file_access::check_read(&path.to_string_lossy())?;
-        // Looked at again: the file may have been replaced with a link since it was listed.
-        let meta = std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file).ok_or(NOT_A_FILE)?;
+        // Checked again as it is opened: the file may have been replaced since it was listed.
+        let font = openfont::open(path)?;
+        let len = font.file.metadata().map_err(|_| UNREADABLE)?.len();
         // Before the bytes are read.
-        if meta.len() > MAX_FONT_FILE {
+        if len > MAX_FONT_FILE {
             return Err(TOO_LARGE.into());
         }
         let room = MAX_READ_BYTES.saturating_sub(*bytes);
-        if meta.len() > room {
+        if len > room {
             return Err(TOO_MUCH.into());
         }
-        let file = FontDb::global().read_unloaded_file(path, MAX_FONT_FILE.min(room));
+        let file = FontDb::global().read_opened_file(&font, MAX_FONT_FILE.min(room));
         *bytes += file.bytes;
         if file.too_long {
             // A suitcase font's length is known only as it is read.
@@ -530,6 +546,17 @@ pub(crate) fn snapshot_fonts(st: &DocState) -> Option<Arc<DocumentFonts>> {
         if !drawn.is_empty() {
             DocumentFonts::extend(&mut held, |db, to| db.share_snapshot_fonts(to, &drawn));
         }
+    }
+    held
+}
+
+/// Keep the faces of every open document, for work that also reads the documents `st` places: their
+/// type may be drawn in any of them.
+pub(crate) fn snapshot_every_font(st: &DocState) -> Option<Arc<DocumentFonts>> {
+    let mut held = st.document_fonts.clone();
+    let ids = FontDb::global().document_face_ids();
+    if !ids.is_empty() {
+        DocumentFonts::extend(&mut held, |db, to| db.share_snapshot_fonts(to, &ids));
     }
     held
 }
@@ -741,6 +768,127 @@ mod tests {
         let found = Search::of(st, None).unwrap().read_until(None, 0);
         apply(&mut s, uid, found).unwrap();
         assert!(!can_search_current_folder(s.doc().unwrap()));
+    }
+
+    /// A folder `allowed` with a font in `Fonts/a.ttf`, a font of the same name in `outside/a.ttf`,
+    /// read roots that hold only `allowed`, and a search for the font.
+    #[cfg(unix)]
+    struct Swapped {
+        dir: PathBuf,
+        path: PathBuf,
+        roots: Arc<crate::file_access::AutomationRoots>,
+        search: Search,
+        _temp: vectorcraft_testkit::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl Swapped {
+        fn new(label: &str, family: &str) -> Self {
+            let temp = vectorcraft_testkit::TempDir::new(label);
+            let dir = temp.canonicalize().unwrap();
+            for (folder, version) in [("allowed/Fonts", "Version 1.000"), ("outside", "Version 2.000")] {
+                std::fs::create_dir_all(dir.join(folder)).unwrap();
+                let name = (family, "Regular", version, "BesideSwappedSans-Regular");
+                std::fs::write(dir.join(folder).join("a.ttf"), vectorcraft_text::test_fonts::named_copy(false, name).unwrap()).unwrap();
+            }
+            let roots = crate::file_access::AutomationRoots::new(&[&dir.join("allowed")], &[]).unwrap().unwrap();
+            let search = Search {
+                wanted: vec![WantedFont { family: family.into(), style: "Regular".into(), installed: None }],
+                truncated: false,
+                versions: vec![BTreeSet::from([None])],
+                places: vec![dir.join("allowed/Fonts")],
+                rules: None,
+            };
+            Self { path: dir.join("allowed/Fonts/a.ttf"), dir, roots, search, _temp: temp }
+        }
+
+        /// Why the file isn't used when `swap` runs between the check of its path and its opening:
+        /// as it is looked at in the folder, and as its faces are read. `reset` runs in between.
+        fn refusals(&self, swap: fn(&Path), reset: fn(&Path)) -> [Option<String>; 2] {
+            use super::openfont::tests::before_next_open;
+            crate::file_access::confine(Some(&self.roots), || {
+                let files = AnySize::new(&self.search.wanted, 0);
+                assert_eq!(files.items(&self.path), [0]);
+                files.bytes.store(0, Ordering::Relaxed);
+                let dir = self.dir.clone();
+                before_next_open(move || swap(&dir));
+                assert_eq!(files.items(&self.path), [0; 0]);
+                assert_eq!(files.bytes.load(Ordering::Relaxed), 0);
+                let looked = files.failures().pop().map(|(_, why)| why.to_string());
+                reset(&self.dir);
+                assert_eq!(self.search.faces_of(&self.path, &[0], &mut 0).unwrap().len(), 1);
+                let dir = self.dir.clone();
+                before_next_open(move || swap(&dir));
+                [looked, self.search.faces_of(&self.path, &[0], &mut 0).err()]
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_in_place_of_a_checked_font_is_not_read() {
+        let swapped = Swapped::new("document-font-link", "Beside Link Swap Sans");
+        let swap = |dir: &Path| {
+            std::fs::rename(dir.join("allowed/Fonts/a.ttf"), dir.join("kept.ttf")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside/a.ttf"), dir.join("allowed/Fonts/a.ttf")).unwrap();
+        };
+        let reset = |dir: &Path| std::fs::rename(dir.join("kept.ttf"), dir.join("allowed/Fonts/a.ttf")).unwrap();
+        assert_eq!(swapped.refusals(swap, reset).map(Option::unwrap), [fontfiles::NOT_A_FILE; 2]);
+    }
+
+    /// Opening a pipe the usual way waits until something writes to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_put_in_place_of_a_checked_font_does_not_hold_the_search() {
+        let swapped = Swapped::new("document-font-pipe", "Beside Pipe Swap Sans");
+        let swap = |dir: &Path| {
+            let path = dir.join("allowed/Fonts/a.ttf");
+            std::fs::rename(&path, dir.join("kept.ttf")).unwrap();
+            assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        };
+        let reset = |dir: &Path| std::fs::rename(dir.join("kept.ttf"), dir.join("allowed/Fonts/a.ttf")).unwrap();
+        assert_eq!(swapped.refusals(swap, reset).map(Option::unwrap), [fontfiles::NOT_A_FILE; 2]);
+    }
+
+    /// The file opened is a plain one, so its real path tells that it is outside the read roots.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_folder_replaced_with_a_link_out_of_the_read_roots_gives_no_font() {
+        let swapped = Swapped::new("document-font-folder", "Beside Folder Swap Sans");
+        let swap = |dir: &Path| {
+            std::fs::rename(dir.join("allowed/Fonts"), dir.join("kept")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), dir.join("allowed/Fonts")).unwrap();
+        };
+        let reset = |dir: &Path| {
+            std::fs::remove_file(dir.join("allowed/Fonts")).unwrap();
+            std::fs::rename(dir.join("kept"), dir.join("allowed/Fonts")).unwrap();
+        };
+        assert_eq!(swapped.refusals(swap, reset).map(Option::unwrap), [openfont::OUTSIDE; 2]);
+    }
+
+    /// The bytes given out are those of the file that was read, not of what is at its path now.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_font_read_outside_the_read_roots_is_not_given_out_once_a_file_inside_takes_its_path() {
+        use crate::file_access::confine;
+
+        let _fonts = crate::adding_fonts();
+        let swapped = Swapped::new("document-font-given", "Beside Given Sans");
+        let (dir, fonts) = (&swapped.dir, swapped.dir.join("allowed/Fonts"));
+        std::fs::rename(&fonts, dir.join("kept")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), &fonts).unwrap();
+        let read = swapped.search.faces_of(&swapped.path, &[0], &mut 0).unwrap();
+        let face = read[0].1.clone();
+        let mut held = None;
+        hold(&mut held, vec![face.clone()]);
+        std::fs::remove_file(&fonts).unwrap();
+        std::fs::rename(dir.join("kept"), &fonts).unwrap();
+
+        assert!(confine(Some(&swapped.roots), || crate::file_access::check_read(&swapped.path.to_string_lossy())).is_ok());
+        assert!(!confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
+        assert!(fontfiles::may_copy(&face));
+        let inside = swapped.search.faces_of(&swapped.path, &[0], &mut 0).unwrap();
+        assert!(confine(Some(&swapped.roots), || fontfiles::may_copy(&inside[0].1)));
     }
 
     #[cfg(unix)]

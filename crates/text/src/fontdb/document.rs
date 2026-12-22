@@ -17,7 +17,16 @@ use super::{Arc, FontDb, FontFace, FontMatch};
 pub(super) struct DocumentFace {
     face: Arc<FontFace>,
     /// The file each document uses, by document number.
-    users: BTreeMap<u64, PathBuf>,
+    users: BTreeMap<u64, DocumentFontFile>,
+}
+
+/// A font file a document uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentFontFile {
+    /// The path it was opened by.
+    pub path: PathBuf,
+    /// The real path it was read from ([`FontFace::real_path`]).
+    pub real: Option<PathBuf>,
 }
 
 /// A font a document uses from a file of its own ([`FontDb::document_fonts`]).
@@ -90,9 +99,14 @@ impl FontDb {
         self.read_documents().iter().any(|held| held.face.id == id)
     }
 
-    /// The paths of the copies documents use for face `id`, if it is a document face or was
-    /// instanced from one ([`Self::instance`]).
-    pub fn document_face_paths(&self, id: u32) -> Option<Vec<PathBuf>> {
+    /// The ids of the faces documents use from files of their own.
+    pub fn document_face_ids(&self) -> HashSet<u32> {
+        self.read_documents().iter().map(|held| held.face.id).collect()
+    }
+
+    /// The copies documents use for face `id`, if it is a document face or was instanced from one
+    /// ([`Self::instance`]).
+    pub fn document_face_files(&self, id: u32) -> Option<Vec<DocumentFontFile>> {
         let mut base = id;
         {
             let instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,7 +171,7 @@ impl FontDb {
     }
 
     /// Let the document numbered `user` use `faces`, taken from font files
-    /// ([`FontDb::read_unloaded_file`]). A face that a document already uses, from a file with the same
+    /// ([`FontDb::read_opened_file`]). A face that a document already uses, from a file with the same
     /// bytes, is shared with it. → whether the available fonts changed.
     pub fn use_document_fonts(&self, user: u64, faces: Vec<Arc<FontFace>>) -> bool {
         #[cfg(any(test, feature = "test-fonts"))]
@@ -166,7 +180,8 @@ impl FontDb {
         {
             let mut documents = self.write_documents();
             for face in faces {
-                let file = face.path().map(Path::to_path_buf).unwrap_or_default();
+                let file =
+                    DocumentFontFile { path: face.path().map(Path::to_path_buf).unwrap_or_default(), real: face.real_path().map(Path::to_path_buf) };
                 if let Some(held) = documents.iter_mut().find(|held| same_face(&held.face, &face)) {
                     held.users.insert(user, file);
                 } else {
@@ -238,7 +253,7 @@ impl FontDb {
     /// The fonts the document numbered `user` uses from files of its own, by family, style and file.
     pub fn document_fonts(&self, user: u64) -> Vec<DocumentFont> {
         let own: Vec<_> =
-            self.read_documents().iter().filter_map(|held| held.users.get(&user).map(|file| (held.face.clone(), file.clone()))).collect();
+            self.read_documents().iter().filter_map(|held| held.users.get(&user).map(|file| (held.face.clone(), file.path.clone()))).collect();
         let mut out: Vec<DocumentFont> = own
             .iter()
             .map(|(f, file)| {
@@ -479,10 +494,10 @@ mod tests {
         let made = db.instance(&base, &std::collections::BTreeMap::from([(tag, f64::from(far))]));
         assert_ne!(made.id(), base.id());
         assert!(db.face_by_id(made.id()).is_some());
-        assert_eq!(db.document_face_paths(made.id()), Some(vec![path]));
+        assert_eq!(db.document_face_files(made.id()), Some(vec![DocumentFontFile { path, real: None }]));
         assert!(db.release_document_fonts(1));
         assert!(db.face_by_id(made.id()).is_none());
-        assert_eq!(db.document_face_paths(made.id()), None);
+        assert_eq!(db.document_face_files(made.id()), None);
     }
 
     #[test]

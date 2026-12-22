@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
-use super::face::{FontBytes, file_stamp};
+use super::face::{FileStamp, FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::enumerate_faces;
 use super::{Arc, FontDb, FontFace, Path, PathBuf};
@@ -72,29 +72,12 @@ impl FontDb {
             // Read before the bytes, so a face loaded from them ([`Self::load_read_face`]) leaves at
             // the next rescan once the file is written again ([`FontDb::load_system_fonts`]).
             let stamp = file_stamp(path);
-            let (files, bytes) = if crate::suitcase::is_suitcase(path) {
-                match crate::suitcase::read_fonts_within(path, max_len) {
-                    (_, n, true) => return UnloadedFile { bytes: n, too_long: true, ..Default::default() },
-                    (fonts, n, false) => (fonts, n),
-                }
+            let read = if crate::suitcase::is_suitcase(path) {
+                crate::suitcase::read_fonts_within(path, max_len)
             } else {
-                match read_within(path, max_len) {
-                    Some((data, n)) if n <= max_len => (vec![data], n),
-                    Some((_, n)) => return UnloadedFile { bytes: n, too_long: true, ..Default::default() },
-                    None => return UnloadedFile::default(),
-                }
+                std::fs::File::open(path).map(|file| file_within(&file, max_len)).unwrap_or_default()
             };
-            let mut faces = vec![];
-            for data in files {
-                let data = Arc::new(data);
-                for (i, spec) in enumerate_faces(&data) {
-                    if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
-                        f.file_stamp = stamp;
-                        faces.push(Arc::new(f));
-                    }
-                }
-            }
-            UnloadedFile { faces, bytes, too_long: false }
+            unloaded(read, path, None, stamp)
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -203,15 +186,40 @@ fn file_len(path: &Path) -> u64 {
     }
 }
 
-/// The file at `path`, read no further than one byte past `max_len`, with the bytes read: more than
-/// `max_len` when the file is longer. None when it cannot be read.
+/// The font files read from one file, the bytes read, and whether it is longer than the limit (then
+/// no font files).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_within(path: &Path, max_len: u64) -> Option<(Vec<u8>, u64)> {
-    use std::io::Read;
+type FilesRead = (Vec<Vec<u8>>, u64, bool);
+
+/// The open file `file` from its start, read no further than one byte past `max_len`. No font files
+/// and no bytes when it cannot be read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn file_within(mut file: &std::fs::File, max_len: u64) -> FilesRead {
+    use std::io::{Read, Seek};
     let mut data = Vec::new();
-    std::fs::File::open(path).ok()?.take(max_len.saturating_add(1)).read_to_end(&mut data).ok()?;
+    if file.rewind().and_then(|()| file.take(max_len.saturating_add(1)).read_to_end(&mut data)).is_err() {
+        return FilesRead::default();
+    }
     let n = data.len() as u64;
-    Some((data, n))
+    if n > max_len { (vec![], n, true) } else { (vec![data], n, false) }
+}
+
+/// The faces of the font files `read` from the file at `path`, whose real path was `real` and whose
+/// stamp was `stamp` when it was read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn unloaded((files, bytes, too_long): FilesRead, path: &Path, real: Option<&Path>, stamp: Option<FileStamp>) -> UnloadedFile {
+    let mut faces = vec![];
+    for data in files {
+        let data = Arc::new(data);
+        for (i, spec) in enumerate_faces(&data) {
+            if let Some(mut f) = make_face(FontBytes::Owned(data.clone()), i, spec, Some(path.to_path_buf())) {
+                f.file_stamp = stamp;
+                f.real_path = real.map(Path::to_path_buf);
+                faces.push(Arc::new(f));
+            }
+        }
+    }
+    UnloadedFile { faces, bytes, too_long }
 }
 
 #[cfg(test)]

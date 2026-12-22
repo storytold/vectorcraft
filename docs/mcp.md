@@ -21837,6 +21837,8 @@ not loaded and is named in `notes` (in `warnings` of `document.open`), 10 files 
 most 1000 fonts are looked for and 1 GB is read. The command checks the 10-second limit before each file read.
 Search notes report limits that were reached and the count of unreadable folder entries. Links are not followed, and
 folders more than 8 levels below the `Fonts` folder are skipped. The first 64 fonts of a collection file are looked at.
+A font file is checked against the automation read roots by its path and, once it is open, by its real path (FreeBSD
+doesn't give the real path of an open file, so only the path is checked there); its fonts are read from that open file.
 Export, print, PDF and File › Package use these fonts as they use installed ones. Without a `Fonts` folder next to the
 document, as always on the web, `text.useDocumentFonts` is an error. These are VectorCraft's own rules.
 

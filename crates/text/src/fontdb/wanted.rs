@@ -1,8 +1,8 @@
 use super::names::norm;
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{file_face_names_counted, is_font_file};
+use super::scan::{file_face_names_counted, is_font_file, opened_face_names};
 use super::traits::FaceStyle;
-use super::{FontFace, HashMap, Path};
+use super::{FontFace, HashMap, OpenedFont, Path};
 
 /// A font a document names that isn't available, to look for in font files ([`WantedFonts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,14 +85,35 @@ impl WantedFonts {
             if !is_font_file(path) && !crate::suitcase::is_suitcase(path) {
                 return LookedAt::default();
             }
-            let (faces, bytes, too_long) = file_face_names_counted(path, Self::SEARCH_FACES, Self::SEARCH_READ);
-            LookedAt { fonts: self.provided_by_faces(&faces), readable: !faces.is_empty(), too_long, bytes }
+            self.looked_at(file_face_names_counted(path, Self::SEARCH_FACES, Self::SEARCH_READ))
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = path;
             LookedAt::default()
         }
+    }
+
+    /// [`Self::look_at`] for an open file.
+    pub fn look_at_opened(&self, font: &OpenedFont) -> LookedAt {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !is_font_file(&font.path) && font.fork.is_none() {
+                return LookedAt::default();
+            }
+            self.looked_at(opened_face_names(font, Self::SEARCH_FACES, Self::SEARCH_READ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = font;
+            LookedAt::default()
+        }
+    }
+
+    /// The look at a file with `faces`, of which `bytes` were read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn looked_at(&self, (faces, bytes, too_long): (Vec<FaceStyle>, u64, bool)) -> LookedAt {
+        LookedAt { fonts: self.provided_by_faces(&faces), readable: !faces.is_empty(), too_long, bytes }
     }
 
     /// Whether `face` alone provides one of the fonts, as [`Self::provided_by`] tells of a file. A

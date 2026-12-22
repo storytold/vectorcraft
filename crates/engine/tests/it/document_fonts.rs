@@ -431,6 +431,24 @@ fn a_prepared_package_skips_another_documents_font_outside_its_read_roots() {
     assert_eq!(reply["skippedFonts"], json!([]));
 }
 
+/// The package reads the document it places as it is written, after the only document that loaded the
+/// font of the placed one has closed.
+#[test]
+fn a_prepared_package_keeps_the_font_of_a_document_it_places() {
+    let family = "Beside Placed Package Sans";
+    let dir = TempDir::new("beside-placed-package");
+    let (_, placed) = package(&dir, "placed", family, &[("Placed.ttf", &font(family, "Version 1.000"))]);
+    let mut s = Session::new();
+    open(&mut s, &placed);
+    s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+    s.execute("file.place", &json!({"path": placed, "link": true})).unwrap();
+    s.execute("document.save", &json!({"path": dir.join("outer.vectorcraft")})).unwrap();
+    let job = s.prepare_package(&json!({"report": false})).unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    let reply = job.write(&mut |_, _| Ok(())).unwrap();
+    assert_eq!((&reply["fonts"], &reply["skippedFonts"]), (&json!(1), &json!([])), "{reply}");
+}
+
 /// A font that may only be embedded whole goes into an SVG as its whole file, so it needs the same
 /// access as a packaged copy.
 #[test]

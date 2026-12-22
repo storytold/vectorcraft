@@ -181,10 +181,7 @@ fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap
         if crate::suitcase::fork_len(path) > max_read {
             return (vec![], 0, true);
         }
-        let (fonts, bytes, too_long) = crate::suitcase::read_fonts_within(path, max_read);
-        let faces =
-            fonts.into_iter().flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap, &mut 0)).collect();
-        return (faces, bytes, too_long);
+        return fork_face_names(crate::suitcase::read_fonts_within(path, max_read), max_faces, max_read, read_cmap);
     }
     let mut read = 0;
     let faces = match std::fs::File::open(path) {
@@ -192,6 +189,33 @@ fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap
         Err(_) => vec![],
     };
     (faces, read, false)
+}
+
+/// [`file_face_names_counted`] for an open file.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn opened_face_names(font: &super::OpenedFont, max_faces: u32, max_read: u64) -> (Vec<FaceStyle>, u64, bool) {
+    if let Some(fork) = &font.fork {
+        if fork.metadata().is_ok_and(|m| m.len() > max_read) {
+            return (vec![], 0, true);
+        }
+        return fork_face_names(crate::suitcase::fonts_within(fork, max_read), max_faces, max_read, false);
+    }
+    let mut read = 0;
+    let faces = reader_face_names_within(&font.file, max_faces, max_read, false, &mut read);
+    (faces, read, false)
+}
+
+/// The styles of the `fonts` read from a resource fork, with the bytes read and whether the fork is
+/// too long, as [`file_face_names_reading`] gives them.
+#[cfg(not(target_arch = "wasm32"))]
+fn fork_face_names(
+    (fonts, bytes, too_long): (Vec<Vec<u8>>, u64, bool),
+    max_faces: u32,
+    max_read: u64,
+    read_cmap: bool,
+) -> (Vec<FaceStyle>, u64, bool) {
+    let names = |font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap, &mut 0);
+    (fonts.into_iter().flat_map(names).collect(), bytes, too_long)
 }
 
 /// The faces [`file_face_names_reading`] gives for the font file `file` reads. `read`, 0 at first,

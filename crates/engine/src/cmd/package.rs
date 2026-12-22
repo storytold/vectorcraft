@@ -648,7 +648,12 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = st.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None, document_fonts: st.document_fonts() })
+    // The documents placed in it are read as the package is written, and their type may be drawn in
+    // any open document's fonts.
+    let mut places = false;
+    super::links::with_brush_art(&doc).visit_placed(|_, _| places = true);
+    let document_fonts = if o.copy_fonts && places { super::documentfonts::snapshot_every_font(st) } else { st.document_fonts() };
+    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None, document_fonts })
 }
 
 impl Package {
