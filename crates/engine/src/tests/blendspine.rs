@@ -418,12 +418,15 @@ fn a_text_key_hits_on_its_inline_graphics_by_artwork() {
         }
         let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [key.0, other.0], "steps": 1})).unwrap());
         let by_art = HitOptions { tol: 0.25, scope: Some(blend), painted_live_art_only: true, ..Default::default() };
-        let at = |x, opt| hit_test(&s.doc().unwrap().doc, Point::new(x, 92.0), opt).map(|hit| hit.leaf);
-        assert_eq!(at(20.0, by_art), draws.then_some(key), "{symbol}: on the inline graphic");
+        // A graphic is as tall as the font size and centered on the capitals. Nested type is measured
+        // by its line, which is taller than the graphic in it, so the nested square is drawn about
+        // 9 pt wide from x = 10, and the square itself 12 pt wide.
+        let at = |x, opt| hit_test(&s.doc().unwrap().doc, Point::new(x, 96.0), opt).map(|hit| hit.leaf);
+        assert_eq!(at(14.0, by_art), draws.then_some(key), "{symbol}: on the inline graphic");
         if draws {
             let bounds = HitOptions { painted_live_art_only: false, ..by_art };
-            assert_eq!(at(45.0, bounds), Some(key), "{symbol}: the space is in the text's bounds");
-            assert_eq!(at(45.0, by_art), None, "{symbol}: in the space");
+            assert_eq!(at(30.0, bounds), Some(key), "{symbol}: the space is in the text's bounds");
+            assert_eq!(at(30.0, by_art), None, "{symbol}: in the space");
         }
     }
 }
