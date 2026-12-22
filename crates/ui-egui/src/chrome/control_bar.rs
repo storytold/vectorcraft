@@ -121,7 +121,8 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         Row::new().show(ui, |ui, _| {
             Text::new(label).show(ui);
             for &(icon, tip, id, to) in buttons {
-                if IconButton::new(IconId::new(icon)).label(tip).show(ui).clicked() {
+                let enabled = id != "path.join" || crate::menus::enabled(app, id);
+                if IconButton::new(IconId::new(icon)).label(tip).enabled(enabled).show(ui).clicked() {
                     run = Some((id, to.map_or_else(|| json!({}), |to| json!({ "to": to }))));
                 }
             }
@@ -195,6 +196,7 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
 #[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
+    allow_snapping: bool,
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
     /// View › Snap to Point.
@@ -218,6 +220,7 @@ impl SnapChecks {
     pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
+            allow_snapping: prefs.allow_snapping,
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
@@ -236,6 +239,7 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
     let preference =
         |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
     let sections = [
+        vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
         vec![
             toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
             toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),

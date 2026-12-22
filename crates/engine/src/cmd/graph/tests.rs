@@ -471,6 +471,43 @@ fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     (s, id, copy.id, art[0], mark.id)
 }
 
+/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
+#[test]
+fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let frame = NodeId(
+        s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Frame", "size": 20, "area": {"width": 120, "height": 40}})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.set", &json!({"ids": [frame.0]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Frame"})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "seriesIndexes": [0], "design": "Frame"})).unwrap();
+    let generated = {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let mut found = None;
+        series(&n, 0).walk(&mut |node| {
+            if matches!(&node.kind, NodeKind::Text(t) if t.type_path_outline().is_some()) {
+                found = Some(node.id);
+            }
+        });
+        found.expect("the generated design copy retains its area-text frame")
+    };
+    assert!(s.doc().unwrap().doc.is_graph_design_art(generated));
+    s.execute("select.typePath", &json!({"ids": [generated.0]})).unwrap();
+
+    let defaults = format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors));
+    let appearance = s.doc().unwrap().doc.node(generated).unwrap().appearance.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let err = s.execute("paint.editGradient", &json!({"typePath": true, "kind": "linear"})).unwrap_err().to_string();
+    assert!(err.contains("exactly one selected text frame"), "{err}");
+    assert_eq!(format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors)), defaults);
+    assert_eq!(s.doc().unwrap().doc.node(generated).unwrap().appearance, appearance);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
 #[test]
 fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
     let (mut s, _, _, art, _) = design_art();

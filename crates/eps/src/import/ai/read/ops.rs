@@ -60,7 +60,10 @@ impl<'a> Reader<'a> {
             // a string that swallows the rest of the layer.
             let key = o.entries.last().and_then(|(k, _)| k.as_deref());
             if ascii85_follows(&o.ty, key) {
-                let data = self.lex.skip_past(b"~>");
+                // The end may be split across two lines: skip past its first copy, as it is written.
+                let rest = self.lex.rest();
+                let end = crate::import::lex::ascii85_end(rest).and_then(|e| rest.get(e)).unwrap_or(&b"~>"[..]);
+                let data = self.lex.skip_past(end);
                 if o.ty == "ForeignObject" {
                     self.foreign_data = Some(data.to_vec());
                 }
@@ -1952,7 +1955,8 @@ pub(super) struct Dictionaries<'s> {
     no_end: Vec<Option<String>>,
 }
 
-/// Where the ASCII85 data at the start of `rest` stops: just past its `~>`, or at the comment that
+/// Where the ASCII85 data at the start of `rest` stops: just past its `~>` (on one line or split
+/// across two, [`crate::import::lex::ascii85_end`]), or at the comment that
 /// comes first with a marker of `section`, the begin and end markers of the section being scanned
 /// (no begin marker when it's empty). A line of the data that reads as one of them counts as the
 /// marker. `None` when `rest` has neither.
@@ -1969,8 +1973,10 @@ fn data_end(rest: &[u8], section: Option<(&str, &str)>) -> Option<usize> {
                 return Some(at);
             }
         }
-        if let Some(i) = line.windows(2).position(|w| w == b"~>") {
-            return Some(at + i + 2);
+        // The `~>` may be split: `~` ends this line and the next starts with `%>`.
+        let window = rest.get(at..(at + line.len() + 4).min(rest.len())).unwrap_or_default();
+        if let Some(stop) = crate::import::lex::ascii85_end(window).filter(|e| e.start < line.len()) {
+            return Some(at + stop.end);
         }
         at += line.len() + 1;
     }
@@ -2249,6 +2255,9 @@ mod tests {
     fn data_stops_at_its_end_or_a_marker_of_the_section() {
         let section = Some(("BeginTextDocument", "EndTextDocument"));
         assert_eq!(data_end(b"\n%_(a~>\n%AI11_EndTextDocument\n", section), Some(7));
+        // The end split across two lines, LF or CR LF.
+        assert_eq!(data_end(b"\n%_(a~\n%>\n%AI11_EndTextDocument\n", section), Some(9));
+        assert_eq!(data_end(b"\r\n%_(a~\r\n%>\r\n%AI11_EndTextDocument\r\n", section), Some(11));
         assert_eq!(data_end(b"\n%_(a\n%AI11_EndTextDocument\n", section), Some(6));
         assert_eq!(data_end(b"\n%_(a\n%AI11_BeginTextDocument\n", section), Some(6));
         // Bytes that aren't UTF-8 after the marker, as the scan reads a comment.

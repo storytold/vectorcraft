@@ -42,6 +42,7 @@ use vectorcraft_doc::OrientedBox;
 
 use crate::bbox::{Handle, move_delta, rotate_for_drag_ticked, scale_for_drag};
 use crate::corners::{self, CornerDrag};
+use crate::drawn::transform_on_canvas;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{DrawSnap, Leave, PointSnap, ShownTargets, TangentLine, Targets, square};
 use crate::pie::{self, PieDrag};
@@ -108,7 +109,8 @@ pub struct ShapeTool {
     began: bool,
     pub sides: u32,
     pub points: u32,
-    /// The anchors an ellipse has (the Ellipse dialog opens on it); 4 is a live ellipse.
+    /// The anchors an ellipse has (the Ellipse dialog opens on it). 4 is a live ellipse; another
+    /// count is one while the `keepEllipseAnchorsLive` preference is on, which the engine reads.
     pub anchors: u32,
     pub corner_radius: f64,
     /// Star inner radius as a fraction of the outer radius.
@@ -405,7 +407,7 @@ impl ShapeTool {
                 if ev.mods.alt {
                     params["drawBehind"] = json!(true);
                 }
-                out.push(Action::Preview("object.transform".into(), params));
+                out.push(Action::Preview("object.transform".into(), transform_on_canvas(cx, params)));
                 out
             }
             (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
@@ -418,7 +420,7 @@ impl ShapeTool {
                 if ev.mods.alt {
                     params["drawBehind"] = json!(true);
                 }
-                vec![Action::Preview("object.transform".into(), params)]
+                vec![Action::Preview("object.transform".into(), transform_on_canvas(cx, params))]
             }
             (PointerKind::Drag, SelectionDrag::Scale { handle, bx, areas, snap, last }) => {
                 // As the Selection tool scales: in the box's own frame, the moved handle snapped,
@@ -445,7 +447,7 @@ impl ShapeTool {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);
                 }
-                vec![Action::Preview(cmd.into(), params)]
+                vec![Action::Preview(cmd.into(), transform_on_canvas(cx, params))]
             }
             (PointerKind::Up, SelectionDrag::Move { began, .. }) => {
                 let began = *began;

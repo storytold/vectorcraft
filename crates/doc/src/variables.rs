@@ -189,9 +189,10 @@ impl Document {
         if self.variables.bindings.keys().all(|id| self.node(*id).is_some()) {
             return;
         }
-        let mut bindings = std::mem::take(&mut self.variables.bindings);
-        bindings.retain(|id, _| self.node(*id).is_some());
-        self.variables.bindings = bindings;
+        // A deletion can leave many stale lookup paths. Find all surviving bindings in one
+        // batched lookup instead of walking the tree again for each missing object.
+        let paths = self.index_paths(self.variables.bindings.keys().copied());
+        self.variables.bindings.retain(|id, _| paths.contains_key(id));
     }
 
     /// Whether a variable of `kind` may be bound to the object `id`: it is in the document,

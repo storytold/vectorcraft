@@ -18,6 +18,10 @@ pub struct Features {
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub glyph_metric_links: BTreeMap<char, craft_font_metrics::Links>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variation_sequences: Vec<VariationSequence>,
     /// Imported fonts retain their source convention. New metrics use TrueType point bounds by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub true_type_bearings: Option<bool>,
@@ -183,6 +187,15 @@ pub struct GlyphMetrics {
     pub left_bearing: i16,
 }
 
+/// Maps a Unicode variation sequence to the nominal glyph or a named unencoded glyph.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VariationSequence {
+    pub base: char,
+    pub selector: char,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glyph: Option<String>,
+}
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -193,6 +206,8 @@ impl Default for Features {
             preview_weight: 400,
             preview_alternate: 0,
             glyph_metrics: BTreeMap::new(),
+            glyph_metric_links: BTreeMap::new(),
+            variation_sequences: Vec::new(),
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
@@ -225,6 +240,7 @@ pub(crate) struct Plan {
     pub metadata: FontMetadata,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
+    pub variation_sequences: Vec<VariationSequence>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub(crate) gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
     pub(crate) gradient_layers: BTreeMap<(char, usize), vectorcraft_color::GradientPaint>,
@@ -312,6 +328,7 @@ impl Plan {
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
+            && self.variation_sequences.is_empty()
             && self.layers.is_empty()
             && !self.is_variable()
             && self.replacements.is_empty()
@@ -619,7 +636,56 @@ fn mapped_composition(
         sort_marks(&mut classified, shaper);
         chars = compose_marks(classified, |a, b| shaper.compose(a, b, hebrew_mark_positioning).filter(mapped));
     }
+    if shaper == ShaperNormalization::Khmer {
+        reorder_khmer_prebase(&mut chars, reading);
+    }
     (chars != original).then(|| chars.into_iter().collect())
+}
+
+/// Reorder the pre-base vowel sign and the coeng-ro subscript of a Khmer syllable.
+/// A shaped input can start before a syllable or include the pre-base vowel of the
+/// syllable after it, so preserve those existing prefix forms.
+fn reorder_khmer_prebase(chars: &mut [char], reading: Reading) {
+    const PREBASE: char = '\u{17c1}';
+    const COENG: char = '\u{17d2}';
+    const RO: char = '\u{179a}';
+    let base = |ch| matches!(ch, '\u{1780}'..='\u{17a2}' | '\u{17a5}'..='\u{17b3}' | DOTTED_CIRCLE);
+    let mut start = 0;
+    while start < chars.len() {
+        if !base(chars[start]) || start > 0 && chars[start - 1] == COENG {
+            start += 1;
+            continue;
+        }
+        let after_robatic = |i: usize| {
+            let joiner = matches!(chars.get(i), Some('\u{200c}' | '\u{200d}'));
+            let sign = i + usize::from(joiner);
+            if matches!(chars.get(sign), Some('\u{17c9}' | '\u{17ca}')) { sign + 1 } else { i }
+        };
+        let mut end = after_robatic(start + 1);
+        let mut coeng_ro = None;
+        for _ in 0..2 {
+            if chars.get(end) != Some(&COENG) || !chars.get(end + 1).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if reading == Reading::Shaped && chars[end + 1] == RO && chars.get(end + 2).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if chars[end + 1] == RO && coeng_ro.is_none() {
+                coeng_ro = Some(end);
+            }
+            end = after_robatic(end + 2);
+        }
+        let next_base = chars.get(end + 1).is_some_and(|&ch| base(ch))
+            || chars.get(end + 1..end + 3).is_some_and(|prefix| prefix == [COENG, RO]) && chars.get(end + 3).is_some_and(|&ch| base(ch));
+        let prebase = chars.get(end) == Some(&PREBASE) && !(reading == Reading::Shaped && next_base);
+        if let Some(ro) = coeng_ro {
+            chars[start..ro + 2].rotate_right(2);
+        }
+        if prebase {
+            chars[start..=end].rotate_right(1);
+        }
+        start = end + usize::from(prebase);
+    }
 }
 
 /// The Thai and Lao shaper's preprocessing: each sara am becomes nikhahit and sara aa, mapped or not,
@@ -1224,7 +1290,25 @@ impl Features {
     }
 
     /// Check the preview settings, the italic angle and the metadata, which need no glyph mapping.
+    fn validate_variation_values(&self) -> Result<(), String> {
+        let mut variation_pairs = BTreeSet::new();
+        for sequence in &self.variation_sequences {
+            if !craft_font_cmap::is_variation_selector(sequence.selector) || craft_font_cmap::is_variation_selector(sequence.base) {
+                return Err(format!(
+                    "Use a base character and a Unicode variation selector.\n{} U+{:04X}",
+                    sequence.base,
+                    u32::from(sequence.selector)
+                ));
+            }
+            if !variation_pairs.insert((sequence.base, sequence.selector)) {
+                return Err(format!("Duplicate Unicode variation sequence.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_values(&self) -> Result<(), String> {
+        self.validate_variation_values()?;
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
@@ -1242,6 +1326,22 @@ impl Features {
         self.metadata.validate()
     }
 
+    pub(crate) fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.validate_variation_values()?;
+        for sequence in &self.variation_sequences {
+            match &sequence.glyph {
+                Some(name) if !named(name) => {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                None if !nominal(sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
+                    return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
         self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
@@ -1250,6 +1350,8 @@ impl Features {
         self.font_metrics.validate(letters.baseline)?;
         let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
+        self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
+        plan.variation_sequences.clone_from(&self.variation_sequences);
         // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
         // shaper finds it for Hebrew text whenever the font positions marks.
         let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
@@ -1694,6 +1796,59 @@ impl Features {
         Ok(masters)
     }
 
+    /// Resolve the saved links against the current drawing and numeric metrics. Keep the previous
+    /// values on any error, including a missing source, cycle or an out-of-range result.
+    pub fn updated_linked_metrics(&self, letters: &Letters) -> Result<BTreeMap<char, GlyphMetrics>, String> {
+        use craft_font_metrics::{Links, Spacing, resolve};
+        let links: BTreeMap<String, Links> = self.glyph_metric_links.iter().map(|(ch, links)| (ch.to_string(), links.clone())).collect();
+        let mut needed: BTreeSet<String> = links.keys().cloned().collect();
+        for link in links.values().flat_map(|links| [&links.advance, &links.left, &links.right]).flatten() {
+            needed.insert(link.glyph.clone());
+        }
+        let composed = crate::font_components::targets(&self.components)?;
+        let attached_marks = crate::font_components::attached_marks(&self.base_anchors, &self.mark_anchors);
+        let mut measured = BTreeMap::new();
+        for glyph in needed {
+            let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
+            if composed.contains(&ch) {
+                return Err(format!("Link the metrics of drawn glyphs or the first component instead.\n{ch}"));
+            }
+            let (path, advance) = letters.get(&ch).ok_or_else(|| format!("Link a mapped glyph.\n{ch}"))?;
+            if path.is_empty() {
+                return Err(format!("Draw the glyph before linking its metrics.\n{ch}"));
+            }
+            let (min, max) = if self.true_type_bearings == Some(false) {
+                let bounds = crate::font_formats::cubic_bounds(path)?;
+                (bounds.x_min, bounds.x_max)
+            } else {
+                let masters = self.character_masters(ch)?;
+                let outline = Self::true_type_metric_outline(letters, ch, masters.into_iter().flatten())?;
+                (outline.bbox.x_min, outline.bbox.x_max)
+            };
+            // An attached mark without custom metrics exports with an advance of zero.
+            let default_advance = if attached_marks.contains(&ch) { 0 } else { *advance };
+            let (advance, left) = self.glyph_metrics.get(&ch).map_or((default_advance, min), |metric| (metric.advance, metric.left_bearing));
+            let advance = i32::from(advance);
+            let left = i32::from(left);
+            let width = i32::from(max) - i32::from(min);
+            measured.insert(glyph, Spacing { advance, left, right: advance - left - width });
+        }
+        let resolved = resolve(&measured, &links).map_err(|error| error.to_string())?;
+        let mut metrics = self.glyph_metrics.clone();
+        for &ch in self.glyph_metric_links.keys() {
+            let spacing = resolved.get(&ch.to_string()).ok_or_else(|| format!("Missing linked metrics.\n{ch}"))?;
+            let advance = u16::try_from(spacing.advance).ok().filter(|value| *value <= 16000);
+            let left_bearing = i16::try_from(spacing.left).ok().filter(|value| (-16000..=16000).contains(value));
+            match (advance, left_bearing) {
+                (Some(advance), Some(left_bearing)) => {
+                    metrics.insert(ch, GlyphMetrics { advance, left_bearing });
+                }
+                _ => return Err(format!("Keep linked metrics within 16,000 font units.\n{ch}")),
+            }
+        }
+        Ok(metrics)
+    }
+
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
         let masters = if self.true_type_bearings == Some(false) { None } else { self.character_masters(ch)? };
         self.bearing_reference(letters, ch, masters.into_iter().flatten())
@@ -2052,6 +2207,7 @@ pub(crate) fn add_tables(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
@@ -2089,7 +2245,7 @@ pub(crate) fn add_tables(
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
-        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, cff)?;
+        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, named_ids, cff)?;
         return caret_gdef(letters, ids, axis_count, &caret_variations);
     }
     caret_gdef(letters, ids, 0, &BTreeMap::new())
@@ -2391,6 +2547,7 @@ fn add_variations(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
@@ -2497,22 +2654,7 @@ fn add_variations(
             tuples.extend(combined_axes(&heavy_region, &base, &delta, plan));
             tuples.push(GlyphDeltas::new(heavy_region, delta));
         }
-        if plan.width_axis || plan.slant_axis {
-            let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
-            if points.len() > 12000 {
-                return Err("Simplify the variable glyph to at most 12,000 points.".into());
-            }
-            if plan.width_axis {
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
-                let advance = (f64::from(advance) * -0.25).round() as i16;
-                tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
-            }
-            if let Some(axis) = slant_axis {
-                let shear = 12_f64.to_radians().tan();
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
-                tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
-            }
-        }
+        add_width_slant_deltas(&mut tuples, &regular, advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
         if plan.ligature_carets.contains_key(ch) {
             // Slant leaves advances unchanged, and regions with a zero slant peak apply at every slant.
             // In reverse order the single-axis tuples come before the combined tuples that correct them.
@@ -2536,11 +2678,46 @@ fn add_variations(
         }
         vars.push(GlyphVariations::new(id, tuples));
     }
+    for (name, (path, advance)) in &letters.named_glyphs {
+        let mut tuples = Vec::new();
+        if plan.width_axis || plan.slant_axis {
+            let glyph = crate::font_design::outline(path).map_err(|error| format!("{error}\n{name}"))?;
+            add_width_slant_deltas(&mut tuples, &glyph, *advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
+        }
+        vars.push(GlyphVariations::new(GlyphId::new(u32::from(named_ids[name])), tuples));
+    }
     let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
     font.add_table(&gvar).map_err(|e| e.to_string())?;
     Ok((count as u16, caret_variations))
 }
 
+fn add_width_slant_deltas(
+    tuples: &mut Vec<GlyphDeltas>,
+    outline: &SimpleGlyph,
+    advance: u16,
+    width_axis: Option<usize>,
+    slant_axis: Option<usize>,
+    tents: impl Fn(usize, f32) -> Vec<Tent>,
+) -> Result<(), String> {
+    if width_axis.is_none() && slant_axis.is_none() {
+        return Ok(());
+    }
+    let points: Vec<_> = outline.contours.iter().flat_map(|contour| contour.iter()).collect();
+    if points.len() > 12000 {
+        return Err("Simplify the variable glyph to at most 12,000 points.".into());
+    }
+    if let Some(axis) = width_axis {
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.x) * -0.25).round() as i16, 0));
+        let advance = (f64::from(advance) * -0.25).round() as i16;
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, advance)));
+    }
+    if let Some(axis) = slant_axis {
+        let shear = 12_f64.to_radians().tan();
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.y) * shear).round() as i16, 0));
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
+    }
+    Ok(())
+}
 fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<GlyphDelta> {
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }
@@ -2622,6 +2799,38 @@ mod tests {
     fn sample() -> Letters {
         let rect = |w| (Rect::new(20., 0., w, 650.).to_path(0.1), 600);
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
+    }
+
+    #[test]
+    fn linked_metrics_measure_the_exported_advance_of_positioned_marks() -> Result<(), String> {
+        use craft_font_metrics::{Link, Links, Metric};
+
+        let mark = '\u{300}';
+        let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
+        let drawing = || Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100))]);
+        let mut glyphs = drawing();
+        let mut features = Features {
+            glyph_metric_links: BTreeMap::from([('B', Links { advance: Some(Link::new(mark.to_string(), Metric::Advance)), ..Default::default() })]),
+            ..Default::default()
+        };
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 100, "an unpositioned mark retains its measured advance");
+        features.base_anchors = "A=top:100:650".into();
+        features.mark_anchors = format!("{mark}=top:30:0");
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(features.glyph_metrics[&'B'].advance, 0, "the link measures the mark as exported");
+        assert!(!features.glyph_metrics.contains_key(&mark), "the source has no custom metrics");
+        let mut positioned = drawing();
+        features.apply(&mut positioned)?;
+        assert_eq!(positioned[&mark].1, 0, "positioning supplies the default zero advance");
+        assert_eq!(positioned[&'B'].1, positioned[&mark].1, "the linked glyph follows the exported source");
+        features.glyph_metrics.insert(mark, GlyphMetrics { advance: 0, left_bearing: 20 });
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs[&'B'].1, glyphs[&mark].1);
+        assert_eq!(glyphs[&mark].1, 0);
+        features.glyph_metrics.get_mut(&mark).ok_or("Missing custom mark metrics")?.advance = 100;
+        assert!(features.apply(&mut glyphs).is_err(), "invalid explicit metrics still fail export validation");
+        Ok(())
     }
 
     #[derive(Default)]
@@ -3239,6 +3448,36 @@ mod tests {
         features.ligatures = "\u{17c1}\u{1780}\u{17be}=A".into();
         features.apply(&mut glyphs)?;
         assert_eq!(glyphs.plan.ligatures.get(['\u{17c1}', '\u{1780}', '\u{17be}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_khmer_prebase_reordering() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{1780}', '\u{1781}', '\u{179a}', '\u{17d2}', '\u{17c1}'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (typed, shaped) in [
+            ("\u{1780}\u{17c1}", "\u{17c1}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{1781}\u{17c1}", "\u{17c1}\u{1780}\u{17d2}\u{1781}"),
+            ("\u{1780}\u{17d2}\u{179a}", "\u{17d2}\u{179a}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{179a}\u{17c1}", "\u{17c1}\u{17d2}\u{179a}\u{1780}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A pre-base vowel between two bases can belong to the latter syllable.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "\u{1780}\u{17c1}\u{1781}")?, None);
+        assert!(forms_ligature(&glyphs, "\u{1780}\u{1781}\u{17c1}", 'A')?);
+        for (typed, shaped) in [
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}", "\u{1780}\u{17d2}\u{179a}\u{1781}"),
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}\u{17c1}", "\u{1780}\u{17c1}\u{17d2}\u{179a}\u{1781}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
         Ok(())
     }
 

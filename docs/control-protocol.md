@@ -574,7 +574,9 @@ toolbars Tab hid are turned off. A toolbar's ••• button
 `toolbar.addTool`, `toolbar.removeTool` and `toolbar.reset` with `toolbar` edit it. The + button above the •••
 button (Add Tool…) opens a menu of every tool under the drawer's headings: a click on a tool runs `toolbar.addTool
 {tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool heading run `toolbar.removeTool
-{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The drawer has no Show section
+{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens under the + button,
+or beside the toolbar, when it fits there, with the preference `addToolMenuBeside` on. Turning on
+`addToolSubmenus` places the tools and their headings in the Add Tool submenu. The drawer has no Show section
 there. The same menu's Add Command submenu searches the Command Palette's results other than tools, and a pick runs
 `toolbar.addCommand {command, toolbar}`, which puts a command button at the end of the toolbar, after its tools;
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down
