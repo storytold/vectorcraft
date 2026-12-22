@@ -26,6 +26,9 @@ use crate::*;
 /// A file starting with `nested-extent` places a tall file under a prepared resource key;
 /// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
+/// A file starting with `tiles` also shows the red image of `pict` over its left half, a rectangle
+/// filled with a green pattern from x 20 to 30, and from x 30 to 40 an instance of a symbol whose
+/// art is another such rectangle.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"blank-result") {
         let mut d = Document::new(40.0, 20.0);
@@ -101,7 +104,21 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
         };
         children.push(Arc::new(Node::new(NodeId(3), NodeKind::Image(Box::new(im)))));
     }
-    if bytes.starts_with(b"pict") {
+    if bytes.starts_with(b"tiles") {
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let green = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        let mut def = vectorcraft_doc::pattern::PatternDef::new("Green", vec![Arc::new(Node::path(NodeId(11), shapes::rectangle(tile), green))]);
+        def.tile = tile;
+        d.patterns.push(def);
+        let filled = |id: u64, x: f64| {
+            let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Green"), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0)), look))
+        };
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Tiled".into(), art: filled(12, 30.0) });
+        children.push(filled(13, 20.0));
+        children.push(Arc::new(Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::IDENTITY })));
+    }
+    if bytes.starts_with(b"pict") || bytes.starts_with(b"tiles") {
         let raw = [255u8, 0, 0, 255].repeat(16);
         let red = craft_image_codecs::Image::from_raw(4, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).ok()?;
         let png = craft_image_codecs::encode(&red, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok()?;
@@ -812,6 +829,92 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     let after = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
     assert!(after != before, "the file's art shows");
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
+}
+
+/// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
+/// effect on the placed document or on a group around it, a raster effect or an envelope makes of
+/// it, the same in each frame.
+#[test]
+fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
+    let _serial = serial();
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let moved = || effect("distort.transform", serde_json::json!({"moveV": 4}));
+    let around = |d: &mut Document, wrap: &dyn Fn(Arc<Node>) -> Node| {
+        let placed = d.remove(NodeId(50)).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, wrap(placed)).unwrap();
+    };
+    let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
+    type Make<'a> = &'a dyn Fn(&mut Document);
+    let cases: [(&str, Make); 4] = [
+        ("own-effect", &|d| own(d, moved())),
+        ("group-effect", &|d| {
+            around(d, &|placed| {
+                let mut group = Node::group(NodeId(60), vec![placed]);
+                group.appearance.effects.push(moved());
+                group
+            })
+        }),
+        ("raster-effect", &|d| own(d, effect("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100})))),
+        ("envelope", &|d| {
+            around(d, &|placed| {
+                let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+                let envelope = NodeKind::Envelope {
+                    content: vec![placed],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                };
+                Node::new(NodeId(60), envelope)
+            })
+        }),
+    ];
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (name, make) in cases {
+        let mut d = doc_with(&format!("made-art-{name}"), format!("tiles {name}").as_bytes());
+        make(&mut d);
+        // Exporting the document as PDF, SVG or EPS reads the file.
+        d.with_placed_art();
+        let mut r = Renderer::new();
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        // Away from the edges of the 20-point tiles, which start at (10, 10).
+        for (x, shown, [red, green]) in [(30, "image", [true, false]), (60, "pattern fill", [false, true]), (80, "symbol", [false, true])] {
+            let [r, g, b, _] = drawn.pixel(x, 22);
+            assert!((r > 200, g > 200) == (red, green) && r.min(g) < 60 && b < 60, "{name}: the {shown}: {:?}", [r, g, b]);
+        }
+        assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: the next frame");
+        assert!(Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: a new renderer");
+    }
+}
+
+#[test]
+fn separations_preview_proofs_the_resources_of_placed_art_made_by_an_effect() {
+    let _serial = serial();
+    let original = doc_with("tiles-effect-proof", b"tiles effect proof");
+    original.with_placed_art();
+    let mut d = original.clone();
+    let params = serde_json::json!({"moveV": 4});
+    d.node_mut(NodeId(50)).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut r = Renderer::new();
+    let mut reference = Renderer::new();
+    let mut previous: Option<[[u8; 4]; 2]> = None;
+    for plate in ["Cyan", "Magenta"] {
+        let proof = proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() };
+        let opts = RenderOptions { background: Some([255; 4]), proof: Some(proof), progressive_placed: false, ..Default::default() };
+        let expected = reference.render(&original, 100, 100, Affine::IDENTITY, &opts);
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+        let pixels = [60, 80].map(|x| drawn.pixel(x, 22));
+        for (pixel, x, shown) in [(pixels[0], 60, "pattern fill"), (pixels[1], 80, "symbol")] {
+            assert_eq!(pixel, expected.pixel(x, 18), "{shown} on the {plate} plate");
+        }
+        if let Some(previous) = previous {
+            assert_ne!(pixels[0], previous[0], "the pattern follows the selected plate");
+            assert_ne!(pixels[1], previous[1], "the symbol follows the selected plate");
+        }
+        previous = Some(pixels);
+    }
 }
 
 #[test]
