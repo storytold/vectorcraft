@@ -101,6 +101,12 @@ impl MojikumiSet {
         self.rules.entry(before).or_default().insert(after, spacing);
     }
 
+    /// Whether a rule names a line's end as its first class or a line's start as its second: no text
+    /// has such a pair.
+    pub fn has_misplaced_line_edge(&self) -> bool {
+        self.rules.contains_key(&MojikumiClass::LineEnd) || self.rules.values().any(|next| next.contains_key(&MojikumiClass::LineStart))
+    }
+
     /// Approximate the storage used by the name and the entries in the two levels of maps.
     pub(crate) fn heap_bytes(&self) -> usize {
         let entry = 2 * size_of::<usize>();

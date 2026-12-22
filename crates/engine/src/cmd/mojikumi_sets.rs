@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mojikumi Settings…",
             ["Type"],
             None,
-            "{sets: [{name, from?: previous name, base, rules?: {previousClass: {nextClass: {minimum, desired, maximum, priority}}}}]} replace the active document's named sets in one Undo step. Spacing uses thousandths of an em. A renamed set updates its users, and a deleted set's users take its built-in base. Both names match in any case. → {sets}",
+            "{sets: [{name, from?: previous name, base, rules?: {previousClass: {nextClass: {minimum, desired, maximum, priority}}}}]} replace the active document's named sets in one Undo step. Spacing uses thousandths of an em. A renamed set updates its users, and a deleted set's users take its built-in base. Both names match in any case. `lineStart` is a previous class only and `lineEnd` a next class only; the rules do not apply to type on a path, nor `lineStart` to right-to-left paragraphs. → {sets}",
             has_doc,
             set
         ),
@@ -52,6 +52,9 @@ fn set(s: &mut Session, params: &Value) -> Result<Value> {
             return Err(bad(SET, format!("unknown set field `{key}`")));
         }
         let mut set: MojikumiSet = serde_json::from_value(Value::Object(fields)).map_err(|error| bad(SET, error.to_string()))?;
+        if set.has_misplaced_line_edge() {
+            return Err(bad(SET, "a rule can have `lineStart` only as its previous class and `lineEnd` only as its next class"));
+        }
         set.name = set.name.trim().to_owned();
         let key = set.name.to_lowercase();
         if key.is_empty() || key.chars().count() > vectorcraft_doc::text::KINSOKU_NAME_MAX || key.chars().any(char::is_control) {
@@ -124,6 +127,22 @@ fn set(s: &mut Session, params: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use vectorcraft_doc::{Mojikumi, NodeId};
+
+    /// A rule after a line's end or before a line's start would never apply, so it is refused.
+    #[test]
+    fn a_mojikumi_rule_with_a_line_edge_on_the_wrong_side_is_refused() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+        let spacing = json!({"minimum": 0, "desired": 250, "maximum": 500, "priority": 1});
+        let sets = |before: &str, after: &str| json!({"sets": [{"name": "Editorial", "base": "none", "rules": {before: {after: spacing.clone()}}}]});
+        for (before, after) in [("lineEnd", "comma"), ("comma", "lineStart")] {
+            assert!(session.execute(SET, &sets(before, after)).is_err(), "{before} then {after}");
+        }
+        assert!(session.doc().unwrap().doc.mojikumi_sets.is_empty());
+        for (before, after) in [("lineStart", "comma"), ("comma", "lineEnd")] {
+            session.execute(SET, &sets(before, after)).unwrap();
+        }
+    }
 
     #[test]
     fn renaming_or_deleting_mojikumi_sets_updates_their_users_and_undo_restores_them() {

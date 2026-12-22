@@ -105,7 +105,7 @@ fn compose_para(
     // each line the composer tries is then placed after the lines it follows (`shaped::Shaped`).
     // The every-line composer's prefix sums follow logical order. A custom RTL gap changes
     // its visual owner, so use the measured line breaker for justified bidi custom sets.
-    if !ragged && custom_pairs.is_some() && sg.iter().any(|g| g.level.is_rtl()) {
+    if !ragged && custom_pairs.is_some_and(|pairs| pairs.iter().any(Option::is_some)) && sg.iter().any(|g| g.level.is_rtl()) {
         return None;
     }
     let shaped = !constant_width(pen.regions) && sg.iter().any(|g| Metrics::of(g) != m);

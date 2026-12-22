@@ -296,6 +296,29 @@ mod tests {
         assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 10.0).abs() < 0.01);
     }
 
+    /// A custom set with no rule for the text leaves a justified right-to-left paragraph to the
+    /// composer it has: its lines break where they do with the set's base.
+    #[test]
+    fn a_custom_mojikumi_set_without_rules_keeps_right_to_left_line_breaks() {
+        let words = "שלום עולם זה משפט ארוך של מילים קצרות וארוכות שנשבר לכמה שורות בתוך מסגרת צרה";
+        let mut text = TextObject::point(Point::ZERO, words, CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let ends = |text: &TextObject| layout(FontDb::global(), text).lines.iter().map(|line| line.end).collect::<Vec<_>>();
+        let mut composed_differently = false;
+        for width in (90..240).step_by(10) {
+            text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, f64::from(width), 1000.0).to_path(0.1)) };
+            text.para.mojikumi_set = None;
+            let base = ends(&text);
+            text.para.mojikumi_set = Some(Arc::new(MojikumiSet::new("No rules".into(), Mojikumi::None)));
+            assert_eq!(ends(&text), base, "{width} pt");
+            text.para.composer = Composer::SingleLine;
+            composed_differently |= ends(&text) != base;
+            text.para.composer = Composer::EveryLine;
+        }
+        assert!(composed_differently, "the two composers break the text differently at one width at least");
+    }
+
     /// A right-aligned line whose gaps cannot close far enough keeps its right edge at the frame's.
     #[test]
     fn a_line_too_wide_for_its_custom_mojikumi_gaps_keeps_its_alignment() {

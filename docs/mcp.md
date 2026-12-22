@@ -20093,8 +20093,9 @@ undo step, and records none when nothing changes. `base` is one of the values ab
 {nextClass: {minimum, desired, maximum, priority}}}`: the space between two kinds of character in thousandths of an em,
 where a lower priority number is adjusted first. The classes are `openingBracket`, `closingBracket`, `fullStop`, `comma`,
 `middleDot`, `hiragana`, `katakana`, `ideographic`, `westernLetter`, `westernDigit` and `wordSpace`, with `lineStart` as a
-previous class and `lineEnd` as a next one for a line's ends. A pair without a rule takes the spacing of `base`. `from`
-names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
+previous class and `lineEnd` as a next one for a line's ends; the other way round is refused. Type on a path does not
+use the rules, and neither does the line start of a right-to-left paragraph use a `lineStart` rule. A pair
+without a rule takes the spacing of `base`. `from` names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
 those that use a set left out take its base. `type.mojikumiSets.list` returns `{sets}`.
 
 `text.setFormat {mojikumi: name}` chooses a custom set by name, in any case, and the Paragraph panel's Mojikumi Set lists
