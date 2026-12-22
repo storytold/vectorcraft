@@ -4,9 +4,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::{PointerEvent, PointerKind};
 
-use crate::cmd::prefscmds::{
-    PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_with_tab_title_face, list_with_tab_title_face, set_with_tab_title_face, validate,
-};
+use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, PREFS_FORMAT, import_for_build, list_for_build, set_for_build, validate};
 use crate::*;
 
 #[test]
@@ -104,7 +102,7 @@ fn set_reports_when_tab_title_width_cannot_take_effect() {
     let key = "regularWidthTabTitles";
     for value in [true, false] {
         let params = json!({"values": {"regularWidthTabTitles": value, "showToolTips": false}});
-        let result = set_with_tab_title_face(&mut s, &params, false).unwrap();
+        let result = set_for_build(&mut s, &params, false, false).unwrap();
         let warnings = result["warnings"].as_array().cloned().unwrap_or_default();
         assert_eq!(warnings.len(), 1, "one warning without the face: {result}");
         assert!(warnings[0].as_str().is_some_and(|w| w.contains(key)), "the warning names the preference: {result}");
@@ -112,15 +110,15 @@ fn set_reports_when_tab_title_width_cannot_take_effect() {
         assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false, "warnings": warnings}));
         assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value), "the value is stored all the same");
 
-        let result = set_with_tab_title_face(&mut s, &params, true).unwrap();
+        let result = set_for_build(&mut s, &params, true, false).unwrap();
         assert_eq!(result, json!({"regularWidthTabTitles": value, "showToolTips": false}), "no warning with the face");
     }
-    let other = set_with_tab_title_face(&mut s, &json!({"key": "showToolTips", "value": true}), false).unwrap();
+    let other = set_for_build(&mut s, &json!({"key": "showToolTips", "value": true}), false, false).unwrap();
     assert_eq!(other, json!({"showToolTips": true}), "other preferences get no warning without the face");
     let before = s.prefs.to_json();
     // The valid change sorts before the invalid key, so applying entries one at a time would leak it.
     let invalid = json!({"values": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "on"}});
-    assert!(set_with_tab_title_face(&mut s, &invalid, false).is_err());
+    assert!(set_for_build(&mut s, &invalid, false, false).is_err());
     assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
 }
 
@@ -129,13 +127,13 @@ fn list_reports_when_tab_title_width_cannot_take_effect() {
     let mut s = Session::new();
     s.prefs.regular_width_tab_titles = true;
     let params = json!({});
-    let reply = list_with_tab_title_face(&mut s, &params, false).unwrap();
+    let reply = list_for_build(&mut s, &params, false, false).unwrap();
     let warned: Vec<_> = reply.as_array().unwrap().iter().filter(|row| row.get("warnings").is_some()).collect();
     assert_eq!(warned.len(), 1);
     assert_eq!(warned[0]["key"], json!("regularWidthTabTitles"));
     assert_eq!(warned[0]["value"], json!(true));
 
-    let reply = list_with_tab_title_face(&mut s, &params, true).unwrap();
+    let reply = list_for_build(&mut s, &params, true, false).unwrap();
     let rows = reply.as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), PREF_SPECS.len(), "every preference is listed with the face");
     assert!(rows.iter().all(|row| row.get("warnings").is_none()), "no row warns with the face");
@@ -146,27 +144,48 @@ fn import_reports_when_tab_title_width_cannot_take_effect() {
     let mut s = Session::new();
     let key = "regularWidthTabTitles";
     let set_params = json!({"key": key, "value": true});
-    let set_reply = set_with_tab_title_face(&mut Session::new(), &set_params, false).unwrap();
+    let set_reply = set_for_build(&mut Session::new(), &set_params, false, false).unwrap();
     for value in [true, false] {
         let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"regularWidthTabTitles": value}}).to_string();
         let params = json!({"data": file});
         for face_embedded in [false, true] {
-            let reply = import_with_tab_title_face(&mut s, &params, face_embedded).unwrap();
+            let reply = import_for_build(&mut s, &params, face_embedded, false).unwrap();
             let expected = if value && !face_embedded { json!({"imported": 1, "warnings": set_reply["warnings"]}) } else { json!({"imported": 1}) };
             assert_eq!(reply, expected, "value={value}, face_embedded={face_embedded}");
             assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(value));
         }
     }
-    set_with_tab_title_face(&mut s, &set_params, false).unwrap();
+    set_for_build(&mut s, &set_params, false, false).unwrap();
     let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"showToolTips": false}}).to_string();
-    let reply = import_with_tab_title_face(&mut s, &json!({"data": file}), false).unwrap();
+    let reply = import_for_build(&mut s, &json!({"data": file}), false, false).unwrap();
     assert_eq!(reply, json!({"imported": 1}));
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(true));
 
     let before = s.prefs.to_json();
     let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"largeTabs": !s.prefs.large_tabs, "regularWidthTabTitles": "off"}}).to_string();
-    assert!(import_with_tab_title_face(&mut s, &json!({"data": file}), false).is_err());
+    assert!(import_for_build(&mut s, &json!({"data": file}), false, false).is_err());
     assert_eq!(s.prefs.to_json(), before, "an invalid value changes no preferences");
+}
+
+/// The web build stores the archive preference and explains why it has no effect.
+#[test]
+fn plugin_zip_archives_warns_only_on_the_web_build() {
+    let key = "pluginZipArchives";
+    let warning = "pluginZipArchives is stored but has no effect: the web build does not read .zip archives.";
+    let file = json!({"format": PREFS_FORMAT, "version": 1, "prefs": {"pluginZipArchives": false}}).to_string();
+    for web_build in [true, false] {
+        let mut s = Session::new();
+        let set = set_for_build(&mut s, &json!({"key": key, "value": true}), true, web_build).unwrap();
+        let rows = list_for_build(&mut s, &json!({}), true, web_build).unwrap();
+        let row = rows.as_array().unwrap().iter().find(|row| row["key"] == key).unwrap();
+        let import = import_for_build(&mut s, &json!({"data": file}), true, web_build).unwrap();
+        let expected = web_build.then(|| json!([warning]));
+        for reply in [&set, row, &import] {
+            assert_eq!(reply.get("warnings"), expected.as_ref());
+        }
+        assert_eq!(row["value"], json!(true));
+        assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
+    }
 }
 
 #[test]
@@ -1250,6 +1269,36 @@ fn gesture(s: &mut Session, v: ViewInfo, events: &[(vectorcraft_tools::PointerKi
 fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     (b.x0, b.y0)
+}
+
+#[test]
+fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let reference = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 60, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let target = square(&mut s, 300.0, 300.0);
+    let select = |s: &mut Session, id: NodeId| s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    select(&mut s, reference);
+    assert_eq!(s.execute("select.markSizeReference", &json!({})).unwrap(), json!({ "width": 60.0, "height": 50.0 }));
+    select(&mut s, target);
+    let v = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    let resize = |s: &mut Session| {
+        gesture(s, v, &[(Down, 350.0, 325.0), (Drag, 366.0, 325.0), (Drag, 362.0, 325.0), (Up, 362.0, 325.0)]);
+        let width = s.doc().unwrap().doc.node(target).unwrap().geometric_bounds().unwrap().width();
+        s.execute("edit.undo", &json!({})).unwrap();
+        width
+    };
+    assert_eq!(resize(&mut s), 62.0);
+    set_pref(&mut s, "snapToSizeReference", json!(true));
+    set_pref(&mut s, "snappingTolerance", json!(4.0));
+    assert_eq!(resize(&mut s), 60.0);
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(resize(&mut s), 62.0);
+    set_pref(&mut s, "allowSnapping", json!(true));
+    s.execute("select.clearSizeReference", &json!({})).unwrap();
+    assert_eq!(resize(&mut s), 62.0);
 }
 
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
@@ -3456,6 +3505,19 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
+/// is not saved again.
+#[test]
+fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
+    for beside in [true, false] {
+        let read: Prefs = serde_json::from_value(json!({"addToolMenuBeside": beside, "toolStripsInRow": true})).unwrap();
+        assert!(read.tool_strips_in_row, "the other settings are read");
+        assert!(read.to_json().get("addToolMenuBeside").is_none(), "the key is not saved again");
+    }
+    let mut s = Session::new();
+    assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
 }
 
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once

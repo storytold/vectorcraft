@@ -922,6 +922,9 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
 pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.blob";
     let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
     let size = ranged(p, "size", 10.0, SIZES, C)?;
     let angle = number_or(p, "angle", 0.0, C)?;
     if !(-180.0..=180.0).contains(&angle) {

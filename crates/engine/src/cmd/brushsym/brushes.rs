@@ -1,7 +1,7 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
-    anchor, appearance_owner, bad, brush, check_numbers, find_command, ids_json, json, name_param, names_param, ok, owns_members_appearance, roots,
-    selection_art, set_unknown, str_param, switch_or,
+    anchor, appearance_owner, bad, brush, check_numbers, find_command, given_objects, ids_json, json, name_param, names_param, ok,
+    owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 
 // ---------- brushes ----------
@@ -57,7 +57,7 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let art = selection_art(s, p)?;
+    let art = selection_art(s, p, "brush.selectionArt")?;
     Ok(json!({ "art": art.map(|n| serde_json::to_value(&n).unwrap_or_default()) }))
 }
 
@@ -170,26 +170,54 @@ fn set_stroke_brush(items: &mut [AppearanceItem], from: &str, to: Option<&str>) 
     }
 }
 
-/// Whether a stroke in `n` (its opacity masks included) paints with brush `name`.
-fn paints_with(n: &Node, name: &str) -> bool {
+/// The appearance of an object and the separate appearance of its type path, if present.
+fn own_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+    let type_path = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref(),
+        _ => None,
+    };
+    std::iter::once(&*n.appearance).chain(type_path)
+}
+
+/// [`own_appearances`] and the looks its Shaper edits give edges, which a hidden edge takes again
+/// when it reappears. A face draws no stroke, so the strokes in a face's look don't count.
+fn art_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+    own_appearances(n).chain(n.extras().shaper.iter().flat_map(|spec| spec.edge_looks()))
+}
+
+/// Whether [`set_brush_in`] has a stroke of brush `name` to change in `n`: every Shaper look counts,
+/// also one that is never drawn.
+fn holds_brush(n: &Node, name: &str) -> bool {
     let mut hit = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
-        hit |= m.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.as_deref() == Some(name)));
+        let looks = m.extras().shaper.iter().flat_map(|spec| spec.looks());
+        hit |= own_appearances(m)
+            .chain(looks)
+            .flat_map(|a| &a.items)
+            .any(|i| matches!(i, AppearanceItem::Stroke(st) if st.brush.as_deref() == Some(name)));
     });
     hit
 }
 
-/// Applies [`set_stroke_brush`] to every stroke in `n` and its opacity masks. Only the objects that
-/// hold such a stroke, and those that hold them, are copied.
+/// Applies [`set_stroke_brush`] to every stroke in `n`, including type paths, Shaper edits and opacity masks.
+/// Only the objects that hold such a stroke, and those that hold them, are copied.
 fn set_brush_in(n: &mut Node, from: &str, to: Option<&str>) {
     set_stroke_brush(&mut n.appearance.items, from, to);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(appearance) = &mut t.type_path_paint
+    {
+        set_stroke_brush(&mut appearance.items, from, to);
+    }
+    if let Some(spec) = n.extras_if_any().and_then(|e| e.shaper.as_deref_mut()) {
+        spec.looks_mut().for_each(|look| set_stroke_brush(&mut look.items, from, to));
+    }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && paints_with(&mask.art, from)
+        && holds_brush(&mask.art, from)
     {
         set_brush_in(Arc::make_mut(&mut mask.art), from, to);
     }
     for c in n.children_mut().into_iter().flatten() {
-        if paints_with(c, from) {
+        if holds_brush(c, from) {
             set_brush_in(Arc::make_mut(c), from, to);
         }
     }
@@ -209,13 +237,13 @@ fn brush_art_mut(b: &mut Brush) -> Vec<&mut Node> {
 }
 
 /// Sets brush `to` (`None`: no brush) on every stroke that paints with brush `from`: in the art
-/// (opacity masks included), symbols, graph designs, pattern tiles and the tiles that pattern
-/// editing's Cancel puts back, graphic styles and the art of the brushes in `lib`.
+/// (type paths, Shaper edits and opacity masks included), symbols, graph designs, pattern tiles and the
+/// tiles that pattern editing's Cancel puts back, graphic styles and the art of the brushes in `lib`.
 fn rename_brush_strokes(d: &mut Document, lib: &mut [Brush], from: &str, to: Option<&str>) {
     let trees = d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).chain(d.graph_designs.iter_mut().map(|g| &mut g.art));
     let patterns = d.patterns.iter_mut().chain(d.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
     for n in trees.chain(patterns.flat_map(|p| &mut p.art)) {
-        if paints_with(n, from) {
+        if holds_brush(n, from) {
             set_brush_in(Arc::make_mut(n), from, to);
         }
     }
@@ -253,6 +281,8 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         "pattern" => Some("side"),
         o => return Err(bad(C, format!("unknown brush type `{o}`"))),
     };
+    // Checked for a brush that takes no art from the document too.
+    given_objects(s, p, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
     let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty());
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
@@ -269,7 +299,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = art_key
         && v.get(k).is_none()
     {
-        let art = selection_art(s, p)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
+        let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
@@ -392,15 +422,18 @@ fn stroke_brushes(items: &[AppearanceItem], out: &mut Vec<String>) {
     }
 }
 
-/// Adds the names of the brushes the strokes in `n` (its opacity masks included) paint with to
-/// `out`.
+/// Adds the brush names used by strokes in `n`, including type paths, Shaper edits and opacity masks, to `out`.
 fn art_brushes(n: &Node, out: &mut Vec<String>) {
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| stroke_brushes(&m.appearance.items, out));
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+        for appearance in art_appearances(m) {
+            stroke_brushes(&appearance.items, out);
+        }
+    });
 }
 
-/// The brushes no stroke paints with. Strokes in the art (opacity masks included), symbols, graph
-/// designs, pattern tiles and the tiles that pattern editing's Cancel puts back, and graphic styles
-/// count, and so do the strokes in the art of every brush that a counted stroke paints with.
+/// The brushes no stroke paints with. Strokes in the art (type paths, Shaper edits and opacity masks
+/// included), symbols, graph designs, pattern tiles and the tiles that pattern editing's Cancel puts back,
+/// and graphic styles count, and so do the strokes in the art of every brush that a counted stroke paints with.
 pub(super) fn brush_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let lib = brush::library(d);
@@ -410,11 +443,14 @@ pub(super) fn brush_unused(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// The brushes of `lib` no stroke in `d` paints with, in library order ([`brush_unused`]).
 fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
-    let mut todo = vec![];
-    let trees = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.graph_designs.iter().map(|g| &g.art));
-    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
-    trees.chain(patterns.flat_map(|p| &p.art)).for_each(|n| art_brushes(n, &mut todo));
-    d.graphic_styles.iter().for_each(|g| stroke_brushes(&g.appearance.items, &mut todo));
+    let used = brushes_in_use(d, lib);
+    lib.iter().map(|b| b.name.clone()).filter(|n| !used.contains(n)).collect()
+}
+
+/// The brush names the strokes of `d` paint with, counted as [`brush_unused`] counts them, with the
+/// art of the brushes of `lib` they name. Names that `lib` has no brush for are included.
+fn brushes_in_use(d: &Document, lib: &[Brush]) -> BTreeSet<String> {
+    let mut todo = document_stroke_brushes(d);
     let mut used = BTreeSet::new();
     while let Some(name) = todo.pop() {
         if !used.contains(&name) {
@@ -422,7 +458,24 @@ fn brush_unused_in(d: &Document, lib: &[Brush]) -> Vec<String> {
             used.insert(name);
         }
     }
-    lib.iter().map(|b| b.name.clone()).filter(|n| !used.contains(n)).collect()
+    used
+}
+
+/// All brush names referenced by document strokes, including those in the art of every stored brush.
+pub(crate) fn referenced_brush_names(d: &Document, lib: &[Brush]) -> impl Iterator<Item = String> {
+    let mut names = document_stroke_brushes(d);
+    lib.iter().flat_map(Brush::art).for_each(|n| art_brushes(n, &mut names));
+    names.into_iter()
+}
+
+/// The names referenced outside brush definitions, including names in graphic styles.
+fn document_stroke_brushes(d: &Document) -> Vec<String> {
+    let mut names = vec![];
+    let trees = d.layers.iter().chain(d.symbols.iter().map(|s| &s.art)).chain(d.graph_designs.iter().map(|g| &g.art));
+    let patterns = d.patterns.iter().chain(d.pattern_edit.iter().filter_map(|pe| pe.original.as_ref()));
+    trees.chain(patterns.flat_map(|p| &p.art)).for_each(|n| art_brushes(n, &mut names));
+    d.graphic_styles.iter().for_each(|g| stroke_brushes(&g.appearance.items, &mut names));
+    names
 }
 
 pub(super) fn brush_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -907,7 +960,7 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     if lib[i].art().is_empty() {
         return Err(bad(C, no_art(&name)));
     }
-    let art = selection_art(s, p)?.ok_or_else(|| bad(C, "nothing selected"))?;
+    let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
     let d = &s.doc()?.doc;
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };

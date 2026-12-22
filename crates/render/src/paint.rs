@@ -7,11 +7,11 @@ use vello_cpu::RenderContext;
 use vello_cpu::peniko::{self, ColorStop};
 
 use super::{BlendMode, Compose, FillRule, Mix, vello_cpu};
-use crate::Frame;
+use crate::{Frame, Renderer};
 
 /// Set the context paint (colours as frame `f` paints them). Returns false if nothing should be
-/// drawn.
-pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
+/// drawn. `r` is charged for the work of a pattern's tile.
+pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::None => false,
         Paint::Solid { color: c, .. } => {
@@ -19,6 +19,11 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             true
         }
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => crate::freeform::set_freeform_paint(ctx, g, bounds, f.ink),
+        // Diamond gradients are painted as pixels. Every original stop appears in the expanded
+        // stops, so an empty source can be rejected here without preparing unused vector stops.
+        Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond => {
+            !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false)
+        }
         Paint::Gradient(g) => {
             // A gradient that repeats or reflects: one run of its stops over its period, which
             // the renderer extends past both ends.
@@ -57,8 +62,6 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
                     let turn = if spread { std::f32::consts::TAU / g.gradient.repeat_count() as f32 } else { std::f32::consts::TAU };
                     peniko::Gradient::new_sweep((0.0, 0.0), 0.0, turn).with_stops(stops.as_slice())
                 }
-                // peniko has no diamond gradient: it is drawn as pixels, as a dithered fill is.
-                GradientKind::Diamond => return crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false),
                 _ => {
                     ctx.reset_paint_transform();
                     let (s, e) =
@@ -71,37 +74,30 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             ctx.set_paint(grad.with_extend(extend).with_interpolation_alpha_space(peniko::InterpolationAlphaSpace::Unpremultiplied));
             true
         }
-        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f, contour_fallbacks),
+        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f, r),
     }
 }
 
 /// [`set_paint`] for a fill: a dithered gradient (dither applies to fills only) with stops is
 /// drawn as pixels with fine noise ([`crate::dither`]).
-pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
+pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.dither && g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => {
             crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, true)
         }
-        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
+        _ => set_paint(ctx, p, bounds, f, r),
     }
 }
 
 /// [`set_paint`] for a stroke whose outline (miters, caps and arrowheads included) fits the box
 /// `area` gives: a diamond gradient, drawn as pixels, is sampled over that box too, so the parts
 /// of the outline past `bounds` get the diamond's colors there. `area` runs only for a diamond.
-pub(crate) fn set_stroke_paint(
-    ctx: &mut RenderContext,
-    p: &Paint,
-    bounds: Rect,
-    area: impl FnOnce() -> Rect,
-    f: &Frame,
-    contour_fallbacks: &mut usize,
-) -> bool {
+pub(crate) fn set_stroke_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, area: impl FnOnce() -> Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond && !g.gradient.stops.is_empty() => {
             crate::dither::set_dithered_paint(ctx, g, bounds, area(), f.ink, false)
         }
-        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
+        _ => set_paint(ctx, p, bounds, f, r),
     }
 }
 

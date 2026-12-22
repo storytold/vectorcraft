@@ -75,7 +75,16 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("New Document", &["newDocumentClipboardPreset"]),
             section("Crop Marks", &["japaneseCropMarks"]),
             section("Gradients", &["showContourGradient"]),
-            section("Repeat", &["radialRepeatCenterHandle", "repeatOptionsOnMake", "repeatPreviewRadialMirror", "repeaterReleaseSelectsShapes"]),
+            section(
+                "Repeat",
+                &[
+                    "radialRepeatCenterHandle",
+                    "repeatOptionsOnMake",
+                    "repeaterLastSettings",
+                    "repeatPreviewRadialMirror",
+                    "repeaterReleaseSelectsShapes",
+                ],
+            ),
             section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
@@ -122,8 +131,10 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "selectionTolerance",
                     "marqueeSelection",
                     "objectSelectionByPathOnly",
+                    "selectBlendsAndEnvelopesByArt",
                     "selectInsideUnfilledShapes",
                     "selectNewlyDrawnObjects",
+                    "scissorsCutWidthProfile",
                     "selectWidthEditedPaths",
                     "widthToolStartArrow",
                     "highlightSimilarObjects",
@@ -168,7 +179,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
         id: "Units",
         sections: &[
             section("Units", &["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"]),
-            section("Options", &["numbersWithoutUnitsArePoints"]),
+            section("Options", &["numbersWithoutUnitsArePoints", "dimensionOptionsPerDocument"]),
             section("Object Identification", &["identifyObjectsBy"]),
         ],
     },
@@ -178,7 +189,17 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
             section("Guides", &["guideColor", "guideStyle", "lockGuidesByDefault", "cmdRulerDragArtboardGuides"]),
             section(
                 "Grid",
-                &["__snapToGrid", "forceSnapToGrid", "gridColor", "gridStyle", "gridlineEvery", "gridSubdivisions", "gridsInBack", "showPixelGrid"],
+                &[
+                    "__snapToGrid",
+                    "forceSnapToGrid",
+                    "preferSnapTargetsOverGrid",
+                    "gridColor",
+                    "gridStyle",
+                    "gridlineEvery",
+                    "gridSubdivisions",
+                    "gridsInBack",
+                    "showPixelGrid",
+                ],
             ),
             section("Pattern Editing", &["patternTileEdgeColor"]),
             section("Perspective Grid", &["openPerspectiveGridOptions"]),
@@ -208,10 +229,12 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
+            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[
                     "allowSnapping",
+                    "snapToSizeReference",
                     "snapToLastLocation",
                     "snappingTolerance",
                     "snapTangent",
@@ -227,7 +250,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
     Page {
         id: "Plug-ins & Scratch Disks",
         sections: &[
-            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "showCenterlineCommand"]),
+            section("Plug-ins", &["pluginsFolder", "pluginInstructionBudget", "pluginZipArchives", "showCenterlineCommand"]),
             section("Scratch Disks", &["scratchPrimary", "scratchSecondary"]),
         ],
     },
@@ -242,7 +265,6 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "autoCollapseIconPanels",
                     "toolGroupLabels",
                     "toolStripsInRow",
-                    "addToolMenuBeside",
                     "addToolSubmenus",
                     "uiToolIcons",
                     "__taskBar",
@@ -273,6 +295,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 &[
                     "backgroundSave",
                     "backgroundExport",
+                    "exportAsRasterOptions",
                     "exportForScreensExtended",
                     "exportSelectionPerObject",
                     "useCompression",

@@ -111,6 +111,11 @@ pub struct Interaction {
     /// one to, the plane: the plane goes back to its place once the drag is committed, if it still
     /// holds this point. An inference made during the interaction starts a new hold and clears it.
     pub(crate) plane_placed: Option<[f64; 3]>,
+    /// The last Repeater made, changed or released by a preview or a command run directly in this
+    /// interaction, or else the session's last Repeater once another command in it (a scale)
+    /// changed it. Its settings are available within the interaction and are remembered for the
+    /// session on commit ([`crate::Prefs::repeater_last_settings`]).
+    pub(crate) repeater_last: Option<crate::cmd::repeater::last::LastRepeater>,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -129,7 +134,16 @@ pub struct Interaction {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
     pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
+    /// The Type tool's place in threaded type after the last preview ([`crate::Session::preview_text_place`]): the frame,
+    /// selection or marked range the tool held then, and its byte positions in the story without the preview.
+    pub(crate) text_place: Option<(TextPlace, TextPlace)>,
+    /// An edit of the Type tool's text moved its place into the document without the preview
+    /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
+    pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
 }
+
+/// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
+pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
     pub(crate) fn clear_preview_commands(&mut self) {

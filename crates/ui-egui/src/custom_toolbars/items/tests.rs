@@ -305,6 +305,46 @@ fn draw_unbuilt(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+#[test]
+fn custom_toolbar_command_buttons_count_toward_its_resizable_grid() {
+    let mut app = app();
+    let id = app.ui.custom_toolbars[0].id;
+    let owner = crate::toolbar::Owner::Toolbar(id);
+    let before = crate::toolbar::dock_grid(&app, &owner).most;
+    app.run("toolbar.addCommand", json!({"command": "object.group", "toolbar": "Mine"})).unwrap();
+    app.run("toolbar.addCommand", json!({"command": "object.ungroup", "toolbar": "Mine"})).unwrap();
+    assert_eq!(crate::toolbar::dock_grid(&app, &owner).most, before + 2);
+}
+
+#[test]
+fn text_command_button_containment_follows_the_toolbar_width() {
+    const LABEL: &str = "Add Inscribed Circle";
+    for (width, complete) in [(70.0, false), (220.0, true)] {
+        let mut panel = Panel::showing(app(), move |app, ui| {
+            let item = menus::sub("Path", vec![menus::todo(LABEL)]);
+            let items = MenuBarItems::of(vec![("Object", vec![item])], Target::Linux);
+            let item = &items.items[0];
+            let look =
+                crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon: None, slot: None };
+            ui.scope(|ui| {
+                ui.set_width(width);
+                crate::custom_toolbars::command_button(app, ui, "Mine", &look, (0, 1), false);
+            });
+        });
+        panel.frame();
+        let rect = panel.rect_role(LABEL, craft::ui::contract::Role::BUTTON);
+        assert!(rect.width() <= width + 0.5, "the text button stays inside the toolbar: {rect:?}, {width}");
+        if complete {
+            assert!(
+                panel.painted_runs(LABEL).iter().any(|(run, clip, elided)| !elided && clip.contains_rect(*run)),
+                "the wider toolbar shows the complete label"
+            );
+        } else {
+            assert!(panel.elided(LABEL), "the narrow toolbar shortens the label with an ellipsis");
+        }
+    }
+}
+
 /// An item that is not built yet can be held under an id of its own: its button is dimmed, says so,
 /// and runs nothing.
 #[test]
@@ -615,4 +655,29 @@ fn recent_file_slots_show_their_numbers_in_one_column() {
     }
     assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
     assert!(!super::super::icons::uses_command_icon("app.home"));
+}
+
+/// Recent Font 1 to 15 share one icon, each with its number under it; the id without a number, 0, a
+/// number past the last and a leading zero have none.
+#[test]
+fn recent_font_slots_share_one_icon() {
+    let panel = shown(&["type.recentFont1", "type.recentFont15"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "15"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for n in 1..=crate::MAX_RECENT_FONTS {
+        let id = format!("type.recentFont{n}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some("dc-recent-font"), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
+    for id in ["type.recentFont", "type.recentFont0", "type.recentFont16", "type.recentFont01"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+    }
 }

@@ -8857,6 +8857,65 @@ fn graph_design_patterns_follow_redrawn_art() {
     }
 }
 
+/// The unlinked opacity masks of a graph's design copies, and the masks inside their art, lie on
+/// their objects when the design is fitted, the graph is transformed, and it is drawn again.
+#[test]
+fn unlinked_masks_of_graph_designs_follow_their_copies() {
+    use vectorcraft_doc::{Node, OpacityMask};
+
+    // Every mask lies on its object, as in the design, and stays unlinked.
+    let check = |n: &Node, when: &str| {
+        let mut masks = 0;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+            let Some(mask) = &n.extras().mask else { return };
+            masks += 1;
+            assert!(!mask.linked, "{when}: the mask stays unlinked");
+            let (object, art) = (n.geometric_bounds().unwrap(), mask.art.geometric_bounds().unwrap());
+            let off = (object.x0 - art.x0).abs() + (object.y0 - art.y0).abs() + (object.x1 - art.x1).abs() + (object.y1 - art.y1).abs();
+            assert!(off < 1e-6, "{when}: the object is at {object:?} and its mask at {art:?}");
+        });
+        assert!(masks > 0, "{when}: the copies keep their masks");
+    };
+    for kind in ["column", "line"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        let mark = NodeId(s.execute("shape.rectangle", &json!({"x": 600, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Masked design", |d, _| {
+            let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(600.0, 600.0, 610.0, 610.0));
+            let unlinked = |art: Node| {
+                let mut mask = OpacityMask::new(art, true);
+                mask.linked = false;
+                Some(Box::new(mask))
+            };
+            let inner = Node::path(d.alloc_id(), shape.clone(), vectorcraft_doc::Appearance::default_art());
+            let mut outer = Node::path(d.alloc_id(), shape, vectorcraft_doc::Appearance::default_art());
+            outer.extras_mut().mask = unlinked(inner);
+            d.node_mut(mark).unwrap().extras_mut().mask = unlinked(outer);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [mark.0]})).unwrap();
+        s.execute("graph.design", &json!({"new": "Masked"})).unwrap();
+        let id = graph(&mut s, kind);
+        let command = if kind == "column" { "graph.column" } else { "graph.marker" };
+        s.execute(command, &json!({"id": id.0, "design": "Masked"})).unwrap();
+        check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, fitted"));
+        for (step, params) in
+            [("object.move", json!({"dx": 25, "dy": -15})), ("object.scale", json!({"sx": 150, "sy": 80})), ("object.rotate", json!({"angle": 30}))]
+        {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute(step, &params).unwrap();
+            check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, after {step}"));
+        }
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let mut detached = d.node(id).unwrap().clone();
+        super::edit::regenerate_detached(&mut d, &mut detached);
+        check(&detached, &format!("{kind}, drawn again outside the layers"));
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,-1,6"})).unwrap();
+        check(s.doc().unwrap().doc.node(id).unwrap(), &format!("{kind}, drawn again"));
+    }
+}
+
 /// Ordinary series and label patterns keep their page placement when a rotated graph redraws.
 #[test]
 fn a_pattern_placed_on_a_rotated_graphs_series_mark_stays_in_place() {

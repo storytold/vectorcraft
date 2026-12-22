@@ -1212,19 +1212,19 @@ fn box_rows(src: &[Px16], dst: &mut [Px16], w: usize, r: usize) {
 /// by row with a running sum per column.
 fn box_cols(src: &[Px16], dst: &mut [Px16], w: usize, r: usize) {
     let n = 2 * r as u64 + 1;
-    let rows: Vec<&[Px16]> = src.chunks_exact(w).collect();
+    let rows = src.chunks_exact(w);
     let mut acc = vec![[0u64; 4]; w];
     let add_row = |acc: &mut [[u64; 4]], row: &[Px16]| acc.iter_mut().zip(row).for_each(|(a, p)| add(a, p));
-    rows.iter().take(r + 1).for_each(|row| add_row(&mut acc, row));
+    rows.clone().take(r + 1).for_each(|row| add_row(&mut acc, row));
     for (y, out) in dst.chunks_exact_mut(w).enumerate() {
         for (o, a) in out.iter_mut().zip(&acc) {
             *o = mean(a, n);
         }
-        if let Some(row) = rows.get(y + r + 1) {
+        if let Some(row) = rows.clone().nth(y + r + 1) {
             add_row(&mut acc, row);
         }
-        if let Some(row) = y.checked_sub(r).and_then(|i| rows.get(i)) {
-            acc.iter_mut().zip(*row).for_each(|(a, p)| sub(a, p));
+        if let Some(row) = y.checked_sub(r).and_then(|i| rows.clone().nth(i)) {
+            acc.iter_mut().zip(row).for_each(|(a, p)| sub(a, p));
         }
     }
 }
