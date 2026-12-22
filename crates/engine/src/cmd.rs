@@ -90,6 +90,7 @@ pub mod perspgrid;
 pub mod place;
 pub mod plugin;
 pub(crate) mod plugin_call;
+pub mod plugin_files;
 pub mod plugin_generated;
 mod preflight;
 pub mod prefscmds;

@@ -172,6 +172,7 @@ mod pixelalign;
 mod place;
 mod placed_document;
 mod plugin_events;
+mod plugin_files;
 mod plugins;
 mod prefs;
 mod prefs_file;

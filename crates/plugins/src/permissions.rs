@@ -8,7 +8,8 @@
 //! that kind could do before manifests listed them. `progress`, `settings`, `cache` and `commands`,
 //! which let a plug-in use the host imports of API level 2 ([`crate::host`]), are never implied: a
 //! manifest lists them. Nor is `events`, which lets a plug-in of any kind react to the events its
-//! manifest names ([`crate::events`]). A panel's manifest always lists its permissions, `ui.panel`
+//! manifest names ([`crate::events`]), nor `files.read`, which lets a run read the files a person
+//! picks for it ([`crate::picked`]). A panel's manifest always lists its permissions, `ui.panel`
 //! among them, so installing a panel always asks the user ([`crate::panel`]).
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,14 @@ use crate::{Error, Kind, Result};
 /// `appearanceOutput` ([`APPEARANCE_API`]) and a manifest's `context` ([`CONTEXT_API`]). Level 4
 /// adds an importer's `outputKinds` ([`OUTPUT_KINDS_API`]); level 5 a live effect's `overlay`
 /// ([`OVERLAY_API`]); level 6 adds numeric panel sliders ([`crate::panel::numeric_slider`]);
-/// level 7 adds a filter's input scope ([`SCOPE_API`]).
-pub const API_LEVEL: u32 = 7;
+/// level 7 adds a filter's input scope ([`SCOPE_API`]); level 8 adds the files a person picks for a
+/// run ([`FILES_API`]).
+pub const API_LEVEL: u32 = 8;
+
+/// The API level that adds `file` parameters ([`crate::manifest::ParamSpec::File`]), the
+/// `files.read` permission they need and the host import that reads the files a person picked
+/// ([`crate::host::IMPORTS`]).
+pub const FILES_API: u32 = 8;
 
 /// The API level that reads `inputScope` ([`crate::InputScope`]). Earlier hosts refuse the
 /// manifest rather than approve the same bytes while silently ignoring its broader input.
@@ -116,10 +123,15 @@ pub enum Permission {
     /// manifest's `commandAllowlist` names ([`crate::panel`]): a panel only, which always lists it.
     #[serde(rename = "ui.panel")]
     UiPanel,
+    /// Read the files a person picks for a run in its dialog ([`crate::picked`]), and no others: a
+    /// filter, or a live effect's commands, with a `file` parameter
+    /// ([`crate::manifest::ParamSpec::File`]).
+    #[serde(rename = "files.read")]
+    FilesRead,
 }
 
 /// Every permission this host grants, in the order prompts list them.
-pub const ALL: [Permission; 12] = [
+pub const ALL: [Permission; 13] = [
     Permission::DocRead,
     Permission::DocWrite,
     Permission::State,
@@ -132,10 +144,12 @@ pub const ALL: [Permission; 12] = [
     Permission::Commands,
     Permission::Events,
     Permission::UiPanel,
+    Permission::FilesRead,
 ];
 
-/// The permissions of the host imports, which any kind may list and none implies; each needs plug-in
-/// API level [`PROGRESS_API`]. Only a filter or a panel with a `commandAllowlist` may list `commands`
+/// The permissions of the host imports that any kind may list and none implies; each needs plug-in
+/// API level [`PROGRESS_API`]. `files.read` also has an import, but only a kind that a person runs
+/// from a dialog may list it ([`Permission::applies`]). Only a filter or a panel with a `commandAllowlist` may list `commands`
 /// ([`crate::manifest::Manifest::command_allowlist`]).
 pub const HOST: [Permission; 4] = [Permission::Progress, Permission::Settings, Permission::Cache, Permission::Commands];
 
@@ -155,6 +169,7 @@ impl Permission {
             Permission::Commands => "commands",
             Permission::Events => "events",
             Permission::UiPanel => "ui.panel",
+            Permission::FilesRead => "files.read",
         }
     }
 
@@ -178,17 +193,24 @@ impl Permission {
             Permission::Commands => "Run these commands",
             Permission::Events => "Run on its own when the selection, a document or a layer changes",
             Permission::UiPanel => "Show a panel of its own in Window › Plug-ins",
+            Permission::FilesRead => "Read the files you choose for it in its dialog, for that run only",
         }
     }
 
     /// May a plug-in of `kind` that declares `commands` or not list it: one [`Permission::allowed`]
-    /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind may list.
+    /// gives it, one of the host imports' ([`HOST`]) or `events`, which any kind may list, or
+    /// `files.read`, for a filter and a live effect with commands, whose runs a person starts from a
+    /// dialog.
     pub fn applies(self, kind: Kind, commands: bool) -> bool {
-        self == Permission::Events || HOST.contains(&self) || Permission::allowed(kind, commands).contains(&self)
+        match self {
+            Permission::Events => true,
+            Permission::FilesRead => kind == Kind::Filter || (kind == Kind::Effect && commands),
+            _ => HOST.contains(&self) || Permission::allowed(kind, commands).contains(&self),
+        }
     }
 
     /// The permissions a manifest of `kind` without `permissions` gets. A manifest may also list
-    /// the host imports' ([`HOST`], [`Permission::applies`]).
+    /// the host imports', `events` and `files.read` ([`Permission::applies`]).
     pub fn implied(kind: Kind) -> &'static [Permission] {
         match kind {
             Kind::Filter => &[Permission::DocRead, Permission::DocWrite, Permission::State],
@@ -405,6 +427,11 @@ mod tests {
             validate(Kind::Effect, true, &list(&["state", "effect.render", "doc.write", "doc.read"])).unwrap(),
             [Permission::DocRead, Permission::DocWrite, Permission::State, Permission::EffectRender]
         );
+        // A person runs a filter, or a live effect's command, from a dialog, so these may ask for
+        // picked files; no kind gets them without asking.
+        assert_eq!(validate(Kind::Filter, false, &list(&["files.read", "doc.write"])).unwrap(), [Permission::DocWrite, Permission::FilesRead]);
+        assert!(validate(Kind::Effect, true, &list(&["doc.read", "effect.render", "files.read"])).is_ok());
+        assert!([Kind::Filter, Kind::Effect].iter().all(|k| !Permission::allowed(*k, true).contains(&Permission::FilesRead)));
         assert_eq!(Permission::allowed(Kind::Effect, false), Permission::implied(Kind::Effect));
         assert_eq!(Permission::allowed(Kind::Filter, true), Permission::implied(Kind::Filter));
         for (kind, commands, names, says) in [
@@ -424,6 +451,11 @@ mod tests {
             (Kind::Exporter, false, &["export.write"], "needs the permission `doc.read`"),
             (Kind::Filter, false, &["cache", "cache"], "`cache` is listed twice"),
             (Kind::Filter, false, &["storage"], "unknown permission `storage`"),
+            (Kind::Effect, false, &["doc.read", "effect.render", "files.read"], "`files.read` doesn't apply to a plug-in of kind `effect`"),
+            (Kind::Exporter, false, &["doc.read", "export.write", "files.read"], "`files.read` doesn't apply to a plug-in of kind `exporter`"),
+            (Kind::Importer, false, &["import.read", "files.read"], "`files.read` doesn't apply to a plug-in of kind `importer`"),
+            (Kind::Generator, false, &["doc.write", "files.read"], "`files.read` doesn't apply to a plug-in of kind `generator`"),
+            (Kind::Panel, false, &["ui.panel", "files.read"], "`files.read` doesn't apply to a plug-in of kind `panel`"),
             (Kind::Importer, false, &["import.read", "doc.read"], "`doc.read` doesn't apply to a plug-in of kind `importer`"),
             (Kind::Importer, true, &["import.read", "doc.write"], "`doc.write` doesn't apply to a plug-in of kind `importer`"),
             (Kind::Importer, false, &[], "needs the permission `import.read`"),

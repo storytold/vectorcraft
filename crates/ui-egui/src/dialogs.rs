@@ -111,6 +111,7 @@ pub mod pixel_snap_options;
 pub mod place;
 pub mod placement_options;
 pub mod plugin;
+pub(crate) mod plugin_files;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;
@@ -230,6 +231,8 @@ mod tests_package;
 mod tests_plugin_export;
 #[cfg(test)]
 mod tests_plugin_fields;
+#[cfg(test)]
+mod tests_plugin_files;
 #[cfg(test)]
 mod tests_plugin_generate;
 #[cfg(test)]
