@@ -1029,12 +1029,17 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             };
             let converted = t.plain_text();
             let point_lines = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines;
+            // The paragraph of each line, counted on from the line before (the lines run in order).
+            let (mut para, mut counted_to) = (0, 0);
             let moves: Vec<(usize, f64, f64)> = lay
                 .lines
                 .iter()
                 .zip(&point_lines)
                 .map(|(area, point)| {
-                    let para = converted.get(..point.start).map_or(0, |before| before.matches('\n').count());
+                    if let Some(between) = converted.get(counted_to..point.start) {
+                        para += between.matches('\n').count();
+                        counted_to = point.start;
+                    }
                     let left_out = if area.trailing < 0.0 || point.trailing < 0.0 { area.trailing - point.trailing } else { 0.0 };
                     let left_out = if left_out.is_finite() { left_out } else { 0.0 };
                     (para, left_out, share(t.para_at(para).justify) * left_out)
@@ -1045,12 +1050,19 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             let ox = if alike { ox + first } else { ox };
             if !alike {
                 let mut styles = t.paragraph_styles();
-                for (para, style) in styles.iter_mut().enumerate() {
-                    let mut of_para = moves.iter().filter(|m| m.0 == para);
-                    let Some(&(_, left_out, moved)) = of_para.next() else { continue };
+                // A paragraph's lines are next to each other: each run of them, with its first
+                // line's difference and whether the others agree with it.
+                let mut runs: Vec<(usize, f64, f64, bool)> = Vec::new();
+                for &(para, left_out, moved) in &moves {
+                    match runs.last_mut() {
+                        Some(run) if run.0 == para => run.3 &= (left_out - run.1).abs() < 1e-9,
+                        _ => runs.push((para, left_out, moved, true)),
+                    }
+                }
+                for (para, left_out, moved, agree) in runs {
                     // A paragraph whose lines (forced line breaks) differ keeps its indent: one
                     // indent can't hold them all, and the lines without clipped spaces stay put.
-                    if moved != 0.0 && of_para.all(|m| (m.1 - left_out).abs() < 1e-9) {
+                    if let Some(style) = styles.get_mut(para).filter(|_| moved != 0.0 && agree) {
                         style.right_indent -= left_out;
                     }
                 }
