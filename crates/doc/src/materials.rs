@@ -189,7 +189,7 @@ impl TriangleAxis {
         (1.0 - ((index as f64 - self.center) / self.scale).abs()).max(0.0)
     }
 
-    fn samples(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
+    fn samples(&self) -> impl Iterator<Item = (u32, f32)> + Clone + '_ {
         (self.first..self.end).filter_map(|i| {
             let weight = self.weight(i);
             (weight > 0.0).then(|| {
@@ -198,6 +198,28 @@ impl TriangleAxis {
             })
         })
     }
+}
+
+fn sample_repeat_pixel<I: GenericImageView<Pixel = image::Rgba<f32>>>(
+    image: &I,
+    xs: &TriangleAxis,
+    ys: impl Iterator<Item = (u32, f32)> + Clone,
+) -> image::Rgba<f32> {
+    let mut pixel = [0.0; 4];
+    // Use the same vertical-then-horizontal order as the ordinary filter.
+    for (sx, wx) in xs.samples() {
+        let mut vertical = [0.0; 4];
+        for (sy, wy) in ys.clone() {
+            let sample = image.get_pixel(sx, sy).0;
+            for (sum, value) in vertical.iter_mut().zip(sample) {
+                *sum += value * wy;
+            }
+        }
+        for (sum, value) in pixel.iter_mut().zip(vertical) {
+            *sum += value * wx;
+        }
+    }
+    image::Rgba(pixel.map(finite_unit))
 }
 
 /// Re-evaluate only the destination boundary pixels whose filter support crosses a
@@ -213,22 +235,28 @@ fn correct_repeat_edges<I: GenericImageView<Pixel = image::Rgba<f32>>>(image: &I
     let edge_columns: Vec<_> = xs.iter().enumerate().filter_map(|(x, axis)| axis.repeat_edge.then_some(x)).collect();
     for y in 0..h {
         let ys = TriangleAxis::new(sh, h, y, repeat[1]);
-        let mut correct = |x: usize| {
-            let mut pixel = [0.0; 4];
-            // Use the same vertical-then-horizontal order as the ordinary filter.
-            for (sx, wx) in xs[x].samples() {
-                let mut vertical = [0.0; 4];
-                for (sy, wy) in ys.samples() {
-                    let sample = image.get_pixel(sx, sy).0;
-                    for (sum, value) in vertical.iter_mut().zip(sample) {
-                        *sum += value * wy;
-                    }
-                }
-                for (sum, value) in pixel.iter_mut().zip(vertical) {
-                    *sum += value * wx;
-                }
+        if !ys.repeat_edge && edge_columns.is_empty() {
+            continue;
+        }
+        // Small filter supports can reuse a row's normalized weights without heap storage.
+        // Larger reductions retain the streaming iterator and the existing memory budget.
+        let mut row_samples = [(0, 0.0); 4];
+        let cached = if ys.end - ys.first <= row_samples.len() as i64 {
+            let mut count = 0;
+            for (index, sample) in ys.samples().enumerate() {
+                row_samples[index] = sample;
+                count = index + 1;
             }
-            pixels.put_pixel(x as u32, y, image::Rgba(pixel.map(finite_unit)));
+            Some(&row_samples[..count])
+        } else {
+            None
+        };
+        let mut correct = |x: usize| {
+            let pixel = match cached {
+                Some(samples) => sample_repeat_pixel(image, &xs[x], samples.iter().copied()),
+                None => sample_repeat_pixel(image, &xs[x], ys.samples()),
+            };
+            pixels.put_pixel(x as u32, y, pixel);
         };
         if ys.repeat_edge {
             (0..xs.len()).for_each(&mut correct);
@@ -451,6 +479,31 @@ impl crate::Appearance {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn periodic_row_samples_match_streaming_for_small_and_large_supports() {
+        let source =
+            image::Rgba32FImage::from_fn(7, 9, |x, y| image::Rgba([x as f32 / 7.0, y as f32 / 9.0, (x * y) as f32 / 63.0, (x + y) as f32 / 16.0]));
+        for [w, h] in [[7, 17], [13, 5], [3, 2]] {
+            for repeat in [[false, true], [true, false], [true, true]] {
+                let original = image::imageops::resize(&source, w, h, image::imageops::FilterType::Triangle);
+                let mut corrected = original.clone();
+                correct_repeat_edges(&source, &mut corrected, repeat);
+                for y in 0..h {
+                    let ys = TriangleAxis::new(9, h, y, repeat[1]);
+                    for x in 0..w {
+                        let xs = TriangleAxis::new(7, w, x, repeat[0]);
+                        let expected = if xs.repeat_edge || ys.repeat_edge {
+                            sample_repeat_pixel(&source, &xs, ys.samples())
+                        } else {
+                            *original.get_pixel(x, y)
+                        };
+                        assert_eq!(corrected.get_pixel(x, y).0.map(f32::to_bits), expected.0.map(f32::to_bits), "{w}x{h} {repeat:?} at {x},{y}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn downscaled_map_edges_follow_each_repeat_axis() {

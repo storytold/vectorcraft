@@ -55,6 +55,9 @@ pub struct Hooks<'a> {
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
     /// separate art, before an envelope maps it (`None` when it has no such clip).
     pub separate_clip: Outliner<'a>,
+    /// Mark the groups that hold the copies of distorted Repeaters
+    /// ([`crate::NodeExtras::repeater_copies`]).
+    pub mark_repeater_copies: bool,
 }
 
 impl Hooks<'_> {
@@ -95,7 +98,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
-const MAX_HOOK_DEPTH: u32 = 16;
+pub const MAX_HOOK_DEPTH: u32 = 16;
 
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
@@ -679,6 +682,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 && let [group] = art.as_mut_slice()
             {
                 group.id = n.id;
+                if hooks.mark_repeater_copies {
+                    group.extras_mut().repeater_copies = true;
+                }
             }
             art
         }
