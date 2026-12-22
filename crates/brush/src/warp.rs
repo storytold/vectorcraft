@@ -555,6 +555,7 @@ struct WidthVariation<'a> {
     marks: &'a [f64],
     profile: bool,
     constant: bool,
+    extensions: [Option<(f64, Point, Vec2)>; 2],
 }
 
 impl WidthVariation<'_> {
@@ -614,15 +615,33 @@ fn profile_sides(stroke: &StrokeLayer, t: &Track, profile: &vectorcraft_doc::Wid
 fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, width: &WidthVariation<'_>) -> Option<Node> {
     let cy = b.center().y;
     let x0 = b.x0;
-    let reach = b.height() / 2.0 * cross;
+    let height = if width.profile && b.height() <= 1e-9 && !art.appearance.has_drawn_fill() {
+        art.appearance
+            .painted_strokes()
+            .filter(|stroke| stroke.width.is_finite() && stroke.opacity > 0.0)
+            .map(|stroke| stroke.width)
+            .fold(b.height(), f64::max)
+    } else {
+        b.height()
+    };
+    let reach = height / 2.0 * cross;
     let f = |p: Point| {
         let s = along.at(p.x - x0);
         let (left, right) = (width.sides)(s);
-        t.map(s, (p.y - cy) * cross * ((left + right) / 2.0) + reach * ((right - left) / 2.0))
+        let offset = (p.y - cy) * cross * ((left + right) / 2.0) + reach * ((right - left) / 2.0);
+        for (before, edge) in [(true, width.extensions[0]), (false, width.extensions[1])] {
+            if let Some((at, point, tangent)) = edge
+                && (if before { s <= at } else { s >= at })
+            {
+                return point + tangent * (s - at) + crate::track::normal(tangent) * offset;
+            }
+        }
+        t.map(s, offset)
     };
     let span = along.span();
     if width.constant
         && along.is_linear()
+        && width.extensions.iter().all(Option::is_none)
         && t.is_straight(span.0, span.1)
         && let Some(transform) = affine_fit(&f, b, 1e-6)
     {
@@ -641,6 +660,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         pen_breaks(width.marks, span, &|s| width.mean(s), fit_tol(flat_tol * scale) / reach.abs())
     };
     let mut breaks: Vec<f64> = marks.into_iter().filter_map(|s| along.x_at(s)).map(|x| x + x0).collect();
+    breaks.extend(width.extensions.iter().flatten().filter_map(|(at, ..)| along.x_at(*at)).map(|x| x + x0));
     breaks.sort_by(f64::total_cmp);
     breaks.dedup();
     warp_node(
@@ -786,6 +806,7 @@ pub(crate) fn art(a: &ArtBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer,
             marks: &marks,
             profile: profile.is_some(),
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
+            extensions: [None; 2],
         };
         let runs = if a.overlap { art_runs(&t) } else { vec![(0.0, l)] };
         for run in runs {
@@ -977,7 +998,7 @@ fn tile_scaled(t: &Track, tile: &(Node, Rect), s0: f64, s1: f64, k: &dyn Fn(f64)
         let factor = k(s) / mid;
         (factor, factor)
     };
-    let width = WidthVariation { sides: &sides, marks: marks.unwrap_or_default(), profile: false, constant: false };
+    let width = WidthVariation { sides: &sides, marks: marks.unwrap_or_default(), profile: false, constant: false, extensions: [None; 2] };
     bend_widened(t, &tile.0, tile.1, AlongMap::linear(tile.1.width(), s0, s1), mid, &width)
 }
 
@@ -1484,8 +1505,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             marks,
             profile: true,
             constant: profile.is_some_and(vectorcraft_doc::WidthProfile::is_even),
+            extensions: [None; 2],
         });
-        let tile = |tile: &(Node, Rect), s0, s1, scale| pattern_tile(&t, tile, (s0, s1), scale, profile_width.as_ref(), (&ks, marks.as_deref()));
         let corners = t.corner_positions();
         // Corner tiles, centred on the corner and turned to the bisector. The path on each side of
         // a corner is shortened by `trims` (`None`: half the widest corner tile art).
@@ -1531,7 +1552,10 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let corner_offset = bisector * (shift / (1.0 + a.dot(b)).max(1e-3));
             // Incoming distances point toward the corner, and outgoing distances point away.
             // Move both seams along their own run with the shifted tile.
-            trims.push(trim_individual_corners.then_some(((half - corner_offset.dot(a)).max(0.0), (half + corner_offset.dot(b)).max(0.0))));
+            let extension = if profile.is_some() { corner_room(&corners, ci, l, t.closed) } else { 0.0 };
+            trims.push(
+                trim_individual_corners.then_some(((half - corner_offset.dot(a)).max(-extension), (half + corner_offset.dot(b)).max(-extension))),
+            );
             let xf = Affine::translate(t.verts[i].to_vec2() + corner_offset)
                 * Affine::rotate(angle)
                 * Affine::scale(kc)
@@ -1562,8 +1586,26 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             if out.full() {
                 break;
             }
-            a += trim(ca).1;
-            b -= trim(cb).0;
+            let extension = |corner: Option<usize>, at, start| {
+                let (i, _) = corners[*corner.as_ref()?];
+                let (incoming, outgoing) = t.in_out(i);
+                Some((at, t.verts[i], if start { outgoing } else { incoming }))
+            };
+            let start_trim = trim(ca).1;
+            let end_trim = trim(cb).0;
+            let run_profile = profile_width.as_ref().map(|width| WidthVariation {
+                extensions: [
+                    (start_trim < 0.0).then(|| extension(ca, a, true)).flatten(),
+                    (end_trim < 0.0).then(|| extension(cb, b, false)).flatten(),
+                ],
+                ..*width
+            });
+            // Use the tangent of this run, rather than bending its extension round the corner.
+            let tile = |tile_art: &(Node, Rect), from, to, scale| {
+                pattern_tile(&t, tile_art, (from, to), scale, run_profile.as_ref(), (&ks, marks.as_deref()))
+            };
+            a += start_trim;
+            b -= end_trim;
             let ends = (!t.closed, ri == 0, ri + 1 == nruns);
             if let (true, true, Some(st)) = (ends.0, ends.1, &start) {
                 a += place_end_tile(&mut out, st, (a, b), true, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));
@@ -1873,7 +1915,7 @@ mod tests {
                 b,
                 along,
                 2.0,
-                &WidthVariation { sides: &|_| (0.5, 0.5), marks: &[], profile: false, constant: false },
+                &WidthVariation { sides: &|_| (0.5, 0.5), marks: &[], profile: false, constant: false, extensions: [None; 2] },
             )
             .expect("the art is drawn");
             let mask = out.extras().mask.as_ref().expect("the mask is kept");

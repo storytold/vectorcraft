@@ -629,19 +629,21 @@ fn asymmetric_profile_keeps_custom_corner_art_joined_to_both_runs() {
     let doc = Document::new(100.0, 100.0);
     let mut path = line(0.0, 0.0, 50.0, 0.0);
     path.line_to((50.0, 50.0));
-    let mut brush = pattern_brush(PatternFit::Stretch, true);
-    let BrushKind::Pattern(p) = &mut brush.kind else { panic!("expected a pattern brush") };
-    p.outer_corner = Some(rect_art(4.0, 4.0));
-    p.inner_corner = p.outer_corner.clone();
-    let mut st = stroke(1.0);
-    st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+    for corner_width in [4.0, 1.0] {
+        let mut brush = pattern_brush(PatternFit::Stretch, true);
+        let BrushKind::Pattern(p) = &mut brush.kind else { panic!("expected a pattern brush") };
+        p.outer_corner = Some(rect_art(corner_width, corner_width));
+        p.inner_corner = p.outer_corner.clone();
+        let mut st = stroke(1.0);
+        st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
 
-    let pieces = stroke_pieces(&doc, &brush, &path, &st);
-    let [corner, sides @ ..] = pieces.as_slice() else { panic!("expected corner and side artwork") };
-    let corner = corner.geometric_bounds().unwrap();
-    let incoming = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.x0 < 45.0).map(|r| r.x1).reduce(f64::max).unwrap();
-    let outgoing = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.y1 > 5.0).map(|r| r.y0).reduce(f64::min).unwrap();
-    assert!(near(incoming, corner.x0, 1e-6) && near(outgoing, corner.y1, 1e-6), "{incoming}, {outgoing}, {corner:?}");
+        let pieces = stroke_pieces(&doc, &brush, &path, &st);
+        let [corner, sides @ ..] = pieces.as_slice() else { panic!("expected corner and side artwork") };
+        let corner = corner.geometric_bounds().unwrap();
+        let incoming = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.x0 < 45.0).map(|r| r.x1).reduce(f64::max).unwrap();
+        let outgoing = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.y1 > 5.0).map(|r| r.y0).reduce(f64::min).unwrap();
+        assert!(near(incoming, corner.x0, 1e-6) && near(outgoing, corner.y1, 1e-6), "{corner_width}: {incoming}, {outgoing}, {corner:?}");
+    }
 }
 
 /// At a corner that is not a right angle, a corner tile splits the difference between the two
@@ -2495,6 +2497,25 @@ fn scatter_values_follow_their_modes() {
         stroke_pieces(&Document::new(1.0, 1.0), &unsaved, &bp, &stroke(1.0))
     );
     assert!(serde_json::to_value(&unsaved).unwrap().get("modes").is_none(), "not saved when unset");
+}
+
+#[test]
+fn asymmetric_art_profile_moves_both_painted_edges_of_flat_stroke_art() {
+    let art = Node::path(
+        NodeId(0),
+        craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+    );
+    let brush = art_brush(art, ArtScale::Stretch);
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let doc = Document::new(100.0, 100.0);
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+    let out = stroke_pieces(&doc, &brush, &path, &stroke);
+    let [piece] = out.as_slice() else { panic!("one stroke piece") };
+    let centerline = piece.geometric_bounds().unwrap();
+    let radius = piece.appearance.stroke().unwrap().width / 2.0;
+    assert!(near(centerline.y0 - radius, -3.0, 1e-6) && near(centerline.y1 + radius, 1.0, 1e-6), "{centerline:?} ± {radius}");
 }
 
 /// Art Brush Options: with Width on Pressure the art goes from Width at the lightest pen pressure

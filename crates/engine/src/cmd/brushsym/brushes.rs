@@ -581,6 +581,9 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         return Err(bad(C, "this brush does not take width profiles"));
     }
     let can_use_profile = takes_profile && strokes.iter().all(|(_, _, _, _, _, has_profile)| *has_profile);
+    let can_stop_using_profile = takes_profile && strokes.iter().any(|(_, _, _, _, uses_profile, has_profile)| *uses_profile && *has_profile);
+    let mixed_profile_source =
+        can_stop_using_profile && strokes.iter().any(|(_, _, _, _, uses_profile, has_profile)| !(*uses_profile && *has_profile));
     if profile_source == Some(true) && !can_use_profile {
         return Err(bad(C, "each selected brush stroke needs a width profile"));
     }
@@ -591,13 +594,14 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         let own: serde_json::Map<String, Value> =
             strokes[0].3.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         return Ok(
-            json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_has_profile && first_profile_source, "canUseWidthProfile": can_use_profile }),
+            json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_has_profile && first_profile_source, "canUseWidthProfile": can_use_profile, "canStopUsingWidthProfile": can_stop_using_profile, "mixedWidthProfileSource": mixed_profile_source }),
         );
     }
     let mut changes = vec![];
     let mut options = None;
     let mut first_use_profile = first_profile_source;
-    for (id, i, b, own, uses_profile, _) in &strokes {
+    let mut active_profiles = 0;
+    for (id, i, b, own, uses_profile, has_profile) in &strokes {
         let next = if reset {
             serde_json::Map::new()
         } else {
@@ -625,6 +629,7 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             b.stroke_options_that_differ(&merged).map_err(|e| bad(C, e))?
         };
         let use_profile = if reset { false } else { profile_source.unwrap_or(*uses_profile) };
+        active_profiles += usize::from(takes_profile && use_profile && *has_profile);
         options.get_or_insert_with(|| {
             first_use_profile = use_profile;
             next.clone()
@@ -633,6 +638,7 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
             changes.push((*id, *i, next, use_profile));
         }
     }
+    let mixed_profile_source = active_profiles > 0 && active_profiles != strokes.len();
     let changed: Vec<NodeId> = ids.iter().copied().filter(|id| changes.iter().any(|(c, ..)| c == id)).collect();
     if !changes.is_empty() {
         s.edit("Options of Selected Object", |d, _| {
@@ -651,6 +657,8 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         "options": options.unwrap_or_default(),
         "useWidthProfile": takes_profile && first_has_profile && first_use_profile,
         "canUseWidthProfile": can_use_profile,
+        "canStopUsingWidthProfile": active_profiles > 0,
+        "mixedWidthProfileSource": mixed_profile_source,
     }))
 }
 
