@@ -854,7 +854,7 @@ pub(super) fn file_uri(path: &str) -> String {
 /// An ICC profile's ID as 32 lowercase hex digits: the header's, or the MD5 the ICC
 /// specification defines when the header leaves it zero (over the profile with its flags,
 /// rendering intent and profile ID fields zeroed).
-fn icc_hash(bytes: &[u8]) -> String {
+pub(super) fn icc_hash(bytes: &[u8]) -> String {
     use md5::Digest;
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     if let Some(id) = bytes.get(84..100).filter(|id| id.iter().any(|b| *b != 0)) {
