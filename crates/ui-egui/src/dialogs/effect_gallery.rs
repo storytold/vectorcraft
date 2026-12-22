@@ -26,7 +26,7 @@ use craft::ui::dialog::{
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, set_color_field};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, ParamKind, set_color_field};
 use craft::ui::primitives::textures::{Revision, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::overlay::CloseReason;
@@ -40,7 +40,7 @@ use vectorcraft_doc::Selection;
 use vectorcraft_effects::{EffectInfo, PIXEL_EFFECTS, PixelSpace};
 
 use super::effect;
-use super::effect_params::{EffectCx, effect_params};
+use super::effect_params::{EffectCx, color_numbers, effect_params};
 use super::form::json_of;
 use super::host::{HeldOptions, open_held_with, preview_canvas};
 use super::preview::LivePreview;
@@ -447,9 +447,21 @@ impl EffectGalleryDialog {
         }
         // A filter picked again later starts from its defaults, so a layer that lost its filter stops waiting.
         self.coloring = self.coloring.take().filter(|asker| self.asker_at(asker).is_some());
+        self.asked = self.asked.take().filter(|asker| self.asker_at(asker).is_some());
+        self.color_request = self.color_request.take().filter(|(asker, _)| self.asker_at(asker).is_some());
         let mut texturing = std::mem::take(&mut self.texturing);
         texturing.retain(|(_, asker)| self.asker_at(asker).is_some());
         self.texturing = texturing;
+    }
+
+    /// Reads the hex text of a color parameter of `effect` as the color its row shows. Text that names no color stays.
+    fn type_colors(&self, effect: &mut EffectLayer) {
+        let Some(filter) = self.index.filter(&effect.filter) else { return };
+        for param in filter.params.iter().filter(|param| matches!(param.kind, ParamKind::Color { .. })) {
+            if let Some(color) = effect.fields.text(&param.key).and_then(|hex| color_numbers(&json!(hex))) {
+                effect.fields.set(param.key.clone(), FieldValue::Color(color));
+            }
+        }
     }
 
     /// The index of the layer while it still has the filter that asked.
@@ -662,7 +674,10 @@ impl StackDialog for EffectGalleryDialog {
             return Ok(());
         }
         match self.session.field_change(&self.catalog, self.selected, field, &value)? {
-            Some(SessionField::Change(change)) => {
+            Some(SessionField::Change(mut change)) => {
+                if let EffectChange::Replace { effects, .. } = &mut change {
+                    effects.iter_mut().for_each(|effect| self.type_colors(effect));
+                }
                 self.apply(change);
                 self.held.clear_refusal();
             }
@@ -677,6 +692,8 @@ impl StackDialog for EffectGalleryDialog {
         let session = self.session.clone();
         let selected = self.selected;
         let preview_on = self.preview_on;
+        let asked = self.asked.clone();
+        let color_request = self.color_request.clone();
         let coloring = self.coloring.clone();
         let texturing = self.texturing.clone();
         let held = self.held.clone();
@@ -685,6 +702,8 @@ impl StackDialog for EffectGalleryDialog {
                 self.session = session;
                 self.selected = selected;
                 self.preview_on = preview_on;
+                self.asked = asked;
+                self.color_request = color_request;
                 self.coloring = coloring;
                 self.texturing = texturing;
                 self.held = held;
@@ -1460,6 +1479,23 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
     }
 
+    /// A stack set whole with hex colors opens the picker at the layer's color. Text that names no color stays as it is.
+    #[test]
+    fn a_hex_color_in_a_replaced_stack_opens_the_picker_at_that_color() {
+        let (mut panel, _) = two_neon_glows();
+        let layer = |color: &str| json!({"filter": "artistic.neonGlow", "visible": true, "params": {"color": color}});
+        set_in(&mut panel, "effects", json!([layer("#204060"), layer("none")]));
+        set_in(&mut panel, "select", json!(0));
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), None]);
+
+        let picker = press_swatch(&mut panel);
+        let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
+        assert_eq!(opened.fields.unwrap()["color"], "#204060");
+        let dialogs = panel.app().dialogs().unwrap();
+        let fields = dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        assert_eq!(fields["effects"][1]["params"]["color"], "none");
+    }
+
     #[test]
     fn a_failed_field_batch_keeps_the_color_picker_target() {
         let (mut panel, _) = two_neon_glows();
@@ -1521,6 +1557,11 @@ mod tests {
         browse();
         frame(&mut app, &ctx);
         assert_eq!(picker.requests().len(), requests + 1);
+        picker.fail("Could not open the file.");
+        crate::file_asks::poll(&mut app);
+        assert_eq!(app.ui.status, "Could not open the file.");
+        browse();
+        frame(&mut app, &ctx);
 
         let fields = [("filter".to_owned(), json!("distort.glass")), ("unknown".to_owned(), json!(true))];
         let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
@@ -1551,7 +1592,20 @@ mod tests {
             dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
             assert!(dialog.take_color_request().is_none());
 
+            // A press before the filter went away and came back asks for nothing, and one before a refused batch still asks.
             dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            let target = (layer.id, layer.filter.clone());
+            dialog.asked = Some(target.clone());
+            dialog.color_request = Some((target, request.clone()));
+            let away = ("filter".to_owned(), json!("artistic.roughPastels"));
+            dialog.set_json_fields(&ctx, &[away, ("unknown".to_owned(), json!(true))]).unwrap_err();
+            assert!(dialog.asked.is_some() && dialog.color_request.is_some());
+            dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            assert!(dialog.asked.is_none());
+            assert!(dialog.take_color_request().is_none());
+
             dialog.set_json_field(&ctx, "add", json!(true)).unwrap();
             let layer = &dialog.session.effects[dialog.selected];
             dialog.color_request = Some(((layer.id, layer.filter.clone()), request));

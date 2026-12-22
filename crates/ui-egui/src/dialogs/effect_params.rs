@@ -185,21 +185,21 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         }
         Value::String(text) => match options() {
             Some(list) => Param::new(key, label, ParamKind::choice(list, Some(text.clone()))),
-            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(default_color(default))),
+            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(color_numbers(default))),
             None if text.contains('\n') => Param::new(key, label, ParamKind::text(text.clone())).multiline(6),
             None => Param::new(key, label, ParamKind::text(text.clone())),
         },
-        Value::Object(_) => Param::new(key, label, ParamKind::color(default_color(default))),
+        Value::Object(_) => Param::new(key, label, ParamKind::color(color_numbers(default))),
         _ => return None,
     })
 }
 
-/// The color a row starts from: the RGB numbers the effect reads from `default`, so a row nobody edits writes the
-/// default back unchanged under any working RGB space.
-fn default_color(default: &Value) -> Option<[f32; 3]> {
-    let color = match default {
+/// The RGB numbers a color row holds for the parameter `value`. A row writes its numbers as `#rrggbb`, so hex text and
+/// RGB objects keep theirs under any working RGB space. Other models give the numbers of the RGB color that shows them.
+pub(super) fn color_numbers(value: &Value) -> Option<[f32; 3]> {
+    let color = match value {
         Value::String(hex) => Color::from_hex(hex)?,
-        _ => vectorcraft_plugins::manifest::color_value(default)?,
+        _ => vectorcraft_plugins::manifest::color_value(value)?,
     };
     match color {
         Color::Rgb { r, g, b } => Some([r, g, b]),
@@ -350,13 +350,13 @@ mod tests {
     /// color starts at the RGB numbers that show it.
     #[test]
     fn a_color_row_starts_at_the_numbers_of_its_default() {
-        use super::default_color;
+        use super::color_numbers;
         use vectorcraft_color::{Color, cms};
 
         let settings = cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() };
         cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
             let hex = |default: &serde_json::Value| {
-                let [r, g, b] = default_color(default).unwrap();
+                let [r, g, b] = color_numbers(default).unwrap();
                 craft::theme::Srgba::rgb(r, g, b).to_hex()
             };
             assert_ne!(Color::from_hex("#4da6ff").unwrap().to_hex(), "#4da6ff", "the working space changes how the numbers show");
@@ -364,7 +364,7 @@ mod tests {
             assert_eq!(hex(&serde_json::to_value(Color::rgb8(77, 166, 255)).unwrap()), "#4da6ff");
             let ink = Color::gray(0.25);
             assert_eq!(Color::from_hex(&hex(&serde_json::to_value(ink).unwrap())).unwrap().to_hex(), ink.to_hex());
-            assert_eq!(default_color(&json!("#zz")), None);
+            assert_eq!(color_numbers(&json!("#zz")), None);
         });
     }
 
