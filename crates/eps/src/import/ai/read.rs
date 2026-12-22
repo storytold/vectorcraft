@@ -687,13 +687,15 @@ struct Reader<'a> {
     /// The group that just ended as an object's drawn look (`9 () XW`), until an operator other than
     /// `Ae` comes: a plug-in's `XP` right after it ends the plug-in group whose drawn art it is.
     look_ended: Option<NodeId>,
+    /// The drawn group or live envelope of the plug-in group whose `XP` was read last.
+    plugin_group: Option<NodeId>,
     /// A gradient mesh just ended (`/End X!`), its own state (`Xy`) not yet read: also after its
     /// dictionary (its name, its opacity mask and the mask's art).
     mesh_ended: bool,
     /// A layer's own state (`Xy` after its art, before `LB`), until something says the art moves on.
     layer_state: Option<(f32, BlendMode, bool, Knockout, bool)>,
-    /// The state a mesh or blend had before an `Xy` right after its end, which is the layer's
-    /// instead when the layer's `LB` follows rather than their own `6 () XW`.
+    /// The state a mesh, blend or plug-in group had before an `Xy` right after its end, which is the
+    /// layer's instead when the layer's `LB` follows rather than their own `6 () XW`.
     mesh_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
     /// The state a layer's last group, compound path, symbol instance, envelope or blend had before
     /// an `Xy` or `Xd` right after its end, which is the layer's instead when the layer's own
@@ -985,6 +987,7 @@ impl<'a> Reader<'a> {
             pen_samples: HashSet::new(),
             group_ended: false,
             look_ended: None,
+            plugin_group: None,
             mesh_ended: false,
             layer_state: None,
             mesh_undo: None,

@@ -37,6 +37,8 @@ impl Reader<'_> {
 
     /// `LB`: the layer ends, and a multi-layer mask goes on in the frame around it.
     pub(super) fn end_layer_in_mask(&mut self) -> Result<(), String> {
+        // Before the mask's clipping group takes the layer's last object.
+        self.last_object_before_layer_state();
         self.multi_mask_layer_ends()?;
         self.end_layer()?;
         self.multi_mask_go_on();

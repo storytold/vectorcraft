@@ -11148,15 +11148,36 @@ fn an_envelopes_source_state_leaves_the_preceding_group_unchanged() {
     assert_eq!(a[0].opacity, 0.8);
 }
 
-/// A layer's state block after its last object, a plug-in group, is the layer's.
+/// A layer's state block after its last object, a plug-in group, is the layer's, also with the
+/// stroke style in it or cut short after its `Xy`.
 #[test]
 fn a_layers_state_after_its_last_plugin_group_is_the_layers() {
     for (what, group) in plugin_groups("") {
-        let doc = read_ok(&layer(&format!("{group}1 0.35 0 0 0 Xy\n0 0 Xd\n7 () XW\n"))).doc;
-        assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), (0.35, BlendMode::Multiply), "{what}");
-        let a = art(&doc);
-        assert_plugin_group(&a[0], what);
-        assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "{what}");
+        for end in ["0 0 Xd\n7 () XW\n", "0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n7 () XW\n", ""] {
+            let doc = read_ok(&layer(&format!("{group}1 0.35 0 0 0 Xy\n{end}"))).doc;
+            assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), (0.35, BlendMode::Multiply), "{what}, {end:?}");
+            let a = art(&doc);
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "{what}, {end:?}");
+        }
+    }
+}
+
+/// The state block after a plug-in group's opacity mask is the group's, or the layer's, also where
+/// the mask's art holds another plug-in group.
+#[test]
+fn a_plugin_group_takes_the_state_after_a_mask_that_holds_another() {
+    let inner = commented(&format!("0 Ae\nu\n1 g\n{}f\nU\n(Adobe Planar Group) 1 0 0 XP\n", rect_path(40.0, 20.0, 100.0, 80.0)));
+    let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{inner}%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+    for (what, group) in plugin_groups("") {
+        for (end, own, of_layer) in [("0 0 Xd\n6 () XW\n", 0.5, 1.0), ("0 0 Xd\n7 () XW\n", 1.0, 0.5), ("", 1.0, 0.5)] {
+            let doc = read_ok(&layer(&format!("{group}{mask}0 0.5 0 0 0 Xy\n{end}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert!(a[0].extras().mask.is_some(), "{what}");
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {end:?}");
+        }
     }
 }
 
@@ -14380,6 +14401,29 @@ fn a_multi_layer_mask_clips_each_layer_it_covers() {
     // The layers' flag saying they have multi-layer masks changes nothing.
     let unflagged = read7(&body.replace(&begin7("A", 1), &begin7("A", 0)).replace(&begin7("B", 1), &begin7("B", 0)));
     assert_eq!(format!("{:?}", unflagged.doc.layers), format!("{:?}", r.doc.layers));
+}
+
+/// A layer that ends inside a multi-layer mask, its last object a plug-in group, keeps its own state
+/// block, and the group, which the mask's clipping group then holds, doesn't take it too.
+#[test]
+fn a_layers_state_in_a_multi_layer_mask_is_not_its_last_plugin_groups() {
+    let group = format!("0 Ae\nu\n{}U\n(Adobe Planar Group) 1 0 0 XP\n", masked(15.0));
+    for end in ["0 0 Xd\n7 () XW\n", ""] {
+        let state = format!("0 0.5 0 0 0 Xy\n{end}");
+        let body = format!("{}{}{group}{state}{END7}{}{}MB\n{END7}", begin7("A", 1), mask_start(), begin7("B", 1), masked(30.0));
+        let doc = read7(&body).doc;
+        assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{end:?}");
+        let clip = &doc.layers[0].children().unwrap()[0];
+        assert_eq!((doc.layers[0].opacity, clip.opacity, clip.children().unwrap()[1].opacity), (0.5, 1.0, 1.0), "{end:?}");
+    }
+    // Also when the mask ends between the layer's `7 () XW` and its `LB`.
+    for end in ["MB\n", "Mi\nMB\n"] {
+        let body = format!("{}{}{group}0 0.5 0 0 0 Xy\n0 0 Xd\n7 () XW\n{end}{END7}", begin7("A", 1), mask_start());
+        let doc = read7(&body).doc;
+        assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{end:?}");
+        let clip = &doc.layers[0].children().unwrap()[0];
+        assert_eq!((doc.layers[0].opacity, clip.opacity, clip.children().unwrap()[1].opacity), (0.5, 1.0, 1.0), "{end:?}");
+    }
 }
 
 #[test]

@@ -663,7 +663,7 @@ impl<'a> Reader<'a> {
     /// of a state block.
     /// The state block of a layer whose art ended (`Xy`, `Xd`, `XW`, then `LB`) is read at the
     /// `LB`, and can have the stroke style between its `Xy` and `Xd`: that keeps the layer's state,
-    /// and what a mesh or blend before it had (`mesh_undo`).
+    /// and what a mesh, blend or plug-in group before it had (`mesh_undo`).
     /// After an image, the operators that end its raster (`XH`, `Xr` and the `N` after
     /// `%AI5_EndRaster`) keep it the object its name and opacity mask go to.
     /// A plug-in group's `XP` ends what follows the group's drawn art and starts what follows the
@@ -681,7 +681,11 @@ impl<'a> Reader<'a> {
         }
         self.after_object = false;
         if !sets_stroke_style(w) {
-            self.layer_state = None;
+            // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: a state that is no object's
+            // is still the layer's.
+            if !matches!(w, "MB" | "Mi") || self.mesh_undo.is_some() {
+                self.layer_state = None;
+            }
             self.mesh_undo = None;
             self.container_undo = None;
         }
@@ -696,7 +700,10 @@ impl<'a> Reader<'a> {
         }
         match code {
             Some(6.0) => self.container_undo = None,
-            Some(7.0) => self.layer_state_block(),
+            Some(7.0) => {
+                self.last_object_before_layer_state();
+                self.layer_state_block();
+            }
             _ => {}
         }
         self.style_marker(vals, hidden)
@@ -726,10 +733,10 @@ impl<'a> Reader<'a> {
         self.layer_state = Some(state);
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end, a plug-in group's `XP` or a
-    /// symbol instance, theirs too, and right after a gradient mesh's `/End X!` or a blend's record
+    /// `mode opacity isolate knockout shape Xy`; after a group's end or a symbol instance, theirs
+    /// too, and right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP`
     /// (before their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the
-    /// layer's (see `end_layer`).
+    /// layer's ([`Self::last_object_before_layer_state`]).
     fn transparency(&mut self, vals: &[V], mesh_ended: bool) {
         let n = Self::nums(vals);
         let [mode, opacity, rest @ ..] = n.as_slice() else { return };
@@ -745,17 +752,18 @@ impl<'a> Reader<'a> {
         gs.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
-        if let Some(n) =
-            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }))
+        let plugin_group = self.plugin_group;
+        if let Some(n) = self
+            .last_object()
+            .filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }) || plugin_group == Some(n.id))
         {
-            // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
+            // The mesh's, blend's or plug-in group's, or the layer's when it is the layer's last object:
+            // kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             self.mesh_undo = Some(before);
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
-        } else if let Some(n) =
-            self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Envelope { .. }))
-        {
+        } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).

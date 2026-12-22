@@ -33,6 +33,7 @@ impl<'a> Reader<'a> {
             hidden,
             after: self.after_object,
             group_ended: self.group_ended,
+            plugin_group: self.plugin_group,
             mesh_ended: self.mesh_ended,
             gs: self.gs.clone(),
             pending_unread_fill: self.pending_unread_fill,
@@ -502,18 +503,25 @@ impl<'a> Reader<'a> {
         Some(fill)
     }
 
+    /// An `Xy` right after the layer's last mesh, blend or plug-in group, then the layer's `7 () XW`
+    /// or `LB`: the layer's, not theirs, so they go back to the state they had.
+    pub(super) fn last_object_before_layer_state(&mut self) {
+        let plugin_group = self.plugin_group;
+        if let (Some(_), Some(before)) = (self.layer_state, self.mesh_undo.take())
+            && let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut()
+            && let Some(last) =
+                children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }) || plugin_group == Some(n.id))
+        {
+            (last.opacity, last.blend, last.isolate, last.knockout, last.knockout_shape) = before;
+        }
+    }
+
     pub(super) fn end_layer(&mut self) -> Result<(), String> {
         self.pending_unread_fill = false;
         self.pending_unread_stroke = false;
-        let mut f = self.close("LB", |k| matches!(k, Kind::Layer(_)))?;
+        let f = self.close("LB", |k| matches!(k, Kind::Layer(_)))?;
         let state = self.layer_state.take();
         self.container_undo = None;
-        // An `Xy` right after the layer's last mesh or blend, then `LB`: the layer's, not theirs.
-        if let (Some(_), Some(before)) = (state, self.mesh_undo.take())
-            && let Some(mesh) = f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }))
-        {
-            (mesh.opacity, mesh.blend, mesh.isolate, mesh.knockout, mesh.knockout_shape) = before;
-        }
         let Kind::Layer(a) = f.kind else { return Ok(()) };
         let (children, clip) = self.clip_first(f.children, &f.clips, false, self.nesting() + 1)?;
         let color = a.color.unwrap_or(LayerColor::Preset(0));
@@ -620,7 +628,20 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
         let Frame {
-            kind, children, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, group_ended, mesh_ended, state, ..
+            kind,
+            children,
+            base,
+            start,
+            hidden,
+            gs,
+            pending_unread_fill,
+            pending_unread_stroke,
+            after,
+            group_ended,
+            plugin_group,
+            mesh_ended,
+            state,
+            ..
         } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
@@ -634,6 +655,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.plugin_group = plugin_group;
         self.mesh_ended = mesh_ended;
         // Other dictionaries (a text object's) are objects of their own, after the group.
         if o.ty == "ArtDictionary" {
@@ -1018,7 +1040,8 @@ impl<'a> Reader<'a> {
     /// the live envelope that took that group's place.
     pub(super) fn plugin_group_ended(&mut self) {
         let last = self.frames.last().and_then(|f| f.children.last());
-        if last.is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
+        if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
+            self.plugin_group = Some(n.id);
             self.after_object = true;
             self.group_ended = true;
         }
