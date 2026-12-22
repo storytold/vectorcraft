@@ -11,7 +11,7 @@ use craft_geom::shapes::{self, CornerKind, EllipseMode};
 use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, Node, NodeKind};
+use vectorcraft_doc::{LiveShape, Node, NodeKind, ellipse_arc_with_anchors};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::shape::{box_params, space_moves, turned_box};
@@ -128,9 +128,18 @@ fn fit_affine(from: &[Point], to: &[Point]) -> Option<Affine> {
     m.is_finite().then_some(m)
 }
 
-/// A polygon's sides or a star's points read from a file, clamped as the tools clamp them.
+/// A polygon's sides, a star's points or an ellipse's anchors read from a file, clamped as the
+/// tools clamp them.
 fn de_sides<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     u32::deserialize(d).map(|n| n.clamp(2, 1000))
+}
+
+fn four_anchors() -> u32 {
+    4
+}
+
+fn is_four(n: &u32) -> bool {
+    *n == 4
 }
 
 /// Parse an [`EllipseMode`] from a command or tool option string (`"slice"`/`"pie"`, `"arc"`/`"open"`,
@@ -181,6 +190,10 @@ pub enum CustomShape {
         #[serde(default)]
         arc_mode: EllipseMode,
         xf: Affine,
+        /// Anchors on the outline, 2–1000, as on [`LiveShape::Ellipse`]; a file's count is clamped
+        /// when read.
+        #[serde(default = "four_anchors", skip_serializing_if = "is_four", deserialize_with = "de_sides")]
+        anchors: u32,
     },
     Polygon {
         radius: f64,
@@ -262,8 +275,8 @@ impl CustomShape {
                 let cut = shapes::apply_shape_arc(rect_path, Point::new(*w / 2.0, *h / 2.0), pie.0, pie.1, *arc_mode);
                 cut.transformed(*xf)
             }
-            CustomShape::Ellipse { w, h, pie, arc_mode, xf } => {
-                shapes::ellipse_arc(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, *arc_mode).transformed(*xf)
+            CustomShape::Ellipse { w, h, pie, arc_mode, xf, anchors } => {
+                ellipse_arc_with_anchors(Rect::new(0.0, 0.0, *w, *h), pie.0, pie.1, *arc_mode, *anchors).transformed(*xf)
             }
             CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, pie, arc_mode, .. } => {
                 let raw = match spoke_ratio {
@@ -369,9 +382,9 @@ impl CustomShape {
             CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, arc_mode, .. } if *arc_mode == EllipseMode::Whole => {
                 Some(LiveShape::Rectangle { w: *w, h: *h, radii: *radii, kinds: *kinds, radii_relative: *radii_relative, xf: *xf })
             }
-            CustomShape::Ellipse { w, h, pie, arc_mode, xf } if matches!(arc_mode, EllipseMode::Whole | EllipseMode::Slice) => {
+            CustomShape::Ellipse { w, h, pie, arc_mode, xf, anchors } if matches!(arc_mode, EllipseMode::Whole | EllipseMode::Slice) => {
                 let p = if *arc_mode == EllipseMode::Whole { (0.0, 360.0) } else { *pie };
-                Some(LiveShape::Ellipse { w: *w, h: *h, pie: p, xf: *xf })
+                Some(LiveShape::Ellipse { w: *w, h: *h, pie: p, xf: *xf, anchors: *anchors })
             }
             CustomShape::Polygon { radius, sides, xf, radii, kinds, radii_relative, spoke_ratio, rounded, randomized, arc_mode, .. }
                 if spoke_ratio.is_none() && rounded.abs() < 1e-9 && randomized.abs() < 1e-9 && *arc_mode == EllipseMode::Whole =>
@@ -704,7 +717,7 @@ impl CustomShape {
                 };
                 Some(CustomShape::Rectangle { w, h, radii, kinds, radii_relative, xf, pie, arc_mode })
             }
-            LiveShape::Ellipse { w, h, pie, xf } => {
+            LiveShape::Ellipse { w, h, pie, xf, anchors } => {
                 let span = (pie.1 - pie.0).rem_euclid(360.0);
                 let default_mode = if span < 1e-9 || 360.0 - span < 1e-9 { EllipseMode::Whole } else { EllipseMode::Slice };
                 let (pie, arc_mode) = match stored {
@@ -716,7 +729,7 @@ impl CustomShape {
                     Some(CustomShape::Ellipse { arc_mode, .. }) if default_mode != EllipseMode::Slice => (pie, arc_mode),
                     _ => (pie, default_mode),
                 };
-                Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf })
+                Some(CustomShape::Ellipse { w, h, pie, arc_mode, xf, anchors })
             }
             LiveShape::Polygon { radius, sides, xf, radii, kinds, radii_relative } => {
                 let (spoke_ratio, star_ratio, rounded, randomized, pie, arc_mode) = match stored {
@@ -987,6 +1000,12 @@ impl Tool for Box3dTool {
         self.start.is_some()
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.start.is_none() {
+            self.snap.clear();
+        }
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Move => {
@@ -1234,6 +1253,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_box_hover_guides_clear_when_leaving_canvas() {
+        use crate::testutil::{cx, doc_with_rect, paint};
+        use vectorcraft_doc::Selection;
+
+        let (doc, _) = doc_with_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = Box3dTool::default();
+        let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+    }
+
+    #[test]
     fn customizing_a_sheared_live_rectangle_keeps_its_document_corners() {
         let live = LiveShape::Rectangle {
             w: 100.0,
@@ -1354,6 +1392,25 @@ mod tests {
         let mut v = serde_json::to_value(&shape).unwrap_or_default();
         v["sides"] = json!(sides);
         serde_json::from_value(v).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A stored arc of an ellipse keeps its anchor count, writes none at 4 and reads 4 without one;
+    /// a count out of range is brought into 2 to 1000.
+    #[test]
+    fn a_stored_ellipse_arc_keeps_its_anchor_count() {
+        let arc = |anchors| CustomShape::Ellipse { w: 20.0, h: 10.0, pie: (0.0, 90.0), arc_mode: EllipseMode::Arc, xf: Affine::IDENTITY, anchors };
+        let read = |v: Value| serde_json::from_value::<CustomShape>(v).unwrap();
+        let six = serde_json::to_value(arc(6)).unwrap();
+        assert_eq!(read(six.clone()), arc(6));
+        assert_eq!(arc(6).to_path().anchor_count(), 6);
+        let four = serde_json::to_value(arc(4)).unwrap();
+        assert!(four.get("anchors").is_none(), "{four}");
+        assert_eq!(read(four), arc(4));
+        for (count, want) in [(0u32, 2), (u32::MAX, 1000)] {
+            let mut v = six.clone();
+            v["anchors"] = json!(count);
+            assert_eq!(read(v), arc(want), "{count}");
+        }
     }
 
     #[test]

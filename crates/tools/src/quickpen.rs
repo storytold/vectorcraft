@@ -975,13 +975,26 @@ impl QuickPenTool {
 
     /// The length handles: at both ends of the path being drawn, or, while none is, of each open
     /// subpath of the one editable path selected, wherever the end is a line or an arc.
-    fn length_handles(&self, cx: &ToolContext) -> Vec<LengthHandle> {
+    fn visit_length_handles(&self, cx: &ToolContext, mut visit: impl FnMut(LengthHandle)) {
+        let off = cx.tol(LENGTH_HANDLE_PX);
+        let mut emit = |id, si, sp: &SubPath, tail: Option<&SubPath>| {
+            for at_start in [false, true] {
+                let piece = match tail {
+                    Some(t) if !at_start => length::end_piece(t, false),
+                    _ => length::end_piece(sp, at_start),
+                };
+                if let Some(piece) = piece {
+                    visit(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+                }
+            }
+        };
         // At the end of the path being drawn, the handle changes the last piece drawn alone, even
         // where the piece before it goes on around the same circle.
-        let mut tail = None;
-        let subpaths: Vec<(NodeId, usize, Cow<SubPath>)> = if let Some((id, sp)) = self.active(cx) {
-            tail = self.drawing.as_ref().and_then(|dr| dr.last_tail(&sp));
-            self.drawing.as_ref().map(|dr| (id, dr.si, sp)).into_iter().collect()
+        if let Some((id, sp)) = self.active(cx) {
+            if let Some(dr) = &self.drawing {
+                let tail = dr.last_tail(&sp);
+                emit(id, dr.si, &sp, tail.as_ref());
+            }
         } else if let [id] = cx.selection.objects.as_slice()
             && cx.doc.is_editable(*id)
             && let Some(node) = cx.doc.node(*id)
@@ -993,40 +1006,47 @@ impl QuickPenTool {
             } else {
                 vec![node]
             };
-            members
-                .into_iter()
-                .filter_map(|n| Some((n.id, drawn::path(cx.doc, n.id)?)))
-                .flat_map(|(id, pd)| {
-                    let shown: Vec<Cow<SubPath>> = match pd {
-                        Cow::Borrowed(pd) => pd.subpaths.iter().map(Cow::Borrowed).collect(),
-                        Cow::Owned(pd) => pd.subpaths.into_iter().map(Cow::Owned).collect(),
-                    };
-                    shown.into_iter().enumerate().filter(|(_, sp)| !sp.closed).map(move |(si, sp)| (id, si, sp))
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let off = cx.tol(LENGTH_HANDLE_PX);
-        let mut out = vec![];
-        for (id, si, sp) in subpaths {
-            for at_start in [false, true] {
-                let piece = match &tail {
-                    Some(t) if !at_start => length::end_piece(t, false),
-                    _ => length::end_piece(&sp, at_start),
-                };
-                if let Some(piece) = piece {
-                    out.push(LengthHandle { id, si, at_start, piece, at: piece.end + piece.out * off });
+            for n in members {
+                let Some(pd) = drawn::path(cx.doc, n.id) else { continue };
+                for (si, sp) in pd.subpaths.iter().enumerate().filter(|(_, sp)| !sp.closed) {
+                    emit(n.id, si, sp, None);
                 }
             }
         }
-        out
     }
 
     /// The length handle under `p`, the nearest when several are.
     fn length_handle_at(&self, cx: &ToolContext, p: Point) -> Option<LengthHandle> {
         let tol = point_tol(cx);
-        self.length_handles(cx).into_iter().filter(|h| h.at.distance(p) <= tol).min_by(|a, b| a.at.distance(p).total_cmp(&b.at.distance(p)))
+        let mut best: Option<(f64, LengthHandle)> = None;
+        self.visit_length_handles(cx, |handle| {
+            let distance = handle.at.distance(p);
+            if distance <= tol && best.as_ref().is_none_or(|(nearest, _)| distance.total_cmp(nearest).is_lt()) {
+                best = Some((distance, handle));
+            }
+        });
+        best.map(|(_, handle)| handle)
+    }
+
+    /// Draw the available handles and report whether the pointer is on one of them.
+    fn length_overlays(&self, cx: &ToolContext, out: &mut Vec<Overlay>) -> bool {
+        let mut on_handle = false;
+        let mut draw_handle = |a: Point, b: Point| {
+            on_handle = on_handle || self.hover.is_some_and(|h| b.distance(h) <= point_tol(cx));
+            out.push(Overlay::Line { a, b, color: FEEDBACK, dashed: false });
+            out.push(Overlay::Handle { p: b, color: FEEDBACK });
+        };
+        match &self.length {
+            Some(drag) => {
+                let h = &drag.handle;
+                if let Some(piece) = drawn::subpath(cx.doc, h.id, h.si).and_then(|sp| length::end_piece(&sp, h.at_start)) {
+                    draw_handle(piece.end, piece.end + piece.out * cx.tol(LENGTH_HANDLE_PX));
+                }
+            }
+            None if self.press.is_none() && self.edit.is_none() => self.visit_length_handles(cx, |h| draw_handle(h.piece.end, h.at)),
+            None => {}
+        }
+        on_handle
     }
 
     /// The last piece of the path being drawn, when `handle` is at its end and the piece is the
@@ -1522,19 +1542,7 @@ impl Tool for QuickPenTool {
         }
         // The length handles: a line from each end to a handle circle beyond it; during a drag, the
         // one being dragged, where the changed end is.
-        let handles: Vec<(Point, Point)> = match &self.length {
-            Some(drag) => {
-                let h = &drag.handle;
-                let piece = drawn::subpath(cx.doc, h.id, h.si).and_then(|sp| length::end_piece(&sp, h.at_start));
-                piece.map(|pc| (pc.end, pc.end + pc.out * cx.tol(LENGTH_HANDLE_PX))).into_iter().collect()
-            }
-            None if self.press.is_none() && self.edit.is_none() => self.length_handles(cx).iter().map(|h| (h.piece.end, h.at)).collect(),
-            None => vec![],
-        };
-        for &(a, b) in &handles {
-            o.push(Overlay::Line { a, b, color: FEEDBACK, dashed: false });
-            o.push(Overlay::Handle { p: b, color: FEEDBACK });
-        }
+        let on_handle = self.length_overlays(cx, &mut o);
         let Some((id, sp)) = self.active(cx) else { return o };
         let end = if self.press.is_none() { self.hover_end(cx, &sp) } else { None };
         // The arc being drawn: the piece a press drags, or the piece the next click adds while the
@@ -1553,7 +1561,6 @@ impl Tool for QuickPenTool {
             o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color: FEEDBACK, dashed: false });
             o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color: FEEDBACK, dashed: false });
         }
-        let on_handle = self.hover.is_some_and(|h| handles.iter().any(|&(_, at)| at.distance(h) <= point_tol(cx)));
         if self.press.is_none()
             && self.length.is_none()
             && !on_handle

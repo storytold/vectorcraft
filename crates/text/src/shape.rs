@@ -783,8 +783,7 @@ pub(crate) fn shape_runs(
             };
             // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
             let small = small_capital(cluster, st);
-            let next_script = shaping_script(c);
-            let strong_script = (!matches!(next_script, Script::Common | Script::Inherited)).then_some(next_script);
+            let strong_script = strong_shaping_script(c);
             // Combining marks, zero width joiners and non-joiners, and variation selectors stay
             // with the character before them.
             if boundary.advance(face.id(), level, small, strong_script, is_mark(c)) {
@@ -1247,6 +1246,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is drawn in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading,
@@ -1392,6 +1393,8 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is shaped in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading: _,
@@ -1572,6 +1575,20 @@ fn shaping_script(c: char) -> Script {
         Script::Hiragana | Script::Katakana | Script::Bopomofo => Script::Han,
         s => s,
     }
+}
+
+fn strong_shaping_script(c: char) -> Option<Script> {
+    let script = shaping_script(c);
+    (!matches!(script, Script::Common | Script::Inherited)).then_some(script)
+}
+
+/// Reports whether the text shares one shaping script and bidirectional level.
+pub fn has_single_ligature_segment(text: &str) -> bool {
+    let mut scripts = text.graphemes(true).filter_map(|cluster| cluster.chars().next()).filter(|&c| !is_mark(c)).filter_map(strong_shaping_script);
+    let first = scripts.next();
+    scripts.all(|script| first == Some(script))
+        && crate::layout::para_bidi(text, None)
+            .is_none_or(|bidi| bidi.levels.first().is_none_or(|first| bidi.levels.iter().all(|level| level == first)))
 }
 
 /// The synthetic glyph of an inline graphic run (`range` = its one character).

@@ -2877,6 +2877,36 @@ fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::acce
     app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
 }
 
+#[test]
+fn preferences_footer_steps_through_the_categories() {
+    use egui::accesskit::{Action, Role};
+
+    // The whole-app tree also has an app-bar Next Artboard command. Match the footer's exact label.
+    let footer_step = |app: &mut VectorcraftApp, name: &str| {
+        let tree = settled_tree(app);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(buttons.len(), 1, "{name}: {:?}", names(&tree));
+        buttons[0]
+    };
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let next = footer_step(&mut a, "Next");
+    act(&mut a, next, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("Selection & Anchor Display"));
+
+    let previous = footer_step(&mut a, "Previous");
+    act(&mut a, previous, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("General"));
+}
+
 /// The texts one frame of the whole app paints.
 fn painted_texts(a: &mut VectorcraftApp) -> Vec<String> {
     fn collect(shape: &egui::Shape, out: &mut Vec<String>) {

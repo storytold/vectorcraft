@@ -5,10 +5,10 @@
 
 use std::borrow::Cow;
 
-use craft_geom::{Affine, Anchor, PathData, SubPath};
+use craft_geom::{Anchor, PathData, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{drawn_object, drawn_transform};
-use vectorcraft_doc::{Document, Node, NodeId};
+use vectorcraft_doc::hit::{drawn_document, drawn_object, drawn_transforms};
+use vectorcraft_doc::{Document, Node, NodeId, Selection};
 
 use crate::ToolContext;
 
@@ -54,10 +54,43 @@ pub(crate) fn anchor(doc: &Document, id: NodeId, si: usize, ai: usize) -> Option
 /// `params` of an edit of the objects `ids`, whose points or offset are where the canvas draws
 /// them, with `drawn` set when a blend draws one of them away from where it is stored. A preview
 /// runs on the document as the interaction began, so that document decides.
-pub(crate) fn on_canvas(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, mut params: Value) -> Value {
-    let doc = cx.interaction_doc.unwrap_or(cx.doc);
-    if ids.into_iter().any(|id| drawn_transform(doc, id) != Affine::IDENTITY) {
+pub(crate) fn on_canvas(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, params: Value) -> Value {
+    objects_on_canvas(cx.interaction_doc.unwrap_or(cx.doc), ids, params)
+}
+
+/// `params` of a transform of the selection of `cx`, as the canvas shows it, with `drawn` set as
+/// [`on_canvas`] sets it. During a drag that copies, the selection is the copies, which only the
+/// previewed document holds.
+pub(crate) fn transform_on_canvas(cx: &ToolContext, params: Value) -> Value {
+    let params = selection_on_canvas(cx.doc, cx.selection, params);
+    match cx.interaction_doc {
+        Some(doc) if params.get("drawn").is_none() => selection_on_canvas(doc, cx.selection, params),
+        _ => params,
+    }
+}
+
+/// `params` of a transform of `selection` in `doc`, measured as the canvas shows it
+/// ([`shown_selection`]), with `drawn` set when a blend draws a selected object away from where it
+/// is stored.
+pub fn selection_on_canvas(doc: &Document, selection: &Selection, params: Value) -> Value {
+    objects_on_canvas(doc, selected(selection), params)
+}
+
+/// [`selection_on_canvas`] for the objects `ids` of `doc`.
+pub fn objects_on_canvas(doc: &Document, ids: impl IntoIterator<Item = NodeId>, mut params: Value) -> Value {
+    if !drawn_transforms(doc, ids).is_empty() {
         params["drawn"] = json!(true);
     }
     params
+}
+
+/// `doc` with the selected objects, and the paths with selected anchors, where the canvas draws
+/// them, for measuring `selection` ([`drawn_document`]).
+pub fn shown_selection<'a>(doc: &'a Document, selection: &Selection) -> Cow<'a, Document> {
+    drawn_document(doc, selected(selection))
+}
+
+/// The selected objects and the paths with selected anchors inside selected groups.
+fn selected(selection: &Selection) -> impl Iterator<Item = NodeId> + '_ {
+    selection.objects.iter().chain(selection.anchors.keys()).copied()
 }

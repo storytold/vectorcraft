@@ -43,10 +43,10 @@ pub(crate) struct PatternOptionsPanel {
     pub(crate) chosen: String,
 }
 
-fn editing(app: &VectorcraftApp) -> Option<(PatternDef, (u64, NodeId))> {
+fn editing(app: &VectorcraftApp) -> Option<(&PatternDef, (u64, NodeId))> {
     let st = app.session.active()?;
     let pe = st.doc.pattern_edit.as_ref()?;
-    Some((st.doc.pattern(&pe.pattern)?.clone(), (st.uid, pe.layer)))
+    Some((st.doc.pattern(&pe.pattern)?, (st.uid, pe.layer)))
 }
 
 fn set(app: &mut VectorcraftApp, name: &str, mut p: Value) {
@@ -235,7 +235,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         set(app, &name, patch);
         // Later patches of the pass (a blur that commits the name also clicks a box) name the pattern as it is now.
         if renames && let Some((now, _)) = editing(app) {
-            name = now.name;
+            name = now.name.clone();
         }
     }
     if let Some(on) = link {
@@ -248,27 +248,33 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Not editing: the document's patterns, one to pick and edit.
 fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let names: Vec<String> = app.session.active().map(|st| st.doc.patterns.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
     Text::new(tl!("Pattern options are available in pattern editing mode.")).shade(Shade::Muted).show(ui);
-    if names.is_empty() {
+    let Some(st) = app.session.active().filter(|st| !st.doc.patterns.is_empty()) else {
         Text::new(tl!("Select art and choose Object › Pattern › Make.")).shade(Shade::Muted).show(ui);
         return;
-    }
+    };
     // A pick that is no longer in the list falls back to the first pattern.
-    let current = names.iter().position(|n| *n == app.ui.pattern_options_panel.chosen).unwrap_or(0);
-    let entries: Vec<Entry<usize>> = names.iter().enumerate().map(|(i, n)| Entry::new(i, n.clone())).collect();
+    let current = st.doc.patterns.iter().position(|p| p.name == app.ui.pattern_options_panel.chosen).unwrap_or(0);
+    thread_local! {
+        static ENTRIES: std::cell::RefCell<super::memo::Memo<vectorcraft_doc::Document, Vec<Entry<usize>>>> =
+            std::cell::RefCell::new(super::memo::Memo::default());
+    }
+    let entries = ENTRIES.with(|memo| {
+        memo.borrow_mut().get(&st.doc, st.revision, || st.doc.patterns.iter().enumerate().map(|(i, p)| Entry::new(i, p.name.clone())).collect())
+    });
     let mut edit = false;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
         let pick = Select::new(side_name(tl!("Name:")), Bind::given(current), &entries).show(ui);
-        picked = pick.events.committed().and_then(|i| names.get(*i)).cloned();
+        picked = pick.events.committed().and_then(|i| st.doc.patterns.get(*i)).map(|p| p.name.clone());
         edit = Button::new(tl!("Edit Pattern")).show(ui).clicked();
     });
+    let edit_params = st.doc.patterns.get(current).filter(|_| edit).map(|p| json!({ "name": p.name }));
     if let Some(name) = picked {
         app.ui.pattern_options_panel.chosen = name;
     }
-    if edit && let Some(name) = names.get(current) {
-        command(app, "object.pattern.edit", json!({ "name": name }));
+    if let Some(params) = edit_params {
+        command(app, "object.pattern.edit", params);
     }
 }
 

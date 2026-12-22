@@ -32,7 +32,7 @@ pub use open::{
 };
 #[cfg(test)]
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes};
-pub(crate) use open::{caller_notes_recent, open_document_then};
+pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
@@ -46,6 +46,28 @@ pub use save::{
 };
 #[cfg(test)]
 pub(crate) use save::{report_write_error, saved_status};
+
+/// Suggested application settings export name, using the local calendar date on desktop
+/// and UTC in the browser. An explicitly chosen path still takes precedence.
+pub(crate) fn dated_settings_filename(stem: &str, extension: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    #[cfg(target_arch = "wasm32")]
+    let date = {
+        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let [year, month, day, ..] = vectorcraft_doc::metadata::civil(i64::try_from(secs).unwrap_or(i64::MAX));
+        format!("{year:04}-{month:02}-{day:02}")
+    };
+    format!("{stem} {date}.{extension}")
+}
+
+/// Test the exact suggested stem, date shape and extension without a second clock read.
+#[cfg(test)]
+pub(crate) fn has_dated_settings_filename(name: &str, stem: &str, extension: &str) -> bool {
+    name.strip_prefix(stem).and_then(|tail| tail.strip_prefix(' ')).and_then(|tail| tail.strip_suffix(&format!(".{extension}"))).is_some_and(|date| {
+        date.len() == 10 && date.bytes().enumerate().all(|(i, byte)| if i == 4 || i == 7 { byte == b'-' } else { byte.is_ascii_digit() })
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -61,6 +83,15 @@ mod tests {
     use vectorcraft_doc::NodeKind;
 
     type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settings_export_names_include_the_current_date() {
+        let before = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let name = dated_settings_filename("VectorCraft Preferences", "json");
+        let after = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(name == format!("VectorCraft Preferences {before}.json") || name == format!("VectorCraft Preferences {after}.json"));
+    }
 
     /// An app whose writer records what it is given.
     fn app() -> (VectorcraftApp, Written) {

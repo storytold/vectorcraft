@@ -591,6 +591,41 @@ fn shape_builder_merges_the_gap_touching_circles_enclose() {
     assert!((area(&s, NodeId(r["merged"].as_u64().unwrap())) - 2146.0).abs() < 10.0);
 }
 
+/// #13050: four kites meet at the middle of a square, each tip 1 pt from the middle of a side.
+/// With Gap Detection the four corners are pockets of their own. Merging one leaves the rest of
+/// the square touching every kite at the middle, and the other three corners stay apart.
+#[test]
+fn shape_builder_gap_pockets_stay_apart_after_one_is_merged() {
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 200.0, 200.0);
+    for tip in [[100.0, 1.0], [199.0, 100.0], [100.0, 199.0], [1.0, 100.0]] {
+        // The kite's side points sit 60 pt toward the tip and 20 pt to either side.
+        let (dx, dy) = ((tip[0] - 100.0) / 99.0, (tip[1] - 100.0) / 99.0);
+        let side = |k: f64| json!({"x": 100.0 + dx * 60.0 - dy * k, "y": 100.0 + dy * 60.0 + dx * k});
+        let anchors = json!([{"x": 100, "y": 100}, side(-20.0), {"x": tip[0], "y": tip[1]}, side(20.0)]);
+        s.execute("path.create", &json!({"anchors": anchors, "closed": true})).unwrap();
+    }
+    s.execute("select.all", &json!({})).unwrap();
+    let corner_area = |s: &mut Session, at: [f64; 2]| {
+        let r = s.execute("shapeBuilder.merge", &json!({"points": [at], "gap": 3})).unwrap();
+        let merged = area(s, NodeId(r["merged"].as_u64().unwrap()));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        merged
+    };
+    // The square (40,000) less four kites of 1,980 each, in four corners of 8,020.
+    for at in [[20.0, 20.0], [180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} before a merge: {merged}");
+    }
+    s.execute("shapeBuilder.merge", &json!({"points": [[20, 20]], "gap": 3})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    for at in [[180.0, 20.0], [20.0, 180.0], [180.0, 180.0]] {
+        let merged = corner_area(&mut s, at);
+        assert!((merged - 8020.0).abs() < 50.0, "the corner at {at:?} after the first merge: {merged}");
+    }
+}
+
 #[test]
 fn shape_builder_tool_drives_the_command() {
     let mut s = session();

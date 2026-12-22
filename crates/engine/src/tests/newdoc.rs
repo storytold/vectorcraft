@@ -335,16 +335,18 @@ fn new_doc_mm(s: &mut Session, p: Value) -> (f64, f64) {
     (mm(b.width()), mm(b.height()))
 }
 
-/// Print lists the ISO and the JIS B4 and B5 by name after A5, and the B4 and B5 of earlier versions
+/// Print lists the ISO and JIS B3, B4 and B5 by name after A5, and the B4 and B5 of earlier versions
 /// still name the ISO sizes.
 #[test]
-fn print_has_iso_and_jis_b4_and_b5() {
+fn print_has_iso_and_jis_b3_through_b5() {
     let mut s = Session::new();
     let print = presets(&mut s, "Print");
     let names: Vec<&str> = print.iter().map(|p| p["name"].as_str().unwrap()).collect();
     let at = names.iter().position(|n| *n == "A5").unwrap_or_else(|| panic!("{names:?}"));
-    assert_eq!(names[at + 1..at + 5], ["B4 (ISO)", "B5 (ISO)", "B4 (JIS)", "B5 (JIS)"]);
+    assert_eq!(names[at + 1..at + 7], ["B3 (ISO)", "B4 (ISO)", "B5 (ISO)", "B3 (JIS)", "B4 (JIS)", "B5 (JIS)"]);
     assert!(!names.contains(&"B4") && !names.contains(&"B5"), "{names:?}");
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (ISO)", "presetCategory": "Print"})), (353.0, 500.0));
+    assert_eq!(new_doc_mm(&mut s, json!({"preset": "B3 (JIS)", "presetCategory": "Print"})), (364.0, 515.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (JIS)"})), (257.0, 364.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "b5 (jis)"})), (182.0, 257.0));
     assert_eq!(new_doc_mm(&mut s, json!({"preset": "B4 (ISO)"})), (250.0, 353.0));
@@ -1015,6 +1017,255 @@ fn an_edited_profile_starts_the_documents_of_its_category() {
 fn look(s: &Session, id: u64) -> (vectorcraft_color::Paint, vectorcraft_color::Paint, Option<f64>) {
     let n = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).cloned().unwrap();
     (n.appearance.fill_paint(), n.appearance.stroke_paint(), n.appearance.stroke().map(|st| st.width))
+}
+
+#[test]
+fn a_pristine_new_document_starts_art_in_its_own_color_mode() {
+    use vectorcraft_color::{Color, Paint};
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let rgb = vectorcraft_tools::PaintDefaults::default();
+    let mut s = Session::new();
+    for mode in ["cmyk", "rgb", "cmyk"] {
+        s.execute("file.new", &json!({"colorMode": mode})).unwrap();
+        let (fill, stroke) = if mode == "cmyk" { (&white, &black) } else { (&rgb.fill, &rgb.stroke) };
+        assert_eq!((&s.paint.fill, &s.paint.stroke), (fill, stroke), "{mode}");
+        assert_eq!(s.paint.stroke_width, 1.0);
+    }
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    let id = rect["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    s.execute("graphicStyle.apply", &json!({"name": "Default Graphic Style", "ids": [id]})).unwrap();
+    assert_eq!(look(&s, id), (white.clone(), black.clone(), Some(1.0)));
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&white, &black));
+    assert!(s.docs[0].doc.layers[0].children().is_none_or(Vec::is_empty));
+    assert!(s.docs[1].doc.layers[0].children().is_none_or(Vec::is_empty));
+}
+
+#[test]
+fn a_legacy_profile_uses_process_defaults_and_keeps_custom_styles() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, Node, Symbol, pattern::PatternDef};
+    let mut profile = Document::new(100.0, 100.0);
+    profile.color_mode = ColorMode::Cmyk;
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let index = profile.graphic_style_index(DEFAULT_GRAPHIC_STYLE).unwrap();
+    let mut path =
+        Node::path(profile.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 12.0, 12.0)), Appearance::default_art());
+    path.extras_mut().graphic_style = Some(profile.graphic_styles[index].id);
+    profile.symbols.push(Symbol { name: "Linked".into(), art: Arc::new(path.clone()), dynamic: false });
+    path.id = profile.alloc_id();
+    let edited = Paint::solid(Color::rgb8(240, 140, 90));
+    path.appearance.set_fill(edited.clone());
+    profile.symbols.push(Symbol { name: "Edited".into(), art: Arc::new(path), dynamic: false });
+    let pattern_art = [0, 1]
+        .into_iter()
+        .map(|i| {
+            let mut node = (*profile.symbols[i].art).clone();
+            node.id = profile.alloc_id();
+            Arc::new(node)
+        })
+        .collect();
+    profile.patterns.push(PatternDef::new("Profile Pattern", pattern_art));
+    let base = settings.document_from_profile(profile.clone());
+    let expected = Appearance::default_art_for_mode(ColorMode::Cmyk);
+    assert_eq!(base.graphic_styles[index].appearance, expected);
+    assert_eq!(*base.symbols[0].art.appearance, expected);
+    assert_eq!(base.symbols[0].art.extras().graphic_style, Some(base.graphic_styles[index].id));
+    assert_eq!(base.symbols[1].art.appearance.fill_paint(), edited);
+    let art = &base.patterns[0].art;
+    assert_eq!(*art[0].appearance, expected);
+    assert_eq!(art[0].extras().graphic_style, Some(base.graphic_styles[index].id));
+    assert_eq!(art[1].appearance.fill_paint(), edited);
+    let mut rgb_profile = base;
+    rgb_profile.color_mode = ColorMode::Rgb;
+    let rgb_settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Rgb, ..Default::default() };
+    let rgb = rgb_settings.document_from_profile(rgb_profile);
+    assert_eq!(rgb.graphic_styles[index].appearance, Appearance::default_art());
+    profile.graphic_styles[index].appearance.stroke_mut().unwrap().width = 3.0;
+    let expected = profile.graphic_styles[index].clone();
+    let customized = settings.document_from_profile(profile);
+    assert_eq!(customized.graphic_styles[index], expected);
+}
+
+#[test]
+fn only_inherited_profile_text_keeps_its_implicit_normal_fill() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, ColorMode, Document, Node, NodeKind, Symbol, TextObject};
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (fill, normal) in [(Color::rgb8(200, 50, 20), Some(black)), (Color::BLACK, None)] {
+        let mut profile = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let style = CharStyle { fill: Paint::solid(fill), ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::ZERO, "Symbol text", style);
+        let art = Arc::new(Node::new(profile.alloc_id(), NodeKind::Text(Box::new(text))));
+        profile.symbols.push(Symbol { name: "Text".into(), art, dynamic: false });
+        let doc = settings.document_from_profile(profile);
+        assert_eq!(doc.normal_char_default_color, normal, "retained text fill {fill:?}");
+        let NodeKind::Text(text) = &doc.symbols[0].art.kind else { panic!("expected text") };
+        assert_eq!(text.runs[0].style.fill, Paint::solid(fill));
+    }
+}
+
+#[test]
+fn a_changed_stroke_weight_keeps_its_weight_and_adopts_default_print_colors() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    s.execute("stroke.set", &json!({"weight": 3})).unwrap();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(3.0)));
+}
+
+#[test]
+fn a_new_document_keeps_even_an_explicit_choice_of_the_shipped_rgb_paints() {
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    let rgb = vectorcraft_tools::PaintDefaults::default();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "keepModel": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000", "keepModel": true})).unwrap();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&rgb.fill, &rgb.stroke));
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
+    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (rgb.fill, rgb.stroke, Some(1.0)));
+    s.execute("paint.default", &json!({})).unwrap();
+    let explicit = s.paint.clone();
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    assert_eq!(s.paint, explicit, "an explicit default reset is carried like the other chosen paints");
+}
+
+#[test]
+fn a_new_document_does_not_replace_the_stand_in_for_a_kept_pattern() {
+    use vectorcraft_color::Paint;
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    let white = s.paint.fill.clone();
+    s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
+    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    assert_eq!(s.paint.fill, white, "the pattern's previous paint is kept even when it equals the shipped default");
+    assert!(s.set_active(0));
+    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+}
+
+#[test]
+fn the_normal_character_style_starts_with_process_black_unless_its_fill_was_chosen() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = new_doc(json!({"colorMode": "cmyk"}));
+    let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let rgb_black = Paint::solid(Color::BLACK);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Print"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, black);
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"size": 18}})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Size"})).unwrap();
+    let st = first_run(&s, &made["id"]);
+    assert_eq!((st.fill, st.size), (black.clone(), 18.0));
+    let made = s.execute("text.create", &json!({"x": 20, "y": 120, "text": "RGB", "color": "#000000", "keepModel": true})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+    s.execute("charStyle.redefine", &json!({"name": "[Normal Character Style]", "id": made["id"]})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 160, "text": "Chosen RGB"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, black);
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Screen"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, rgb_black);
+}
+
+#[test]
+fn legacy_print_documents_keep_their_original_normal_character_baseline() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let legacy = vectorcraft_doc::Document::new_with_mode(200.0, 200.0, ColorMode::Cmyk);
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save_file(&legacy)).unwrap();
+    s.add_document(reopened, None);
+    let inherited = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+    assert_eq!(first_run(&s, &inherited).fill, Paint::solid(Color::BLACK));
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+    assert_eq!(first_run(&s, &inherited).fill, cyan);
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+    assert_eq!(first_run(&s, &inherited).fill, Paint::solid(Color::BLACK));
+
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save_file(&s.doc().unwrap().doc)).unwrap();
+    s.add_document(reopened, None);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Print"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}
+
+#[test]
+fn normal_style_baseline_follows_mode_conversion_only_when_art_is_converted() {
+    use vectorcraft_color::cms::Model;
+    use vectorcraft_color::{Color, Paint};
+    for convert in [false, true] {
+        let mut s = new_doc(json!({"colorMode": "rgb"}));
+        let id = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+        let cms = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+        let expected =
+            if convert { Paint::solid(cms.convert(&Color::BLACK, Model::Cmyk, cms.settings().intent)) } else { Paint::solid(Color::BLACK) };
+        s.execute("file.documentColorMode", &json!({"mode": "cmyk", "convert": convert})).unwrap();
+        assert_eq!(first_run(&s, &id).fill, expected);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+        assert_eq!(first_run(&s, &id).fill, cyan);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+        assert_eq!(first_run(&s, &id).fill, expected);
+    }
+}
+
+#[test]
+fn a_legacy_profile_keeps_the_normal_baseline_of_its_symbol_text() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = Session::new();
+    let legacy = vectorcraft_doc::Document::new_with_mode(200.0, 200.0, ColorMode::Cmyk);
+    s.add_document(legacy, None);
+    s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Symbol"})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Text Symbol"})).unwrap();
+    let profile = (*s.doc().unwrap().doc).clone();
+    let settings = crate::cmd::newdoc::DocSettings { color_mode: ColorMode::Cmyk, ..Default::default() };
+    let new = settings.document_from_profile(profile);
+    s.add_document(new, None);
+    let made = s.execute("text.create", &json!({"x": 20, "y": 80, "text": "New from profile"})).unwrap();
+    assert_eq!(first_run(&s, &made["id"]).fill, Paint::solid(Color::BLACK), "new type uses the customized profile baseline too");
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+    let symbol = s.doc().unwrap().doc.symbols.iter().find(|symbol| symbol.name == "Text Symbol").unwrap();
+    let mut fills = Vec::new();
+    symbol.art.walk(&mut |node| {
+        if let vectorcraft_doc::NodeKind::Text(text) = &node.kind {
+            fills.extend(text.runs.iter().map(|run| run.style.fill.clone()));
+        }
+    });
+    assert!(!fills.is_empty());
+    assert!(fills.iter().all(|fill| fill == &cyan));
+    assert_eq!(first_run(&s, &made["id"]).fill, cyan);
+}
+
+#[test]
+fn normal_style_redefinition_and_clear_overrides_share_the_document_default_color() {
+    use vectorcraft_color::{Color, Paint};
+    for (mode, black) in [("cmyk", Color::cmyk(0.0, 0.0, 0.0, 1.0)), ("rgb", Color::BLACK)] {
+        let mut s = new_doc(json!({"colorMode": mode}));
+        let inherited = s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Normal"})).unwrap()["id"].clone();
+        let explicit =
+            s.execute("text.create", &json!({"x": 20, "y": 80, "text": "Override", "color": "#00ff00", "keepModel": true})).unwrap()["id"].clone();
+        let green = Paint::solid(Color::rgb8(0, 255, 0));
+        let own = Paint::solid(black);
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        assert_eq!(first_run(&s, &inherited).fill, own);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {"fill": cyan}})).unwrap();
+        assert_eq!(first_run(&s, &inherited).fill, cyan);
+        assert_eq!(first_run(&s, &explicit).fill, green);
+        s.execute("charStyle.setAttrs", &json!({"name": "[Normal Character Style]", "attrs": {}})).unwrap();
+        assert_eq!(first_run(&s, &inherited).fill, own);
+        assert_eq!(first_run(&s, &explicit).fill, green);
+        s.execute("charStyle.apply", &json!({"name": "[Normal Character Style]", "id": explicit, "clearOverrides": true})).unwrap();
+        assert_eq!(first_run(&s, &explicit).fill, own);
+    }
 }
 
 #[test]

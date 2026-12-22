@@ -219,6 +219,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
     // where it stands (#5111), not to a reusable character style.
     m.remove("glyphAlternate");
     m.remove("kerningBefore");
+    // The name an opened file gave the font belongs to that file's type, not to a character style.
+    m.remove("font_postscript");
     for (k, x) in [
         ("font_version", json!(v.font_version)),
         ("fontAxes", json!(v.font_axes)),
@@ -380,6 +382,7 @@ fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Value>
     if st.font_version.as_ref().is_some_and(|v| attrs.get("font_version") != Some(&json!(v))) {
         st.font_version = None;
     }
+    st.font_postscript = None;
     if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
         st.font_axes.clear();
     }
@@ -451,6 +454,10 @@ fn text_mut(d: &mut Document, id: NodeId) -> Option<&mut vectorcraft_doc::TextOb
 /// style). Type in the art (opacity masks included), symbols, graph designs, pattern tiles and the
 /// art of brushes counts.
 fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, usize> {
+    uses_where(d, kind, |_| true)
+}
+
+fn uses_where(d: &Document, kind: Kind, include_run: impl Fn(&vectorcraft_doc::TextRun) -> bool) -> std::collections::HashMap<Option<String>, usize> {
     let mut n = std::collections::HashMap::new();
     let mut count = |name: &Option<String>| *n.entry(name.clone()).or_insert(0) += 1;
     let brushes = vectorcraft_brush::library(d);
@@ -460,13 +467,27 @@ fn uses(d: &Document, kind: Kind) -> std::collections::HashMap<Option<String>, u
         vectorcraft_doc::swatches::walk_with_masks(tree, &mut |node| {
             if let NodeKind::Text(t) = &node.kind {
                 match kind {
-                    Kind::Char => t.runs.iter().for_each(|r| count(&r.style.style_name)),
+                    Kind::Char => t.runs.iter().filter(|r| include_run(r)).for_each(|r| count(&r.style.style_name)),
                     Kind::Para => (0..t.paragraph_count()).for_each(|i| count(&t.para_at(i).style_name)),
                 }
             }
         });
     }
     n
+}
+
+/// Whether any stored character run uses the supplied implicit Normal fill.
+pub(crate) fn has_implicit_character_fill(d: &Document, color: Option<vectorcraft_color::Color>) -> bool {
+    if Kind::Char.attrs(d, NORMAL_CHAR).is_some_and(|attrs| attrs.contains_key("fill")) {
+        return false;
+    }
+    let explicit_styles: std::collections::HashSet<_> =
+        d.char_styles.iter().filter(|style| style.attrs.contains_key("fill")).map(|style| style.name.as_str()).collect();
+    let fill = vectorcraft_color::Paint::solid(color.unwrap_or(vectorcraft_color::Color::BLACK));
+    !uses_where(d, Kind::Char, |run| {
+        run.inline.is_none() && run.style.fill == fill && run.style.style_name.as_deref().is_none_or(|name| !explicit_styles.contains(name))
+    })
+    .is_empty()
 }
 
 /// How many runs (char) or paragraphs (para) use `name` (see [`uses`]).
@@ -481,9 +502,10 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
     // What the text had under the old definition where it sets nothing: Normal's (its old
     // definition when Normal is the style redefined) over the defaults.
     let old_normal = if target.is_none() { old } else { &normal };
+    let char_default = default_char_style(d);
     let over_defaults = |attrs: &Map<String, Value>| -> Result<Map<String, Value>> {
         Ok(match kind {
-            Kind::Char => char_attrs(&with_attrs(&CharStyle::default(), attrs, &kind.cmd("edit"))?),
+            Kind::Char => char_attrs(&with_attrs(&char_default, attrs, &kind.cmd("edit"))?),
             Kind::Para => para_attrs(&with_attrs(&ParaStyle::default(), attrs, &kind.cmd("edit"))?),
         })
     };
@@ -604,7 +626,16 @@ pub(crate) fn style_attrs(d: &Document, para: bool, name: &str) -> Option<Map<St
 /// pass its checks leave the defaults.
 pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
     let normal = Kind::Char.attrs(d, NORMAL_CHAR).unwrap_or_default();
-    with_attrs(&CharStyle::default(), &normal, "text.create").unwrap_or_default()
+    let base = default_char_style(d);
+    with_attrs(&base, &normal, "text.create").unwrap_or(base)
+}
+
+/// The implicit Normal character defaults, preserving the RGB baseline of older documents.
+fn default_char_style(d: &Document) -> CharStyle {
+    CharStyle {
+        fill: vectorcraft_color::Paint::solid(d.normal_char_default_color.unwrap_or(vectorcraft_color::Color::BLACK)),
+        ..CharStyle::default()
+    }
 }
 
 /// `attrs` in the form `charStyle.new` (`para`: `paraStyle.new`) stores them in `d`, or `None`
@@ -651,7 +682,7 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                         ));
                     }
                     CharStyle::check_whole_numbers(m).map_err(|e| bad(&c, e.message))?;
-                    let mut st = with_attrs(&CharStyle::default(), m, &c)?;
+                    let mut st = with_attrs(&default_char_style(d), m, &c)?;
                     let changed = |key: &str| m.contains_key(key) && kept.and_then(|k| k.get(key)) != m.get(key);
                     st.check_ranges(changed).map_err(|e| bad(&c, e.message))?;
                     // A language of the list, stored as its tag (as text.setFormat takes it).
@@ -886,8 +917,9 @@ fn apply(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
         None => text_targets(s, p, &c)?,
     };
     // Characters: Normal then the style over the defaults (clear) or over the current attributes.
+    let char_default = default_char_style(d);
     let char_fn = |cur: &CharStyle| -> Result<CharStyle> {
-        let base = if clear { with_attrs(&CharStyle::default(), &normal, &c)? } else { cur.clone() };
+        let base = if clear { with_attrs(&char_default, &normal, &c)? } else { cur.clone() };
         let mut st = font_change(&base, with_attrs(&base, &attrs, &c)?, &attrs);
         st.style_name = style_name.clone();
         Ok(st)
