@@ -11004,7 +11004,7 @@ clipboard or the named style or preset. Apply accepts `data` in place of a name.
 `object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
 the changed one without a source to place. `object.repeater.make`, `object.repeat.grid`,
 `object.repeat.radial`, `object.repeat.mirror` and `object.group` are refused when putting the objects in a new one
-takes the last source a Template Repeater around them can place.
+leaves a Template Repeater around them without a source of positive width and height that has an area's name.
 While a script or a plug-in that calls commands is running, `object.repeater.geometry.copy` from outside the run is
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
