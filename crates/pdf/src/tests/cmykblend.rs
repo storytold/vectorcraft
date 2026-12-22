@@ -665,6 +665,118 @@ fn transparency_in_pattern_tiles_puts_a_cmyk_page_in_a_group() {
 }
 
 #[test]
+fn a_pattern_paints_transform_decides_how_its_blending_counts_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::PatternDef;
+    // A placement past the PDF number limits is written as tile instances, which a translucent
+    // paint isolates. A flat placement draws no tiles.
+    for (transform, opaque, translucent) in [
+        (Affine::IDENTITY, "open", "open"),
+        (Affine::translate((2e9, 0.0)), "open", "isolated"),
+        (Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "none", "isolated"),
+    ] {
+        let paint = |name: &str, xf: Affine| Paint::Pattern { pattern: name.into(), xf };
+        for (opacity, group) in [(1.0, opaque), (0.5, translucent)] {
+            let tiled = || {
+                square(|n| {
+                    let fill = n.appearance.fill_mut().unwrap();
+                    (fill.paint, fill.opacity) = (paint("Tile", transform), opacity);
+                })
+            };
+            for painted in ["fill", "stroke", "nested pattern", "symbol art"] {
+                let mut d = magenta(ColorMode::Cmyk);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+                let n = match painted {
+                    "fill" => tiled(),
+                    "stroke" => {
+                        let mut look = Appearance::basic(Paint::None, paint("Tile", transform), 10.0);
+                        look.stroke_mut().unwrap().opacity = opacity;
+                        square(|n| n.appearance = look.into())
+                    }
+                    "nested pattern" => {
+                        d.patterns.push(PatternDef::new("Outer", vec![Arc::new(tiled())]));
+                        square(|n| n.appearance.set_fill(paint("Outer", Affine::IDENTITY)))
+                    }
+                    _ => symbol(&mut d, "Art", tiled()),
+                };
+                add(&mut d, n);
+                assert_eq!(page_group(&d, 0), group, "{painted} at {opacity}, placed by {transform:?}");
+            }
+        }
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        let style = CharStyle { size: 40.0, fill: paint("Tile", transform), ..Default::default() };
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "A", style)))));
+        assert_eq!(page_group(&d, 0), opaque, "characters placed by {transform:?}");
+    }
+}
+
+#[test]
+fn a_pattern_written_as_its_tiles_counts_apart_from_its_tiling() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    // In its tiling, the innermost paint of the first pattern is past the nesting limit, so its
+    // blending is isolated. In its tile instances, that paint is one level higher and is a tiling.
+    let placed = |xf: Affine| square(|n| n.appearance.set_fill(Paint::Pattern { pattern: "Level 1".into(), xf }));
+    let (tiling, tiles) = (placed(Affine::IDENTITY), placed(Affine::translate((2e9, 0.0))));
+    for (name, objects, group) in [
+        ("tiling", vec![&tiling], "isolated"),
+        ("tiles", vec![&tiles], "open"),
+        ("tiling, then tiles", vec![&tiling, &tiles], "open"),
+        ("tiles, then tiling", vec![&tiles, &tiling], "open"),
+    ] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 5", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..5 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 4 { 0.5 } else { 1.0 });
+            });
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        for in_symbol in [false, true] {
+            let mut d = d.clone();
+            for (i, n) in objects.iter().enumerate() {
+                let n = if in_symbol { symbol(&mut d, &format!("Art {i}"), (*n).clone()) } else { (*n).clone() };
+                add(&mut d, n);
+            }
+            assert_eq!(page_group(&d, 0), group, "{name}, in symbols: {in_symbol}");
+        }
+    }
+}
+
+#[test]
+fn a_nested_pattern_paint_in_tile_instances_keeps_its_transform_for_the_cmyk_page_group() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    let far = |pattern: &str| Paint::Pattern { pattern: pattern.into(), xf: Affine::translate((2e9, 0.0)) };
+    // Both patterns are written as tile instances, and the inner paint isolates its blending.
+    let mut d = magenta(ColorMode::Cmyk);
+    d.patterns.push(PatternDef::new("Tile", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+    let inner = square(|n| {
+        let fill = n.appearance.fill_mut().unwrap();
+        (fill.paint, fill.opacity) = (far("Tile"), 0.5);
+    });
+    d.patterns.push(PatternDef::new("Outer", vec![Arc::new(inner)]));
+    add(&mut d, square(|n| n.appearance.set_fill(far("Outer"))));
+    assert_eq!(page_group(&d, 0), "isolated", "two patterns placed far away");
+
+    // The outer paint draws tile instances, and the next four paints draw tilings. The innermost
+    // paint reaches the nesting limit and isolates its blending.
+    for in_symbol in [false, true] {
+        let mut d = magenta(ColorMode::Cmyk);
+        d.patterns.push(PatternDef::new("Level 6", vec![Arc::new(filled(1.0, BlendMode::Multiply))]));
+        for level in 1..6 {
+            let inner = square(|n| {
+                let fill = n.appearance.fill_mut().unwrap();
+                (fill.paint, fill.opacity) = (pattern_paint(&format!("Level {}", level + 1)), if level == 5 { 0.5 } else { 1.0 });
+            });
+            let inner = if in_symbol && level == 1 { symbol(&mut d, "Art", inner) } else { inner };
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        add(&mut d, square(|n| n.appearance.set_fill(far("Level 1"))));
+        assert_eq!(page_group(&d, 0), "isolated", "six nested patterns, in symbol: {in_symbol}");
+    }
+}
+
+#[test]
 fn transparency_in_brush_art_puts_a_cmyk_page_in_a_group() {
     use vectorcraft_brush::{ArtBrush, Bristle, Brush, BrushKind, Scatter, store};
     let stroked = |kind: BrushKind, opacity: f32| {

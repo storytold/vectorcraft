@@ -6,13 +6,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::Vec2;
+use craft_geom::{Affine, Vec2};
 use vectorcraft_brush::BrushKind;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
 use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain};
-use vectorcraft_doc::{ImageBlob, ImageObject};
+use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
 
-use super::exporter::{MAX_PATTERN_DEPTH, address, in_range};
+use super::exporter::address;
+use super::paint::writes_tiling;
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
@@ -155,6 +156,9 @@ struct At {
     /// Whether it is part of the brush art from which expansion removes brushed strokes and
     /// named art that draws them.
     in_brush: bool,
+    /// Whether its pattern paints have the transforms they are written with. Art rebased to a
+    /// mounted origin gets other transforms.
+    placed: bool,
 }
 
 impl At {
@@ -179,8 +183,9 @@ struct Search<'s, 'a> {
     sought: Sought,
     mounted_origin: Vec2,
     pattern_depth: u32,
-    /// Answers for source art, keyed by address, inline depth, pattern depth and brush context.
-    seen: HashMap<(usize, u32, u32, bool), Answer>,
+    /// Answers for source art, keyed by address, inline depth, pattern depth, brush context,
+    /// `At::placed` and whether a pattern is written as tile instances.
+    seen: HashMap<(usize, u32, u32, bool, bool, bool), Answer>,
     /// Recursive uses skipped so far, which can make a negative answer incomplete.
     recursive_uses: usize,
     /// Which named art brush expansion leaves out.
@@ -220,6 +225,7 @@ impl<'s, 'a> Search<'s, 'a> {
     /// drawn elsewhere and its geometry can scale independently of stroke weights. Charged art
     /// counts as showing it once [`Self::left`] runs out.
     fn node(&mut self, n: &Node, page: Option<Rect>, at: At) -> bool {
+        let at = At { placed: at.placed || page.is_some(), ..at };
         if at.depth >= MAX_DRAWN_DEPTH || n.is_guide() || !self.written.writes(n) {
             return false;
         }
@@ -459,6 +465,7 @@ impl<'s, 'a> Search<'s, 'a> {
                 }),
             };
         }
+        let at = self.source_at(at);
         match &n.kind {
             // Blend steps can expose hidden key art and interpolate hidden appearance rows.
             // Envelopes can also introduce opacity masks when warping images.
@@ -468,14 +475,20 @@ impl<'s, 'a> Search<'s, 'a> {
             NodeKind::PlacedDocument(p) => {
                 let at = At { in_brush: false, ..at };
                 doc.mounted_placement(p).is_some_and(|read| {
-                    self.named(Arc::as_ptr(read).addr(), at, |search| {
-                        p.mounted_art(doc)
-                            .is_some_and(|(art, _, origin)| !search.charge(&art) || search.with_origin(origin, |search| search.node(&art, None, at)))
+                    self.named(Arc::as_ptr(read).addr(), at, false, |search| {
+                        p.mounted_art(doc).is_some_and(|(art, _, origin)| {
+                            !search.charge(&art) || search.with_origin(origin, |search| search.node(&art, None, search.source_at(at)))
+                        })
                     })
                 })
             }
             _ => n.children().into_iter().flatten().any(|c| self.node(c, None, at)),
         }
+    }
+
+    /// The context for source art whose pattern paints can change when rebased to a mounted origin.
+    fn source_at(&self, at: At) -> At {
+        At { placed: self.mounted_origin == Vec2::ZERO, ..at }
     }
 
     /// Search art rebased to a different source origin.
@@ -507,9 +520,11 @@ impl<'s, 'a> Search<'s, 'a> {
         !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some() || scales_art_strokes(n)
     }
 
-    /// Search named art once at the same inline and pattern depths and brush context.
-    fn named(&mut self, address: usize, at: At, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush);
+    /// Search named art once at the same inline and pattern depths, brush context and paint
+    /// transform status (`at.placed`). A pattern is searched separately where it is written as
+    /// tile instances (`expanded`).
+    fn named(&mut self, address: usize, at: At, expanded: bool, search: impl FnOnce(&mut Self) -> bool) -> bool {
+        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, at.placed, expanded);
         match self.seen.get(&key) {
             Some(Answer::Searching) => {
                 self.recursive_uses += 1;
@@ -573,6 +588,7 @@ impl<'s, 'a> Search<'s, 'a> {
 
     /// Whether the art of the symbol `name`, as `instance` changes it, if any, shows what is sought.
     fn symbol(&mut self, name: &str, instance: Option<&Node>, at: At) -> bool {
+        let at = self.source_at(at);
         let Some(sym) = self.ex.symbols.symbol(name) else { return false };
         if let Some(n) = instance {
             if !self.charge(&sym.art) {
@@ -580,7 +596,7 @@ impl<'s, 'a> Search<'s, 'a> {
             }
             return self.root(&instance_art(&sym.art, n), None, at);
         }
-        self.named(std::ptr::from_ref(sym).addr(), at, |search| !search.charge(&sym.art) || search.root(&sym.art, None, at))
+        self.named(std::ptr::from_ref(sym).addr(), at, false, |search| !search.charge(&sym.art) || search.root(&sym.art, None, at))
     }
 
     /// Whether appearance rows, laid-out character paints or inline graphic art show what is sought
@@ -623,7 +639,7 @@ impl<'s, 'a> Search<'s, 'a> {
         if at.inline_depth >= MAX_INLINE_DEPTH {
             return false;
         }
-        let at = At { depth: 0, inline_depth: at.inline_depth + 1, in_brush: false };
+        let at = At { depth: 0, inline_depth: at.inline_depth + 1, ..At::default() };
         layout.inlines.iter().any(|ig| {
             let Some(g) = text.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { return false };
             let Some(page) = page else { return self.symbol(&g.symbol, None, at) };
@@ -672,6 +688,7 @@ impl<'s, 'a> Search<'s, 'a> {
         if self.sought == Sought::Blending && st.opacity < 1.0 && self.ex.brush_plate.is_none() {
             return false;
         }
+        let source_at = self.source_at(at);
         let source_art = |search: &mut Self| match &brush.kind {
             BrushKind::Bristle(_) if search.sought == Sought::Transparency => true,
             // Bristle opacity can round to 1.0 in calli::bristle, including with stroke overrides.
@@ -684,13 +701,13 @@ impl<'s, 'a> Search<'s, 'a> {
                 } else {
                     b.opacity
                 };
-                (opacity.clamp(1.0, 100.0) / 100.0) as f32 >= 1.0 && search.paint(&st.paint, 1.0, at)
+                (opacity.clamp(1.0, 100.0) / 100.0) as f32 >= 1.0 && search.paint(&st.paint, 1.0, source_at)
             }
-            BrushKind::Bristle(_) | BrushKind::Calligraphic(_) => search.paint(&st.paint, 1.0, at),
+            BrushKind::Bristle(_) | BrushKind::Calligraphic(_) => search.paint(&st.paint, 1.0, source_at),
             // The lookup keeps the brush, so its address stays its own.
             _ => {
-                let source_at = At { in_brush: true, ..at };
-                search.named(Arc::as_ptr(&brush).addr(), source_at, |search| {
+                let source_at = At { in_brush: true, ..source_at };
+                search.named(Arc::as_ptr(&brush).addr(), source_at, false, |search| {
                     brush.art().into_iter().any(|art| !search.charge(art) || search.node(art, None, source_at))
                 })
             }
@@ -733,18 +750,34 @@ impl<'s, 'a> Search<'s, 'a> {
     /// a non-isolated group (ISO 32000-1, 11.6.7), so blending in the tiles reaches the art below.
     /// A pattern written as its tile instances isolates their blending when its opacity is below 1.
     fn paint(&mut self, p: &Paint, opacity: f32, at: At) -> bool {
-        let Paint::Pattern { pattern, .. } = p else { return false };
+        let Paint::Pattern { pattern, xf } = p else { return false };
         let Some(def) = self.ex.doc.pattern(pattern) else { return false };
-        let (pw, ph) = def.period();
-        // Placement can change when source art is drawn elsewhere, so only the depth and
-        // period can rule out a non-isolated tiling pattern.
-        let expanded = self.pattern_depth >= MAX_PATTERN_DEPTH || !in_range(&[pw, ph]);
-        if expanded && self.sought == Sought::Blending && opacity < 1.0 {
+        // No tile covers the painted area under a transform without an inverse.
+        if at.placed && !xf.inverse().is_finite() {
             return false;
         }
+        // Rebasing source art to a mounted origin can change the paint transform. In that case,
+        // only the depth and period can rule out a non-isolated tiling pattern.
+        let placed = if at.placed { *xf } else { Affine::IDENTITY };
+        let tiling = writes_tiling(def, placed, self.pattern_depth);
         let at = At { in_brush: false, ..at };
+        if tiling && self.tiles(def, false, at) {
+            return true;
+        }
+        let blending = self.sought == Sought::Blending;
+        // Rebasing can also turn a tiling into tile instances, whose nested patterns are one level
+        // higher. The level only decides which of their blending is isolated.
+        let expanded = !tiling || (!at.placed && blending);
+        expanded && !(blending && opacity < 1.0) && self.tiles(def, true, at)
+    }
+
+    /// Whether the tiles of `def` show what is sought, written as tile instances (`expanded`) or
+    /// as a tiling pattern, which is one level of pattern nesting.
+    fn tiles(&mut self, def: &PatternDef, expanded: bool, at: At) -> bool {
         let page = Some(TILE_PAGE);
-        self.named(std::ptr::from_ref(def).addr(), at, |search| {
+        // Placing a tile leaves the transforms of the pattern paints in its art as they are.
+        let at = At { placed: true, ..at };
+        self.named(std::ptr::from_ref(def).addr(), at, expanded, |search| {
             if expanded {
                 // Expanded tiles are placed with the paint's transform.
                 return def.art.iter().any(|art| !search.charge(art) || search.root(art, None, at));
