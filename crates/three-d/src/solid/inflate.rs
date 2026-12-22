@@ -2,7 +2,7 @@ use super::build::{
     Attrs, BandMesh, Builder, Built, Camera, Keep, Order, Place, Placing, PlaneUv, Turn, WallCurves, along_ring, check_bounds, cuts, fit, newell,
     outward, share,
 };
-use super::membrane::{Edges, MAX_MATERIAL_SEGMENTS, Membrane, cell_triangles, clip, crossings, filled, material};
+use super::membrane::{Edges, MAX_MATERIAL_WORK, Membrane, cell_triangles, clip, crossings, filled, material, material_work};
 use super::outline::{self, Along, Budget, CURVE_TOLERANCE, EdgeCurve};
 use super::rings::{MAX_SOLID_POINTS, Ring, Span, TOO_COMPLEX_SURFACE, curve_pieces, signed_area, solid_rings_traced};
 use super::{Facet, FillRule, Inflate, MAX_FACES, MAX_SOLID_FACES, ParamCurve, PathData, PlanarFace, Point, Rect, V3, Vec2, View};
@@ -367,10 +367,11 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
     let unit = cell / FINE as f64;
     let at = |qx: usize, qy: usize| Point::new(bounds.x0 + qx as f64 * unit, bounds.y0 + qy as f64 * unit);
     let base = |i: usize, j: usize| Rect::from_points(at(i * FINE, j * FINE), at((i + 1) * FINE, (j + 1) * FINE));
-    // Segments the booleans of mixed cells may take in all ([`MAX_MATERIAL_SEGMENTS`]): each one
-    // builds the topology of every outline ring near its cell, so a self-crossing outline cost its
-    // crossings again in every cell it spans. Past it, cells take their clipped pieces.
-    let material_left = std::cell::Cell::new(MAX_MATERIAL_SEGMENTS);
+    // Work the booleans of mixed cells may take in all ([`MAX_MATERIAL_WORK`]): each one builds the
+    // topology of every outline ring near its cell, so a self-crossing outline cost its crossings
+    // again in every cell it spans ([`material_work`] counts them). Past it, cells take their
+    // clipped pieces.
+    let material_left = std::cell::Cell::new(MAX_MATERIAL_WORK);
     // The work of cutting cells with holes for graphics, all the cells together ([`MAX_FLAT_WORK`]).
     let mut flat_work = 0usize;
     // Every ring's bounds, and the crossings of the last few rows the cells' centres lie on (a
@@ -419,7 +420,7 @@ fn inflated(p: Puff, bounds: Rect, o: Inflate, view: View, reach: f64, keep: Kee
         }
         let near: usize =
             outline.iter().filter(|(b, _)| b.x0 <= r.x1 && r.x0 <= b.x1 && b.y0 <= r.y1 && r.y0 <= b.y1).map(|(_, sp)| sp.anchors.len()).sum();
-        match material_left.get().checked_sub(near) {
+        match material_left.get().checked_sub(material_work(near)) {
             Some(left) => {
                 material_left.set(left);
                 material(&outline, r).unwrap_or(pieces)

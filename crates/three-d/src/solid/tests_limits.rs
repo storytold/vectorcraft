@@ -232,3 +232,16 @@ fn a_comb_that_crosses_every_cell_is_refused_once_its_grid_work_is_spent() {
     let path = comb(4000);
     assert_eq!(inflate(&path, FillRule::NonZero, path.bounds().unwrap(), Inflate::default(), turned()), Err(SURFACE.to_string()));
 }
+
+/// A mixed cell's boolean counts the crossings its outline anchors can make, not only the anchors:
+/// a crossing outline spent in every cell it spans meets the limit within a few dozen cells.
+#[test]
+fn material_work_counts_crossings_of_the_anchors_near_a_cell() {
+    use super::membrane::{MAX_MATERIAL_WORK, material_work};
+    // Ordinary cells: a hundred anchors, ten thousand of them fit.
+    assert!(material_work(100) * 10_000 <= MAX_MATERIAL_WORK);
+    // A crossing outline of thousands of anchors in each cell is refused after a few dozen.
+    assert!(material_work(4_000) * 64 > MAX_MATERIAL_WORK);
+    assert!(material_work(4_000) > 4_000 * 100, "more than the anchors themselves");
+    assert_eq!(material_work(usize::MAX), usize::MAX, "no overflow");
+}

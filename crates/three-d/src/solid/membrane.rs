@@ -478,8 +478,18 @@ pub(super) fn cell_triangles(pieces: &[Vec<Point>]) -> Option<Vec<[Point; 3]>> {
     Some(triangles)
 }
 
-/// Most outline segments the booleans of one inflated object's mixed cells take together.
-pub(super) const MAX_MATERIAL_SEGMENTS: usize = 4_000_000;
+/// Most work the booleans of one inflated object's mixed cells take together, in the units of
+/// [`material_work`].
+pub(super) const MAX_MATERIAL_WORK: usize = 1 << 25;
+
+/// The work of [`material`] for a cell that `anchors` outline anchors lie near: each is read once
+/// and may cross the others, and the crossings are what the cell's boolean builds its topology
+/// from, so an outline that crosses itself costs about the square of its anchors in every cell it
+/// spans. A quarter of the squares are counted: 100 anchors cost 725, so an outline of ordinary
+/// cells never meets the limit, and 4000 crossing in every cell meet it in about thirty.
+pub(super) fn material_work(anchors: usize) -> usize {
+    anchors.saturating_add(anchors.saturating_mul(anchors) / 16)
+}
 
 /// The part of `outline` (its rings, each with its bounds) inside `cell`, as rings (holes running
 /// the other way). Only the rings whose bounds meet the cell's go into the boolean.
