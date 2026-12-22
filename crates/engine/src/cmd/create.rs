@@ -105,7 +105,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Ellipse",
             [],
             None,
-            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; any count but 4 draws a plain path, not a live ellipse), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x, y, width, height, onLayer?: layer id|null (draw normally on this layer), rotation?: deg clockwise about the centre (0: upright), anchors=4 (2–1000: smooth anchors spaced evenly by angle; a count other than 4 follows `live`), live?: bool (default: true with 4 anchors, else prefs keepEllipseAnchorsLive, off by default; true draws a live ellipse, whose pie angles object.setLiveShape changes, false a plain path), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             ellipse
         ),
@@ -531,13 +531,14 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let select = switch_or(p, "select", true, "shape.ellipse")?;
     let xf = rect_transform(r, p, "shape.ellipse")?;
     let rotation = f64_or(p, "rotation", 0.0);
+    // Another count than 4 is live by the preference. A saved step without `live` was recorded
+    // before the preference existed, so it draws the plain path it drew then.
+    let keep = switch_or(p, "live", x == 4 || (s.prefs.keep_ellipse_anchors_live && !s.replaying()), "shape.ellipse")?;
     if x != 4 {
-        // Another count is a plain path: a live ellipse always has 4 anchors.
-        let path = shapes::ellipse_with_anchors(Rect::new(0.0, 0.0, r.width(), r.height()), x as u32).transformed(xf);
-        return add_art_turned(s, "Ellipse", path_kind(path, None), rotation, true, select);
+        s.note_journal("live", json!(keep));
     }
-    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf };
-    add_art_turned(s, "Ellipse", path_kind(live.to_path(), Some(live)), rotation, true, select)
+    let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf, anchors: x as u32 };
+    add_art_turned(s, "Ellipse", path_kind(live.to_path(), keep.then_some(live)), rotation, true, select)
 }
 
 /// A live ellipse whose edge passes through two or three points: `points`, or the two or three
@@ -593,7 +594,7 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
     let mut out = if at_points {
         add_art_unaligned(s, "Ellipse", path_kind(shapes::circle_with_anchors_at(center, radius, &points), None))?
     } else {
-        let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()) };
+        let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()), anchors: 4 };
         add_art_unaligned(s, "Ellipse", path_kind(live.to_path(), Some(live)))?
     };
     out["cx"] = json!(center.x);
@@ -727,7 +728,7 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     let (path, live) = if at_touch {
         (shapes::circle_with_anchors_at(center, radius, &[circle.at]), None)
     } else {
-        let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()) };
+        let live = LiveShape::Ellipse { w: r.width(), h: r.height(), pie: (0.0, 360.0), xf: Affine::translate(r.origin().to_vec2()), anchors: 4 };
         (live.to_path(), Some(live))
     };
     // The bounds of the path drawn: started where it touches, its cubics reach a little past the
@@ -1388,6 +1389,7 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those [Normal Character Style] gave another face.
         style.font_version = None;
+        style.font_postscript = None;
         style.font_axes.clear();
     }
     if let Some(f) = str_param(p, "font") {

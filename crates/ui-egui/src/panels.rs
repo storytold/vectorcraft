@@ -588,6 +588,7 @@ pub(crate) fn set_part_hidden(app: &mut VectorcraftApp, key: &'static str, on: b
 
 pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match id {
+        properties::QUICK_ACTIONS_ID => properties::show_quick_actions(app, ui),
         "swatches" => swatches::show(app, ui),
         swatch_strip::ID => swatch_strip::show(app, ui),
         "color" => color::show(app, ui),
@@ -1388,11 +1389,18 @@ pub struct PaintPopover {
     host: PaintPopoverHost,
 }
 
-/// Only a Task Bar palette needs to follow the bar and its individually visible chips.
+/// The palette's host, so disappearing Properties rows and Task Bar chips close only their own palettes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaintPopoverHost {
     Panel,
+    Properties,
     TaskBar { document: u64, view: u32, viewport: egui::ViewportId, stroke: bool },
+}
+
+pub(super) fn close_properties_paint_popover(app: &mut VectorcraftApp) {
+    if app.ui.paint_popover.is_some_and(|p| p.host == PaintPopoverHost::Properties) {
+        app.ui.paint_popover = None;
+    }
 }
 
 pub(crate) fn retain_task_bar_paint_popover(app: &mut VectorcraftApp, ui: &Ui, fill_visible: bool, stroke_visible: bool) {
@@ -1436,14 +1444,26 @@ enum ChipView {
 /// forward and opens a popover with the Swatches panel, or with the Gradient panel when the proxy is a gradient;
 /// Shift-click (or the popover's toggle) shows the Color panel's mixer instead.
 pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
+    panel_paint_chip(app, ui, stroke, false);
+}
+
+pub(super) fn properties_paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
+    panel_paint_chip(app, ui, stroke, true);
+}
+
+fn panel_paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, properties: bool) {
     let (fill, stroke_paint) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
     let (paint, mixed) = if stroke { (stroke_paint, mixed.1) } else { (fill, mixed.0) };
-    paint_chip_for(app, ui, stroke, &paint, mixed, false);
+    paint_chip_with_host(app, ui, stroke, &paint, mixed, false, properties);
 }
 
 /// A chip using the supplied paint and mixed state, including the character-aware paint of the Task Bar.
 pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, paint: &Paint, mixed: bool, task_bar: bool) {
+    paint_chip_with_host(app, ui, stroke, paint, mixed, task_bar, false);
+}
+
+fn paint_chip_with_host(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool, paint: &Paint, mixed: bool, task_bar: bool, properties: bool) {
     let gradient = !mixed && matches!(paint, Paint::Gradient(_));
     let (label, tip) = match (stroke, gradient) {
         (true, false) => (tl!("Stroke"), tl!("Stroke: click for swatches, Shift-click for the color mixer")),
@@ -1488,6 +1508,8 @@ pub(crate) fn paint_chip_for(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool
             let Some(st) = app.session.active() else { return };
             let Some((_, view)) = crate::doc_windows::current(app) else { return };
             PaintPopoverHost::TaskBar { document: st.uid, view, viewport: ui.ctx().viewport_id(), stroke }
+        } else if properties {
+            PaintPopoverHost::Properties
         } else {
             PaintPopoverHost::Panel
         };

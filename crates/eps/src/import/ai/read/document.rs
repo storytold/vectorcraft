@@ -1468,6 +1468,7 @@ impl<'a> Reader<'a> {
         }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.paint_slot_frames();
         super::on_path::apply(&mut self.doc, &self.on_path);
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {

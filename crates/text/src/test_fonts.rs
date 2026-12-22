@@ -475,6 +475,57 @@ pub fn two_axis_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`optical_size_font`].
+pub const OPTICAL_SIZE_FAMILY: &str = "Opsztest Sans";
+
+/// The bundled Source Sans 3 Regular as a variable font of family [`OPTICAL_SIZE_FAMILY`] with
+/// weight (`wght` 400–700, default 400) and optical size (`opsz` 6–144, default 12), and named
+/// instances `Regular` (`wght` 400, `opsz` 12) and `10pt Bold` (`wght` 700, `opsz` 10). `None`
+/// when it can't be built.
+pub fn optical_size_font() -> Option<Vec<u8>> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let variations =
+        (0..u32::from(font.maxp().ok()?.num_glyphs())).map(|g| GlyphVariations::new(write_fonts::types::GlyphId::new(g), vec![])).collect();
+    let gvar = Gvar::new(variations, 2).ok()?;
+    let axis = |tag: &[u8; 4], min: i32, default: i32, max: i32, name: u16| VariationAxisRecord {
+        axis_tag: Tag::new(tag),
+        min_value: Fixed::from_i32(min),
+        default_value: Fixed::from_i32(default),
+        max_value: Fixed::from_i32(max),
+        flags: 0,
+        axis_name_id: NameId::new(name),
+    };
+    let instance = |name: u16, wght: i32, opsz: i32| InstanceRecord {
+        subfamily_name_id: NameId::new(name),
+        flags: 0,
+        coordinates: vec![Fixed::from_i32(wght), Fixed::from_i32(opsz)],
+        post_script_name_id: None,
+    };
+    let axes = vec![axis(b"wght", 400, 400, 700, 256), axis(b"opsz", 6, 12, 144, 257)];
+    let fvar = Fvar::new(AxisInstanceArrays::new(axes, vec![instance(258, 400, 12), instance(259, 700, 10)]));
+    let name = name_table(&[
+        (1, OPTICAL_SIZE_FAMILY),
+        (2, "Regular"),
+        (4, "Opsztest Sans Regular"),
+        (6, "OpsztestSans-Regular"),
+        (256, "Weight"),
+        (257, "Optical size"),
+        (258, "Regular"),
+        (259, "10pt Bold"),
+    ])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_table(&fvar).ok()?.add_table(&gvar).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// A `name` table of Windows English (US) records (name id, string).
 pub fn name_table(records: &[(u16, &str)]) -> Option<Vec<u8>> {
     crate::file_font::name_table(records)

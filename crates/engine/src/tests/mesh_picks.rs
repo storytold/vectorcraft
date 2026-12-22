@@ -180,6 +180,44 @@ fn mesh_drags_end_when_outside_commands_renumber_the_points() {
         assert!(s.doc().unwrap().interaction.is_none(), "{at}: no interaction stays open");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo + steps, "{at}: only the commands are steps");
     }
+
+    let (mut s, id) = mesh_session();
+    let other = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+    let unrelated = s.execute("shape.rectangle", &json!({"x": 300, "y": 300, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [other.0], "rows": 1, "cols": 1})).unwrap();
+    s.execute("object.mesh.addLine", &json!({"id": id.0, "x": 35, "y": 35})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, other.0, unrelated]})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    s.pointer(&PointerEvent::new(PointerKind::Down, 35.0, 35.0), v).unwrap();
+    let selected = s.doc().unwrap().selection.objects.clone();
+    assert_eq!(selected, [id, other]);
+    s.execute("object.mesh.addLine", &json!({"id": other.0, "x": 200, "y": 220})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 35.0, 35.0), v).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, selected, "the interrupted press preserves the selected meshes");
+
+    let before = [sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p];
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    s.pointer(&PointerEvent::new(PointerKind::Down, before[0].x, before[0].y), v).unwrap();
+    for kind in [PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, before[0].x + 1.0, before[0].y), v).unwrap();
+    }
+    assert!(sliding_mesh(&s, id).points[4].p.x > before[0].x);
+    assert!(sliding_mesh(&s, other).points[0].p.x > before[1].x);
+    assert_eq!(s.doc().unwrap().selection.objects, selected, "a short drag keeps both moved meshes selected");
+
+    let still = [sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p];
+    for kind in [PointerKind::Down, PointerKind::Drag, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, still[0].x, still[0].y), v).unwrap();
+    }
+    assert_eq!([sliding_mesh(&s, id).points[4].p, sliding_mesh(&s, other).points[0].p], still);
+    assert_eq!(s.doc().unwrap().selection.objects, [id], "the stationary gesture selects only the clicked mesh");
+
+    s.execute("select.set", &json!({"ids": [id.0, other.0]})).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": id.0, "index": 4}, {"id": other.0, "index": 0}]));
+    press(&mut s, id, 4, Mods { shift: true, ..Mods::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, [other], "unselecting the last point deselects its mesh");
 }
 
 /// One `command.batch` that adds a row and removes another leaves the grid the size it was. The
@@ -651,6 +689,160 @@ fn a_lasso_click_that_deselects_unpicks_the_mesh_points() {
     s.select_tool("mesh", v).unwrap();
     s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     assert_eq!(colors(&s, m), before, "no point is picked");
+}
+
+/// Delete with a point of a gradient mesh picked removes the mesh lines through it and keeps the
+/// mesh selected, in one undo step that the journal repeats. A picked corner has no line to remove:
+/// alone it is an error that changes nothing. With every point picked, or none after Select All,
+/// the mesh is deleted.
+#[test]
+fn delete_removes_the_mesh_lines_through_the_picked_points() {
+    let (mut s, m) = mesh_session();
+    let plain = sliding_mesh(&s, m);
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    let lined = sliding_mesh(&s, m);
+    let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+    let n = undo(&s);
+    let legacy = json!({"points": [{"id": m.0, "index": 4}]});
+    assert!(matches!(s.execute("edit.clear", &legacy), Err(EngineError::BadParams { .. })));
+    assert!(matches!(s.execute("edit.clear", &json!({"points": [], "meshPoints": []})), Err(EngineError::BadParams { .. })));
+    assert_eq!((sliding_mesh(&s, m), undo(&s)), (lined.clone(), n));
+    for tool in ["directSelection", "mesh", "eyedropper"] {
+        let picking_tool = if tool == "eyedropper" { "mesh" } else { tool };
+        s.select_tool(picking_tool, ViewInfo::default()).unwrap();
+        press(&mut s, m, 4, Mods::default());
+        if tool != picking_tool {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+        }
+        s.execute("edit.clear", &json!({})).unwrap();
+        assert_eq!((sliding_mesh(&s, m).rows, sliding_mesh(&s, m).cols), (1, 1), "{tool}");
+        assert_eq!(colors(&s, m), plain.points.iter().map(|q| q.color).collect::<Vec<_>>());
+        assert_eq!((undo(&s), &s.doc().unwrap().selection.objects), (n + 1, &vec![m]));
+        assert!(s.tool_held_mesh_points().is_none());
+        let after = sliding_mesh(&s, m);
+        let (cmd, params) = s.journal.last().unwrap().clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(sliding_mesh(&s, m), lined);
+        s.execute(&cmd, &params).unwrap();
+        assert_eq!(sliding_mesh(&s, m), after, "the journal repeats it with nothing picked");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    // A point on the top edge has only its column, and a corner picked with it has nothing to add.
+    press(&mut s, m, 1, Mods::default());
+    press(&mut s, m, 8, Mods { shift: true, ..Default::default() });
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert_eq!((sliding_mesh(&s, m).rows, sliding_mesh(&s, m).cols), (2, 1));
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    press(&mut s, m, 0, Mods::default());
+    let n = undo(&s);
+    assert!(matches!(s.execute("edit.clear", &json!({})), Err(EngineError::BadParams { .. })));
+    assert_eq!((sliding_mesh(&s, m), undo(&s)), (lined, n));
+    s.set_tool_option("meshPoints", &(0..9).map(|i| json!({"id": m.0, "index": i})).collect());
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(m).is_none(), "every point picked");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    let whole: [&[&str]; 4] = [&["select.all"], &["select.allOnArtboard"], &["select.inverse", "select.inverse"], &["select.object.allOnSameLayers"]];
+    for commands in whole {
+        press(&mut s, m, 4, Mods::default());
+        assert!(s.tool_mesh_points().is_some());
+        for command in commands {
+            s.execute(command, &json!({})).unwrap();
+        }
+        s.execute("edit.clear", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.node(m).is_none(), "{commands:?} selects the mesh whole");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// Select All during a press of the Selection tool that the Mesh tool lends unpicks the Mesh tool's
+/// points too, so Delete after the release deletes the mesh.
+#[test]
+fn select_all_unpicks_the_points_of_the_tool_that_lends_the_selection_tool() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    s.select_tool("mesh", v).unwrap();
+    press(&mut s, m, 4, Mods::default());
+    let cmd = Mods { cmd: true, ..Default::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 22.0, 22.0).with_mods(cmd), v).unwrap();
+    assert_eq!(s.tool_id(), "selection", "lent");
+    s.execute("select.all", &json!({})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 22.0, 22.0).with_mods(cmd), v).unwrap();
+    assert_eq!(s.tool_id(), "mesh");
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(m).is_none());
+}
+
+/// Select All while a preview that dropped the picked points is open leaves them unpicked when the
+/// preview is canceled, so Delete then deletes the mesh. A dialog's preview is set aside while the
+/// command runs; another selection command run in it gives the points back.
+#[test]
+fn select_all_during_a_preview_keeps_the_points_unpicked_after_cancel() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    press(&mut s, m, 4, Mods::default());
+    let picked = s.tool_mesh_points().unwrap().clone();
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    assert!(s.tool_mesh_points().is_none());
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&picked), "canceling a preview of Select All restores the picks");
+
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    s.set_tool_option("meshPoints", &json!([{"id": m.0, "index": 1}]));
+    let later = s.tool_mesh_points().unwrap().clone();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&later), "canceling a preview preserves picks made afterward");
+
+    s.begin_interaction("Select All").unwrap();
+    s.preview("select.all", &json!({})).unwrap();
+    s.switch_tool("directSelection", ViewInfo::default()).unwrap();
+    s.cancel_interaction().unwrap();
+    assert_eq!(s.tool_mesh_points(), Some(&later), "canceling a preview restores the picks in the new tool");
+    s.switch_tool("mesh", ViewInfo::default()).unwrap();
+
+    for (dialog, select_all) in [(false, false), (false, true), (true, false), (true, true)] {
+        press(&mut s, m, 4, Mods::default());
+        s.begin_interaction("Delete Point").unwrap();
+        if dialog {
+            let it = s.doc_mut().unwrap().interaction.as_mut().unwrap();
+            (it.dialog, it.dialog_preview) = (true, true);
+        }
+        s.preview("object.mesh.deletePoint", &json!({"id": m.0, "index": 4})).unwrap();
+        assert!(s.tool_mesh_points().is_none(), "the preview drops the pick");
+        if select_all {
+            s.execute("select.all", &json!({})).unwrap();
+        } else {
+            s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        }
+        s.cancel_interaction().unwrap();
+        assert_eq!(s.tool_mesh_points().is_none(), select_all, "dialog {dialog}");
+    }
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(m).is_none());
+}
+
+/// Delete leaves the points picked on a mesh that is no longer selected alone.
+#[test]
+fn delete_leaves_picked_points_of_meshes_outside_the_selection() {
+    let (mut s, m) = mesh_session();
+    s.execute("object.mesh.addLine", &json!({"id": m.0, "x": 35, "y": 35})).unwrap();
+    let lined = sliding_mesh(&s, m);
+    s.select_tool("directSelection", ViewInfo::default()).unwrap();
+    press(&mut s, m, 4, Mods::default());
+    let other = NodeId(s.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    assert!(s.tool_mesh_points().is_some(), "the point stays picked");
+    s.execute("edit.clear", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(other).is_none());
+    assert_eq!(sliding_mesh(&s, m), lined);
+    assert_eq!(s.journal.last().unwrap().1.get("meshPoints"), None, "no selected mesh has points");
 }
 
 /// Direct Selection lent to the Mesh tool for a Cmd-click starts from the Mesh tool's picks, so a

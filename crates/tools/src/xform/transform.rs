@@ -31,6 +31,7 @@ use vectorcraft_doc::{AnchorRef, NodeId, OrientedBox};
 
 use super::target_overlays;
 use crate::bbox::rotate_for_drag_ticked;
+use crate::drawn::{shown_selection, transform_on_canvas};
 use crate::guides::ticks::{TickSnap, rotation_ticks};
 use crate::guides::{GuideStyle, PointSnap, Targets, snap_pick, snap_reference_point};
 use crate::select::{matrix_json, selection_bounds, selection_box};
@@ -215,13 +216,13 @@ fn about(o: Point, a: Affine) -> Affine {
 
 /// The transform `m` of the selection (of a copy with `copy`): of the anchors selected with Direct
 /// Selection alone, when there are some.
-fn preview(m: Affine, copy: bool, backquote: bool) -> Action {
+fn preview(cx: &ToolContext, m: Affine, copy: bool, backquote: bool) -> Action {
     let mut params = json!({ "matrix": matrix_json(m), "copy": copy, "anchors": true });
     if backquote {
         params["objects"] = json!(false);
         params["patterns"] = json!(true);
     }
-    Action::Preview("object.transform".into(), params)
+    Action::Preview("object.transform".into(), transform_on_canvas(cx, params))
 }
 
 /// Reflection across the line through the origin at angle `theta` (radians, screen space).
@@ -292,7 +293,7 @@ impl TransformTool {
             return Some(c);
         }
         // Anchors selected with Direct Selection transform alone, about their own centre.
-        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, cx.doc, cx.bounds_measure())
+        vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &shown_selection(cx.doc, cx.selection), cx.bounds_measure())
             .map(|b| b.center())
             .or_else(|| if self.guide_lines(cx).is_empty() { selection_box(cx).map(|b| b.center()) } else { self.bounds(cx).map(|b| b.center()) })
     }
@@ -586,7 +587,7 @@ impl Tool for TransformTool {
                 self.guide = self.guide_end(angle, d.origin, drag, a);
                 self.measure = Some((p, self.label(a, b)));
                 self.readout = Some(self.readout_of(m, a, b, d.bounds));
-                out.push(preview(m, ev.mods.alt, ev.backquote));
+                out.push(preview(cx, m, ev.mods.alt, ev.backquote));
                 out
             }
             PointerKind::Up => {
@@ -622,7 +623,7 @@ impl Tool for TransformTool {
                     // A drag draws a Reflect axis to its end, so it uses up an axis waiting for
                     // its second point.
                     self.drop_axis();
-                    vec![preview(m, ev.mods.alt, ev.backquote), Action::Commit]
+                    vec![preview(cx, m, ev.mods.alt, ev.backquote), Action::Commit]
                 } else if d.revision != cx.revision {
                     // The document or the selection changed since the press, as for a drag: the
                     // release sets no reference point or Reflect axis.
@@ -642,7 +643,7 @@ impl Tool for TransformTool {
                         first,
                         SolveDrag { start: first, p: d.point, moved: d.point - first, shift: ev.mods.shift, bounds: d.bounds, ticks: TickSnap::NONE },
                     );
-                    vec![Action::Begin(self.kind.label().into()), preview(m, copy, ev.backquote), Action::Commit]
+                    vec![Action::Begin(self.kind.label().into()), preview(cx, m, copy, ev.backquote), Action::Commit]
                 } else {
                     // A click sets the reference point; with Alt, it opens the dialog too. With the
                     // Reflect tool, a plain click also sets the first point of an axis.
@@ -1408,6 +1409,42 @@ mod tests {
         let near_corner = Point::new(103.0, 101.0);
         assert_eq!(clicked(TransformKind::Rotate, &cx, near_corner), Point::new(100.0, 100.0));
         assert_eq!(dragged(TransformKind::Rotate, &cx, near_corner).0, Point::new(100.0, 100.0));
+    }
+
+    /// #13040: Smart Guides find the center of an unselected, unfilled circle even when a
+    /// selection press inside it would miss. The start of a transform drag stays where pressed.
+    #[test]
+    fn the_reference_point_snaps_to_the_center_of_an_unfilled_circle() {
+        use vectorcraft_doc::{Appearance, Node};
+        let (mut d, rect) = doc_with_rect();
+        let bounds = Rect::new(300.0, 100.0, 400.0, 200.0);
+        let mut circle = Node::path(d.alloc_id(), craft_geom::shapes::ellipse(bounds), Appearance::default_art());
+        circle.appearance.set_fill(vectorcraft_color::Paint::None);
+        d.insert(Some(d.layers[0].id), 1, circle).unwrap();
+        let s = Selection { objects: vec![rect], ..Default::default() };
+        let p = paint();
+        let smart = ToolContext { snap_to_point: false, ..cx(&d, &s, &p) };
+        let center = bounds.center();
+        let at = center + Vec2::new(1.0, 0.0);
+        for kind in KINDS {
+            let mut t = TransformTool::new(kind);
+            t.pointer(&smart, &ev(PointerKind::Move, at.x, at.y));
+            assert_eq!(labels(&t, &smart), ["center"], "{kind:?}");
+            assert_eq!(clicked(kind, &smart, at), center, "{kind:?}");
+            let dialog = click(&mut t, &smart, at.x, at.y, alt());
+            assert!(matches!(dialog.as_slice(), [Action::Dialog(_, v)] if v["origin"] == json!([center.x, center.y])), "{kind:?}");
+        }
+        assert_eq!(snap_pick(&smart, at).0, at);
+        let points = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+        assert_eq!(clicked(TransformKind::Rotate, &points, at), at);
+        assert_eq!(clicked(TransformKind::Rotate, &ToolContext { unfilled_interiors: true, ..points }, at), at);
+
+        // A painted line behind the circle still wins, even with its anchor farther away.
+        let end = center + Vec2::new(3.0, 0.0);
+        let line = craft_geom::shapes::line(Point::new(310.0, center.y), end);
+        let under = Node::path(d.alloc_id(), line, Appearance::default_art());
+        d.insert(Some(d.layers[0].id), 0, under).unwrap();
+        assert_eq!(clicked(TransformKind::Rotate, &cx(&d, &s, &p), at), end);
     }
 
     /// Snap to Point alone pulls the reference point onto ruler guides and not onto paths. Locked

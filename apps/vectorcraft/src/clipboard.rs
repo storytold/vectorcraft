@@ -655,7 +655,8 @@ mod win {
     /// The first of `mimes` the offer `copied` captured holds: a copied file that is art, else the
     /// first format that reads ([`first_read`]), each at most its [`foreign_limit`]; a PNG or a
     /// bitmap's pixels at most [`MAX_BITMAP_BYTES`], so any image whose pixels fit also pastes from its PNG.
-    /// A PNG over its limit is not read again as the bitmap, whose read takes the PNG first. The file list and the formats are each read in one opening of the clipboard
+    /// A PNG over its limit is not read again as the bitmap; the DIB beside it is tried within
+    /// the same bitmap limit. The file list and the formats are each read in one opening of the clipboard
     /// checked against `copied` ([`with_unchanged`]); the copied files are read from disk between
     /// them, with the clipboard closed.
     fn read_offer(
@@ -674,7 +675,7 @@ mod win {
             let mut png_too_large = false;
             first_read(asked(mimes), |mime| {
                 if mime == BITMAP && png_too_large {
-                    return Ok(None);
+                    return system.read_dib_image(limit(mime)).map(|image| image.map(|image| Flavor::rgba8(&image)));
                 }
                 let read = system.read(&[mime], limit(mime));
                 png_too_large |= mime == PNG && matches!(read, Err(ClipboardError::TooLarge { .. }));

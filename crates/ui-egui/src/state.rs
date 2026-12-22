@@ -353,6 +353,7 @@ pub fn rail_panel(id: &str) -> Option<(&'static str, &'static str, &'static str)
 
 /// Panels that live as collapsed icons in the dock (Essentials Classic).
 pub const ICON_PANELS: &[(&str, &str, &str)] = &[
+    (crate::panels::properties::QUICK_ACTIONS_ID, "Quick Actions", "dc-actions"),
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
@@ -422,7 +423,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["color", "colorGuide"],
     &["swatches", "brushes", "symbols", "patternOptions"],
     &["stroke", "gradient", "transparency"],
-    &["appearance", "graphicStyles"],
+    &["appearance", "graphicStyles", "attributes"],
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
@@ -669,6 +670,9 @@ pub struct UiState {
     /// A font collection picked for the Create Font window, awaiting explicit face selection.
     #[serde(skip)]
     pub(crate) font_import_collection: Option<crate::font_studio::PendingCollection>,
+    /// A picked font's immutable coverage browser, before any drawing is created.
+    #[serde(skip)]
+    pub(crate) font_import_coverage: Option<crate::font_studio::PendingFontCoverage>,
     /// The latest outstanding Create Font open request; an older asynchronous answer is retired.
     #[serde(skip)]
     pub(crate) font_import_pick: Option<std::sync::Arc<()>>,
@@ -1767,6 +1771,7 @@ impl Default for UiState {
             font_import_error: None,
             font_import_error_export: None,
             font_import_collection: None,
+            font_import_coverage: None,
             font_import_pick: None,
             scroll_to_font_import_error: false,
             font_specimen_exports: 0,

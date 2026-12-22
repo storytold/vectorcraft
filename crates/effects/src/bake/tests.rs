@@ -785,6 +785,21 @@ fn type_group(effects: Vec<Effect>) -> Node {
     g
 }
 
+/// Baking a group that keeps its type reports a member's effect that can't be applied, once the
+/// baked group is the one used.
+#[test]
+fn a_group_that_keeps_its_type_reports_a_members_incomplete_effect() {
+    let moved = type_group(vec![fx("distort.transform", json!({"moveH": 30}))]);
+    let mut failing = moved.clone();
+    let square = failing.children_mut().unwrap().last_mut().unwrap();
+    Arc::make_mut(square).appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+    for (group, whole) in [(moved, true), (failing, false)] {
+        let mut d = doc_with(group.clone());
+        let baked = crate::try_whole_effects(|| bake_art(&mut d, &group));
+        assert_eq!(baked.is_ok_and(|b| b.is_some()), whole);
+    }
+}
+
 #[test]
 fn type_moved_or_copied_by_a_groups_transform_effect_stays_type() {
     if skip_without_craft_fonts() {
