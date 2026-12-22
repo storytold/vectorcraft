@@ -2736,3 +2736,21 @@ fn review11_clipping_container_keeps_own_paint() {
     art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
     assert!(found, "container fill survives the frame-first wrapper");
 }
+
+#[test]
+fn a_symbol_in_linked_mask_art_follows_the_projection() {
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for (owner, linked, expected) in
+        [(white_square(1), true, Some(projection)), (image_node(1), true, Some(projection)), (white_square(1), false, None)]
+    {
+        let symbol = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: craft_geom::Affine::IDENTITY });
+        let art = masked_by(owner, symbol, linked);
+        let mut group = Node::group(NodeId(3), vec![Arc::new(art)]);
+        crate::reshape::project_leaves(&mut group, &h, None);
+        let [owner] = group.children().unwrap().as_slice() else { panic!("the projected group keeps its one member") };
+        let mask = owner.extras().mask.as_ref().expect("the opacity mask is retained");
+        assert_eq!(mask.art.projection().map(|p| p.to_array()), expected, "linked mask {linked} on {:?}", owner.kind);
+    }
+}

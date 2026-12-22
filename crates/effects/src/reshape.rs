@@ -2130,14 +2130,19 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
 }
 
 /// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
+/// In that case `art` is mask artwork, so its symbol instances follow the projection too.
 fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool, reserve: Option<ReserveArtwork<'_>>) {
     project_paths(art, h);
+    if own {
+        project_instances(art, h);
+    }
     each_linked_mask_mut(art, own, 0, &mut |m| {
         if reserve.is_some_and(|charge| !charge(0)) {
             return;
         }
         *m = outlined_mask_art(doc, m, reserve);
         project_paths(m, h);
+        project_instances(m, h);
         project_image_masks(m, h, doc, reserve);
     });
     project_image_masks(art, h, doc, reserve);
