@@ -1052,10 +1052,21 @@ fn fresh_ids_in(
     let mut child_ids = std::collections::HashMap::new();
     n.remap_blend_child_ids(|n| {
         for c in n.children_mut().into_iter().flatten() {
-            let old = c.id;
+            // A separated paint mark can name a descendant of this child. The ordinary art walk has
+            // the same order before and after ID reassignment, even when masks are handled separately.
+            let old_ids = clip_paint.then(|| {
+                let mut ids = Vec::new();
+                c.walk(&mut |child| ids.push(child.id));
+                ids
+            });
             fresh_ids_in(d, Arc::make_mut(c), seen, masks, in_mask, renamed);
-            if clip_paint && c.id != old {
-                child_ids.insert(old, c.id);
+            if let Some(ids) = old_ids {
+                let mut old = ids.into_iter();
+                c.walk(&mut |child| {
+                    if let Some(id) = old.next().filter(|id| *id != child.id) {
+                        child_ids.insert(id, child.id);
+                    }
+                });
             }
         }
     });
