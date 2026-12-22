@@ -15672,7 +15672,8 @@ Default Graphic Style.
 the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
 options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
 The look belongs to the app, so going back to a document that was already open keeps the current look.
-`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it.
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. The exception is a fill or stroke
+whose pattern the document in front lacks: an earlier paint stands in for it ([Swatch libraries](#swatch-libraries)).
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
