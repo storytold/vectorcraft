@@ -12310,7 +12310,10 @@ steps between the pieces. `object.mesh.addLine` takes its point in stored coordi
 `object.reflect`, `object.shear` and `object.distort` take `drawn` too, for whole objects. With it the matrix, the
 offset, the origin, the corners, the bounds and the bounding box's angle are those of what the canvas shows, for a key,
 an object inside a key, and any mix of them with other objects, in one undo step. Without it they are in stored
-coordinates. The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
+coordinates. An object listed twice in the `ids` of `object.transform`, `object.distort` or `object.puppetWarp` changes
+once; with `copy`, `object.transform` copies it once for each time it is listed. An object listed with a group that
+holds it changes, or is copied, only with the group. These are VectorCraft's own rules.
+The bounds of a whole blend, and of a group that holds one, are those of its drawn keys with and without
 `drawn`. A key moved off the line the spine ends with lands where it is sent, and the blend then aligns it to the
 spine again, which follows its keys. For a recorded matrix, `object.transformAgain` reuses the recorded `drawn`
 option unless the caller overrides it.

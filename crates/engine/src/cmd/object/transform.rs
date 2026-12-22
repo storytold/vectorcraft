@@ -1,8 +1,8 @@
 use super::align::choice;
 use super::{
     Affine, Arc, Document, EngineError, LastTransform, Node, NodeId, NodeKind, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad,
-    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
-    selected_roots_to_transform,
+    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, outermost_once,
+    point_param, selected_roots_to_transform,
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
@@ -724,7 +724,9 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         return Ok(json!({ "warning": crate::cmd::brushsym::part_only().to_string() }));
     }
     let (ids, anchors) = match ids_param(p, "ids", "object.transform")? {
-        Some(v) => (outermost(&s.doc()?.doc, v), false),
+        // An object listed twice is copied twice, and without `copy` transforms once.
+        Some(v) if bool_or(p, "copy", false) => (outermost(&s.doc()?.doc, v), false),
+        Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves

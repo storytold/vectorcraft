@@ -1345,6 +1345,13 @@ pub(crate) fn outermost(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     without_inner(doc, placed).map(|(id, _)| id).collect()
 }
 
+/// [`outermost`] with an id listed more than once kept only where it is first listed, for commands
+/// that change each object in place.
+pub(crate) fn outermost_once(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
+    let mut seen = std::collections::HashSet::new();
+    outermost(doc, ids).into_iter().filter(|id| seen.insert(*id)).collect()
+}
+
 /// The entries of `placed` (ids with their index paths) whose id has no ancestor among its ids.
 fn without_inner(doc: &Document, placed: Vec<(NodeId, Option<Vec<usize>>)>) -> impl Iterator<Item = (NodeId, Option<Vec<usize>>)> + '_ {
     let listed: std::collections::HashSet<NodeId> = placed.iter().map(|(id, _)| *id).collect();
