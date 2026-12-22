@@ -241,10 +241,11 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx))
+            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
         });
         // Nothing to skip: no artboard has this index.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx)));
+        self.copy_targets =
+            cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_whole_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or

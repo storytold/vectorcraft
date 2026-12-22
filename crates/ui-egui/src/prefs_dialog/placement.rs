@@ -230,6 +230,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "snappingTolerance",
                     "snapTangent",
                     "snapPerpendicular",
+                    "snapToSlices",
                     "openPixelSnapOptions",
                     "openGlyphSnapOptions",
                 ],

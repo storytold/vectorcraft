@@ -335,6 +335,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
     p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
+    p!("snapToSlices", "Smart Guides", "", "Snap to Slices", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("preferSnapTargetsOverGrid", "Smart Guides", "", "Prioritize Snap Targets Over Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),

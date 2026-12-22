@@ -3386,6 +3386,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
     check(&bar, "Alignment Guides", true);
+    // Snap to Slices starts off; a click turns it on.
+    let slices = check(&bar, "Snap to Slices", false);
+    bar.click_on(&slices).settle();
+    assert!(bar.app().session.prefs.snap_to_slices);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap to Slices", true);
 }
 
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the

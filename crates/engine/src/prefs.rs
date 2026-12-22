@@ -339,6 +339,8 @@ pub struct Prefs {
     pub allow_snapping: bool,
     /// Snap selection resizes to a size marked in the current document.
     pub snap_to_size_reference: bool,
+    /// With Smart Guides on, snap to the edges and centers of the shown user slices.
+    pub snap_to_slices: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -960,6 +962,7 @@ impl Default for Prefs {
             snap_to_last_location: false,
             allow_snapping: true,
             snap_to_size_reference: false,
+            snap_to_slices: false,
             force_snap_to_grid: true,
             prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,

@@ -108,6 +108,23 @@ fn a_new_guide_snaps_to_the_art_and_the_artboard() {
     assert_eq!(drag(true, 320.0), (320.0, None), "nothing within reach");
 }
 
+/// A guide dragged out of a ruler lands on a user slice's edge, labeled, with Snap to Slices on.
+#[test]
+fn a_new_guide_snaps_to_slices_with_snap_to_slices_on() {
+    let (mut d, _) = doc_with_rect();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: craft_geom::Rect::new(320.0, 300.0, 380.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    for (on, at) in [(false, 323.0), (true, 320.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        let mut g = NewGuide::new(&c, true, None);
+        let a = g.pointer(&c, &ev(PointerKind::Drag, 323.0, 50.0, Mods::default()), true);
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v["pos"], at);
+        assert_eq!(g.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, .. } if text == "slice")), on);
+    }
+}
+
 /// A guide dragged out of a ruler lands on a guide object's edge until the guides are hidden, with
 /// Smart Guides or Snap to Point.
 #[test]

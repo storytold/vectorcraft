@@ -19,6 +19,7 @@ pub(super) enum Kind {
     Edge,
     Artboard,
     Bleed,
+    Slice,
     Guide,
     Glyph,
 }
@@ -31,6 +32,7 @@ impl Kind {
             Kind::Edge => "path",
             Kind::Artboard => "artboard",
             Kind::Bleed => "bleed",
+            Kind::Slice => "slice",
             Kind::Guide => "guide",
             Kind::Glyph => "glyph",
         }
@@ -915,6 +917,44 @@ impl Targets {
         }
     }
 
+    /// The edges and the center of `r` as targets: a point lines up with them and lands on the center.
+    fn push_rect(&mut self, r: Rect, kind: Kind) {
+        let c = r.center();
+        for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+            self.xs.push((p.x, p, kind));
+            self.ys.push((p.y, p, kind));
+        }
+        // A bleed shares its artboard's center.
+        if kind != Kind::Bleed {
+            self.points.push((c, Kind::Center));
+            self.xs.push((c.x, c, Kind::Center));
+            self.ys.push((c.y, c, Kind::Center));
+        }
+    }
+
+    /// These targets and, with Snap to Slices on ([`ToolContext::snap_to_slices`]), the edges and
+    /// centers of the user slices as drawn but `skip` (the slice being resized), at most [`BUDGET`]
+    /// of them. An object slice adds none, since its object is a target already.
+    pub(crate) fn with_slices(self, cx: &ToolContext, skip: Option<NodeId>) -> Self {
+        self.with_slice_rects(cx, cx.doc.user_slices_laid_out().filter(|(id, _)| Some(*id) != skip).map(|(_, r)| r))
+    }
+
+    /// [`Self::with_slices`] for a dragged artboard: the slices' whole rectangles, since the box
+    /// Clip to Artboard clips them to moves with the artboard, and its old edge would hold it.
+    pub(crate) fn with_whole_slices(self, cx: &ToolContext) -> Self {
+        self.with_slice_rects(cx, cx.doc.slices.iter().map(|s| s.rect))
+    }
+
+    fn with_slice_rects(mut self, cx: &ToolContext, rects: impl Iterator<Item = Rect>) -> Self {
+        if !cx.snap_to_slices || cx.doc.slices.is_empty() {
+            return self;
+        }
+        for r in rects.filter(|r| r.is_finite()).take(BUDGET) {
+            self.push_rect(r, Kind::Slice);
+        }
+        self.index()
+    }
+
     fn collect_inner(
         doc: &Document,
         exclude: &[NodeId],
@@ -924,23 +964,10 @@ impl Targets {
         hit_options: HitOptions,
     ) -> Self {
         let mut t = Targets::default();
-        let add_rect = |t: &mut Targets, r: Rect, kind: Kind| {
-            let c = r.center();
-            for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
-                t.xs.push((p.x, p, kind));
-                t.ys.push((p.y, p, kind));
-            }
-            // A bleed shares its artboard's centre.
-            if kind != Kind::Bleed {
-                t.points.push((c, Kind::Center));
-                t.xs.push((c.x, c, Kind::Center));
-                t.ys.push((c.y, c, Kind::Center));
-            }
-        };
         for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| Some(*i) != skip_artboard) {
-            add_rect(&mut t, ab.rect, Kind::Artboard);
+            t.push_rect(ab.rect, Kind::Artboard);
             if doc.setup.has_bleed() {
-                add_rect(&mut t, doc.setup.bleed_rect(ab.rect), Kind::Bleed);
+                t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
         // The anchors and segments left to gather, of the art and of the guide objects: each has its
@@ -993,7 +1020,7 @@ impl Targets {
                     }
                 }
             }
-            add_rect(&mut t, b, Kind::Edge);
+            t.push_rect(b, Kind::Edge);
             if n.is_guide() {
                 let [points, xs, ys, segments] = before;
                 from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len()]);

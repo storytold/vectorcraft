@@ -1282,6 +1282,38 @@ fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
     assert_eq!(resize(&mut s), 62.0);
 }
 
+/// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
+/// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count).
+#[test]
+fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let id = square(&mut s, 100.0, 300.0);
+    s.execute("object.slice.create", &json!({"x": 260, "y": 20, "width": 30, "height": 60})).unwrap();
+    s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", on).unwrap();
+    // The right edge, dragged to 257, is 3 pt left of the slice.
+    let moved = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 310.0), (Drag, 180.0, 310.0), (Drag, 222.0, 310.0), (Up, 222.0, 310.0)]);
+        let x = top_left(s, id).0;
+        s.execute("edit.undo", &json!({})).unwrap();
+        x
+    };
+    assert_eq!(moved(&mut s, on), 207.0, "off by default");
+    set_pref(&mut s, "snapToSlices", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0);
+    assert_eq!(moved(&mut s, ViewInfo { smart_guides: false, ..on }), 207.0, "Smart Guides off");
+    s.execute("view.slices.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 210.0, "a locked slice is still shown");
+    s.execute("view.slices.hide", &json!({"hidden": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 207.0, "hidden slices");
+    s.execute("view.slices.hide", &json!({"hidden": false})).unwrap();
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(moved(&mut s, on), 207.0, "snapping suspended");
+}
+
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
 /// Smart Guides off, the point a selection is dragged by lands on an anchor within 2 px.
 #[test]
