@@ -301,13 +301,13 @@ impl StackDialog for DxfImportDialog {
         let (xrefs, can_pick, mut locate) = (&self.xrefs, self.can_pick && !locating && !waiting, None);
         let title = if self.placing { tl!("Place DXF") } else { tl!("DXF Import Options") };
         let layouts: Vec<Entry<String>> = self.layouts.iter().map(|l| Entry::new(l.clone(), l.clone())).collect();
-        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, u.label())).collect();
+        let units: Vec<Entry<Unit>> = Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(*u, tl!(u.label()))).collect();
         let (revision, image) = match &self.preview {
             Some((revision, image)) => (*revision, Some(image.clone())),
             None => (Revision::default(), None),
         };
         let picture = || image.as_ref().map_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT), |i| ColorImage::clone(i));
-        let declared = format!("DXF {} · {}", self.version, self.units);
+        let declared = format!("DXF {} · {}", self.version, tl!(&self.units));
         let (token, scale_range) = (self.file.token, *vectorcraft_cad::SCALE_RANGE.start()..=*vectorcraft_cad::SCALE_RANGE.end());
         let shown = craft::ui::patterns::form_dialogs::FormDialog::new(title, Bind::bound(&mut self.choices))
             .opening(self.opening.clone())
@@ -317,7 +317,7 @@ impl StackDialog for DxfImportDialog {
             .show(ui, |ui, form, c| {
                 Row::new().show(ui, |ui, _| {
                     Stack::new().show(ui, |ui, _| {
-                        Picture::new(tl!("Preview"), token, &picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
+                        Picture::new(tl!("Preview"), token, picture).revision(revision).extent(PictureSize::Thumb(ThumbSize::Large)).show(ui);
                         Text::new(declared.clone()).show(ui);
                     });
                     Stack::new().show(ui, |ui, _| {
@@ -676,7 +676,7 @@ pub fn convert_place_in_background(app: &mut VectorcraftApp, p: &Value) -> bool 
 
 /// A DWG drawing converted off the UI thread ([`convert_in_background`]): its dialog opens, to
 /// place it with the `file.place` params `place` where `placement` says, or else to open it (it
-/// then goes on the recent files); a drawing that can't be read is reported.
+/// goes on the recent files once it opens); a drawing that can't be read is reported.
 pub(crate) fn converted(
     app: &mut VectorcraftApp,
     name: &str,
@@ -688,13 +688,7 @@ pub(crate) fn converted(
     let (bytes, info) = conversion;
     match info {
         Ok((info, held)) => {
-            let opens = place.is_none();
-            if show(app, name, &bytes, path.clone(), place, &info, Some(Converted { held, placement }))
-                && opens
-                && let Some(path) = &path
-            {
-                io::note_recent(app, path);
-            }
+            show(app, name, &bytes, path, place, &info, Some(Converted { held, placement }));
         }
         Err(e) if place.is_some() => app.status(e),
         Err(e) => io::report_open_error(app, &fileio::file_name(name), &e),
@@ -1048,6 +1042,28 @@ mod tests {
         canceled_choice_keeps_the_original_import("Unit");
     }
 
+    /// In a translated interface the Unit menu and the drawing's declared unit under the preview show the unit in that
+    /// language, and the field keeps the English name. The caption keeps the drawing's unit when another is chosen.
+    #[test]
+    fn the_unit_menu_shows_the_units_in_the_interface_language() {
+        use crate::i18n::LangExt as _;
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let [millimeters, centimeters] = ["Millimeters", "Centimeters"].map(|w| crate::i18n::tr(pt, w));
+        assert_ne!([millimeters, centimeters], ["Millimeters", "Centimeters"], "pt-br translates both units");
+        crate::i18n::set_current(pt);
+        let mut panel = actual_dialog();
+        let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+        set(&panel.app(), "unit", json!("Centimeters"));
+        panel.frame();
+        let picked = (panel.shows_value(centimeters), panel.shows_value("Centimeters"));
+        let texts: Vec<String> = panel.texts().into_iter().map(|(t, _)| t).collect();
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        assert_eq!([shown, picked], [(true, false); 2], "{:?}", panel.values());
+        let declared: Vec<&String> = texts.iter().filter(|t| t.starts_with("DXF ") && t.contains(" · ")).collect();
+        assert!(matches!(declared[..], [d] if d.ends_with(&format!("· {millimeters}"))), "{texts:?}");
+        assert_eq!(host::fields(&panel.app(), KIND)["unit"], "Centimeters");
+    }
+
     #[test]
     fn escape_while_typing_a_scale_cancels_the_import() {
         let mut panel = actual_dialog();
@@ -1184,8 +1200,10 @@ mod tests {
             converted(&mut app);
             assert!(app.opening.converting.is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
             assert_eq!(host::fields(&app, KIND)["mode"], "open");
-            assert_eq!(app.ui.recent_files.first(), Some(&plan));
+            // It goes on the recent files once it opens, not while its options are asked.
+            assert!(app.ui.recent_files.is_empty());
             host::confirm(&mut app, KIND).unwrap();
+            assert_eq!(app.ui.recent_files, std::slice::from_ref(&plan));
             let w = app.session.doc().unwrap().doc.artboards[0].rect.width();
             assert!((w - 100.0 * Unit::Millimeters.points()).abs() < 1e-6, "the model space line at 1:1: {w}");
             // Placed by the user, it is converted first too.
@@ -1318,7 +1336,7 @@ mod tests {
             let (tx, done) = std::sync::mpsc::channel();
             let result = std::mem::replace(&mut app.opening.converting[0].done, done).recv().unwrap();
             assert!(crate::menus::enabled(&app, "file.cancelOpen") && crate::menus::enabled(&app, "file.openInBackground"));
-            assert!(crate::opening::shown(&app).is_some_and(|s| s.title.contains("plan.dwg")));
+            assert!(crate::opening::shown(&mut app).is_some_and(|s| s.title.contains("plan.dwg")));
             assert_eq!(app.run("file.cancelOpen", json!({})).unwrap()["cancelled"], 1);
             assert!(app.opening.converting.is_empty() && app.ui.status.is_empty(), "{}", app.ui.status);
             assert!(!crate::menus::enabled(&app, "file.cancelOpen"));
@@ -1328,7 +1346,7 @@ mod tests {
             // Continue in Background.
             crate::io::open_file(&mut app, &plan, true).unwrap();
             assert_eq!(app.run("file.openInBackground", json!({})).unwrap()["hidden"], 1);
-            assert!(crate::opening::shown(&app).is_none() && !crate::menus::enabled(&app, "file.openInBackground"));
+            assert!(crate::opening::shown(&mut app).is_none() && !crate::menus::enabled(&app, "file.openInBackground"));
             assert_eq!(app.ui.status, "Converting plan.dwg…");
             finish_conversions(&mut app);
             assert!(host::is_open(&app, KIND));

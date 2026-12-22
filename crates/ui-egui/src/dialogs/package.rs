@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::host::PickRequest;
 use craft::ui::contract::Bind;
@@ -19,6 +20,7 @@ use craft::ui::runtime::env::Label;
 use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::EngineError;
+use vectorcraft_engine::cmd::package::Package;
 
 use super::confirm::{ask, ask_in_document};
 use crate::background::{self, Writer};
@@ -129,10 +131,13 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     }
     let web = downloads(app);
     if web {
-        params["folder"] = Value::Null;
+        if let Some(o) = params.as_object_mut() {
+            o.remove("folder");
+        }
     } else if text("folder").trim().is_empty() {
         return Err("choose a location for the package".into());
     }
+    let asking = io::ReplaceAsk::new(app, "");
     // The package holds the document as saved: when the save fails, or asks a question and writes
     // nothing yet, no package is written.
     let mut saving = None;
@@ -165,18 +170,16 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
     }
     // A completed background job may have changed the active document or its loaded contents while Package waited.
     require_package_document(app, document)?;
+    let at = app.session.journal.len();
     let package = app.session.prepare_package(&params).map_err(|e| e.to_string()).inspect_err(|e| app.ui.status = e.clone())?;
+    let step = io::export::take_back_step(app, at, "file.package", None)
+        .map(|(id, params, snapshot)| crate::panels::actions::WrittenStep::new(app, &id, params, snapshot))
+        .transpose()?;
+    let task = Arc::new(Mutex::new(PackageWork { package: Some(package), batch: io::export::OutputBatch::default(), step, destinations: None }));
     let label = format!("Packaging {}", text("name"));
     let later = Rc::new(Cell::new(false));
     let in_background = later.clone();
-    let work = move |write: Writer| {
-        // A writer error that already names the file (an automation root's refusal) is kept as it is.
-        let mut write =
-            |path: &str, bytes: &[u8]| write(path, bytes).map_err(|e| EngineError::Other(if e.contains(path) { e } else { format!("{path}: {e}") }));
-        package.write(&mut write).map_err(|e| e.to_string())
-    };
-    let start =
-        move |app: &mut VectorcraftApp| background::run(app, enabled, label, None, work, move |app, r| packaged(app, r, web, in_background.get()));
+    let start = move |app: &mut VectorcraftApp| write_package(app, task, label, enabled, in_background, asking);
     // Both in the background: the package, collected from the document as it is now, starts once
     // the save is written, with the automation roots in force at OK.
     if let Some(id) = saving.filter(|_| enabled) {
@@ -196,6 +199,68 @@ pub(super) fn confirm(app: &mut VectorcraftApp, fields: &DialogFields) -> Result
         later.set(true);
     }
     Ok(r)
+}
+
+/// Collection and completed writes retained until the package succeeds or is canceled.
+struct PackageWork {
+    package: Option<Package>,
+    batch: io::export::OutputBatch,
+    step: Option<crate::panels::actions::WrittenStep>,
+    destinations: Option<vectorcraft_engine::cmd::package::PackageDestinations>,
+}
+
+/// Collect once, then resume only the package entries that have not been written.
+fn write_package(
+    app: &mut VectorcraftApp,
+    task: Arc<Mutex<PackageWork>>,
+    label: String,
+    enabled: bool,
+    later: Rc<Cell<bool>>,
+    asking: io::ReplaceAsk,
+) -> Result<Value, String> {
+    let web = downloads(app);
+    let prepared = task.clone();
+    let (check, allowed, create) = (asking.check(), asking.allowed().to_vec(), app.services.write_new.clone());
+    let work = move |write: Writer| {
+        let mut work = prepared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(package) = work.package.take() {
+            let (reply, destinations) = package
+                .asking(None)
+                .write_with_destinations(&mut |path, bytes| work.batch.push(path, bytes).map_err(EngineError::Other))
+                .map_err(|e| e.to_string())?;
+            work.batch.reply(reply);
+            work.destinations = destinations;
+        }
+        if let Some(destinations) = &work.destinations {
+            destinations.check_remaining(work.batch.written()).map_err(|error| error.to_string())?;
+        }
+        work.batch.commit(check.as_ref(), &allowed, create.as_ref(), write)
+    };
+    background::run(app, enabled, label.clone(), None, work, move |app, r| {
+        let replaces = r.as_ref().map(io::ReplaceAsk::replaces).unwrap_or_default();
+        if replaces.is_empty() {
+            let reply = packaged(app, r, web, later.get())?;
+            if let Some(step) = task.lock().unwrap_or_else(PoisonError::into_inner).step.take() {
+                step.journal(app);
+            }
+            return Ok(reply);
+        }
+        if app.ui.status == format!("{label}…") {
+            app.status("");
+        }
+        let written = task.lock().unwrap_or_else(PoisonError::into_inner).batch.written();
+        let note = if written == 0 { "" } else { tl!("Some files have already been exported. Cancel skips only the remaining files.") };
+        let later = later.get();
+        asking.ask_noting(
+            app,
+            &replaces,
+            note,
+            Box::new(move |app| {
+                let asking = io::ReplaceAsk::new(app, "");
+                write_package(app, task, label, enabled, Rc::new(Cell::new(later)), asking)
+            }),
+        )
+    })
 }
 
 /// Did a save whose applied result is `r` write the document (no error, no question asked before
@@ -227,8 +292,9 @@ fn packaged(app: &mut VectorcraftApp, r: Result<Value, String>, web: bool, later
     let folder = r["folder"].as_str().unwrap_or_default().to_string();
     // A package written at once asks, over the dialog that is still closing. A dialog open now while one written
     // in the background ends (another one) stays, and no dialog names the fonts left out, so the status line
-    // names every one of them. Otherwise the dialog names them all, and the status line may cut the list short.
-    let asks = !later || !app.any_dialog_open();
+    // names every one of them. Otherwise the dialog names them all, and the status line may cut the list short. A panel
+    // in an icon column's flyout is not a dialog, and the question asks over it.
+    let asks = !later || !app.dialog_has_keys();
     let listed = if asks { status_fonts(&fonts) } else { fonts.clone() };
     app.status(package_status(n, Some(&folder), &package_status_note(missing, &listed)));
     let shown_note = package_dialog_note(missing, &fonts);

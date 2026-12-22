@@ -4,6 +4,9 @@
 //! selected and what was left out. Everything goes through `addon.select.byLinkStatus`; the dialog
 //! lists what `links.list` reports.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
+
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, keyed};
 use craft::i18n::Folder;
 use craft::i18n::matcher::Matcher;
@@ -29,6 +32,8 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_doc::{Document, LinkInfo};
+use vectorcraft_engine::DocState;
 
 use super::{finished, label};
 use crate::VectorcraftApp;
@@ -91,20 +96,101 @@ pub(crate) fn states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
 }
 
+/// The art and file locations the menu last read. Selection changes increment the session's
+/// revision without changing either. Holding a weak reference lets ordinary document edits make
+/// a new allocation and does not keep closed art alive.
+#[derive(Clone, Debug)]
+struct Source {
+    uid: u64,
+    art: Weak<Document>,
+    path: Option<String>,
+    links_from: Option<String>,
+}
+
+impl Source {
+    fn new(st: &DocState) -> Self {
+        Self { uid: st.uid, art: Arc::downgrade(&st.doc), path: st.path.clone(), links_from: st.links_from.clone() }
+    }
+
+    fn matches(&self, st: &DocState) -> bool {
+        self.uid == st.uid && self.art.as_ptr() == Arc::as_ptr(&st.doc) && self.path == st.path && self.links_from == st.links_from
+    }
+}
+
 /// Which statuses ([`STATUSES`] order) the active document's images and placed documents have,
-/// for the document and revision it was read for and when.
+/// with the source and time of the last scan.
 #[derive(Clone, Debug, Default)]
 pub struct Present {
-    key: Option<(u64, u64)>,
+    source: Option<Source>,
     at: f64,
     pub has: [bool; 4],
+    original: Option<Original>,
+}
+
+#[derive(Clone, Debug)]
+struct Original {
+    source: Source,
+    selection: Vec<vectorcraft_doc::NodeId>,
+    path: Option<String>,
+    at: f64,
+    available: bool,
+}
+
+impl Original {
+    fn matches(&self, st: &DocState) -> bool {
+        self.source.matches(st) && self.selection == st.selection.objects
+    }
+}
+
+pub(crate) fn available(app: &VectorcraftApp, link: &LinkInfo) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st)
+            .filter(|original| original.path.as_ref() == Some(&link.path))
+            .map_or_else(|| app.session.edit_original_file_exists(&link.path), |original| original.available)
+    })
+}
+
+pub(crate) fn selection_original_available(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| {
+        original_for(app, st).map_or_else(
+            || crate::place::selected_original_link(st).is_some_and(|link| app.session.edit_original_file_exists(&link.path)),
+            |original| original.available,
+        )
+    })
+}
+
+fn original_for<'a>(app: &'a VectorcraftApp, st: &DocState) -> Option<&'a Original> {
+    app.ui.link_statuses.original.as_ref().filter(|original| original.matches(st))
+}
+
+fn refresh_original(app: &mut VectorcraftApp, now: f64) {
+    let Some(st) = app.session.active() else {
+        app.ui.link_statuses.original = None;
+        return;
+    };
+    let original = &mut app.ui.link_statuses.original;
+    if let Some(cache) = original.as_mut().filter(|cache| cache.matches(st)) {
+        if now - cache.at >= RECHECK {
+            cache.at = now;
+            cache.available = cache.path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        }
+    } else {
+        let path = crate::place::selected_original_link(st).map(|link| link.path.clone());
+        let available = path.as_deref().is_some_and(|path| app.session.edit_original_file_exists(path));
+        *original = Some(Original { source: Source::new(st), selection: st.selection.objects.clone(), path, at: now, available });
+    }
 }
 
 /// The statuses the rows of the `links.list` result `list` that can be selected hold, in
 /// [`STATUSES`] order.
 pub(crate) fn statuses_in(list: &Value) -> [bool; 4] {
-    let rows = canvas_rows(list);
-    STATUSES.map(|(status, ..)| rows.iter().any(|r| command_status(r) == status))
+    let mut present = [false; STATUSES.len()];
+    for row in list["links"].as_array().into_iter().flatten().filter(|row| row["owner"].is_null()) {
+        if let Some(index) = STATUSES.iter().position(|(status, ..)| *status == command_status(row)) {
+            present[index] = true;
+        }
+    }
+    present
 }
 
 /// The rows of the `links.list` result `list` of objects in the layer tree, which can be
@@ -122,20 +208,28 @@ fn command_status(row: &Value) -> &str {
 }
 
 /// Keep [`Present`] up to date: at once when another document comes to the front, at most every
-/// [`SETTLE`] seconds while its revision changes (a drag changes it every frame, and each look
+/// [`SETTLE`] seconds while its art or link base changes (a drag changes art every frame, and each look
 /// asks the file system about every linked file), and every [`RECHECK`] seconds while it has
 /// linked files.
 pub fn refresh(app: &mut VectorcraftApp, now: f64) {
-    let key = app.session.active().map(|st| (st.uid, st.revision));
+    refresh_original(app, now);
+    let active = app.session.active();
     let p = &app.ui.link_statuses;
     let linked = p.has.iter().zip(STATUSES).any(|(on, (status, ..))| *on && status != "embedded");
-    let other_document = p.key.map(|k| k.0) != key.map(|k| k.0);
-    let due = if p.key == key { linked && now - p.at >= RECHECK } else { other_document || now - p.at >= SETTLE };
+    let other_document = p.source.as_ref().map(|source| source.uid) != active.map(|st| st.uid);
+    let same_source = match (&p.source, active) {
+        (Some(source), Some(st)) => source.matches(st),
+        (None, None) => true,
+        _ => false,
+    };
+    let due = if same_source { linked && now - p.at >= RECHECK } else { other_document || now - p.at >= SETTLE };
     if !due {
         return;
     }
-    let has = if key.is_some() { app.session.execute("links.list", &json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
-    app.ui.link_statuses = Present { key, at: now, has };
+    let source = active.map(Source::new);
+    let has = if source.is_some() { app.session.links_view_list(&json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
+    let snapshot = &mut app.ui.link_statuses;
+    (snapshot.source, snapshot.at, snapshot.has) = (source, now, has);
 }
 
 /// Is menu item `status` (a [`STATUSES`] value) on: does an image or placed document have it?
@@ -221,7 +315,9 @@ pub(crate) struct Fields {
 pub(crate) struct LinkStatusDialog {
     pub(crate) fields: Fields,
     /// The rows as `links.list` lists them, read once when the dialog opened.
-    pub(crate) rows: Vec<Value>,
+    rows: Vec<Value>,
+    /// The matching display rows, reused for the same search, Show choice and language.
+    visible: Option<VisibleRows>,
 }
 
 /// Opens the dialog on every image and placed document in the layer tree, those selected chosen, All
@@ -232,10 +328,10 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let list = app.session.execute("links.list", &json!({})).unwrap_or_default();
     let rows = canvas_rows(&list);
-    let selected: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    let selected: HashSet<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
     let ids = rows.iter().filter_map(|r| r["id"].as_u64()).filter(|id| selected.contains(id)).collect();
     let fields = Fields { ids, show: "all".into(), search: String::new(), zoom: true };
-    app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows }));
+    app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows, visible: None }));
     Ok(json!({ "dialog": KIND }))
 }
 
@@ -276,6 +372,14 @@ struct Line {
     format: String,
 }
 
+struct VisibleRows {
+    search: String,
+    show: String,
+    folder: Folder,
+    lang: crate::i18n::Lang,
+    lines: Vec<Line>,
+}
+
 /// The tick that flips a row in a toggle edit of the table's check column: `Update`, `Set` and
 /// `Commit` all carry the cell's new state, so a sweep and a press read alike.
 fn ticked(edit: &EditEvent<ToggleEdit<u64>>) -> Option<&ToggleEdit<u64>> {
@@ -289,38 +393,49 @@ fn ticked(edit: &EditEvent<ToggleEdit<u64>>) -> Option<&ToggleEdit<u64>> {
 
 /// The dialog's rows: the search, the Show filter, a table of the images shown (a check, name,
 /// status, format), All / None with the count chosen, and Zoom to Selection.
-fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
+fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value], visible: &mut Option<VisibleRows>) {
     TextField::search(label(tl!("Search images")), Bind::bound(&mut fields.search)).show(ui);
     let shows: Vec<Entry<String>> = SHOW.iter().map(|&(value, text)| Entry::new(value.to_owned(), label(tl!(text)))).collect();
     Field::new(label(tl!("Show:"))).show(ui, |ui, _| {
         Select::new(label(tl!("Show:")), Bind::bound(&mut fields.show), &shows).show(ui);
     });
-    let visible = shown(rows, &fields.search, &fields.show, &Env::of(ui).folder());
-    let lines: Vec<Line> = visible
-        .iter()
-        .filter_map(|r| {
-            Some(Line {
-                id: r["id"].as_u64()?,
-                name: r["name"].as_str().unwrap_or_default().to_owned(),
-                status: status_label(command_status(r)),
-                format: r["format"].as_str().unwrap_or_default().to_owned(),
-            })
+    let folder = Env::of(ui).folder();
+    let lang = crate::i18n::current();
+    if visible.as_ref().is_some_and(|held| held.search != fields.search || held.show != fields.show || held.folder != folder || held.lang != lang) {
+        *visible = None;
+    }
+    let lines = &visible
+        .get_or_insert_with(|| VisibleRows {
+            search: fields.search.clone(),
+            show: fields.show.clone(),
+            folder,
+            lang,
+            lines: shown(rows, &fields.search, &fields.show, &folder)
+                .into_iter()
+                .filter_map(|r| {
+                    Some(Line {
+                        id: r["id"].as_u64()?,
+                        name: r["name"].as_str().unwrap_or_default().to_owned(),
+                        status: status_label(command_status(r)),
+                        format: r["format"].as_str().unwrap_or_default().to_owned(),
+                    })
+                })
+                .collect(),
         })
-        .collect();
-    let ids: Vec<u64> = lines.iter().map(|line| line.id).collect();
-    let on = fields.ids.clone();
+        .lines;
+    let on: HashSet<_> = fields.ids.iter().copied().collect();
     let columns = vec![
         ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::sweepable()),
         ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)),
         ColumnSpec::new(STATUS, label(tl!("Status")), ColumnWidth::Content),
         ColumnSpec::new(FORMAT, label(tl!("Format")), ColumnWidth::Content),
     ];
-    let source = keyed(&ids, |id| *id).with_toggled(|id, column| *column == CHECK && on.contains(id));
+    let source = keyed(lines, |line| line.id).with_toggled(|line, column| *column == CHECK && on.contains(&line.id));
     let out = Table::<u64>::new(label(tl!("Select by Link Status")), columns)
         .select(SelectMode::None)
         .empty(label(tl!("No images match.")))
         .max_rows(LIST_ROWS)
-        .show_items(ui, &source, &mut |id, item| match lines.iter().find(|line| line.id == *id) {
+        .show_items(ui, &source, &mut |id, item| match lines.get(item.at) {
             Some(line) => ListRow::new(line.name.clone())
                 .cells(item.cells())
                 .toggle(ToggleCell::check(CHECK, ToggleState::of(on.contains(id)), "{row}"))
@@ -337,9 +452,11 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(label(tl!("All"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, true);
         }
         if Button::new(label(tl!("None"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, false);
         }
         let count = crate::i18n::fmt(tl!("Chosen: {n} of {total}"), &[("n", &fields.ids.len().to_string()), ("total", &rows.len().to_string())]);
@@ -356,12 +473,12 @@ impl StackDialog for LinkStatusDialog {
     }
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Fields>> {
-        let LinkStatusDialog { fields, rows } = self;
+        let LinkStatusDialog { fields, rows, visible } = self;
         let can = !fields.ids.is_empty();
         let shown = FormDialog::new(label(tl!("Select by Link Status")), Bind::bound(fields)).ok_label(label(tl!("Select"))).ok_enabled(can).show(
             ui,
             |ui, _, fields| {
-                body(ui, fields, rows);
+                body(ui, fields, rows, visible);
                 !fields.ids.is_empty()
             },
         );

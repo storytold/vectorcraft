@@ -212,7 +212,7 @@ pub(in crate::ai_editing) const SPREAD: &str = "gradients that repeat or reflect
 /// than the `.ai` reader reads; a conic is written linear, [`CONIC`], and a diamond radial,
 /// [`DIAMOND`])?
 fn writable_gradient(g: &Gradient) -> bool {
-    g.kind != GradientKind::Freeform && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
+    !matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
 }
 
 /// `g` as the data holds its colors: one mixed by the Perceptual method or around the hue wheel
@@ -351,6 +351,10 @@ impl Writer<'_> {
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
+        if g.gradient.kind == GradientKind::Contour {
+            self.warn("editable contour gradients are replaced with a flat color");
+            return Paint::solid(average(&g.gradient));
+        }
         if g.gradient.kind == GradientKind::Freeform {
             self.warn(GRADIENTS);
             return Paint::solid(average(&g.gradient));
@@ -660,7 +664,7 @@ impl Writer<'_> {
         }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
-        let (before, bound) = (self.charges(), self.bound.len());
+        let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
@@ -718,6 +722,7 @@ impl Writer<'_> {
         if self.left_out_since(before) {
             self.give_back(before, &art);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             return false;
         }
         self.keep_since(before);

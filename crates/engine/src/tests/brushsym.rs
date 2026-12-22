@@ -65,6 +65,19 @@ fn brush_list_has_the_default_library() {
     assert_eq!(def["angle"], json!(45.0));
 }
 
+/// A current brush name that is not a string is refused and keeps the current brush; null clears it.
+#[test]
+fn set_current_brush_refuses_a_name_that_is_not_a_string() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    let e = s.execute("brush.setCurrent", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    assert!(current(&mut s).is_null());
+}
+
 #[test]
 fn apply_and_remove_brush_with_undo() {
     let mut s = session();
@@ -1201,6 +1214,163 @@ fn brush_unused_lists_the_brushes_no_stroke_paints_with() {
     assert_eq!(unused(&mut s), ["3 pt. Round", "6 pt. Flat", "Charcoal"]);
 }
 
+#[test]
+fn brush_unused_counts_strokes_on_a_type_path() {
+    let mut s = session();
+    let path = s.execute("path.create", &json!({"d": "M20 160 L180 160"})).unwrap()["id"].clone();
+    let text = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Ink", "at": [80, 160]})).unwrap()["id"].clone();
+    s.execute("select.typePath", &json!({"ids": [text]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    s.execute("stroke.setAdvanced", &json!({"brush": "3 pt. Round"})).unwrap();
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+}
+
+#[test]
+fn renaming_and_deleting_a_brush_updates_type_path_strokes() {
+    let mut s = session();
+    let text = s.execute("text.create", &json!({"x": 20, "y": 20, "area": {"width": 160, "height": 120}, "text": "Ink"})).unwrap()["id"].clone();
+    s.execute("select.typePath", &json!({"ids": [text]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": "3 pt. Round"})).unwrap();
+    let path_brush = |s: &Session| {
+        let node = s.doc().unwrap().doc.node(NodeId(text.as_u64().unwrap())).unwrap();
+        let vectorcraft_doc::NodeKind::Text(t) = &node.kind else { panic!("expected area type") };
+        t.type_path_appearance().unwrap().stroke().unwrap().brush.clone()
+    };
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!(path_brush(&s).as_deref(), Some("Round Nib"));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(path_brush(&s), None);
+}
+
+/// The stroke a Shaper group's edit gives an edge that no visible piece shows counts as a use of its
+/// brush, and renaming or deleting the brush changes it there.
+#[test]
+fn a_shaper_edit_of_a_hidden_edge_follows_its_brush() {
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 100.0, 100.0);
+    rect(&mut s, 70.0, 20.0, 100.0, 100.0);
+    let mut look = (*node(&s, square).appearance).clone();
+    let points = json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]});
+    let group = NodeId(s.execute("shaper.scribble", &points).unwrap()["id"].as_u64().unwrap());
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    look.items.iter_mut().for_each(|it| {
+        if let vectorcraft_doc::AppearanceItem::Stroke(stroke) = it {
+            stroke.brush = Some("3 pt. Round".into());
+        }
+    });
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    n.extras_mut().shaper.as_mut().unwrap().edges.push(vectorcraft_doc::shaper::EdgeEdit {
+        source: 0,
+        sides: [vec![], vec![]],
+        anchor: craft_geom::Point::new(0.5, 0.5),
+        erase: false,
+        paint: Some(look),
+    });
+    let edge_brush = |s: &Session| {
+        let n = node(s, group);
+        let look = n.extras().shaper.as_ref().unwrap().edges.last().unwrap().paint.clone().unwrap();
+        look.stroke().unwrap().brush.clone()
+    };
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!(edge_brush(&s).as_deref(), Some("Round Nib"));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(edge_brush(&s), None);
+}
+
+/// The look an edge of a Shaper group had before another brush was applied to it or it was erased, and
+/// a stroke in the look of a face, which draws none, are not uses of their brushes.
+#[test]
+fn a_shaper_look_that_never_draws_does_not_use_its_brush() {
+    use vectorcraft_doc::shaper::{EdgeEdit, FaceEdit, FaceSelector, STROKE_PREFIX};
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 100.0, 100.0);
+    rect(&mut s, 70.0, 20.0, 100.0, 100.0);
+    let mut look = (*node(&s, square).appearance).clone();
+    let points = json!({"points": [[45, 40], [95, 55], [50, 70], [145, 85]]});
+    let group = NodeId(s.execute("shaper.scribble", &points).unwrap()["id"].as_u64().unwrap());
+    let strokes = |s: &Session| -> Vec<u64> {
+        let n = node(s, group);
+        n.children().unwrap().iter().filter(|c| c.name.as_deref().is_some_and(|name| name.starts_with(STROKE_PREFIX))).map(|c| c.id.0).collect()
+    };
+    let is_unused = |s: &mut Session, brush: &str| unused(s).iter().any(|name| name == brush);
+    let ids = strokes(&s);
+    s.execute("brush.apply", &json!({"name": "3 pt. Round", "ids": ids})).unwrap();
+    assert!(!is_unused(&mut s, "3 pt. Round"));
+    let ids = strokes(&s);
+    s.execute("brush.apply", &json!({"name": "6 pt. Flat", "ids": ids})).unwrap();
+    assert!(!is_unused(&mut s, "6 pt. Flat"));
+    assert!(is_unused(&mut s, "3 pt. Round"), "the edge shows its later look");
+
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let anchor = craft_geom::Point::new(0.5, 0.5);
+    let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group).unwrap();
+    let spec = n.extras_if_any().unwrap().shaper.as_mut().unwrap();
+    spec.faces.push(FaceEdit {
+        selector: FaceSelector { sources: vec![], anchor },
+        erase: false,
+        erase_edges: false,
+        paint_source: None,
+        merge: None,
+        paint: Some(look.clone()),
+    });
+    let painted = EdgeEdit { source: 0, sides: [vec![], vec![]], anchor, erase: false, paint: Some(look) };
+    spec.edges.push(painted.clone());
+    spec.edges.push(EdgeEdit { erase: true, paint: None, ..painted });
+    assert!(is_unused(&mut s, "3 pt. Round"), "a face draws no stroke, and the edge was erased later");
+
+    // Renaming and deleting the brush still change these looks.
+    let looks_with = |s: &Session, brush: &str| {
+        let n = node(s, group);
+        let spec = n.extras().shaper.as_deref().unwrap();
+        spec.looks().filter(|look| look.stroke().is_some_and(|stroke| stroke.brush.as_deref() == Some(brush))).count()
+    };
+    assert_eq!(looks_with(&s, "3 pt. Round"), 2);
+    s.execute("brush.options", &json!({"name": "3 pt. Round", "newName": "Round Nib"})).unwrap();
+    assert_eq!((looks_with(&s, "3 pt. Round"), looks_with(&s, "Round Nib")), (0, 2));
+    s.execute("brush.delete", &json!({"name": "Round Nib"})).unwrap();
+    assert_eq!(looks_with(&s, "Round Nib"), 0);
+}
+
+/// An edge painted or erased again after its source moved, which gives it another anchor, no longer
+/// uses the brush it had.
+#[test]
+fn a_shaper_edge_edited_again_after_its_source_moved_drops_its_old_brush() {
+    use vectorcraft_doc::shaper::STROKE_PREFIX;
+    let mut s = session();
+    s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 50, "y1": 150, "x2": 250, "y2": 150})).unwrap()["id"].clone();
+    let scribble = |s: &mut Session, points: Value| {
+        let made = s.execute("shaper.scribble", &json!({"points": points})).unwrap();
+        assert!(made["strokes"].as_u64().unwrap() > 0, "{made}");
+        NodeId(made["id"].as_u64().unwrap())
+    };
+    let brush_strokes = |s: &mut Session, group: NodeId, brush: &str| {
+        let n = node(s, group);
+        let shown = n.children().unwrap().iter().filter(|c| c.name.as_deref().is_some_and(|name| name.starts_with(STROKE_PREFIX)));
+        let ids: Vec<u64> = shown.map(|c| c.id.0).collect();
+        s.execute("brush.apply", &json!({"name": brush, "ids": ids})).unwrap();
+    };
+    // Slides the line along itself, so that the circle cuts it at other places.
+    let slide = |s: &mut Session| {
+        s.execute("object.transform", &json!({"matrix": [1, 0, 0, 1, 10, 0], "ids": [line]})).unwrap();
+    };
+    let group = scribble(&mut s, json!([[60, 140], [70, 160], [80, 140], [90, 160]]));
+    brush_strokes(&mut s, group, "3 pt. Round");
+    assert!(!unused(&mut s).iter().any(|name| name == "3 pt. Round"));
+    slide(&mut s);
+    brush_strokes(&mut s, group, "6 pt. Flat");
+    assert!(unused(&mut s).iter().any(|name| name == "3 pt. Round"), "the edges were painted again");
+
+    // Erase the line's right end, then paint the strokes left: no edge keeps the second brush.
+    slide(&mut s);
+    let group = scribble(&mut s, json!([[210, 140], [220, 160], [230, 140], [240, 160]]));
+    brush_strokes(&mut s, group, "3 pt. Round");
+    assert!(unused(&mut s).iter().any(|name| name == "6 pt. Flat"), "the right end was erased and the rest painted again");
+}
+
 /// A stroke in the tile that pattern editing's Cancel puts back counts as a use, as `brush.delete`
 /// clears it there.
 #[test]
@@ -1317,7 +1487,8 @@ fn brush_freehand_paints_with_a_brush_in_one_step() {
 
 /// `brush.freehand` refuses a `brush` that is not a string or names no brush in the document,
 /// and a `style` other than "pencil" or "brush", before it draws: the document, the selection
-/// and the undo history stay as they were. A `brush` left out or null draws the plain path.
+/// and the undo history stay as they were; so is a null `brush`. A `brush` left out draws the plain
+/// path.
 #[test]
 fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
     let mut s = session();
@@ -1330,6 +1501,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         (json!({"brush": 5}), "`brush` must be a string"),
         (json!({"brush": {"name": "Charcoal"}}), "`brush` must be a string"),
         (json!({"brush": true}), "`brush` must be a string"),
+        (json!({"brush": null}), "`brush` must be a string"),
         (json!({"brush": "Charcoal", "style": "marker"}), "`style` must be \"pencil\" or \"brush\", not \"marker\""),
         (json!({"brush": "Charcoal", "style": 1}), "`style` must be \"pencil\" or \"brush\", not 1"),
     ] {
@@ -1342,7 +1514,7 @@ fn brush_freehand_refuses_a_brush_or_style_it_cannot_use() {
         assert_eq!(s.doc().unwrap().selection.objects, [a], "{extra} leaves the selection");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{extra} records no undo step");
     }
-    for extra in [json!({}), json!({"brush": null, "style": null})] {
+    for extra in [json!({}), json!({"style": null})] {
         let mut p = extra.clone();
         p["points"] = points.clone();
         let id = NodeId(s.execute("brush.freehand", &p).unwrap()["id"].as_u64().unwrap());
@@ -1479,7 +1651,7 @@ fn brush_freehand_refuses_a_brush_on_a_path_without_a_stroke() {
         assert_eq!(selected(&s), [p], "{what}: the selection stays");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{what}: no undo step");
     }
-    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend, "brush": null})).unwrap();
+    let r = s.execute("brush.freehand", &json!({"points": [[20, 90], [0, 120], [-10, 150]], "extend": extend})).unwrap();
     assert_eq!(r["id"], json!(p.0));
     assert_eq!(brush_of(&s, p), None, "without a brush the path is continued as it is");
 }
@@ -1491,7 +1663,10 @@ fn brush_freehand_refuses_unknown_keys() {
     let spec = crate::cmd::find_command("brush.freehand").unwrap();
     let mut keys = crate::cmd::params::accepted_keys(spec.params).expect("the description names every key");
     keys.sort_unstable();
-    assert_eq!(keys, ["brush", "closed", "connect", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "style"]);
+    assert_eq!(
+        keys,
+        ["brush", "closed", "connect", "dot", "extend", "fidelity", "fill", "fit", "keepSelected", "points", "preview", "redraw", "select", "style"]
+    );
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
     select(&mut s, &[a]);
@@ -3265,14 +3440,15 @@ fn symbol_stainer_refuses_a_keep_model_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`keepModel` must be true or false"), "{p}: {r:?}");
         assert_eq!(state(&s), before, "{p}");
     }
-    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10, "keepModel": null})).unwrap();
+    s.execute("symbol.adjust", &json!({"tool": "stain", "points": at, "color": "#ff0000", "intensity": 10})).unwrap();
     let red = cms::active().convert(&Color::rgb(1.0, 0.0, 0.0), cms::Model::Cmyk, cms::active().settings().intent);
     assert_eq!(node(&s, inst).appearance.fill().map(|f| f.paint.clone()), Some(Paint::solid(red)));
 }
 
 /// Place Symbol Instance, Delete Symbol, the Symbol Sprayer and the symbolism tools refuse a number
 /// or an on/off option given as text or as another value of the wrong kind, naming the key; the
-/// document and the undo history stay as they were. Numbers, true, false and null still work.
+/// document and the undo history stay as they were; so does a null. Numbers, true and false still
+/// work.
 #[test]
 fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -3287,6 +3463,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
         ("symbol.spray", json!({"name": name, "points": at, "scale": true}), "scale"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "radius": "40"}), "radius"),
         ("symbol.adjust", json!({"tool": "size", "points": at, "intensity": "10"}), "intensity"),
+        ("symbol.place", json!({"name": name, "x": 200, "y": null}), "y"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -3301,7 +3478,7 @@ fn symbol_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("symbol.place", &json!({"name": name, "x": 200, "y": null})).unwrap();
+    s.execute("symbol.place", &json!({"name": name, "x": 200})).unwrap();
     s.execute("symbol.spray", &json!({"name": name, "points": at, "radius": 40, "alt": false})).unwrap();
     s.execute("symbol.delete", &json!({"name": name, "expandInstances": true})).unwrap();
     assert!(s.doc().unwrap().doc.symbols.is_empty());

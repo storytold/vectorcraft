@@ -55,13 +55,15 @@
 //!   [`TOOL_NAME_PREFIX`], and the tool becomes the current tool when the run ends without an
 //!   error. A run that fails leaves the tool as it was.
 //! - `controlBounds` is the visible bounds, widened to take in the anchors and direction points of
-//!   the shown paths in the object; a clip group or clipping layer takes in only its clipping path's.
+//!   the shown paths in the object, every path of a compound path counting as shown; a clip group or
+//!   clipping layer takes in only its clipping path's.
 //! - `Document.views` holds the document's drawn windows ([`crate::Session::window_views`]),
 //!   in view-number order, and none without one. View objects keep their window's identity when
 //!   windows are renumbered. The screen mode is the app's:
 //!   setting it on one view sets it on every view. Its `zoom` is 1 at the window's displayed 100%;
-//!   the physical camera scale ranges from 0.0313 to 640, and the allowed zoom ratios account for
-//!   the window's display density with Display Print Size at 100% Zoom enabled. `screenMode` reads
+//!   the physical camera scale ranges from 0.0313 to 640 on a standard canvas and from 0.000001
+//!   to 100,000 on an infinite canvas. The allowed zoom ratios account for the window's display
+//!   density with Display Print Size at 100% Zoom enabled. `screenMode` reads
 //!   Presentation Mode as `ScreenMode.FULLSCREEN`. Changing a view runs no command, is not
 //!   undoable and stays when the run fails.
 //!   A center outside the canvas after coordinate conversion throws a `RangeError`.
@@ -587,10 +589,11 @@ fn number(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
     }
 }
 
-/// A coordinate argument: a finite number within the canvas.
+/// A coordinate argument: a finite number within the largest canvas, an infinite one (twice its
+/// limit, for a distance across it). The edit it leads to checks the document's own limit.
 fn coordinate(d: &Data, what: &str) -> std::result::Result<f64, HostError> {
     let n = number(d, what)?;
-    if n.abs() > crate::MAX_COORD * 2.0 {
+    if n.abs() > vectorcraft_doc::MAX_COORD_INFINITE * 2.0 {
         return Err(HostError::Range(format!("{what} is outside the canvas")));
     }
     Ok(n)
@@ -2156,7 +2159,9 @@ fn view_set_center(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, _) = this_view(h, a)?;
     let p = point(arg(a, 1), "centerPoint")?;
     let to = with_doc(h, doc, |_, st| frame(st).map(|f| f.to_document(h.dom.coords.get(), p)))?;
-    if to.x.abs() > crate::MAX_COORD || to.y.abs() > crate::MAX_COORD {
+    // The document's canvas now, which a command earlier in the script may have changed.
+    let limit = with_doc(h, doc, |_, st| st.doc.coord_limit());
+    if to.x.abs() > limit || to.y.abs() > limit {
         return Err(HostError::Range("centerPoint is outside the canvas".into()));
     }
     set_window(h, doc, id, |v| v.center = to)
@@ -2170,7 +2175,8 @@ fn view_zoom(h: &Host, a: &[Data]) -> Answer {
 fn view_set_zoom(h: &Host, a: &[Data]) -> Answer {
     let (doc, id, v) = this_view(h, a)?;
     let z = number(arg(a, 1), "zoom")?;
-    let (min, max) = v.zoom_range();
+    let canvas = with_doc(h, doc, |_, st| st.doc.canvas);
+    let (min, max) = WindowView { canvas, ..v }.zoom_range();
     if !(min..=max).contains(&z) {
         return Err(HostError::Range(format!("zoom must be from {min} to {max}")));
     }
@@ -2787,7 +2793,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     // Each object and anchor the walk visits is charged, so reading a large group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
-    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
+    let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps, false)));
     h.charge_call(steps)?;
     Ok(f.bounds(h.dom.coords.get(), r))
 }
@@ -2795,10 +2801,11 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
 /// `r` with the anchors and direction handles of the shown paths in `n`, adding the objects and
 /// anchors it visits to `steps`. Hidden objects, the objects in them and guides are left out, as
 /// the visible bounds leave them out, a clip group or clipping layer gives only its clipping
-/// path's, and the source art a Shaper Group or a tracing keeps is left out.
-fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
+/// path's, and the source art a Shaper Group or a tracing keeps is left out. The paths of a
+/// compound path count even when hidden, since the compound path draws them (`drawn`).
+fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64, drawn: bool) -> Rect {
     *steps += 1;
-    if !n.visible || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+    if !(n.visible || drawn) || matches!(n.kind, NodeKind::Path { guide: true, .. }) {
         return r;
     }
     for a in n.path_data().iter().flat_map(|p| p.subpaths.iter()).flat_map(|s| s.anchors.iter()) {
@@ -2807,8 +2814,9 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
     }
     let children = n.editing_children();
     let children = if n.clips() { &children[..children.len().min(1)] } else { children };
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
     for c in children {
-        r = take_in_handles(c, r, steps);
+        r = take_in_handles(c, r, steps, compound);
     }
     r
 }

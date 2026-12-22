@@ -22,6 +22,21 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
+#[test]
+fn plug_in_host_capabilities_are_available_before_opening_a_document() {
+    let mut s = Session::new();
+    let caps = run(&mut s, "plugin.capabilities", json!({}));
+    assert_eq!(caps["apiLevels"], json!({"min": 1, "max": vectorcraft_plugins::permissions::API_LEVEL}));
+    assert_eq!(caps["wasmAbiVersion"], vectorcraft_plugins::ABI_VERSION);
+    assert!(caps["kinds"].as_array().unwrap().contains(&json!("filter")));
+    assert!(caps["events"]["names"].as_array().unwrap().contains(&json!("selection.changed")));
+    let imports = caps["wasmHostImports"]["functions"].as_array().unwrap();
+    assert!(imports.iter().any(|entry| entry["name"] == "vc_progress" && entry["permission"] == "progress"));
+    assert_eq!(run(&mut s, "plugin.capabilities", Value::Null), caps);
+    assert!(s.execute("plugin.capabilities", &json!({"id": "example"})).is_err());
+    assert!(s.execute("plugin.capabilities", &json!([])).is_err());
+}
+
 /// Installs `wasm`, in place of any module installed with its id (`replace: true`).
 fn install(s: &mut Session, wasm: &[u8]) -> Value {
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(wasm), "replace": true}))
@@ -89,8 +104,8 @@ fn object_filter_recolours_the_selection_as_one_undo_step() {
 }
 
 /// `plugin.run` refuses an `ids` list with an entry that is not an object id, with an error naming
-/// the key, the entry and its value, and changes nothing. With `ids` left out or null the filter
-/// runs on the selection, as it does on the list of the selection.
+/// the key, the entry and its value, and changes nothing; so does a null `ids`. With `ids` left out
+/// the filter runs on the selection, as it does on the list of the selection.
 #[test]
 fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
     // A session with the plug-in, a red and a blue rectangle, and the red one selected. The
@@ -115,12 +130,19 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         let st = s.doc().unwrap();
         assert!((st.doc.clone(), st.selection.clone(), st.history.undo.len()) == before, "{bad}: something changed");
     }
+    {
+        let (mut s, ..) = fresh();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("plugin.run", &json!({"id": DESATURATE_ID, "amount": 100, "ids": null}));
+        assert!(matches!(&r, Err(EngineError::BadParams { cmd, .. }) if cmd == "plugin.run"), "{r:?}");
+        assert!(s.doc().unwrap().doc == before, "a null `ids` changes nothing");
+    }
     let gray = |s: &Session, id: NodeId| {
         let [r, g, b] = node(s, id).appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
         (r - g).abs() < 1e-6 && (g - b).abs() < 1e-6
     };
     let mut docs = vec![];
-    for ids in [None, Some(Value::Null), Some(json!([a.0]))] {
+    for ids in [None, Some(json!([a.0]))] {
         let (mut s, ..) = fresh();
         let mut p = json!({"id": DESATURATE_ID, "amount": 100});
         if let Some(ids) = &ids {
@@ -131,7 +153,7 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         assert!(gray(&s, a) && !gray(&s, b), "{ids:?}: only the selected rectangle turns gray");
         docs.push(s.doc().unwrap().doc.clone());
     }
-    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out, null and the selection's list give the same document");
+    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out and the selection's list give the same document");
 }
 
 #[test]
@@ -718,6 +740,41 @@ fn a_painted_effect_on_a_fill_and_refused_results() {
         assert_eq!(kept.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [format!("plugin.{effect}")], "the effect record stays");
         run(&mut s, "effect.remove", json!({"ids": [id.0], "index": 0, "item": item}));
     }
+}
+
+/// A failed object effect must not disappear when projected type is outlined.
+#[test]
+fn outlining_projected_type_refuses_failed_object_plugins() {
+    let (mut s, _) = crate::tests_persp_select::persp_session();
+    let t = NodeId(run(&mut s, "text.create", json!({"x": 430, "y": 400, "text": "HELLO", "size": 48}))["id"].as_u64().unwrap());
+    run(&mut s, "perspective.attach", json!({"ids": [t.0], "plane": "right"}));
+    run(&mut s, "select.set", json!({"ids": [t.0]}));
+    let painted = "test.engine.outlinepaint";
+    let plain = "test.engine.outlineplain";
+    install_wat(&mut s, &tpl::returning(&painting(painted, true), &leaf_square()));
+    install_wat(&mut s, &tpl::returning(&painting(plain, false), "invalid JSON"));
+    for plugin in [painted, plain, "test.engine.outlineabsent"] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(t).unwrap().appearance.effects =
+            vec![vectorcraft_doc::Effect { id: format!("plugin.{plugin}"), params: json!({}), visible: true }];
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let redo = s.doc().unwrap().history.redo.len();
+        let selection = s.doc().unwrap().selection.objects.clone();
+        for command in ["type.createOutlines", "object.expand"] {
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(
+                matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+                "{command}: {plugin}"
+            );
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+            assert_eq!(s.doc().unwrap().history.redo.len(), redo);
+            assert_eq!(s.doc().unwrap().selection.objects, selection);
+        }
+    }
+    run(&mut s, "plugin.remove", json!({"id": painted}));
+    run(&mut s, "plugin.remove", json!({"id": plain}));
 }
 
 /// A fill's Drop Shadow before a painted effect that returns two fills, and a 200% Transform effect
@@ -2239,6 +2296,68 @@ fn a_script_loads_no_plugin_from_outside_its_folder_through_a_name_that_is_not_t
     assert_eq!(r["failed"].as_array().map(Vec::len), Some(2), "{r}");
 }
 
+/// A plug-in file a load has opened is checked by its real path in the scope the load began in,
+/// also on another thread: inside the read root it passes, outside it is refused, and so is a file
+/// the system failed to name. Without roots a file the system failed to name passes.
+#[cfg(any(unix, windows))]
+#[test]
+fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
+    use crate::file_access::{AutomationRoots, ScopeHandle, confine};
+    let base = crate::tests_links::Folder::new("plugin-opened-check");
+    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let (inside, outside) = (std::fs::canonicalize(&inside).unwrap(), std::fs::canonicalize(&outside).unwrap());
+    let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
+    let check = confine(roots.as_ref(), || crate::cmd::plugin::opened_check(ScopeHandle::capture_now()));
+    let (a, b) = (inside.join("a.wasm"), outside.join("b.wasm"));
+    let (a, b, unnamed) = std::thread::spawn(move || (check(Some(&a)), check(Some(&b)), check(None))).join().unwrap();
+    assert_eq!(a, Ok(()));
+    assert!(b.as_ref().is_err_and(|e| e.contains("b.wasm")), "{b:?}");
+    assert!(unnamed.as_ref().is_err_and(|e| e.starts_with("automation path rejected")), "{unnamed:?}");
+    let unconfined = crate::cmd::plugin::opened_check(ScopeHandle::capture_now());
+    assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
+}
+
+/// The system names an open plug-in file by the real path `std::fs::canonicalize` gives its path,
+/// the form the automation roots are kept in, on Linux, Android, Apple platforms and Windows.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+#[test]
+fn an_open_plugin_file_is_named_by_its_real_path() {
+    let base = crate::tests_links::Folder::new("plugin-opened-path");
+    let file = base.0.join("a.wasm");
+    std::fs::write(&file, b"\0asm").unwrap();
+    let open = std::fs::File::open(&file).unwrap();
+    let named = vectorcraft_plugins::registry::opened_path(&open).ok();
+    drop(open);
+    assert_eq!(named, Some(Some(std::fs::canonicalize(&file).unwrap())));
+}
+
+/// Under automation read roots, a plug-in file inside them installs by its path, as the real path
+/// of the open file passes the roots too, and one outside them is refused.
+#[test]
+fn a_plugin_file_installs_under_the_read_root_that_holds_it() {
+    use crate::file_access::{AutomationRoots, confine};
+    let base = crate::tests_links::Folder::new("plugin-install-read-root");
+    let (inside, outside) = (base.0.join("in"), base.0.join("out"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let id = "test.engine.installroots";
+    let module = wat::parse_str(tpl::returning(&tpl::manifest(id, "filter", "{}"), r#"{"objects":[]}"#)).unwrap();
+    std::fs::write(inside.join("a.wasm"), &module).unwrap();
+    std::fs::write(outside.join("b.wasm"), &module).unwrap();
+    let roots = AutomationRoots::new(&[&inside], &[]).unwrap();
+    let mut s = session();
+    let install =
+        |s: &mut Session, file: std::path::PathBuf| confine(roots.as_ref(), || s.execute("plugin.install", &json!({"path": file.to_string_lossy()})));
+    let refused = install(&mut s, outside.join("b.wasm"));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("b.wasm")), "{refused:?}");
+    assert!(vectorcraft_plugins::registry::get(id).is_none(), "nothing installed from outside the root");
+    let installed = install(&mut s, inside.join("a.wasm"));
+    assert!(installed.is_ok(), "{installed:?}");
+    assert!(vectorcraft_plugins::registry::remove(id), "installed from inside the root");
+}
+
 /// Under automation read roots, a plug-in turned off for the next launch is listed with a file
 /// outside them named by its file name, and `plugin.setEnabled` turns it on by that name.
 #[test]
@@ -2955,6 +3074,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
     assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
+    assert!(!crate::waits_for_plugin_loads("plugin.capabilities"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
@@ -3280,20 +3400,20 @@ fn invalid_install_flags_are_refused() {
     let mut s = session();
     let id = "test.engine.heavy.flags";
     let data = vectorcraft_format::base64_encode(&heavy(id, 1));
-    for allow in [json!("true"), json!(1)] {
+    for allow in [json!("true"), json!(1), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": allow})).unwrap_err().to_string();
         assert!(e.contains("`allowHeavy` must be true or false"), "allowHeavy {allow}: {e}");
         assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed with allowHeavy {allow}");
     }
-    // Null, as for every command, is the same as leaving the flag out.
-    let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": null})).unwrap_err().to_string();
+    // Left out, the flag asks for the user's agreement.
+    let e = s.execute("plugin.install", &json!({"dataBase64": data})).unwrap_err().to_string();
     assert!(e.contains("heavy budget"), "{e}");
     run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
-    for replace in [json!("false"), json!(0)] {
+    for replace in [json!("false"), json!(0), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": true, "replace": replace})).unwrap_err().to_string();
         assert!(e.contains("`replace` must be true or false"), "replace {replace}: {e}");
     }
-    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true, "replace": null}));
+    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
     assert!(vectorcraft_plugins::registry::get(id).is_some());
     // A plug-in with the usual budget is refused too.
     let light = "test.engine.light.flags";
@@ -4455,7 +4575,11 @@ fn a_plug_in_installed_while_installing_needs_replace() {
 
     for (replace, why) in [(Value::Null, "is another module than"), (json!(false), "is already installed")] {
         crate::cmd::plugin::BEFORE_INSTALL.set(meanwhile(theirs.clone()));
-        let e = s.execute("plugin.install", &json!({"dataBase64": data, "replace": replace})).unwrap_err().to_string();
+        let mut params = json!({"dataBase64": data});
+        if !replace.is_null() {
+            params["replace"] = replace.clone();
+        }
+        let e = s.execute("plugin.install", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{replace}: {e}");
         assert!(!module.exists(), "{replace}: no module is stored");
         assert_eq!(installed(), Some(sha256_hex(&theirs)), "{replace}: the other plug-in stays installed");
@@ -5267,6 +5391,9 @@ fn install_reading(s: &mut Session, src: &str) -> Value {
 #[test]
 fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     use cmd::plugin::FilterRun;
+    if !in_own_process("an_unselected_filter_reads_the_document_context_it_asks_for") {
+        return;
+    }
     let mut s = session();
     run(&mut s, "artboard.new", json!({"x": 500, "y": 0, "width": 100, "height": 50}));
     let hidden = run(&mut s, "layer.new", json!({"name": "Hidden", "visible": false}))["id"].as_u64().unwrap();
@@ -5283,6 +5410,10 @@ fn an_unselected_filter_reads_the_document_context_it_asks_for() {
     assert_eq!(installed["context"], json!(["settings", "artboards", "layers", "swatches"]));
     let swatches = run(&mut s, "swatch.list", json!({}))["swatches"].clone();
     assert!(s.doc().unwrap().selection.objects.is_empty());
+    let assigned = run(&mut s, "edit.assignProfile", json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB}));
+    let with_profile = FilterRun::prepare(&s, &json!({"id": id})).unwrap().params_json()["_context"]["document"]["settings"]["colorProfiles"].clone();
+    assert_eq!(with_profile, assigned);
+    run(&mut s, "edit.assignProfile", json!({"rgb": null}));
     let given = FilterRun::prepare(&s, &json!({"id": id})).unwrap().params_json()["_context"]["document"].clone();
     let st = s.doc().unwrap();
     let d = &st.doc;
@@ -5409,9 +5540,9 @@ fn the_document_context_is_capped_and_its_rows_cost_instructions() {
 }
 
 /// A filter that writes type, run while typing is in progress: the plug-in is given the typed
-/// text, so an echo keeps it, with Real-time Drawing on and off. An output that is refused leaves
-/// the document and the history as they were; with Real-time Drawing on the typing stays in
-/// progress, and off it is kept as its own step before the plug-in is given its input.
+/// text, so an echo keeps it, also where the typing's edit is not in the document yet. An output
+/// that is refused leaves the document and the history as they were and the typing in progress;
+/// typing not in the document yet is kept as its own step before the plug-in is given its input.
 #[test]
 fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
     use vectorcraft_doc::NodeKind;
@@ -5430,9 +5561,8 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         _ => panic!("type"),
     };
     let labels = |s: &Session| s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect::<Vec<_>>();
-    let typing = |real_time: bool| {
+    let typing = |applied: bool| {
         let mut s = session();
-        s.prefs.real_time_drawing = real_time;
         let v = ViewInfo::default();
         let t = NodeId(run(&mut s, "text.create", json!({"x": 100, "y": 100, "text": "A", "size": 20}))["id"].as_u64().unwrap());
         s.select_tool("type", v).unwrap();
@@ -5441,14 +5571,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
             s.pointer(&PointerEvent::new(k, b.x1 - 1.0, b.center().y), v).unwrap();
         }
         s.tool_text("B", v).unwrap();
-        assert_eq!(plain(&s, t), if real_time { "AB" } else { "A" }, "real time {real_time}");
+        if !applied {
+            super::unapply_typing(&mut s);
+        }
+        assert_eq!(plain(&s, t), if applied { "AB" } else { "A" });
         (s, t)
     };
     let bang = "test.engine.writes.typing.bang";
     let bad = "test.engine.writes.typing.bad";
-    for real_time in [false, true] {
+    for applied in [false, true] {
         // The plug-in adds "!" to the text it is given: "AB" or, given only "A", "A".
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         let style = match &node(&s, t).kind {
             NodeKind::Text(x) => serde_json::to_value(&x.runs[0].style).unwrap(),
             _ => panic!("type"),
@@ -5456,17 +5589,17 @@ fn a_filter_that_writes_type_is_given_the_typing_in_progress() {
         let retyped = |text: &str| json!({"objects": [{"id": t.0, "text": {"runs": [{"text": text, "style": style}]}}]}).to_string();
         put(&mut s, &tpl::when_given_else(&manifest(bang), tpl::Given::Input, r#""AB""#, &retyped("AB!"), &retyped("A!")));
         run(&mut s, "plugin.run", json!({"id": bang, "ids": [t.0]}));
-        assert_eq!(plain(&s, t), "AB!", "real time {real_time}: the plug-in is given the typed text");
+        assert_eq!(plain(&s, t), "AB!", "applied {applied}: the plug-in is given the typed text");
         let steps = labels(&s);
-        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "real time {real_time}");
+        assert_eq!(steps[steps.len() - 2..], ["Typing", "Retype"], "applied {applied}");
 
-        let (mut s, t) = typing(real_time);
+        let (mut s, t) = typing(applied);
         put(&mut s, &tpl::returning(&manifest(bad), &json!({"objects": [{"id": t.0, "transform": [0, 0, 0, 0, 0, 0]}]}).to_string()));
         let undo = labels(&s);
         let e = s.execute("plugin.run", &json!({"id": bad, "ids": [t.0]})).unwrap_err().to_string();
         assert!(e.contains("transform: flattens the object to a line or a point"), "{e}");
-        assert_eq!(plain(&s, t), "AB", "real time {real_time}");
-        if real_time {
+        assert_eq!(plain(&s, t), "AB", "applied {applied}");
+        if applied {
             assert_eq!(labels(&s), undo, "the refused output leaves the history as it was");
             assert!(s.in_interaction(), "and the typing in progress");
         } else {
@@ -7414,8 +7547,8 @@ fn a_plugin_command_out_of_budget_changes_nothing_and_names_itself() {
 }
 
 /// An `ids` that is not a list, or that holds an entry that is not an object id, is an error naming
-/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; left out
-/// or null, `ids` is the selection.
+/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; so is a
+/// null. Left out, `ids` is the selection.
 #[test]
 fn a_malformed_ids_is_refused_not_read_as_the_selection() {
     let mut s = session();
@@ -7431,6 +7564,8 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         (grow.as_str(), json!([-1])),
         ("plugin.run", json!("all")),
         ("plugin.run", json!([1.5])),
+        (grow.as_str(), json!(null)),
+        ("plugin.run", json!(null)),
     ];
     for (cmd, ids) in cases {
         let mut p = json!({"ids": ids});
@@ -7447,14 +7582,12 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         assert_eq!(s.doc().unwrap().doc, before, "{cmd} {ids}");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {ids}");
     }
-    // Left out or null, the command runs on the selection.
-    for p in [json!({}), json!({"ids": null})] {
-        let r = run(&mut s, &grow, p.clone());
-        assert_eq!(r["command"], "grow", "{p}");
-        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{p}");
-        run(&mut s, "edit.undo", json!({}));
-        assert_eq!(s.doc().unwrap().doc, before, "{p}");
-    }
+    // Left out, the command runs on the selection.
+    let r = run(&mut s, &grow, json!({}));
+    assert_eq!(r["command"], "grow");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
@@ -8423,8 +8556,8 @@ fn a_held_run_applies_only_with_the_params_it_was_started_with() {
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
-/// A clipboard import is refused while a run holds the documents: the run's end would put back the
-/// clipboard it started with.
+/// A clipboard import and a copy of Repeater geometry are refused while a run holds the documents:
+/// the run's end would put back the clipboard it started with.
 #[test]
 fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     use cmd::plugin::FilterRun;
@@ -8433,7 +8566,9 @@ fn a_clipboard_import_is_refused_while_a_run_holds_the_documents() {
     install_select_all_then_remove(&mut s, id);
     rect(&mut s, 10.0, "#ff0000");
     FilterRun::begin_calls(&mut s, "plugin.run", &json!({"id": id})).unwrap();
-    assert!(matches!(s.execute("clipboard.importText", &json!({"text": "Hello"})), Err(EngineError::PluginBusy)));
+    for (command, params) in [("clipboard.importText", json!({"text": "Hello"})), ("object.repeater.geometry.copy", json!({}))] {
+        assert!(matches!(s.execute(command, &params), Err(EngineError::PluginBusy)), "{command}");
+    }
     s.end_plugin_calls();
     run(&mut s, "clipboard.importText", json!({"text": "Hello"}));
     run(&mut s, "plugin.remove", json!({"id": id}));
@@ -8495,4 +8630,209 @@ fn a_failing_panel_answer_puts_back_the_session_state_its_commands_changed() {
     run(&mut s, "plugin.panelEvent", click);
     assert_eq!(fidelity(&s), Some(80.0));
     vectorcraft_plugins::registry::remove(id);
+}
+
+/// A layer with eligible paths in a group and a sublayer, alongside ineligible art; another
+/// layer holds the selection. Scope tests need to distinguish all three sets.
+struct ScopedInputScene {
+    other: NodeId,
+    on_layer: Vec<u64>,
+    selected: u64,
+}
+
+fn scoped_input_scene(s: &mut Session) -> ScopedInputScene {
+    let layer = s.doc().unwrap().current_layer().unwrap();
+    let shown = rect(s, 0.0, "#ff0000");
+    let hidden = rect(s, 15.0, "#ff0000");
+    let locked = rect(s, 30.0, "#ff0000");
+    let guide = rect(s, 40.0, "#ff0000");
+    run(s, "layer.setProps", json!({"ids": [hidden.0], "visible": false}));
+    run(s, "layer.setProps", json!({"ids": [locked.0], "locked": true}));
+    s.edit("Make guide", |doc, _| {
+        if let Some(NodeKind::Path { guide, .. }) = doc.node_mut(guide).map(|node| &mut node.kind) {
+            *guide = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (a, b) = (rect(s, 45.0, "#00ff00"), rect(s, 60.0, "#00ff00"));
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(s, "object.group", json!({}));
+    let sub = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": sub}));
+    let in_sub = rect(s, 75.0, "#0000ff");
+    let hidden_sub = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": hidden_sub}));
+    rect(s, 90.0, "#0000ff");
+    run(s, "layer.setProps", json!({"ids": [hidden_sub], "visible": false}));
+    let template = run(s, "layer.newSublayer", json!({"parent": layer.0}))["id"].as_u64().unwrap();
+    run(s, "layer.setCurrent", json!({"id": template}));
+    rect(s, 95.0, "#0000ff");
+    run(s, "layer.setProps", json!({"ids": [template], "template": true, "locked": false}));
+    let other = NodeId(run(s, "layer.new", json!({"name": "Other Scope Layer", "top": true}))["id"].as_u64().unwrap());
+    run(s, "layer.setCurrent", json!({"id": other.0}));
+    let selected = rect(s, 105.0, "#000000");
+    run(s, "layer.setCurrent", json!({"id": layer.0}));
+    run(s, "select.set", json!({"ids": [selected.0]}));
+    ScopedInputScene { other, on_layer: vec![shown.0, a.0, b.0, in_sub.0], selected: selected.0 }
+}
+
+/// The same test source can run against the previous host: it advertises that host's API while
+/// declaring the new scope, which an earlier host ignores. No new production API is needed by
+/// the negative fixture.
+fn install_scoped_echo(s: &mut Session, id: &str, scope: &str) {
+    let manifest = json!({
+        "id": id, "name": "Scoped Input Test", "kind": "filter", "api": vectorcraft_plugins::permissions::API_LEVEL,
+        "permissions": ["doc.read", "doc.write"], "inputScope": scope,
+        "commands": [{"id": "filter", "label": "Filter"}],
+    });
+    let wasm = wat::parse_str(tpl::module(&manifest.to_string(), tpl::ECHO, "", 1)).unwrap();
+    run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}));
+}
+
+#[test]
+fn a_filter_reads_the_active_layer_without_selecting_its_objects() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.active-layer";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    assert_eq!(read.inputs().iter().map(|id| id.0).collect::<Vec<_>>(), scene.on_layer, "the other layer's selection does not set the input");
+    run(&mut s, "select.none", json!({}));
+    let before = s.doc().unwrap();
+    let (document, undo) = (before.doc.clone(), before.history.undo.len());
+    let result = run(&mut s, "plugin.run", json!({"id": id}));
+    assert_eq!(result["ids"], json!(scene.on_layer), "empty selection still reads the active layer's eligible objects");
+    let after = s.doc().unwrap();
+    assert!(after.doc == document, "an identity filter does not change the document");
+    assert_eq!(after.history.undo.len(), undo, "an unchanged output adds no undo step");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn a_filter_reads_eligible_objects_from_all_layers_without_a_selection() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.whole-document";
+    install_scoped_echo(&mut s, id, "document");
+    run(&mut s, "select.none", json!({}));
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let mut wanted = scene.on_layer;
+    wanted.push(scene.selected);
+    assert_eq!(read.inputs().iter().map(|id| id.0).collect::<Vec<_>>(), wanted, "both layers are read in paint order, without protected art");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn document_filter_excludes_new_art_on_locked_artboards() {
+    let mut s = session();
+    let id = "test.engine.scope.locked-artboard-new-art";
+    install_scoped_echo(&mut s, id, "document");
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    let scoped = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let explicit = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [art.0]})).unwrap();
+    assert!(scoped.inputs().is_empty());
+    assert_eq!(explicit.inputs(), &[art]);
+    assert!(explicit.current(&s));
+    run(&mut s, "select.none", json!({}));
+    assert!(!explicit.current(&s));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn recorded_filter_selection_uses_current_ids() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.recorded-selection";
+    install_scoped_echo(&mut s, id, "document");
+    assert!(s.execute("plugin.run", &json!({"id": id, "useSelection": true})).is_err());
+    let journal = json!({"id": id, "params": {}, "useSelection": true, "_resolvedSelectionIds": [scene.selected]});
+    let selected = json!({"ids": [scene.on_layer[0]]});
+    run(&mut s, "select.set", selected.clone());
+    assert_eq!(s.replay("plugin.run", &journal).unwrap()["ids"], json!([scene.selected]));
+    let mut action = journal;
+    crate::command_sets::strip_replay_only("plugin.run", &mut action);
+    run(&mut s, "select.set", selected);
+    assert_eq!(s.replay("plugin.run", &json!({"id": id, "ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    let command = cmd::plugin::command_id(id, "filter");
+    assert_eq!(s.replay(&command, &json!({"ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    assert_eq!(s.replay(&command, &json!({})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
+
+    let start = s.journal.len();
+    let broad = run(&mut s, "plugin.run", json!({"id": id}));
+    let (_, recorded) = s.journal_for_action(start).into_iter().find(|(command, _)| command == "plugin.run").unwrap();
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(s.replay("plugin.run", &recorded).unwrap()["ids"], broad["ids"]);
+
+    let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});
+    crate::command_sets::strip_replay_only("plugin.run", &mut flat);
+    assert_eq!(flat["_resolvedSelectionIds"], json!([scene.selected]));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn explicit_ids_restrict_a_filter_that_declares_a_broader_input_scope() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.explicit-ids";
+    install_scoped_echo(&mut s, id, "document");
+    let one = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [scene.selected]})).unwrap();
+    assert_eq!(one.inputs(), &[NodeId(scene.selected)]);
+    let empty = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": []})).unwrap();
+    assert!(empty.inputs().is_empty(), "an explicit empty list never expands to a scope");
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn an_active_layer_scope_run_is_stale_after_the_current_layer_changes_without_an_edit() {
+    let mut s = session();
+    let scene = scoped_input_scene(&mut s);
+    let id = "test.engine.scope.layer-freshness";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    run(&mut s, "select.set", json!({"ids": scene.on_layer}));
+    let read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let document_id = "test.engine.scope.document-freshness";
+    install_scoped_echo(&mut s, document_id, "document");
+    let document_read = cmd::plugin::FilterRun::prepare(&s, &json!({"id": document_id})).unwrap();
+    let revision = s.doc().unwrap().revision;
+    let prepared_layer = s.doc().unwrap().active_layer;
+    assert_ne!(prepared_layer, Some(scene.other));
+    assert!(read.current(&s));
+    s.doc_mut().unwrap().active_layer = Some(scene.other);
+    assert_eq!(s.doc().unwrap().revision, revision, "only the active layer changed");
+    assert!(!read.current(&s), "a background run must not be applied on another current layer");
+    assert!(!document_read.current(&s), "a document-scoped result must keep its insertion parent");
+    s.doc_mut().unwrap().active_layer = prepared_layer;
+    assert!(read.current(&s));
+    assert!(document_read.current(&s));
+    run(&mut s, "plugin.remove", json!({"id": document_id}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
+fn isolated_compound_only_refuses_a_scope_that_reaches_it() {
+    let mut s = session();
+    let layer = s.doc().unwrap().current_layer().unwrap();
+    let a = rect(&mut s, 12.0, "#ff0000");
+    let b = rect(&mut s, 30.0, "#ff0000");
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let compound = run(&mut s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+    let other = run(&mut s, "layer.new", json!({"name": "Other", "top": true}))["id"].as_u64().unwrap();
+    let id = "test.engine.scope.isolated-compound";
+    install_scoped_echo(&mut s, id, "activeLayer");
+    let state = s.doc_mut().unwrap();
+    state.isolation = Some(NodeId(compound));
+    state.active_layer = Some(NodeId(other));
+    let unrelated = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    assert!(unrelated.inputs().is_empty());
+    s.doc_mut().unwrap().active_layer = Some(layer);
+    let result = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id}));
+    assert!(result.is_err(), "the active layer includes the isolated compound");
+    let member = s.doc().unwrap().doc.node(NodeId(compound)).unwrap().children().unwrap()[0].id;
+    s.doc_mut().unwrap().isolation = Some(member);
+    let result = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id}));
+    assert!(result.is_err(), "an isolated compound member is also unsupported");
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }

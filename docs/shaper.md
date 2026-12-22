@@ -19,8 +19,12 @@ Smart Guides and Snap to Point do not snap to the original shapes. The reference
 
 Object › Shaper › Release restores the original paths. Expand keeps the visible result as ordinary paths. Each scribble and source edit records one undo step. Sources in a composition must share a parent layer/group; Shaper limits a composition to 64 source paths and 4,096 segments.
 
+In ordinary isolation mode, without explicit ids or a selection of two or more objects, a scribble takes only art in the isolated object, and a Shaper click picks only a Shaper Group there. A multi-object selection is used as-is, even outside isolation. A scribble over art in an isolated layer or plain group leaves that layer or group isolated. In Construction mode, clicks select originals. A scribble in Construction mode, or with an original source isolated, replaces the enclosing Shaper Group and leaves source isolation. Scribbling an isolated compound member is refused; isolate the whole compound first.
+
 While an opacity mask or a pattern is edited, its editing layer stays isolated and the arrow widget does not show. A double-click with Shaper on a Shaper Group in the mask or pattern art selects the original shape under the pointer without isolating the group's original shapes, the Selection tool moves that selected shape, and a scribble, Release and Expand leave the editing layer isolated.
 
-Finer gesture heuristics remain to be implemented.
+To add a new path to an existing composition, select the Shaper Group and the overlapping path in the same parent layer or group, then scribble across them with Shaper. The new composition includes the original sources and the added path. An added path that encloses a previously erased face can change the face’s source set, so the old erase may no longer apply. If its fill returns, erase that face again after adding the path. The commands that create a new group inside a Shaper Group or turn it into a clipping group are refused and leave its artwork intact (#10896). Release or Expand the Shaper Group first if you need ordinary groups or clipping masks.
+
+Finer gesture heuristics remain to be implemented. The current recognition and composition rules above define the supported gestures.
 
 Behavior reference: [public Shaper documentation](https://helpx.adobe.com/illustrator/using/building-new-shapes-using-shape.html). Rotation steps and independent fill/stroke cases follow the contributor’s supplied requirements. No reference images or product assets are included.

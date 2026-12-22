@@ -68,12 +68,31 @@ pub(crate) struct FindFontDialog {
     families: Option<Vec<String>>,
     /// The replacement search; it lives and drops with the dialog.
     search: String,
+    /// The search and matching row indexes for the current replacement list snapshot.
+    shown_query: Option<String>,
+    shown_rows: Vec<usize>,
     /// The active document's fonts (`text.fonts`), pushed by [`pump`].
     used: Arc<Vec<Value>>,
     /// Whether Find in Folder… shows, pushed by [`pump`].
     offer_folder: bool,
     /// The press [`pump`] runs next; one at a time, taken when run.
     pending: Option<Action>,
+}
+
+impl FindFontDialog {
+    fn replace_rows(&mut self, rows: Vec<Row>) {
+        self.rows = rows;
+        self.shown_query = None;
+    }
+
+    fn refresh_shown_rows(&mut self) {
+        if self.shown_query.as_deref() != Some(self.search.as_str()) {
+            let query = self.search.to_lowercase();
+            self.shown_rows.clear();
+            self.shown_rows.extend(self.rows.iter().enumerate().filter(|(_, r)| row_matches(&r.family, &r.style, &query)).map(|(i, _)| i));
+            self.shown_query = Some(self.search.clone());
+        }
+    }
 }
 
 /// The document's fonts and whether Find in Folder… is offered for them.
@@ -280,7 +299,7 @@ fn set_source(app: &VectorcraftApp, d: &mut FindFontDialog, source: &str, used: 
     d.replace_from = source.into();
     d.search.clear();
     d.families = replacement_families(app, source, used);
-    d.rows = replacement_rows(app, source, used);
+    d.replace_rows(replacement_rows(app, source, used));
     // The chosen font stays only when the new list has that family and style; otherwise the family
     // and the style both come from a row the list shows, so Change replaces with what is listed.
     if d.rows.iter().any(|r| r.family.eq_ignore_ascii_case(&d.family) && r.style.eq_ignore_ascii_case(&d.style) && listed(r)) {
@@ -393,12 +412,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         d.used = used.clone();
         d.offer_folder = offer_folder;
         let action = d.pending.take();
-        Some((d.clone(), action, fresh))
+        // Only a fresh reading or a button action needs a copy outside the host lock.
+        let work = (fresh || action.is_some()).then(|| (d.clone(), action));
+        Some((d.find_in.clone(), work))
     });
-    let Some((mut d, action, fresh)) = taken else { return };
-    if fresh || action.is_some() {
-        d.families = replacement_families(app, &d.replace_from, &used);
-    }
+    let Some((find_in, work)) = taken else { return };
+    let Some((mut d, action)) = work else {
+        app.ui.find_font_in = find_in;
+        return;
+    };
+    d.families = replacement_families(app, &d.replace_from, &used);
     let mut folder = false;
     match action {
         Some(Action::Source(i)) => set_source(app, &mut d, SOURCES.get(i).copied().unwrap_or("system"), &used),
@@ -413,7 +436,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
                     // The rows are a snapshot: the document's fonts and the recent fonts have moved on.
                     Ok(_) if button != Action::Find => {
                         let (now, _) = document_fonts(app, false);
-                        d.rows = replacement_rows(app, &d.replace_from, &now);
+                        d.replace_rows(replacement_rows(app, &d.replace_from, &now));
                         d.families = replacement_families(app, &d.replace_from, &now);
                     }
                     Ok(_) => {}
@@ -487,9 +510,9 @@ impl StackDialog for FindFontDialog {
         let has = self.selected < count;
         // An empty list (Recent before any font was applied) leaves nothing to change to.
         let replace = has && can_replace(self, self.families.as_deref());
-        let query = self.search.to_lowercase();
+        self.refresh_shown_rows();
         // Rows of Replace With Font the search keeps, by index into `rows`.
-        let shown: Vec<usize> = self.rows.iter().enumerate().filter(|(_, r)| row_matches(&r.family, &r.style, &query)).map(|(i, _)| i).collect();
+        let shown = &self.shown_rows;
         let chosen = shown.iter().position(|&i| {
             self.rows.get(i).is_some_and(|r| r.family.eq_ignore_ascii_case(&self.family) && r.style.eq_ignore_ascii_case(&self.style))
         });
@@ -524,12 +547,12 @@ impl StackDialog for FindFontDialog {
         };
         let row_text = |at: usize| shown.get(at).and_then(|&i| rows.get(i)).map_or_else(String::new, |r| row_label(&r.family, &r.style));
         let out = Dialog::new(tl!("Find Font").to_string()).buttons(buttons).close_on_enter(true).show(ui, |ui, _| {
-            Stack::new().show(ui, |ui, _| {
+            Stack::new().fill_width().show(ui, |ui, _| {
                 crate::panels::section(heading.clone()).show(ui, |ui, _| {
                     let docs = Lines { len: count, text: &doc_text };
                     List::<usize>::new(tl!("Fonts in Document").to_string())
                         .select(SelectMode::Single)
-                        .sizing(Sizing::Content)
+                        .sizing(Sizing::FillWidth)
                         .max_rows(8)
                         .selection(Bind::bound(&mut doc_selection))
                         .show_items(ui, &docs, &mut |key, _| used.get(*key).map_or_else(|| ListRow::new(String::new()), document_row));
@@ -548,7 +571,7 @@ impl StackDialog for FindFontDialog {
                     let lines = Lines { len: shown.len(), text: &row_text };
                     let list = List::<usize>::new(tl!("Replace With Font").to_string())
                         .select(SelectMode::Single)
-                        .sizing(Sizing::Content)
+                        .sizing(Sizing::FillWidth)
                         .max_rows(10)
                         .selection(Bind::bound(&mut row_selection))
                         .show_items(ui, &lines, &mut |key, _| ListRow::new(row_text(*key)));
@@ -1030,7 +1053,7 @@ mod tests {
 
     #[test]
     fn find_in_folder_puts_the_missing_fonts_dialog_in_find_fonts_place() {
-        let dir = std::fs::canonicalize(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
+        let dir = vectorcraft_engine::cmd::findfiles::real_path(vectorcraft_testkit::temp_dir("find-font-folder")).unwrap();
         let mut app = new_app();
         app.session.search_rules = Some(vectorcraft_engine::cmd::findfiles::Rules { user_content: vec![dir.clone()], ..Default::default() });
         app.session.search_threads = Some(1);
@@ -1095,6 +1118,29 @@ mod tests {
             panel.frame();
             assert!(panel.app().dialogs().unwrap().with(|host| host.is_open::<FindFontDialog>()), "Enter in the {name} list keeps the dialog open");
             assert_ne!(state(&panel), before, "Enter applies the {name} entry");
+        }
+    }
+
+    /// Fonts in Document and Replace With Font run from one side of the dialog to the other, however short their rows.
+    #[test]
+    fn both_font_lists_fill_the_dialog_s_width() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut panel = Panel::new(two_font_document(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app());
+        panel.frame();
+        edit(&panel.app(), |d| d.pending = Some(Action::Source(0)));
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let dialog = panel.rect_role("Find Font", Role::DIALOG);
+        for name in ["Fonts in Document", "Replace With Font"] {
+            let list = panel.rect_role(name, Role::LIST);
+            let (left, right) = (list.left() - dialog.left(), dialog.right() - list.right());
+            assert!((left - right).abs() < 1.0, "{name} at {list:?} is inset {left} on the left and {right} on the right of {dialog:?}");
         }
     }
 
@@ -1226,6 +1272,24 @@ mod tests {
         assert!(row_matches("Source Sans 3", "Semibold", "sans 3 sem"));
         assert!(!row_matches("Arial", "Bold", "times"));
         assert!(!row_matches("Arial", "Bold", "bold italic"));
+    }
+
+    #[test]
+    fn filtered_rows_follow_the_query_and_replaced_row_snapshot() {
+        let mut dialog = FindFontDialog::default();
+        let row = |family: &str| Row { family: family.into(), style: "Regular".into() };
+        dialog.replace_rows(vec![row("Arial"), row("Source Sans 3")]);
+        dialog.search = "ARIAL".into();
+        dialog.refresh_shown_rows();
+        assert_eq!(dialog.shown_rows, [0]);
+        dialog.refresh_shown_rows();
+        assert_eq!(dialog.shown_rows, [0]);
+        dialog.replace_rows(vec![row("Source Sans 3"), row("Arial")]);
+        dialog.refresh_shown_rows();
+        assert_eq!(dialog.shown_rows, [1]);
+        dialog.search = "sans".into();
+        dialog.refresh_shown_rows();
+        assert_eq!(dialog.shown_rows, [0]);
     }
 
     /// Replace With Font's rows: Document lists the family and style pairs the document uses, once

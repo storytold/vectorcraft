@@ -3,7 +3,7 @@
 
 use craft_geom::{PathData, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind, Selection};
+use vectorcraft_doc::{Node, NodeId, NodeKind, Selection};
 use vectorcraft_tools::addons::trim::plan::{self, Limits, Stretches};
 
 use crate::Session;
@@ -71,6 +71,24 @@ fn set_flags(s: &mut Session, id: NodeId, locked: bool, visible: bool) {
         Ok(())
     })
     .unwrap();
+}
+
+/// A rectangle from one side of the canvas to the other is wider than the farthest coordinate: its
+/// corner and its size have their own limits.
+#[test]
+fn a_rectangle_takes_a_size_that_spans_the_canvas() {
+    for (canvas, reach) in [("standard", vectorcraft_doc::MAX_COORD), ("infinite", 0.8 * vectorcraft_doc::MAX_COORD_INFINITE)] {
+        let mut s = session();
+        s.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+        across_and_uprights(&mut s);
+        let r = s.execute(TRIM, &json!({"rect": [-reach, 99.0, 2.0 * reach, 2.0]})).unwrap();
+        assert!(r["removed"].as_u64().unwrap() >= 3, "{canvas}: {r}");
+        // A corner or a size past what the canvas holds is still an error.
+        let far = 1.1 * vectorcraft_doc::MAX_COORD_INFINITE;
+        for rect in [json!([far, 99, 10, 2]), json!([0, 99, 2.0 * far, 2]), json!([0, 99, 10, -2.0 * far])] {
+            assert!(s.execute(TRIM, &json!({"rect": rect})).is_err(), "{canvas}: {rect}");
+        }
+    }
 }
 
 #[test]
@@ -235,9 +253,9 @@ fn a_clipping_path_is_not_trimmed_and_does_not_count_as_crossing() {
     let mut s = session();
     let (h, v1, _) = across_and_uprights(&mut s);
     s.edit("clip", |d, _| {
-        if let NodeKind::Path { clipping, .. } = &mut d.node_mut(v1).unwrap().kind {
-            *clipping = true;
-        }
+        d.node_mut(v1).unwrap().set_clipping_path(true);
+        let id = d.alloc_id();
+        d.wrap(&[v1], |children| Node::new(id, NodeKind::Group { children, clip: true }))?;
         Ok(())
     })
     .unwrap();

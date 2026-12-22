@@ -20,6 +20,7 @@ use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
+use crate::panels::transform::on_canvas;
 
 /// Where Move keeps its Copy and Transform Objects boxes between runs.
 const MOVE_KEY: SaveKey = SaveKey::new("vectorcraft.move");
@@ -146,6 +147,11 @@ impl Open {
 
 /// Opens the dialog of `kind`; `tool` is the tool click's params (its `origin`), or `{}` from a menu.
 pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
+    open_with_origin(app, kind, |_| tool.get("origin").cloned());
+}
+
+/// Opens a transform dialog whose origin is measured after restoring any preview it replaces.
+pub(crate) fn open_with_origin(app: &mut VectorcraftApp, kind: Kind, origin: impl FnOnce(&mut VectorcraftApp) -> Option<Value>) {
     let Some(ctx) = app.ui_ctx.clone() else {
         app.status("no window".to_string());
         return;
@@ -171,6 +177,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
         old.cancel_preview(app);
         old.id
     });
+    let origin = origin(app);
     let ok_ctx = ctx.clone();
     let token = Arc::new(());
     let cancel_token = Arc::clone(&token);
@@ -185,7 +192,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Kind, tool: &Value) {
     {
         dialogs.with(|h| h.cancel_by_id(&ctx, old));
     }
-    app.object_dialogs.transform = Some(Open { id, document, kind, origin: tool.get("origin").cloned(), preview: LivePreview::default(), token });
+    app.object_dialogs.transform = Some(Open { id, document, kind, origin, preview: LivePreview::default(), token });
 }
 
 /// Rolls the preview back and drops the record of the opening `token` names: Cancel, Esc and the close box.
@@ -435,7 +442,7 @@ fn command(app: &VectorcraftApp, kind: Kind, f: &DialogFields, origin: Option<&V
     add_object_options(app, f, &mut params);
     // Move has no reference point.
     let params = if kind == Kind::Move { params } else { origin_params(origin, params) };
-    (kind.command(), params)
+    (kind.command(), on_canvas(app, params))
 }
 
 #[cfg(test)]
@@ -685,16 +692,45 @@ mod tests {
         assert_eq!((rig.size(), rig.undo_steps()), ((60.0, 20.0), steps));
     }
 
-    /// Rotate reopened after Undo ended its preview and a newer Rotate edit began: the newer edit stays through the
-    /// reopened dialog's first preview, a passive frame, OK and Cancel.
+    /// Shear on a key its blend draws a quarter turn round, 20 wide and 60 high about (130, 110): the preview and OK
+    /// slant it along the horizontal as it is drawn.
+    #[test]
+    fn shear_goes_by_a_turned_blend_key_as_it_is_drawn() {
+        let mut rig = Rig::new();
+        let key = rig.app.session.active().unwrap().selection.objects[0];
+        let first = rig.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap()["id"].clone();
+        rig.app.run("object.arrange.sendToBack", json!({"ids": [first]})).unwrap();
+        let blend = rig.app.run("object.blend.make", json!({"ids": [first, key.0], "steps": 1, "orientation": "path"})).unwrap()["id"].clone();
+        rig.app.run("object.blend.spine.addAnchor", json!({"id": blend, "x": 80, "y": 70})).unwrap();
+        rig.app.run("object.blend.spine.moveAnchor", json!({"id": blend, "anchor": 1, "x": 130, "y": 30})).unwrap();
+        rig.app.run("select.set", json!({"ids": [key.0]})).unwrap();
+        let drawn = |rig: &Rig| {
+            let b = vectorcraft_doc::hit::drawn_object(&rig.app.session.doc().unwrap().doc, key).unwrap().geometric_bounds().unwrap();
+            (b.width().round(), b.height().round(), b.center().x.round(), b.center().y.round())
+        };
+        assert_eq!(drawn(&rig), (20.0, 60.0, 130.0, 110.0));
+        let steps = rig.undo_steps();
+        rig.open("object.shear");
+        rig.set("angle", json!(45));
+        assert_eq!(drawn(&rig), (80.0, 60.0, 130.0, 110.0), "the preview");
+        rig.confirm();
+        assert_eq!(drawn(&rig), (80.0, 60.0, 130.0, 110.0), "OK");
+        assert_eq!(rig.undo_steps(), steps + 1);
+    }
+
+    /// Rotate reopened after Undo ended its preview (taking back the move before it, not the preview) and a newer
+    /// Rotate edit began: the newer edit stays through the reopened dialog's first preview, a passive frame, OK and
+    /// Cancel.
     #[test]
     fn rotate_reopened_after_undo_keeps_a_newer_edit() {
         let mut rig = Rig::new();
+        rig.app.run("object.move", json!({"dx": 10, "dy": 0})).unwrap();
         rig.open("object.rotate");
         rig.set("angle", json!(90));
         assert_eq!(rig.size(), (20.0, 60.0));
         rig.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(rig.size(), (60.0, 20.0));
+        assert_eq!(rig.app.session.doc().unwrap().history.redo.last().map(|h| h.label.as_str()), Some("Move"), "Undo took back the move");
         let steps = rig.undo_steps();
         rig.app.session.begin_interaction("Rotate").unwrap();
         rig.app.session.preview("object.rotate", &json!({"angle": 45})).unwrap();

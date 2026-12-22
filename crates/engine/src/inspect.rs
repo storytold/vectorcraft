@@ -3,7 +3,9 @@
 use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::BlendMode;
-use vectorcraft_doc::{ArrowAlign, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, WidthProfile};
+use vectorcraft_doc::{
+    ArrowAlign, CharStyle, Document, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject, WidthProfile,
+};
 
 use crate::Session;
 
@@ -106,16 +108,22 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
             // Area type and type on a path: does the text fit (the red overflow "+")? Area type
             // also reports its fit (`block` for Dynamic Text's Block) and Shrink Text's factor (1
             // unshrunk), and type on a path its factor (1 when off); both report Dynamic Text.
-            if !matches!(t.kind, vectorcraft_doc::TextKind::Point) {
+            let is_point = matches!(t.kind, vectorcraft_doc::TextKind::Point);
+            if !is_point || !t.ruby.is_empty() {
                 let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-                v["overflow"] = json!(lay.overflow);
-                if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
-                    v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
-                    v["fitScale"] = json!(lay.fit_scale);
-                    v["dynamicText"] = json!(t.dynamic_text);
-                } else {
-                    v["dynamicText"] = json!(t.dynamic_text);
-                    v["fitScale"] = json!(lay.fit_scale);
+                if lay.ruby_omitted {
+                    v["rubyOmitted"] = json!(true);
+                }
+                if !is_point {
+                    v["overflow"] = json!(lay.overflow);
+                    if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. }) {
+                        v["fit"] = json!(crate::cmd::typecmd::fit_id(t));
+                        v["fitScale"] = json!(lay.fit_scale);
+                        v["dynamicText"] = json!(t.dynamic_text);
+                    } else {
+                        v["dynamicText"] = json!(t.dynamic_text);
+                        v["fitScale"] = json!(lay.fit_scale);
+                    }
                 }
             }
         }
@@ -298,6 +306,7 @@ fn document_base(s: &Session) -> Value {
         "revision": st.revision,
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),
+        "canvas": d.canvas.key(),
         "artboards": d.artboards.iter().map(artboard_summary).collect::<Vec<_>>(),
         "currentLayer": st.active_layer.map(|l| l.0),
         // The rows highlighted in the Layers panel (`layer.setCurrent`, `layer.highlight`).
@@ -317,6 +326,8 @@ fn document_base(s: &Session) -> Value {
         "keyAnchor": st.selection.key_anchor.map(|(id, (si, ai))| json!({"id": id.0, "anchor": [si, ai]})),
         "history": st.history.undo.iter().map(|h| h.label.clone()).collect::<Vec<_>>(),
         "redo": st.history.redo.iter().rev().map(|h| h.label.clone()).collect::<Vec<_>>(),
+        "historyNames": st.history.undo.iter().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
+        "redoNames": st.history.redo.iter().rev().map(crate::HistoryEntry::described).collect::<Vec<_>>(),
         "objects": d.node_count(),
         "tool": s.tool_id(),
         "paint": {"fill": s.paint.fill.label(), "stroke": s.paint.stroke.label(), "strokeWidth": s.paint.stroke_width, "fillActive": s.fill_active, "appearanceItem": s.appearance_item()},
@@ -486,16 +497,30 @@ fn name_of<T: PartialEq>(table: &[(T, &'static str)], v: T) -> &'static str {
 /// else the topmost stroke of its own (groups and layers too). None without a stroke.
 pub fn node_stroke(n: &Node) -> Option<StrokeLayer> {
     match &n.kind {
-        NodeKind::Text(t) => {
-            let mut st = t.runs.first().map_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer(), |r| r.style.stroke_layer());
-            // Character strokes are drawn in text space: report the document-space weight.
-            if let Some(k) = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite()) {
-                scale_layer(&mut st, k);
-            }
-            Some(st)
-        }
+        NodeKind::Text(t) => Some(text_strokes(t).next().unwrap_or_else(|| vectorcraft_doc::CharStyle::default().stroke_layer())),
         _ => n.appearance.stroke().cloned(),
     }
+}
+
+/// Returns every text run's character stroke with weight and dash lengths in document space.
+pub(crate) fn text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.runs.iter().map(|run| &run.style))
+}
+
+/// The character strokes the whole-text paint proxy compares, with weights in document space.
+pub(crate) fn proxy_text_strokes(t: &TextObject) -> impl Iterator<Item = StrokeLayer> + '_ {
+    scaled_text_strokes(t, t.proxy_styles())
+}
+
+fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
+    let scale = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite());
+    styles.map(move |style| {
+        let mut st = style.stroke_layer();
+        if let Some(k) = scale {
+            scale_layer(&mut st, k);
+        }
+        st
+    })
 }
 
 /// Scale a stroke's weight and dash lengths by `s`.
@@ -508,7 +533,8 @@ pub(crate) fn scale_layer(st: &mut StrokeLayer, s: f64) {
 
 /// A stroke's options in `stroke.set` terms: cap, join, miterLimit, align, dash (null when
 /// solid), dashOffset, alignDashes, startArrow/endArrow (null for none), arrowAlign and profile,
-/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform)
+/// plus widthPoints: the profile's `[t, left, right]` points (width factors; null when uniform),
+/// profileStart: where the width profile starts on closed subpaths (`0..1`, `0` when uniform),
 /// and gradientMode: how a gradient lies on it (`paint.editGradient` strokeMode).
 pub fn stroke_options(st: &StrokeLayer) -> Value {
     json!({
@@ -524,6 +550,7 @@ pub fn stroke_options(st: &StrokeLayer) -> Value {
         "arrowAlign": if st.arrow_align == ArrowAlign::Tip { "tip" } else { "extend" },
         "profile": WidthProfile::id_of(st.profile.as_ref()),
         "widthPoints": st.profile.as_ref().map(|p| &p.points),
+        "profileStart": st.profile_start_norm(),
         "gradientMode": st.gradient_mode.name(),
     })
 }

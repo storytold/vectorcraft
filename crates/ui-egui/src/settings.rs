@@ -1,7 +1,7 @@
 //! The preferences file: `config.toml` in the settings folder, held by craft-settings' store.
 //! The UI state is the one saved section; the engine preferences ride in `UiState::engine_prefs`.
 
-use craft::settings::{SectionError, Settings};
+use craft::settings::{MergeRule, SectionError, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,6 +19,14 @@ impl Settings for AppSettings {
     const APP_ID: &'static str = "vectorcraft";
     const FOLDER_NAME: &'static str = "VectorCraft";
     const SCHEMA_VERSION: u32 = 1;
+
+    /// The last Export As is one choice: two windows' exports never save the format of one with the artboards of the other.
+    fn merge_rule(path: &[&str]) -> MergeRule {
+        match path {
+            ["ui", "export_as_last"] => MergeRule::Whole,
+            _ => MergeRule::ByKey,
+        }
+    }
 }
 
 /// Reads an old `ui.json` (VectorCraft's or DrawCraft's): older layouts converted, what this version
@@ -56,6 +64,11 @@ pub fn from_app(app: &VectorcraftApp) -> AppSettings {
     ui.palette_query.clear();
     ui.status.clear();
     ui.open_panel = None;
+    // Open Recent keeps entries past its limit only while a lookup that may remove an entry runs
+    // (`io::note_recent`); the saved list keeps the newest.
+    ui.recent_files.truncate(crate::io::MAX_RECENT_FILES);
+    let files = &ui.recent_files;
+    ui.recent_keys.retain(|p, _| files.contains(p));
     // TOML has no null: the engine preferences are always a table.
     let prefs = app.session.prefs.to_json();
     ui.engine_prefs = if prefs.is_null() { Value::Object(Default::default()) } else { prefs };

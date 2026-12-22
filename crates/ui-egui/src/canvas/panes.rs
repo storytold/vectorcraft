@@ -17,6 +17,7 @@ use craft::ui::runtime::env::Env;
 use craft_geom::{Affine, Point};
 use egui::Ui;
 use serde_json::json;
+use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
 use super::BodyKind;
 use super::raster::{
@@ -72,7 +73,9 @@ impl ThumbSource<PaneKey> for PaneSource {
             (f.doc.clone(), f.opts.clone(), f.display.clone(), f.cms.clone(), f.cache.clone(), f.size, f.view);
         ThumbRender::Later(Box::new(move |_| {
             let mut renderer = vectorcraft_render::Renderer::new();
-            let img = render_pane(&mut renderer, (&doc, w, h, view, &opts), display.as_deref(), cms, cache.over());
+            let img = with_trim_inner_lobes(cache.trim_inner_stroke_lobes, || {
+                render_pane(&mut renderer, (&doc, w, h, view, &opts), display.as_deref(), cms, cache.over())
+            });
             Ok(LoadedPicture::Image(super::raster::color_image_owned(img)))
         }))
     }
@@ -513,7 +516,7 @@ fn fit_window(app: &mut VectorcraftApp, ui: &Ui, w: Win, cell: egui::Rect) {
     // The fit is made for the display the pane is on.
     app.settle_window_ppi(w, false);
     let ctx = ui.ctx();
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(w)), ctx.pixels_per_point() / ctx.zoom_factor());
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(w)), ctx.pixels_per_point() / ctx.zoom_factor(), doc.canvas);
     let scaling = (app.ui_scaling(), ctx.pixels_per_point());
     if let Some(v) = crate::doc_windows::view_mut(app, w) {
         fit_pane(v, &doc, area, scaling, &scheme);

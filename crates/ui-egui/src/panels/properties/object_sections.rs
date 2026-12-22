@@ -33,7 +33,7 @@ pub(super) fn image_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Grid::new(&HALVES).show(ui, |ui, _| {
             // PLAN: assumed `crate::place::LinkAction::{shown(linked) -> &'static [LinkAction], label(self), run(self, app, id, &name)}` (files-w14, fl.A18)
             for action in actions {
-                if Button::new(action.label()).sizing(Sizing::FillWidth).show(ui).clicked() {
+                if Button::new(action.label()).enabled(action.enabled(app, id)).sizing(Sizing::FillWidth).show(ui).clicked() {
                     action.run(app, id, &name);
                 }
             }
@@ -156,7 +156,14 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
                 .show(ui);
             crate::edits::apply_edits(app, &out.edit, crate::edits::EditPath::Scope, |app, v: &Option<f64>, _| {
                 if let Some(a) = *v
-                    && oop.rotate != Some(a)
+                    && app.session.active().is_some_and(|st| {
+                        oop.ids.iter().any(|id| {
+                            st.doc
+                                .node(vectorcraft_doc::NodeId(*id))
+                                .and_then(|n| n.extras().objects_on_path.as_deref())
+                                .is_some_and(|rec| rec.rotate != a)
+                        })
+                    })
                 {
                     set(app, json!({ "rotate": a }));
                 }
