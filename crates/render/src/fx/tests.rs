@@ -321,6 +321,24 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
     assert_eq!(filter_region(Rect::new(0.0, 0.0, 100.0, 100.0), (1600, 1000), f64::NAN).map(|r| r.4), Some(1.0));
 }
 
+/// The raster a shadow or glow is filtered in is at most `MAX_CONTEXT_SIDE` pixels a side, the
+/// largest drawing context the renderer makes, even when it holds few pixels: a long thin shadow
+/// across the widest view the renderer draws spreads past the view's edges.
+#[test]
+fn a_long_thin_blur_is_filtered_within_the_largest_context_side() {
+    use crate::options::MAX_CONTEXT_SIDE;
+
+    let side = MAX_CONTEXT_SIDE as u16;
+    let reach = Rect::new(-100.0, 1.0, 70_000.0, 3.0);
+    for budget in [PIXEL_BUDGET, DRAG_PIXEL_BUDGET] {
+        let (x0, _, w, h, k) = filter_region_within(reach, (side, 4), 2.0, budget).unwrap();
+        assert!(u32::from(w) <= MAX_CONTEXT_SIDE && u32::from(h) <= MAX_CONTEXT_SIDE, "{w} × {h} at {k} within {budget} pixels");
+        // It still covers the view and the blur's spread on both sides, at that scale, to within
+        // the last raster pixel's rounding.
+        assert!(k < 1.0 && x0 < 0.0 && (f64::from(w) + 1.0) / k >= f64::from(side) + 2.0 * 5.0, "{w} at {k}");
+    }
+}
+
 /// A Rasterize image composed into a raster one band at a time ([`super::raster::image_bands`])
 /// gives the pixels that composing the whole image gives, in a straight view and in a turned one;
 /// each band reads at most the budget's pixels of the image, and the bands cover every row that
@@ -826,6 +844,81 @@ fn cached_effect_geometry_draws_the_same_pixels() {
     let edited = r.render(&e, 400, 400, view, &opts);
     assert!(edited.pixels != cold.pixels, "the edit shows");
     assert!(edited.pixels == Renderer::new().render(&e, 400, 400, view, &opts).pixels, "and matches a fresh render");
+}
+
+/// A moved path's exact per-fill geometry is measured once for the changed bounds,
+/// then used to draw that same immutable node. No translated result is reused.
+#[test]
+fn measured_fill_geometry_is_reused_when_drawing_the_same_moved_path() {
+    let mut doc = doc_with(Rect::new(15.0, 20.0, 65.0, 50.0), Color::rgb(0.2, 0.4, 0.9), vec![]);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects = vec![
+        Effect { id: "path.offsetPath".into(), params: json!({"offset": 3, "joins": "miter", "miterLimit": 4}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"copies": 30, "scaleH": 99.5, "scaleV": 99.5, "moveV": 1}), visible: true },
+    ];
+    let opts = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let cold = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    let before = super::bounds::geometry_evaluations();
+    let warm = renderer.render(&doc, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), before, "unchanged geometry is already kept");
+    assert!(warm.pixels == cold.pixels);
+    let mut moved = doc.clone();
+    moved.node_mut(id).unwrap().transform(Affine::translate((12.25, 8.5)), false);
+    let before = super::bounds::geometry_evaluations();
+    let area = renderer.changed(&doc, &moved, &opts);
+    assert_ne!(area, crate::Changed::Nothing);
+    assert_eq!(super::bounds::geometry_evaluations() - before, 1, "the new fill geometry is measured");
+    let moved_node = &moved.layers[0].children().unwrap()[0];
+    assert!(renderer.measured_fx_geom.contains_key(&(Arc::as_ptr(moved_node) as usize)), "the measured node owns the retained geometry");
+    assert!(renderer.measured_bytes() > 0);
+    let measured = super::bounds::geometry_evaluations();
+    let rendered = renderer.render(&moved, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), measured, "drawing the measured node must not evaluate it again");
+    assert!(rendered.pixels != cold.pixels);
+    let mut reference = Renderer::new();
+    reference.threads = 1;
+    reference.measured_budget = 0;
+    assert!(rendered.pixels == reference.render(&moved, 160, 160, Affine::IDENTITY, &opts).pixels);
+    assert_eq!(area, crate::changed(&doc, &moved), "the cached measure preserves the original changed area");
+    assert_eq!(renderer.measured_bytes(), 0, "the frame releases temporary geometry");
+
+    // Changing a parameter must measure the new geometry, rather than reuse the old result.
+    let mut edited = moved.clone();
+    edited.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects[0].params = json!({"offset": 7, "joins": "miter"});
+    let before = super::bounds::geometry_evaluations();
+    renderer.changed(&moved, &edited, &opts);
+    assert_eq!(super::bounds::geometry_evaluations() - before, 1);
+    let measured = super::bounds::geometry_evaluations();
+    let changed = renderer.render(&edited, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations(), measured);
+    assert!(changed.pixels != rendered.pixels);
+    assert!(changed.pixels == Renderer::new().render(&edited, 160, 160, Affine::IDENTITY, &opts).pixels);
+
+    // No budget: bounds are still measured exactly, and drawing evaluates its own geometry.
+    renderer.measured_budget = 0;
+    let mut without_budget = edited.clone();
+    without_budget.node_mut(id).unwrap().transform(Affine::translate((4.0, 2.0)), false);
+    renderer.changed(&edited, &without_budget, &opts);
+    assert_eq!(renderer.measured_bytes(), 0);
+    let measured = super::bounds::geometry_evaluations();
+    let drawn = renderer.render(&without_budget, 160, 160, Affine::IDENTITY, &opts);
+    assert_eq!(super::bounds::geometry_evaluations() - measured, 1);
+    assert!(drawn.pixels == Renderer::new().render(&without_budget, 160, 160, Affine::IDENTITY, &opts).pixels);
+
+    // Measurement-only and culled geometry must not remain cached for the next frame.
+    renderer.measured_budget = crate::lru::MEASURED_BUDGET;
+    let mut offscreen = without_budget.clone();
+    offscreen.node_mut(id).unwrap().transform(Affine::translate((500.0, 500.0)), false);
+    renderer.changed(&without_budget, &offscreen, &opts);
+    assert!(renderer.measured_bytes() > 0);
+    let hidden = renderer.render(&offscreen, 160, 160, Affine::IDENTITY, &opts);
+    assert!(hidden.pixels == Renderer::new().render(&offscreen, 160, 160, Affine::IDENTITY, &opts).pixels);
+    assert_eq!(renderer.measured_bytes(), 0);
+    assert!(renderer.measured_fx_geom.is_empty());
+    let offscreen_node = &offscreen.layers[0].children().unwrap()[0];
+    assert!(!renderer.fx_geom.contains_key(&(Arc::as_ptr(offscreen_node) as usize)), "culled geometry stays out of the drawing cache");
 }
 
 /// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
@@ -2500,7 +2593,8 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
         let before = crate::rasterize_band_fallbacks();
@@ -2543,7 +2637,8 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let child = Content { cache: None, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::GaussianBlur { radius: 2.0, linear: false }];
@@ -2594,7 +2689,8 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
         let child = Content { reach: blur_rect, object: blur_rect, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -2625,7 +2721,8 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let shadow =
@@ -2670,7 +2767,8 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let mut art = Node::group(NodeId(15), vec![Arc::new(background), Arc::new(middle)]);
         art.isolate = true;
         let art = Arc::new(art);
-        let content = Content { node: &art, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &art, owner: None, cache: Some(0), reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let before = crate::rasterize_band_fallbacks();
         let from_frame = RASTERIZED_FROM_FRAME.get();
@@ -2705,7 +2803,8 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
         let mut r = Renderer::new();
@@ -2740,7 +2839,8 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let outer = [RasterFx::Rasterize(effect)];
         let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
         let mut r = Renderer::new();
@@ -2801,7 +2901,8 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let chain = [RasterFx::Rasterize(effect)];
         for reject in [false, true] {
             let mut r = Renderer::new();
@@ -2873,6 +2974,96 @@ fn a_rasterize_image_drawn_in_bands_composes_into_the_effect_raster() {
     assert_eq!(BAND_DESTINATION.get(), raster.data().as_ptr() as usize, "the bands write directly into the retained effect raster");
 }
 
+/// Coverage keeps the live cutoff and uses the surviving geometry's alpha on either image grid.
+#[test]
+fn bitmap_coverage_keeps_live_pixels_on_whole_banded_and_fallback_grids() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), 0.4);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let mut r = Renderer::new();
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: true, ..Default::default() };
+    let live_opts = RenderOptions { coverage_opacity: false, ..opts.clone() };
+    r.render_region_with(&d, region, 1.0, &live_opts);
+    let rasterized = RASTERIZED.get();
+    let whole = r.render_region_with(&d, region, 1.0, &opts);
+    assert_eq!(RASTERIZED.get() - rasterized, 1, "the whole image draws once for coverage");
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let rasterized = RASTERIZED.get();
+    Renderer::new().render_region_with(&d, region, 1.0, &live_opts);
+    let live_draws = RASTERIZED.get() - rasterized;
+    let (rasterized, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let banded = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert!(live_draws > 1, "the image needs more than one band");
+    assert_eq!(RASTERIZED.get() - rasterized, live_draws, "each band draws once for coverage");
+    assert_eq!(RASTERIZED_FROM_FRAME.get(), from_frame, "the bands stay on the image grid");
+    assert_eq!(whole.pixels, banded.pixels);
+    assert_eq!(whole.pixel(3, 5), [0, 0, 0, 255]);
+    assert_eq!(whole.pixel(9, 5), [0; 4]);
+
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let from_frame = RASTERIZED_FROM_FRAME.get();
+    let fallback = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { rasterize_bands: false, ..opts.clone() });
+    let fallback_draws = RASTERIZED_FROM_FRAME.get() - from_frame;
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(fallback_draws, 2, "the fallback draws both sources at output resolution");
+    assert_eq!(fallback.pixel(3, 5), [0, 0, 0, 255]);
+    let edge = fallback.pixel(3, 1);
+    assert!(edge[3] > 0 && edge[3] < 255, "the fallback carries partial edge coverage, got {edge:?}");
+}
+
+/// A Bitmap whose cells are smaller than an output pixel and that falls back to the output grid
+/// keeps coverage only where the live Bitmap keeps pixels: an opaque white fill that the live
+/// Bitmap clears stays clear, though it is fully covered at full opacity.
+#[test]
+fn bitmap_coverage_on_the_fallback_grid_keeps_only_live_pixels() {
+    use super::raster::RASTERIZE_BUDGET;
+
+    let mut d = Document::new(12.0, 12.0);
+    let mut path = |rect, color, opacity| {
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        Arc::new(n)
+    };
+    let keep = path(Rect::new(1.0, 1.25, 5.0, 11.0), Color::BLACK, 0.6);
+    let clear = path(Rect::new(7.0, 1.25, 11.0, 11.0), Color::WHITE, 1.0);
+    let mut group = Node::group(d.alloc_id(), vec![keep, clear]);
+    group.appearance.effects.push(Effect {
+        id: "rasterize".into(),
+        params: json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let region = Rect::new(0.0, 0.0, 12.0, 12.0);
+    let opts = RenderOptions { coverage_opacity: true, rasterize_bands: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let live = Renderer::new().render_region_with(&d, region, 1.0, &RenderOptions { coverage_opacity: false, ..opts.clone() });
+    let coverage = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(live.pixel(9, 5)[3], 0, "the live Bitmap clears the white fill");
+    assert_eq!(coverage.pixel(9, 5), [0; 4], "coverage keeps only the pixels the live Bitmap keeps");
+    assert!(live.pixel(3, 5)[3] > 0 && coverage.pixel(3, 5)[3] > 0, "the black fill stays");
+}
+
 /// A large Rasterize inside a band uses the band's resolution, so only the outer Rasterize draws on its own grid.
 #[test]
 fn a_rasterize_image_drawn_in_bands_uses_the_band_resolution_for_a_large_child_image() {
@@ -2921,7 +3112,8 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let cached_child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(effect)];
         let budget = RASTERIZE_BUDGET.replace(72.0);
@@ -3082,6 +3274,8 @@ fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_
         output: Affine::IDENTITY,
         plates: None,
         unseparated: None,
+        bitmap_source: None,
+        mask_source: None,
         unseparated_art: None,
         neutral_editor_marks: false,
         editor_reference: 255,
@@ -3149,7 +3343,8 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
     with_small_banded_rasterize(|f, effect| {
         let node = Node::group(f.doc.layers[0].id, vec![]);
         let rect = f.visible;
-        let content = Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None };
+        let content =
+            Content { node: &node, owner: None, cache: None, reach: rect, object: rect, outline: None, bounds: None, kept: None, split: None };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
         r.set_stack_budget(10);
@@ -6732,6 +6927,52 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
     assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
     assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
+
+/// A frame that retries its paired ink passes counts an undecodable image as often as a frame
+/// drawn once: the failures of the discarded passes are not kept.
+#[test]
+fn ink_retry_counts_undecodable_images_once() {
+    use crate::ink::Ink;
+    use vectorcraft_doc::{ColorMode, ImageBlob, ImageObject, NodeKind};
+
+    let mut d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::cmyk(0.1, 0.6, 0.9, 0.3), vec![("sketch.tornEdges", json!({}))]);
+    d.color_mode = ColorMode::Cmyk;
+    d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
+    let image = Node::new(
+        d.alloc_id(),
+        NodeKind::Image(Box::new(ImageObject {
+            key: "cut".into(),
+            width: 20,
+            height: 20,
+            xf: Affine::translate((285.0, 160.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        })),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, image).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
+    let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
+    let mut r = Renderer::new();
+    r.render(&d, 640, 400, view, &opts);
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, ..), _)| *ink == Ink::K).unwrap().1;
+    let (crop, copy, rel) = e.shown.take().unwrap();
+    e.image = copy;
+    e.k = 1.0;
+    e.rel = rel;
+    e.view = Some(crop);
+    e.pan = None;
+    let view = Affine::translate((0.5, 0.5)) * view;
+    let (retries, failed) = (crate::renderer::ink_retries(), crate::paint::decode_failures());
+    r.render(&d, 640, 400, view, &opts);
+    let (retried, counted) = (crate::renderer::ink_retries() - retries, crate::paint::decode_failures() - failed);
+    let failed = crate::paint::decode_failures();
+    Renderer::new().render(&d, 640, 400, view, &opts);
+    let fresh = crate::paint::decode_failures() - failed;
+    assert_eq!(retried, 1, "asymmetric trimming retries the planes");
+    assert!(fresh > 0, "the image is counted as undecodable");
+    assert_eq!(counted, fresh, "the retried frame counts the image as often as a frame drawn once");
 }
 
 #[test]

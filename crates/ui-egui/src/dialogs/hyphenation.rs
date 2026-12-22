@@ -462,7 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn hyphenation_confirms_the_caret_paragraph_after_buffered_typing() {
+    fn hyphenation_confirms_the_caret_paragraph_after_typing() {
         let (mut app, id) = app();
         app.run("prefs.set", json!({"key": "realTimeDrawing", "value": false})).unwrap();
         let view = Default::default();
@@ -470,7 +470,7 @@ mod tests {
         app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 7, "caret": 7}));
         app.session.tool_text("\nThree", view).unwrap();
         let text = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind;
-        assert!(matches!(text, NodeKind::Text(t) if t.plain_text() == "One\nTwo"));
+        assert!(matches!(text, NodeKind::Text(t) if t.plain_text() == "One\nTwo\nThree"));
 
         app.run("ui.hyphenation", json!({})).unwrap();
         driver::set(&mut app, "hyphenate", json!(true));

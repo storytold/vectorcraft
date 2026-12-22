@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use vectorcraft_render::Rendered;
 
+use super::previewbounds::{steady_live_inputs, with_steady_reads};
 use crate::tests_clip::{hit, id_of, render, select, session};
 use crate::*;
 
@@ -30,6 +31,17 @@ fn intertwined(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     select(s, &[a, b]);
     let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
     (g, a, b)
+}
+
+/// The overlays after the pointer moves to (x, y). Hold [`steady_live_inputs`] meanwhile: the tool
+/// drops a highlight once a font, a plug-in or a placed file it was found with changes.
+fn hovered(s: &mut Session, x: f64, y: f64) -> Vec<vectorcraft_tools::Overlay> {
+    let view = ViewInfo::default();
+    let to = vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Move, x, y);
+    with_steady_reads(|| {
+        s.pointer(&to, view).unwrap();
+        s.overlays(view)
+    })
 }
 
 fn red(r: &Rendered, x: u32, y: u32) -> bool {
@@ -213,7 +225,7 @@ fn rings_and_bar(s: &mut Session) -> (NodeId, NodeId, NodeId, NodeId) {
 fn order_at(d: &Document, g: NodeId, x: f64, y: f64) -> Vec<NodeId> {
     use vectorcraft_tools::intertwine::{drawn_order, face_at, faces};
     let children = d.node(g).unwrap().children().unwrap();
-    let face = face_at(&faces(children), craft_geom::Point::new(x, y)).unwrap();
+    let face = face_at(&faces(d, children), craft_geom::Point::new(x, y)).unwrap();
     drawn_order(children, &face).into_iter().map(|i| children[i].id).collect()
 }
 
@@ -298,15 +310,14 @@ fn a_move_that_changes_nothing_records_nothing_and_orders_survive_undo_and_save(
 fn hovering_where_three_overlap_highlights_the_nearest_object() {
     use kurbo::Shape;
     let mut s = session();
-    let view = ViewInfo::default();
     // Squares from x = 0, 20 and 40, 60 wide: all three overlap from x = 40 to 60.
     let ids: Vec<NodeId> =
         [0, 20, 40].iter().map(|x| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 60, "height": 60})).unwrap())).collect();
     select(&mut s, &ids);
     s.execute("object.intertwine.make", &json!({})).unwrap();
+    let _steady = steady_live_inputs();
     let highlighted = |s: &mut Session, x: f64| {
-        s.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Move, x, 30.0), view).unwrap();
-        let o = s.overlays(view);
+        let o = hovered(s, x, 30.0);
         let [vectorcraft_tools::Overlay::Path { path, .. }] = o.as_slice() else { panic!("one highlight: {o:?}") };
         let r = path.bounding_box();
         (r.x0, r.x1)
@@ -710,8 +721,8 @@ fn make_chooses_the_intertwine_tool_and_a_click_on_an_overlap_arranges_it() {
     intertwined(&mut s);
     assert_eq!(s.tool_id(), "intertwine");
     // Hovering the overlap highlights it.
-    s.pointer(&vectorcraft_tools::PointerEvent::new(vectorcraft_tools::PointerKind::Move, 50.0, 30.0), view).unwrap();
-    assert_eq!(s.overlays(view).len(), 1);
+    let _steady = steady_live_inputs();
+    assert_eq!(hovered(&mut s, 50.0, 30.0).len(), 1);
     press(&mut s, &[(50.0, 30.0)], false);
     let r = render(&s);
     assert!(red(&r, 50, 30) && blue(&r, 50, 70));
@@ -747,6 +758,84 @@ fn edit_chooses_the_tool_for_the_group_of_a_selected_member() {
     assert_eq!(v["id"], g.0);
     assert_eq!(s.tool_id(), "intertwine");
     assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [g]);
+}
+
+/// Red type on the right perspective plane under a blue rectangle that covers it where the plane
+/// draws it: the overlap areas are its letters there, not the letters of its flat layout.
+#[test]
+fn type_on_a_perspective_plane_is_arranged_where_it_is_drawn() {
+    use vectorcraft_tools::{Overlay, intertwine as it};
+
+    let (mut s, other) = crate::tests_persp_select::persp_session();
+    select(&mut s, &[other]);
+    s.execute("edit.clear", &json!({})).unwrap();
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let text = id_of(&s.execute("text.create", &json!({"x": 430, "y": 400, "text": "HHH", "size": 60})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [text.0], "color": "#ff0000"})).unwrap();
+    let flat = s.doc().unwrap().doc.node(text).unwrap().geometric_bounds().unwrap();
+    s.execute("perspective.attach", &json!({"ids": [text.0], "plane": "right"})).unwrap();
+    s.execute("perspective.transform", &json!({"ids": [text.0], "matrix": [1, 0, 0, 1, 400, 0]})).unwrap();
+    let n = s.doc().unwrap().doc.node(text).unwrap().clone();
+    let drawn = vectorcraft_render::effects::reshape(None, &n, None).unwrap().geometric_bounds().unwrap();
+    assert!(drawn.x0 > flat.x1, "the plane draws the type beyond its flat place: {drawn:?} {flat:?}");
+    let cover = flat.union(drawn).inflate(10.0, 10.0);
+    let params = json!({"x": cover.x0, "y": cover.y0, "width": cover.width(), "height": cover.height()});
+    let rect = id_of(&s.execute("shape.rectangle", &params).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [rect.0], "color": "#0000ff"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [rect.0], "none": true})).unwrap();
+    select(&mut s, &[text, rect]);
+    let g = id_of(&s.execute("object.intertwine.make", &json!({})).unwrap());
+
+    let faces = {
+        let d = &s.doc().unwrap().doc;
+        it::faces(d, d.node(g).unwrap().children().unwrap())
+    };
+    assert!(!faces.is_empty());
+    for f in &faces {
+        let b = f.path.bounds().unwrap();
+        assert!(drawn.inflate(0.1, 0.1).contains_rect(b), "{b:?} is in {drawn:?}");
+    }
+    let at = faces[0].inside;
+    let _steady = steady_live_inputs();
+    assert!(hovered(&mut s, at.x, at.y).iter().any(|o| matches!(o, Overlay::Path { .. })), "hovering a drawn letter highlights it");
+    let shown = |s: &Session| {
+        // 8 device pixels a point, with the clicked point in the middle.
+        let to = Affine::translate((50.0, 50.0)) * Affine::scale(8.0) * Affine::translate((-at.x, -at.y));
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 100, 100, to, &Default::default())
+    };
+    assert!(blue(&shown(&s), 50, 50), "the rectangle is in front");
+    assert_eq!(arrange(&mut s, json!({"at": [at.x, at.y]}))["count"], 1);
+    assert!(red(&shown(&s), 50, 50), "the letter is drawn over the rectangle");
+    let undo = undo_len(&s);
+    let error = s.execute("object.intertwine.arrange", &json!({"at": [flat.center().x, flat.center().y]})).unwrap_err().to_string();
+    assert!(error.contains("no overlap there"), "{error}");
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// Installing a plug-in changes what its effect draws without a change to the document: the tool
+/// finds the overlap areas again, as the command does.
+#[test]
+fn installing_a_live_effect_plug_in_finds_the_overlaps_again() {
+    const ID: &str = "test.engine.intertwine.moves";
+    let mut s = session();
+    let square = |s: &mut Session, x: f64| id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap());
+    let (moved, left, right) = (square(&mut s, 0.0), square(&mut s, 10.0), square(&mut s, 60.0));
+    let effect = vectorcraft_doc::Effect { id: vectorcraft_plugins::effect::effect_id(ID), params: json!({}), visible: true };
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(moved).unwrap().appearance.effects.push(effect);
+    select(&mut s, &[moved, left, right]);
+    s.execute("object.intertwine.make", &json!({})).unwrap();
+
+    let _steady = steady_live_inputs();
+    assert!(!hovered(&mut s, 15.0, 10.0).is_empty(), "without the plug-in the square overlaps where its path is");
+    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 0.0, 70.0, 20.0));
+    let manifest = json!({"id": ID, "name": "Moves", "version": "1", "kind": "effect", "params": {}});
+    let wat = vectorcraft_plugins::wat::returning(&manifest.to_string(), &json!({"objects": [{"path": path}]}).to_string());
+    vectorcraft_plugins::registry::install_bytes(&wat::parse_str(wat).unwrap()).unwrap();
+    assert!(s.overlays(ViewInfo::default()).is_empty(), "the old highlight goes before the pointer moves");
+    assert!(hovered(&mut s, 15.0, 10.0).is_empty());
+    assert!(!hovered(&mut s, 65.0, 10.0).is_empty(), "and the overlap is where the plug-in draws the square");
+    assert_eq!(arrange(&mut s, json!({"at": [65, 10]}))["top"], json!([moved.0]));
+    vectorcraft_plugins::registry::remove(ID);
 }
 
 #[test]

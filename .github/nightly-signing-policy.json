@@ -46,6 +46,11 @@
             "name": "gate / gate (ubuntu-24.04)",
             "app_id": 15368,
             "applicability": "required"
+          },
+          {
+            "name": "font-tests / gate (ubuntu-24.04)",
+            "app_id": 15368,
+            "applicability": "required"
           }
         ]
       }

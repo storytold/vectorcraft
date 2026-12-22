@@ -281,14 +281,10 @@ fn copy_paint(s: &mut Session, p: &Value, to_stroke: bool) -> Result<Value> {
     // The defaults for new art change the same way, as Swap Fill and Stroke changes them.
     let from = if to_stroke { s.paint.fill.clone() } else { s.paint.stroke.clone() };
     if !(skip_none && from.is_none()) {
-        if to_stroke {
-            if s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
-                s.paint.stroke_width = 1.0;
-            }
-            s.paint.stroke = from;
-        } else {
-            s.paint.fill = from;
+        if to_stroke && s.paint.stroke.is_none() && !from.is_none() && s.paint.stroke_width == 0.0 {
+            s.paint.stroke_width = 1.0;
         }
+        s.paint.choose(!to_stroke, from);
     }
     Ok(json!({"objects": objects}))
 }

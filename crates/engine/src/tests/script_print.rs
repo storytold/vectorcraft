@@ -296,6 +296,18 @@ fn job_pages(job: &PreparedPrint) -> usize {
     vectorcraft_pdf::info(&job.pdf, None).unwrap().pages.len()
 }
 
+#[test]
+fn a_script_cannot_queue_a_job_that_would_lose_saved_driver_options() {
+    let base = folder("script-driver-options");
+    let mut s = session(&base);
+    s.execute("print.presets.save", &json!({"name": "Labels", "settings": {"printerOptions": {"InputSlot": "Tray2"}}})).unwrap();
+    s.script_printers = Some(printers());
+    let err = failure(&mut s, &base, "var o = new PrintOptions(); o.printPreset = 'Labels'; app.activeDocument.print(o);");
+    assert!(err.contains("cannot apply saved printer driver options"), "{err}");
+    assert!(!s.script_prints_waiting());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// `app.printerList` gives a `Printer` for each printer the frontend listed, at most 256 of them,
 /// without names that are empty, too long, hold a control character or repeat; the list is the
 /// run's own, needs an open document, and its objects go stale after the run.

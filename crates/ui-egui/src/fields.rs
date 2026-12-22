@@ -1,5 +1,7 @@
 //! Helpers for the number, blend and kerning fields the panels build from framework components.
 
+mod pastes;
+
 use craft::behavior::NumberCodec;
 use craft::ui::contract::{Bind, Entry};
 use craft::ui::patterns::blend_keys::{BlendKeyEntry, BlendShortcut, blend_entries as framework_blend_entries};

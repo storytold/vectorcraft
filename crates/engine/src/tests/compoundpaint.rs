@@ -126,6 +126,25 @@ fn compound_with_unused_paint(make: &str) -> (Session, NodeId, [NodeId; 2], Node
 
 const COMPOUNDS: [&str; 2] = ["object.compoundPath.make", "object.compoundShape.make"];
 
+#[test]
+fn pathfinder_effect_on_selected_compound_members_edits_the_compound_without_regrouping() {
+    for make in COMPOUNDS {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 10.0));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, make, json!({}));
+        let compound = s.doc().unwrap().selection.objects[0];
+        let before = s.doc().unwrap().doc.node(compound).unwrap().clone();
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        let result = run(&mut s, "effect.apply", json!({"effect": "pathfinder.add"}));
+        assert_eq!(result["ids"], json!([compound.0]), "{make}");
+        let after = s.doc().unwrap().doc.node(compound).unwrap();
+        assert_eq!(after.children(), before.children(), "{make} must preserve its original members and their hierarchy");
+        assert_eq!(after.appearance.effects.last().unwrap().id, "pathfinder.add", "{make}");
+    }
+}
+
 /// #11855: the proxies and the Stroke panel show the compound's paints for a selected member, for both
 /// and for the compound itself, and they are not mixed, though the members' unused paints differ.
 #[test]

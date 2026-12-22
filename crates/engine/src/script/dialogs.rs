@@ -21,6 +21,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
@@ -102,6 +103,9 @@ pub struct ScriptDialog {
     /// none) when the picker opens, which the app converts the pick through. `(None, None)` for the
     /// other dialogs.
     pub profiles: (Option<String>, Option<String>),
+    /// The script's working document when it opened the picker, including swatch edits not
+    /// visible in the application between script slices.
+    pub picker_document: Option<Arc<crate::doc::Document>>,
 }
 
 /// The answer to a [`ScriptDialog`].
@@ -417,13 +421,18 @@ impl Dialogs {
         Ok(())
     }
 
-    /// `show()` opens `dialog`. A run with nobody to ask takes its next answer, which must be a
-    /// `window` answer.
-    pub(crate) fn window_open(&self, mut dialog: ScriptUiDialog) -> Result<(), HostError> {
+    /// `show()` opens `dialog`, keeping its `onDraw` errors in its record, also when no answer
+    /// is left for it, and passing each to `report`. A run with nobody to ask takes its next
+    /// answer, which must be a `window` answer.
+    pub(crate) fn window_open(&self, mut dialog: ScriptUiDialog, report: &dyn Fn(&str)) -> Result<(), HostError> {
         self.cannot_wait()?;
         self.shows.set(self.shows.get().saturating_add(1));
         dialog.shown = self.shows.get();
-        let mut showing = Showing { dialog, steps: None, events: 0 };
+        let errors = dialog.draw_errors();
+        let mut showing = Showing { dialog, steps: None, events: 0, draw_errors: Vec::new() };
+        for e in showing.add_draw_errors(errors) {
+            report(&e);
+        }
         if !self.framed {
             let next = self.answers.borrow_mut().pop_front();
             match next {
@@ -484,6 +493,12 @@ impl Dialogs {
         if let Some(slot) = records.get_mut(i) {
             *slot = r;
         }
+    }
+
+    /// Keeps the `onDraw` errors in `errors` that the dialog that is showing has not had yet. →
+    /// the ones it kept.
+    pub(crate) fn window_draw_errors(&self, errors: Vec<String>) -> Vec<String> {
+        self.window.borrow_mut().as_mut().map_or_else(Vec::new, |s| s.add_draw_errors(errors))
     }
 
     /// The dialog that is showing waits, as `dialog` now is. A run with nobody to ask takes the
@@ -711,7 +726,18 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
     }
     wait_or_answer(
         host,
-        ScriptDialog { kind, message, title, error_icon, no_as_default, preset, color: None, cmyk_document: false, profiles: (None, None) },
+        ScriptDialog {
+            kind,
+            message,
+            title,
+            error_icon,
+            no_as_default,
+            preset,
+            color: None,
+            cmyk_document: false,
+            profiles: (None, None),
+            picker_document: None,
+        },
     )
 }
 
@@ -720,11 +746,10 @@ fn open(host: &Host, kind: DialogKind, args: &[Data]) -> Result<Data, HostError>
 pub(super) fn show_color_picker(host: &Host, color: Color) -> Result<Data, HostError> {
     // During a slice the session holds the run's working copy, whose active document may be one
     // the script made; between slices the app sees the documents as they were before the run.
-    let (cmyk_document, profiles) = host
-        .session
-        .borrow()
-        .active()
-        .map_or((false, (None, None)), |s| (s.doc.color_mode == crate::doc::ColorMode::Cmyk, crate::cmd::colormgmt::doc_profiles(&s.doc)));
+    let picker_document = host.session.borrow().active().map(|st| Arc::clone(&st.doc));
+    let (cmyk_document, profiles) = picker_document
+        .as_ref()
+        .map_or((false, (None, None)), |doc| (doc.color_mode == crate::doc::ColorMode::Cmyk, crate::cmd::colormgmt::doc_profiles(doc)));
     let dialog = ScriptDialog {
         kind: DialogKind::ColorPicker,
         message: String::new(),
@@ -735,6 +760,7 @@ pub(super) fn show_color_picker(host: &Host, color: Color) -> Result<Data, HostE
         color: Some(color),
         cmyk_document,
         profiles,
+        picker_document,
     };
     wait_or_answer(host, dialog)
 }

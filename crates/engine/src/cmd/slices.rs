@@ -257,9 +257,10 @@ fn object_slice_ids(d: &Document) -> Vec<NodeId> {
     ids
 }
 
-/// A rectangle a slice can have: a size, and coordinates on the canvas.
+/// A rectangle a slice can have: a size, and coordinates on the canvas ([`crate::coord_limit`]).
 pub(crate) fn slice_rect_ok(r: Rect) -> bool {
-    valid_rect(r) && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= crate::MAX_COORD)
+    let limit = crate::coord_limit();
+    valid_rect(r) && [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.abs() <= limit)
 }
 
 /// A new user slice over `rect` with `options`.

@@ -6,13 +6,16 @@ use craft_svg::tree::usvg;
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
     let mut n = n.clone();
+    n.resolve_blend_matches();
     n.id = vectorcraft_doc::NodeId(0);
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
         m.art = Arc::new(without_ids(&m.art));
     }
-    for c in n.children_mut().into_iter().flatten() {
-        *c = Arc::new(without_ids(c));
-    }
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(without_ids(c));
+        }
+    });
     n
 }
 
@@ -301,6 +304,30 @@ pub(super) fn rule(r: usvg::FillRule) -> FillRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_ids_normalizes_stored_blend_matches() {
+        use vectorcraft_doc::{Appearance, BlendSpec, NodeId, NodeKind};
+
+        let art = |offset: u64| {
+            let children = [0_u64, 1]
+                .into_iter()
+                .map(|i| {
+                    let x = i as f64 * 20.0;
+                    let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+                    let member = Arc::new(Node::path(NodeId(offset + 2 * i), path, Appearance::default_art()));
+                    Arc::new(Node::group(NodeId(offset + 2 * i + 1), vec![member]))
+                })
+                .collect::<Vec<_>>();
+            let mut spec = BlendSpec::default();
+            spec.matches = vectorcraft_doc::blend::blend_matches(&children, &spec);
+            assert!(!spec.matches[0].members.is_empty());
+            Node::new(NodeId(offset + 4), NodeKind::Blend { children, spec: Box::new(spec) })
+        };
+        let a = art(1);
+        let b = art(10);
+        assert_eq!(without_ids(&a), without_ids(&b));
+    }
 
     /// Clip paths are shared, so children that each name the next one multiply at every level: ten
     /// children on seven levels would take 10^7 reads unbounded. The paths read stay within ten (the

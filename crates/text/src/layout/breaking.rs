@@ -158,6 +158,10 @@ pub(super) struct Pen<'r> {
 /// in a cell taller than this many leads, a step is the cell's height divided by this.
 const MAX_STEPS: usize = 100_000;
 
+/// How many halvings place a shaped cell's first line between a baseline it doesn't fit at and the
+/// next step down, where it fits: to within a millionth of the step.
+const FIRST_LINE_SEARCH: usize = 20;
+
 /// The most baseline steps one frame's layout takes in all, over every cell: a cell may take
 /// [`MAX_STEPS`], but rows and columns of tall, narrow-shaped cells would multiply that.
 pub(super) const MAX_TOTAL_STEPS: usize = 10_000_000;
@@ -243,7 +247,28 @@ impl Pen<'_> {
                         Some(s) if fits(&s) => return Some((baseline, s.0, s.1, false)),
                         // Too narrow here is too narrow all the way down the cell: next cell.
                         Some(_) if constant => break,
-                        _ => baseline += step,
+                        _ => {
+                            let next = baseline + step;
+                            // A shaped cell's first line goes up from the next step as far as it
+                            // stays as wide: a frame whose top edge slopes a little doesn't drop it
+                            // a whole step, and one that narrows upwards keeps it where it was.
+                            if self.above.prev.is_none()
+                                && next + est.desc <= r.bottom() + 0.01
+                                && let Some(s) = r.span(next - est.asc, next + est.desc).filter(fits)
+                            {
+                                let wide = |m: &(f64, f64)| fits(m) && m.1 - m.0 + EPS >= s.1 - s.0;
+                                let (mut above, mut below, mut at) = (baseline, next, s);
+                                for _ in 0..FIRST_LINE_SEARCH {
+                                    let mid = 0.5 * (above + below);
+                                    match r.span(mid - est.asc, mid + est.desc).filter(wide) {
+                                        Some(s) => (below, at) = (mid, s),
+                                        None => above = mid,
+                                    }
+                                }
+                                return Some((below, at.0, at.1, false));
+                            }
+                            baseline = next;
+                        }
                     }
                 } else {
                     // Wrap objects can split a line: fill every span, left to right.

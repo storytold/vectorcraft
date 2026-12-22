@@ -57,6 +57,24 @@ fn file_place_places_a_plot_file_as_one_group() {
 }
 
 #[test]
+fn file_place_a_plot_uses_the_destination_canvas_limit() {
+    let params = json!({"name": "part.plt", "dataBase64": b64(PLOT), "at": [8_000_000, 0]});
+    let mut standard = Session::new();
+    standard.execute("file.new", &json!({"width": 300, "height": 200, "canvas": "standard"})).unwrap();
+    assert!(standard.execute("file.place", &params).is_err());
+
+    let mut infinite = Session::new();
+    infinite.execute("file.new", &json!({"width": 300, "height": 200, "canvas": "infinite"})).unwrap();
+    let placed = infinite.execute("file.place", &params).unwrap();
+    let doc = &infinite.doc().unwrap().doc;
+    let group = doc.node(vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap())).unwrap();
+    let NodeKind::Group { children, .. } = &group.kind else { panic!("a group") };
+    assert_eq!(children.len(), 2);
+    assert!(group.visual_bounds().unwrap().x0 > vectorcraft_doc::MAX_COORD);
+    assert!(infinite.execute("file.place", &json!({"name": "part.plt", "dataBase64": b64(PLOT), "at": [1_000_000_001, 0]})).is_err());
+}
+
+#[test]
 fn a_plot_of_two_pages_opens_on_two_artboards_and_places_whole() {
     let two_pages = b"IN;SP1;PA0,0;PD1016,0;PU;PG;PA0,0;PD0,1016;PU;";
     let mut s = Session::new();

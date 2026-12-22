@@ -186,7 +186,7 @@ fn rich_document_roundtrips() {
     assert!(sniff(&bytes));
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["format"], "vectorcraft");
-    assert_eq!(v["version"], vectorcraft_format::VERSION);
+    assert_eq!(v["version"], vectorcraft_format::LIVE_STAR_SINCE);
 }
 
 /// A file's Path Effects are its own business: whatever their parameters hold, they load and save

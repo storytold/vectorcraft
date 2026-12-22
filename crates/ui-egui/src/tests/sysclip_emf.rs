@@ -9,7 +9,7 @@ use vectorcraft_engine::cmd::clipboard::{AI, DWG, DXF, EMF, EPS, Flavour, HPGL, 
 use vectorcraft_testkit::ai;
 
 use crate::sysclip::{engine_flavour, import_command, imports_as_image};
-use crate::tests_sysclip::{app, blue_png, copy_elsewhere, pasted, run};
+use crate::tests_sysclip::{app, blue_png, copy_elsewhere, host_paste, pasted, run};
 
 #[test]
 fn an_emf_from_another_app_pastes_as_vectors_ahead_of_its_bitmap() {
@@ -70,7 +70,7 @@ fn a_copied_ai_file_pastes_from_its_editing_data() {
     let (cmd, params) = import_command(&Flavour { mime: AI, data: file.clone() }, None);
     assert_eq!((cmd, &params["editingData"]), ("clipboard.importPdf", &json!(true)));
     let (mut app, _) = app();
-    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: AI, data: file }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &crate::testing::ui_context(), Flavour { mime: AI, data: file }, egui::Modifiers::COMMAND);
     let names: Vec<String> = pasted(&app).iter().map(|n| n.name.clone().unwrap_or_default()).collect();
     assert_eq!(names, ["Pair", "Ring", "Window", "Shaded", "", "Sub", ""]);
 }
@@ -87,7 +87,7 @@ fn a_copied_cad_file_pastes_as_its_drawing() {
     }
     let plot = b"IN;SP1;PA0,0;PD1016,0,1016,1016,0,1016,0,0;PU;".to_vec();
     let (mut app, _) = app();
-    app.paste_from_host(&crate::testing::ui_context(), Flavour { mime: HPGL, data: plot }, egui::Modifiers::COMMAND);
+    host_paste(&mut app, &crate::testing::ui_context(), Flavour { mime: HPGL, data: plot }, egui::Modifiers::COMMAND);
     let p = pasted(&app);
     assert!(!p.is_empty() && p.iter().all(|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. })), "{p:?}");
     let b = p[0].geometric_bounds().unwrap();

@@ -76,6 +76,11 @@ impl NamesDraft {
         self.rows.iter().enumerate().filter(|(_, row)| !row.deleted).map(|(at, _)| at).collect()
     }
 
+    /// The first visible row, without preparing the full list.
+    fn first_visible(&self) -> Option<usize> {
+        self.rows.iter().position(|row| !row.deleted)
+    }
+
     /// The first picked row that is still in the list.
     fn selected(&self, selection: &Selection<usize>) -> Option<usize> {
         selection.items.iter().copied().find(|at| self.rows.get(*at).is_some_and(|row| !row.deleted))
@@ -123,7 +128,8 @@ impl DisplayOrder<usize> for Shown<'_> {
     }
 
     fn index_of(&self, key: &usize) -> Option<usize> {
-        self.at.iter().position(|row| row == key)
+        // NamesDraft::visible keeps the draft's ascending row order.
+        self.at.binary_search(key).ok()
     }
 
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
@@ -174,7 +180,7 @@ impl SavedNamesDialog {
 
     /// Picks the first row still in the list, or none when every row is deleted.
     fn reselect(&mut self) {
-        self.selection = self.draft.visible().first().map_or_else(Selection::default, |at| Selection::single(*at));
+        self.selection = self.draft.first_visible().map_or_else(Selection::default, Selection::single);
     }
 
     /// Shows the list and Delete over `draft`.
@@ -286,7 +292,7 @@ impl StackDialog for SavedNamesDialog {
             fields[format!("name{at}")] = json!(row.name);
             fields[format!("deleted{at}")] = json!(row.deleted);
         }
-        let selected = self.draft.selected(&self.selection).or_else(|| self.draft.visible().first().copied());
+        let selected = self.draft.selected(&self.selection).or_else(|| self.draft.first_visible());
         fields["selected"] = json!(selected.unwrap_or_default());
         Some(fields)
     }

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::OrientedBox;
 use vectorcraft_doc::graph::graph_art_without_type as art_bounds;
+use vectorcraft_doc::pattern::MaskScope;
 
 use super::axis::{MAX_TICK_MARKS, count_given, one_line};
 use super::data::apply_data;
@@ -165,7 +166,7 @@ fn place_design_patterns(n: &mut Node, a: Affine, in_design: bool) {
         }
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && mask.linked
+        && (mask.linked || in_design)
     {
         place_design_patterns(Arc::make_mut(&mut mask.art), a, in_design);
     }
@@ -189,7 +190,7 @@ fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Nod
         let to_page = frame.to_frame.inverse();
         for c in &mut children {
             let c = Arc::make_mut(c);
-            c.transform(to_page, false);
+            MaskScope::GRAPH.transform(c, to_page, false);
             place_design_patterns(c, to_page, false);
             c.turn_boxes(frame.box_turn);
         }

@@ -590,8 +590,9 @@ fn a_long_stroke_pass_does_not_take_the_same_glyphs_filled_by_an_operator_before
 
 /// A page drawing `first`, then `lines` lines of type filled only, each of `glyphs` `A`s, then
 /// `Title` filled and stroked by one `Tj` (mode 2) at 40, 150 in 24-point type, after `between`.
+/// Each line starts right of the one before it, so that they don't make one type object.
 fn dense_then_title(first: &str, lines: usize, glyphs: usize, between: &str) -> String {
-    let line = format!("({}) Tj 0 -1 Td", "A".repeat(glyphs));
+    let line = format!("({}) Tj 0.1 -1 Td", "A".repeat(glyphs));
     let dense = vec![line; lines].join(" ");
     let title = "/F1 24 Tf 1 0 0 1 40 150 Tm (Title) Tj";
     format!("BT 0 Tr {first} /F1 1 Tf 1 0 0 1 10 190 Tm {dense} ET {between} BT 2 Tr {title} 0 Tr ET").replace("{title}", title)

@@ -295,7 +295,7 @@ fn a_drag_reads_the_menus_when_it_is_released() {
     assert_eq!(read, 0, "the menus weren't read at any step of the drag");
     assert!(ended);
     assert_eq!(released, synced + 1, "the menus were read on the release");
-    assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Move");
+    assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Move Rectangle");
 }
 
 /// Escape ends a Rectangle tool drag while its button is still held: the menus are read then, with
@@ -398,7 +398,7 @@ fn applying_a_dialog_preview_reads_the_menus() {
     assert!(closed);
     assert_eq!(applied, synced + 1, "the menus were read");
     assert_eq!(after, synced + 2, "and sent once more when the gate changed");
-    assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Rotate");
+    assert_eq!(find(&m.fake.last(), "edit.undo").label, "Undo Rotate Rectangle");
 }
 
 /// Fonts that come in after the menus were read (the installed fonts' scan ending, #5483) make the

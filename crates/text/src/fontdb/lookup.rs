@@ -4,7 +4,7 @@ use craft::font_catalog::{FaceInfo, Match, Source};
 use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
-use super::build::{instanced, style_distance, style_italic, style_weight};
+use super::build::{StyleAsked, answers_style, instanced, rank_order, style_distance};
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
@@ -245,7 +245,7 @@ impl FontDb {
         let f = self.face(&family, &style)?;
         let m = if !f.family.eq_ignore_ascii_case(&family) {
             FontMatch::Missing
-        } else if norm(&f.style) == norm(&style) || f.keys.styles.contains(&norm(&style)) {
+        } else if answers_style(&f.style, &style) || f.keys.styles.contains(&norm(&style)) {
             FontMatch::Exact
         } else {
             FontMatch::Style
@@ -320,6 +320,14 @@ impl FontDb {
     /// thread meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_cataloged(&self, family: &str) -> bool {
+        self.read_cataloged(family).0
+    }
+
+    /// [`Self::load_cataloged`], and whether every file it looked at gave bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_cataloged(&self, family: &str) -> (bool, bool) {
+        let unread = std::cell::Cell::new(false);
+        let unread_ref = &unread;
         let catalog = self.catalog();
         let faces = catalog.styles(family);
         let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
@@ -335,11 +343,13 @@ impl FontDb {
             super::traits::file_stamped(&p);
             let mut read = font_files(&p);
             if read.is_empty() {
+                unread_ref.set(true);
                 read.push(Vec::new());
             }
             read.into_iter().map(move |data| (data, Some(p.clone()), stamp))
         });
-        self.add_fonts(files) > 0 || self.is_loaded(family)
+        let loaded = self.add_fonts(files) > 0 || self.is_loaded(family);
+        (loaded, !unread.get())
     }
 
     /// Resolve a family + style to a face, falling back to the closest style of the family,
@@ -373,10 +383,19 @@ impl FontDb {
         // whether or not this call loaded it: another thread may have just done so (then this
         // load adds nothing, but the face is there).
         #[cfg(not(target_arch = "wasm32"))]
-        if found.is_none() || self.is_cataloged(family, style) {
-            self.load_cataloged(family);
-            if let Some(f) = self.find(family, style) {
-                return Some(f);
+        {
+            if found.is_none() || self.is_cataloged(family, style) {
+                self.load_cataloged(family);
+                if let Some(f) = self.find(family, style) {
+                    return Some(f);
+                }
+            } else if found.as_ref().is_some_and(|f| self.nearer_installed(family, style, f)) {
+                // A loaded face stands in, but an installed one ranks nearer: this thread reads the
+                // family's files, as above, and records them as read once they were.
+                self.load_family_for_style(family);
+                if let Some(f) = self.find(family, style) {
+                    return Some(f);
+                }
             }
         }
         found
@@ -432,6 +451,55 @@ impl FontDb {
     fn is_cataloged(&self, family: &str, style: &str) -> bool {
         let ns = norm(style);
         self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
+    }
+
+    /// Does an installed face of `family` whose style name isn't loaded rank nearer `style` than
+    /// the loaded face `stand_in` ([`StyleAsked`], as [`Self::find`] and [`FontDb::closest_style`]
+    /// rank faces)? Never once the family is recorded as read since the last rescan
+    /// ([`Self::load_family_for_style`]), so a family whose files were all read, but whose nearest
+    /// face doesn't load as cataloged, isn't read again for each lookup. While one of its files
+    /// can't be read, the family is read again at each lookup that ranks an unloaded face nearer.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn nearer_installed(&self, family: &str, style: &str, stand_in: &FontFace) -> bool {
+        !self.version_scanned.read().unwrap_or_else(|e| e.into_inner()).contains(&family.to_ascii_lowercase())
+            && self.nearer_unloaded(family, style, stand_in)
+    }
+
+    /// [`Self::nearer_installed`] whether or not the family's files were read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn nearer_unloaded(&self, family: &str, style: &str, stand_in: &FontFace) -> bool {
+        let asked = StyleAsked::new(style);
+        let catalog = self.catalog();
+        let rank = |f: &FaceInfo| asked.rank(f.width, f.weight, f.italic, &f.style);
+        // Among the installed faces whose style isn't loaded: one whose style is loaded is left to
+        // the loaded face, as Find Font leaves it ([`FontDb::closest_style`]).
+        let loaded: std::collections::HashSet<String> =
+            self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)).map(|f| norm(&f.style)).collect();
+        let faces = catalog.styles(family);
+        let unloaded = faces.iter().filter(|f| !loaded.contains(&norm(&f.style)));
+        unloaded.min_by(|a, b| rank_order(&rank(a), &rank(b))).is_some_and(|nearest| rank_order(&rank(nearest), &asked.face_rank(stand_in)).is_lt())
+    }
+
+    /// Load the installed files of `family` on this thread, and record them as all loaded (as
+    /// [`Self::load_family_files`] does) when every file gave bytes: a read that added no face
+    /// counts. The record covers every style of the family, so a file that couldn't be read keeps
+    /// the family unrecorded, and it is read again at the next lookup that ranks one of its faces
+    /// nearer (a lookup whose nearest face loaded doesn't read the family again). Nothing is
+    /// recorded when the font folders were scanned again, or a font file was found written again,
+    /// while the files were read; a rescan forgets the record.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_family_for_style(&self, family: &str) {
+        let scans = || (self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans, self.catalog().completed_scans());
+        let before = scans();
+        let (_, all_read) = self.read_cataloged(family);
+        if all_read {
+            // Checked under the record's lock, which a rescan takes to clear it, after its count
+            // moved: an insert either comes before the clear or sees the new count.
+            let mut read = self.version_scanned.write().unwrap_or_else(|e| e.into_inner());
+            if scans() == before {
+                read.insert(family.to_ascii_lowercase());
+            }
+        }
     }
 
     /// The loaded face with [`FontFace::id`] `id` (the face a laid-out glyph came from), an
@@ -608,8 +676,10 @@ impl FontDb {
         if let Some(f) = cands.iter().find(|f| f.keys.styles.contains(&ns)) {
             return Some((*f).clone());
         }
-        let (tw, ti) = (style_weight(style), style_italic(style));
-        cands.iter().min_by(|a, b| style_distance(a, tw, ti).total_cmp(&style_distance(b, tw, ti))).map(|f| (*f).clone())
+        // The nearest face: a family's regular face is often named otherwise (Book), and which of
+        // its faces loaded first doesn't decide between faces of the same weight.
+        let asked = StyleAsked::new(style);
+        cands.iter().min_by(|a, b| rank_order(&asked.face_rank(a), &asked.face_rank(b))).map(|f| (*f).clone())
     }
 
     /// [`fallback_for_style`](Self::fallback_for_style) for upright Regular text.
@@ -1032,6 +1102,116 @@ impl FontDb {
 #[cfg(test)]
 #[path = "file_fonts_tests.rs"]
 mod file_fonts_tests;
+#[cfg(test)]
+mod nearest_face_tests {
+    use super::*;
+
+    /// An installed family whose condensed face is named Book and whose normal-width face is Light:
+    /// Regular is drawn in the Light, and asking again doesn't read the family's files again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_family_whose_nearest_face_is_loaded_is_not_read_again() {
+        use crate::tests::regular_style::{FAMILY, face, light};
+        let dir = std::env::temp_dir().join(format!("vc-nearest-loaded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        std::fs::write(dir.join("WidthtestSans-Book.ttf"), condensed_book).unwrap();
+        std::fs::write(dir.join("WidthtestSans-Light.ttf"), light()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = reads.clone();
+        super::super::traits::on_file_stamped(Some(Box::new(move |_: &std::path::Path| counted.set(counted.get() + 1))));
+        let styles: Vec<String> = (0..3).filter_map(|_| db.face(FAMILY, "Regular")).map(|f| f.style.clone()).collect();
+        super::super::traits::on_file_stamped(None);
+        assert_eq!(styles, ["Light", "Light", "Light"]);
+        assert_eq!(reads.get(), 2, "each of the family's two files is read once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The nearer face's file can't be read at the first lookup: the family isn't recorded as
+    /// read, and the next lookup reads the file and draws the face.
+    #[cfg(unix)]
+    #[test]
+    fn a_nearer_face_that_could_not_be_read_is_read_at_the_next_lookup() {
+        use crate::tests::regular_style::{FAMILY, face};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vc-nearest-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("WidthtestSans-Regular.ttf");
+        std::fs::write(&file, face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        assert_eq!(db.add_font(condensed_book), 1);
+        let opened = lock_once_stamped(&file);
+        let first = db.face(FAMILY, "").map(|f| f.style.clone());
+        super::super::traits::on_file_stamped(None);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(opened.get().is_some(), "the lookup read the file");
+        if opened.get() == Some(true) {
+            // A process that may read any file (root) opened it: nothing to check.
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        assert_eq!(first.as_deref(), Some("Book"), "the stand-in, while the file can't be read");
+        assert_eq!(db.face(FAMILY, "").map(|f| f.style.clone()).as_deref(), Some("Regular"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Make `file` unreadable (mode 000) once a lookup takes its stamp, which leaves its size and
+    /// time as they were. The cell says whether that happened, and whether the file could still be
+    /// opened then (as root).
+    #[cfg(unix)]
+    fn lock_once_stamped(file: &std::path::Path) -> std::rc::Rc<std::cell::Cell<Option<bool>>> {
+        use std::os::unix::fs::PermissionsExt;
+        let opened = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (locked, seen) = (file.to_path_buf(), opened.clone());
+        super::super::traits::on_file_stamped(Some(Box::new(move |p: &std::path::Path| {
+            if p == locked.as_path() {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+                seen.set(Some(std::fs::File::open(p).is_ok()));
+            }
+        })));
+        opened
+    }
+
+    /// The record covers every style of the family: a lookup that loads the nearer Regular while
+    /// the Bold file can't be read doesn't keep a later Semibold lookup from reading the Bold.
+    #[cfg(unix)]
+    #[test]
+    fn a_face_of_another_style_that_could_not_be_read_is_read_for_its_style() {
+        use crate::tests::regular_style::{FAMILY, bold, face};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vc-nearest-unread-bold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("WidthtestSans-Regular.ttf"),
+            face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5),
+        )
+        .unwrap();
+        let bold_file = dir.join("WidthtestSans-Bold.ttf");
+        std::fs::write(&bold_file, bold()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        assert_eq!(db.add_font(condensed_book), 1);
+        let opened = lock_once_stamped(&bold_file);
+        let first = db.face(FAMILY, "").map(|f| f.style.clone());
+        super::super::traits::on_file_stamped(None);
+        std::fs::set_permissions(&bold_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(opened.get().is_some(), "the lookup read the file");
+        if opened.get() == Some(true) {
+            // A process that may read any file (root) opened it: nothing to check.
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        assert_eq!(first.as_deref(), Some("Regular"), "the nearer face loaded while the Bold file couldn't be read");
+        assert_eq!(db.face(FAMILY, "Semibold").map(|f| f.style.clone()).as_deref(), Some("Bold"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[cfg(test)]
 mod shared_outline_tests {
     use super::super::glyph_pen::FlipPen;

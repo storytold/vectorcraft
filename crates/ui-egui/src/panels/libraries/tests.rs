@@ -969,3 +969,21 @@ fn gradient_chips_show_the_stored_geometry() {
         }
     }
 }
+
+#[test]
+fn group_membership_keeps_identical_keys_of_different_kinds_distinct() {
+    use vectorcraft_engine::cmd::library::ItemRef;
+
+    let lib = Library {
+        groups: vec![
+            LibraryGroup { name: "Colors".into(), items: vec![ItemRef { kind: ItemKind::Color, item: "Accent".into() }] },
+            LibraryGroup { name: "Type".into(), items: vec![ItemRef { kind: ItemKind::CharStyle, item: "Accent".into() }] },
+        ],
+        ..Default::default()
+    };
+    let membership = Membership::of("Brand", &lib, None);
+    assert_eq!(membership.group_of(ItemKind::Color, "Accent"), Some(0));
+    assert_eq!(membership.group_of(ItemKind::CharStyle, "Accent"), Some(1));
+    assert_eq!(membership.group_of(ItemKind::ParaStyle, "Accent"), None);
+    assert_eq!(membership.group_of(ItemKind::Color, "Other"), None);
+}

@@ -486,7 +486,7 @@ fn the_preset_menu_saves_changes_and_opens_import_and_export() {
     save_changes(&p);
     assert_eq!(saved_preset(&p, "Pack")["formats"][0]["format"], "png");
     run(&p, "ui.assetExport.exportPreset", json!({}));
-    assert_eq!(log.borrow()[0].0, "Pack.vcexportpresets");
+    assert!(crate::io::has_dated_settings_filename(&log.borrow()[0].0, "Pack", "vcexportpresets"));
     run(&p, "ui.assetExport.importPreset", json!({}));
     assert_eq!(picker.requests().len(), 1, "Import Preset… asks for a file");
 }
@@ -1280,12 +1280,18 @@ fn the_empty_state_hint_is_whole_in_a_short_panel() {
         p.frame();
         assert!(p.shows_role("Asset Export", craft::ui::contract::Role::GROUP), "the scroll region is named at {room:?}");
         p.scroll_at(egui::pos2(room.x / 2.0, 60.0), 2000.0);
-        p.frame();
+        let shapes = p.clipped_shapes();
         let hint = p.painted(HINT);
         assert_eq!(hint.len(), 1, "the hint is drawn once at {room:?}: {:?}", p.texts());
-        let viewport = p.painted_clips(HINT);
-        assert_eq!(viewport.len(), 1, "the hint has one paint clip at {room:?}");
-        assert!(viewport[0].contains_rect(hint[0]), "the whole hint {:?} is inside the column's clip {:?} at {room:?}", hint[0], viewport[0]);
+        let (viewport, ink) = shapes
+            .into_iter()
+            .find_map(|(clip, shape)| match shape {
+                egui::Shape::Text(text) if text.galley.text() == HINT => Some((clip, text.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("the full hint is painted");
+        assert!(viewport.contains_rect(ink), "the hint ink {ink:?} is inside the column's clip {viewport:?} at {room:?}");
+        assert!(viewport.top() <= hint[0].top() && hint[0].bottom() <= viewport.bottom(), "all hint lines fit vertically at {room:?}");
         assert_eq!(p.painted("No assets").len(), 1, "the title is drawn at {room:?}");
         let settings = p.painted("Export Settings");
         assert_eq!(settings.len(), 1, "the settings heading is drawn at {room:?}");

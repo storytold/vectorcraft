@@ -511,7 +511,13 @@ pub(super) fn water_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         Vec2::new(a, b) * shift
     });
     let flow = (0.06 * fiber).max(0.35) / place.px.max(1e-9);
-    let mut planes: [Vec<f32>; 3] = std::array::from_fn(|ch| px.iter().map(|p| straight(*p)[ch] * f32::from(p[3]) / 255.0).collect());
+    let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| Vec::with_capacity(px.len()));
+    for &p in px.iter() {
+        let alpha = f32::from(p[3]);
+        for (plane, channel) in planes.iter_mut().zip(straight(p)) {
+            plane.push(channel * alpha / 255.0);
+        }
+    }
     for plane in &mut planes {
         blur_plane(plane, w, h, flow);
     }

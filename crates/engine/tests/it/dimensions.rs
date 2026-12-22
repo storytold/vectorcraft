@@ -657,6 +657,42 @@ fn a_preview_bounds_dimension_of_a_compound_member_measures_only_its_own_arrowhe
     assert!(span(&s) > bare + 1.0, "{}", span(&s));
 }
 
+/// With Use Preview Bounds, a dimension of a compound path's member measures the end arrowhead on
+/// the member that holds the subpath the stroke names for it, not on the last member.
+#[test]
+fn a_preview_bounds_dimension_measures_an_end_arrowhead_on_the_subpath_its_stroke_names() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Arrowhead, Node, StrokeLayer};
+    let subpaths = |ys: &[f64]| {
+        let lines = ys.iter().map(|&y| SubPath::polyline(&[Point::new(100.0, y), Point::new(200.0, y)], false));
+        PathData::new(lines.collect())
+    };
+    let mut d = Document::new(600.0, 600.0);
+    let ids: Vec<NodeId> = (0..3).map(|_| d.alloc_id()).collect();
+    let member = |id: NodeId, ys: &[f64]| std::sync::Arc::new(Node::path(id, subpaths(ys), Appearance::default()));
+    let children = vec![member(ids[0], &[100.0]), member(ids[1], &[200.0, 240.0]), member(ids[2], &[400.0])];
+    let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    *ap.stroke_mut().unwrap() = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), end_arrow_subpath: Some(1), ..ap.stroke().unwrap().clone() };
+    compound.appearance = ap.into();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, compound).unwrap();
+    let mut s = session();
+    s.add_document(d, None);
+    let mut across = |node: NodeId| {
+        let source = json!({"kind":"extent","node":node.0,"preview":true});
+        let id = run(&mut s, "dimension.create", json!({"source":source,"orientation":"vertical","offset":-30}))["id"].as_u64().unwrap();
+        let r = recipe(&s, id);
+        (r.a.y, r.b.y)
+    };
+    assert_eq!(across(ids[0]), (98.0, 102.0));
+    assert_eq!(across(ids[2]), (398.0, 402.0));
+    // The head is on the second member's first line, the plain stroke on its second.
+    let (top, bottom) = across(ids[1]);
+    assert!(top < 197.0 && bottom == 242.0, "{top} to {bottom}");
+}
+
 /// A dimension of a whole path measures the segments the path draws: an anchor that starts no
 /// segment does not widen it. Its line stays clear of the whole path when only parts other than
 /// its measured points move, also when it is aligned or is scaled together with the path, when the
@@ -2028,6 +2064,127 @@ fn dimension_options_are_persistent_and_invalid_updates_report_errors() {
     let mut fresh = Session::new();
     fresh.prefs = serde_json::from_value(prefs).unwrap();
     assert_eq!(fresh.tool_options_of("dimension")["style"], s.tool_options_of("dimension")["style"]);
+}
+
+#[test]
+fn dimension_measurement_defaults_can_follow_each_saved_document() {
+    let mut s = session();
+    let set = |session: &mut Session, units, precision, scale| {
+        session.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":precision,"scale":scale}}})).unwrap();
+    };
+    let measure = |s: &Session| {
+        let style = &s.tool_options_of("dimension")["style"];
+        (style["units"].clone(), style["precision"].clone(), style["scale"].clone())
+    };
+    set(&mut s, "pt", 2, "1:1");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    set(&mut s, "mm", 3, "1:10");
+    let first = measure(&s);
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"mode":"angular"}})).unwrap();
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    run(&mut s, "file.new", json!({"width":600,"height":500}));
+    assert_eq!(measure(&s), (json!("pt"), json!(2), json!("1:1")));
+    set(&mut s, "in", 1, "2:1");
+    let second = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), first);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), second);
+    s.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+    assert_eq!(measure(&s), first);
+    let dim = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100]}));
+    assert_eq!(dim["label"], "254.000 mm");
+
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":false}));
+    set(&mut s, "cm", 4, "1:5");
+    let global = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), global);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), global);
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    assert_eq!(measure(&s), second);
+}
+
+/// A saved Dimension style that reads but fails validation is not reported as the style in use
+/// when the measurement defaults follow each document.
+#[test]
+fn an_invalid_saved_dimension_style_falls_back_to_the_defaults() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let mut style = serde_json::to_value(vectorcraft_engine::doc::dimension::DimensionOptions::default()).unwrap();
+    style["lineWeight"] = json!(500.0);
+    s.prefs.tool_settings.entry("dimension".into()).or_default().insert("style".into(), style);
+    let reported: vectorcraft_engine::doc::dimension::DimensionOptions =
+        serde_json::from_value(s.tool_options_of("dimension")["style"].clone()).unwrap();
+    assert_eq!(reported.validate(), Ok(()));
+    // A saved precision out of range is replaced by the document's, and the rest of the style stays.
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":"mm","precision":1,"scale":"1:1"}}})).unwrap();
+    let saved = s.prefs.tool_settings.get_mut("dimension").and_then(|settings| settings.get_mut("style")).unwrap();
+    saved["precision"] = json!(9);
+    saved["lineWeight"] = json!(3.0);
+    let style = s.tool_options_of("dimension")["style"].clone();
+    assert_eq!((style["precision"].clone(), style["lineWeight"].clone()), (json!(1), json!(3.0)));
+}
+
+/// Keep Dimension Tool Options with Each Document turned on during a press that is then dropped:
+/// the next dimension drawn uses the document's measurement units.
+#[test]
+fn a_dropped_dimension_press_keeps_the_style_the_preference_gave_during_it() {
+    let plain = ViewInfo::default();
+    let mut s = session();
+    let set = |s: &mut Session, units| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":0,"scale":"1:1"}}})).unwrap();
+    };
+    set(&mut s, "pt");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    set(&mut s, "mm");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":false}));
+    s.select_tool("dimension", plain).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), plain).unwrap();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    s.drop_tool_press(plain).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0), plain).unwrap();
+    linear_click(&mut s, plain, 100.0, 100.0);
+    linear_click(&mut s, plain, 172.0, 100.0);
+    linear_click(&mut s, plain, 136.0, 80.0);
+    let id = s.doc().unwrap().selection.objects[0].0;
+    assert_eq!(text(&s, id), "25 mm");
+}
+
+#[test]
+fn dimension_measurement_can_return_to_its_initial_units_during_a_panel_interaction() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let set = |s: &mut Session, units| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":0,"scale":"1:1"}}})).unwrap();
+    };
+    set(&mut s, "pt");
+    s.begin_interaction("Panel").unwrap();
+    set(&mut s, "mm");
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "mm");
+    set(&mut s, "pt");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "pt");
+}
+
+/// Measurement defaults saved while a Dimension drag is open stay with the document after
+/// Escape cancels the drag.
+#[test]
+fn dimension_measurement_saved_during_a_drag_survives_its_cancel() {
+    let mut s = session();
+    edge(&mut s);
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    s.select_tool("dimension", ViewInfo::default()).unwrap();
+    let before = s.doc().unwrap().doc.node_count();
+    ev(&mut s, PointerKind::Move, 130.0, 100.0);
+    ev(&mut s, PointerKind::Down, 130.0, 100.0);
+    ev(&mut s, PointerKind::Drag, 130.0, 70.0);
+    assert!(s.in_interaction());
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":"mm","precision":1,"scale":"1:1"}}})).unwrap();
+    s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node_count(), before);
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "mm");
 }
 
 #[test]

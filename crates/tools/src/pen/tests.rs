@@ -965,6 +965,30 @@ fn alt_over_a_shown_handle_or_an_anchor_converts() {
     assert_eq!(t.cursor(&cx1, Point::new(250.0, 101.0), alt), Cursor::Pen);
 }
 
+#[test]
+fn pen_labels_a_handle_only_while_alt_lends_anchor_point() {
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(100.0, 200.0), Point::new(200.0, 100.0), Point::new(300.0, 200.0)], false);
+    sp.anchors[1] = craft_geom::Anchor::smooth(Point::new(200.0, 100.0), Point::new(250.0, 100.0));
+    let (d, _, s) = drawing(sp);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &s, &p) };
+    let alt = Mods { alt: true, ..Mods::default() };
+    let mut t = PenTool::default();
+    let label = |t: &PenTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(250.0, 100.0) && text == "handle"))
+    };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 250.0, 101.0));
+    assert!(!label(&t, &c));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 250.0, 101.0).with_mods(alt));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) }));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 250.0, 101.0));
+    assert!(!label(&t, &c));
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 250.0, 101.0).with_mods(alt));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+}
+
 /// #494: Alt held over a segment of a selected path reshapes it as the Anchor Point tool does,
 /// while drawing too; Alt away from paths still places an anchor.
 #[test]

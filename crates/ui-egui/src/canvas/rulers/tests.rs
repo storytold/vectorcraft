@@ -1,13 +1,18 @@
 #![allow(clippy::unwrap_used)]
 
-use craft::behavior::{Axis, GesturePhase};
-use craft::ui::canvas::GuideDrag;
+use craft::behavior::{Axis, CanvasView, GesturePhase, Mixed};
+use craft::ui::canvas::{Canvas, GuideDrag};
+use craft::ui::contract::ShowContainer;
 use craft::ui::runtime::env::Env;
+use craft::ui::testing::{Fixture, pointer};
 use craft_geom::Point;
 use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
-use super::{guide, scales, zero_begin, zero_cancel, zero_commit, zero_update};
+use super::{BodyKind, apply, guide, scales, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
 
 fn app() -> VectorcraftApp {
@@ -39,6 +44,47 @@ fn guides(app: &VectorcraftApp) -> Vec<(bool, f64)> {
 
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
+}
+
+#[test]
+fn the_ruler_menu_lists_each_document_unit_in_order() {
+    assert!(units().iter().copied().map(unit_of).eq(Unit::ALL.into_iter().map(Some)));
+}
+
+#[test]
+fn the_ruler_menu_distinguishes_feet_and_inches_from_feet() {
+    let mut app = app();
+    app.run("document.setUnits", json!({"units": "Feet & Inches"})).unwrap();
+    let app = Rc::new(RefCell::new(app));
+    let shown_app = Rc::clone(&app);
+    let menu_pos = Rc::new(Cell::new(egui::Pos2::ZERO));
+    let shown_pos = Rc::clone(&menu_pos);
+    let mut fixture = Fixture::new(move |ui| {
+        let mut app = shown_app.borrow_mut();
+        let rect = ui.available_rect_before_wrap();
+        shown_pos.set(egui::pos2(rect.center().x, rect.min.y + 4.0));
+        let view = CanvasView::new(rect, Point::new(f64::from(rect.center().x), f64::from(rect.center().y)), 1.0);
+        let (x, y, zero) = scales(&app);
+        let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
+        if let Some(out) = shown.output.rulers {
+            apply(&mut app, ui, &out);
+        }
+    });
+    fixture.room(egui::vec2(500.0, 400.0)).settle();
+
+    for (before, after) in [(Unit::FeetInches, Unit::Feet), (Unit::Feet, Unit::FeetInches)] {
+        let at = menu_pos.get();
+        fixture.frame(vec![pointer::moved(at)]);
+        fixture.frame(vec![pointer::secondary(at, true)]);
+        fixture.frame(vec![pointer::secondary(at, false)]);
+        fixture.settle();
+        let current = fixture.by_label(before.label()).unwrap_or_else(|| panic!("the menu lists {}", before.label()));
+        let next = fixture.by_label(after.label()).unwrap_or_else(|| panic!("the menu lists {}", after.label()));
+        assert_eq!(fixture.tree().toggled_of(current.node), Some(Mixed::Same(true)));
+        assert_ne!(fixture.tree().toggled_of(next.node), Some(Mixed::Same(true)));
+        fixture.click(&next).settle();
+        assert_eq!(app.borrow().session.general_unit(), after);
+    }
 }
 
 /// Video Rulers at aspect 0.9 count a 720-wide artboard 800 pixels across and the height a pixel a point; off, the

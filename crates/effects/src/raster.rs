@@ -304,6 +304,24 @@ impl Rasterize {
     /// Rasterize with anti-aliasing off and image pixels at least a raster pixel wide.
     /// `source_anti_alias` says whether the source was drawn with smooth edges.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, self.color_model);
+    }
+
+    /// Resample coverage on the Bitmap grid while retaining the input alpha for the live cutoff.
+    pub fn apply_bitmap_coverage(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace, bounds: Rect, source_anti_alias: bool) {
+        self.apply_in_model(data, (w, h), space, bounds, source_anti_alias, RasterColorModel::Document);
+    }
+
+    /// Sample the image on this Rasterize grid and convert the result to the requested color model.
+    fn apply_in_model(
+        &self,
+        data: &mut [u8],
+        (w, h): (usize, usize),
+        space: &PixelSpace,
+        bounds: Rect,
+        source_anti_alias: bool,
+        color_model: RasterColorModel,
+    ) {
         let cell = self.cell(space.line);
         let (px, rest) = data.as_chunks_mut::<4>();
         if w == 0 || h == 0 || !rest.is_empty() || w.checked_mul(h) != Some(px.len()) || !(cell.is_finite() && cell > 0.0 && space.px > 0.0) {
@@ -402,14 +420,14 @@ impl Rasterize {
             let shared = |v: [u8; 4]| if share < 1.0 { v.map(|c| (f64::from(c) * share).round() as u8) } else { v };
             if !self.white {
                 *p = match made {
-                    Some(v) => shared(self.color_model.convert_pixel(v, false, false)),
+                    Some(v) => shared(color_model.convert_pixel(v, false, false)),
                     // Only anti-aliased art includes image-edge coverage before the Bitmap cutoff.
                     None if wide == 1.0 && share < 1.0 && self.color_model == RasterColorModel::Bitmap => {
                         let v = if source_anti_alias { p.map(|c| (f64::from(c) / share).round().min(255.0) as u8) } else { *p };
-                        shared(self.color_model.convert_pixel(v, false, false))
+                        shared(color_model.convert_pixel(v, false, false))
                     }
                     // A raster pixel wider than the image's shows the share of it that is black.
-                    None => self.color_model.convert_pixel(*p, false, wide < 1.0),
+                    None => color_model.convert_pixel(*p, false, wide < 1.0),
                 };
                 continue;
             }
@@ -419,7 +437,7 @@ impl Rasterize {
             // White goes under the art first, over the image's share of the pixel, then the color
             // model applies, as in Object › Rasterize.
             let under = ((255.0 * share).round() as u8).saturating_sub(p[3]);
-            *p = self.color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
+            *p = color_model.convert_pixel(p.map(|c| c.saturating_add(under)), true, false);
         }
     }
 }

@@ -170,6 +170,49 @@ fn a_flattener_preset_flattens_transparency_before_printing() {
     assert!(s.execute("print.preview", &bad).is_err() && s.execute("file.print", &bad).is_err());
 }
 
+/// Separations expand a Repeater with sampled colors before the flattener preset flattens the art,
+/// so the copy that prints no longer shows that the Repeater lost its distortion.
+#[test]
+fn flattened_separations_warn_of_a_distorted_repeater_that_stays_live() {
+    use vectorcraft_render::effects::{REPEATER_UNDISTORTED, with_repeater_allowance};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let [boundary, art] =
+        [50, 10].map(|side| s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": side, "height": side})).unwrap()["id"].as_u64().unwrap());
+    s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+    let repeater = json!({"ids": [boundary, art], "boundary": boundary, "distorted": true, "colorizer": "backdropContent"});
+    s.execute("object.repeater.make", &repeater).unwrap();
+    let set = json!({"output": {"mode": "separations"}, "advanced": {"flattenerPreset": "low"}});
+    for format in ["pdf", "postscript"] {
+        let mut warned = || {
+            let out = s.execute("file.print", &json!({"format": format, "settings": set})).unwrap();
+            out["warnings"].as_array().unwrap().iter().filter(|w| *w == REPEATER_UNDISTORTED).count()
+        };
+        assert_eq!(warned(), 0, "{format}: the Repeater fits in the allowance");
+        assert_eq!(with_repeater_allowance(0, warned), 1, "{format}: the Repeater prints undistorted");
+    }
+}
+
+#[test]
+fn a_flattener_preset_flattens_an_opacity_mask_in_a_symbol_instance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let saved = s.prefs.flattener_presets.clone();
+    let set = settings(json!({"advanced": {"flattenerPreset": "High Resolution"}}));
+    let o = crate::cmd::flatten::FlattenOptions::default();
+    assert!(crate::cmd::flatten::symbol_art_shows_transparency(doc(&s), &o));
+    let flat = crate::cmd::printadvanced::prepare("file.print", doc(&s), &set, &saved, false).unwrap().unwrap();
+    assert!(!crate::cmd::flatten::symbol_art_shows_transparency(&flat, &o), "the instance's mask is flattened");
+}
+
 #[test]
 fn print_as_bitmap_prints_an_image_of_each_artboard() {
     let (mut s, _) = session();
@@ -1850,7 +1893,9 @@ fn simulated_character_outlines_budget_unmatched_compound_blend_members() {
     let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: FillRule::NonZero });
     compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
     let key = |doc: &mut Document, extra: Option<Node>| {
-        let rect = patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0));
+        // The compound's turn falls on this group, which is not shared, so it stays unmatched.
+        let rect = Arc::new(patch(doc, "Key", Color::BLACK, Rect::new(0.0, 0.0, 10.0, 10.0)));
+        let rect = Node::group(doc.alloc_id(), vec![rect]);
         let glyph = text(doc, true, &[]);
         let members = [rect, glyph].into_iter().chain(extra).map(Arc::new).collect();
         Arc::new(Node::group(doc.alloc_id(), members))

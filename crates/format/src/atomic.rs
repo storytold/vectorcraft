@@ -31,6 +31,12 @@ pub fn read_only_location(error: &io::Error) -> bool {
         && !error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<WrittenError>())
 }
 
+/// Reports whether a write that failed with `error` had already put the file in place: only its
+/// folder could not be flushed afterwards.
+pub fn put_in_place(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<WrittenError>())
+}
+
 #[derive(Debug)]
 struct WrittenError {
     path: PathBuf,

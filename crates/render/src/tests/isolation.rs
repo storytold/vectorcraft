@@ -187,6 +187,37 @@ fn a_non_isolated_knockout_group_composites_its_children_against_the_backdrop() 
 }
 
 #[test]
+fn a_knockout_group_paints_through_nested_neutral_groups_in_order() {
+    const T: [f32; 3] = [1.0, 0.4, 0.6];
+    for isolate in [false, true] {
+        let make = |nested| {
+            doc(|d| {
+                let mut lower = rect(d, Rect::new(10.0, 10.0, 60.0, 90.0), S);
+                let mut upper = rect(d, Rect::new(40.0, 10.0, 90.0, 90.0), T);
+                (lower.blend, upper.blend) = (Blend::Multiply, Blend::Multiply);
+                let children = if nested {
+                    let mut hidden = rect(d, Rect::new(10.0, 10.0, 90.0, 90.0), [0.0, 1.0, 0.0]);
+                    hidden.visible = false;
+                    let inner = group(d, vec![hidden, upper], 1.0, Blend::Normal, false);
+                    assert!(inner.passes_knockout_through());
+                    vec![lower, inner]
+                } else {
+                    vec![lower, upper]
+                };
+                let mut outer = group(d, children, 1.0, Blend::Normal, isolate);
+                outer.knockout = Knockout::On;
+                outer
+            })
+        };
+        let flat = render(&make(false));
+        let nested = render(&make(true));
+        for (x, y) in [(20, 50), (50, 50), (80, 50)] {
+            assert_eq!(nested.pixel(x, y), flat.pixel(x, y), "paint order and backdrop at ({x}, {y}), isolated {isolate}");
+        }
+    }
+}
+
+#[test]
 fn a_knockout_group_weights_a_partly_covered_pixel_by_the_coverage_once() {
     // The upper Multiply square's left edge covers half of pixel column 40. There the upper square
     // takes half of the pixel with its color composited against the backdrop, and the lower one

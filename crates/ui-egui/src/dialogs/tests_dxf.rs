@@ -60,6 +60,29 @@ fn export_as_dxf_shows_dxf_options_then_writes_and_remembers_them() {
     assert!(app.ui.dxf_options.get("useArtboards").is_none());
 }
 
+/// In a translated interface the scale row's unit menu shows the units in that language, and the field keeps the
+/// English name.
+#[test]
+fn the_scale_unit_menu_shows_the_units_in_the_interface_language() {
+    use crate::i18n::LangExt as _;
+    let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+    let millimeters = crate::i18n::tr(pt, "Millimeters");
+    assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+    crate::i18n::set_current(pt);
+    let (app, _) = app(1);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    crate::menus::invoke(&mut panel.app(), "ui.dxfOptionsDialog", json!({}));
+    panel.frame();
+    set(&mut panel.app(), "unit", json!("Millimeters"));
+    panel.frame();
+    panel.frame();
+    let shown = (panel.shows_value(millimeters), panel.shows_value("Millimeters"));
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert_eq!(shown, (true, false), "{:?}", panel.values());
+    assert_eq!(show(&fields(&panel.app()), "unit"), "Millimeters");
+}
+
 #[test]
 fn the_cnc_cam_preset_sets_the_fields_and_a_change_shows_custom() {
     let (mut app, written) = app(1);

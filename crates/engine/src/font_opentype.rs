@@ -7,6 +7,8 @@ use write_fonts::{
     tables::{glyf::SimpleGlyph, name::Name},
 };
 
+mod cff2;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Features {
@@ -18,6 +20,10 @@ pub struct Features {
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub glyph_metric_links: BTreeMap<char, craft_font_metrics::Links>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variation_sequences: Vec<VariationSequence>,
     /// Imported fonts retain their source convention. New metrics use TrueType point bounds by default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub true_type_bearings: Option<bool>,
@@ -167,7 +173,7 @@ impl Style {
         matches!(self, Self::Italic | Self::BoldItalic)
     }
 
-    fn instance_name(self, label: &str) -> String {
+    pub(crate) fn instance_name(self, label: &str) -> String {
         if self.italic() && !label.split([' ', '-']).any(|word| word.eq_ignore_ascii_case("Italic")) {
             format!("{label} Italic")
         } else {
@@ -183,6 +189,15 @@ pub struct GlyphMetrics {
     pub left_bearing: i16,
 }
 
+/// Maps a Unicode variation sequence to the nominal glyph or a named unencoded glyph.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct VariationSequence {
+    pub base: char,
+    pub selector: char,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glyph: Option<String>,
+}
 impl Default for Features {
     fn default() -> Self {
         Self {
@@ -193,6 +208,8 @@ impl Default for Features {
             preview_weight: 400,
             preview_alternate: 0,
             glyph_metrics: BTreeMap::new(),
+            glyph_metric_links: BTreeMap::new(),
+            variation_sequences: Vec::new(),
             true_type_bearings: None,
             palettes: Vec::new(),
             preview_palette: 0,
@@ -225,7 +242,10 @@ pub(crate) struct Plan {
     pub metadata: FontMetadata,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
+    pub variation_sequences: Vec<VariationSequence>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
+    pub(crate) gradient_sources: BTreeMap<char, vectorcraft_color::GradientPaint>,
+    pub(crate) gradient_layers: BTreeMap<(char, usize), vectorcraft_color::GradientPaint>,
     pub masters: BTreeMap<char, char>,
     pub font_metrics: FontMetrics,
     bearing_placements: BTreeMap<char, BearingPlacement>,
@@ -278,9 +298,39 @@ impl Plan {
         self.masters.get(&ch).into_iter().chain(self.intermediate_masters.get(&ch).into_iter().flat_map(BTreeMap::values)).copied()
     }
 
+    /// Removes the weight masters of `ch` that `keep` rejects and returns them. When `keep` rejects
+    /// the heavy master, the lightest intermediate master that `keep` accepts takes its place, so the
+    /// remaining masters can still be compared with the glyph.
+    pub(crate) fn drop_weight_sources(&mut self, ch: char, keep: impl Fn(char) -> bool) -> Vec<char> {
+        if let Some(&heavy) = self.masters.get(&ch).filter(|&&heavy| !keep(heavy)) {
+            self.masters.remove(&ch);
+            let mut dropped = vec![heavy];
+            let mut kept = self.intermediate_masters.remove(&ch).unwrap_or_default();
+            dropped.extend(kept.values().copied().filter(|&master| !keep(master)));
+            kept.retain(|_, master| !dropped.contains(master));
+            if let Some((_, master)) = kept.pop_first() {
+                self.masters.insert(ch, master);
+            }
+            if !kept.is_empty() {
+                self.intermediate_masters.insert(ch, kept);
+            }
+            return dropped;
+        }
+        let Some(intermediate) = self.intermediate_masters.get_mut(&ch) else {
+            return Vec::new();
+        };
+        let dropped: Vec<char> = intermediate.values().copied().filter(|&master| !keep(master)).collect();
+        intermediate.retain(|_, master| !dropped.contains(master));
+        if intermediate.is_empty() {
+            self.intermediate_masters.remove(&ch);
+        }
+        dropped
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.ligatures.is_empty()
             && self.alternates.is_empty()
+            && self.variation_sequences.is_empty()
             && self.layers.is_empty()
             && !self.is_variable()
             && self.replacements.is_empty()
@@ -339,23 +389,679 @@ fn parse_rules(text: &str, allow_incomplete: bool) -> Result<Vec<(&str, &str)>, 
         .collect()
 }
 
-/// Returns the NFC form when it differs from `text` and every character in it is mapped.
-fn mapped_normalization(letters: &Letters, text: &str) -> Option<String> {
-    use unicode_normalization::UnicodeNormalization;
-    let composed: String = text.nfc().collect();
-    (composed != text && composed.chars().all(|ch| letters.contains_key(&ch))).then_some(composed)
+/// The way the shaper that runs a script's text normalizes it before substitution.
+#[derive(Clone, Copy, PartialEq)]
+enum ShaperNormalization {
+    /// Keeps mapped characters and composes marks into mapped primary composites.
+    Composed,
+    /// As `Composed`, with Hebrew mark ordering and optional presentation forms.
+    Hebrew,
+    /// As `Composed`, with Arabic mark ordering.
+    Arabic,
+    /// Preprocesses Hangul syllables and tone marks.
+    Hangul,
+    /// Decomposes every character whose parts are mapped, then composes marks into mapped primary
+    /// composites, except onto another mark and with the Indic shaper's own exceptions.
+    Indic,
+    /// As `Indic`, without the Indic exceptions. The split vowels stay as entered, because the
+    /// shaper adds the same U+17C1 to every spelling of them.
+    Khmer,
+    /// Decomposes every character whose parts are mapped, then composes marks into mapped primary
+    /// composites.
+    Myanmar,
+    /// As `Khmer`, without the split vowels.
+    Universal,
 }
 
-fn check_normalization(letters: &Letters, sequence: &str) -> Result<(), String> {
-    for (start, _) in sequence.char_indices() {
-        let tail = &sequence[start..];
-        for end in tail.char_indices().skip(2).map(|(i, _)| i).chain([tail.len()]) {
-            if let Some(composed) = mapped_normalization(letters, &tail[..end]) {
-                return Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{composed}"));
-            }
+impl ShaperNormalization {
+    /// The normalization for text in the script of its first character that has one. Create Font
+    /// writes each script's own OpenType tag, so the shaper for the script runs.
+    fn of(text: &str) -> Self {
+        let script = text
+            .chars()
+            .map(|ch| ch.script())
+            .find(|script| !matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown));
+        match script.map(|script| script.short_name()) {
+            Some("Hebr") => Self::Hebrew,
+            Some("Arab" | "Syrc") => Self::Arabic,
+            Some("Hang") => Self::Hangul,
+            Some("Beng" | "Deva" | "Gujr" | "Guru" | "Knda" | "Mlym" | "Orya" | "Taml" | "Telu") => Self::Indic,
+            Some("Khmr") => Self::Khmer,
+            Some("Mymr") => Self::Myanmar,
+            Some(
+                "Tibt" | "Mong" | "Sinh" | "Buhd" | "Hano" | "Tglg" | "Tagb" | "Limb" | "Tale" | "Bugi" | "Khar" | "Sylo" | "Tfng" | "Bali" | "Nkoo"
+                | "Phag" | "Cham" | "Kali" | "Lepc" | "Rjng" | "Saur" | "Sund" | "Egyp" | "Java" | "Kthi" | "Mtei" | "Lana" | "Tavt" | "Batk"
+                | "Brah" | "Mand" | "Cakm" | "Plrd" | "Shrd" | "Takr" | "Dupl" | "Gran" | "Khoj" | "Sind" | "Mahj" | "Mani" | "Modi" | "Hmng"
+                | "Phlp" | "Sidd" | "Tirh" | "Ahom" | "Mult" | "Adlm" | "Bhks" | "Marc" | "Newa" | "Gonm" | "Soyo" | "Zanb" | "Dogr" | "Gong"
+                | "Rohg" | "Maka" | "Medf" | "Sogo" | "Sogd" | "Elym" | "Nand" | "Hmnp" | "Wcho" | "Chrs" | "Diak" | "Kits" | "Yezi" | "Cpmn"
+                | "Ougr" | "Tnsa" | "Toto" | "Vith" | "Kawi" | "Nagm" | "Gara" | "Gukh" | "Krai" | "Onao" | "Sunu" | "Todr" | "Tutg" | "Berf"
+                | "Sidt" | "Tayo" | "Tols",
+            ) => Self::Universal,
+            _ => Self::Composed,
         }
     }
-    Ok(())
+
+    /// One step of the shaper's decomposition: the first part, which may decompose further, and the
+    /// last part, absent for a singleton.
+    fn decompose_once(self, ch: char) -> Option<(char, Option<char>)> {
+        use unicode_normalization::char::decompose_canonical;
+        let pair = |first: u32, last: u32| char::from_u32(first).zip(char::from_u32(last)).map(|(first, last)| (first, Some(last)));
+        match (self, u32::from(ch)) {
+            (Self::Indic, 0x0931 | 0x09dc | 0x09dd | 0x0b94) => return None,
+            // Ignore the inserted U+17C1. Both split pieces are class-zero marks, with
+            // no effect on the ordering or composition of surrounding characters.
+            (Self::Khmer, 0x17be | 0x17bf | 0x17c0 | 0x17c4 | 0x17c5) => return None,
+            // The only decompositions whose first part Unicode does not compose back.
+            (_, 0xfb2c) => return pair(0xfb49, 0x05c1),
+            (_, 0xfb2d) => return pair(0xfb49, 0x05c2),
+            (_, code @ 0x1d160..=0x1d164) => return pair(0x1d15f, code - 0x1d160 + 0x1d16e),
+            (_, code @ 0x1d1bd..=0x1d1c0) => return pair(0x1d1bb + (code - 0x1d1bd) % 2, 0x1d16e + (code - 0x1d1bd) / 2),
+            _ => {}
+        }
+        // The full decomposition composes back to `ch` unless `ch` is a singleton such as U+212B.
+        let mut parts = Vec::new();
+        decompose_canonical(ch, |part| parts.push(part));
+        let whole = compose_all(&parts).filter(|&whole| whole != ch);
+        match parts.as_slice() {
+            [only] => (*only != ch).then_some((*only, None)),
+            _ if whole.is_some() => whole.map(|whole| (whole, None)),
+            [first @ .., last] => compose_all(first).map(|first| (first, Some(*last))),
+            [] => None,
+        }
+    }
+
+    /// The parts of `ch` when every part the shaper keeps is mapped.
+    fn decompose(self, ch: char, mapped: &impl Fn(&char) -> bool) -> Option<Vec<char>> {
+        let (first, last) = self.decompose_once(ch)?;
+        if last.is_some_and(|last| !mapped(&last)) {
+            return None;
+        }
+        let mut parts = self.decompose(first, mapped).or_else(|| mapped(&first).then(|| vec![first]))?;
+        parts.extend(last);
+        Some(parts)
+    }
+
+    fn compose(self, a: char, b: char, hebrew_mark_positioning: bool) -> Option<char> {
+        use unicode_normalization::char::{compose, is_combining_mark};
+        match self {
+            Self::Indic | Self::Khmer | Self::Universal if is_combining_mark(a) => None,
+            Self::Indic if (a, b) == ('\u{9af}', '\u{9bc}') => Some('\u{9df}'),
+            Self::Hebrew if !hebrew_mark_positioning => compose(a, b).or_else(|| hebrew_presentation_form(a, b)),
+            _ => compose(a, b),
+        }
+    }
+}
+
+/// Composes `parts` from left to right with Unicode primary composition.
+fn compose_all(parts: &[char]) -> Option<char> {
+    let (&first, rest) = parts.split_first()?;
+    rest.iter().try_fold(first, |a, &b| unicode_normalization::char::compose(a, b))
+}
+
+/// Hebrew composites outside the Unicode primary composition table.
+fn hebrew_presentation_form(a: char, b: char) -> Option<char> {
+    let form = match (u32::from(a), u32::from(b)) {
+        (0x05d9, 0x05b4) => 0xfb1d,
+        (0x05d9, 0x05b7) => 0xfb1f,
+        (0x05d0, 0x05b7) => 0xfb2e,
+        (0x05d0, 0x05b8) => 0xfb2f,
+        (0x05d5, 0x05b9) => 0xfb4b,
+        (letter @ 0x05d0..=0x05ea, 0x05bc) => {
+            if matches!(letter, 0x05d7 | 0x05dd | 0x05df | 0x05e2 | 0x05e5) {
+                return None;
+            }
+            0xfb30 + (letter - 0x05d0)
+        }
+        (0xfb2a, 0x05bc) | (0xfb49, 0x05c1) => 0xfb2c,
+        (0xfb2b, 0x05bc) | (0xfb49, 0x05c2) => 0xfb2d,
+        (0x05d1, 0x05bf) => 0xfb4c,
+        (0x05db, 0x05bf) => 0xfb4d,
+        (0x05e4, 0x05bf) => 0xfb4e,
+        (0x05e9, 0x05c1) => 0xfb2a,
+        (0x05e9, 0x05c2) => 0xfb2b,
+        _ => return None,
+    };
+    char::from_u32(form)
+}
+
+/// The combining class the shaper sorts marks by: the Unicode class with the Hebrew, Arabic, Telugu,
+/// Thai and Tibetan classes reordered, and 0 for a character that is not a mark.
+fn shaper_class(ch: char) -> u8 {
+    use unicode_normalization::char::{canonical_combining_class, is_combining_mark};
+    if !is_combining_mark(ch) {
+        return 0;
+    }
+    match ch {
+        '\u{1a60}' | '\u{fc6}' => return 254,
+        '\u{f39}' => return 127,
+        _ => {}
+    }
+    match canonical_combining_class(ch) {
+        10 => 22,
+        11 => 15,
+        12 => 16,
+        13 => 17,
+        14 => 23,
+        15 => 18,
+        16 => 19,
+        17 => 20,
+        18 => 21,
+        19 => 14,
+        20 => 24,
+        21 => 12,
+        22 => 25,
+        23 => 13,
+        24 => 10,
+        25 => 11,
+        27 => 28,
+        28 => 29,
+        29 => 30,
+        30 => 31,
+        31 => 32,
+        32 => 33,
+        33 => 27,
+        84 | 91 => 0,
+        103 => 3,
+        130 => 132,
+        132 => 131,
+        class => class,
+    }
+}
+
+/// What the characters of a substitution input stand for.
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    /// Typed text.
+    Typed,
+    /// Part of the characters that substitution sees, which the shaper may have moved or added. An
+    /// input that only misspelled text around it can produce, such as a syllable with two tone marks,
+    /// reads as typed text.
+    Shaped,
+}
+
+/// Returns the characters the shaper turns `text` into before substitution, when they differ from
+/// `text`. With `Reading::Shaped`, dotted circles, tone marks and vowel signs also stay where the
+/// shaper puts them for other text. The Hangul shaper runs `preprocess_hangul`, the Thai and Lao
+/// shaper runs `split_sara_am` first, and the Indic and Universal shapers run `insert_dotted_circles`
+/// first. Other shapers decompose a base and the marks after it into mapped parts, and the Indic,
+/// Khmer, Myanmar and Universal shapers decompose every character that way. A cluster with a
+/// variation selector is not decomposed. When a mark follows the first character, each run of marks
+/// is sorted by `shaper_class` and by the Hebrew or Arabic shaper's own reordering, and a mark that is
+/// not blocked joins the preceding starter when the shaper composes the pair into a mapped character.
+fn mapped_composition(
+    letters: &Letters,
+    text: &str,
+    hebrew_mark_positioning: bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    reading: Reading,
+) -> Option<String> {
+    use unicode_normalization::char::is_combining_mark;
+    let mapped = |ch: &char| letters.contains_key(ch);
+    let shaper = ShaperNormalization::of(text);
+    let original: Vec<char> = text.chars().collect();
+    if shaper == ShaperNormalization::Hangul {
+        let mut chars = preprocess_hangul(&original, mapped, tone_has_advance, reading);
+        sort_marks(&mut chars, shaper);
+        return chars.iter().map(|&(ch, _)| ch).ne(original).then(|| chars.into_iter().map(|(ch, _)| ch).collect());
+    }
+    let decomposes_all =
+        matches!(shaper, ShaperNormalization::Indic | ShaperNormalization::Khmer | ShaperNormalization::Myanmar | ShaperNormalization::Universal);
+    let entered = match shaper {
+        ShaperNormalization::Indic | ShaperNormalization::Universal => insert_dotted_circles(shaper, &original, &mapped, reading),
+        _ => split_sara_am(&original),
+    };
+    let mut chars = Vec::with_capacity(entered.len());
+    let mut all_simple = true;
+    let mut rest = entered.as_slice();
+    while let Some((&first, tail)) = rest.split_first() {
+        let end = 1 + tail.iter().take_while(|&&ch| is_combining_mark(ch)).count();
+        let (cluster, remaining) = rest.split_at(end);
+        rest = remaining;
+        let multi = end > 1;
+        all_simple &= !multi;
+        let has_selector = multi && cluster.iter().any(|&ch| matches!(ch, '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'));
+        if has_selector {
+            chars.extend_from_slice(cluster);
+        } else if multi || decomposes_all {
+            for &ch in cluster {
+                match shaper.decompose(ch, &mapped) {
+                    Some(parts) => chars.extend(parts),
+                    None => chars.push(ch),
+                }
+            }
+        } else {
+            chars.push(first);
+        }
+    }
+    if !all_simple {
+        let mut classified: Vec<_> = chars.into_iter().map(|ch| (ch, shaper_class(ch))).collect();
+        sort_marks(&mut classified, shaper);
+        chars = compose_marks(classified, |a, b| shaper.compose(a, b, hebrew_mark_positioning).filter(mapped));
+    }
+    if shaper == ShaperNormalization::Khmer {
+        reorder_khmer_prebase(&mut chars, reading);
+    }
+    (chars != original).then(|| chars.into_iter().collect())
+}
+
+/// Reorder the pre-base vowel sign and the coeng-ro subscript of a Khmer syllable.
+/// A shaped input can start before a syllable or include the pre-base vowel of the
+/// syllable after it, so preserve those existing prefix forms.
+fn reorder_khmer_prebase(chars: &mut [char], reading: Reading) {
+    const PREBASE: char = '\u{17c1}';
+    const COENG: char = '\u{17d2}';
+    const RO: char = '\u{179a}';
+    let base = |ch| matches!(ch, '\u{1780}'..='\u{17a2}' | '\u{17a5}'..='\u{17b3}' | DOTTED_CIRCLE);
+    let mut start = 0;
+    while start < chars.len() {
+        if !base(chars[start]) || start > 0 && chars[start - 1] == COENG {
+            start += 1;
+            continue;
+        }
+        let after_robatic = |i: usize| {
+            let joiner = matches!(chars.get(i), Some('\u{200c}' | '\u{200d}'));
+            let sign = i + usize::from(joiner);
+            if matches!(chars.get(sign), Some('\u{17c9}' | '\u{17ca}')) { sign + 1 } else { i }
+        };
+        let mut end = after_robatic(start + 1);
+        let mut coeng_ro = None;
+        for _ in 0..2 {
+            if chars.get(end) != Some(&COENG) || !chars.get(end + 1).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if reading == Reading::Shaped && chars[end + 1] == RO && chars.get(end + 2).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if chars[end + 1] == RO && coeng_ro.is_none() {
+                coeng_ro = Some(end);
+            }
+            end = after_robatic(end + 2);
+        }
+        let next_base = chars.get(end + 1).is_some_and(|&ch| base(ch))
+            || chars.get(end + 1..end + 3).is_some_and(|prefix| prefix == [COENG, RO]) && chars.get(end + 3).is_some_and(|&ch| base(ch));
+        let prebase = chars.get(end) == Some(&PREBASE) && !(reading == Reading::Shaped && next_base);
+        if let Some(ro) = coeng_ro {
+            chars[start..ro + 2].rotate_right(2);
+        }
+        if prebase {
+            chars[start..=end].rotate_right(1);
+        }
+        start = end + usize::from(prebase);
+    }
+}
+
+/// The Thai and Lao shaper's preprocessing: each sara am becomes nikhahit and sara aa, mapped or not,
+/// and the nikhahit moves before the above-base marks in front of it.
+fn split_sara_am(chars: &[char]) -> Vec<char> {
+    let above_base = |ch: &char| {
+        matches!(
+            ch,
+            '\u{e31}' | '\u{e34}'..='\u{e37}' | '\u{e3b}' | '\u{e47}'..='\u{e4e}' | '\u{eb1}' | '\u{eb4}'..='\u{eb7}' | '\u{ebb}' | '\u{ec7}'..='\u{ece}'
+        )
+    };
+    let mut out = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        let (nikhahit, sara_aa) = match ch {
+            '\u{e33}' => ('\u{e4d}', '\u{e32}'),
+            '\u{eb3}' => ('\u{ecd}', '\u{eb2}'),
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        let marks = out.iter().rev().take_while(|ch| above_base(ch)).count();
+        out.insert(out.len() - marks, nikhahit);
+        out.push(sara_aa);
+    }
+    out
+}
+
+const DOTTED_CIRCLE: char = '\u{25cc}';
+
+/// Whether the Indic and Universal shapers insert a dotted circle between `first` and `second`, a
+/// spelling that looks like another vowel.
+fn splits_vowel_pair(first: char, second: char) -> bool {
+    matches!(
+        (u32::from(first), u32::from(second)),
+        // Devanagari
+        (0x0905, 0x093a | 0x093b | 0x093e | 0x0945 | 0x0946 | 0x0949..=0x094c | 0x094f | 0x0956 | 0x0957)
+            | (0x0906, 0x093a | 0x0945..=0x0948)
+            | (0x0909, 0x0941)
+            | (0x090f, 0x0945..=0x0947)
+            // Bengali
+            | (0x0985, 0x09be)
+            | (0x098b, 0x09c3)
+            | (0x098c, 0x09e2)
+            // Gurmukhi
+            | (0x0a05, 0x0a3e | 0x0a48 | 0x0a4c)
+            | (0x0a72, 0x0a3f | 0x0a40 | 0x0a47)
+            | (0x0a73, 0x0a41 | 0x0a42 | 0x0a4b)
+            // Gujarati
+            | (0x0a85, 0x0abe | 0x0ac5 | 0x0ac7..=0x0ac9 | 0x0acb | 0x0acc)
+            | (0x0ac5, 0x0abe)
+            // Oriya
+            | (0x0b05, 0x0b3e)
+            | (0x0b0f | 0x0b13, 0x0b57)
+            // Tamil
+            | (0x0b85, 0x0bc2)
+            // Telugu
+            | (0x0c12, 0x0c4c | 0x0c55)
+            | (0x0c3f | 0x0c46 | 0x0c4a, 0x0c55)
+            // Kannada
+            | (0x0c89 | 0x0c8b, 0x0cbe)
+            | (0x0c92, 0x0ccc)
+            // Malayalam
+            | (0x0d07 | 0x0d09, 0x0d57)
+            | (0x0d0e, 0x0d46)
+            | (0x0d12, 0x0d3e | 0x0d57)
+            // Sinhala
+            | (0x0d85, 0x0dcf..=0x0dd1)
+            | (0x0d8b | 0x0d8f | 0x0d94, 0x0ddf)
+            | (0x0d8d, 0x0dd8)
+            | (0x0d91, 0x0dca | 0x0dd9 | 0x0dda | 0x0ddc..=0x0dde)
+            // Brahmi
+            | (0x11005, 0x11038)
+            | (0x1100b, 0x1103e)
+            | (0x1100f, 0x11042)
+            // Khojki
+            | (0x11200, 0x1122c | 0x11231 | 0x11233)
+            | (0x11206, 0x1122c)
+            | (0x1122c, 0x11230 | 0x11231)
+            | (0x11240, 0x1122e)
+            // Khudawadi
+            | (0x112b0, 0x112e0 | 0x112e5..=0x112e8)
+            // Tirhuta
+            | (0x11481, 0x114b0)
+            | (0x1148b | 0x1148d, 0x114ba)
+            | (0x114aa, 0x114b5 | 0x114b6)
+            // Modi
+            | (0x11600 | 0x11601, 0x11639 | 0x1163a)
+            // Takri
+            | (0x11680, 0x116ad | 0x116b4 | 0x116b5)
+            | (0x11686, 0x116b2)
+    )
+}
+
+/// Whether a Gurmukhi, Malayalam or Sinhala vowel sign drawn before its base moves in front of `base`:
+/// a letter or digit of its script, or a character the shaper takes for a letter.
+fn moves_before(sign: char, base: char) -> bool {
+    let in_block = u32::from(sign) & !0x7f == u32::from(base) & !0x7f;
+    match base {
+        '0'..='9' | '-' | '×' | '\u{2010}'..='\u{2014}' | DOTTED_CIRCLE => true,
+        // The Universal shaper, which sets Sinhala, does not take these for letters.
+        '\u{2015}' | '\u{2022}' | '\u{25fb}'..='\u{25fe}' => u32::from(sign) < 0xd80,
+        // Ek onkar, the Malayalam avagraha and the dot reph do not take a vowel sign.
+        '\u{a74}' | '\u{d3d}' | '\u{d4e}' => false,
+        '\u{a66}'..='\u{a6f}' | '\u{d66}'..='\u{d6f}' | '\u{de6}'..='\u{def}' => in_block,
+        _ => in_block && base.is_alphabetic() && !unicode_normalization::char::is_combining_mark(base) && !splits_vowel_pair(base, sign),
+    }
+}
+
+/// The Indic and Universal shapers' preprocessing: a dotted circle, mapped or not, separates the pairs
+/// of `splits_vowel_pair`, and ra and virama from the letter I. A vowel sign drawn before its base then
+/// moves in front of the circle.
+fn insert_dotted_circles(shaper: ShaperNormalization, chars: &[char], mapped: &impl Fn(&char) -> bool, reading: Reading) -> Vec<char> {
+    let drawn_before_base = |ch: char| matches!(ch, '\u{a3f}' | '\u{d46}' | '\u{dd9}' | '\u{dda}' | '\u{ddc}'..='\u{dde}');
+    let mut out = Vec::with_capacity(chars.len() + 1);
+    let mut rest = chars;
+    while let Some((&first, tail)) = rest.split_first() {
+        // The second character of one split pair does not start another, so after a circle it can stand
+        // next to a sign it splits from elsewhere. An input that starts with it reads as typed after a
+        // consonant, where the shaper does insert the circle.
+        let split_off = reading == Reading::Shaped && matches!(first, '\u{ac5}' | '\u{1122c}') && out.last() == Some(&DOTTED_CIRCLE);
+        out.push(first);
+        rest = tail;
+        if let ('\u{930}', ['\u{94d}', '\u{907}', after @ ..]) = (first, tail) {
+            out.extend(['\u{94d}', DOTTED_CIRCLE, '\u{907}']);
+            rest = after;
+            continue;
+        }
+        let Some((&second, after)) = tail.split_first().filter(|&(&second, _)| !split_off && splits_vowel_pair(first, second)) else { continue };
+        let parts = shaper.decompose(second, mapped).unwrap_or_else(|| vec![second]);
+        let moved = usize::from(drawn_before_base(parts[0]));
+        let moved_before_base = after.first().is_some_and(|&ch| moves_before(second, ch));
+        // The circle follows a vowel sign that moved, so a ligature can end before it. In shaped
+        // characters the sign can also belong to the base after it.
+        if moved == parts.len() && (after.is_empty() || reading == Reading::Shaped && moved_before_base) {
+            continue;
+        }
+        out.extend_from_slice(&parts[..moved]);
+        out.push(DOTTED_CIRCLE);
+        out.extend_from_slice(&parts[moved..]);
+        rest = after;
+    }
+    out
+}
+
+fn is_leading_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1100}'..='\u{115f}' | '\u{a960}'..='\u{a97c}')
+}
+
+fn is_vowel_jamo(ch: char) -> bool {
+    matches!(ch, '\u{1160}'..='\u{11a7}' | '\u{d7b0}'..='\u{d7c6}')
+}
+
+fn is_trailing_jamo(ch: char) -> bool {
+    matches!(ch, '\u{11a8}'..='\u{11ff}' | '\u{d7cb}'..='\u{d7fb}')
+}
+
+/// Whether `chars` starts with a Hangul syllable or, at the end of an input, the start of one.
+fn starts_hangul_syllable(chars: &[char]) -> bool {
+    match chars {
+        ['\u{ac00}'..='\u{d7a3}', ..] => true,
+        [first, rest @ ..] => is_leading_jamo(*first) && rest.first().is_none_or(|&ch| is_vowel_jamo(ch)),
+        [] => false,
+    }
+}
+
+/// The text before a tone mark in a ligature input, as the Hangul shaper sees it.
+#[derive(Clone, Copy)]
+enum BeforeTone {
+    /// The start of the input.
+    Start,
+    /// Jamo of a syllable that starts before the input.
+    PartialSyllable,
+    /// A syllable without a tone mark, which starts at this index of the shaped characters.
+    Syllable(usize),
+    /// Anything a tone mark does not attach to, a syllable with a tone mark included.
+    Other,
+}
+
+/// The Hangul shaper's preprocessing, with each character's class for the mark sort that follows.
+/// Jamo join into a mapped syllable. A syllable without a glyph, or one before a trailing jamo it
+/// does not join, splits into mapped jamo.
+///
+/// `tone_has_advance` tells whether a tone mark has an advance in the font. One that does moves in
+/// front of its syllable, and one without stays after it. A mapped dotted circle stands in for a missing
+/// syllable. With `None`, tone marks stay where they are entered.
+fn preprocess_hangul(
+    chars: &[char],
+    mapped: impl Fn(&char) -> bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    reading: Reading,
+) -> Vec<(char, u8)> {
+    let shaped = reading == Reading::Shaped;
+    let mut out = Vec::with_capacity(chars.len());
+    let mut before = BeforeTone::Start;
+    let mut next_has_tone = false;
+    let mut rest = chars;
+    while let Some((&ch, tail)) = rest.split_first() {
+        let start = out.len();
+        let used = push_hangul_syllable(rest, &mapped, &mut out);
+        if used > 0 {
+            rest = &rest[used..];
+            before = if next_has_tone { BeforeTone::Other } else { BeforeTone::Syllable(start) };
+            next_has_tone = false;
+            continue;
+        }
+        rest = tail;
+        let class = shaper_class(ch);
+        let Some(has_advance) = tone_has_advance.filter(|_| matches!(ch, '\u{302e}' | '\u{302f}')) else {
+            out.push((ch, class));
+            let continues_syllable = is_vowel_jamo(ch) || is_trailing_jamo(ch);
+            before = match before {
+                BeforeTone::Start | BeforeTone::PartialSyllable if continues_syllable => BeforeTone::PartialSyllable,
+                _ => BeforeTone::Other,
+            };
+            continue;
+        };
+        let circle = mapped(&DOTTED_CIRCLE).then_some((DOTTED_CIRCLE, 0));
+        match before {
+            // The tone mark of the syllable after it.
+            _ if shaped && has_advance(ch) && starts_hangul_syllable(rest) => {
+                out.push((ch, class));
+                next_has_tone = true;
+            }
+            BeforeTone::Syllable(start) => out.insert(if has_advance(ch) { start } else { out.len() }, (ch, class)),
+            _ if has_advance(ch) => {
+                let complete = matches!(before, BeforeTone::PartialSyllable) || rest.first() == Some(&DOTTED_CIRCLE);
+                out.push((ch, class));
+                out.extend(circle.filter(|_| !(rest.is_empty() || shaped && complete)));
+            }
+            _ => {
+                let complete = !matches!(before, BeforeTone::Other) || out.last().is_some_and(|&(ch, _)| ch == DOTTED_CIRCLE);
+                out.extend(circle.filter(|_| !(shaped && complete)));
+                out.push((ch, class));
+            }
+        }
+        before = BeforeTone::Other;
+    }
+    out
+}
+
+/// Appends the shaped form of the Hangul syllable that `chars` starts with to `out`. Returns the
+/// number of characters it takes, 0 when there is no syllable.
+fn push_hangul_syllable(chars: &[char], mapped: &impl Fn(&char) -> bool, out: &mut Vec<(char, u8)>) -> usize {
+    use unicode_normalization::char::{compose, decompose_canonical};
+    match *chars {
+        [l, v, ref after @ ..] if is_leading_jamo(l) && is_vowel_jamo(v) => {
+            let t = after.first().copied().filter(|&ch| is_trailing_jamo(ch));
+            let used = 2 + usize::from(t.is_some());
+            let composed = compose(l, v).and_then(|lv| match t {
+                Some(t) => compose(lv, t),
+                None => Some(lv),
+            });
+            match composed.filter(mapped) {
+                Some(s) => out.push((s, 0)),
+                None => out.extend(chars[..used].iter().map(|&jamo| (jamo, 0))),
+            }
+            used
+        }
+        [s @ '\u{ac00}'..='\u{d7a3}', ref after @ ..] => {
+            let has_glyph = mapped(&s);
+            let lv = (u32::from(s) - 0xac00) % 28 == 0;
+            let t = after.first().copied().filter(|&ch| lv && is_trailing_jamo(ch));
+            if let Some(joined) = t.and_then(|t| compose(s, t)).filter(mapped) {
+                out.push((joined, 0));
+                return 2;
+            }
+            if !has_glyph || t.is_some() {
+                let mut parts = Vec::new();
+                decompose_canonical(s, |part| parts.push(part));
+                if parts.iter().all(mapped) {
+                    out.extend(parts.into_iter().chain(t.filter(|_| has_glyph)).map(|part| (part, 0)));
+                    return 1 + usize::from(has_glyph);
+                }
+            }
+            out.push((s, 0));
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// Sorts runs of up to 32 marks by modified class, preserving the order of equal classes before
+/// applying the Hebrew or Arabic shaper's reordering.
+fn sort_marks(chars: &mut [(char, u8)], shaper: ShaperNormalization) {
+    for run in chars.chunk_by_mut(|a, b| (a.1 == 0) == (b.1 == 0)) {
+        if run.len() > 32 || run[0].1 == 0 {
+            continue;
+        }
+        run.sort_by_key(|&(_, class)| class);
+        match shaper {
+            ShaperNormalization::Hebrew => {
+                // Move meteg or a below mark before sheva or hiriq after patah or qamats.
+                if let Some(i) = run.windows(3).position(|w| matches!((w[0].1, w[1].1, w[2].1), (20 | 21, 22 | 23, 25 | 220))) {
+                    run.swap(i + 1, i + 2);
+                }
+            }
+            ShaperNormalization::Arabic => reorder_arabic_marks(run),
+            _ => {}
+        }
+    }
+}
+
+/// Moves leading modifier marks of each class to the front and assigns the classes used during
+/// recomposition.
+fn reorder_arabic_marks(run: &mut [(char, u8)]) {
+    let mut start = 0;
+    let mut i = 0;
+    for (class, moved_class) in [(220, 25), (230, 26)] {
+        i += run[i..].iter().take_while(|&&(_, current)| current < class).count();
+        let count = run[i..]
+            .iter()
+            .take_while(|&&(ch, current)| {
+                current == class
+                    && matches!(
+                        u32::from(ch),
+                        0x0654 | 0x0655 | 0x0658 | 0x06dc | 0x06e3 | 0x06e7 | 0x06e8 | 0x08ca | 0x08cb | 0x08cd | 0x08ce | 0x08cf | 0x08d3 | 0x08f3
+                    )
+            })
+            .count();
+        if count == 0 {
+            continue;
+        }
+        run[start..i + count].rotate_right(count);
+        for (_, class) in &mut run[start..start + count] {
+            *class = moved_class;
+        }
+        start += count;
+        i += count;
+    }
+}
+
+/// Joins each unblocked mark to the preceding starter when `compose` gives a composite for
+/// the pair.
+fn compose_marks(chars: Vec<(char, u8)>, compose: impl Fn(char, char) -> Option<char>) -> Vec<char> {
+    use unicode_normalization::char::is_combining_mark;
+    let mut out = Vec::<(char, u8)>::with_capacity(chars.len());
+    let mut starter = 0;
+    for (ch, class) in chars {
+        let unblocked = out.last().is_some_and(|last| out.len() - 1 == starter || last.1 < class);
+        if is_combining_mark(ch)
+            && unblocked
+            && let Some(composite) = compose(out[starter].0, ch)
+        {
+            out[starter] = (composite, shaper_class(composite));
+            continue;
+        }
+        out.push((ch, class));
+        if class == 0 {
+            starter = out.len() - 1;
+        }
+    }
+    out.into_iter().map(|(ch, _)| ch).collect()
+}
+
+/// Rejects a substitution input that the shaper changes before substitution. The error suggests the
+/// changed characters when `fits` accepts them as an input of the same kind of rule and the shaper
+/// keeps them, and otherwise asks for other mapped glyphs.
+fn check_normalization(
+    letters: &Letters,
+    sequence: &str,
+    hebrew_mark_positioning: bool,
+    tone_has_advance: Option<&dyn Fn(char) -> bool>,
+    fits: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let composition = |text: &str, reading| mapped_composition(letters, text, hebrew_mark_positioning, tone_has_advance, reading);
+    let kept = |text: &str| composition(text, Reading::Shaped).is_none();
+    if kept(sequence) {
+        return Ok(());
+    }
+    match composition(sequence, Reading::Typed).filter(|typed| fits(typed) && kept(typed)) {
+        Some(typed) => Err(format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{typed}")),
+        None => Err(format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{sequence}")),
+    }
 }
 
 /// The number of characters a ligature of `input` stands for in text: its grapheme clusters, the
@@ -391,6 +1097,19 @@ fn ligatures_by_first(rules: &BTreeMap<Vec<char>, char>) -> LigaturesByFirst<'_>
 /// Whether the text belongs to a single script run.
 fn fits_script_run(text: &str) -> bool {
     script_runs(text, 0..text.len(), false).len() == 1
+}
+
+/// Whether the text belongs to a single script run and text direction.
+fn fits_script_and_direction(text: &str) -> bool {
+    fits_script_run(text) && unicode_bidi::BidiInfo::new(text, None).levels.windows(2).all(|levels| levels[0] == levels[1])
+}
+
+/// Whether contextual rules support the script of every character in `input`.
+fn fits_contextual_scripts(input: &str) -> bool {
+    input.chars().all(|ch| {
+        matches!(ch.script(), WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common)
+            && !matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
+    })
 }
 
 fn record_caret_source(sources: &mut BTreeMap<usize, String>, count: usize, source: &str) {
@@ -531,16 +1250,24 @@ impl Features {
             Some(ch) => self.character_masters(ch)?.map(|masters| (ch, masters)).into_iter().collect(),
             None => self.metric_masters()?,
         };
-        // Custom bearings measure the drawn weight masters together before components are joined.
-        for (base, masters) in families {
-            let family = || std::iter::once(base).chain(masters.iter().copied());
-            if family().any(|ch| self.glyph_metrics.contains_key(&ch))
-                && let Some(ch) = family().find(|ch| composed.contains(ch))
-            {
-                return Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}"));
-            }
+        let families = families.into_iter().map(|(base, masters)| std::iter::once(base).chain(masters).collect()).collect();
+        match self.composed_metric_masters(&composed, families).first() {
+            Some(ch) => Err(format!("Draw the weight masters of a glyph with custom metrics instead of composing them.\n{ch}")),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The first composed glyph of each weight family whose drawn glyphs have custom metrics. Custom bearings measure
+    /// the drawn weight masters together before components are joined. Metrics on a composed glyph are an error of their own.
+    pub(crate) fn composed_metric_masters(&self, composed: &BTreeSet<char>, families: Vec<Vec<char>>) -> Vec<char> {
+        if self.true_type_bearings == Some(false) {
+            return Vec::new();
+        }
+        families
+            .into_iter()
+            .filter(|family| family.iter().any(|ch| self.glyph_metrics.contains_key(ch) && !composed.contains(ch)))
+            .filter_map(|family| family.into_iter().find(|ch| composed.contains(ch)))
+            .collect()
     }
 
     fn component_plan(
@@ -564,28 +1291,89 @@ impl Features {
         Ok(anchors)
     }
 
-    fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
+    /// Check the preview settings, the italic angle and the metadata, which need no glyph mapping.
+    fn validate_variation_values(&self) -> Result<(), String> {
+        let mut variation_pairs = BTreeSet::new();
+        for sequence in &self.variation_sequences {
+            if !craft_font_cmap::is_variation_selector(sequence.selector) || craft_font_cmap::is_variation_selector(sequence.base) {
+                return Err(format!(
+                    "Use a base character and a Unicode variation selector.\n{} U+{:04X}",
+                    sequence.base,
+                    u32::from(sequence.selector)
+                ));
+            }
+            if !variation_pairs.insert((sequence.base, sequence.selector)) {
+                return Err(format!("Duplicate Unicode variation sequence.\n{} U+{:04X}", sequence.base, u32::from(sequence.selector)));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_values(&self) -> Result<(), String> {
+        self.validate_variation_values()?;
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
+        if !(75..=100).contains(&self.preview_width) || !(-12..=0).contains(&self.preview_slant) || (self.slant_axis && self.style.italic()) {
+            return Err("Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.".into());
+        }
+        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
+        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
+        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
+            return Err("Choose distinct OpenType preview tags.".into());
+        }
+        if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
+            return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
+        }
+        self.metadata.validate()
+    }
+
+    pub(crate) fn check_variation_mappings(&self, nominal: impl Fn(char) -> bool, named: impl Fn(&str) -> bool) -> Result<(), String> {
+        self.validate_variation_values()?;
+        for sequence in &self.variation_sequences {
+            match &sequence.glyph {
+                Some(name) if !named(name) => {
+                    return Err(format!("Map the variation sequence to an existing named glyph.\n{name}"));
+                }
+                None if !nominal(sequence.base) && !matches!(sequence.base, ' ' | '\u{a0}') => {
+                    return Err(format!("Map a nominal glyph before declaring a default variation sequence.\n{}", sequence.base));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
+        self.validate_values()?;
         let glyph = |s: &str| -> Result<char, String> {
             one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         self.font_metrics.validate(letters.baseline)?;
-        let mut plan = Plan { font_metrics: self.font_metrics, ..Default::default() };
-        self.metadata.validate()?;
+        let mut plan = Plan { font_metrics: self.font_metrics, gradient_sources: letters.plan.gradient_sources.clone(), ..Default::default() };
         plan.metadata.clone_from(&self.metadata);
+        self.check_variation_mappings(|ch| letters.contains_key(&ch), |name| letters.named_glyphs.contains_key(name))?;
+        plan.variation_sequences.clone_from(&self.variation_sequences);
+        // The exported GPOS lists its `mark` feature under DFLT and every positioned script, so the
+        // shaper finds it for Hebrew text whenever the font positions marks.
+        let marks_positioned = crate::font_components::anchors_position_marks(letters, &self.base_anchors, &self.mark_anchors);
+        let all_mapped = |input: &str| input.chars().all(|ch| letters.contains_key(&ch));
+        let has_advance = |ch: char| match self.glyph_metrics.get(&ch) {
+            Some(metric) => metric.advance > 0,
+            None => letters.get(&ch).is_some_and(|(_, advance)| *advance > 0),
+        };
         for (seq, dst) in rules(&self.ligatures)? {
             let chars: Vec<_> = seq.chars().collect();
             if !(2..=32).contains(&chars.len()) {
                 return Err("Use 2 to 32 characters per ligature.".into());
             }
-            check_normalization(letters, seq)?;
-            let bidi = unicode_bidi::BidiInfo::new(seq, None);
-            if script_runs(seq, 0..seq.len(), false).len() > 1 || bidi.levels.windows(2).any(|p| p[0] != p[1]) {
+            check_normalization(letters, seq, marks_positioned, Some(&has_advance), |input| {
+                (2..=32).contains(&input.chars().count()) && all_mapped(input) && fits_script_and_direction(input)
+            })?;
+            if !fits_script_and_direction(seq) {
                 return Err(format!("Keep each ligature in one script and text direction.\n{seq}"));
             }
-            if chars.iter().any(|ch| !letters.contains_key(ch)) || plan.ligatures.insert(chars, glyph(dst)?).is_some() {
+            if !all_mapped(seq) || plan.ligatures.insert(chars, glyph(dst)?).is_some() {
                 return Err(format!("Use a unique sequence of 2 to 32 mapped characters for each ligature.\n{seq}"));
             }
         }
@@ -606,9 +1394,22 @@ impl Features {
             let base = glyph(src)?;
             let mut layers = Vec::new();
             for part in values.split('+') {
-                let invalid = "Enter color layers as A=B#FF0000+C#0044FF.";
-                let (layer, hex) = part.split_once('#').ok_or(invalid)?;
-                layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                let invalid = "Enter color layers as A=B#FF0000+C@gradient.";
+                if let Some(source) = part.strip_suffix("@gradient") {
+                    let source = glyph(source)?;
+                    if let Some(paint) = plan.gradient_sources.get(&source) {
+                        let color = crate::font_gradients::colors(paint).next().ok_or("A gradient layer needs color stops.")?;
+                        plan.gradient_layers.insert((base, layers.len()), paint.clone());
+                        layers.push((source, color));
+                    } else if build {
+                        return Err(format!("Draw a gradient on the layer artboard.\n{source}"));
+                    } else {
+                        layers.push((source, [0, 0, 0]));
+                    }
+                } else {
+                    let (layer, hex) = part.split_once('#').ok_or(invalid)?;
+                    layers.push((glyph(layer)?, parse_color(hex).ok_or(invalid)?));
+                }
             }
             if plan.layers.insert(base, layers).is_some() {
                 return Err("Enter one color layer list per character.".into());
@@ -618,11 +1419,19 @@ impl Features {
         if self.palettes.len() > 15 || self.preview_palette > self.palettes.len() || (!self.palettes.is_empty() && plan.layers.is_empty()) {
             return Err("Use at most 15 extra palettes with color layers and select an existing palette.".into());
         }
-        let colors: std::collections::BTreeSet<_> = plan.layers.values().flatten().map(|(_, rgb)| *rgb).collect();
+        let colors: std::collections::BTreeSet<_> = plan
+            .layers
+            .values()
+            .flatten()
+            .map(|(_, rgb)| *rgb)
+            .chain(plan.gradient_layers.values().flat_map(crate::font_gradients::colors))
+            .collect();
         for palette in &self.palettes {
             let mut replacements = BTreeMap::new();
             for (key, &rgb) in palette {
-                let source = parse_color(key).filter(|c| colors.contains(c)).ok_or("Use a color from the glyph layers in the palette.")?;
+                let source = parse_color(key)
+                    .filter(|c| colors.contains(c) || (!build && self.layers.contains("@gradient")))
+                    .ok_or("Use a color from the glyph layers in the palette.")?;
                 if replacements.insert(source, rgb).is_some() {
                     return Err("Enter each source color once per palette.".into());
                 }
@@ -654,23 +1463,12 @@ impl Features {
                 return Err("Give each weight from 401 to 900 a distinct style name using letters, numbers, spaces or hyphens.".into());
             }
         }
-        if !(-45..=45).contains(&self.italic_angle) || (!self.style.italic() && self.italic_angle != 0) {
-            return Err("Use an angle from -45 to 45 degrees for italic styles.".into());
-        }
         plan.style = self.style;
         plan.italic_angle = self.italic_angle;
         plan.weight_instances.clone_from(&self.weight_instances);
         plan.intermediate_masters = self.intermediate_master_rules(&plan.masters, &glyph, None)?;
-        if !(75..=100).contains(&self.preview_width) || !(-12..=0).contains(&self.preview_slant) || (self.slant_axis && self.style.italic()) {
-            return Err("Use a preview width from 75 to 100 and a slant from -12 to 0. Start a slant axis with upright outlines.".into());
-        }
         plan.width_axis = self.width_axis;
         plan.slant_axis = self.slant_axis;
-        let tags: std::collections::BTreeSet<_> = Self::preview_tags().collect();
-        let previews: std::collections::BTreeSet<_> = self.preview_features.iter().collect();
-        if previews.len() != self.preview_features.len() || previews.into_iter().any(|tag| !tags.contains(tag)) {
-            return Err("Choose distinct OpenType preview tags.".into());
-        }
         let mut add_replacements = |tag, text: &str| -> Result<(), String> {
             let mut substitutions = BTreeMap::new();
             for (input, output) in rules(text)? {
@@ -709,20 +1507,21 @@ impl Features {
                 return Err("Enter three characters for each contextual alternate, as in ABA=C.".into());
             };
             let replacement = glyph(output)?;
-            check_normalization(letters, input)?;
-            if input.chars().any(|ch| {
-                !matches!(
-                    ch.script(),
-                    WritingSystem::Latin | WritingSystem::Greek | WritingSystem::Cyrillic | WritingSystem::Hangul | WritingSystem::Common
-                ) || matches!(u32::from(ch), 0x1100..=0x11ff | 0xa960..=0xa97f | 0xd7b0..=0xd7ff)
-            }) {
+            // A tone mark after the last syllable can belong to the next syllable of the text, so the
+            // rule still applies and keeps the tone mark where it is entered.
+            check_normalization(letters, input, marks_positioned, None, |normalized| {
+                normalized.chars().count() == 3
+                    && normalized.chars().nth(1) == Some(base)
+                    && fits_contextual_scripts(normalized)
+                    && all_mapped(normalized)
+                    && fits_script_and_direction(normalized)
+            })?;
+            if !fits_contextual_scripts(input) {
                 return Err("Use unmixed Latin, Greek, Cyrillic or composed Hangul characters in contextual rules.".into());
             }
-            let bidi = unicode_bidi::BidiInfo::new(input, None);
-            if [before, base, after].iter().any(|c| !letters.contains_key(c))
+            if !all_mapped(input)
                 || replacement == base
-                || script_runs(input, 0..input.len(), false).len() > 1
-                || bidi.levels.windows(2).any(|levels| levels[0] != levels[1])
+                || !fits_script_and_direction(input)
                 || plan.contextual.insert((before, base, after), replacement).is_some()
             {
                 return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
@@ -805,14 +1604,8 @@ impl Features {
             if letters[&ch].0.is_empty() {
                 continue;
             }
-            let reference = self.bearing_reference(letters, ch, plan.weight_sources(ch))?;
-            plan.bearing_placements.insert(
-                ch,
-                BearingPlacement {
-                    offset: i32::from(metric.left_bearing) - i32::from(reference),
-                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
-                },
-            );
+            let placement = self.bearing_placement(letters, ch, metric, plan.weight_sources(ch))?;
+            plan.bearing_placements.insert(ch, placement);
         }
         self.apply_advances(letters);
         // Components use their sources as placed in the font, after custom metrics.
@@ -832,11 +1625,63 @@ impl Features {
                 if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                     return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
                 }
+                // The shaper puts a tone mark with an advance in front of its syllable or dotted circle
+                // and one without after it, so a mark that gains an advance can change place at that weight.
+                let shaped_with = |input: &[char], advance: bool| {
+                    let tone_has_advance = |ch: char| if ch == base { advance } else { letters[&ch].1 > 0 };
+                    mapped_composition(letters, &String::from_iter(input), marks_positioned, Some(&tone_has_advance), Reading::Typed)
+                };
+                if build
+                    && matches!(base, '\u{302e}' | '\u{302f}')
+                    && letters[&base].1 == 0
+                    && letters[&master].1 > 0
+                    && plan.ligatures.keys().any(|input| input.contains(&base) && shaped_with(input, false) != shaped_with(input, true))
+                {
+                    return Err(format!(
+                        "Give the weight masters of a tone mark in a ligature an advance of 0, as the tone mark has.\n{base}={master}"
+                    ));
+                }
                 plan.anchors.check_weight_anchors(base, master, check_horizontal && placed(base) && placed(master))?;
             }
         }
         letters.plan = plan;
         Ok(())
+    }
+
+    fn bearing_placement(
+        &self,
+        letters: &Letters,
+        ch: char,
+        metric: &GlyphMetrics,
+        masters: impl Iterator<Item = char>,
+    ) -> Result<BearingPlacement, String> {
+        let reference = self.bearing_reference(letters, ch, masters)?;
+        Ok(BearingPlacement {
+            offset: i32::from(metric.left_bearing) - i32::from(reference),
+            point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+        })
+    }
+
+    /// How far export moves `ch` to its custom bearing, measured with the weight masters in `letters`' plan that
+    /// `usable` accepts. `None` when the glyph has no custom metrics or does not convert.
+    pub(crate) fn custom_offset(&self, letters: &Letters, ch: char, usable: impl Fn(char) -> bool) -> Option<i32> {
+        let metric = self.glyph_metrics.get(&ch)?;
+        let masters = letters.plan.weight_sources(ch).filter(|&master| usable(master));
+        self.bearing_placement(letters, ch, metric, masters).ok().map(|placement| placement.offset)
+    }
+
+    /// Converts `ch` at its custom bearing as TrueType export does, together with the weight masters in `letters`'
+    /// plan. Masters that do not convert with the glyph are left to the master comparison.
+    pub(crate) fn check_bearing(&self, letters: &mut Letters, ch: char) -> Result<(), String> {
+        let Some(metric) = self.glyph_metrics.get(&ch) else { return Ok(()) };
+        if base_outline(letters, ch).is_err() {
+            letters.plan.drop_weight_sources(ch, |_| false);
+        }
+        let placement = self.bearing_placement(letters, ch, metric, letters.plan.weight_sources(ch))?;
+        letters.plan.bearing_placements.insert(ch, placement);
+        let placed = base_outline(letters, ch).map(drop);
+        letters.plan.bearing_placements.remove(&ch);
+        placed
     }
 
     fn validate_metrics(&self, letters: &Letters) -> Result<(), String> {
@@ -951,6 +1796,59 @@ impl Features {
             }
         }
         Ok(masters)
+    }
+
+    /// Resolve the saved links against the current drawing and numeric metrics. Keep the previous
+    /// values on any error, including a missing source, cycle or an out-of-range result.
+    pub fn updated_linked_metrics(&self, letters: &Letters) -> Result<BTreeMap<char, GlyphMetrics>, String> {
+        use craft_font_metrics::{Links, Spacing, resolve};
+        let links: BTreeMap<String, Links> = self.glyph_metric_links.iter().map(|(ch, links)| (ch.to_string(), links.clone())).collect();
+        let mut needed: BTreeSet<String> = links.keys().cloned().collect();
+        for link in links.values().flat_map(|links| [&links.advance, &links.left, &links.right]).flatten() {
+            needed.insert(link.glyph.clone());
+        }
+        let composed = crate::font_components::targets(&self.components)?;
+        let attached_marks = crate::font_components::attached_marks(&self.base_anchors, &self.mark_anchors);
+        let mut measured = BTreeMap::new();
+        for glyph in needed {
+            let ch = one_char(&glyph).ok_or_else(|| format!("Use one mapped character for a metric link.\n{glyph}"))?;
+            if composed.contains(&ch) {
+                return Err(format!("Link the metrics of drawn glyphs or the first component instead.\n{ch}"));
+            }
+            let (path, advance) = letters.get(&ch).ok_or_else(|| format!("Link a mapped glyph.\n{ch}"))?;
+            if path.is_empty() {
+                return Err(format!("Draw the glyph before linking its metrics.\n{ch}"));
+            }
+            let (min, max) = if self.true_type_bearings == Some(false) {
+                let bounds = crate::font_formats::cubic_bounds(path)?;
+                (bounds.x_min, bounds.x_max)
+            } else {
+                let masters = self.character_masters(ch)?;
+                let outline = Self::true_type_metric_outline(letters, ch, masters.into_iter().flatten())?;
+                (outline.bbox.x_min, outline.bbox.x_max)
+            };
+            // An attached mark without custom metrics exports with an advance of zero.
+            let default_advance = if attached_marks.contains(&ch) { 0 } else { *advance };
+            let (advance, left) = self.glyph_metrics.get(&ch).map_or((default_advance, min), |metric| (metric.advance, metric.left_bearing));
+            let advance = i32::from(advance);
+            let left = i32::from(left);
+            let width = i32::from(max) - i32::from(min);
+            measured.insert(glyph, Spacing { advance, left, right: advance - left - width });
+        }
+        let resolved = resolve(&measured, &links).map_err(|error| error.to_string())?;
+        let mut metrics = self.glyph_metrics.clone();
+        for &ch in self.glyph_metric_links.keys() {
+            let spacing = resolved.get(&ch.to_string()).ok_or_else(|| format!("Missing linked metrics.\n{ch}"))?;
+            let advance = u16::try_from(spacing.advance).ok().filter(|value| *value <= 16000);
+            let left_bearing = i16::try_from(spacing.left).ok().filter(|value| (-16000..=16000).contains(value));
+            match (advance, left_bearing) {
+                (Some(advance), Some(left_bearing)) => {
+                    metrics.insert(ch, GlyphMetrics { advance, left_bearing });
+                }
+                _ => return Err(format!("Keep linked metrics within 16,000 font units.\n{ch}")),
+            }
+        }
+        Ok(metrics)
     }
 
     pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
@@ -1118,7 +2016,28 @@ fn converted_masters(letters: &Letters, ch: char) -> Result<(SimpleGlyph, Vec<Si
     let mut compiled =
         std::iter::once(ch).chain(letters.plan.weight_sources(ch)).zip(crate::font_design::masters(&sources)?).map(|(ch, glyph)| position(ch, glyph));
     let regular = compiled.next().ok_or("Missing regular outline.")??;
-    Ok((regular, compiled.collect::<Result<_, _>>()?))
+    let compiled: Vec<_> = compiled.collect::<Result<_, _>>()?;
+    // Rounding to the font grid can reverse a thin contour that matched when it was drawn.
+    let rounded = |glyph: &SimpleGlyph| crate::font_design::glyph_path(glyph).ok_or("Remove stray points and collapsed contours.");
+    let regular_path = rounded(&regular)?;
+    for (master, glyph) in letters.plan.weight_sources(ch).zip(&compiled) {
+        if crate::font_design::contours_reverse(&regular_path, &rounded(glyph)?)? {
+            return Err(format!("Match the winding of corresponding weight contours.\n{ch}={master}"));
+        }
+    }
+    Ok((regular, compiled))
+}
+
+/// Converts a glyph with its weight masters and compares their points as variable export does.
+pub(crate) fn check_weight_masters(letters: &Letters, ch: char) -> Result<(), String> {
+    let rules = || letters.plan.weight_sources(ch).map(|master| format!("{ch}={master}")).collect::<Vec<_>>().join(" ");
+    let (regular, compiled) =
+        converted_masters(letters, ch).map_err(|error| if error.contains('\n') { error } else { format!("{error}\n{}", rules()) })?;
+    let advance = letters[&ch].1;
+    for (master, outline) in letters.plan.weight_sources(ch).zip(&compiled) {
+        weight_deltas(&regular, outline, advance, letters[&master].1).map_err(|error| format!("{error}\n{ch}={master}"))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn base_outline(letters: &Letters, ch: char) -> Result<SimpleGlyph, String> {
@@ -1299,6 +2218,7 @@ pub(crate) fn add_tables(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<Option<Gdef>, String> {
     let plan = &letters.plan;
@@ -1307,7 +2227,9 @@ pub(crate) fn add_tables(
     }
     let id = |ch: &char| GlyphId16::new(ids[ch]);
     add_gsub(font, letters, ids)?;
-    if !plan.layers.is_empty() {
+    if !plan.gradient_layers.is_empty() {
+        crate::font_gradients::add_tables(font, letters, ids)?;
+    } else if !plan.layers.is_empty() {
         let mut bases = Vec::new();
         let mut colors = Vec::new();
         let mut records = Vec::new();
@@ -1334,7 +2256,7 @@ pub(crate) fn add_tables(
         font.add_table(&Colr::new(bases.len() as u16, Some(bases), Some(records), layers)).map_err(|e| e.to_string())?;
     }
     if plan.is_variable() {
-        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, cff)?;
+        let (axis_count, caret_variations) = add_variations(font, name, letters, ids, named_ids, cff)?;
         return caret_gdef(letters, ids, axis_count, &caret_variations);
     }
     caret_gdef(letters, ids, 0, &BTreeMap::new())
@@ -1636,12 +2558,10 @@ fn add_variations(
     name: &mut Name,
     letters: &Letters,
     ids: &BTreeMap<char, u16>,
+    named_ids: &BTreeMap<String, u16>,
     cff: bool,
 ) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
-    if cff {
-        return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
-    }
     let definitions = [
         (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
         (plan.width_axis, b"wdth", "Width", 75, 100, 100),
@@ -1696,6 +2616,9 @@ fn add_variations(
         |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
     font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
     font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
+    if cff {
+        return cff2::add(font, letters, count as u16);
+    }
     let has_weight = !plan.masters.is_empty();
     let slant_axis = plan.slant_axis.then_some(usize::from(has_weight) + usize::from(plan.width_axis));
     let space =
@@ -1742,22 +2665,7 @@ fn add_variations(
             tuples.extend(combined_axes(&heavy_region, &base, &delta, plan));
             tuples.push(GlyphDeltas::new(heavy_region, delta));
         }
-        if plan.width_axis || plan.slant_axis {
-            let points: Vec<_> = regular.contours.iter().flat_map(|c| c.iter()).collect();
-            if points.len() > 12000 {
-                return Err("Simplify the variable glyph to at most 12,000 points.".into());
-            }
-            if plan.width_axis {
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.x) * -0.25).round() as i16, 0));
-                let advance = (f64::from(advance) * -0.25).round() as i16;
-                tuples.push(GlyphDeltas::new(tents(usize::from(has_weight), -1.), axis_deltas(deltas, advance)));
-            }
-            if let Some(axis) = slant_axis {
-                let shear = 12_f64.to_radians().tan();
-                let deltas = points.iter().map(|p| GlyphDelta::required((f64::from(p.y) * shear).round() as i16, 0));
-                tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
-            }
-        }
+        add_width_slant_deltas(&mut tuples, &regular, advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
         if plan.ligature_carets.contains_key(ch) {
             // Slant leaves advances unchanged, and regions with a zero slant peak apply at every slant.
             // In reverse order the single-axis tuples come before the combined tuples that correct them.
@@ -1781,11 +2689,46 @@ fn add_variations(
         }
         vars.push(GlyphVariations::new(id, tuples));
     }
+    for (name, (path, advance)) in &letters.named_glyphs {
+        let mut tuples = Vec::new();
+        if plan.width_axis || plan.slant_axis {
+            let glyph = crate::font_design::outline(path).map_err(|error| format!("{error}\n{name}"))?;
+            add_width_slant_deltas(&mut tuples, &glyph, *advance, plan.width_axis.then_some(usize::from(has_weight)), slant_axis, tents)?;
+        }
+        vars.push(GlyphVariations::new(GlyphId::new(u32::from(named_ids[name])), tuples));
+    }
     let gvar = Gvar::new(vars, count as u16).map_err(|e| format!("Invalid font variations.\n{e:?}"))?;
     font.add_table(&gvar).map_err(|e| e.to_string())?;
     Ok((count as u16, caret_variations))
 }
 
+fn add_width_slant_deltas(
+    tuples: &mut Vec<GlyphDeltas>,
+    outline: &SimpleGlyph,
+    advance: u16,
+    width_axis: Option<usize>,
+    slant_axis: Option<usize>,
+    tents: impl Fn(usize, f32) -> Vec<Tent>,
+) -> Result<(), String> {
+    if width_axis.is_none() && slant_axis.is_none() {
+        return Ok(());
+    }
+    let points: Vec<_> = outline.contours.iter().flat_map(|contour| contour.iter()).collect();
+    if points.len() > 12000 {
+        return Err("Simplify the variable glyph to at most 12,000 points.".into());
+    }
+    if let Some(axis) = width_axis {
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.x) * -0.25).round() as i16, 0));
+        let advance = (f64::from(advance) * -0.25).round() as i16;
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, advance)));
+    }
+    if let Some(axis) = slant_axis {
+        let shear = 12_f64.to_radians().tan();
+        let deltas = points.iter().map(|point| GlyphDelta::required((f64::from(point.y) * shear).round() as i16, 0));
+        tuples.push(GlyphDeltas::new(tents(axis, -1.), axis_deltas(deltas, 0)));
+    }
+    Ok(())
+}
 fn axis_deltas(deltas: impl Iterator<Item = GlyphDelta>, advance: i16) -> Vec<GlyphDelta> {
     deltas.chain([GlyphDelta::required(0, 0), GlyphDelta::required(advance, 0), GlyphDelta::required(0, 0), GlyphDelta::required(0, 0)]).collect()
 }
@@ -1869,6 +2812,108 @@ mod tests {
         Letters::from([('f', rect(180.)), ('i', rect(90.)), ('ﬁ', rect(340.)), ('A', rect(300.)), ('B', rect(500.)), ('C', rect(450.))])
     }
 
+    #[test]
+    fn variable_otf_preserves_cubic_weight_masters_and_combined_axes() -> Result<(), String> {
+        let mut glyphs = sample();
+        glyphs.glyphs.get_mut(&'B').unwrap().1 = 800;
+        glyphs.glyphs.get_mut(&'C').unwrap().1 = 700;
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Cubic Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        assert!(face.tables().cff2.is_some());
+        assert!(face.tables().hvar.is_some());
+        assert!(face.tables().gvar.is_none(), "CFF2 uses CharString variation data");
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!(face.variation_axes().len(), 3);
+        for (weight, right, advance) in [(400., 300, 600), (650., 450, 700), (900., 500, 800)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(right));
+            assert_eq!(face.glyph_hor_advance(id), Some(advance));
+        }
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(375));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert!(face.glyph_bounding_box(id).is_some_and(|r| r.x_max > 500));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_obtains_switching_side_bearings_from_the_cubic_outline() -> Result<(), String> {
+        let mut triangle = craft_geom::BezPath::new();
+        triangle.move_to((0., 0.));
+        triangle.line_to((-100., 1000.));
+        triangle.line_to((200., 0.));
+        triangle.close_path();
+        let mut glyphs = Letters::from([('A', (triangle.clone(), 600))]);
+        Features { slant_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Slant Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_eq!(&hvar[12..20], &[0; 8], "Cubic outline bounds supply side bearings when extrema can switch");
+        for (slant, left) in [(0., -100), (-6., 0), (-12., 0)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), slant).ok_or("Missing slant axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(left));
+            assert_eq!(face.glyph_hor_advance(id), Some(600));
+        }
+        let mut glyphs = Letters::from([('A', (triangle, 600))]);
+        Features { width_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Width Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_ne!(&hvar[12..16], &[0; 4], "Positive width scaling retains linear side-bearing maps");
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        // Verify the stored metric and HVAR delta directly; ttf-parser's negative
+        // side-bearing convenience accessor adds 0.5 before truncation toward zero.
+        assert_eq!(face.tables().hmtx.and_then(|hmtx| hmtx.side_bearing(id)), Some(-100));
+        assert_eq!(face.tables().hvar.and_then(|hvar| hvar.left_side_bearing_offset(id, face.variation_coordinates())), Some(25.0));
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(-75));
+        assert_eq!(face.glyph_hor_advance(id), Some(450));
+        Ok(())
+    }
+
+    #[test]
+    fn linked_metrics_measure_the_exported_advance_of_positioned_marks() -> Result<(), String> {
+        use craft_font_metrics::{Link, Links, Metric};
+
+        let mark = '\u{300}';
+        let rect = |width, advance| (Rect::new(20., 0., width, 650.).to_path(0.1), advance);
+        let drawing = || Letters::from([('A', rect(300., 600)), ('B', rect(500., 600)), (mark, rect(70., 100))]);
+        let mut glyphs = drawing();
+        let mut features = Features {
+            glyph_metric_links: BTreeMap::from([('B', Links { advance: Some(Link::new(mark.to_string(), Metric::Advance)), ..Default::default() })]),
+            ..Default::default()
+        };
+        assert_eq!(features.updated_linked_metrics(&glyphs)?[&'B'].advance, 100, "an unpositioned mark retains its measured advance");
+        features.base_anchors = "A=top:100:650".into();
+        features.mark_anchors = format!("{mark}=top:30:0");
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        assert_eq!(features.glyph_metrics[&'B'].advance, 0, "the link measures the mark as exported");
+        assert!(!features.glyph_metrics.contains_key(&mark), "the source has no custom metrics");
+        let mut positioned = drawing();
+        features.apply(&mut positioned)?;
+        assert_eq!(positioned[&mark].1, 0, "positioning supplies the default zero advance");
+        assert_eq!(positioned[&'B'].1, positioned[&mark].1, "the linked glyph follows the exported source");
+        features.glyph_metrics.insert(mark, GlyphMetrics { advance: 0, left_bearing: 20 });
+        features.glyph_metrics = features.updated_linked_metrics(&glyphs)?;
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs[&'B'].1, glyphs[&mark].1);
+        assert_eq!(glyphs[&mark].1, 0);
+        features.glyph_metrics.get_mut(&mark).ok_or("Missing custom mark metrics")?.advance = 100;
+        assert!(features.apply(&mut glyphs).is_err(), "invalid explicit metrics still fail export validation");
+        Ok(())
+    }
+
     #[derive(Default)]
     struct OutlinePoints(Vec<(f32, f32)>);
 
@@ -1896,6 +2941,69 @@ mod tests {
         let mut points = OutlinePoints::default();
         face.outline_glyph(id, &mut points).ok_or("Missing glyph outline")?;
         Ok(points.0)
+    }
+
+    #[test]
+    fn variable_otf_keeps_a_thin_contour_alongside_wider_art() -> Result<(), String> {
+        let mut glyphs = sample();
+        let mut alternate = craft_geom::Rect::new(100., 0., 200., 200.).to_path(0.1);
+        alternate.extend(craft_geom::Rect::new(2., 400., 3., 700.).to_path(0.1));
+        glyphs.named_glyphs.insert("A.alt".into(), (alternate, 700));
+        Features {
+            width_axis: true,
+            variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("A.alt".into()) }],
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Narrow Alternate", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let alternate = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing named alternate")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        let points = outline_points(&face, alternate)?;
+        let upper: Vec<_> = points.iter().filter(|(_, y)| *y > 300.).map(|(x, _)| *x).collect();
+        let left = upper.iter().copied().reduce(f32::min).ok_or("Missing upper contour")?;
+        let right = upper.iter().copied().reduce(f32::max).ok_or("Missing upper contour")?;
+        assert!(right > left, "the upper contour retains positive width");
+        assert!(points.iter().any(|(x, y)| *x > 50. && *y < 250.), "the wider lower contour stays in place");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_refuses_a_contour_that_reverses_on_the_grid() -> Result<(), String> {
+        let thin = craft_geom::BezPath::from_svg("M0,0 L1.49,2 L1.51,3 Z").map_err(|error| error.to_string())?;
+        let mut glyphs = Letters::from([('A', (thin, 600))]);
+        Features { width_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Thin Contour", "", "otf").expect_err("rounding reverses the contour");
+        assert!(error.contains("winding") && error.ends_with("\nA"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_fonts_reject_weight_master_winding_that_changes_on_the_grid() -> Result<(), String> {
+        let outer = "M-20,-20 L-20,20 L20,20 L20,-20 Z";
+        let base = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1,2 L1,3 Z")).map_err(|error| error.to_string())?;
+        let heavy = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1.49,2 L1.51,3 Z")).map_err(|error| error.to_string())?;
+        let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
+        Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
+        for format in ["otf", "ttf", "woff", "woff2"] {
+            let error = export(&glyphs, "Weight Counter", "", format).expect_err("rounding reverses the heavy counter");
+            assert!(error.contains("winding") && error.contains("\nA=B"), "{format}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variable_ttf_keeps_crossing_weight_masters_whose_rounded_lobes_balance() -> Result<(), String> {
+        let bow = |svg| craft_geom::BezPath::from_svg(svg).map_err(|error| error.to_string());
+        let (base, heavy) = (bow("M0,0 L10.2,0 L0,20 L10,20 Z")?, bow("M0,0 L12.2,0 L0,20 L12,20 Z")?);
+        let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
+        Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Crossing", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or("Missing weight axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_max), Some(12));
+        Ok(())
     }
 
     #[test]
@@ -2037,15 +3145,22 @@ mod tests {
         }
         features.weight_masters = "A=B".into();
         features.apply(&mut glyphs)?;
-        assert!(export(&glyphs, "Sample", "", "otf").is_err());
-        let bytes = export(&glyphs, "Sample", "", "ttf")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-        let id = face.glyph_index('A').ok_or("Missing A")?;
-        let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
-        assert_ne!(head[17] & 2, 0);
-        for (w, x) in [(400., 300), (650., 400), (900., 500)] {
-            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
-            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+        for kind in ["ttf", "otf"] {
+            let bytes = export(&glyphs, "Sample", "", kind)?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            assert!(face.tables().gsub.is_some());
+            assert!(face.is_color_glyph(id));
+            if kind == "otf" {
+                assert!(face.tables().cff2.is_some());
+                assert!(face.tables().hvar.is_some());
+            }
+            let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+            assert_ne!(head[17] & 2, 0);
+            for (w, x) in [(400., 300), (650., 400), (900., 500)] {
+                face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
+                assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+            }
         }
         Ok(())
     }
@@ -2241,16 +3356,616 @@ mod tests {
     }
 
     #[test]
-    fn ligature_caret_lists_count_ligature_inputs_with_out_of_order_marks() -> Result<(), String> {
+    fn ligature_rules_reject_out_of_order_marks_and_carets_count_reordered_ones() -> Result<(), String> {
         let mut glyphs = sample();
         let drawing = glyphs[&'A'].clone();
         for ch in ['a', '\u{315}', '\u{340}'] {
             glyphs.glyphs.insert(ch, drawing.clone());
         }
-        // U+0340 normalizes to unmapped U+0300, so the ligature rule passes the mapped NFC check.
-        let features = Features { ligatures: "a\u{315}\u{340}=A,fi=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        // The shaper sorts U+0340 (class 230) before U+0315 (class 232) and keeps the mapped U+0340.
+        let mut features = Features { ligatures: "a\u{315}\u{340}=A,fi=A".into(), ligature_carets: "A=100".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with out-of-order marks was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\na\u{340}\u{315}");
+        features.ligatures = "a\u{340}\u{315}=A,fi=A".into();
         let error = features.apply(&mut glyphs).err().ok_or("Carets were accepted for a ligature with conflicting counts")?;
-        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\na\u{315}\u{340}, fi");
+        assert_eq!(error, "Substitute ligatures with different numbers of characters to separate glyphs before setting carets.\na\u{340}\u{315}, fi");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_variation_selector_clusters() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['Å', '\u{30a}', '\u{323}', 'Ạ', '\u{fe00}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // Without the selector, the dot below can sort ahead of the ring in decomposed Å.
+        let features = Features { ligatures: "Å\u{323}\u{fe00}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['Å', '\u{323}', '\u{fe00}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_hebrew_marks_the_shaper_reorders() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{5d1}', '\u{5b7}', '\u{5b0}', '\u{5bd}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features = Features { ligatures: "\u{5d1}\u{5b7}\u{5b0}\u{5bd}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with out-of-order Hebrew marks was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{5d1}\u{5b7}\u{5bd}\u{5b0}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_arabic_marks_the_shaper_reorders() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{628}', '\u{651}', '\u{654}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The modifier hamza above moves before shadda.
+        let features = Features { ligatures: "\u{628}\u{651}\u{654}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with out-of-order Arabic marks was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{628}\u{654}\u{651}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_compose_hebrew_presentation_forms_without_mark_positioning() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{5d9}', '\u{5b4}', '\u{fb1d}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { ligatures: "\u{5d9}\u{5b4}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a composable Hebrew mark was accepted")?;
+        // A one-character ligature input is not allowed, so the error asks for other mapped glyphs.
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\n\u{5d9}\u{5b4}");
+
+        features.base_anchors = "\u{5d9}=top:100:650".into();
+        features.mark_anchors = "\u{5b4}=top:30:0".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['\u{5d9}', '\u{5b4}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_decompose_through_excluded_composites() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{fb2c}', '\u{5e9}', '\u{5bc}', '\u{5c1}', '\u{5b8}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // U+FB2C decomposes to U+FB49 and shin dot, and U+FB49 to shin and dagesh.
+        let features = Features { ligatures: "\u{fb2c}\u{5b8}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a decomposing presentation form was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{5e9}\u{5c1}\u{5bc}\u{5b8}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_mapped_composition_exclusions() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{5d9}', '\u{5b4}', '\u{fb1d}', '\u{5d4}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The shaper keeps the mapped U+FB1D, although NFC turns it into U+05D9 U+05B4.
+        let features = Features { ligatures: "\u{fb1d}\u{5d4}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['\u{fb1d}', '\u{5d4}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_rules_keep_mapped_singletons() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{212b}', 'Å', 'e', '\u{301}', 'é'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The shaper keeps the mapped U+212B, although NFC turns it into U+00C5.
+        let mut features = Features { contextual: "A\u{212b}B=C".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        features.contextual = "Ae\u{301}=C".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A contextual rule with a composable mark was accepted")?;
+        // A contextual rule needs three characters, so `Aé` is not suggested.
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\nAe\u{301}");
+        Ok(())
+    }
+
+    #[test]
+    fn contextual_rules_reject_normalization_that_changes_the_target() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['a', '\u{300}', '\u{315}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let features = Features { contextual: "a\u{315}\u{300}=B".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A contextual rule with out-of-order marks was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\na\u{315}\u{300}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_marks_the_shaper_composes() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['e', '\u{301}', '\u{327}', 'é'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { ligatures: "fe\u{301}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a composable mark was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\nfé");
+        // U+0327 (class 202) sorts first and its composite with e is not mapped. U+0301 still reaches e.
+        features.ligatures = "e\u{301}\u{327}=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a reordered composable mark was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\né\u{327}");
+        glyphs.glyphs.remove(&'é');
+        features.ligatures = "fe\u{301}=A".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['f', 'e', '\u{301}'].as_slice()), Some(&'A'));
+        // A mapped singleton next to its base decomposes, and its part composes with the base.
+        for ch in ['\u{340}', '\u{300}', 'À'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        features.ligatures = "A\u{340}=B".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a decomposing mark was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\nA\u{340}");
+        features.ligatures = "fA\u{340}=B".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a decomposing mark was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\nfÀ");
+        Ok(())
+    }
+
+    #[test]
+    fn normalization_errors_suggest_only_inputs_the_rule_accepts() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['a', 'e', '\u{300}', '\u{301}', '\u{340}', 'é'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // `Xé` is no ligature input while X is not mapped.
+        let mut features = Features { ligatures: "Xe\u{301}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with an unmapped character was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\nXe\u{301}");
+        glyphs.glyphs.insert('X', drawing);
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a composable mark was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\nXé");
+        // Contextual rules take no combining marks, so `aA` with U+0300 is not suggested.
+        features = Features { contextual: "aA\u{340}=C".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A contextual rule with a decomposing mark was accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\naA\u{340}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_split_sara_am_as_the_shaper_does() -> Result<(), String> {
+        for [consonant, tone, nikhahit, sara_aa, sara_am] in
+            [['\u{e01}', '\u{e48}', '\u{e4d}', '\u{e32}', '\u{e33}'], ['\u{e81}', '\u{ec8}', '\u{ecd}', '\u{eb2}', '\u{eb3}']]
+        {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            for ch in [consonant, tone, nikhahit, sara_am] {
+                glyphs.glyphs.insert(ch, drawing.clone());
+            }
+            let entered = format!("{consonant}{tone}{sara_am}");
+            let mut features = Features { ligatures: format!("{entered}=A"), ..Default::default() };
+            let error = features.apply(&mut glyphs).err().ok_or("Sara am was accepted without its parts")?;
+            assert_eq!(error, format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{entered}"));
+            glyphs.glyphs.insert(sara_aa, drawing);
+            // The nikhahit moves in front of the tone mark.
+            let shaped = format!("{consonant}{nikhahit}{tone}{sara_aa}");
+            let error = features.apply(&mut glyphs).err().ok_or("Sara am was accepted in a ligature")?;
+            assert_eq!(error, format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{shaped}"));
+            features.ligatures = format!("{shaped}=A");
+            features.apply(&mut glyphs)?;
+            let (_, layout) = caret_layout(export(&glyphs, "Sara Am Proof", "", "ttf")?, "Sara Am Proof", &entered);
+            assert_eq!(layout.glyphs.len(), 1, "typed sara am forms the ligature: {entered}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_sort_marks_by_the_shaper_classes() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{f40}', '\u{340}', '\u{fc6}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // The shaper sorts U+0FC6 after every other mark, although its Unicode class is 220.
+        let mut features = Features { ligatures: "\u{f40}\u{340}\u{fc6}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        features.ligatures = "\u{f40}\u{fc6}\u{340}=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with out-of-order marks was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{f40}\u{340}\u{fc6}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowels_the_khmer_shaper_splits_again() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{1780}', '\u{17be}', '\u{17c1}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        // Every spelling with U+17BE gains another U+17C1, so no input text keeps the split form and
+        // both spellings stay as entered.
+        let mut features = Features { ligatures: "\u{1780}\u{17be}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        features.ligatures = "\u{17c1}\u{1780}\u{17be}=A".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['\u{17c1}', '\u{1780}', '\u{17be}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_khmer_prebase_reordering() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{1780}', '\u{1781}', '\u{179a}', '\u{17d2}', '\u{17c1}'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (typed, shaped) in [
+            ("\u{1780}\u{17c1}", "\u{17c1}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{1781}\u{17c1}", "\u{17c1}\u{1780}\u{17d2}\u{1781}"),
+            ("\u{1780}\u{17d2}\u{179a}", "\u{17d2}\u{179a}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{179a}\u{17c1}", "\u{17c1}\u{17d2}\u{179a}\u{1780}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A pre-base vowel between two bases can belong to the latter syllable.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "\u{1780}\u{17c1}\u{1781}")?, None);
+        assert!(forms_ligature(&glyphs, "\u{1780}\u{1781}\u{17c1}", 'A')?);
+        for (typed, shaped) in [
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}", "\u{1780}\u{17d2}\u{179a}\u{1781}"),
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}\u{17c1}", "\u{1780}\u{17c1}\u{17d2}\u{179a}\u{1781}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_out_of_order_marks_even_with_a_khmer_split_vowel() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{1780}', '\u{315}', '\u{300}', '\u{17be}', '\u{17c1}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { ligatures: "\u{1780}\u{315}\u{300}\u{1780}\u{17be}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Out-of-order marks were accepted with a Khmer split vowel")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{1780}\u{300}\u{315}\u{1780}\u{17be}");
+        features.ligatures = "\u{1780}\u{300}\u{315}\u{1780}\u{17be}=A".into();
+        features.apply(&mut glyphs)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_jamo_the_shaper_joins() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{1100}', '\u{1161}', '\u{11a8}', '가', '각'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { ligatures: "\u{1100}\u{1161}가=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("Jamo that join into a mapped syllable were accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n가가");
+        features.ligatures = "가\u{11a8}가=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A syllable and trailing jamo that join were accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n각가");
+        // A single syllable is no ligature input, so the error asks for other mapped glyphs.
+        features.ligatures = "\u{1100}\u{1161}=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("Jamo that join into one mapped syllable were accepted")?;
+        assert_eq!(error, "Change the mapped glyphs so the shaper keeps the characters of the substitution.\n\u{1100}\u{1161}");
+        // With only the two-jamo syllable mapped, the shaper leaves <L,V,T> as jamo.
+        glyphs.glyphs.remove(&'각');
+        features.ligatures = "\u{1100}\u{1161}\u{11a8}=A".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.len(), 1);
+        features.ligatures = "가\u{11a8}=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A partially composed Hangul syllable was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{1100}\u{1161}\u{11a8}");
+        // Hangul text keeps U+0300 apart from its syllable, but the marks are still sorted.
+        for ch in ['\u{300}', '\u{315}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        features.ligatures = "가\u{315}\u{300}=A".into();
+        let error = features.apply(&mut glyphs).err().ok_or("A Hangul ligature with out-of-order marks was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n가\u{300}\u{315}");
+        features.ligatures = "가\u{300}\u{315}=A".into();
+        features.apply(&mut glyphs)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_old_hangul_jamo_and_reject_partially_composed_syllables() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{1100}', '\u{1161}', '\u{11c3}', '\u{d7cb}', '가'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        for trailing in ['\u{11c3}', '\u{d7cb}'] {
+            let jamo = format!("\u{1100}\u{1161}{trailing}");
+            let mut features = Features { ligatures: format!("{jamo}=A"), ..Default::default() };
+            features.apply(&mut glyphs)?;
+            let input: Vec<_> = jamo.chars().collect();
+            assert_eq!(glyphs.plan.ligatures.get(&input), Some(&'A'));
+            features.ligatures = format!("가{trailing}=A");
+            let error = features.apply(&mut glyphs).err().ok_or("A partially composed Old Hangul syllable was accepted")?;
+            assert_eq!(error, format!("Use the normalized characters in the substitution or change the mapped glyphs.\n{jamo}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_reject_characters_the_indic_shaper_decomposes() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        for ch in ['\u{958}', '\u{915}', '\u{93c}', '\u{917}'] {
+            glyphs.glyphs.insert(ch, drawing.clone());
+        }
+        let mut features = Features { ligatures: "\u{958}\u{917}=A".into(), ..Default::default() };
+        let error = features.apply(&mut glyphs).err().ok_or("A ligature with a decomposed consonant was accepted")?;
+        assert_eq!(error, "Use the normalized characters in the substitution or change the mapped glyphs.\n\u{915}\u{93c}\u{917}");
+        // The shaper keeps U+0958 when its nukta is not mapped.
+        glyphs.glyphs.remove(&'\u{93c}');
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['\u{958}', '\u{917}'].as_slice()), Some(&'A'));
+        // U+0931 is one of the Indic shaper's exceptions and stays composed.
+        glyphs.glyphs.extend([('\u{93c}', drawing.clone()), ('\u{931}', drawing.clone()), ('\u{930}', drawing.clone())]);
+        features.ligatures = "\u{931}\u{917}=A".into();
+        features.apply(&mut glyphs)?;
+        assert_eq!(glyphs.plan.ligatures.get(['\u{931}', '\u{917}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    /// Exports `glyphs` and returns whether a layout of `text` draws the glyph of `target`.
+    fn forms_ligature(glyphs: &Letters, text: &str, target: char) -> Result<bool, String> {
+        let bytes = export(glyphs, "Shaping Proof", "", "ttf")?;
+        let gid = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index(target).ok_or("Missing ligature glyph")?;
+        let (_, layout) = caret_layout(bytes, "Shaping Proof", text);
+        Ok(layout.glyphs.iter().any(|glyph| glyph.gid == u32::from(gid.0)))
+    }
+
+    /// The input that the error for ligature `input` suggests, `None` when the input is accepted.
+    fn suggested_input(glyphs: &mut Letters, features: &mut Features, input: &str) -> Result<Option<String>, String> {
+        features.ligatures = format!("{input}=A");
+        match features.apply(glyphs) {
+            Ok(()) => Ok(None),
+            Err(error) => {
+                let prefix = "Use the normalized characters in the substitution or change the mapped glyphs.\n";
+                error.strip_prefix(prefix).map(|suggestion| Some(suggestion.into())).ok_or(error)
+            }
+        }
+    }
+
+    #[test]
+    fn ligature_rules_follow_the_dotted_circles_the_shaper_inserts() -> Result<(), String> {
+        let blocks = (0x900..0xe00).chain(0x11000..0x11700).step_by(0x80);
+        let pairs = blocks.flat_map(|block| {
+            let letters = move || (block..block + 0x80).filter_map(char::from_u32);
+            letters().flat_map(move |first| letters().filter(move |&second| splits_vowel_pair(first, second)).map(move |second| (first, second)))
+        });
+        let mut checked = 0;
+        for (first, second) in pairs {
+            let typed = format!("{first}{second}");
+            for maps_parts in [false, true] {
+                let mut glyphs = sample();
+                let drawing = glyphs[&'A'].clone();
+                glyphs.glyphs.extend([first, second, DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+                if maps_parts {
+                    unicode_normalization::char::decompose_canonical(second, |part| {
+                        glyphs.glyphs.insert(part, drawing.clone());
+                    });
+                }
+                let mut features = Features::default();
+                if let Some(suggestion) = suggested_input(&mut glyphs, &mut features, &typed)? {
+                    assert!(suggestion.contains(DOTTED_CIRCLE), "{typed}: {suggestion}");
+                    assert_eq!(suggested_input(&mut glyphs, &mut features, &suggestion)?, None, "{typed}");
+                }
+                assert!(forms_ligature(&glyphs, &typed, 'A')?, "{typed} ({maps_parts}) as {}", features.ligatures);
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 99);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_place_dotted_circles_within_longer_inputs() -> Result<(), String> {
+        for (typed, shaped) in [
+            ("\u{905}\u{93e}\u{915}", "\u{905}◌\u{93e}\u{915}"),
+            ("\u{930}\u{94d}\u{907}", "\u{930}\u{94d}◌\u{907}"),
+            // The candra E that a circle separates from its letter does not start another pair.
+            ("\u{a85}\u{ac5}\u{abe}", "\u{a85}◌\u{ac5}\u{abe}"),
+            // The vowel sign moves in front of the circle, and the sign after it does not.
+            ("\u{a72}\u{a3f}\u{a02}", "\u{a72}\u{a3f}◌\u{a02}"),
+        ] {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            glyphs.glyphs.extend(typed.chars().map(|ch| (ch, drawing.clone())));
+            let mut features = Features { ligatures: format!("{typed}=A"), ..Default::default() };
+            // The shaper inserts the circle even when the font has no glyph for it.
+            let error = features.apply(&mut glyphs).err().ok_or("A split vowel pair was accepted without a dotted circle")?;
+            assert_eq!(error, format!("Change the mapped glyphs so the shaper keeps the characters of the substitution.\n{typed}"));
+            glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowel_signs_only_before_characters_they_move_in_front_of() -> Result<(), String> {
+        for (block, vowel, sign) in [(0xa00, '\u{a72}', '\u{a3f}'), (0xd00, '\u{d0e}', '\u{d46}'), (0xd80, '\u{d91}', '\u{dd9}')] {
+            let in_script = (block..block + 0x80)
+                .filter_map(char::from_u32)
+                // The Malayalam dot reph moves within its syllable on its own.
+                .filter(|&ch| ch.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(ch) && ch != '\u{d4e}');
+            let (mut kept, mut changed) = (0, 0);
+            for after in in_script.chain("09-!?/(×‐—―•◻◼◽◾◌।".chars()) {
+                let mut glyphs = sample();
+                let drawing = glyphs[&'A'].clone();
+                glyphs.glyphs.extend([vowel, sign, after, DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+                let mut features = Features::default();
+                let typed = match suggested_input(&mut glyphs, &mut features, &format!("{vowel}{sign}{after}"))? {
+                    None => {
+                        kept += 1;
+                        format!("{vowel}{after}{sign}")
+                    }
+                    Some(shaped) => {
+                        changed += 1;
+                        assert_eq!(shaped, format!("{vowel}{sign}◌{after}"));
+                        assert_eq!(suggested_input(&mut glyphs, &mut features, &shaped)?, None, "{shaped}");
+                        format!("{vowel}{sign}{after}")
+                    }
+                };
+                assert!(forms_ligature(&glyphs, &typed, 'A')?, "{typed} as {}", features.ligatures);
+            }
+            assert!(kept > 40 && changed > 4, "{kept} {changed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_vowel_signs_that_move_before_the_dotted_circle() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{a72}', '\u{a3f}', '\u{a15}', DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (input, typed) in [("\u{a72}\u{a3f}◌", "\u{a72}\u{a3f}"), ("\u{a72}\u{a3f}\u{a15}", "\u{a72}\u{a15}\u{a3f}")] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_hangul_tone_marks() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['가', '나', '\u{1100}', '\u{1161}', '\u{302e}', '\u{302f}', '、'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        // Each tone mark has an advance, so it moves in front of its syllable.
+        for (typed, shaped) in [
+            ("가\u{302e}", "\u{302e}가"),
+            ("나가\u{302f}", "나\u{302f}가"),
+            ("가\u{302e}、", "\u{302e}가、"),
+            ("\u{1100}\u{1161}\u{302e}", "\u{302e}가"),
+            ("가\u{302e}\u{302f}", "\u{302e}가\u{302f}"),
+            // The jamo join, so the suggestion is what the typed text becomes.
+            ("\u{1100}\u{1161}\u{302e}나", "\u{302e}가나"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A tone mark between syllables belongs to the second one.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "가\u{302e}나")?, None);
+        assert!(forms_ligature(&glyphs, "가나\u{302e}", 'A')?);
+        // Contextual rules see the tone mark of the syllable after them.
+        features = Features { contextual: "나가\u{302e}=A".into(), ..Default::default() };
+        features.apply(&mut glyphs)?;
+        assert!(forms_ligature(&glyphs, "나가나\u{302e}", 'A')?);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_keep_hangul_tone_marks_without_an_advance() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['가', '\u{302e}', '、'].map(|ch| (ch, drawing.clone())));
+        let metric = GlyphMetrics { advance: 0, left_bearing: 0 };
+        let mut features = Features { glyph_metrics: BTreeMap::from([('\u{302e}', metric)]), ..Default::default() };
+        for input in ["가\u{302e}", "、\u{302e}"] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert!(forms_ligature(&glyphs, input, 'A')?, "{input}");
+        }
+        // With a dotted circle in the font, a tone mark without a syllable takes one.
+        glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}")?.as_deref(), Some("、◌\u{302e}"));
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、◌\u{302e}")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}", 'A')?);
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_need_hangul_tone_marks_without_an_advance_at_every_weight() -> Result<(), String> {
+        let metric = GlyphMetrics { advance: 0, left_bearing: 0 };
+        let features = Features {
+            glyph_metrics: BTreeMap::from([('\u{302e}', metric)]),
+            weight_masters: "\u{302e}=B".into(),
+            weight_instances: BTreeMap::from([(900, "Heavy".into())]),
+            ..Default::default()
+        };
+        let forms_at_both_weights = |glyphs: &Letters, text: &str| -> Result<[bool; 2], String> {
+            let bytes = export(glyphs, "Shaping Proof", "", "ttf")?;
+            let gid = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('A').ok_or("Missing ligature glyph")?;
+            let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+            db.add_font(bytes);
+            Ok(["Regular", "Heavy"].map(|font_style| {
+                let style = vectorcraft_doc::CharStyle {
+                    font_family: "Shaping Proof".into(),
+                    font_style: font_style.into(),
+                    size: 100.0,
+                    ..Default::default()
+                };
+                let layout = vectorcraft_text::layout(&db, &vectorcraft_text::TextObject::point(kurbo::Point::ZERO, text, style));
+                layout.glyphs.iter().any(|glyph| glyph.gid == u32::from(gid.0))
+            }))
+        };
+        for input in ["가\u{302e}", "가\u{302e}가"] {
+            let mut glyphs = sample();
+            let drawing = glyphs[&'A'].clone();
+            glyphs.glyphs.extend(['가', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+            let mut features = features.clone();
+            features.apply(&mut glyphs)?;
+            // The heavy tone mark has an advance, so it moves in front of its syllable there.
+            glyphs.plan.ligatures = BTreeMap::from([(input.chars().collect(), 'A')]);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, false], "{input}");
+            let error = suggested_input(&mut glyphs, &mut features, input).err().ok_or("The ligature was accepted")?;
+            assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
+            features.glyph_metrics.insert('B', metric);
+            assert_eq!(suggested_input(&mut glyphs, &mut features, input)?, None);
+            assert_eq!(forms_at_both_weights(&glyphs, input)?, [true, true], "{input}");
+        }
+
+        // A mark without a syllable stays in place at every weight when no dotted circle is mapped.
+        let typed = "、\u{302e}";
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['、', '\u{302e}'].map(|ch| (ch, drawing.clone())));
+        let mut features = features;
+        assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?, None);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, true]);
+        // The shaper puts a mapped circle in front of the mark at one weight and after it at the other.
+        glyphs.glyphs.insert(DOTTED_CIRCLE, drawing);
+        glyphs.plan.ligatures = BTreeMap::from([("、\u{25cc}\u{302e}".chars().collect(), 'A')]);
+        assert_eq!(forms_at_both_weights(&glyphs, typed)?, [true, false]);
+        let error = suggested_input(&mut glyphs, &mut features, "、\u{25cc}\u{302e}").err().ok_or("The ligature was accepted")?;
+        assert!(error.starts_with("Give the weight masters of a tone mark"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_add_the_dotted_circle_after_a_spacing_tone_mark() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{302e}', '、', DOTTED_CIRCLE].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}", 'A')?);
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}、")?.as_deref(), Some("、\u{302e}◌、"));
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "、\u{302e}◌、")?, None);
+        assert!(forms_ligature(&glyphs, "、\u{302e}、", 'A')?);
         Ok(())
     }
 
@@ -2729,6 +4444,34 @@ mod tests {
         let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 650.)]));
         let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 650")?;
         assert!(caret_positions_fit(carets.iter().copied(), face.advance(gid)));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_carets_correct_proportions_in_a_zero_advance_region() -> Result<(), String> {
+        let rect = |advance| (Rect::new(0., 0., 4., 650.).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('f', rect(9)), ('i', rect(9)), ('ﬁ', rect(9)), ('W', rect(7))]);
+        Features {
+            ligatures: "fffi=ﬁ".into(),
+            ligature_carets: "ﬁ=2+3+4".into(),
+            weight_masters: "ﬁ=W".into(),
+            width_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "otf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ligature")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 900.)]));
+        let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 900")?;
+        assert_eq!(face.advance(gid), 5.);
+        assert!(caret_positions_fit(carets.iter().copied(), 5.));
+        for (caret, base) in carets.into_iter().zip([2., 3., 4.]) {
+            let target = base * 5. / 9.;
+            assert!((caret - target).abs() <= 1., "caret {caret}, target {target}");
+        }
         Ok(())
     }
 

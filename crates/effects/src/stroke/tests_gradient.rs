@@ -117,6 +117,227 @@ fn along_keeps_a_corners_colour_round_its_outside() {
     assert!((param(&sl, Point::new(95.0, 8.0)).unwrap() - 0.54).abs() < 1e-6);
 }
 
+/// `v` turned by `a` radians, the way that takes +x to +y.
+fn turned(v: Vec2, a: f64) -> Vec2 {
+    Vec2::new(v.x * a.cos() - v.y * a.sin(), v.x * a.sin() + v.y * a.cos())
+}
+
+/// Along a closed path, the outside of the corner it starts at has the start color up to the
+/// corner's bisector on the side the path leaves by, and the end color on the side it arrives by.
+/// Outline Stroke's mesh changes there too.
+#[test]
+fn along_a_closed_path_the_start_and_end_colors_meet_on_the_corners_bisector() {
+    let square = vec![(0.0, 0.0), (60.0, 0.0), (60.0, 60.0), (0.0, 60.0)];
+    let spike = vec![(0.0, 0.0), (60.0, 20.0), (60.0, -20.0)];
+    let pentagon = (0..5).map(|k| Vec2::from_angle(f64::from(k) * 1.2566) * 60.0).map(|v| (v.x, v.y)).collect::<Vec<_>>();
+    for (pts, turns_sharply) in [(square, true), (spike, true), (pentagon, false)] {
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            for profile in [None, Some(WidthProfile::taper_end())] {
+                for reverse in [false, true] {
+                    let mut pts = pts.clone();
+                    if reverse {
+                        pts[1..].reverse();
+                    }
+                    let mut st = stroke(30.0, StrokeGradientMode::Along);
+                    (st.join, st.profile) = (join, profile.clone());
+                    let bp = poly(&pts, true);
+                    let corner = Point::from(pts[0]);
+                    let (to_next, to_last) = (unit(Point::from(pts[1]) - corner), unit(Point::from(pts[pts.len() - 1]) - corner));
+                    let outward = -unit(to_next + to_last);
+                    let sl = slices(&bp, &st);
+                    let quads: Vec<_> = gradient_meshes(&bp, FillRule::NonZero, &st, &Gradient::default()).iter().flat_map(|m| m.quads(2)).collect();
+                    for (side, want) in [(to_next, 0.0), (to_last, 1.0)] {
+                        // Just off the bisector, 5 pt out.
+                        let square_to = side - outward * side.dot(outward);
+                        let p = corner + outward * 5.0 + unit(square_to) * 0.5;
+                        let what = format!("{join:?}, reversed {reverse}, {p:?}");
+                        let got = param(&sl, p).unwrap();
+                        // The corner of a gentle turn has no fan: its sides run on to the bisector.
+                        let slack = if turns_sharply { 1e-9 } else { 0.02 };
+                        assert!((got - want).abs() <= slack, "{what}: {got}");
+                        let q = quads.iter().find(|q| poly(&q.pts.map(|v| (v.x, v.y)), true).contains(p));
+                        let mesh = q.map(|q| 1.0 - f64::from(q.color.to_rgb()[0]));
+                        assert!(mesh.is_some_and(|m| (m - want).abs() < 0.05), "{what}: mesh {mesh:?} of {pts:?} {profile:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Across a stroke, going round a corner the color changes without a jump, whatever the join, the
+/// side the stroke shows on and the way the path runs.
+#[test]
+fn across_has_no_jump_round_a_corner() {
+    for (join, miter_limit) in [(LineJoin::Miter, 10.0), (LineJoin::Miter, 1.0), (LineJoin::Round, 10.0), (LineJoin::Bevel, 10.0)] {
+        for align in [StrokeAlign::Center, StrokeAlign::Inside, StrokeAlign::Outside] {
+            for reverse in [false, true] {
+                let mut pts = vec![(0.0, 0.0), (60.0, 0.0), (60.0, 60.0), (0.0, 60.0)];
+                if reverse {
+                    pts.reverse();
+                }
+                let mut st = stroke(30.0, StrokeGradientMode::Across);
+                (st.join, st.miter_limit, st.align) = (join, miter_limit, align);
+                let sl = slices(&poly(&pts, true), &st);
+                // Both the corner the path starts at and one further on.
+                for corner in [pts[0], pts[1]].map(Point::from) {
+                    let at = |k: i32| param(&sl, corner + Vec2::from_angle((f64::from(k) + 0.123).to_radians()) * 13.0).unwrap();
+                    for k in 0..360 {
+                        let (a, b) = (at(k), at(k + 1));
+                        assert!((a - b).abs() < 0.012, "{join:?} {miter_limit} {align:?}, reversed {reverse}, {corner:?} at {k}°: {a} to {b}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Across a stroke, a color runs on round the outside of a corner as the stroke's edge does: to the
+/// point of a miter, in an arc round a round join, and straight from side to side over a bevel (a
+/// miter past its limit too). Outline Stroke's mesh has the same colors.
+#[test]
+fn across_follows_the_join_the_stroke_draws() {
+    for turn in [-179.98, -179.5, -170.0, -120.0, -90.0, -40.0, 40.0, 90.0, 120.0, 170.0, 179.5, 179.95, 179.98_f64] {
+        let (din, dout) = (Vec2::new(1.0, 0.0), Vec2::from_angle(turn.to_radians()));
+        let bp = poly(&[(-80.0, 0.0), (0.0, 0.0), (80.0 * dout.x, 80.0 * dout.y)], false);
+        // From the corner square to each side, on the outside of the turn.
+        let a = Vec2::new(0.0, -turn.signum());
+        let b = turned(a, turn.to_radians());
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let mut st = stroke(30.0, StrokeGradientMode::Across);
+            (st.join, st.miter_limit) = (join, 10.0);
+            let sl = slices(&bp, &st);
+            let quads: Vec<_> = gradient_meshes(&bp, FillRule::NonZero, &st, &Gradient::default()).iter().flat_map(|m| m.quads(4)).collect();
+            for d in [4.0, 13.0] {
+                // The outside of a turn to the right is on the left, where the gradient starts.
+                let side = 0.5 - turn.signum() * d / 30.0;
+                for f in [0.03, 0.3, 0.46, 0.7, 0.97] {
+                    let v = match join {
+                        LineJoin::Round => turned(a, turn.to_radians() * f),
+                        // From 170° on the miter is longer than the limit.
+                        LineJoin::Miter if turn.abs() < 169.0 => {
+                            let tip = (turn.abs() / 2.0).to_radians().tan();
+                            if f < 0.5 { a + din * (tip * 2.0 * f) } else { b - dout * (tip * 2.0 * (1.0 - f)) }
+                        }
+                        _ => a + (b - a) * f,
+                    };
+                    let p = Point::ORIGIN + v * d;
+                    let got = param(&sl, p).unwrap();
+                    assert!((got - side).abs() < 0.003, "{join:?} turning {turn}°, {d} out, {f} round: {got}, beside the corner {side}");
+                    let q = quads.iter().find(|q| poly(&q.pts.map(|v| (v.x, v.y)), true).contains(p)).expect("in the mesh");
+                    let mesh = 1.0 - f64::from(q.color.to_rgb()[0]);
+                    assert!((mesh - side).abs() < 0.05, "{join:?} turning {turn}°, {d} out, {f} round: mesh {mesh} vs {side}");
+                }
+            }
+        }
+    }
+}
+
+/// A path that turns straight back on itself has a fan too, with every join.
+#[test]
+fn slices_cover_a_path_that_turns_straight_back() {
+    let back = poly(&[(0.0, 0.0), (60.0, 0.0), (20.0, 0.0)], false);
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+            let mut st = stroke(12.0, mode);
+            st.join = join;
+            assert_covered(&back, &st);
+            let meshes = gradient_meshes(&back, FillRule::NonZero, &st, &Gradient::default());
+            assert_eq!(meshes.len(), 1, "{mode:?} {join:?}");
+            assert!(meshes[0].is_valid(), "{mode:?} {join:?}");
+        }
+    }
+    // Round the end, the color is the one as far from the path beside it.
+    let mut st = stroke(12.0, StrokeGradientMode::Across);
+    st.join = LineJoin::Round;
+    let sl = slices(&back, &st);
+    let (beside, round) = (param(&sl, Point::new(10.0, -4.0)).unwrap(), param(&sl, Point::new(64.0, 0.1)).unwrap());
+    assert!((beside - round).abs() < 0.003, "{beside} vs {round}");
+}
+
+/// The bevel of a path that turns back by 180° or next to it has no depth to speak of. Its slices
+/// keep a gradient whose ends differ in a file with two decimals, also on a slant: with no length it
+/// would draw in the last color alone, and a dash's cap past the corner has the color of the side it
+/// is on.
+#[test]
+fn a_flat_bevels_gradient_keeps_a_length() {
+    for slant in [0.0, 45.0_f64] {
+        for turn in [179.999, 179.99999, 180.0_f64] {
+            let (din, dout) = (Vec2::from_angle(slant.to_radians()), Vec2::from_angle((slant + turn).to_radians()));
+            let bp = poly(&[(-60.0 * din.x, -60.0 * din.y), (0.0, 0.0), (60.0 * dout.x, 60.0 * dout.y)], false);
+            let mut st = stroke(12.0, StrokeGradientMode::Across);
+            st.join = LineJoin::Bevel;
+            // Flattened as `written_slices` does.
+            let sl = gradient_slices(&bp, FillRule::NonZero, &st, 0.05, 0.5, 0.0);
+            let written = |p: Point| ((p.x * 100.0).round(), (p.y * 100.0).round());
+            assert!(sl.iter().all(|s| written(s.from) != written(s.to)), "slant {slant}°, turning {turn}°: {sl:?}");
+            for y in [-4.0, 4.0] {
+                let p = Point::ORIGIN + turned(Vec2::new(3.0, y), slant.to_radians());
+                assert_eq!(param(&sl, p), Some(0.0), "slant {slant}°, turning {turn}°, {y}");
+            }
+        }
+    }
+}
+
+/// On a stroke so wide that the slices' margin is little beside it, the slices of a round join reach
+/// its arc all the way round, on a gentle turn too.
+#[test]
+fn slices_reach_the_arc_of_a_wide_round_join() {
+    for turn in [6.0, 7.4, 20.0, 90.0, 179.0_f64] {
+        let dout = Vec2::from_angle(turn.to_radians()) * 5000.0;
+        let mut st = stroke(4000.0, StrokeGradientMode::Across);
+        st.join = LineJoin::Round;
+        let sl = slices(&poly(&[(-5000.0, 0.0), (0.0, 0.0), (dout.x, dout.y)], false), &st);
+        for k in 1..40 {
+            let edge = turned(Vec2::new(0.0, -1999.9), turn.to_radians() * f64::from(k) / 40.0);
+            // The gradient starts at the stroke's edge.
+            let got = param(&sl, edge.to_point());
+            assert!(got.is_some_and(|t| t < 0.003), "turning {turn}°, {edge:?}: {got:?}");
+        }
+    }
+}
+
+/// Only the corners of a path that draw a round join take the slices of one: not the points of a
+/// curve, nor any corner of a gradient along the stroke.
+#[test]
+fn only_round_joins_across_take_the_slices_of_an_arc() {
+    let count = |bp: &BezPath, mode: StrokeGradientMode, join: LineJoin| {
+        let mut st = stroke(10.0, mode);
+        st.join = join;
+        slices(bp, &st).len()
+    };
+    let zigzag = poly(&(0..200).map(|i| (f64::from(i) * 20.0, f64::from(i % 2) * 20.0)).collect::<Vec<_>>(), false);
+    let (along, across) = (StrokeGradientMode::Along, StrokeGradientMode::Across);
+    assert!(count(&zigzag, across, LineJoin::Round) > count(&zigzag, across, LineJoin::Miter));
+    // At most one for each 7.5° of the turn, beside the leg after it.
+    assert!(count(&zigzag, across, LineJoin::Round) <= 200 * 14);
+    assert_eq!(count(&zigzag, along, LineJoin::Round), count(&zigzag, along, LineJoin::Bevel));
+    let curve = kurbo::Circle::new((0.0, 0.0), 6.0).to_path(1e-3);
+    assert_eq!(count(&curve, across, LineJoin::Round), count(&curve, across, LineJoin::Miter));
+}
+
+/// A curve flattened to a few long pieces (a small one, zoomed out) turns sharply between them but
+/// has no join there: an across gradient goes round each turn in an arc, whatever the join.
+#[test]
+fn across_goes_round_a_sharp_turn_of_a_curve_whatever_the_join() {
+    let tip = Point::new(60.0, 0.0);
+    // Half a flat ellipse.
+    let mut curve = BezPath::new();
+    curve.move_to((0.0, -4.0));
+    curve.curve_to((33.0, -4.0), (60.0, -2.2), (60.0, 0.0));
+    curve.curve_to((60.0, 2.2), (33.0, 4.0), (0.0, 4.0));
+    for join in [LineJoin::Miter, LineJoin::Round, LineJoin::Bevel] {
+        let mut st = stroke(10.0, StrokeGradientMode::Across);
+        st.join = join;
+        let sl = gradient_slices(&curve, FillRule::NonZero, &st, 2.0, 0.5, 0.0);
+        for degrees in [-40.0, -22.0, 3.0, 31.0_f64] {
+            let p = tip + Vec2::from_angle(degrees.to_radians()) * 3.0;
+            let got = param(&sl, p).unwrap();
+            assert!(((got - 0.5).abs() - 0.3).abs() < 0.003, "{join:?} at {degrees}°: {got}");
+        }
+    }
+}
+
 /// An Across stroke gradient runs from the stroke's left edge to its right edge, also where a width profile moves them.
 #[test]
 fn across_runs_from_the_left_edge_to_the_right() {
@@ -314,6 +535,20 @@ fn slices_cover_an_arrowhead_on_a_long_straight_leg() {
                 assert_covered(&zig, &st);
             }
         }
+    }
+}
+
+/// The slices cover an end arrowhead on the subpath its stroke names instead of the last one.
+#[test]
+fn slices_cover_an_end_arrowhead_on_a_named_subpath() {
+    let mut two = poly(&[(0.0, 0.0), (60.0, 40.0)], false);
+    two.extend(poly(&[(0.0, 200.0), (60.0, 240.0)], false));
+    for mode in [StrokeGradientMode::Along, StrokeGradientMode::Across] {
+        let mut st = stroke(12.0, mode);
+        st.end_arrow = Some(Arrowhead::Triangle);
+        st.arrow_align = ArrowAlign::Extend;
+        st.end_arrow_subpath = Some(0);
+        assert_covered(&two, &st);
     }
 }
 

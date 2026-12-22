@@ -328,16 +328,14 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
 
 /// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
 fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
-    let mut names: Vec<String> = ids
+    let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.as_str()),
             _ => None,
         })
         .collect();
-    names.sort();
-    names.dedup();
-    names
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// The names of the symbols the selected instances are instances of, each once, looked up once per
@@ -488,7 +486,11 @@ fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
-    let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
+    thread_local! {
+        static REPLACE_ROWS: RefCell<Memo<Document, Vec<Entry<String>>>> = RefCell::new(Memo::default());
+    }
+    let entries = REPLACE_ROWS
+        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -504,7 +506,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
-            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), &entries).show(ui))
+            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
         let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
@@ -1002,6 +1004,13 @@ impl LibraryKind for SymbolLibraries {
     }
     fn get(app: &VectorcraftApp, id: &str) -> Option<(String, Self::Lib)> {
         let (info, lib) = symbollib::library(&app.session, id)?;
+        let panel = library_panel::panel_id(Self::KIND, id);
+        if let Some(shown) = library_panel::cached_library::<Self>(&panel)
+            && shown.len() == lib.len()
+            && shown.first().is_none_or(|symbol| Arc::ptr_eq(&symbol.lib, &lib))
+        {
+            return Some((info.name, shown));
+        }
         let shown = (0..lib.len()).map(|index| LibSymbol { lib: lib.clone(), index }).collect();
         Some((info.name, Arc::new(shown)))
     }
@@ -1011,7 +1020,7 @@ impl LibraryKind for SymbolLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
     }
-    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    /// Compare the original library even if its wrapper was rebuilt.
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
         a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }

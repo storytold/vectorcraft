@@ -584,9 +584,13 @@ fn traced_shape(shape: tr::TracedShape, xf: craft_geom::Affine) -> LiveShape {
             radii_relative: false,
             xf: about(center, rotation) * Affine::translate((-width / 2.0, -height / 2.0)),
         },
-        tr::TracedShape::Ellipse { center, rx, ry, rotation } => {
-            LiveShape::Ellipse { w: 2.0 * rx, h: 2.0 * ry, pie: (0.0, 360.0), xf: about(center, rotation) * Affine::translate((-rx, -ry)) }
-        }
+        tr::TracedShape::Ellipse { center, rx, ry, rotation } => LiveShape::Ellipse {
+            w: 2.0 * rx,
+            h: 2.0 * ry,
+            pie: (0.0, 360.0),
+            xf: about(center, rotation) * Affine::translate((-rx, -ry)),
+            anchors: 4,
+        },
         tr::TracedShape::Polygon { center, radius, sides, rotation } => {
             LiveShape::Polygon { radius, sides, xf: about(center, rotation), radii: vec![], kinds: vec![], radii_relative: false }
         }
@@ -2629,6 +2633,9 @@ mod cmyk_tests {
     #[test]
     fn ignore_samples_reuse_the_table_until_the_profile_changes() {
         use vectorcraft_color::cms;
+        if !crate::tests::in_own_process("cmd::buildcmds::trace::cmyk_tests::ignore_samples_reuse_the_table_until_the_profile_changes") {
+            return;
+        }
         for embedded in [false, true] {
             SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
             let mut s = session(true);
@@ -2665,6 +2672,11 @@ mod cmyk_tests {
     #[test]
     fn trace_inputs_and_ignore_samples_survive_a_tab_switch_but_not_a_profile_assignment() {
         use vectorcraft_color::cms;
+        if !crate::tests::in_own_process(
+            "cmd::buildcmds::trace::cmyk_tests::trace_inputs_and_ignore_samples_survive_a_tab_switch_but_not_a_profile_assignment",
+        ) {
+            return;
+        }
         SAMPLED_INKS.with(|kept| *kept.borrow_mut() = None);
         let mut s = session(true);
         s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
@@ -3057,6 +3069,11 @@ mod cmyk_tests {
     #[test]
     fn an_rgb_image_in_a_cmyk_document_with_wide_gamut_rgb_fills_with_the_colors_it_shows_as() {
         use vectorcraft_color::cms;
+        if !crate::tests::in_own_process(
+            "cmd::buildcmds::trace::cmyk_tests::an_rgb_image_in_a_cmyk_document_with_wide_gamut_rgb_fills_with_the_colors_it_shows_as",
+        ) {
+            return;
+        }
         let mut s = session(true);
         s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
         let art = tr::Raster::from_fn(40, 40, |x, _| if x < 20 { [80, 140, 80, 255] } else { [255; 4] });
@@ -3122,6 +3139,11 @@ mod cmyk_tests {
     #[test]
     fn a_cmyk_image_in_a_wide_gamut_rgb_document_fills_with_the_colors_it_shows_as() {
         use vectorcraft_color::cms;
+        if !crate::tests::in_own_process(
+            "cmd::buildcmds::trace::cmyk_tests::a_cmyk_image_in_a_wide_gamut_rgb_document_fills_with_the_colors_it_shows_as",
+        ) {
+            return;
+        }
         let mut s = session(false);
         s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
         let data = (0..800).flat_map(|i| if i % 40 < 20 { [0, 255, 255, 0] } else { [0, 0, 0, 0] }).collect();

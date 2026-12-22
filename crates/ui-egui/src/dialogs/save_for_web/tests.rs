@@ -481,6 +481,70 @@ fn save_keeps_the_remembered_transparency_dither() {
     assert_eq!(app.session.last_web_settings().transparency_dither.id(), "noise");
 }
 
+/// The panes and the saved file show the artboard's background color, and the remembered
+/// `includeArtboardFill: false`, which the dialog has no field for, leaves it out of both.
+#[test]
+fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    for (include, corner) in [(true, [0, 0, 255, 255]), (false, [0, 0, 0, 0])] {
+        app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": include})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert!(!app.web_export.variants.is_empty(), "the panes asked for their pictures");
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "panes, includeArtboardFill {include}");
+        save(&mut app);
+        let path = dir.join("Untitled-1.png");
+        assert_eq!(pixels(&path).get_pixel(0, 0).0, corner, "file, includeArtboardFill {include}");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
+    }
+}
+
+/// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
+/// says. A change of that preference while the dialog is open draws the panes and the Original
+/// picture again and drops the Optimize to File Size result.
+#[test]
+fn the_panes_and_the_file_follow_the_black_output_preference() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-black-output");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 60, "height": 40, "colorMode": "cmyk", "name": "Black"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24"})).unwrap();
+    let pane = |app: &VectorcraftApp| {
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        render.as_ref().unwrap().rgba[..3] == [0, 0, 0]
+    };
+    for (value, rich) in [("accurate", false), ("rich", true)] {
+        app.run("prefs.set", json!({"key": "blackOutput", "value": value})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert_eq!(pane(&app), rich, "panes, {value}");
+        save(&mut app);
+        let path = dir.join("Black.png");
+        assert_eq!(pixels(&path).get_pixel(30, 20).0[..3] == [0, 0, 0], rich, "file, {value}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    assert!(pane(&app));
+    app.web_export.optimized = Some(json!({"art": art_key(&app)}));
+    frame(&mut app);
+    assert!(app.web_export.optimized.is_some(), "the result holds for the art it measured");
+    app.run("prefs.set", json!({"key": "blackOutput", "value": "accurate"})).unwrap();
+    frame(&mut app);
+    assert!(!pane(&app), "the open dialog's panes follow the preference");
+    assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    assert!(app.web_export.optimized.is_none(), "the size measured with the other black is dropped");
+}
+
 #[test]
 fn html_output_with_slices_saves_the_page_and_images() {
     let dir = vectorcraft_testkit::temp_dir("sfw-html");
@@ -594,8 +658,10 @@ fn the_web_downloads_and_has_no_browser_preview() {
 
 #[test]
 fn preview_in_browser_stays_in_its_folder_and_is_the_persons_to_open() {
+    // The document title "../..", joined from its two steps.
+    let parents = ["..", ".."].join("/");
     for (title, name) in
-        [("Poster", "Poster"), ("../..", "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
+        [("Poster", "Poster"), (parents.as_str(), "Untitled"), ("..", "Untitled"), ("a/..", "Untitled"), ("..\\x", "Untitled"), (" ", "Untitled")]
     {
         assert_eq!(preview_folders::preview_name(title), name, "{title}");
     }

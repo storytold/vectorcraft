@@ -69,6 +69,15 @@ fn run_frame(
     (passes, out.platform_output.ime)
 }
 
+/// A test fails when the app catches a panic in its background work, so it does not pass over it.
+#[test]
+#[should_panic(expected = "the app caught a panic: the pen wheel service failed")]
+fn a_test_frame_fails_on_a_panic_the_app_caught() {
+    let mut app = app();
+    app.services.stylus_wheel = Some(Box::new(|_| panic!("the pen wheel service failed")));
+    crate::testing::app_frame(&mut app, &crate::testing::ui_context(), egui::RawInput { screen_rect: Some(screen()), ..Default::default() });
+}
+
 /// A paste in a frame whose pass reruns runs once: one object and one undo step.
 #[test]
 fn a_discarded_rerun_runs_a_duplicate_once() {

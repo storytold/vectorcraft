@@ -123,6 +123,23 @@ fn undo_len(s: &Session) -> usize {
 }
 
 #[test]
+fn explicit_image_ids_work_without_selecting_the_target() {
+    for unrelated_selection in [false, true] {
+        let (mut s, id) = open(&png(framed().into()));
+        if unrelated_selection {
+            s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        } else {
+            s.execute("select.none", &json!({})).unwrap();
+        }
+        let selected = s.doc().unwrap().selection.objects.clone();
+        assert!(!selected.contains(&id));
+        let result = s.execute(C, &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(result["ids"], json!([id.0]));
+        assert_eq!(s.doc().unwrap().selection.objects, selected);
+    }
+}
+
+#[test]
 fn the_edge_colors_are_cleared_where_they_reach_in_from_an_edge() {
     let (mut s, id) = open(&png(DynamicImage::ImageRgba8(framed())));
     let before = (image_of(&s, id), undo_len(&s));

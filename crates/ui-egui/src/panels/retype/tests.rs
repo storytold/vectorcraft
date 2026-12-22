@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
-use super::{ID, Size, show};
+use super::{Found, ID, Size, show};
 use crate::VectorcraftApp;
 use crate::tests::panel_harness::Panel;
 
@@ -56,6 +56,41 @@ fn context() -> egui::Context {
 
 fn families(list: &Value) -> Vec<(String, String)> {
     list["fonts"].as_array().unwrap().iter().map(|f| (f["family"].as_str().unwrap().to_string(), f["style"].as_str().unwrap().to_string())).collect()
+}
+
+#[test]
+fn matching_font_stars_share_favorites_and_filter_the_results() {
+    let mut app = app();
+    let live =
+        app.session.execute("text.create", &json!({"x": 20, "y": 40, "text": "Live type", "font": "Source Sans 3"})).unwrap()["id"].as_u64().unwrap();
+    select(&mut app, &[live]);
+    assert!(super::live_text_selected(&app), "the star could otherwise apply a font to selected type");
+    app.ui.retype.searched = true;
+    app.ui.retype.fonts = vec![
+        Found { family: "Inter".into(), style: "Regular".into(), matched: 4 },
+        Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 3 },
+    ];
+    let ctx = context();
+    frame(&mut app, &ctx, vec![], show);
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    let row = center(&nodes, "Inter Regular").expect("matching Inter row");
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(row)], show);
+    let before = app.session.active().unwrap().doc.clone();
+    click(&mut app, &ctx, "Add to Favorites: Inter");
+    assert_eq!(crate::font_menu::picker_settings(&app).favorites, ["Inter"]);
+    assert_eq!(app.session.active().unwrap().doc, before, "marking a favorite does not apply the font");
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_none());
+    click(&mut app, &ctx, "Remove from Favorites: Inter");
+    assert!(crate::font_menu::picker_settings(&app).favorites.is_empty());
+    click(&mut app, &ctx, "Show Favorites");
+    let nodes = frame(&mut app, &ctx, vec![], show);
+    assert!(center(&nodes, "Inter Regular").is_some());
+    assert!(center(&nodes, "Source Sans 3 Regular").is_some());
+    assert_eq!(app.ui.retype.fonts.len(), 2, "filtering keeps the result list");
+    assert_eq!(app.session.active().unwrap().doc, before, "favorite changes do not modify the selected type");
 }
 
 #[test]

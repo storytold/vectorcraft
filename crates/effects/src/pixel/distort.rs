@@ -204,16 +204,41 @@ fn sample(src: &[[u8; 4]], w: usize, h: usize, x: f64, y: f64) -> [u8; 4] {
     }
     let (x0, y0) = (x.floor(), y.floor());
     let (fx, fy) = (x - x0, y - y0);
+    // Inside the raster, read the two adjacent pixels in each row together.
+    let rows = if x0 >= 0.0 && y0 >= 0.0 && x0 + 1.0 < w as f64 && y0 + 1.0 < h as f64 {
+        let i = y0 as usize * w + x0 as usize;
+        src.get(i..i + 2).zip(src.get(i + w..i + w + 2))
+    } else {
+        None
+    };
     let at = |i: f64, j: f64| -> [f64; 4] {
         if i < 0.0 || j < 0.0 || i >= w as f64 || j >= h as f64 {
             return [0.0; 4];
         }
         src.get(j as usize * w + i as usize).map_or([0.0; 4], |p| p.map(f64::from))
     };
-    let (a, b, c, d) = (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0));
+    let (a, b, c, d) = match rows {
+        Some(([a, b], [c, d])) => (a.map(f64::from), b.map(f64::from), c.map(f64::from), d.map(f64::from)),
+        _ => (at(x0, y0), at(x0 + 1.0, y0), at(x0, y0 + 1.0), at(x0 + 1.0, y0 + 1.0)),
+    };
     std::array::from_fn(|k| {
         let top = a[k] + (b[k] - a[k]) * fx;
         let bottom = c[k] + (d[k] - c[k]) * fx;
         (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u8
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displacement_samples_keep_interior_and_transparent_border_values() {
+        let pixels = [[4, 8, 12, 16], [20, 24, 28, 32], [36, 40, 44, 48], [52, 56, 60, 64]];
+        assert_eq!(sample(&pixels, 2, 2, 0.25, 0.5), [24, 28, 32, 36]);
+        assert_eq!(sample(&pixels, 2, 2, 1.5, 0.5), [18, 20, 22, 24]);
+        assert_eq!(sample(&pixels, 2, 2, -0.5, 0.0), [2, 4, 6, 8]);
+        assert_eq!(sample(&pixels[..3], 2, 2, 0.5, 0.5), [15, 18, 21, 24]);
+        assert_eq!(sample(&pixels, 2, 2, f64::NAN, 0.0), [0; 4]);
+    }
 }

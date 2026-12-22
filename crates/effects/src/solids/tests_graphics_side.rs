@@ -200,7 +200,7 @@ fn a_piece_cut_from_a_face_draws_its_own_part() {
     // The graphic covers the whole face, x 5 to 15 on the page.
     let graphics = mapped_graphics(&json!({"graphics": [{"symbol": "Mark", "face": "side", "x": 5.0, "y": 5.0}]}));
     let shade = |_: &Facet, c: Color| Paint::solid(c);
-    let parts = surface_parts(Some(&d), NodeId(0), (&graphics, PlanarFace::Side), &stroke, &shade, &mut 0).unwrap();
+    let parts = surface_parts(&mut SymbolArt::new(Some(&d)), NodeId(0), (&graphics, PlanarFace::Side), &stroke, &shade, &mut 0).unwrap();
     let drawn: Vec<Rect> =
         parts.iter().map(|on| on.iter().filter_map(|n| n.path_data().and_then(PathData::bounds)).reduce(|a, b| a.union(b)).unwrap()).collect();
     // Each piece draws its own side of x = 8 (where the wall cuts it), together the whole graphic.

@@ -69,7 +69,7 @@ fn cell_style(cx: &StyleCx<'_>) -> CellStyle {
         metrics: Metrics::new(),
         side: cx.control().icon,
         ink: cx.color(cx.tokens.color.text.normal),
-        accent: cx.color(cx.tokens.color.accent.solid),
+        accent: cx.color(cx.tokens.color.accent.indicator),
     }
 }
 

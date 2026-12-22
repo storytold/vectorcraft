@@ -12,6 +12,14 @@ impl VectorcraftApp {
         let n = usize::try_from(self.session.prefs.recent_fonts_count).unwrap_or(MAX_RECENT_FONTS).clamp(1, MAX_RECENT_FONTS);
         self.ui.recent_fonts.get(..n).unwrap_or(&self.ui.recent_fonts)
     }
+
+    /// Puts `font` first in the recent fonts, dropping its earlier entry and anything past [`MAX_RECENT_FONTS`].
+    pub(crate) fn note_recent_font(&mut self, font: &str) {
+        let r = &mut self.ui.recent_fonts;
+        r.retain(|f| !f.eq_ignore_ascii_case(font));
+        r.insert(0, font.to_string());
+        r.truncate(MAX_RECENT_FONTS);
+    }
 }
 
 // PLAN: hub-w1 calls `watch_fonts` once in `VectorcraftApp::new` (beside `scan_in_background`, app.rs:49) and `follow_fonts` once per frame in `tick` (app.rs:354-359), adds the fields `font_watch: Option<craft::font_catalog::Watch>` and `fonts_seen: u64` (lib.rs:280-285), makes `FONT_INSTALL_POLL` a `Duration` (state.rs:1585) and drops the `WindowFocused` refresh (app/input.rs:210).

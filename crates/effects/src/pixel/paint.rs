@@ -104,8 +104,15 @@ pub(super) fn sponge(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
         return;
     }
     let Some(place) = Place::new(space, w, h) else { return };
-    let mut soft: Vec<Px16> = to16(px);
-    gaussian(&mut soft, w, sponge_softness(brush, smoothness) / place.px);
+    let sigma = sponge_softness(brush, smoothness) / place.px;
+    // Below gaussian's no-op threshold, each output only needs its own original pixel.
+    let soft: Option<Vec<Px16>> = if sigma < 0.2 && w > 0 {
+        None
+    } else {
+        let mut soft = to16(px);
+        gaussian(&mut soft, w, sigma);
+        Some(soft)
+    };
     let pore = sponge_pore(brush);
     let edge = 0.12 + 0.03 * smoothness.clamp(1.0, 15.0);
     let amount = (definition / 25.0).clamp(0.0, 1.0);
@@ -116,7 +123,11 @@ pub(super) fn sponge(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSpace,
         }
         let alpha = f32::from(p[3]) / 255.0;
         let own = straight(*p);
-        let (c, a) = unpremultiply(soft.get(y * w + x).map_or([0.0; 4], |s| s.map(|v| f32::from(v) / 65535.0)));
+        let sampled = match &soft {
+            Some(soft) => soft.get(y * w + x).map_or([0.0; 4], |s| s.map(|v| f32::from(v) / 65535.0)),
+            None => p.map(|v| f32::from(u16::from(v) * 257) / 65535.0),
+        };
+        let (c, a) = unpremultiply(sampled);
         let c = if a > 0.0 { c } else { own };
         let q = place.at(x, y);
         let n = 0.65 * smooth_noise(SALT_SPONGE, q, pore) + 0.35 * smooth_noise(SALT_SPONGE + 1, q, 0.45 * pore);

@@ -275,11 +275,9 @@ fn the_recently_added_recheck_follows_the_filter_and_the_clock() {
     app.ui.font_filters.sets.push(super::ADDED_SET.into());
     assert_eq!(super::recently_added_recheck_at(&app, clock()), Some((clock() + DAY, false)), "before the recheck time");
     assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY), Some((clock() + DAY, false)), "at the recheck time");
-    assert_eq!(
-        super::recently_added_recheck_at(&app, clock() + DAY + std::time::Duration::from_nanos(1)),
-        Some((clock() + DAY, true)),
-        "one nanosecond after the recheck time"
-    );
+    // A `SystemTime` counts in steps of 100 nanoseconds on Windows.
+    let tick = std::time::Duration::from_nanos(100);
+    assert_eq!(super::recently_added_recheck_at(&app, clock() + DAY + tick), Some((clock() + DAY, true)), "just after the recheck time");
     seed_recently_added(&mut app, clock(), None);
     assert_eq!(super::recently_added_recheck_at(&app, clock()), None, "a list with no recheck time");
 }

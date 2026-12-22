@@ -251,7 +251,7 @@ fn mark_clipping_path(c: &mut Node) {
     c.set_clipping_path(true);
 }
 
-fn is_clipping_path_kind(n: &Node) -> bool {
+pub(in super::super) fn is_clipping_path_kind(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_))
 }
 
@@ -308,7 +308,14 @@ fn as_clipping_group(g: &mut Node) {
 /// marks Make Clipping Mask set go: the clip group is no longer one Release takes apart, and a
 /// group that was its clipping path no longer clips by its members' overlap.
 pub(in super::super) fn release_clip(d: &mut Document, id: NodeId) {
-    let Some(n) = d.node_mut(id).filter(|n| n.clips()) else { return };
+    if let Some(parent) = d.parent_of(id).and_then(|parent| d.node_mut(parent))
+        && parent.extras().clip_paint_bounds.as_ref().is_some_and(|bounds| bounds.clip == id)
+    {
+        parent.extras_mut().clip_paint_bounds = None;
+    }
+    let Some(n) = d.node_mut(id).filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })) else {
+        return;
+    };
     n.set_clips(false);
     let children = n.children_mut().into_iter().flatten();
     for child in children.filter(|child| child.is_clipping_path() || child.extras().clip_intersect) {
@@ -417,6 +424,7 @@ fn carries_own_look(n: &Node) -> bool {
     let fresh = Node::new(n.id, NodeKind::Group { children: Vec::new(), clip: true });
     let mut extras = n.extras().clone();
     extras.clip_wrapper = false;
+    extras.clip_paint_bounds = None;
     extras.clipping = false;
     !n.visible
         || n.opacity != fresh.opacity

@@ -798,7 +798,7 @@ enum Corners {
 }
 
 /// The corners of a path that is an upright rectangle (a live one keeps its radii) or a whole,
-/// upright live ellipse; `None` for other shapes.
+/// upright live ellipse of 4 anchors or more; `None` for other shapes.
 fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
     let upright = |xf: &Affine| {
         let [_, b, c, _, _, _] = xf.as_coeffs();
@@ -824,7 +824,8 @@ fn corners(path: &PathData, live: Option<&LiveShape>) -> Option<Corners> {
                 Some(Corners::Round(radii.to_vec()))
             }
         }
-        Some(LiveShape::Ellipse { pie, xf, .. }) if upright(xf) => {
+        // The curves of 2 or 3 anchors stray visibly from the ellipse a border radius draws.
+        Some(LiveShape::Ellipse { pie, xf, anchors: 4.., .. }) if upright(xf) => {
             let sweep = (pie.1 - pie.0).abs();
             (sweep < 1e-6 || (sweep - 360.0).abs() < 1e-6).then_some(Corners::Ellipse)
         }

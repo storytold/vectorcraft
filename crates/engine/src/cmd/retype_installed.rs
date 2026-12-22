@@ -769,10 +769,11 @@ impl RetypeRun {
         let threshold = if fonts.is_some() { super::image::threshold_param(command, p)? } else { 128 };
         let installed = wanted(command, p)?;
         let st = s.doc()?;
-        let roots = if fonts.is_some() { super::selected_roots(s)? } else { vec![] };
-        let images = (fonts.is_some()
-            && roots.iter().any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_)))))
-        .then(|| ImageWork { content: st.doc.clone(), roots: roots.clone(), threshold, installed });
+        let roots = super::selected_roots(s)?;
+        let images = roots
+            .iter()
+            .any(|id| st.doc.node(*id).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))))
+            .then(|| ImageWork { content: st.doc.clone(), roots: roots.clone(), threshold, installed });
         if !installed && images.is_none() {
             return Ok(None);
         }
@@ -866,14 +867,13 @@ impl RetypeSearch {
         if self.images.as_ref().is_some_and(|work| !work.installed) {
             return Ok(RetypeFound { traced, doc: self.doc, installed: Installed::default() });
         }
-        // Image letters consume the same piece slots as outlines. Search only surviving
-        // outlines, so omitted shapes never cause installed fonts to be read or loaded.
-        let surviving = traced.as_ref().map(|t| outline_shapes(&t.pieces.0));
-        let shapes = surviving.as_deref().unwrap_or(&self.shapes);
         let picked = self.faces.get(db);
         let installed = if self.command == "type.retypeFonts" {
-            let shapes: Vec<&BezPath> = shapes.iter().map(|s| &s.path).collect();
-            let (ranked, mut found) = super::fonts::rank_fonts(db, picked, &shapes, true, None)?;
+            let (shapes, letters) = match &traced {
+                Some(t) => super::fonts::rank_paths(&t.pieces.0),
+                None => (self.shapes.iter().map(|s| &s.path).collect(), vec![]),
+            };
+            let (ranked, mut found) = super::fonts::rank_fonts(db, picked, &shapes, &letters, true, None)?;
             // The loaded faces that match are handed in too, ahead of the installed ones found:
             // loading those can move a loaded face past the 96 the command lists.
             let mut faces: Vec<Arc<FontFace>> = ranked.iter().map(|r| r.face().clone()).collect();
@@ -885,6 +885,10 @@ impl RetypeSearch {
             found.faces = faces;
             found
         } else {
+            // Image letters consume the same piece slots as outlines. Search only surviving
+            // outlines, so omitted shapes never cause installed fonts to be read or loaded.
+            let surviving = traced.as_ref().map(|t| outline_shapes(&t.pieces.0));
+            let shapes = surviving.as_deref().unwrap_or(&self.shapes);
             // The shapes are matched as the command matches them first.
             let tolerance = self.tolerance;
             let sought: Vec<Sought> = shapes.iter().map(Shape::sought).collect();

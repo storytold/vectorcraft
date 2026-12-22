@@ -183,8 +183,12 @@ impl CornerTool {
     /// The corner at `p`: a cut corner's marker, else a sharp corner's anchor.
     fn spot_at(&self, cx: &ToolContext, p: Point) -> Option<Spot> {
         let (marks, tol) = (self.markers(cx), cx.point_tol());
-        let dist = |s: &&Spot| s.at().distance(p);
-        let mark = marks.iter().filter(|s| dist(s) <= tol).min_by(|a, b| dist(a).total_cmp(&dist(b)));
+        let mark = marks
+            .iter()
+            .map(|spot| (spot.at().distance(p), spot))
+            .filter(|(distance, _)| *distance <= tol)
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, spot)| spot);
         mark.cloned().or_else(|| sharp_corner_at(cx, p))
     }
 

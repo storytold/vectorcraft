@@ -1,0 +1,1 @@
+Type: while type is edited with the caret outside the canvas view, the docked Tools and Properties columns replay in the frames without input instead of running in each one. A typed character runs the Properties column and not the Tools column. Focus in a docked field still runs the columns.

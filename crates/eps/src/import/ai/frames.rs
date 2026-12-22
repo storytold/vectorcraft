@@ -14,12 +14,14 @@ use kurbo::{BezPath, Point};
 
 use super::find;
 use super::lex::number;
+use super::obj::Obj;
 
 /// The most text objects read.
 const MAX_OBJECTS: usize = 100_000;
 /// How far past `/AI11Text :` an object's `/Art` path may end (bytes).
 const MAX_OBJECT: usize = 256 << 10;
 const OBJECT: &[u8] = b"/AI11Text :";
+const ART: &[u8] = b"/Art :";
 
 #[cfg(test)]
 thread_local! {
@@ -43,11 +45,7 @@ pub(crate) fn text_frames(data: &[u8]) -> HashMap<(u32, usize), BezPath> {
         let Some(seg) = data.get(start..(start + MAX_OBJECT).min(data.len())) else { break };
         // The object ends where the next one starts.
         let seg = seg.get(OBJECT.len()..).and_then(|rest| find(rest, OBJECT)).and_then(|j| seg.get(..j + OBJECT.len())).unwrap_or(seg);
-        let (Some(art), Some(end)) = (find(seg, b"/Art :"), find(seg, b"/ConfiningPath")) else { continue };
-        if end < art {
-            continue;
-        }
-        let Some(head) = seg.get(..art) else { continue };
+        let Some(head) = find(seg, ART).and_then(|art| seg.get(..art)) else { continue };
         // The type in a drawn look is a story of another text document (see `Reader::text_slot`).
         if number_before(head, b"/FreeUndo") == Some(1.0) {
             continue;
@@ -56,11 +54,26 @@ pub(crate) fn text_frames(data: &[u8]) -> HashMap<(u32, usize), BezPath> {
         if !(0.0..f64::from(u32::MAX)).contains(&story) || !(0.0..1e6).contains(&frame) {
             continue;
         }
-        if let Some(p) = seg.get(art + 6..end).and_then(path) {
+        if let Some(p) = object_path(seg) {
             out.entry((story as u32, frame as usize)).or_insert(p);
         }
     }
     out
+}
+
+/// The `/Art` path of the text object that holds `object` (its lines, up to [`MAX_OBJECT`] bytes of
+/// them), in the coordinates the file writes it in. `None` without one that can be read.
+pub(super) fn object_path(object: &[u8]) -> Option<BezPath> {
+    let object = object.get(..MAX_OBJECT).unwrap_or(object);
+    let (art, end) = (find(object, ART)?, find(object, b"/ConfiningPath")?);
+    object.get(art + ART.len()..end).and_then(path)
+}
+
+/// The frame a text object's slot keeps, from its dictionary and what [`object_path`] takes as its
+/// `object`: `None` for an object without an `/Art` dictionary, whatever its text holds, else its
+/// path, if that can be read.
+pub(super) fn object_frame(dictionary: &Obj, object: &[u8]) -> Option<Option<BezPath>> {
+    dictionary.items().any(|d| d.ty == "Art").then(|| object_path(object))
 }
 
 /// The words of `text`, without the `%_` that leads lines inside dictionaries.

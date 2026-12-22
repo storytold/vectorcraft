@@ -133,7 +133,7 @@ fn a_kept_plan_takes_the_ranges_of_the_features_it_shapes_with() {
         buf
     };
     let positions = |gb: harfrust::GlyphBuffer| gb.glyph_positions().iter().map(|p| (p.x_advance, p.x_offset)).collect::<Vec<_>>();
-    let kern_off = |from: usize| [Feature::new(Tag::new(b"kern"), 0, from..6)];
+    let kern_off = |from: usize| [Feature::new(Tag::new(b"kern"), 0, from..)];
     let mut seen = vec![];
     for from in [1, 3] {
         let features = kern_off(from);

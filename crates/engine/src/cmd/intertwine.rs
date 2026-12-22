@@ -9,8 +9,9 @@
 //! group into a plain group of what it draws ([`expand_intertwines`]), which Ungroup takes apart.
 //!
 //! An overlap area is a face of the planar arrangement of what the members paint (their fills and
-//! strokes, type outlined; other objects by their bounds): the part where two or more of them
-//! overlap, split wherever a member's edge crosses it. The area a member is raised in is that
+//! strokes, type outlined, with geometry effects and perspective applied; other objects by their
+//! bounds): the part where two or more of them overlap, split wherever a member's edge crosses it.
+//! The area a member is raised in is that
 //! face grown a little ([`SEAM`]) into the parts where only that member paints ([`raised_area`]),
 //! so its edge does not lie on the edge of the member it passes over: there, both edges would be
 //! anti-aliased and the member below would show through as a hairline (#5337).
@@ -500,7 +501,7 @@ fn arrange_overlap(s: &mut Session, p: &Value) -> Result<Value> {
         Some(m) => Some(children.iter().position(|c| c.id == m).ok_or_else(|| bad(C, format!("object {} is not in this Intertwine group", m.0)))?),
         None => None,
     };
-    let painted = painted_areas(&children);
+    let painted = painted_areas(&s.doc()?.doc, &children);
     let all = faces_of(&painted);
     let found = match (at, &lasso) {
         (Some(p), _) => face_at(&all, p).into_iter().collect(),

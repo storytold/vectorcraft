@@ -133,6 +133,12 @@ pub(super) struct Lines {
     hover: Option<Point>,
 }
 
+impl Lines {
+    pub(super) fn hover_ended(&mut self) {
+        self.hover = None;
+    }
+}
+
 /// What a press on a freeform annotator does.
 #[derive(Clone, Debug, PartialEq)]
 enum Grab {
@@ -558,6 +564,11 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
         let dashed = |t: &GradientTool, cx: &ToolContext| t.overlays(cx).iter().filter(|o| matches!(o, Overlay::Path { dashed: true, .. })).count();
         assert_eq!(dashed(&t, &cx), 2, "the rubber band and the selected point's spread ring");
+        t.hover_ended(&cx);
+        assert_eq!(dashed(&t, &cx), 1, "leaving the canvas hides only the rubber band");
+        assert!(t.claims_key(&cx, ToolKey::Escape), "the unfinished line stays open");
+        t.pointer(&cx, &ev(PointerKind::Move, 170.0, 160.0));
+        assert_eq!(dashed(&t, &cx), 2, "the rubber band returns with the pointer");
         // A click inside the object extends the line.
         assert_eq!(click(&mut t, &cx, 170.0, 160.0), vec![add(170.0, 160.0, true)]);
         // Escape ends the line: the next click starts another.

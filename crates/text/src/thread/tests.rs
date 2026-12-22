@@ -767,7 +767,11 @@ fn frames_take_the_shares_the_whole_rest_gives_them() {
         let mut wrapped = rects.clone();
         for (k, f) in wrapped.iter_mut().enumerate() {
             let x = 200.0 * k as f64;
-            f.wrap = vec![vectorcraft_doc::WrapShape { path: shapes::ellipse(Rect::new(x + 40.0, 10.0, x + 90.0, 40.0)), wrap: Default::default() }];
+            f.wrap = vec![vectorcraft_doc::WrapShape {
+                member_ends: Vec::new(),
+                path: shapes::ellipse(Rect::new(x + 40.0, 10.0, x + 90.0, 40.0)),
+                wrap: Default::default(),
+            }];
         }
         took += same_as_whole_rest(db, &refs(&wrapped), &story(&paragraphs(120)), &[], &format!("{align:?}, wrapped"));
         let mut shrink = rects.clone();

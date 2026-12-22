@@ -163,7 +163,9 @@ fn storing_for_an_earlier_app_and_reading_back_round_trips() {
 
 #[test]
 fn a_version_1_style_library_has_its_twist_angles_negated() {
-    let lib = StyleLibrary { name: "L".into(), styles: vec![GraphicStyle::new("G", twisted_appearance(&json!({"angle": 30.0})))], patterns: vec![] };
+    let twisted = twisted_appearance(&json!({"angle": 30.0}));
+    let brush = json!({"name": "B", "type": "art", "art": {"appearance": twisted}});
+    let lib = StyleLibrary { name: "L".into(), styles: vec![GraphicStyle::new("G", twisted)], brushes: vec![brush], ..Default::default() };
     let text = crate::style_libs::write(&lib);
     assert!(text.contains(r#""version": 2"#), "{text}");
     assert_eq!(crate::style_libs::read(&text, "x").unwrap(), lib, "a version 2 file reads as written");
@@ -172,6 +174,7 @@ fn a_version_1_style_library_has_its_twist_angles_negated() {
     assert_eq!(fx[0].params, json!({"angle": -30.0}));
     assert_eq!(fx[1], lib.styles[0].appearance.effects[1]);
     assert_eq!(old.styles[0].appearance.items[0].effects()[0].params, json!({"angle": -30.0}));
+    assert_eq!(old.brushes[0]["art"]["appearance"]["effects"][0]["params"], json!({"angle": -30.0}));
 }
 
 #[test]

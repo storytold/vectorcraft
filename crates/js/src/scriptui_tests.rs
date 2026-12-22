@@ -1996,3 +1996,228 @@ fn remove_refuses_an_object_made_to_look_like_a_container_of_a_real_control() {
         .unwrap();
     assert_eq!(v, JsValue::String("TypeError,TypeError|true|true".into()));
 }
+
+/// The `graphics` part of node `k` of a description.
+fn graphics_of(d: &Data, k: usize) -> Data {
+    field(&nodes(d)[k], "graphics").clone()
+}
+
+/// The operations an element's `onDraw` drew, by their `op`.
+fn ops(g: &Data) -> Vec<String> {
+    match field(field(g, "drawing"), "ops") {
+        Data::Array(a) => a
+            .iter()
+            .map(|op| match field(op, "op") {
+                Data::String(s) => s.clone(),
+                _ => String::new(),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[test]
+fn colors_and_fonts_set_on_the_graphics_object_reach_the_description() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); var t = w.add('statictext', undefined, 'Hi'); var b = w.add('button', undefined, 'OK'); \
+        var g = t.graphics; g.backgroundColor = g.newBrush(g.BrushType.SOLID_COLOR, [1, 0, 0]); \
+        g.foregroundColor = g.newPen(ScriptUIGraphics.PenType.THEME_COLOR, 'text', 2); \
+        g.font = ScriptUI.newFont(g.font.name, ScriptUI.FontStyle.BOLD, 20); \
+        w.show(); [t.graphics === g, g.backgroundColor.color.join(), g.foregroundColor.lineWidth, g.font.style].join('|')";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("true|1,0,0,1|2|BOLD".into()), "a color without an opacity is opaque");
+    let seen = seen.borrow();
+    let g = graphics_of(&seen.descriptions[0], 1);
+    let bg = field(&g, "background");
+    assert_eq!(field(bg, "type"), &Data::String("solid".into()));
+    assert_eq!(field(bg, "color"), &Data::Array(vec![Data::Number(1.0), Data::Number(0.0), Data::Number(0.0), Data::Number(1.0)]));
+    assert_eq!(field(field(&g, "foreground"), "theme"), &Data::String("text".into()));
+    assert_eq!(field(field(&g, "font"), "style"), &Data::String("BOLD".into()));
+    assert_eq!(field(&g, "drawing"), &Data::Null, "no onDraw ran");
+    assert_eq!(field(&nodes(&seen.descriptions[0])[2], "graphics"), &Data::Undefined, "a control whose graphics was never read describes none");
+}
+
+#[test]
+fn bad_brushes_pens_fonts_and_paths_are_refused_with_errors() {
+    let (mut r, _, _) = realm(Vec::new());
+    let v = r
+        .run(
+            "var w = new Window('dialog'); var g = w.graphics; var m = []; \
+             function t(f) { try { f(); m.push('ok'); } catch (e) { m.push(e.name); } } \
+             t(function () { g.newBrush(g.BrushType.SOLID_COLOR, [1, 0]); }); \
+             t(function () { g.newBrush(g.BrushType.SOLID_COLOR, [255, 0, 0]); }); \
+             t(function () { g.newBrush(g.BrushType.SOLID_COLOR, [1, '0', 0]); }); \
+             t(function () { g.newBrush(g.BrushType.SOLID_COLOR, 'red'); }); \
+             t(function () { g.newBrush(7, [1, 0, 0]); }); \
+             t(function () { g.newBrush(g.BrushType.THEME_COLOR, ''); }); \
+             t(function () { g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0], -1); }); \
+             t(function () { g.backgroundColor = g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0]); }); \
+             t(function () { g.font = 'Arial'; }); \
+             t(function () { ScriptUI.newFont('Arial', 'HEAVY', 12); }); \
+             t(function () { ScriptUI.newFont('Arial', 'BOLD', 0); }); \
+             t(function () { g.lineto(1, 1); }); \
+             t(function () { g.rectPath(0, 0, -1, 4); }); \
+             t(function () { g.moveto(NaN, 0); }); \
+             t(function () { g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 0])); }); \
+             t(function () { g.drawImage(); }); \
+             m.join()",
+        )
+        .unwrap();
+    let want = "RangeError,RangeError,TypeError,TypeError,Error,RangeError,RangeError,TypeError,TypeError,Error,RangeError,Error,RangeError,RangeError,Error,Error";
+    assert_eq!(v, JsValue::String(want.into()));
+}
+
+#[test]
+fn on_draw_records_its_drawing_and_where_the_control_itself_is_drawn() {
+    let (mut r, seen, _) = realm(vec![click(1)]);
+    let source = "var w = new Window('dialog'); var b = w.add('button', undefined, 'OK'); \
+        b.onDraw = function (state) { var g = this.graphics; \
+          if (state.hasFocus || state.mouseOver) throw new Error('no input state'); \
+          g.newPath(); g.rectPath(0, 0, 10, 10); g.fillPath(g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 1, 0.5])); \
+          g.drawOSControl(); \
+          g.newPath(); g.moveto(0, 0); g.lineto(5, 5); g.closePath(); g.ellipsePath(2, 2); \
+          g.strokePath(g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0], 1)); \
+          g.drawString('Hi', g.newPen(g.PenType.SOLID_COLOR, [1, 1, 1]), 1, 2); \
+          g.drawString('', g.newPen(g.PenType.SOLID_COLOR, [1, 1, 1]), 0, 0); \
+        }; w.show()";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(1.0));
+    let seen = seen.borrow();
+    assert_eq!(seen.descriptions.len(), 2);
+    for d in &seen.descriptions {
+        let g = graphics_of(d, 1);
+        assert_eq!(ops(&g), vec!["fill", "stroke", "text"], "the empty string drew nothing");
+        assert_eq!(field(field(&g, "drawing"), "control"), &Data::Number(1.0), "the control is drawn after the fill");
+        let Data::Array(all) = field(field(&g, "drawing"), "ops") else { panic!("no ops") };
+        let Data::Array(path) = field(&all[1], "path") else { panic!("no path") };
+        let names: Vec<&Data> = path.iter().map(|p| if let Data::Array(a) = p { &a[0] } else { &Data::Null }).collect();
+        let want = ["moveto", "lineto", "close", "ellipse"].map(|s| Data::String(s.into()));
+        assert_eq!(names, want.iter().collect::<Vec<_>>());
+        let Data::Array(ellipse) = &path[3] else { panic!("no ellipse") };
+        assert_eq!(ellipse[3], Data::Null, "an omitted width reaches to the control's edge");
+    }
+}
+
+#[test]
+fn a_close_path_repeated_past_the_point_limit_keeps_one_close() {
+    let (mut r, seen, _) = realm(vec![click(1)]);
+    let source = format!(
+        "var w = new Window('dialog'); var b = w.add('button', undefined, 'OK'); \
+         b.onDraw = function () {{ var g = this.graphics; g.newPath(); g.moveto(0, 0); g.lineto(5, 5); \
+           for (var k = 0; k < {}; k++) g.closePath(); \
+           g.strokePath(g.newPen(g.PenType.SOLID_COLOR, [0, 0, 0], 1)); }}; w.show()",
+        2 * scriptui::MAX_PATH_POINTS
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::Number(1.0));
+    let seen = seen.borrow();
+    let g = graphics_of(&seen.descriptions[0], 1);
+    let Data::Array(all) = field(field(&g, "drawing"), "ops") else { panic!("no ops") };
+    let Data::Array(path) = field(&all[0], "path") else { panic!("no path") };
+    let closes = path.iter().filter(|p| matches!(p, Data::Array(a) if a[0] == Data::String("close".into()))).count();
+    assert_eq!(closes, 1, "closes after the first add nothing to the path");
+}
+
+#[test]
+fn an_on_draw_that_throws_leaves_the_dialog_usable_and_gives_its_error() {
+    let (mut r, seen, _) = realm(vec![click(1), click(2)]);
+    let source = "var w = new Window('dialog'); var c = w.add('checkbox', undefined, 'A'); w.add('button', undefined, 'OK'); \
+        c.onDraw = function () { this.graphics.drawOSControl(); undefinedName(); }; [w.show(), c.value].join()";
+    assert_eq!(r.run(source).unwrap(), JsValue::String("1,true".into()));
+    let seen = seen.borrow();
+    assert_eq!(seen.descriptions.len(), 3);
+    for d in seen.descriptions.iter() {
+        let drawing = field(&graphics_of(d, 1), "drawing").clone();
+        let Data::String(e) = field(&drawing, "error") else { panic!("no error in {drawing:?}") };
+        assert!(e.contains("ReferenceError"), "{e}");
+        assert_eq!(field(&drawing, "ops"), &Data::Array(Vec::new()));
+    }
+}
+
+#[test]
+fn on_draw_does_not_run_for_a_control_in_a_hidden_group() {
+    let (mut r, _, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); var g = w.add('group'); var b = g.add('button', undefined, 'In'); \
+        var c = w.add('button', undefined, 'Out'); var m = []; g.visible = false; \
+        b.onDraw = function () { m.push('in'); }; c.onDraw = function () { m.push('out'); }; w.show(); m.join()";
+    let v = r.run(source).unwrap();
+    let JsValue::String(s) = v else { panic!("not a string: {v:?}") };
+    assert!(s.contains("out") && !s.contains("in"), "{s}");
+    let (mut r, _, _) = realm(vec![close()]);
+    let source = "var w = new Window('dialog'); var g = w.add('group'); var b = g.add('button', undefined, 'In'); var m = []; \
+        w.onDraw = function () { g.visible = false; }; b.onDraw = function () { m.push('in'); }; w.show(); m.length";
+    assert_eq!(r.run(source).unwrap(), JsValue::Number(0.0), "the dialog's onDraw hid the group before the button's ran");
+}
+
+#[test]
+fn a_nested_palette_visibility_getter_cannot_draw_into_the_outer_recording() {
+    let (mut r, _) = palette_realm(Vec::new());
+    let result = r
+        .run(
+            "var inner = new Window('palette'); var outer = new Window('palette'); \
+             var child = inner.add('button', undefined, 'Child'); var outerGraphics; var result; \
+             inner.show(); \
+             Object.defineProperty(child, 'visible', { get: function () { \
+                 if (outerGraphics) { \
+                     try { outerGraphics.drawOSControl(); result = 'accepted'; } \
+                     catch (e) { result = e.name; } \
+                 } \
+                 return true; \
+             } }); \
+             outer.onDraw = function () { \
+                 outerGraphics = this.graphics; inner.add('button', undefined, 'Another'); \
+                 outerGraphics.drawOSControl(); outerGraphics = null; \
+             }; outer.show(); result",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String("Error".into()));
+}
+
+#[test]
+fn drawing_outside_on_draw_or_past_the_limits_throws() {
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = format!(
+        "var w = new Window('dialog'); var a = w.add('button', undefined, 'A'); var b = w.add('button', undefined, 'B'); var m = []; \
+         a.onDraw = function () {{ try {{ b.graphics.drawOSControl(); }} catch (e) {{ m.push(e.name); }} \
+           var g = this.graphics; var brush = g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 0]); g.rectPath(0, 0, 1, 1); \
+           for (var k = 0; k < {}; k++) g.fillPath(brush); }}; \
+         w.show(); m.join()",
+        scriptui::MAX_DRAW_OPS + 1
+    );
+    assert_eq!(r.run(&source).unwrap(), JsValue::String("Error,Error".into()), "onDraw ran for open and for the wait");
+    let seen = seen.borrow();
+    let g = graphics_of(&seen.descriptions[0], 1);
+    let Data::String(e) = field(field(&g, "drawing"), "error") else { panic!("no error") };
+    assert!(e.starts_with("RangeError"), "{e}");
+    let (mut r, seen, _) = realm(vec![close()]);
+    let source = format!(
+        "var w = new Window('dialog'); var a = w.add('button', undefined, 'A'); var b = w.add('button', undefined, 'B'); \
+         function fill(g, n) {{ var brush = g.newBrush(g.BrushType.SOLID_COLOR, [0, 0, 0]); g.rectPath(0, 0, 1, 1); \
+           for (var k = 0; k < n; k++) g.fillPath(brush); }} \
+         a.onDraw = function () {{ fill(this.graphics, {}); throw new Error('late'); }}; \
+         b.onDraw = function () {{ fill(this.graphics, 1); }}; w.show()",
+        scriptui::MAX_DRAW_OPS
+    );
+    r.run(&source).unwrap();
+    let seen = seen.borrow();
+    let g = graphics_of(&seen.descriptions[0], 2);
+    assert_eq!(field(field(&g, "drawing"), "error"), &Data::Null, "a failed drawing does not count against the next one");
+    assert_eq!(ops(&g), vec!["fill"]);
+    let (mut r, _, _) = realm(Vec::new());
+    let long =
+        format!("var g = new Window('dialog').graphics; g.moveto(0, 0); for (var k = 0; k < {}; k++) g.lineto(k, k);", scriptui::MAX_PATH_POINTS);
+    let e = r.run(&long).unwrap_err();
+    assert!(e.message.contains("points"), "{e:?}");
+}
+
+#[test]
+fn measure_string_grows_with_the_text_the_font_and_the_lines() {
+    let (mut r, _, _) = realm(Vec::new());
+    let v = r
+        .run(
+            "var g = new Window('dialog').graphics; var big = ScriptUI.newFont('dialog', 'REGULAR', 24); \
+             var one = g.measureString('abcd'), two = g.measureString('abcd\\nabcd'), large = g.measureString('abcd', big), \
+             wrapped = g.measureString('abcdefgh', undefined, 20), empty = g.measureString(''); \
+             [large.width > one.width, two.height > one.height, two.width == one.width, wrapped.width <= 20, \
+              wrapped.height > one.height, empty.width == 0, one[0] == one.width].join()",
+        )
+        .unwrap();
+    assert_eq!(v, JsValue::String("true,true,true,true,true,true,true".into()));
+}

@@ -1,5 +1,5 @@
 //! The Parametric Shape panel (Path Precision Tools): the selected parametric shape's numbers as
-//! fields (kind, count, size, rotation, the kind's own values, corner radius), edited with
+//! fields (kind, count, size, rotation, the kind's own values, corner radius, slice angles), edited with
 //! `addon.pathtools.shape.set`; with no shape selected, the same fields set the Parametric Shape
 //! Tool's next shape (`tool.setOption`). Convert turns selected plain shapes into parametric ones.
 //! Canceling a field edit or a Shape choice restores its opening value: on a selected shape the
@@ -147,6 +147,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(number(field.fixed_decimals(1).show(ui).edit.events, |v| json!({ "rotation": v })))
     };
     edits.extend(row(ui, "Rotation", "parametric-shape-rotation", rotation));
+    if s.kind.slices() {
+        for (label, key, value) in [("Slice Start", "sliceStart", s.slice_start), ("Slice End", "sliceEnd", s.slice_end)] {
+            let angle = |ui: &mut Ui| {
+                let field = NumberField::new(tl!(label), Bind::given(Some(value))).range(0.0..=360.0).unit_kind(UnitKind::Degrees);
+                Some(number(field.fixed_decimals(1).show(ui).edit.events, |angle| json!({ key: angle })))
+            };
+            edits.extend(row(ui, label, key, angle));
+        }
+    }
     // The kind's own values, as percentages of their fraction.
     for ((key, v), (range, label)) in [("a", s.a), ("b", s.b)].into_iter().zip(s.kind.values().into_iter().zip(value_labels(s.kind))) {
         let Some(r) = range else { continue };
@@ -165,6 +174,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     let convert = clicked(&Button::new(tl!("Convert to Parametric Shape")).sizing(Sizing::FillWidth).enabled(plain).show(ui));
+    let sliced = app.session.active().is_some_and(|st| {
+        st.selection.objects.iter().any(|id| st.doc.is_editable(*id) && st.doc.node(*id).and_then(read).is_some_and(|shape| shape.sliced()))
+    });
+    let reverse = clicked(&Button::new(tl!("Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
+    let duplicate = clicked(&Button::new(tl!("Duplicate and Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
     match id {
         // One undo step per gesture; a cancel reverts it.
         Some(id) => {
@@ -186,6 +200,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if convert {
         run(app, "addon.pathtools.shape.convert", json!({}));
+    } else if reverse {
+        run(app, "addon.pathtools.shape.reverseSlice", json!({}));
+    } else if duplicate {
+        run(app, "addon.pathtools.shape.duplicateReverseSlice", json!({}));
     }
 }
 
@@ -199,7 +217,7 @@ mod tests {
 
     /// The text fields with what each test types: the tool kind that shows the field, its label, its option key and
     /// the text typed.
-    const TYPED: [(&str, &str, &str, &str); 7] = [
+    const TYPED: [(&str, &str, &str, &str); 9] = [
         ("gear", "W", "width", "160"),
         ("gear", "H", "height", "40"),
         ("gear", "Count", "count", "9"),
@@ -207,6 +225,8 @@ mod tests {
         ("gear", "Tooth Height", "a", "50"),
         ("arrow", "Shaft", "b", "70"),
         ("gear", "Corner Radius", "radius", "7"),
+        ("ellipse", "Slice Start", "sliceStart", "30"),
+        ("ring", "Slice End", "sliceEnd", "120"),
     ];
 
     fn app(kind: &str) -> VectorcraftApp {
@@ -246,6 +266,15 @@ mod tests {
         crate::canvas::dispatch(app, &PointerEvent::new(PointerKind::DoubleClick, 150.0, 150.0), view);
         let (_, shape) = selected(app).expect("the double-click places a selected parametric shape");
         shape
+    }
+
+    #[test]
+    fn slice_fields_are_available_for_shapes_that_slice() {
+        for (kind, visible) in [("rectangle", true), ("ellipse", true), ("polygon", true), ("star", true), ("ring", true), ("gear", false)] {
+            let panel = Panel::new(app(kind), show);
+            assert_eq!(panel.shows("Slice Start"), visible, "{kind}");
+            assert_eq!(panel.shows("Slice End"), visible, "{kind}");
+        }
     }
 
     #[test]

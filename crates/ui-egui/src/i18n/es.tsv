@@ -10997,3 +10997,55 @@ file-filter	Applications	Aplicaciones
 @msg	{colours} and {images}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{colours} y {images}: los ajustes de color los convierten a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
 @msg	{source}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink	{source}: los ajustes de color hacen la conversión a CMYK, por lo que los tonos oscuros pueden dar negros enriquecidos en varias planchas; usa colores CMYK (Edición › Editar colores › Convertir a CMYK) para obtener negro puro
 @msgplural	{n} RGB image that is written in RGB, not CMYK: to write it in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset|{n} RGB images that are written in RGB, not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset	{n} imagen RGB guardada en RGB: para guardarla en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001|{n} imágenes RGB guardadas en RGB: para guardarlas en CMYK, elige Salida › Conversión de color › Convertir al destino con un destino CMYK, o el ajuste preestablecido PDF/X-1a:2001
+
+# Built-in Learn tutorials (skill and lesson names, and steps).
+	Best of VectorCraft	Lo mejor de VectorCraft
+	Draw and color a shape	Dibuja y colorea una forma
+	Choose the [Rectangle tool] in the toolbar.	Elige la [herramienta Rectángulo] en la barra de herramientas.
+	Drag on the artboard to draw a rectangle.	Arrastra en la mesa de trabajo para dibujar un rectángulo.
+	With the rectangle still selected, click a color in the Swatches panel to fill it.	Con el rectángulo aún seleccionado, haz clic en un color del panel Muestras para rellenarlo.
+	Click the Stroke box under the tools, then click another swatch to color the outline.	Haz clic en el cuadro Trazo debajo de las herramientas y luego en otra muestra para colorear el contorno.
+	Combine shapes into one	Combina formas en una sola
+	Choose the [Ellipse tool] and draw two circles that overlap.	Elige la [herramienta Elipse] y dibuja dos círculos que se superpongan.
+	Choose the [Selection tool] and drag across both circles to select them.	Elige la [herramienta Selección] y arrastra sobre ambos círculos para seleccionarlos.
+	Choose the [Shape Builder tool] and drag across the parts you want to merge.	Elige la [herramienta Generador de formas] y arrastra sobre las partes que quieras unir.
+	Add a headline	Agrega un título
+	Choose the [Type tool] and click on the artboard.	Elige la [herramienta Texto] y haz clic en la mesa de trabajo.
+	Type a few words, then press Escape to finish.	Escribe unas palabras y pulsa Esc para terminar.
+	Pick a font and a size in the Character panel.	Elige una fuente y un tamaño en el panel Carácter.
+	Draw and build	Dibuja y construye
+	Draw paths with the Pen	Dibuja trazados con la Pluma
+	Choose the [Pen tool].	Elige la [herramienta Pluma].
+	Click to place corner points, or drag to pull out a curve.	Haz clic para colocar puntos de vértice o arrastra para crear una curva.
+	Click the first point again to close the shape, or press Enter to leave it open.	Haz clic de nuevo en el primer punto para cerrar la forma o pulsa Enter para dejarla abierta.
+	Draw smooth curves	Dibuja curvas suaves
+	Choose the [Curvature tool].	Elige la [herramienta Curvatura].
+	Click to place points: the path bends smoothly through each one.	Haz clic para colocar puntos: el trazado se curva suavemente al pasar por cada uno.
+	Choose the [Direct Selection tool] and drag a point to reshape the curve.	Elige la [herramienta Selección directa] y arrastra un punto para modificar la curva.
+	Sketch with the Pencil	Haz un boceto con el Lápiz
+	Choose the [Pencil tool].	Elige la [herramienta Lápiz].
+	Drag to draw a freehand line.	Arrastra para dibujar una línea a mano alzada.
+	Choose the [Smooth tool] and drag along the line to even it out.	Elige la [herramienta Suavizar] y arrastra a lo largo de la línea para suavizarla.
+	Apply color	Aplica color
+	Fill and stroke	Relleno y trazo
+	Select an object with the [Selection tool].	Selecciona un objeto con la [herramienta Selección].
+	Click the Fill box under the tools, then pick a color in the Color panel.	Haz clic en el cuadro Relleno debajo de las herramientas y elige un color en el panel Color.
+	Click the double arrow beside the boxes to swap the fill and the stroke.	Haz clic en la flecha doble junto a los cuadros para intercambiar el relleno y el trazo.
+	Add a gradient	Agrega un degradado
+	Choose the [Gradient tool] and click the object to give it a gradient.	Elige la [herramienta Degradado] y haz clic en el objeto para aplicarle un degradado.
+	Drag across the object to set the gradient's direction and length.	Arrastra sobre el objeto para establecer la dirección y la longitud del degradado.
+	Copy colors from other art	Copia colores de otras ilustraciones
+	Select the object to color with the [Selection tool].	Selecciona el objeto que quieras colorear con la [herramienta Selección].
+	Choose the [Eyedropper tool] and click the art whose colors you want.	Elige la [herramienta Cuentagotas] y haz clic en la ilustración cuyos colores quieras copiar.
+	Set type	Compón texto
+	Flow text into a shape	Ajusta texto dentro de una forma
+	Draw a rectangle for the text to fill with the [Rectangle tool].	Dibuja un rectángulo para el texto con la [herramienta Rectángulo].
+	Choose the [Area Type tool] and click the rectangle's edge.	Elige la [herramienta Texto de área] y haz clic en el borde del rectángulo.
+	Type or paste your text: it wraps inside the shape.	Escribe o pega el texto: se ajustará al interior de la forma.
+	Type along a path	Escribe a lo largo de un trazado
+	Draw a curved path with the [Pen tool].	Dibuja un trazado curvo con la [herramienta Pluma].
+	Choose the [Type on a Path tool] and click the path.	Elige la [herramienta Texto en trazado] y haz clic en el trazado.
+	Type your text: it follows the path.	Escribe el texto: seguirá el trazado.
+	Turn type into shapes	Convierte texto en formas
+	Select a text object with the [Selection tool].	Selecciona un objeto de texto con la [herramienta Selección].
+	Choose Type › Create Outlines to turn its letters into paths.	Elige Texto › Crear contornos para convertir las letras en trazados.

@@ -1084,6 +1084,35 @@ fn a_canceled_save_leaves_the_file_as_it_was() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `take_saved_files` lists a document's own file once saved, also when a copy is saved to another
+/// file after it or over the document's own file through `..`, and not a copy saved elsewhere.
+#[test]
+fn take_saved_files_lists_the_saves_of_a_documents_own_file() {
+    use sha2::{Digest as _, Sha256};
+    let d = tmp_dir("saved-files");
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    let at = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+    let (own, copy, alias) = (at(d.join("a.vectorcraft")), at(d.join("copy.vectorcraft")), at(d.join("sub").join("..").join("a.vectorcraft")));
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("document.save", &json!({"path": own})).unwrap();
+    let first = s.take_saved_files();
+    let digest: [u8; 32] = Sha256::digest(std::fs::read(&own).unwrap()).into();
+    let mut paths = |commands: Value| {
+        s.execute("command.batch", &json!({"commands": commands})).unwrap();
+        s.take_saved_files().into_iter().map(|f| f.path).collect::<Vec<_>>()
+    };
+    let save = json!({"command": "document.save", "params": {}});
+    let save_copy = |path: &str| json!({"command": "file.saveCopy", "params": {"path": path}});
+    let then_copied = paths(json!([save, save_copy(&copy)]));
+    let copied = paths(json!([save_copy(&copy)]));
+    let over_own = paths(json!([save_copy(&alias)]));
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(first.iter().map(|f| (f.path.as_str(), f.digest)).collect::<Vec<_>>(), [(own.as_str(), digest)]);
+    assert_eq!(then_copied, [own.as_str()], "a copy saved to another file leaves the document's own save listed");
+    assert!(copied.is_empty(), "a copy saved to another file is not the document's own: {copied:?}");
+    assert_eq!(over_own, [own.as_str()], "a copy over the document's own file is listed under the document's path");
+}
+
 /// A save that writes several files (EPS with Use Artboards) and is canceled once its first file is
 /// in place writes the others too and succeeds: the set is never left half written.
 #[test]
@@ -1174,6 +1203,44 @@ fn a_failed_save_does_not_stamp_the_documents_dates() {
     // Undoing the edit is back at what the file holds.
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!s.doc().unwrap().is_dirty());
+}
+
+/// A failed dialog preview opened during a background write shares the saved snapshot after the write finishes.
+#[test]
+fn a_background_save_keeps_a_document_with_an_unchanged_preview_clean() {
+    let dir = vectorcraft_testkit::TempDir::new("background-save-unchanged-preview");
+    let path = dir.join("drawing.vectorcraft");
+    let mut s = session(200.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
+    let params = json!({"path": path.to_string_lossy(), "modified": 2_000_000_100, "pdfCompatible": false});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+    let uid = s.doc().unwrap().uid;
+    let (started, writing) = std::sync::mpsc::channel();
+    let (resume, wait_for_resume) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        job.write_streamed(&mut |p, fill| {
+            started.send(()).unwrap();
+            wait_for_resume.recv().unwrap();
+            super::write_file_with(p, fill)
+        })
+        .unwrap();
+        job
+    });
+
+    writing.recv().unwrap();
+    s.begin_interaction("Fill Color").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    assert!(s.preview("paint.setFill", &json!({"color": true})).is_err());
+    resume.send(()).unwrap();
+    worker.join().unwrap().complete(&mut s, uid);
+
+    let written = vectorcraft_format::load(&std::fs::read(&path).unwrap()).unwrap();
+    let st = s.doc().unwrap();
+    assert!(!st.is_dirty());
+    assert_eq!(written.metadata.modified, Some(2_000_000_100));
+    assert_eq!(st.doc.metadata, written.metadata);
+    assert!(std::sync::Arc::ptr_eq(&st.doc, &st.interaction.as_ref().unwrap().doc));
 }
 
 /// #4284: a photo whose EXIF orientation says the camera was turned places upright: its pixels

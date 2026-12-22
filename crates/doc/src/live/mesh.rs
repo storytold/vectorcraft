@@ -1,9 +1,13 @@
+use std::collections::BTreeSet;
+
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
     Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty,
     lerp_color, one,
 };
+
+mod slide;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
@@ -206,25 +210,27 @@ impl Coons {
     /// segment closes an open subpath, and segments of no length are left out. A top object's
     /// envelope maps onto this patch.
     pub fn from_top_object(path: &PathData, corners: Option<[u32; 4]>) -> Option<Self> {
-        let sp = path.subpaths.iter().filter(|s| s.anchors.len() >= 2).max_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))?;
-        let mut sp = sp.clone();
+        Self::top_object(path, corners).map(|(patch, _)| patch)
+    }
+
+    /// The anchors the corners of [`Self::from_top_object`] lie on, as a saved file would give
+    /// them: `corners` when they fit the outline, else those found from it. The patch is the same
+    /// with them. `None` when a corner lies between two anchors, two corners share one, the found
+    /// corners don't run in the patch's direction, or the outline has too few points to have corners.
+    pub fn top_object_corners(path: &PathData, corners: Option<[u32; 4]>) -> Option<[u32; 4]> {
+        Self::top_object(path, corners)?.1
+    }
+
+    /// [`Self::from_top_object`] and the anchors its corners lie on ([`Self::top_object_corners`]).
+    fn top_object(path: &PathData, corners: Option<[u32; 4]>) -> Option<(Self, Option<[u32; 4]>)> {
+        let mut sp = path.subpaths.get(top_object_subpath(path)?)?.clone();
         let count = sp.anchors.len();
-        // Stored corners count only when they are distinct anchors met in order around the outline.
-        let fits = |c: &[usize; 4]| {
-            if !c.iter().all(|i| *i < count) {
-                return false;
-            }
-            let gaps: Vec<usize> = (0..4).map(|k| (c[(k + 1) % 4] + count - c[k]) % count).collect();
-            gaps.iter().all(|g| *g > 0) && gaps.iter().sum::<usize>() == count
-        };
         let given = corners.map(|c| c.map(|i| i as usize));
-        // Stored corners met in the outline's own order keep it as drawn, even counter-clockwise
-        // (a reflected outline). Otherwise orient it clockwise in y-down (TL → TR → BR → BL).
-        let mut corners = given.filter(fits);
-        let reversed = corners.is_none() && sp.signed_area() < 0.0;
+        let (reversed, corners) = top_object_orientation(&sp, corners);
+        let other_way = |i: usize| reverse_anchor(count, i);
+        let fits = |c: &[usize; 4]| top_object_corners_fit(count, c);
         if reversed {
             sp.reverse();
-            corners = given.map(|c| c.map(|i| count.saturating_sub(1).saturating_sub(i))).filter(fits);
         }
         // Each segment, and whether it is straight: a straight one's parameter runs evenly along it.
         let line = |a: Point, b: Point| (CubicBez::new(a, a.lerp(b, 1.0 / 3.0), a.lerp(b, 2.0 / 3.0), b), true);
@@ -253,7 +259,7 @@ impl Coons {
         // An outline of fewer than three points (a straight line there and back) maps onto its
         // bounding box, as in `from_path`.
         if segs.len() < 2 || (segs.len() == 2 && segs.iter().all(|(_, straight)| *straight)) {
-            return Some(Self::rect(r));
+            return Some((Self::rect(r), None));
         }
         let n = segs.len() as f64;
         let at = |s: f64| {
@@ -312,6 +318,7 @@ impl Coons {
             }
             (pts, knots)
         };
+        let fitting = given.filter(|_| corners.is_some());
         let (tl, tr, br, bl) = match corners {
             // Anchor `k` sits at the start of the first kept segment from it on.
             Some(c) => {
@@ -323,6 +330,17 @@ impl Coons {
                 (corner(Point::new(r.x0, r.y0)), corner(Point::new(r.x1, r.y0)), corner(Point::new(r.x1, r.y1)), corner(Point::new(r.x0, r.y1)))
             }
         };
+        // The anchor each corner lies on, in the outline's own order.
+        let anchor = |s: f64| {
+            let i = *starts.get(s as usize).filter(|_| s.fract() == 0.0)?;
+            Some(if reversed { other_way(i) } else { i })
+        };
+        let on_anchors = fitting.or(match [tl, tr, br, bl].map(anchor) {
+            [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]).filter(|c| if reversed { fits(&c.map(other_way)) } else { fits(c) }),
+            _ => None,
+        });
+        // Anchor numbers are kept as `u32`, as a file stores them.
+        let on_anchors = on_anchors.filter(|c| c.iter().all(|i| u32::try_from(*i).is_ok())).map(|c| c.map(|i| i as u32));
         let flip = |(mut p, mut u): (Vec<Point>, Vec<f64>)| {
             p.reverse();
             u.reverse();
@@ -333,7 +351,7 @@ impl Coons {
         let (right, right_u) = side(tr, br);
         let (bottom, bottom_u) = flip(side(br, bl));
         let (left, left_u) = flip(side(bl, tl));
-        Some(Self { top, right, bottom, left, knots: Some(Box::new([top_u, right_u, bottom_u, left_u])) })
+        Some((Self { top, right, bottom, left, knots: Some(Box::new([top_u, right_u, bottom_u, left_u])) }, on_anchors))
     }
 
     /// The point at `u` along a side; past its ends the end segments go on straight (art an
@@ -518,6 +536,41 @@ fn top_object_corner_anchor(h_in: Point, a: Point, h_out: Point) -> bool {
         return false;
     }
     ui.cross(uo) >= 0.0
+}
+
+/// Which subpath of a top object's `path` is the outline its content maps onto: the largest by area
+/// of those with two or more anchors.
+pub fn top_object_subpath(path: &PathData) -> Option<usize> {
+    let drawn = path.subpaths.iter().enumerate().filter(|(_, s)| s.anchors.len() >= 2);
+    drawn.max_by(|(_, a), (_, b)| a.area().abs().total_cmp(&b.area().abs())).map(|(i, _)| i)
+}
+
+/// Whether four distinct anchors are met in order around the outline.
+fn top_object_corners_fit(count: usize, c: &[usize; 4]) -> bool {
+    if !c.iter().all(|i| *i < count) {
+        return false;
+    }
+    let gaps = (0..4).map(|k| (c[(k + 1) % 4] + count - c[k]) % count);
+    gaps.clone().all(|g| g > 0) && gaps.sum::<usize>() == count
+}
+
+/// Anchor `i` with the outline reversed, or an invalid index if it has no such anchor.
+fn reverse_anchor(count: usize, i: usize) -> usize {
+    count.checked_sub(1).and_then(|last| last.checked_sub(i)).unwrap_or(count)
+}
+
+/// Whether to reverse the outline, and any valid stored corners in the resulting anchor order.
+/// Stored corners met in either direction determine the orientation regardless of signed area.
+/// Without fitting corners, orient clockwise in y-down coordinates.
+pub fn top_object_orientation(sp: &SubPath, corners: Option<[u32; 4]>) -> (bool, Option<[usize; 4]>) {
+    let count = sp.anchors.len();
+    let fits = |c: &[usize; 4]| top_object_corners_fit(count, c);
+    let given = corners.map(|c| c.map(|i| i as usize));
+    if let Some(c) = given.filter(fits) {
+        return (false, Some(c));
+    }
+    let turned = given.map(|c| c.map(|i| reverse_anchor(count, i))).filter(fits);
+    (turned.is_some() || sp.signed_area() < 0.0, turned)
 }
 
 /// Where along `segs` (segment index + parameter, in [0, n)) the corner of a top object nearest
@@ -1344,7 +1397,8 @@ impl GradientMesh {
     /// The swatch mix uses only corners with positive weight. It requires a swatch link, and each
     /// contributing corner must either share that swatch and color model or be unlinked paper
     /// white. Paper white counts as a 0% tint in the swatch's model. Without a swatch mix, all-CMYK
-    /// or all-gray corners mix in their own model, and the remaining cases mix in RGB.
+    /// or all-gray corners mix in their own model, and corners of one RGB color give that color. The
+    /// remaining cases mix in display RGB, converted to the working RGB space.
     pub fn color_at(&self, r: usize, c: usize, u: f64, v: f64) -> (Color, f32) {
         let (color, opacity, _) = self.sample_at(r, c, u, v);
         (color, opacity)
@@ -1386,13 +1440,20 @@ impl GradientMesh {
         if let Some(ks) = grey {
             return (Color::Gray { k: ks.iter().zip(w).map(|(k, w)| k * w as f32).sum() }, op, None);
         }
+        // Corners of one RGB color show it as it is, also where the display can't.
+        let mut corners = q.iter().zip(w).filter(|(_, w)| *w > 0.0).map(|(p, _)| p.color);
+        if let Some(color @ Color::Rgb { .. }) = corners.next()
+            && corners.all(|c| c == color)
+        {
+            return (color, op, None);
+        }
         let mut rgb = [0.0f32; 3];
         for (p, w) in q.iter().zip(w) {
             for (ch, x) in rgb.iter_mut().zip(p.color.to_rgb()) {
                 *ch += x * w as f32;
             }
         }
-        (Color::rgb(rgb[0], rgb[1], rgb[2]), op, None)
+        (Color::from_display_rgb(rgb), op, None)
     }
 
     fn linked_mix(q: [&MeshPoint; 4], w: [f64; 4]) -> Option<(&str, Color, f32)> {
@@ -1923,51 +1984,77 @@ impl GradientMesh {
 
     /// Mesh tool Alt-click: delete the mesh lines through point `index` (interior lines only).
     pub fn remove_point_lines(&mut self, index: usize) -> bool {
+        self.remove_lines_through(&BTreeSet::from([index]))
+    }
+
+    /// Delete the interior mesh lines through the points `points`: each point's row and column,
+    /// except where they are the mesh's border. False, changing nothing, when there are none (only
+    /// corners are named), when an index is past the last point and for a malformed mesh.
+    pub fn remove_lines_through(&mut self, points: &BTreeSet<usize>) -> bool {
         // A mesh from a file may not have the points its rows and columns need: it is indexed below.
-        if !self.is_valid() || index >= self.points.len() {
+        if !self.is_valid() || points.last().is_none_or(|i| *i >= self.points.len()) {
             return false;
         }
-        let w = self.cols as usize + 1;
-        let (r, c) = (index / w, index % w);
-        let mut changed = false;
-        if r > 0 && r < self.rows as usize {
-            // Merge the edges above and below: keep the outer handles.
-            for cc in 0..w {
-                let above = self.idx(r - 1, cc);
-                let below = self.idx(r + 1, cc);
-                let mid = self.idx(r, cc);
-                let (pa, pb, m) = (self.points[above].p, self.points[below].p, &self.points[mid]);
-                let hm = (m.p, m.handles[H_UP], m.handles[H_DOWN]);
-                let (down, up) = merged_handles((pa, self.points[above].handles[H_DOWN]), hm, (pb, self.points[below].handles[H_UP]));
-                self.points[above].handles[H_DOWN] = down;
-                self.points[below].handles[H_UP] = up;
-            }
-            self.points.drain(r * w..(r + 1) * w);
-            self.rows -= 1;
-            changed = true;
+        let (rows, cols) = (self.rows as usize, self.cols as usize);
+        let w = cols + 1;
+        let gone_rows: BTreeSet<usize> = points.iter().map(|i| i / w).filter(|r| *r > 0 && *r < rows).collect();
+        let gone_cols: BTreeSet<usize> = points.iter().map(|i| i % w).filter(|c| *c > 0 && *c < cols).collect();
+        if gone_rows.is_empty() && gone_cols.is_empty() {
+            return false;
         }
-        let w = self.cols as usize + 1;
-        if c > 0 && c < self.cols as usize {
-            let rows = self.rows as usize;
-            for rr in 0..=rows {
-                let (l, rt) = (rr * w + c - 1, rr * w + c + 1);
-                let (pl, pr, m) = (self.points[l].p, self.points[rt].p, &self.points[rr * w + c]);
-                let hm = (m.p, m.handles[H_LEFT], m.handles[H_RIGHT]);
-                let (right, left) = merged_handles((pl, self.points[l].handles[H_RIGHT]), hm, (pr, self.points[rt].handles[H_LEFT]));
-                self.points[l].handles[H_RIGHT] = right;
-                self.points[rt].handles[H_LEFT] = left;
+        for (above, below) in lines_around(&gone_rows) {
+            for c in (0..w).filter(|c| !gone_cols.contains(c)) {
+                self.merge_edge_run(above * w + c, below * w + c, w, (H_DOWN, H_UP));
             }
-            let mut k = 0;
-            self.points.retain(|_| {
-                let keep = k % w != c;
-                k += 1;
-                keep
-            });
-            self.cols -= 1;
-            changed = true;
         }
-        changed
+        for (left, right) in lines_around(&gone_cols) {
+            for r in (0..=rows).filter(|r| !gone_rows.contains(r)) {
+                self.merge_edge_run(r * w + left, r * w + right, 1, (H_RIGHT, H_LEFT));
+            }
+        }
+        let mut k = 0;
+        self.points.retain(|_| {
+            let keep = !gone_rows.contains(&(k / w)) && !gone_cols.contains(&(k % w));
+            k += 1;
+            keep
+        });
+        self.rows -= gone_rows.len() as u32;
+        self.cols -= gone_cols.len() as u32;
+        true
     }
+
+    /// Replace the edges between the retained endpoints `first` and `last` with one edge.
+    fn merge_edge_run(&mut self, first: usize, last: usize, stride: usize, (ahead, back): (usize, usize)) {
+        let (start, end) = (&self.points[first], &self.points[last]);
+        let (from_start, from_end) = if last - first == 2 * stride {
+            let middle = &self.points[first + stride];
+            merged_handles((start.p, start.handles[ahead]), (middle.p, middle.handles[back], middle.handles[ahead]), (end.p, end.handles[back]))
+        } else {
+            let pieces: Vec<_> = (first..last)
+                .step_by(stride)
+                .map(|index| {
+                    let (a, b) = (&self.points[index], &self.points[index + stride]);
+                    CubicBez::new(a.p, a.p + a.handles[ahead], b.p + b.handles[back], b.p)
+                })
+                .collect();
+            one_curve(&pieces).map_or_else(|| ((end.p - start.p) / 3.0, (start.p - end.p) / 3.0), |curve| (curve.p1 - curve.p0, curve.p2 - curve.p3))
+        };
+        self.points[first].handles[ahead] = from_start;
+        self.points[last].handles[back] = from_end;
+    }
+}
+
+/// The two retained lines around each run of removed lines.
+fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut lines = gone.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let first = lines.next()?;
+        let mut last = first;
+        while lines.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        Some((first - 1, last + 1))
+    })
 }
 
 // =====================================================================================

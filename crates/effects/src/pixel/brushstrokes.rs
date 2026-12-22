@@ -153,11 +153,14 @@ impl<'a> Smear<'a> {
         let span = len / place.px;
         let n = if span.is_finite() { (span.ceil() as usize).saturating_add(1).clamp(1, MAX_SAMPLES) } else { MAX_SAMPLES };
         let gap = if n > 1 { span / (n - 1) as f64 } else { 0.0 };
-        let mut wide = to16(px);
-        if gap > 1.0 {
+        let src = if gap > 1.0 {
+            let mut wide = to16(px);
             gaussian(&mut wide, w, 0.5 * gap);
-        }
-        let src = wide.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect();
+            wide.iter().map(|p| p.map(|v| f32::from(v) / 65535.0)).collect()
+        } else {
+            // Match to16 followed by normalization, without the intermediate raster.
+            px.iter().map(|p| p.map(|v| f32::from(u16::from(v) * 257) / 65535.0)).collect()
+        };
         Self { src, w, h, place, len, n }
     }
 

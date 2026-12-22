@@ -75,8 +75,9 @@ fn bevel(at: Point, t_in: Vec2, t_out: Vec2, side: f64) -> Option<([Point; 2], V
     Some(([at + outer(t_in) * side, at + outer(t_out) * side], out))
 }
 
-/// The heads' ends of `bp`: the start of its first subpath and the end of its last, when open (as
-/// the stroke geometry places them), each with `true` for the end head.
+/// The heads' ends of `bp`: the start of its first subpath and the end of its last (or the
+/// stroke's `end_arrow_subpath`), when open (as the stroke geometry places them), each with `true`
+/// for the end head.
 fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
     if st.start_arrow.is_none() && st.end_arrow.is_none() {
         return vec![];
@@ -90,7 +91,7 @@ fn head_ends(st: &StrokeLayer, bp: &BezPath) -> Vec<(Point, Vec2, bool)> {
         out.push((at, dir, false));
     }
     if st.end_arrow.is_some()
-        && let Some([_, (at, dir)]) = open_ends(subs.last())
+        && let Some([_, (at, dir)]) = open_ends(subs.get(st.end_arrow_index(subs.len())))
     {
         out.push((at, dir, true));
     }
@@ -1486,6 +1487,26 @@ mod tests {
         assert_eq!(tip.bounds_on(&l, b), Rect::new(0.0, -12.0, 100.0, 12.0));
         // The start has no head.
         assert_eq!(at(300.0).head_reach(false), 0.0);
+    }
+
+    /// A stroke that names the subpath of its end arrowhead draws, bounds and hits the head there
+    /// and not on the path's last subpath.
+    #[test]
+    fn a_named_end_arrow_subpath_moves_the_head_its_bounds_and_its_hits() {
+        let mut two = line();
+        two.extend(shapes::line(Point::new(0.0, 50.0), Point::new(60.0, 50.0)).to_bezpath());
+        let b = two.bounding_box();
+        let st = stroke(2.0, |s| {
+            s.end_arrow = Some(Arrowhead::Triangle);
+            s.arrow_scale = (100.0, 300.0);
+            s.end_arrow_subpath = Some(0);
+        });
+        let tips: Vec<f64> = crate::arrow::stroke_pieces(&two, &st).heads.iter().map(|h| h.tip.y).collect();
+        assert_eq!(tips, vec![0.0]);
+        let bounds = st.bounds_on(&two, b);
+        assert!((bounds.x1 - 112.0).abs() < 1e-9 && (bounds.y1 - 51.0).abs() < 1e-9, "{bounds:?}");
+        assert!(st.hits(&two, FillRule::NonZero, Point::new(110.0, 0.0), 0.1));
+        assert!(!st.hits(&two, FillRule::NonZero, Point::new(70.0, 50.0), 0.1));
     }
 
     /// An open arrow at the start of a line, its tip on the start point: the box ends where the

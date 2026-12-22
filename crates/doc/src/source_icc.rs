@@ -27,9 +27,48 @@ pub fn row_scratch(icc: Option<&[u8]>, color: bool, width: u32) -> u64 {
 /// [`crate::cmyk::MAX_ICC`] bytes) that the CMS reads and that is not sRGB ([`is_srgb`]). `None`
 /// leaves the samples as they are.
 pub fn source_profile(icc: Option<&[u8]>, color: bool) -> Option<IccProfile> {
+    let (icc, profile) = read_profile(icc, color)?;
+    (!is_srgb(icc, &profile, color)).then_some(profile)
+}
+
+fn read_profile(icc: Option<&[u8]>, color: bool) -> Option<(&[u8], IccProfile)> {
     let space = if color { *b"RGB " } else { *b"GRAY" };
     let icc = icc.filter(|icc| crate::cmyk::valid_icc(icc, space))?;
-    IccProfile::from_bytes(None, icc).ok().filter(|p| !is_srgb(icc, p, color))
+    Some((icc, IccProfile::from_bytes(None, icc).ok()?))
+}
+
+/// How image-derived artwork reads RGB or gray samples in the active document. A matching
+/// working RGB profile keeps its own components. Other profiles use the same display conversion
+/// as the renderer, and untagged or unusable profiles already contain display samples.
+pub struct SampleProfile {
+    working: bool,
+    source: Option<IccProfile>,
+}
+
+impl SampleProfile {
+    pub fn resolve(icc: Option<&[u8]>, color: bool) -> Self {
+        let Some((icc, source)) = read_profile(icc, color) else { return Self { working: false, source: None } };
+        let working = color && vectorcraft_color::cms::active().uses_rgb_icc(&source);
+        let source = (!working && !is_srgb(icc, &source, color)).then_some(source);
+        Self { working, source }
+    }
+
+    pub fn uses_working_rgb(&self) -> bool {
+        self.working
+    }
+
+    /// Whether the source has a nonmatching profile that needs display conversion.
+    pub fn needs_conversion(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Convert a bounded run in place, keeping its alpha. If no transform is available, the
+    /// pixels stay as they were, as in the renderer.
+    pub fn convert_rgba(&self, rgba: &mut [[u8; 4]], scratch: &mut Scratch) {
+        if let Some(source) = &self.source {
+            let _ = rgba_in_srgb(rgba, source, source.kind == vectorcraft_color::cms::ProfileKind::Gray, scratch);
+        }
+    }
 }
 
 /// The largest change, as a fraction of a sample's full scale, that converting with an sRGB

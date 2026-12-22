@@ -1,4 +1,6 @@
-use super::{Document, MAX_COORD, NodeId, NodeKind, Selection, cmd};
+use vectorcraft_doc::canvas::coord_limit;
+
+use super::{Document, NodeId, NodeKind, Selection, cmd};
 
 /// Is `id` a path made into a guide (View → Guides → Make Guides)?
 pub(crate) fn is_guide_path(d: &Document, id: NodeId) -> bool {
@@ -37,22 +39,30 @@ pub(crate) fn deselect_hidden(menu: &cmd::menucmds::MenuState, d: &Document, sel
 pub const TOO_DEEP: &str = "objects can't be nested more than 32 deep";
 
 /// Cheap sanity check after an edit: artboards and the objects just touched (the selection) must
-/// have finite, in-range geometry, so saved files always reload and renderers never see NaN/∞.
+/// have finite geometry within the document's limit ([`Document::coord_limit`]), so saved files
+/// always reload and renderers never see NaN/∞.
 pub(crate) fn doc_sane(d: &Document, sel: &Selection) -> bool {
+    let limit = d.coord_limit();
     d.ruler_origin.is_finite()
-        && d.ruler_origin.x.abs() <= MAX_COORD
-        && d.ruler_origin.y.abs() <= MAX_COORD
-        && d.artboards.iter().all(|a| rect_in_range(a.rect))
-        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= MAX_COORD && g.angle.is_finite())
+        && d.ruler_origin.x.abs() <= limit
+        && d.ruler_origin.y.abs() <= limit
+        && d.artboards.iter().all(|a| rect_within(a.rect, limit))
+        && d.ruler_guides().iter().all(|g| g.pos.is_finite() && g.pos.abs() <= limit && g.angle.is_finite())
         && objects_in_range(d, &sel.objects)
 }
 
-/// Is every edge of `r` finite and within [`MAX_COORD`] of the origin?
+/// Is every edge of `r` finite and within [`coord_limit`] of the origin?
 pub(crate) fn rect_in_range(r: craft_geom::Rect) -> bool {
-    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+    rect_within(r, coord_limit())
 }
 
-/// Do the objects `ids` have finite geometry within [`MAX_COORD`] (the ones not there pass)?
+/// Is every edge of `r` finite and within `limit` of the origin?
+fn rect_within(r: craft_geom::Rect, limit: f64) -> bool {
+    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
+}
+
+/// Do the objects `ids` have finite geometry within [`Document::coord_limit`] (the ones not there
+/// pass)?
 ///
 /// A path or compound path whose anchors and handles are all finite and inside the range by a
 /// margin passes without being measured: its curves stay inside their control points. Any other
@@ -61,7 +71,11 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     if ids.is_empty() {
         return true;
     }
-    let node_ok = |n: &vectorcraft_doc::Node| points_in_range(n) || n.geometric_bounds().is_none_or(rect_in_range);
+    let limit = d.coord_limit();
+    // Coordinates at most this far from 0 keep a curve's measured bounds within `limit` whatever
+    // the rounding of its extrema.
+    let points_limit = limit * (1.0 - 1e-9);
+    let node_ok = |n: &vectorcraft_doc::Node| points_in_range(n, points_limit) || n.geometric_bounds().is_none_or(|b| rect_within(b, limit));
     // A cached document or a few ids: look each one up. Otherwise one walk of the tree, with no
     // path vectors allocated.
     if d.has_lookup_cache() || ids.len() <= 16 {
@@ -77,17 +91,13 @@ pub(crate) fn objects_in_range(d: &Document, ids: &[NodeId]) -> bool {
     ok
 }
 
-/// Coordinates at most this far from 0 keep a curve's measured bounds within [`MAX_COORD`]
-/// whatever the rounding of its extrema.
-const POINTS_LIMIT: f64 = MAX_COORD * (1.0 - 1e-9);
-
 /// Whether every anchor and handle of path `n`, or of each path of compound path `n`, is finite and
-/// within [`POINTS_LIMIT`]. `false` for any other object.
-fn points_in_range(n: &vectorcraft_doc::Node) -> bool {
-    let near = |p: craft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= POINTS_LIMIT && p.y.abs() <= POINTS_LIMIT;
+/// within `limit`. `false` for any other object.
+fn points_in_range(n: &vectorcraft_doc::Node, limit: f64) -> bool {
+    let near = |p: craft_geom::Point| p.x.is_finite() && p.y.is_finite() && p.x.abs() <= limit && p.y.abs() <= limit;
     match &n.kind {
         NodeKind::Path { path, .. } => path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| near(a.p) && near(a.h_in) && near(a.h_out)),
-        NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c)),
+        NodeKind::Compound { .. } => n.editing_children().iter().all(|c| points_in_range(c, limit)),
         _ => false,
     }
 }

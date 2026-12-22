@@ -667,3 +667,81 @@ fn export_as_cannot_use_a_destination_selected_after_native_revert() {
     try_confirm(&mut app).unwrap();
     assert_eq!(names(&written), ["/output/Fresh.png"]);
 }
+
+#[test]
+fn export_as_remembers_only_successful_choices_and_resets_the_numbered_range() {
+    let (mut app, written) = app(3);
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert!(app.ui.export_as_last.is_none());
+    cancel(&mut app);
+    assert!(written.borrow().is_empty());
+
+    app.run("file.exportAs", json!({"format":"jpg","useArtboards":true,"range":"2"})).unwrap();
+    confirm(&mut app);
+    assert_eq!(kind(&app).as_deref(), Some("jpgOptions"));
+    confirm(&mut app);
+    assert_eq!(written.borrow().len(), 1);
+
+    app.run("file.exportAs", json!({})).unwrap();
+    assert_eq!(fields(&app)["format"], "jpg");
+    assert_eq!(fields(&app)["useArtboards"], true);
+    assert_eq!(fields(&app)["range"], "1-3");
+    cancel(&mut app);
+
+    app.run("file.exportAs", json!({"format":"png","useArtboards":false})).unwrap();
+    assert_eq!(fields(&app)["format"], "png");
+    assert_eq!(fields(&app)["useArtboards"], false);
+    cancel(&mut app);
+    assert_eq!(app.ui.export_as_last.as_ref().unwrap().format, "jpg");
+}
+
+#[test]
+fn export_as_refuses_artboard_choices_of_the_wrong_type() {
+    let (mut app, _) = app(3);
+    for (params, reason) in [
+        (json!({"useArtboards": "false"}), "`useArtboards` must be true or false"),
+        (json!({"useArtboards": true, "range": 2}), "`range` must be a string"),
+    ] {
+        assert_eq!(app.run("file.exportAs", params), Err(reason.into()));
+        assert_eq!(kind(&app), None);
+    }
+}
+
+/// An Export As that asks before it replaces files carries its scope through the answer: SVG Options confirmed meanwhile stay.
+#[test]
+fn svg_options_confirmed_while_an_export_asks_stay_the_default() {
+    use super::export_as::{Scope, scoped};
+    for confirmed_meanwhile in [true, false] {
+        let (mut app, written) = app(2);
+        app.session.prefs.background_export = false;
+        app.services.exists = Some(std::sync::Arc::new(|_: &str| true));
+        app.ui.svg_options = json!({"decimals": 5});
+        let scope = Scope::new(&app, true);
+        let params = json!({"path": "/out/Art.svg", "svg": {"decimals": 1, "useArtboards": true, "range": "1-2"}});
+        let asked = scoped(&mut app, Some(scope), |app| app.run("file.export.svg", params)).unwrap();
+        assert_eq!(asked["pending"], super::confirm::REPLACE_FILES);
+        assert!(written.borrow().is_empty());
+        if confirmed_meanwhile {
+            // What OK of SVG Options opened by another command does.
+            app.ui.svg_options_generation += 1;
+        }
+        confirm(&mut app);
+        assert!(!written.borrow().is_empty(), "the answer writes the files");
+        assert_eq!(app.ui.svg_options["decimals"], if confirmed_meanwhile { 5 } else { 1 });
+    }
+}
+
+#[test]
+fn an_export_started_while_another_writes_is_the_one_remembered() {
+    use super::export_as::{Scope, record_write, remember};
+    let (mut app, _) = app(1);
+    let (slow, quick) = (Some(Scope::new(&app, true)), Some(Scope::new(&app, false)));
+    // The second write runs to its end inside the first one, which it must not wait for.
+    let (inner, outer) = record_write(slow, || record_write(quick, || Ok::<_, String>(()))).unwrap();
+    let (first, second) = (outer.unwrap(), inner.1.unwrap());
+    remember(&mut app, quick, "txt", second);
+    remember(&mut app, slow, "svg", first);
+    let last = app.ui.export_as_last.as_ref().unwrap();
+    assert_eq!((last.format.as_str(), last.use_artboards), ("txt", false));
+}

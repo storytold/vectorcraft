@@ -185,6 +185,10 @@ fn turns_inside_a_path_and_curves_with_cusps_leave_no_hole() {
         ("turns both ways from a corner", "M0 0 C0.45 0.16 5.6 0 0 20.7 C0.45 20.9 5.6 20.7 0 41.5"),
         ("a tight curve after a long one", "M0 0 C15 0 3.8 -2.7 27.5 -10.7 C42.6 -10.7 31.3 -13.3 55 -21.3"),
         ("a swing that ends in a wide turn", "M0 0 C0 5.2 -2.5 -3.2 -8.5 -8.1 C-8.5 -2.9 -11 -11.3 -17 -16.2"),
+        (
+            "short curves that turn back nearly along their line",
+            "M0,0 C0.35946887442542697,0.5592427755095989 0.22360870238819344,0.3385599755464181 -0.18244079616590114,-0.3089139741418832 C0.17702807825952582,0.2503288013677157 0.0411679062222923,0.029646001404534883 -0.3648815923318023,-0.6178279482837664",
+        ),
     ];
     for (name, svg) in paths {
         for path in both_ways(BezPath::from_svg(svg).unwrap()) {
@@ -236,6 +240,31 @@ fn a_tiny_curve_that_doubles_back_is_round_where_it_turns() {
     let outline = line_outline(&path, &stroke(LineJoin::Miter, LineCap::Butt), WIDTH, TOL);
     assert_ne!(outline.winding(Point::new(20.0, 1.0)), 0);
     assert_eq!(outline.winding(Point::new(-1.0, 1.0)), 0);
+}
+
+/// A short curve that doubles back on its line paints the round end past its turn at any angle, and
+/// nothing behind its start.
+#[test]
+fn a_short_fold_paints_the_same_at_any_angle() {
+    for svg in ["M0 0 C0.8 0 0.8 0 0.1 0", "M0 0 C0.9 0 0.7 0 0.1 0"] {
+        let folded = BezPath::from_svg(svg).unwrap();
+        for degrees in (0..360).step_by(7) {
+            let turn = Affine::rotate(f64::from(degrees).to_radians());
+            let outline = line_outline(&(turn * &folded), &stroke(LineJoin::Miter, LineCap::Butt), WIDTH, TOL);
+            assert_ne!(outline.winding(turn * Point::new(20.0, 1.0)), 0, "past the turn of {svg}, at {degrees} degrees");
+            assert_eq!(outline.winding(turn * Point::new(-1.0, 1.0)), 0, "behind the start of {svg}, at {degrees} degrees");
+        }
+    }
+}
+
+/// A curve that turns back a hair off its line, more than rounding puts it there, makes a tight
+/// turn.
+#[test]
+fn a_hair_off_its_line_is_a_tight_turn() {
+    let st = stroke(LineJoin::Miter, LineCap::Butt);
+    for (svg, tight) in [("M0 0 C1000 0 1000 5e-7 0 5e-7", true), ("M0 0 C1000 0 1000 0 0 0", false)] {
+        assert_eq!(has_inner_lobe(&BezPath::from_svg(svg).unwrap(), &st, WIDTH, TOL), tight, "{svg}");
+    }
 }
 
 /// A width profile far wider than any page takes a bounded number of points.

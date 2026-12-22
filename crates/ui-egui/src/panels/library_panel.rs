@@ -285,7 +285,7 @@ fn open_panels(ui: &UiState) -> Vec<String> {
 
 /// Is a library panel of kind `K` open?
 pub(crate) fn any_open<K: LibraryKind>(ui: &UiState) -> bool {
-    open_panels(ui).iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
+    ui.dock_workspace.layout().panels().into_iter().any(|p| parse(p).is_some_and(|(k, _)| k.kind == K::KIND))
 }
 
 /// The library panel opened or brought forward last that is open.
@@ -678,6 +678,12 @@ thread_local! {
     static BUILDS: Cell<u64> = const { Cell::new(0) };
 }
 
+/// A panel's cached library contents, for kinds that build a wrapper around stable library data.
+/// The caller verifies that the current underlying library still matches.
+pub(crate) fn cached_library<K: LibraryKind>(panel: &str) -> Option<K::Lib> {
+    BUILT_ROWS.with(|cache| cache.borrow().get(panel).and_then(|b| b.downcast_ref::<BuiltRows<K::Lib>>()).map(|b| b.lib.clone()))
+}
+
 /// How many times the panels have built browser rows on this thread.
 #[cfg(test)]
 pub(crate) fn row_builds() -> u64 {
@@ -803,12 +809,14 @@ fn body<K: LibraryKind>(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     if picked != view {
         set(app, &panel, json!({ "view": picked }));
     }
-    let names: Vec<String> = chosen.items.iter().map(|k| k.name.clone()).collect();
+    let footer_out = footer_out.into_inner();
+    let names =
+        if footer_out.as_ref().is_some_and(|out| out.picked == Some(3)) { chosen.items.iter().map(|k| k.name.clone()).collect() } else { Vec::new() };
     app.ui.library_selection.insert(panel.clone(), chosen);
     if let Some(name) = clicked {
         K::click(app, ui, id, &name);
     }
-    if let Some(out) = footer_out.into_inner() {
+    if let Some(out) = footer_out {
         footer::<K>(app, ui, id, names, out);
     }
 }

@@ -485,7 +485,11 @@ pub(super) fn screenshot(b: &mut dyn Backend, a: &Args) -> Result<ToolResult, St
         let png = fit_capture(png, max, &mut info)?;
         Ok(image_result(&png, info))
     } else {
-        Ok(image_result(&png, json!({"width": r.get("width"), "height": r.get("height"), "path": path})))
+        let mut info = json!({"width": r.get("width"), "height": r.get("height"), "path": path});
+        if let Some(warnings) = r.get("warnings") {
+            info["warnings"] = warnings.clone();
+        }
+        Ok(image_result(&png, info))
     }
 }
 

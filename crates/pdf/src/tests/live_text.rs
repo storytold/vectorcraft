@@ -363,6 +363,25 @@ fn text_in_a_missing_font_stays_live_type() {
     }
 }
 
+/// Type in a font the file only names, whose family is installed without that style, shows in
+/// another style of the family, and a warning names the style. The style installed gives none.
+#[test]
+fn text_in_a_style_its_family_lacks_is_named_in_a_warning() {
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Pdfgap Sans", "Regular", "1.0", "PdfgapSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let named = format!("{}: Pdfgap Sans Bold", vectorcraft_text::MISSING_STYLES_NOTE);
+    for (name, want) in [("PdfgapSans-Bold", vec![named]), ("PdfgapSans-Regular", vec![])] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj", font.as_bytes(), "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let t = texts(&r.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<String>(), "Hamburg", "{name}");
+        assert_eq!(t[0].first_style().font_family, "Pdfgap Sans", "{name}");
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        assert_eq!(notes, want.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};

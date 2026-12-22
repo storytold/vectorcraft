@@ -63,7 +63,9 @@ pub use playback::{
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
-pub(crate) use recording::{WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command};
+pub(crate) use recording::{
+    WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command, recording_id, recording_start,
+};
 
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";
@@ -138,12 +140,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     // The current set is where a recording goes and what Set Options renames: the set of the
     // selected row, and unchanged when nothing is selected.
     let current = match &app.ui.actions_panel.selected {
-        Some(ActionSelection::Set(name)) => Some(name.clone()),
-        Some(ActionSelection::Action(i) | ActionSelection::Step(i, _)) => app.ui.actions.set_of(*i).map(str::to_string),
+        Some(ActionSelection::Set(name)) => Some(name.as_str()),
+        Some(ActionSelection::Action(i) | ActionSelection::Step(i, _)) => app.ui.actions.set_of(*i),
         _ => None,
     };
-    if current.is_some() {
-        app.ui.action_set = current;
+    if let Some(current) = current
+        && app.ui.action_set.as_deref() != Some(current)
+    {
+        app.ui.action_set = Some(current.to_owned());
     }
     for event in output.events {
         apply(app, event);

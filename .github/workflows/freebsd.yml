@@ -1,7 +1,7 @@
-# FreeBSD build and package check in a QEMU VM.
+# FreeBSD build on Linux, then the tests and the package check in a QEMU VM.
 name: FreeBSD
 
-# The VM build is slow, so it runs nightly on main and on pushes to `release`, not on every pull
+# The run is slow, so it runs nightly on main and on pushes to `release`, not on every pull
 # request: a drifted dependency still shows up within a day, and always before a release ships.
 # PRs that change the FreeBSD workflow or packaging itself still run it.
 on:
@@ -31,11 +31,16 @@ jobs:
       require-craft-fonts: true
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
       run-package-check: true
+      # The workspace and its tests compile on the Linux runner, and the VM only runs the tests and
+      # builds the package. The VM has more memory than the runner, so a compile that fills it waits
+      # on the runner's swap file.
+      host-build: true
       # Cargo runs four compiles at a time (the shared workflow's build-jobs). The wrapper runs
       # each compile of vectorcraft-engine and vectorcraft-ui-egui alone: one of their unit-test
-      # compiles takes up to 14 GB of the VM's 20 GB. Such a compile builds its codegen units on
-      # all four job slots. With "-j 1" for every compile, a build without a cache took 250
-      # minutes and the step's limit of 260 ended the run in the tests.
-      # The test step passes the same arguments, so it reuses the build.
+      # compiles takes up to 14 GB of the runner's 16 GB. Such a compile builds its codegen units
+      # on all four job slots.
+      # The test step passes the same --config, so it reuses the build. With --no-fail-fast, the
+      # nightly, release and manual runs go on after a failed test and list every failure; a pull
+      # request's run stops at the first one.
       cargo-build-extra-args: --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
-      cargo-test-extra-args: --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'
+      cargo-test-extra-args: ${{ github.event_name != 'pull_request' && '--no-fail-fast' || '' }} --config 'build.rustc-wrapper="packaging/freebsd/rustc-wrapper.py"'

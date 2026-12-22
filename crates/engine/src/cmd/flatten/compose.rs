@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
@@ -454,12 +456,34 @@ pub(super) struct Composer<'a> {
     pub(super) along: Option<f32>,
     /// A gradient fill was composited without [`Self::along`]: the color is not the region's.
     pub(super) unsampled: bool,
+    /// Objects drawn more than once (knockout elements, and groups that blend with their backdrop)
+    /// that hold what is being drawn.
+    repeats: u32,
+    /// What groups in such objects draw over nothing, during one [`Self::eval`].
+    alone: HashMap<AloneKey, (Px, Option<&'a Fill>)>,
+    /// How many times the contents of a group were composited.
+    #[cfg(test)]
+    groups_drawn: usize,
 }
+
+/// A group drawn over nothing: the group, whether its children knock each other out, and whether
+/// it is drawn inside a layer.
+type AloneKey = (*const Elem, bool, bool);
 
 impl<'a> Composer<'a> {
     /// A composer of the region `sources` cover, at no place along a gradient.
     pub(super) fn new(sources: &'a [usize]) -> Self {
-        Composer { sources, top: None, plane: 0, along: None, unsampled: false }
+        Composer {
+            sources,
+            top: None,
+            plane: 0,
+            along: None,
+            unsampled: false,
+            repeats: 0,
+            alone: HashMap::new(),
+            #[cfg(test)]
+            groups_drawn: 0,
+        }
     }
 
     /// The color fill `f` composites (in [`Self::plane`]) and its opacity.
@@ -483,6 +507,7 @@ impl<'a> Composer<'a> {
 
     /// `elems` (paint order) composited over `start`.
     pub(super) fn eval(&mut self, elems: &'a [Elem], start: Px) -> Px {
+        self.alone.clear();
         elems.iter().fold(start, |acc, e| self.draw(e, acc, false, false, false))
     }
 
@@ -497,13 +522,15 @@ impl<'a> Composer<'a> {
         }
         if e.blends && !e.isolate && !nested {
             // Drawn over a copy of the backdrop, so blending inside reaches it.
-            let c = self.content(e, b, ko, Some(b), false);
             if e.blend == BlendMode::Normal {
-                let (pb, pc) = (premul(b), premul(c));
+                let (pb, pc) = (premul(b), premul(self.content(e, b, ko, Some(b), false)));
                 return unpremul([0, 1, 2, 3].map(|i| pb[i] + (pc[i] - pb[i]) * opacity));
             }
             // The group's own colour: the backdrop's share taken out by the group's coverage.
+            self.repeats += 1;
+            let c = self.content(e, b, ko, Some(b), false);
             let (pc, pa, pb) = (premul(c), premul(self.content(e, CLEAR, ko, None, false)), premul(b));
+            self.repeats -= 1;
             let keep = 1.0 - pa[3];
             let g = [0, 1, 2].map(|i| (pc[i] - keep * pb[i]).clamp(0.0, pa[3]));
             let g = unpremul([g[0], g[1], g[2], pa[3]]);
@@ -515,8 +542,31 @@ impl<'a> Composer<'a> {
     }
 
     /// What `e` draws over `b` inside its group (`ko`: its children knock each other out, against
-    /// `backdrop` when the group was drawn over a copy of it).
+    /// `backdrop` when the group was drawn over a copy of it). A group in an object drawn more than
+    /// once composites over nothing once: composited again each time, groups nested in each other
+    /// would cost 2ⁿ.
     fn content(&mut self, e: &'a Elem, b: Px, ko: bool, backdrop: Option<Px>, nested: bool) -> Px {
+        if self.repeats == 0 || !matches!(e.body, Body::Group { .. }) || b != CLEAR || backdrop.is_some() {
+            return self.content_over(e, b, ko, backdrop, nested);
+        }
+        let key = (std::ptr::from_ref(e), ko, nested);
+        if let Some(&(px, top)) = self.alone.get(&key) {
+            self.top = top.or(self.top);
+            return px;
+        }
+        let outer = self.top.take();
+        let px = self.content_over(e, b, ko, backdrop, nested);
+        self.alone.insert(key, (px, self.top));
+        self.top = self.top.or(outer);
+        px
+    }
+
+    /// [`Self::content`], composited anew.
+    fn content_over(&mut self, e: &'a Elem, b: Px, ko: bool, backdrop: Option<Px>, nested: bool) -> Px {
+        #[cfg(test)]
+        {
+            self.groups_drawn += usize::from(matches!(e.body, Body::Group { .. }));
+        }
         match &e.body {
             Body::Fills { shape, fills } if self.inside(*shape) => fills.iter().fold(b, |acc, f| {
                 self.top = Some(f);
@@ -548,6 +598,7 @@ impl<'a> Composer<'a> {
         let mut els = vec![];
         elements(children, &mut els);
         let mut acc = premul(b);
+        self.repeats += 1;
         for c in els {
             let s = self.draw(c, CLEAR, true, !c.knockout_shape, true)[3];
             let own = match backdrop {
@@ -561,6 +612,7 @@ impl<'a> Composer<'a> {
             };
             acc = [0, 1, 2, 3].map(|i| acc[i] * (1.0 - s) + own[i]);
         }
+        self.repeats -= 1;
         unpremul(acc)
     }
 }
@@ -647,6 +699,49 @@ mod tests {
             shapes::rectangle(Rect::new(60.0, 60.0, 160.0, 160.0)),
             Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0),
         )
+    }
+
+    /// A blue square inside `levels` groups, each over a red square and set up by `tweak`,
+    /// composited where they all overlap: the color and how many times a group's contents were
+    /// composited.
+    fn nested(levels: u64, tweak: fn(&mut Node)) -> (Px, usize) {
+        let square = |id: u64, r: f32, b: f32| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb(r, 0.0, b)), Paint::None, 0.0);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), paint))
+        };
+        let mut art = square(1, 0.0, 1.0);
+        for i in 1..=levels {
+            let mut g = Node::group(NodeId(2 * i), vec![square(2 * i + 1, 1.0, 0.0), art]);
+            tweak(&mut g);
+            art = Arc::new(g);
+        }
+        let mut builder = Builder::default();
+        let elems = [builder.elem(&art).unwrap()];
+        let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+        let mut c = Composer::new(&sources);
+        let px = c.eval(&elems, CLEAR);
+        (px, c.groups_drawn)
+    }
+
+    #[test]
+    fn nested_groups_composite_over_nothing_once() {
+        let on: fn(&mut Node) = |g| g.knockout = Knockout::On;
+        let half: fn(&mut Node) = |g| (g.knockout, g.opacity) = (Knockout::On, 0.5);
+        let multiply: fn(&mut Node) = |g| g.blend = BlendMode::Multiply;
+        let near = |a: Px, b: Px| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+
+        // The blue knocks out every red.
+        let (px, drawn) = nested(12, on);
+        assert!(near(px, [0.0, 0.0, 1.0, 1.0]), "{px:?}");
+        assert_eq!(drawn, 12, "each knockout group composites once");
+        // The inner group's knockout shape is opaque, and each group halves what it shows.
+        let (px, _) = nested(2, half);
+        assert!(near(px, [0.0, 0.0, 1.0, 0.25]), "{px:?}");
+        assert_eq!(nested(12, half).1, 12, "each translucent knockout group composites once");
+        // A group that blends composites over each backdrop it meets, one more for each group
+        // around it, and once over nothing.
+        let drawn = nested(12, multiply).1;
+        assert!(drawn <= 12 * 12, "{drawn} groups composited");
     }
 
     #[test]

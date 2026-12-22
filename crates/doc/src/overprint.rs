@@ -176,6 +176,13 @@ impl Node {
         let e = self.extras();
         matches!(self.kind, NodeKind::Image(_)) && e.colorize_opaque && e.colorize.as_deref().is_some_and(|p| !p.is_none())
     }
+
+    /// Whether this opaque colorized image ([`Self::colorize_opaque`]) that overprints
+    /// ([`Self::colorize_overprints`]) draws its white pixels clear on the canvas while Overprint
+    /// Preview is off ([`crate::NodeExtras::colorize_clear_on_screen`]).
+    pub fn colorize_clear_on_screen(&self) -> bool {
+        self.extras().colorize_clear_on_screen && self.colorize_opaque() && self.colorize_overprints()
+    }
 }
 
 /// Whether fill or stroke row `i` of an image draws: it is visible, has a paint and an opacity

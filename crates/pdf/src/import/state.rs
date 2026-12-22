@@ -342,20 +342,33 @@ const MAX_OUTLINE_DASHES: f64 = 1e5;
 
 /// The area stroke `p` paints along `path` (in its own space, before `transform`), in the document:
 /// where a shading painting the stroke shows. Width, caps, joins and dashes as [`stroke_layer`]
-/// takes them. `None` when it paints nothing.
-pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps) -> Option<BezPath> {
+/// takes them. `None` when it paints nothing or the requested dash fidelity exceeds the bound.
+pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps, allow_solid_dash_fallback: bool) -> Option<BezPath> {
     let scale = mean_scale(transform);
     if !(scale.is_finite() && scale > 1e-9) {
         return None;
     }
     let mut style =
         kurbo::Stroke::new(line_width(p, scale) / scale).with_join(p.line_join).with_caps(p.line_cap).with_miter_limit(p.miter_limit as f64);
+    if !allow_solid_dash_fallback && p.dash_array.len() > MAX_DASH_ENTRIES {
+        return None;
+    }
     let dashes: Vec<f64> = p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64).collect();
     let dash = Dash { pattern: dashes.clone(), offset: p.dash_offset as f64, align_corners: false };
-    // A dash pattern far finer than the path would cut it into countless pieces: it strokes solid.
+    // A dash pattern far finer than the path would cut it into countless pieces. Preserve the
+    // existing solid approximation for shading meshes; an editable stroke can retain its dashes.
     let period: f64 = dashes.iter().sum();
-    if dash.is_dashed() && period > 0.0 && kurbo::Shape::perimeter(path, 1e-3) / period < MAX_OUTLINE_DASHES {
-        style = style.with_dashes(dash.offset, dashes);
+    if dash.is_dashed() {
+        // The outline expander skips zero-length dash segments. A live stroke preserves their
+        // round or square caps, including dots in an otherwise positive dash pattern.
+        if !allow_solid_dash_fallback && dashes.contains(&0.0) {
+            return None;
+        }
+        if period > 0.0 && kurbo::Shape::perimeter(path, 1e-3) / period < MAX_OUTLINE_DASHES {
+            style = style.with_dashes(dash.offset, dashes);
+        } else if !allow_solid_dash_fallback {
+            return None;
+        }
     }
     // To a hundredth of a point in the document, within reason at extreme scales.
     let tolerance = (0.01 / scale).clamp(1e-4, 1.0);
@@ -425,14 +438,22 @@ mod stroke_outline_tests {
     /// A dash pattern far finer than the path strokes it solid instead of cutting it into
     /// millions of pieces; one in reason dashes it.
     #[test]
+    fn a_raw_zero_length_dash_declines_lossy_outline_expansion() {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((0.0, 100.0));
+        let props = StrokeProps { line_width: 8.0, line_cap: kurbo::Cap::Round, dash_array: [0.0, 8.0, 4.0, 8.0].into(), ..StrokeProps::default() };
+        assert!(stroke_outline(&path, Affine::IDENTITY, &props, false).is_none());
+    }
+    #[test]
     fn a_dash_far_finer_than_the_path_strokes_solid() {
         let mut path = BezPath::new();
         path.move_to((0.0, 0.0));
         path.line_to((1000.0, 0.0));
         let props = |dash: f32| StrokeProps { line_width: 2.0, dash_array: [dash; 4].into(), ..StrokeProps::default() };
-        let solid = stroke_outline(&path, Affine::IDENTITY, &props(1e-6)).unwrap();
+        let solid = stroke_outline(&path, Affine::IDENTITY, &props(1e-6), true).unwrap();
         assert!(solid.elements().len() < 20, "{} elements", solid.elements().len());
-        let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0)).unwrap();
+        let dashed = stroke_outline(&path, Affine::IDENTITY, &props(10.0), true).unwrap();
         assert!(dashed.elements().len() > 100, "dashed: {} elements", dashed.elements().len());
     }
 }

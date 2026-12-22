@@ -485,6 +485,30 @@ pub fn image_cached(blob: &ImageBlob) -> bool {
     store().peek(&key).is_some()
 }
 
+/// Whether a renderer can decode `blob`, as far as the process has found out by decoding it: `None`
+/// when it hasn't tried, or had no room for the pixels when it did. Nothing is decoded.
+pub fn image_known_decodable(blob: &ImageBlob) -> Option<bool> {
+    let id = blob_id(blob);
+    if id.size.is_some() || image_cached(blob) {
+        return Some(true);
+    }
+    store().is_undecodable(&id.content).then_some(false)
+}
+
+/// Returns false only when the store knows `blob` can't be decoded. A decode is attempted only when
+/// [`image_known_decodable`] can't tell, and the store keeps any decoded pixels. A temporary shortage
+/// of room for the pixels leaves the result unknown and returns true. A failure is not counted in
+/// [`decode_failures`](crate::decode_failures), as nothing was drawn.
+pub fn image_decodable(blob: &ImageBlob) -> bool {
+    if let Some(decodes) = image_known_decodable(blob) {
+        return decodes;
+    }
+    let failures = crate::paint::decode_failures();
+    let _ = crate::blobs::blob_pixmap(blob, false);
+    crate::paint::restore_decode_failures(failures);
+    image_known_decodable(blob) != Some(false)
+}
+
 /// `blob`'s content key and kind, hashed and sniffed once per blob allocation.
 pub(crate) fn blob_id(blob: &ImageBlob) -> BlobId {
     if let Some(id) = store().known_id(&blob.bytes) {
@@ -706,7 +730,7 @@ pub(crate) struct Tint {
 }
 
 impl Tint {
-    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    /// Coverage-only marker in classification keys, independent of the image's displayed color.
     pub(crate) const OPAQUE: Self =
         Self { rgb: [0; 3], conversion: None, direct: false, plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
 
@@ -763,7 +787,17 @@ fn coverage(px: PremulRgba8) -> f32 {
 /// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
 /// a partly transparent white pixel paints paper, even though its darkness is zero.
 pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
-    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
+    pm.data().iter().all(|px| bilevel_pixel(*px) && (!opaque || px.a == 0 || px.a == 255))
+}
+
+/// A stencil made opaque by Flatten Transparency originally had no source alpha. Keep hard
+/// sampling only while these samples are still fully opaque and binary.
+pub(crate) fn opaque_stencil_bilevel(pm: &Pixmap) -> bool {
+    pm.data().iter().all(|px| px.a == 255 && bilevel_pixel(*px))
+}
+
+fn bilevel_pixel(px: PremulRgba8) -> bool {
+    !(0.5..=254.5).contains(&coverage(px))
 }
 
 #[cfg(test)]

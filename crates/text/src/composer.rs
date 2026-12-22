@@ -13,6 +13,10 @@
 //!   rag zone of a sixth of the line width, so the rag is even rather than full lines followed by
 //!   a short one, and hyphenating costs less. The last line costs nothing unless it is shorter
 //!   than a third of the width (a word or two left dangling).
+//! - **Balanced** ragged lines: the last line is scored like the others, and loose lines aren't
+//!   capped. For a number of lines their leftover space adds up to the same, so the breaks that
+//!   cost least leave each line about as much: lines of about the same length. A line more leaves
+//!   a whole line's width more, so balancing doesn't add lines.
 
 use crate::justify::Flex;
 use crate::shape::SGlyph;
@@ -59,6 +63,9 @@ pub(crate) struct Params {
     /// Hyphen Limit: the most consecutive lines that may end with a hyphen before a hyphenation
     /// point is no longer a break; 0 sets no limit. A soft hyphen stays a break and counts.
     pub hyphen_limit: usize,
+    /// Ragged lines, the last one too, as close to the same length as they can be (the Balanced
+    /// composers).
+    pub balance: bool,
 }
 
 /// The search gave up: it ran past its budget ([`Measure::line`]).
@@ -134,7 +141,7 @@ fn adjustment_ratio(natural: f64, width: f64, stretch: f64, shrink: f64, last: b
         if natural > width + EPS {
             return None;
         }
-        return Some(if last && !p.justify_last {
+        return Some(if last && !p.justify_last && !p.balance {
             ((width * SHORT_LAST - natural) / (width * SHORT_LAST_ZONE).max(1.0)).max(0.0)
         } else {
             (width - natural).max(0.0) / (width * RAG_ZONE).max(1.0)
@@ -261,15 +268,15 @@ pub(crate) fn compose_with<M: Measure>(
             if automatic && p.hyphen_limit > 0 && a.hyphens >= p.hyphen_limit {
                 continue;
             }
-            let free_last = last && (p.ragged || !p.justify_last);
+            let free_last = last && !p.balance && (p.ragged || !p.justify_last);
             // A line that can't stretch at all (no word spaces, nor letter spacing or glyph scaling
             // to vary) never fills its measure, however loose the tolerance.
             if (ratio > p.tolerance || ratio == f64::INFINITY) && !(last && (p.ragged || (ratio.is_infinite() && p.justify_last))) {
                 continue;
             }
-            // Justified lines aren't capped: past a ratio of 4.6 (only reached in the unbounded pass)
-            // a looser line must still score worse than a less loose one.
-            let cap = if p.ragged { 10_000.0 } else { f64::INFINITY };
+            // Justified and balanced lines aren't capped: past a ratio of 4.6 (only reached in the
+            // unbounded pass) a looser line must still score worse than a less loose one.
+            let cap = if p.ragged && !p.balance { 10_000.0 } else { f64::INFINITY };
             let badness = if ratio.is_finite() { (100.0 * ratio.abs().powi(3)).min(cap) } else { 10_000.0 };
             let penalty = if hyphen { hyphen_penalty } else { 0.0 };
             let mut d = (LINE_PENALTY + badness).powi(2) + penalty * penalty;

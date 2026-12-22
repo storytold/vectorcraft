@@ -43,8 +43,10 @@ impl std::fmt::Debug for NewArtIds {
 /// in other fonts. Measuring that finds nothing to change sets it in place ([`TypeMeasured::set`]),
 /// so the document, and every copy that shares it (an undo step), stays the same document. A cache
 /// key, not document content: two documents are equal whatever it holds.
+/// [`Document::plugins_evaluated`] holds a count of plug-in changes the same way.
 ///
 /// [`Document::type_measured`]: crate::Document::type_measured
+/// [`Document::plugins_evaluated`]: crate::Document::plugins_evaluated
 #[derive(Default)]
 pub struct TypeMeasured(std::sync::atomic::AtomicU64);
 

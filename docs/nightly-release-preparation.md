@@ -139,9 +139,9 @@ build root every helper stays inside). `packaging/nightly-tests.py` runs the syn
 runs them with the Windows PowerShell suites, and `.github/workflows/nightly-macos.yml` builds and
 verifies the unsigned bundle behind the `full-ci` label.
 
-Every packaged Linux Nightly format starts the app the same way, through one launcher
+Every packaged Linux Nightly format starts the GUI the same way, through one launcher
 (`packaging/linux/nightly-launch.sh`): the deb/rpm's `/usr/bin/vectorcraft-nightly`, the AppImage's
-`AppRun`, the Arch handoff's `bin/vectorcraft` and the Flatpak's `/app/bin/vectorcraft`. It runs the
+`usr/bin/vectorcraft` (which its `AppRun` starts), the Arch handoff's `bin/vectorcraft` and the Flatpak's `/app/bin/vectorcraft`. It runs the
 GUI beside it (`<app>-bin`, the standard Nightly layout;
 `/usr/lib/vectorcraft-nightly/vectorcraft-bin` for deb/rpm, `/app/libexec/vectorcraft-bin` inside the
 Flatpak) with `--launch-profile nightly-v1 --profile-root <dir> -- "$@"`, and passes a version query,

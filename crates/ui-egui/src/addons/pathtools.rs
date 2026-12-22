@@ -235,8 +235,8 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
         field.id_salt(salt).enabled(enabled).show(ui).edit.events.map(|v| v.map(to))
     };
     let mut typed_angles = app.addon_panels.inspector.angles;
-    let angle = |ui: &mut Ui, salt: &'static str, v: Option<f64>| {
-        let field = NumberField::new(tl!("Angle"), Bind::given(v)).unit_kind(UnitKind::Degrees).fixed_decimals(1);
+    let angle = |ui: &mut Ui, name: String, salt: &'static str, v: Option<f64>| {
+        let field = NumberField::new(name, Bind::given(v)).keeps_name(true).unit_kind(UnitKind::Degrees).fixed_decimals(1);
         field.id_salt(salt).enabled(enabled).show(ui).edit.events
     };
     let _ = Grid::new(&COLUMNS).show(ui, |ui, _| {
@@ -244,14 +244,16 @@ fn show_inspector(app: &mut VectorcraftApp, ui: &mut Ui) {
             Text::new(tl!(label)).show(ui);
             edits.push(length(ui, key, NumberField::length(tl!(label), Bind::given(v), lengths), &|v| json!({ key: v + o })));
         }
-        for (label, side, i) in [("In", "in", 0), ("Out", "out", 1)] {
+        for (label, side, i, context) in [("In", "in", 0, tl!("Incoming handle")), ("Out", "out", 1, tl!("Outgoing handle"))] {
             Text::new(tl!(label)).show(ui);
             // A handle's length is a size: `50%` is half of it.
-            let len = fields::size_field(ui, tl!("Length"), anchor.map(|a| a.lengths[i]), lengths);
+            let length_name = format!("{} {context}", crate::i18n::colon(tl!("Length")));
+            let len = fields::size_field(ui, length_name, anchor.map(|a| a.lengths[i]), lengths).keeps_name(true);
             edits.push(length(ui, if i == 0 { "in-length" } else { "out-length" }, len, &|v| json!({ format!("{side}Length"): v })));
             Text::new(tl!("Angle")).show(ui);
             let shown = anchor.and_then(|a| a.angles[i]).map(|v| in_turn_of(v, typed_angles[i]));
-            let events = angle(ui, if i == 0 { "in-angle" } else { "out-angle" }, shown);
+            let angle_name = format!("{} {context}", crate::i18n::colon(tl!("Angle")));
+            let events = angle(ui, angle_name, if i == 0 { "in-angle" } else { "out-angle" }, shown);
             typed_angles[i] = if events.ended().is_some() { None } else { events.value().copied().flatten().or(typed_angles[i]) };
             edits.push(events.map(|v| v.map(|v| json!({ format!("{side}Angle"): v }))));
         }

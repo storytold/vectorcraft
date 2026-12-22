@@ -75,6 +75,11 @@ pub fn installed(effect_id: &str) -> Option<std::sync::Arc<crate::Plugin>> {
     registry::get(plugin_id(effect_id)?).filter(|p| p.manifest().kind == Kind::Effect)
 }
 
+/// Is a live-effect plug-in installed? The answer stands until [`registry::revision`] changes.
+pub fn any_installed() -> bool {
+    registry::any(|p| p.manifest().kind == Kind::Effect)
+}
+
 /// What a live effect is given besides its geometry: the object's appearance and where in it the
 /// effect sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -398,6 +403,12 @@ pub fn paints_output(id: &str) -> bool {
     registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().paint_output)
 }
 
+/// Does live-effect plug-in `id` give the painted pieces it returns an opacity, a blending mode and
+/// effects of their own (its manifest declares `appearanceOutput`)?
+pub fn returns_looks(id: &str) -> bool {
+    registry::get(id).is_some_and(|p| p.manifest().kind == Kind::Effect && p.manifest().appearance_output)
+}
+
 /// Runs live-effect plug-in `id` on `path` (whose reference box is `bounds`), of an object painted
 /// with `paints`: the new geometry, or `None` when the plug-in isn't installed, isn't an effect,
 /// fails, or Safe Mode is on (the caller then keeps the geometry, and the object keeps its effect).
@@ -410,6 +421,13 @@ pub fn apply(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: Fill
         references_found(id, &plugin, pieces, doc, at)?;
     }
     Some(out.geometry())
+}
+
+/// Does live-effect plug-in `id` return, from the run [`apply`] makes of these inputs, pieces that
+/// name a swatch or pattern, so that [`apply`] refuses them without a document? `false` when the run
+/// fails.
+pub fn needs_document(id: &str, params: &Value, path: &PathData, bounds: Rect, rule: FillRule, paints: Paints) -> bool {
+    matches!(evaluate(id, params, path, bounds, rule, paints), Some((_, Out::Pieces(pieces))) if painted::check_references(&pieces, None).is_err())
 }
 
 /// Runs live-effect plug-in `id`, which declares `paintOutput`, as [`apply`] does: its painted

@@ -194,22 +194,24 @@ impl Freeform {
 
     /// The cubic segments of line `line` (a Catmull-Rom curve through its points).
     pub fn segments(&self, line: usize) -> Vec<CubicBez> {
-        let Some(ix) = self.lines.get(line) else { return vec![] };
+        self.iter_segments(line).collect()
+    }
+
+    fn iter_segments(&self, line: usize) -> impl Iterator<Item = CubicBez> + '_ {
         // A line naming a missing point (a damaged file) draws nothing.
-        let Some(pts) = ix.iter().map(|i| self.points.get(*i).map(|p| p.at)).collect::<Option<Vec<Point>>>() else { return vec![] };
-        let n = pts.len();
-        (0..n.saturating_sub(1))
-            .map(|i| {
-                let (p0, p1, p2, p3) = (pts[i.saturating_sub(1)], pts[i], pts[i + 1], pts[(i + 2).min(n - 1)]);
-                CubicBez::new(p1, p1 + (p2 - p0) / 6.0, p2 - (p3 - p1) / 6.0, p2)
-            })
-            .collect()
+        let ix = self.lines.get(line).map(Vec::as_slice).filter(|ix| !ix.iter().any(|&i| i >= self.points.len())).unwrap_or_default();
+        let n = ix.len();
+        let at = move |i: usize| self.points[ix[i]].at;
+        (0..n.saturating_sub(1)).map(move |i| {
+            let (p0, p1, p2, p3) = (at(i.saturating_sub(1)), at(i), at(i + 1), at((i + 2).min(n - 1)));
+            CubicBez::new(p1, p1 + (p2 - p0) / 6.0, p2 - (p3 - p1) / 6.0, p2)
+        })
     }
 
     /// Line `line` as a path (for drawing it).
     pub fn line_path(&self, line: usize) -> BezPath {
         let mut bp = BezPath::new();
-        for (i, c) in self.segments(line).into_iter().enumerate() {
+        for (i, c) in self.iter_segments(line).enumerate() {
             if i == 0 {
                 bp.move_to(c.p0);
             }
@@ -222,7 +224,7 @@ impl Freeform {
     pub fn nearest_on_lines(&self, p: Point) -> Option<LineHit> {
         let mut best: Option<LineHit> = None;
         for line in 0..self.lines.len() {
-            for (segment, c) in self.segments(line).into_iter().enumerate() {
+            for (segment, c) in self.iter_segments(line).enumerate() {
                 let n = c.nearest(p, 1e-6);
                 let distance = n.distance_sq.sqrt();
                 if best.is_none_or(|b| distance < b.distance) {
@@ -254,7 +256,7 @@ impl Freeform {
         for (l, ix) in self.lines.iter().enumerate() {
             // The line tessellated into a polyline of sources.
             let mut v: Vec<Source> = vec![];
-            for (s, c) in self.segments(l).into_iter().enumerate() {
+            for (s, c) in self.iter_segments(l).enumerate() {
                 let (Some(a), Some(b)) = (ix.get(s).and_then(|i| points.get(*i)), ix.get(s + 1).and_then(|i| points.get(*i))) else { continue };
                 for k in (if s == 0 { 0 } else { 1 })..=LINE_STEPS {
                     let t = k as f64 / LINE_STEPS as f64;
@@ -625,6 +627,15 @@ mod tests {
         let a = f.sample(Point::new(10.01, 0.0), 100.0).0.to_rgb()[0];
         let b = f.sample(Point::new(9.99, 0.0), 100.0).0.to_rgb()[0];
         assert!((a - b).abs() < 0.01, "{a} vs {b}");
+    }
+
+    #[test]
+    fn a_line_with_a_missing_point_exposes_no_valid_prefix_segments() {
+        let mut f = two(0.0);
+        f.lines.push(vec![0, 1, 2]);
+        assert!(f.segments(0).is_empty());
+        assert!(f.line_path(0).elements().is_empty());
+        assert!(f.nearest_on_lines(Point::new(50.0, 0.0)).is_none());
     }
 
     #[test]

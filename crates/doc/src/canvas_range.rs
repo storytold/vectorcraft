@@ -1,4 +1,5 @@
-//! A read document brought within the canvas: what lies beyond [`MAX_COORD`] is removed (#3575).
+//! A read document brought within the canvas: what lies beyond the document's coordinate limit
+//! ([`Document::coord_limit`]: [`crate::MAX_COORD`] on a standard canvas) is removed (#3575).
 //! Edits refuse to leave anything there (`doc_sane` in the engine checks the artboards, the guides,
 //! the ruler origin and the objects an edit touches), so a file holding something beyond it could be
 //! opened but not edited: one object, artboard or guide out there made every move fail.
@@ -8,7 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
 
-use crate::{Document, MAX_COORD, Node, NodeId, NodeKind};
+use crate::{CanvasKind, Document, Node, NodeId, NodeKind};
 
 /// What [`Document::drop_beyond_canvas`] removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct BeyondCanvas {
     pub guides: usize,
     /// The ruler origin was beyond the canvas and is back at the origin.
     pub ruler_origin: bool,
+    /// The canvas whose limit was applied, which the warning names.
+    pub canvas: CanvasKind,
 }
 
 impl BeyondCanvas {
@@ -36,7 +39,7 @@ impl BeyondCanvas {
                 .into_iter()
                 .flatten()
                 .collect();
-        let limit = format!("more than {MAX_COORD} pt from the origin");
+        let limit = format!("more than {} pt from the origin", self.canvas.coord_limit());
         match (parts.is_empty(), self.ruler_origin) {
             (true, false) => None,
             (true, true) => Some(format!("the ruler origin lay beyond the canvas ({limit}) and was reset")),
@@ -50,18 +53,25 @@ impl BeyondCanvas {
     }
 }
 
-/// Is every side of `r` finite and within [`MAX_COORD`] of the origin?
-fn rect_in_range(r: Rect) -> bool {
-    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| in_range(*v))
+/// Is every side of `r` finite and within `limit` of the origin?
+fn rect_in_range(r: Rect, limit: f64) -> bool {
+    [r.x0, r.y0, r.x1, r.y1].iter().all(|v| in_range(*v, limit))
 }
 
-fn in_range(v: f64) -> bool {
-    v.is_finite() && v.abs() <= MAX_COORD
+impl CanvasKind {
+    /// Whether every side of `rect` is within this canvas's coordinate limit.
+    pub fn contains_rect(self, rect: Rect) -> bool {
+        rect_in_range(rect, self.coord_limit())
+    }
 }
 
-/// Does `n` reach beyond the canvas? An object without geometry doesn't.
-fn beyond(n: &Node) -> bool {
-    n.geometric_bounds().is_some_and(|b| !rect_in_range(b))
+fn in_range(v: f64, limit: f64) -> bool {
+    v.is_finite() && v.abs() <= limit
+}
+
+/// Does `n` reach beyond `limit`? An object without geometry doesn't.
+fn beyond(n: &Node, limit: f64) -> bool {
+    n.geometric_bounds().is_some_and(|b| !rect_in_range(b, limit))
 }
 
 /// Whether `n` is a layer or group, and if so whether it clips: the containers whose objects are
@@ -196,7 +206,20 @@ fn drop_guides(layer: &mut Arc<Node>, out: &impl Fn(&Node) -> bool, dropped: &mu
 }
 
 impl Document {
-    /// Remove what a read file has beyond the canvas ([`MAX_COORD`], or not finite): objects
+    /// Whether reading this document on `canvas` would remove objects, artboards or guides,
+    /// or reset the ruler origin.
+    pub fn has_beyond_canvas(&self, canvas: CanvasKind) -> bool {
+        let limit = canvas.coord_limit();
+        let far = |n: &Node| beyond(n, limit);
+        self.artboards.iter().any(|a| !rect_in_range(a.rect, limit))
+            || self.layers.iter().any(|l| reach(l, &far).is_some())
+            || self.saved_guides.iter().any(|g| !in_range(g.pos, limit))
+            || self.ruler_guides().iter().any(|g| !in_range(g.pos, limit))
+            || !in_range(self.ruler_origin.x, limit)
+            || !in_range(self.ruler_origin.y, limit)
+    }
+
+    /// Remove what a read file has beyond the canvas ([`Document::coord_limit`], or not finite): objects
     /// (see [`BeyondCanvas::objects`]; a top-level layer clipping by a path beyond it is emptied
     /// and stops clipping), artboards with their ruler origins and artboard guides (their ids
     /// are retired, as deleting them does), guides with the layer guides of the layers removed,
@@ -204,10 +227,12 @@ impl Document {
     /// bindings then forget the objects removed. Run after [`Document::limit_depth`]. A document
     /// whose artboards were all removed has none left.
     pub fn drop_beyond_canvas(&mut self) -> BeyondCanvas {
-        let mut gone = BeyondCanvas::default();
+        let limit = self.coord_limit();
+        let mut gone = BeyondCanvas { canvas: self.canvas, ..BeyondCanvas::default() };
         let mut layers = BTreeSet::new();
+        let far = |n: &Node| beyond(n, limit);
         for layer in &mut self.layers {
-            let Some(found) = reach(layer, &beyond) else { continue };
+            let Some(found) = reach(layer, &far) else { continue };
             if clips_beyond(layer, &found) {
                 let layer = Arc::make_mut(layer);
                 if let NodeKind::Layer { children, clip, .. } = &mut layer.kind {
@@ -229,8 +254,8 @@ impl Document {
             self.prune_assets();
             self.prune_variable_bindings();
         }
-        let removed: Vec<u32> = self.artboards.iter().filter(|a| !rect_in_range(a.rect)).map(|a| a.id).collect();
-        self.artboards.retain(|a| rect_in_range(a.rect));
+        let removed: Vec<u32> = self.artboards.iter().filter(|a| !rect_in_range(a.rect, limit)).map(|a| a.id).collect();
+        self.artboards.retain(|a| rect_in_range(a.rect, limit));
         for id in &removed {
             self.artboard_ruler_origins.remove(id);
             self.retire_artboard_id(*id);
@@ -239,16 +264,16 @@ impl Document {
         let removed: BTreeSet<u32> = removed.into_iter().collect();
         // The saved list, when the guides are not nodes yet ([`Document::guides_into_nodes`]).
         let guides = self.saved_guides.len();
-        self.saved_guides.retain(|g| in_range(g.pos) && not_in(g.artboard, &removed) && not_in(g.layer, &layers));
+        self.saved_guides.retain(|g| in_range(g.pos, limit) && not_in(g.artboard, &removed) && not_in(g.layer, &layers));
         gone.guides += guides - self.saved_guides.len();
         let out = |n: &Node| match n.kind {
-            NodeKind::RulerGuide { pos, artboard, .. } => !in_range(pos) || !not_in(artboard, &removed),
+            NodeKind::RulerGuide { pos, artboard, .. } => !in_range(pos, limit) || !not_in(artboard, &removed),
             _ => false,
         };
         for layer in &mut self.layers {
             drop_guides(layer, &out, &mut gone.guides);
         }
-        if !(in_range(self.ruler_origin.x) && in_range(self.ruler_origin.y)) {
+        if !(in_range(self.ruler_origin.x, limit) && in_range(self.ruler_origin.y, limit)) {
             self.ruler_origin = Point::ZERO;
             gone.ruler_origin = true;
         }
@@ -259,7 +284,7 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Appearance, Artboard, Guide};
+    use crate::{Appearance, Artboard, Guide, MAX_COORD, MAX_COORD_INFINITE};
     use craft_geom::shapes;
 
     fn rect(id: u64, y: f64) -> Arc<Node> {
@@ -298,6 +323,30 @@ mod tests {
     }
 
     #[test]
+    fn an_infinite_canvas_keeps_what_lies_within_its_own_limit() {
+        let far = 9.0e8;
+        let mut d = doc(vec![rect(10, 0.0), rect(11, far), rect(12, MAX_COORD_INFINITE + 1.0)]);
+        d.canvas = CanvasKind::Infinite;
+        let mut board = d.artboards[0].clone();
+        board.id = 2;
+        board.rect = Rect::new(0.0, far, 100.0, far + 100.0);
+        d.artboards.push(board);
+        d.saved_guides = vec![Guide::new(false, far), Guide::new(true, -far)];
+        d.ruler_origin = Point::new(far, -far);
+        let layer = d.layers[0].id.0;
+        let gone = d.drop_beyond_canvas();
+        assert_eq!(gone, BeyondCanvas { objects: 1, canvas: CanvasKind::Infinite, ..Default::default() });
+        assert_eq!(ids(&d), [layer, 10, 11], "only the object past the infinite canvas's limit goes");
+        assert_eq!((d.artboards.len(), d.saved_guides.len(), d.ruler_origin), (2, 2, Point::new(far, -far)));
+        assert_eq!(gone.note().unwrap(), format!("1 object beyond the canvas (more than {MAX_COORD_INFINITE} pt from the origin) was removed"));
+        // The same document on a standard canvas loses the far object, artboard, guides and origin.
+        d.canvas = CanvasKind::Standard;
+        let gone = d.drop_beyond_canvas();
+        assert_eq!((gone.objects, gone.artboards, gone.guides, gone.ruler_origin), (1, 1, 2, true));
+        assert_eq!(ids(&d), [layer, 10]);
+    }
+
+    #[test]
     fn objects_beyond_the_canvas_are_removed_and_groups_keep_the_rest() {
         let group = Arc::new(Node::group(NodeId(20), vec![rect(21, 0.0), rect(22, 1e17)]));
         let clip = Arc::new(Node::new(NodeId(30), NodeKind::Group { children: vec![rect(31, f64::NAN), rect(32, 0.0)], clip: true }));
@@ -306,7 +355,7 @@ mod tests {
         let gone = d.drop_beyond_canvas();
         assert_eq!(gone, BeyondCanvas { objects: 4, ..Default::default() });
         assert_eq!(ids(&d), [layer, 10, 20, 21], "the group keeps its object within the canvas; the clip group goes with its clipping path");
-        assert!(d.layers.iter().all(|l| !beyond(l)));
+        assert!(d.layers.iter().all(|l| !beyond(l, MAX_COORD)));
         assert_eq!(gone.note().unwrap(), format!("4 objects beyond the canvas (more than {MAX_COORD} pt from the origin) were removed"));
     }
 
@@ -322,7 +371,7 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 4);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true });
+        assert_eq!(gone, BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true, canvas: CanvasKind::Standard });
         assert_eq!(d.artboards.len(), 1);
         assert_eq!(d.saved_guides, [guide(50.0, None)], "the far artboard's own guide goes with it");
         assert_eq!(nodes.drop_beyond_canvas(), gone);
@@ -465,7 +514,7 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 9);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false });
+        assert_eq!(gone, BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false, canvas: CanvasKind::Standard });
         assert_eq!(d.artboards.iter().map(|a| a.id).collect::<Vec<_>>(), [kept]);
         let left: Vec<f64> = d.saved_guides.iter().map(|g| g.pos).collect();
         assert_eq!(left, [2.0, 4.0, 6.0, 9.0], "the guides that stay keep their order");
@@ -539,7 +588,7 @@ mod tests {
         let measured = std::cell::Cell::new(0_usize);
         let far = |n: &Node| {
             measured.set(measured.get() + 1);
-            beyond(n)
+            beyond(n, MAX_COORD)
         };
         let layer = &mut d.layers[0];
         let found = reach(layer, &far).unwrap();
@@ -574,7 +623,7 @@ mod tests {
         let looked = std::cell::Cell::new(0_usize);
         let out = |n: &Node| {
             looked.set(looked.get() + 1);
-            matches!(n.kind, NodeKind::RulerGuide { pos, .. } if !in_range(pos))
+            matches!(n.kind, NodeKind::RulerGuide { pos, .. } if !in_range(pos, MAX_COORD))
         };
         let mut dropped = 0;
         drop_guides(&mut d.layers[0], &out, &mut dropped);

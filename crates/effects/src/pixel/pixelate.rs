@@ -190,8 +190,10 @@ pub(super) fn value_noise(salt: u64, x: f64, y: f64) -> f64 {
     let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
     let (fx, fy) = (smooth(x - i as f64), smooth(y - j as f64));
     let at = |di: i64, dj: i64| rand(salt, i.wrapping_add(di), j.wrapping_add(dj), 0);
-    let top = at(0, 0) + (at(1, 0) - at(0, 0)) * fx;
-    let bottom = at(0, 1) + (at(1, 1) - at(0, 1)) * fx;
+    let top_left = at(0, 0);
+    let bottom_left = at(0, 1);
+    let top = top_left + (at(1, 0) - top_left) * fx;
+    let bottom = bottom_left + (at(1, 1) - bottom_left) * fx;
     top + (bottom - top) * fy
 }
 

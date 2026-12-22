@@ -33,7 +33,7 @@ use vectorcraft_doc::{LAYER_COLORS, LayerColor, Node, NodeId, NodeKind};
 use crate::VectorcraftApp;
 
 /// The key of the Layer Options dialog.
-const KEY: &str = "ui.layerOptions";
+pub(super) const KEY: &str = "ui.layerOptions";
 
 /// The preset a layer without a colour of its own shows.
 const FALLBACK_COLOR: &str = "Light Blue";
@@ -440,7 +440,7 @@ pub(crate) struct LayerOptionsDialog {
     /// The value the held OK was refused for: the reason shows until it changes.
     refused_at: Option<LayerOptionsValue>,
     /// The Custom… press, until the app takes it.
-    color_request: Option<ColorRequest>,
+    pub(super) color_request: Option<ColorRequest>,
 }
 
 impl LayerOptionsDialog {

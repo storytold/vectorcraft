@@ -279,10 +279,10 @@ impl Node {
     fn measure_after_transform(&self, symbols: &SymbolBoxes, a: Affine, visual: bool, frame: bool, selection: bool, painted: bool) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if frame || !self.is_layer() => {
-                // The group's own strokes paint along its members, placed by `a` (as in `visual_bounds`).
-                // A selection box also takes in the reach of the group's own contour fills.
-                let fills = selection && self.appearance.fill_outset() > 0.0;
-                let stroked = visual && (fills || self.appearance.painted_strokes().next().is_some());
+                // The group's own strokes and contour fills paint along its members, placed by `a`
+                // (as in `visual_bounds`).
+                let fills = visual && self.appearance.fill_outset() > 0.0;
+                let stroked = fills || (visual && self.appearance.painted_strokes().next().is_some());
                 let painted = painted || (selection && self.appearance.paints_members());
                 let measure = |acc, c: &Arc<Node>| {
                     if selection && c.adds_no_selection_bounds(painted) {
@@ -346,8 +346,8 @@ impl Node {
             }
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
-                if let Some(bounds) = symbols.live_placement_in_frame(symbol, *xf, a, visual) {
-                    let outset = if visual { self.appearance.outset() + symbols.brush_pad(symbol) } else { 0.0 };
+                if let Some(bounds) = symbols.live_placement_in_frame(self, symbol, *xf, a, visual) {
+                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(symbol, self.art_stroke_scale()) } else { 0.0 };
                     return Some(bounds.inflate(outset, outset));
                 }
                 self.transformed_bounds(symbols, a, visual, frame)
@@ -647,6 +647,35 @@ mod tests {
         let wrapped = wrapped.bounds_in_frame(&symbols, frame, true).unwrap();
         assert!((wrapped.width() - direct.width()).abs() < 1e-9, "{wrapped:?} vs {direct:?}");
         assert!(hidden.bounds_in_frame(&symbols, frame, true).unwrap().width() < wrapped.width());
+    }
+
+    #[test]
+    fn a_turned_frame_holds_the_contour_fill_of_a_group() {
+        use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+        let mut d = Document::new(200.0, 200.0);
+        let mut unpainted = |r: Rect| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::None, Paint::None, 0.0)));
+        let (bar, dot) = (unpainted(Rect::new(0.0, 0.0, 40.0, 10.0)), unpainted(Rect::new(10.0, 2.0, 12.0, 4.0)));
+        let mut group = Node::group(d.alloc_id(), vec![bar]);
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let contour = GradientPaint {
+            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+            ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+        };
+        group.appearance = Appearance::basic(Paint::Gradient(Box::new(contour)), Paint::None, 0.0).into();
+        let frame = rot(90.0);
+        let near = |a: Rect, b: Rect| a.origin().distance(b.origin()) < 1e-6 && (a.size() - b.size()).to_vec2().hypot() < 1e-6;
+        let turned = |n: &Node, d: &Document| n.bounds_in_frame(&d.symbol_boxes(), frame, true).unwrap();
+        let expected = frame.transform_rect_bbox(Rect::new(-20.0, -20.0, 60.0, 30.0));
+        assert!(near(turned(&group, &d), expected), "group: {:?}, painted {expected:?}", turned(&group, &d));
+        // In the art of an instance that holds a live Grid, with and without scaled strokes.
+        let grid = Node::new(d.alloc_id(), NodeKind::Repeat(crate::RepeatSpec::grid(vec![dot], 1.0, 1.0)));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(group), Arc::new(grid)]);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Glow".into(), art: Arc::new(art) });
+        let mut placed = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Glow".into(), xf: Affine::IDENTITY });
+        assert!(near(turned(&placed, &d), expected), "instance: {:?}, painted {expected:?}", turned(&placed, &d));
+        placed.scale_art_strokes(2.0);
+        assert!(near(turned(&placed, &d), expected), "scaled: {:?}, painted {expected:?}", turned(&placed, &d));
     }
 
     #[test]

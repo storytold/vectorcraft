@@ -86,9 +86,14 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         None => json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) }),
     };
     if path.is_some() {
+        // An image an SVG links to is named after its bytes: a file by its name that holds them
+        // already is left as it is.
+        let linked_at = enc.files.len()..enc.files.len() + enc.linked.len();
+        let writes: Vec<_> =
+            files.iter().enumerate().filter(|(i, (p, bytes))| !(linked_at.contains(i) && holds_bytes(p, bytes))).map(|(_, f)| f).collect();
         #[cfg(not(target_arch = "wasm32"))]
         if files.len() > 1 {
-            for (p, _) in &files {
+            for (p, _) in &writes {
                 super::access::may_write_file(p)?;
                 if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
                     return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
@@ -97,7 +102,7 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
             distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
-        for (p, bytes) in &files {
+        for (p, bytes) in writes {
             write_file(p, bytes)?;
         }
     }
@@ -113,6 +118,22 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
         out["linked"] = linked.iter().map(row).collect();
     }
     Ok(merge(out, extra))
+}
+
+/// Whether the file at `path` holds `bytes` already: a plain file of their size that is not
+/// read-only (a read-only file is refused as a write target), which the file access in force lets
+/// this read, holding them. A file of another size is not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
+    let same_size =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly() && meta.len() == bytes.len() as u64);
+    same_size && super::may_read(path).is_ok() && std::fs::read(path).is_ok_and(|held| held == bytes)
+}
+
+/// Whether the file at `path` holds `bytes` already: never on the web, which writes no files.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn holds_bytes(_: &str, _: &[u8]) -> bool {
+    false
 }
 
 /// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file

@@ -2030,6 +2030,9 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute("text.setFormat", &json!({"warichuScale": 70})).unwrap();
     assert!(settings(&s).iter().all(|r| r.4 == 70.0));
+    // A whole number of lines may be written with a decimal point.
+    s.execute("text.setFormat", &json!({"warichuLines": 4.0})).unwrap();
+    assert!(runs(&s).iter().all(|r| r.style.warichu_lines == 4));
 
     let before = settings(&s);
     for (cmd, p, want) in [
@@ -2049,6 +2052,116 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
     }
     assert_eq!(settings(&s), before);
+}
+
+/// Warichu Settings › Line Breaking Options (`warichuCharsBefore`, `warichuCharsAfter`): set by
+/// `text.setRangeStyle` and `text.setFormat` in one undo step, saved only when not 1, carried by a
+/// character style, and refused outside 1 to 10 without an edit.
+#[test]
+fn warichu_line_breaking_options_are_set_saved_and_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "ab cdef g"})).unwrap()["id"].as_u64().unwrap();
+    let runs = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.runs.clone(),
+        _ => panic!("text"),
+    };
+    let breaks =
+        |s: &Session| runs(s).iter().map(|r| (r.text.clone(), r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>();
+    let saved = serde_json::to_value(&runs(&s)[0].style).unwrap();
+    assert!(saved.get("warichuCharsBefore").is_none() && saved.get("warichuCharsAfter").is_none(), "{saved}");
+
+    // The values the characters already have: no change and no undo step.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setFormat", &json!({"warichuCharsBefore": 1, "warichuCharsAfter": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let p = json!({"id": id, "start": 3, "end": 7, "warichu": true, "warichuCharsBefore": 2, "warichuCharsAfter": 3});
+    s.execute("text.setRangeStyle", &p).unwrap();
+    assert_eq!(breaks(&s), vec![("ab ".to_string(), 1, 1), ("cdef".to_string(), 2, 3), (" g".to_string(), 1, 1)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let saved = serde_json::to_value(&runs(&s)[1].style).unwrap();
+    assert_eq!((&saved["warichuCharsBefore"], &saved["warichuCharsAfter"]), (&json!(2), &json!(3)));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (2, 3), (1, 1)]);
+    // Counts no byte holds in a saved run: the file opens, with the nearest ends of the range.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let damaged =
+        file.replace("\"warichuCharsBefore\":2", "\"warichuCharsBefore\":-1").replace("\"warichuCharsAfter\":3", "\"warichuCharsAfter\":256");
+    let back = vectorcraft_format::load(damaged.as_bytes()).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (1, 10), (1, 1)]);
+    let attrs = super::super::textstyles::char_attrs(&runs(&s)[1].style);
+    assert_eq!((attrs["warichuCharsBefore"].clone(), attrs["warichuCharsAfter"].clone()), (json!(2), json!(3)));
+
+    // text.setFormat sets the selected objects' characters; one key leaves the other alone.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("text.setFormat", &json!({"warichuCharsAfter": 4})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(1, 4), (2, 4), (1, 4)]);
+    // text.setRangeStyle with one key alone sets it on the range, in one undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(5, 4), (2, 4), (1, 4)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    // The values the range already has: no undo step, and Redo still has its step.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 6})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    for p in [
+        json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5}),
+        json!({"id": id, "start": 3, "end": 7, "warichuCharsBefore": 2, "warichuCharsAfter": 4}),
+        json!({"id": id, "warichuCharsAfter": 4}),
+        // A whole number written with a decimal point.
+        json!({"id": id, "warichuCharsAfter": 4.0}),
+    ] {
+        let out = s.execute("text.setRangeStyle", &p).unwrap();
+        assert_eq!(out, json!({"id": id, "runs": 3}), "{p}");
+        assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo), "{p}");
+    }
+    assert_eq!((redo, breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()), (1, vec![(5, 4), (2, 4), (1, 4)]));
+
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, p, want) in [
+        ("text.setFormat", json!({"warichuCharsBefore": 0}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsAfter": 11}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsBefore": 1.5}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": "2"}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsBefore": -1}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        // 257 is 1 in eight bits.
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": 257}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+    for (key, value) in
+        [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0)), ("warichuCharsBefore", json!(2.5)), ("warichuCharsAfter", json!(-1))]
+    {
+        let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {key: value}})).unwrap_err();
+        assert!(e.to_string().contains(&format!("`{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        let mut style = serde_json::to_value(&runs(&s)[0].style).unwrap();
+        style[key] = value.clone();
+        let p = json!({"id": id, "start": 0, "end": 1, "runs": [{"text": "x", "style": style}]});
+        let e = s.execute("text.editRange", &p).unwrap_err();
+        assert!(e.to_string().contains(&format!("bad `runs`: `{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        // A run given as an array of its values, whose style has no key to check, and a style given as one.
+        for run in [json!(["x", p["runs"][0]["style"], null]), json!({"text": "x", "style": []})] {
+            let e = s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 1, "runs": [run]})).unwrap_err();
+            assert!(e.to_string().contains("each run must be an object {text, style}, with `style` an object"), "{run}: {e}");
+        }
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+
+    // A character style carries them to the characters it is applied to.
+    s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 6, "warichuCharsAfter": 7}})).unwrap();
+    let e = s.execute("charStyle.setAttrs", &json!({"name": "Breaks", "attrs": {"warichuCharsAfter": 11}})).unwrap_err();
+    assert!(e.to_string().contains("`warichuCharsAfter` must be a whole number from 1 to 10"), "{e}");
+    s.execute("charStyle.apply", &json!({"name": "Breaks", "id": id})).unwrap();
+    assert!(breaks(&s).iter().all(|r| (r.1, r.2) == (6, 7)) && !breaks(&s).is_empty(), "{:?}", breaks(&s));
 }
 
 /// Insert Aki Left and Right (Character panel, East Asian options): character attributes in

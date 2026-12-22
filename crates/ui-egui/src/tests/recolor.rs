@@ -1524,6 +1524,81 @@ fn a_picker_over_the_dialog_offers_the_color_swatches_view() {
     assert!(has(&r, "Color Models"), "the button switches the picker to its swatches");
 }
 
+/// Recolor Artwork open on the Assign tab over a Display P3 drawing with one color, `fill`.
+fn assign_in_a_wide_space(fill: &str) -> Recolor {
+    let mut app = app();
+    art(&mut app, &[fill]);
+    app.run("edit.assignProfile", json!({"rgb": vectorcraft_color::cms::DISPLAY_P3})).unwrap();
+    assign(app, json!({}))
+}
+
+/// With another drawing in front, a row's colors keep showing through the profile of the drawing the dialog opened on.
+#[test]
+fn rows_show_through_their_own_drawings_profile() {
+    if !crate::testing::in_own_process("tests::recolor::rows_show_through_their_own_drawings_profile") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#2a7b9d");
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    let [own, front] = super::panel_harness::behind_an_srgb_drawing(&mut r.app(), to);
+    r.settled();
+    let shapes = r.frame_shapes();
+    let filled = |color: Color| {
+        let fill = crate::panels::c32(&color);
+        shapes.iter().filter(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill)).count()
+    };
+    assert!(filled(own) > 0, "the row's swatches show the drawing's color");
+    assert_eq!(filled(front), 0, "none shows it through the front drawing's profile");
+    assert_eq!(r.text_of("Color 1").trim_start_matches('#').to_lowercase(), own.to_hex().trim_start_matches('#'), "the row's hex field");
+}
+
+/// A request for a row's Color Picker that is answered while another drawing is in front opens it on the color the row
+/// shows.
+#[test]
+fn a_rows_picker_opens_on_the_rows_color_behind_another_drawing() {
+    if !crate::testing::in_own_process("tests::recolor::a_rows_picker_opens_on_the_rows_color_behind_another_drawing") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#2a7b9d");
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    let [own, _] = super::panel_harness::behind_an_srgb_drawing(&mut r.app(), to);
+    r.request_row_picker(0);
+    r.settled();
+    let opened = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(ColorPickerDialog::current)).flatten();
+    assert_eq!(opened.expect("the row's Color Picker is open").color.to_hex(), crate::panels::srgba(&own).to_hex());
+}
+
+/// A double-click on a row's new color opens no picker behind another drawing, where the row could not take its answer:
+/// the status bar says why, and the picker does not open later when the dialog's drawing comes back.
+#[test]
+fn a_double_click_behind_another_drawing_opens_no_picker() {
+    let mut app = app();
+    art(&mut app, &["#ff0000"]);
+    let mut r = assign(app, json!({}));
+    r.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    r.settled().double_click("New 1").settled();
+    assert!(picker(&r).is_none(), "no picker opens");
+    assert_eq!(r.app().ui.status, "Return to the document where Recolor Artwork opened.");
+    r.app().run("document.activate", json!({"index": 0})).unwrap();
+    r.settled();
+    assert!(picker(&r).is_none(), "nor once the drawing is back in front");
+    r.double_click("New 1").settled();
+    assert!(picker(&r).is_some(), "a double-click there opens it");
+}
+
+/// A hex code typed for a row is the color the field then shows, also where the document's RGB space gives those numbers
+/// another color.
+#[test]
+fn a_typed_row_color_is_the_color_it_shows() {
+    if !crate::testing::in_own_process("tests::recolor::a_typed_row_color_is_the_color_it_shows") {
+        return;
+    }
+    let mut r = assign_in_a_wide_space("#804020");
+    r.type_into("Color 1", "2a7b9d").settled();
+    let to = vectorcraft_engine::cmd::color_value(&field(&r, "rows")[0]["to"]).unwrap();
+    assert_eq!(to.to_hex(), "#2a7b9d");
+}
+
 /// Pick from Swatches opens the picker on its swatches, showing the library that Limit to Library
 /// limits the rows to.
 #[test]

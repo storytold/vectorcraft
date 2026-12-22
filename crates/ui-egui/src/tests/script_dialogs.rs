@@ -3,7 +3,7 @@
 //! given by a run with nobody to ask; and the Color Picker of `app.showColorPicker`. The helpers
 //! over the dialog host are shared with the other script tests.
 
-use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch};
 use craft::ui::dialog::{DialogId, StackDialog, StandardPrompt};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -544,7 +544,8 @@ fn a_pick_takes_the_model_of_the_document_the_script_made() {
 
 /// An RGB pick in the CMYK document a script made and assigned its own profiles separates through
 /// those profiles, not through the profiles of the document the window shows: a hex pick, and RGB
-/// values typed into the picker, which show the green they show in the window's RGB space.
+/// values typed into the picker, which show the green they show in the window's RGB space. A swatch
+/// of that document gives its own color.
 #[test]
 fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
     const CHILD: &str = "VECTORCRAFT_TEST_SCRIPT_PICK_DOC_PROFILE";
@@ -611,6 +612,44 @@ fn a_pick_separates_through_the_profiles_of_the_scripts_document() {
         assert_eq!(got.split(',').next(), Some("CMYKColor"));
         for (g, w) in nums(&got).iter().zip(nums(&want)) {
             assert!((g - w).abs() < 0.01, "typed RGB {native}: picked {got}, the script's document separates green as {want}");
+        }
+    }
+
+    // A swatch gives its own color: stored inks as they are, and RGB values in the document's RGB space.
+    let green = |ctx: std::sync::Arc<cms::Cms>| {
+        let [r, g, b] = srgb;
+        cms::with_active(ctx, || Color::rgb(r, g, b).to_cmyk_managed(cms::active().settings().intent))
+    };
+    let own = green(cms::for_document(Some(cms::WIDE_GAMUT_RGB), Some(cms::FOGRA51_CMYK)));
+    assert_ne!(own, green(cms::for_document(None, None)), "the two documents separate the RGB swatch differently");
+    for (name, want) in [("Script ink", [0.2, 0.4, 0.6, 0.3]), ("Script green", own)] {
+        let mut app = app();
+        start(
+            &mut app,
+            &format!(
+                "app.documents.add(DocumentColorSpace.CMYK, 50, 60, 1); vc.run('edit.assignProfile', {{rgb: '{}', cmyk: '{}'}}); \
+                 vc.run('swatch.new', {{name: 'Script ink', color: 'cmyk 20 40 60 30', keepModel: true}}); \
+                 vc.run('swatch.new', {{name: 'Script green', color: '#80a060', keepModel: true}}); \
+                 var c = new RGBColor(); c.red = 255; var p = app.showColorPicker(c); \
+                 vc.log([p.typename, p.cyan, p.magenta, p.yellow, p.black].join());",
+                cms::WIDE_GAMUT_RGB,
+                cms::FOGRA51_CMYK
+            ),
+        );
+        assert!(until_picker(&mut app));
+        let id = color_picker::script_picker(&app).unwrap();
+        let view = &app.color_dialogs.pickers.iter().find(|open| open.id == id).unwrap().view;
+        let index = view[0].1.iter().position(|swatch| swatch.name == name).expect("the script's swatch is listed");
+        let picked = script_run::with_host(&app, |host, _| {
+            host.get_mut_by_id::<ColorPickerDialog>(id).and_then(|dialog| dialog.pick_swatch(PickedSwatch::new(0, index)))
+        });
+        assert_eq!(picked, Some(Some(())), "the picker takes {name}");
+        answer_picker(&mut app, true);
+        assert!(!until_picker(&mut app));
+        let got = log(&app)[0].as_str().unwrap().to_string();
+        assert_eq!(got.split(',').next(), Some("CMYKColor"));
+        for (g, w) in nums(&got).iter().zip(want) {
+            assert!((g - f64::from(w) * 100.0).abs() < 0.01, "{name}: picked {got}, want {want:?}");
         }
     }
 }

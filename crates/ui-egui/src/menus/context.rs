@@ -90,6 +90,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if paths {
             v.push(c("Average…", "path.average"));
         }
+        v.extend([c("Expand…", "ui.expandDialog"), c("Expand Appearance", "effect.expandAppearance")]);
         // Outline Stroke turns strokes into filled art: offered when the command has a stroke to outline in its roots.
         if vectorcraft_engine::can_outline_stroke(st) {
             v.push(c("Outline Stroke", "object.path.outlineStroke"));
@@ -123,6 +124,9 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         v.push(c("Data…", "graph.setData"));
         if vectorcraft_engine::can_create_outlines(&app.session) {
             v.push(c("Create Outlines", "type.createOutlines"));
+        }
+        if enabled(app, "type.retypeFonts") {
+            v.push(c("Retype", "ui.retype"));
         }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
         if crate::panels::character::text_style(app).is_some() {

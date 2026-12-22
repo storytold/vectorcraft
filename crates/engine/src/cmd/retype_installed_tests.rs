@@ -1215,13 +1215,13 @@ fn a_full_list_counts_skipped_installed_faces_only_when_a_shape_would_start_a_se
     // A hyphen is plain: it fills the list and would start no search, so nothing is skipped.
     let hyphen = glyphs(&db, "-");
     let refs: Vec<&BezPath> = hyphen.iter().collect();
-    let (ranked, found) = super::super::fonts::rank_fonts(&db, faces.clone(), &refs, true, None).unwrap();
+    let (ranked, found) = super::super::fonts::rank_fonts(&db, faces.clone(), &refs, &[], true, None).unwrap();
     assert_eq!(ranked.len(), super::super::fonts::MAX_COUNT);
     assert_eq!((found.read, found.skipped), (0, 0));
     // A shape that is not plain would: the installed face counts as skipped.
     let shapes = glyphs(&db, "-q");
     let refs: Vec<&BezPath> = shapes.iter().collect();
-    let (_, found) = super::super::fonts::rank_fonts(&db, faces, &refs, true, None).unwrap();
+    let (_, found) = super::super::fonts::rank_fonts(&db, faces, &refs, &[], true, None).unwrap();
     assert_eq!((found.read, found.skipped), (0, 1));
     assert!(unloaded(&db, "Retype Copy Full"));
 }

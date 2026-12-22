@@ -503,6 +503,19 @@ fn mixed() -> (Document, Vec<NodeId>, NodeId, [NodeId; 5]) {
 /// the same bytes. One that lists kinds is given those objects too, in paint order, under the same
 /// rules (hidden and locked ones left out, selected ones or ones in a selected layer).
 #[test]
+fn scoped_filter_skips_compounds_with_protected_members() {
+    let (mut doc, _, layer, _) = mixed();
+    let visible = Node::path(doc.alloc_id(), square(0.0), Appearance::default());
+    let mut locked = Node::path(doc.alloc_id(), square(10.0), Appearance::default());
+    locked.locked = true;
+    let kind = NodeKind::Compound { children: vec![Arc::new(visible), Arc::new(locked)], rule: FillRule::NonZero };
+    let compound = Node::new(doc.alloc_id(), kind);
+    let id = doc.insert(Some(layer), usize::MAX, compound).unwrap();
+    assert!(filter_targets_within(&doc, &[id], &InputKind::ALL).is_empty());
+    assert_eq!(filter_targets(&doc, &[id]), [id]);
+}
+
+#[test]
 fn legacy_filter_input_bytes_are_unchanged() {
     let (mut d, ids, layer, [text, embedded, linked, star, ghost]) = mixed();
     assert_eq!(filter_targets(&d, &[layer]), ids);
@@ -1285,6 +1298,18 @@ fn bad_writes_are_refused_naming_the_object_and_the_field() {
             json!({"text": {"runs": styled(&|s| s["size"] = json!(5000))}}),
             &InputKind::ALL,
             "text.runs[0].style.size: `size` must be from 0.1 to 1296".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuCharsBefore"] = json!(2.5))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuCharsBefore: `warichuCharsBefore` must be a whole number from 1 to 10".into(),
+        ),
+        (
+            text,
+            json!({"text": {"runs": styled(&|s| s["warichuLines"] = json!(-1))}}),
+            &InputKind::ALL,
+            "text.runs[0].style.warichuLines: `warichuLines` must be a whole number from 1 to 6".into(),
         ),
         (text, json!({"text": {"runs": styled(&|s| s["size"] = json!("big"))}}), &InputKind::ALL, "text.runs[0].style:".into()),
         (

@@ -1346,7 +1346,7 @@ mod tests {
             assert_eq!(result, !depth, "a newly visible graphic must also pass the draw depth check");
             assert_eq!(index.definition_roots().contains(&late), !depth, "refresh inline users and roll back on refusal");
 
-            assert_eq!(super::super::place_repainted_instances(&mut doc, false), depth);
+            assert_eq!(super::super::place_repainted_instances(&mut doc, false).placement_limited, depth);
             assert_eq!(matches!(doc.symbols[0].art.kind, NodeKind::Repeat(_)), depth);
             let mut live_repeat = false;
             doc.symbols[1].art.walk(&mut |node| live_repeat |= matches!(node.kind, NodeKind::Repeat(_)));

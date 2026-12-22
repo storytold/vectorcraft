@@ -301,6 +301,24 @@ fn an_instance_whose_brush_art_reaches_the_page_is_written() {
     assert!(close(l[0].geometric_bounds().unwrap(), Rect::new(-15.0, 30.0, 5.0, 70.0), 0.01), "{:?}", l[0].geometric_bounds());
 }
 
+#[test]
+fn an_instance_whose_character_strokes_reach_the_page_is_written() {
+    // Type with 2 pt character strokes, scaled 10 times by its instance: the strokes draw 10 pt
+    // past the glyphs. The type's box ends 6 pt left of the page.
+    let mut d = doc(200.0, 100.0);
+    let style = vectorcraft_doc::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 2.0, ..Default::default() };
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(Point::ZERO, "I", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+    let right = d.symbol_boxes().art_bounds("Type").unwrap().x1;
+    let place =
+        |x: f64| Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((x, 60.0)) * Affine::scale(10.0) });
+    for (gap, written) in [(6.0, true), (100.0, false)] {
+        let mut d = d.clone();
+        add(&mut d, place(-10.0 * right - gap));
+        assert_eq!(!leaves(&roundtrip(&d)).is_empty(), written, "{gap} pt left of the page");
+    }
+}
+
 /// A 200 × 100 pt document whose 3 pt. Round brush paints a 20 pt round nib.
 fn doc_with_wide_nib() -> Document {
     let mut d = doc(200.0, 100.0);

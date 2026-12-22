@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 // PLAN: crates/ui-egui/Cargo.toml needs craft-platform with its `clipboard` feature (hub-w1).
-use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, TryLaterRead, TryLaterReadWithText};
+use craft::platform::clipboard::{ClipboardBackend, ClipboardError, ClipboardImage, Flavor, ProcessWide, TryLaterRead, TryLaterReadWithText};
 
 /// How many different command ids [`Beacon::recent_commands`] keeps.
 pub const RECENT_COMMANDS: usize = 8;
@@ -424,6 +424,44 @@ impl ClipboardBackend for Marked {
     fn offer(&mut self, flavors: Vec<Flavor>) {
         self.0.offer(flavors);
     }
+
+    fn has_in_background(&mut self, mimes: &[&str]) -> bool {
+        self.0.has_in_background(mimes)
+    }
+
+    fn formats(&mut self) -> Vec<String> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.formats()
+    }
+
+    fn owns(&mut self) -> Option<bool> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.owns()
+    }
+
+    fn written_image_signature(&self) -> Option<u64> {
+        self.0.written_image_signature()
+    }
+
+    fn take_arrived(&mut self) -> bool {
+        self.0.take_arrived()
+    }
+
+    /// Itself, so the write check, which may read the clipboard, is marked too.
+    fn process_wide(&mut self) -> Option<&mut dyn ProcessWide> {
+        self.0.process_wide().is_some().then_some(self as &mut dyn ProcessWide)
+    }
+}
+
+impl ProcessWide for Marked {
+    fn written_serial(&mut self) -> u64 {
+        self.0.process_wide().map_or(0, |p| p.written_serial())
+    }
+
+    fn holds_write(&mut self, serial: u64) -> Option<bool> {
+        let _mark = BEACON.activity(Activity::ClipboardRead);
+        self.0.process_wide().and_then(|p| p.holds_write(serial))
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +707,30 @@ mod tests {
                 self.see();
                 Ok(Some(Box::new(|| Err(ClipboardError::Other("busy".into())))))
             }
+            fn process_wide(&mut self) -> Option<&mut dyn ProcessWide> {
+                Some(self)
+            }
+            fn has_in_background(&mut self, _: &[&str]) -> bool {
+                true
+            }
+            fn formats(&mut self) -> Vec<String> {
+                vec!["text/plain".into()]
+            }
+            fn written_image_signature(&self) -> Option<u64> {
+                Some(3)
+            }
+            fn take_arrived(&mut self) -> bool {
+                true
+            }
+        }
+        impl ProcessWide for Probe {
+            fn written_serial(&mut self) -> u64 {
+                7
+            }
+            fn holds_write(&mut self, _: u64) -> Option<bool> {
+                self.see();
+                Some(true)
+            }
         }
         let seen = Seen::default();
         let mut m = Marked(Box::new(Probe(seen.clone())));
@@ -681,11 +743,16 @@ mod tests {
         // The backend's own work comes back, and its error with it.
         let work = m.try_read_later(&[], 0).ok().flatten().map(|work| work().is_err());
         assert_eq!(work, Some(true), "the backend's work is passed on");
+        let shared = m.process_wide().map(|p| (p.written_serial(), p.holds_write(7)));
+        assert_eq!(shared, Some((7, Some(true))), "the backend's process-wide writes are passed on");
+        let rest = (m.has_in_background(&[]), m.formats(), m.written_image_signature(), m.take_arrived());
+        assert_eq!(rest, (true, vec!["text/plain".to_string()], Some(3), true), "the backend's answers are passed on");
         assert_eq!(BEACON.sample().activity, Activity::None);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
                 Activity::ClipboardWrite,
+                Activity::ClipboardRead,
                 Activity::ClipboardRead,
                 Activity::ClipboardRead,
                 Activity::ClipboardRead,

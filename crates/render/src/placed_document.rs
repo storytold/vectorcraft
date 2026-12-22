@@ -765,6 +765,7 @@ fn mean_scale(a: Affine) -> f64 {
 pub(crate) fn progressive_bitmaps(f: &Frame) -> bool {
     f.brush_plate.is_none()
         && f.opts.progressive_placed
+        && !f.opts.coverage_opacity
         && f.ink == Ink::Display
         && !f.opts.outline
         && f.opts.proof.is_none()
@@ -826,6 +827,7 @@ pub(crate) struct PlacedProof {
     plates: Option<Arc<crate::proof::PlateLut>>,
     doc: Option<Arc<vectorcraft_doc::Document>>,
     source: Option<Arc<vectorcraft_doc::Document>>,
+    source_art: Option<crate::proof::Prepared>,
 }
 
 impl Renderer {
@@ -876,6 +878,7 @@ impl Renderer {
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&e.doc.composite_fonts);
         let mut proof_doc = None;
         let mut source = None;
+        let mut bitmap_source_doc = None;
         let mut child_plates = None;
         if f.opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()) {
             let kept = self.placed_proof_art.entry(p.key.clone()).or_default();
@@ -886,9 +889,13 @@ impl Renderer {
                 kept.source = Some(Arc::new(doc));
             }
             source = kept.source.clone();
-            if let Some(original) = source.as_deref() {
+            if let Some(original) = source.as_ref() {
                 let prepared = crate::proof::prepare(original, f.opts, &mut kept.art).into_owned();
                 proof_doc = Some(kept.doc.insert(Arc::new(prepared)).clone());
+                bitmap_source_doc = crate::proof::source_colors(original, f.opts, &mut kept.source_art).map(|prepared| match prepared {
+                    std::borrow::Cow::Owned(doc) => Arc::new(doc),
+                    std::borrow::Cow::Borrowed(_) => original.clone(),
+                });
             }
             child_plates = crate::proof::plate_lut_kept(f.opts, &e.doc, kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
@@ -898,6 +905,7 @@ impl Renderer {
         let symbols = doc.symbol_boxes().quick();
         let visible = m.inverse().transform_rect_bbox(f.visible);
         let unseparated = source.as_deref().map(|doc| doc.symbol_boxes().quick());
+        let bitmap_source = bitmap_source_doc.as_deref().map(|doc| doc.symbol_boxes().quick());
         let inner = Frame {
             exact_pans: true,
             doc,
@@ -908,6 +916,8 @@ impl Renderer {
             output: f.output * m,
             plates: child_plates.as_deref().or(f.plates),
             unseparated: unseparated.as_ref(),
+            bitmap_source: bitmap_source.as_ref(),
+            mask_source: unseparated.as_ref(),
             unseparated_art: None,
             ..*f
         };

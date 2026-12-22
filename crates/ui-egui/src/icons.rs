@@ -50,7 +50,10 @@ pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
     /// The tool icons of version 0.24 where available, with the shared Spiral icon and Classic icons of their own for
-    /// the Enclosing Lasso and Slice Selection tools.
+    /// the Enclosing Lasso and Slice Selection tools. Every tool shows an icon no other tool shows: the tools that
+    /// showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools other
+    /// than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide Anchor
+    /// and Shared Edge tools) show their current icons.
     #[default]
     Classic,
 }
@@ -73,7 +76,9 @@ impl ToolIcons {
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
 /// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
 /// since 0.24 and the 3D Box tool, which had no icon of its own then. Spiral uses the shared icon, and the Enclosing
-/// Lasso and Slice Selection tools have Classic icons of their own.
+/// Lasso and Slice Selection tools have Classic icons of their own. `None` also for a tool whose 0.24 icon was
+/// another tool's, such as the Symbol Shifter's (the Symbol Sprayer's) or the Bar Graph's (the Column Graph's), so
+/// that each tool shows an icon of its own.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "tool-magic-wand" => "wand-sparkles",
@@ -90,24 +95,8 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-rotate" => "rotate-ccw",
         "tool-scale" => "classic-scaling",
         "tool-warp" => "waves",
-        "tool-perspective-select" => "dc-perspective",
         "tool-eyedropper" => "pipette",
-        "tool-symbol-shifter"
-        | "tool-symbol-scruncher"
-        | "tool-symbol-sizer"
-        | "tool-symbol-spinner"
-        | "tool-symbol-stainer"
-        | "tool-symbol-screener"
-        | "tool-symbol-styler" => "dc-symbol-sprayer",
-        "tool-graph"
-        | "tool-graph-stacked-column"
-        | "tool-graph-bar"
-        | "tool-graph-stacked-bar"
-        | "tool-graph-line"
-        | "tool-graph-area"
-        | "tool-graph-scatter"
-        | "tool-graph-pie"
-        | "tool-graph-radar" => "chart-column",
+        "tool-graph" => "chart-column",
         "tool-artboard" => "frame",
         "tool-slice" => "slice",
         "tool-slice-select" => "classic-slice-select",
@@ -129,9 +118,6 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         // The Path Precision Tools add-on's tools.
         "dc-measure-inspect" => "classic-ruler",
         "dc-parametric-shape" => "hexagon",
-        "dc-corner-tool" => "dc-rounded-rect",
-        "dc-slide-anchor" => "dc-anchor",
-        "dc-shared-edge" => "dc-join",
         _ => return None,
     })
 }
@@ -285,7 +271,7 @@ mod tests {
     #[test]
     fn every_app_icon_draws_its_outline_at_the_catalog_width() {
         let mut off = Vec::new();
-        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS] {
+        for set in [&APP_ICONS, &LUCIDE_APP_ICONS, &CLASSIC_ICONS, &crate::custom_toolbars::icons::COMMAND_ICONS] {
             let declared = set.stroke_width.unwrap_or_else(|| panic!("{} declares its stroke width", set.name));
             for (name, bytes) in set.icons {
                 let Some(width) = root_stroke_width(&String::from_utf8_lossy(bytes)) else { continue };
@@ -499,22 +485,26 @@ mod tests {
         }
     }
 
-    /// Every cataloged tool, the add-ons' included, maps to an existing icon that is not the
+    /// In both tool icon sets, every cataloged tool, the add-ons' included, maps to an existing icon that is not the
     /// dashed placeholder and that no other tool uses.
     #[test]
     fn every_tool_has_an_icon_no_other_tool_uses() {
-        let mut users: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
-        for tool in vectorcraft_tools::catalog::all_tools() {
-            let name = tool_icon(tool.icon);
-            assert!(resolves(name) && name != "rect_dashed", "{} maps to {name}, which isn't an icon of its own", tool.id);
-            users.entry(name).or_default().push(tool.id);
+        register();
+        craft::ui::primitives::register_app_icons(&CLASSIC_ICONS);
+        for set in [ToolIcons::Current, ToolIcons::Classic] {
+            let mut users: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
+            for tool in vectorcraft_tools::catalog::all_tools() {
+                let name = set.tool_icon(tool.icon);
+                assert!(resolves(name) && name != "rect_dashed", "{set:?}: {} maps to {name}, which isn't an icon of its own", tool.id);
+                users.entry(name).or_default().push(tool.id);
+            }
+            let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
+            assert!(shared.is_empty(), "{set:?}: tools that share an icon: {shared:?}");
         }
-        let shared: Vec<_> = users.iter().filter(|(_, tools)| tools.len() > 1).collect();
-        assert!(shared.is_empty(), "tools that share an icon: {shared:?}");
     }
 
     /// An unresolved name draws the fallback square silently, and the registration only logs a refused
-    /// icon: this is what notices either.
+    /// icon: this is what notices either, for the command icon set too.
     #[test]
     fn every_name_tool_icon_returns_resolves_and_no_app_icon_is_refused() {
         for tool in vectorcraft_tools::catalog::all_tools() {
@@ -524,6 +514,13 @@ mod tests {
         let catalog = icon_names();
         for (name, _) in APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons) {
             assert!(!catalog.contains(name), "{name} is in the catalog: the app's copy is refused");
+        }
+        // The command icon set registers after the others, so a name they have would refuse its icon.
+        let earlier = || APP_ICONS.icons.iter().chain(LUCIDE_APP_ICONS.icons).chain(CLASSIC_ICONS.icons).chain(crate::cursors::CURSOR_ICONS.icons);
+        let mut seen = std::collections::HashSet::new();
+        for (name, _) in crate::custom_toolbars::icons::COMMAND_ICONS.icons {
+            assert!(!catalog.contains(name) && !earlier().any(|(n, _)| n == name), "{name} would be refused");
+            assert!(seen.insert(name), "{name} is in the command icon set twice");
         }
     }
 
@@ -544,8 +541,8 @@ mod tests {
     }
 
     /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
-    /// name, and the tools that shared an icon then share it again, except the Enclosing Lasso and Slice Selection. Classic is the default; Current keeps this
-    /// version's icons; Spiral and the tools added since 0.24 show the same icon in both sets.
+    /// name. Classic is the default; Current keeps this version's icons; Spiral and the tools added since 0.24 show
+    /// the same icon in both sets.
     #[test]
     fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
         assert_eq!(ToolIcons::default(), ToolIcons::Classic);
@@ -560,15 +557,13 @@ mod tests {
             ("hand", "classic-hand"),
             ("warp", "waves"),
             ("measureInspect", "classic-ruler"),
-            ("barGraph", "chart-column"),
-            ("pieGraph", "chart-column"),
-            ("symbolSizer", "dc-symbol-sprayer"),
+            ("columnGraph", "chart-column"),
         ];
         for (id, icon_then) in then {
             assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
             assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
         }
-        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d"] {
+        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d", "symbolSprayer", "symbolSizer", "barGraph", "perspectiveSelection"] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.

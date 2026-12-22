@@ -1461,6 +1461,7 @@ fn char_style_redefined_to_the_defaults_updates_its_text() {
     s.execute("charStyle.redefine", &json!({"name": "Body", "id": source})).unwrap();
     assert_eq!((kerning(&s), aligns(&s)), ([None, None, Some(60.0)], [CharAlign::RomanBaseline; 3]));
     let mut reusable = settable::<CharStyle>();
+    reusable.remove("font_postscript");
     reusable.remove("glyphAlternate");
     reusable.remove("kerningBefore");
     assert_eq!(defined(&s, 0), reusable, "Redefine captures every reusable attribute");

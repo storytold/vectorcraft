@@ -62,8 +62,34 @@ impl Default for TextWrap {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WrapShape {
     pub path: PathData,
+    /// Subpath boundaries between independent group members. A compound path keeps its
+    /// contours together, so holes use even-odd filling within that member.
+    #[serde(default, rename = "memberEnds", skip_serializing_if = "Vec::is_empty")]
+    pub member_ends: Vec<usize>,
     #[serde(flatten)]
     pub wrap: TextWrap,
+}
+
+impl WrapShape {
+    /// The members of a group, if the saved boundaries describe a valid partition.
+    pub fn group_members(&self) -> Option<impl Iterator<Item = &[craft_geom::SubPath]> + Clone + '_> {
+        let end = self.path.subpaths.len();
+        if self.member_ends.first().is_none_or(|&first| first == 0)
+            || self.member_ends.last().is_some_and(|&last| last >= end)
+            || self.member_ends.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return None;
+        }
+        let starts = std::iter::once(0).chain(self.member_ends.iter().copied());
+        let ends = self.member_ends.iter().copied().chain(std::iter::once(end));
+        Some(starts.zip(ends).map(move |(start, end)| &self.path.subpaths[start..end]))
+    }
+
+    /// A common boundary for the members' filled areas, including their remaining holes.
+    pub fn unite_members(members: &[PathData]) -> Result<PathData, craft_pathops::PathOpsError> {
+        let paths: Vec<_> = members.iter().map(|member| (member, craft_geom::FillRule::EvenOdd)).collect();
+        craft_pathops::try_unite_all(&paths)
+    }
 }
 
 /// Type on a Path effect: how each glyph is oriented on the path (Type → Type on a Path).

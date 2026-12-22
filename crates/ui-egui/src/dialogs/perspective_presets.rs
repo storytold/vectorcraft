@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::perspgrid::{PRESET_EXTS, PRESET_FORMAT};
 use vectorcraft_tools::distort::perspective::GridDefinition;
-use vectorcraft_tools::distort::perspective::define::{BUILTINS, is_builtin};
+use vectorcraft_tools::distort::perspective::define::{BUILTINS, first_artboard, is_builtin};
 
 use super::perspective_grid::word;
 use crate::VectorcraftApp;
@@ -72,7 +72,7 @@ fn details(p: &GridDefinition) -> Vec<(&'static str, String)> {
                 .unwrap_or_default()
                 .to_string(),
         ),
-        (tl!("Units:"), u.label().to_string()),
+        (tl!("Units:"), tl!(u.label()).to_string()),
         (tl!("Scale:"), format!("{}:{}", Unit::Points.number(p.scale[0]), Unit::Points.number(p.scale[1]))),
         (tl!("Gridline every:"), len(p.gridline)),
     ];
@@ -117,6 +117,8 @@ pub(super) struct PresetsDialog {
     presets: Vec<GridDefinition>,
     /// The names the list shows for `presets`: the built-in views translated, the saved ones as named.
     names: Vec<String>,
+    /// The first artboard, UI language and saved presets from which the rows were last built.
+    inputs: Option<(Option<craft_geom::Rect>, crate::i18n::Lang, Vec<GridDefinition>)>,
     /// The button pressed in the last pass, for [`pump`] to run outside the host's lock.
     action: Option<Action>,
     /// Identifies the manager that opened an Import picker.
@@ -125,26 +127,32 @@ pub(super) struct PresetsDialog {
 }
 
 impl PresetsDialog {
-    fn new(selected: &str, presets: Vec<GridDefinition>) -> Self {
+    fn new(selected: &str, app: &VectorcraftApp) -> Self {
         let mut dialog = PresetsDialog {
             id: dialog_id(KIND),
             selected: selected.to_owned(),
             presets: Vec::new(),
             names: Vec::new(),
+            inputs: None,
             action: None,
             import_owner: Arc::new(()),
             open: true,
         };
-        dialog.set_presets(presets);
+        dialog.refresh_presets(app);
         dialog
     }
 
-    /// The presets as the document and the preferences have them now.
-    fn set_presets(&mut self, presets: Vec<GridDefinition>) {
-        if self.presets != presets {
-            self.names = presets.iter().map(|p| label_or_name(&p.name, is_builtin(&p.name)).to_owned()).collect();
-            self.presets = presets;
+    /// The presets as the document and the preferences have them now. Built-in views fit the first artboard.
+    fn refresh_presets(&mut self, app: &VectorcraftApp) {
+        let artboard = app.session.active().map(|st| first_artboard(&st.doc));
+        let language = crate::i18n::current();
+        let saved = &app.session.prefs.perspective_presets;
+        if self.inputs.as_ref().is_some_and(|(board, lang, presets)| *board == artboard && *lang == language && presets == saved) {
+            return;
         }
+        self.presets = app.session.perspective_presets();
+        self.names = self.presets.iter().map(|p| label_or_name(&p.name, is_builtin(&p.name)).to_owned()).collect();
+        self.inputs = Some((artboard, language, saved.clone()));
     }
 
     /// The place of the preset named `name`, trimmed and in any case.
@@ -251,7 +259,7 @@ impl StackDialog for PresetsDialog {
 
 /// Open the presets manager on `selected` (default: the first preset).
 pub fn open(app: &mut VectorcraftApp, selected: Option<&str>) {
-    let dialog = PresetsDialog::new(selected.unwrap_or(BUILTINS[0].0), app.session.perspective_presets());
+    let dialog = PresetsDialog::new(selected.unwrap_or(BUILTINS[0].0), app);
     match app.dialogs() {
         Some(dialogs) => {
             dialogs.with(|host| host.open(dialog));
@@ -272,12 +280,8 @@ fn select(app: &VectorcraftApp, name: &str) {
 /// Once a frame: gives the open manager the app's presets and runs the button it was pressed with, outside the
 /// host's lock.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
-    if app.dialogs().is_none_or(|dialogs| dialogs.with(|host| host.get::<PresetsDialog>().is_none())) {
-        return;
-    }
-    let presets = app.session.perspective_presets();
     let pressed = with_dialog(app, |d| {
-        d.set_presets(presets);
+        d.refresh_presets(app);
         d.action.take().zip(d.presets.get(d.index()).map(|p| p.name.clone()))
     });
     if let Some((action, current)) = pressed.flatten()
@@ -354,4 +358,25 @@ pub fn menu(kind: u8, slots: [&'static str; SLOTS]) -> Vec<Node> {
         .collect();
     items.extend(slots.map(|id| c("User Preset", id)));
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_tools::distort::perspective::GridDefinition;
+
+    use crate::i18n::LangExt as _;
+
+    /// A preset's Units row names its unit in the interface language.
+    #[test]
+    fn the_units_row_names_the_unit_in_the_interface_language() {
+        let pt = crate::i18n::Lang::from_code("pt-br").expect("pt-br registered");
+        let millimeters = crate::i18n::tr(pt, "Millimeters");
+        assert_ne!(millimeters, "Millimeters", "pt-br translates Millimeters");
+        let preset = GridDefinition { units: "millimeters".into(), ..GridDefinition::default() };
+        crate::i18n::set_current(pt);
+        let rows = super::details(&preset);
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let units = rows.iter().find(|(l, _)| *l == crate::i18n::tr(pt, "Units:")).map(|(_, v)| v.as_str());
+        assert_eq!(units, Some(millimeters), "{rows:?}");
+    }
 }

@@ -1078,6 +1078,80 @@ mod tests {
         check(&mut session, 25.0);
     }
 
+    /// A connector in a blend key is routed again after the dimension it follows is redrawn. The
+    /// edit stores the match of its final path, whose other end the closed shape now folds from.
+    #[test]
+    fn a_blend_stores_the_match_of_a_key_rerouted_by_a_redrawn_dimension() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        check_rerouted_blend_key(session, |_| None);
+    }
+
+    /// The symbol being edited keeps the match too.
+    #[test]
+    fn an_edited_symbol_stores_the_match_of_a_rerouted_blend_key() {
+        check_rerouted_blend_key(editing_symbol(), |doc| Some(doc.symbols.iter().find(|x| x.name == "Test").unwrap().art.clone()));
+    }
+
+    /// The opacity mask being edited keeps the match too.
+    #[test]
+    fn an_edited_opacity_mask_stores_the_match_of_a_rerouted_blend_key() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let object = session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 700, "height": 500})).unwrap()["id"].as_u64().unwrap();
+        let mask = session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone();
+        session.execute("select.set", &json!({"ids": [object, mask]})).unwrap();
+        session.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        session.execute("transparency.editOpacityMask", &json!({})).unwrap();
+        check_rerouted_blend_key(session, |doc| Some(doc.node(NodeId(object)).unwrap().extras().mask.as_ref().unwrap().art.clone()));
+    }
+
+    /// Blends a connector that follows a dimension, moves what the dimension measures, and checks
+    /// the blend's stored match. `saved` returns the art that the layer being edited is kept as.
+    fn check_rerouted_blend_key(mut session: Session, saved: impl Fn(&Document) -> Option<Arc<Node>>) {
+        let id = |v: Value| NodeId(v["id"].as_u64().unwrap());
+        let target = id(session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap());
+        let source = json!({"kind": "extent", "node": target});
+        let dimension =
+            id(session.execute("dimension.create", &json!({"source": source, "orientation": "horizontal", "options": {"units": "pt"}})).unwrap());
+        let line = horizontal_dimension_line(&session.doc().unwrap().doc, dimension);
+        let wire =
+            id(session.execute("connector.create", &json!({"start": [300, 280], "end": Binding { object: line, port: Port::Center }})).unwrap());
+        // A diamond that starts at its right corner.
+        let diamond = id(session.execute("path.create", &json!({"d": "M440 400 L400 440 L360 400 L400 360 Z"})).unwrap());
+        let mut grouped = |child: NodeId| {
+            session.execute("select.set", &json!({"ids": [child]})).unwrap();
+            id(session.execute("object.group", &json!({})).unwrap())
+        };
+        let keys = [grouped(wire), grouped(diamond)];
+        let blend = id(session.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+        let stored = |session: &Session| {
+            let doc = &session.doc().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Blend { children, spec } = &doc.node(blend).unwrap().kind else { panic!("expected a blend") };
+            let drawn = vectorcraft_doc::blend::blend_matches(children, spec);
+            assert_eq!(spec.matches, drawn, "the stored match describes the final keys");
+            if let Some(art) = saved(doc) {
+                let mut kept = None;
+                art.walk(&mut |n| {
+                    if let vectorcraft_doc::NodeKind::Blend { spec, .. } = &n.kind {
+                        kept = Some(spec.matches.iter().map(|pair| pair.contours.clone()).collect::<Vec<_>>());
+                    }
+                });
+                assert_eq!(kept, Some(drawn.iter().map(|pair| pair.contours.clone()).collect()), "the saved art keeps the match");
+            }
+            drawn[0].contours[0].fold
+        };
+        let first = stored(&session);
+        assert!(first.is_some(), "the open connector folds to pair with the diamond");
+        session.execute("object.move", &json!({"ids": [target], "dx": 400, "dy": 0})).unwrap();
+        let moved = stored(&session);
+        assert_ne!(moved, first, "the connector now folds from its other end");
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(stored(&session), first);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(stored(&session), moved);
+    }
+
     #[test]
     fn redrawing_an_unrelated_dimension_does_not_rescan_connectors() {
         let mut session = Session::new();

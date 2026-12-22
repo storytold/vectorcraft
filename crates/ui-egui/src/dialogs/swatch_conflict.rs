@@ -17,7 +17,6 @@ use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
-use vectorcraft_color::Color;
 
 use super::swatch_options::NO_WINDOW;
 use crate::VectorcraftApp;
@@ -125,12 +124,10 @@ impl SwatchConflictDialog {
     }
 }
 
-/// A chip colour from a `#rrggbb` string; transparent for none.
+/// A chip color from a `#rrggbb` string of display RGB, as `clipboard.conflicts` lists the swatches' colors; transparent
+/// for none.
 fn chip(hex: Option<&str>) -> Srgba {
-    hex.and_then(Color::from_hex).map_or(Srgba::rgb(0.0, 0.0, 0.0).with_alpha(0.0), |c| {
-        let [r, g, b] = c.to_rgb();
-        Srgba::rgb(r, g, b)
-    })
+    hex.and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(0.0, 0.0, 0.0).with_alpha(0.0))
 }
 
 impl StackDialog for SwatchConflictDialog {
@@ -312,4 +309,24 @@ fn found(app: &mut VectorcraftApp, command: &str, params: &Value) -> Option<Vec<
     }
     let found = app.session.execute("clipboard.conflicts", &q).ok()?;
     found["swatches"].as_array().cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use vectorcraft_color::{Color, cms};
+
+    /// A chip shows its swatch's color in a document whose RGB space is not sRGB too: `clipboard.conflicts` lists the
+    /// color as it displays.
+    #[test]
+    fn a_chip_shows_the_swatchs_color_in_a_wide_rgb_space() {
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let swatch = Color::rgb8(120, 100, 90);
+            let listed = swatch.to_hex();
+            assert_ne!(listed, "#78645a", "the space gives the swatch's numbers another display color");
+            assert_eq!(egui::Color32::from(super::chip(Some(&listed))), crate::panels::c32(&swatch));
+        });
+    }
 }

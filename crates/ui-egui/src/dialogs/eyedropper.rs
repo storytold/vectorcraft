@@ -90,6 +90,59 @@ pub(crate) fn dialog(app: &VectorcraftApp, ctx: &egui::Context) -> (HostedParamD
     (dialog, Box::new(ok))
 }
 
+/// Reuse the dialog's option rows in a narrow tool-options panel. The two trees stack
+/// vertically and their disclosure state belongs to the panel, rather than the preferences.
+pub(crate) fn inline(ui: &mut egui::Ui, app: &mut VectorcraftApp) {
+    use craft::ui::patterns::form_dialogs::ParamRows;
+    let mut rows = params();
+    if let Some(row) = rows.iter_mut().find(|row| row.key == "trees") {
+        *row = Param::custom("trees", "", stacked_trees).companions(["pickUp", "apply", "__pickUpOpen", "__applyOpen"]).full_width();
+    }
+    let original = json!(app.session.prefs.eyedropper);
+    let mut values = original.as_object().cloned().unwrap_or_default();
+    if let Some(size) = values.get("sampleSize").and_then(Value::as_u64) {
+        values.insert("sampleSize".into(), json!(size.to_string()));
+    }
+    let mut fields = form::fields_of(&rows, &values);
+    let open_keys = ["__pickUpOpen", "__applyOpen"];
+    for key in open_keys {
+        let id = ui.make_persistent_id(key);
+        if let Some(value) = ui.ctx().data(|data| data.get_temp::<[bool; 3]>(id)) {
+            fields.set(key, FieldValue::Json(json!(value)));
+        }
+    }
+    ParamRows::new(tl!("Eyedropper Options"), &rows, Bind::bound(&mut fields)).show(ui);
+    if !craft::ui::runtime::measure::effect(ui.ctx(), "eyedropper tool options") {
+        return;
+    }
+    for key in open_keys {
+        if let Some(FieldValue::Json(value)) = fields.get(key)
+            && let Ok(open) = serde_json::from_value::<[bool; 3]>(value.clone())
+        {
+            let id = ui.make_persistent_id(key);
+            ui.ctx().data_mut(|data| data.insert_temp(id, open));
+        }
+    }
+
+    let mut changed = form::json_of(&rows, &fields);
+    if let Some(size) = changed.get("sampleSize").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()) {
+        changed.insert("sampleSize".into(), json!(size));
+    }
+    changed.retain(|key, value| original.get(key) != Some(value));
+    if !changed.is_empty()
+        && let Err(error) = app.run("eyedropper.setOptions", Value::Object(changed))
+    {
+        app.status(error.to_string());
+    }
+}
+
+fn stacked_trees(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut CustomContext) -> egui::Response {
+    form::stacked(ui, fields, |ui, fields| {
+        option_tree(ui, fields, "pickUp", "__pickUpOpen", tl!("Eyedropper Picks Up:"));
+        option_tree(ui, fields, "apply", "__applyOpen", tl!("Eyedropper Applies:"));
+    })
+}
+
 /// A flag or a branch of flags: `Some(on)` when every flag under it is `on`, `None` when mixed.
 fn state(v: &Value) -> Option<bool> {
     match v {

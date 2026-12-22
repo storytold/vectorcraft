@@ -15,11 +15,12 @@ use craft::theme::Srgba;
 use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::dialog::DialogId;
 use craft::ui::form::FieldGroup;
-use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
 
+use super::color_context::OwnerProfiles;
 use super::color_picker::ColorDialogs;
 use super::host;
 use super::preview::LivePreview;
@@ -71,8 +72,8 @@ pub(super) struct Adjust {
     pub(super) slot: fn(&mut ColorDialogs) -> &mut Option<Open>,
     /// The values the dialog opens with.
     pub(super) initial: fn() -> DialogFields,
-    /// The dialog's rows.
-    pub(super) rows: fn() -> Vec<Param>,
+    /// The dialog's rows, which show colors through the profiles of the drawing it opened on.
+    pub(super) rows: fn(&OwnerProfiles) -> Vec<Param>,
     /// The command's parameters for the dialog's values.
     pub(super) params: fn(&DialogFields) -> Value,
 }
@@ -95,8 +96,10 @@ impl Adjust {
             old.preview.cancel(app);
         }
         let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+        let profiles = OwnerProfiles::of_active(app);
+        let shown_through = profiles.clone();
         let dialog = HostedParamDialog::new(&ctx, self.kind, (self.initial)(), move |fields| {
-            let dialog = ParamDialog::new(self.kind, self.label, (self.rows)()).values(Bind::bound(fields)).previews(true);
+            let dialog = ParamDialog::new(self.kind, self.label, (self.rows)(&shown_through)).values(Bind::bound(fields)).previews(true);
             match canvas {
                 Some(canvas) => dialog.canvas(canvas),
                 None => dialog,
@@ -104,6 +107,9 @@ impl Adjust {
         });
         let id = host::open_held(app, dialog, move |app, answer| self.commit(app, answer)).ok_or(NO_WINDOW)?;
         *(self.slot)(&mut app.color_dialogs) = Some(Open { id, document, preview: LivePreview::default() });
+        if let Some((uid, _)) = document {
+            app.color_dialogs.bind(id, uid, profiles);
+        }
         Ok(())
     }
 
@@ -220,7 +226,7 @@ fn track(key: &str, x: f32) -> Srgba {
 }
 
 /// The channel rows of the current mode. Their labels share one column, so the sliders start at one x.
-fn channels(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut CustomContext) -> egui::Response {
+fn channels(ui: &mut egui::Ui, fields: &mut DialogFields) -> egui::Response {
     super::form::stacked(ui, fields, |ui, fields| {
         FieldGroup::new(tl!("Channels")).show(ui, |ui, _| {
             for (key, label) in mode(fields).channels {
@@ -230,14 +236,15 @@ fn channels(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut CustomContex
     })
 }
 
-fn rows() -> Vec<Param> {
+fn rows(profiles: &OwnerProfiles) -> Vec<Param> {
+    let profiles = profiles.clone();
     let modes = MODES.iter().map(|m| (m.id.to_owned(), Label::from(tl!(m.label)))).collect();
     let with_model = MODES.iter().map(|m| m.id).filter(|id| *id != GLOBAL);
     vec![
         Param::new("mode", tl!("Color Mode"), ParamKind::choice(modes, Some("rgb".to_owned()))),
         Param::new("convert", tl!("Convert"), ParamKind::bool(false)).enabled_when_in("mode", with_model),
         Param::read_only_text("note", "", tl!("Shifts the tints of global and spot colors; other colors stay.")).visible_when("mode", GLOBAL),
-        Param::custom("channels", tl!("Channels"), channels).companions(channel_keys()),
+        Param::custom("channels", tl!("Channels"), move |ui, fields, _| profiles.scoped(|| channels(ui, fields))).companions(channel_keys()),
         Param::section(tl!("Adjust Options:").trim_end_matches([':', '：', ' ', '\u{a0}'])),
         Param::new("fill", tl!("Fill"), ParamKind::bool(true)),
         Param::new("stroke", tl!("Stroke"), ParamKind::bool(true)),
@@ -286,10 +293,34 @@ mod tests {
             panel.frame();
             assert!(!panel.painted(channels_heading).is_empty(), "the dialog shows {channels_heading}");
             assert!(!panel.painted(options_heading).is_empty(), "the dialog shows {options_heading}");
-            let custom = rows().into_iter().find(|row| row.key == "channels").expect("the custom channel group");
+            let custom = rows(&OwnerProfiles::default()).into_iter().find(|row| row.key == "channels").expect("the custom channel group");
             assert_eq!(custom.label.as_str(), channels_heading, "the custom row has the same name as its heading");
         }
         i18n::set_current(previous);
+    }
+
+    /// With another drawing in front, the channel rails keep showing their colors through the profile of the drawing the
+    /// dialog opened on.
+    #[test]
+    fn channel_rails_show_through_their_own_drawings_profile() {
+        use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing, previews_of};
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::color_balance::tests::channel_rails_show_through_their_own_drawings_profile") {
+            return;
+        }
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app());
+        let full_red = Color::rgb(1.0, 0.5, 0.5);
+        let [own, front] = behind_an_srgb_drawing(&mut panel.app(), full_red);
+        panel.frame();
+        panel.frame();
+        assert_eq!([own, front].map(|color| previews_of(&mut panel, color)), [1, 0], "the end of the Red rail");
     }
 
     fn set(app: &VectorcraftApp, ctx: &egui::Context, field: &str, value: Value) {

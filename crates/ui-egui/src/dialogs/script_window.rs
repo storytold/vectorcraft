@@ -16,31 +16,36 @@
 //! The dialog lives on the window's dialog host. Its body has no app, so it keeps what the person
 //! did and [`pump`] gives it to the run, and [`sync`] pushes the dialog the run waits at into it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 
 use craft::automation::protocol::Params;
 use craft::behavior::{Selection, SelectionChange, keyed};
-use craft::theme::Variant;
+use craft::theme::{Rgba, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, RowHeight, Scroll, Show as _, ShowCollection as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
-use craft::ui::display::{Progress, Text};
+use craft::ui::display::{Picture, PictureSize, Progress, Text};
+use craft::ui::fonts::FontRef;
 use craft::ui::layout_components::Stack;
+use craft::ui::list::ThumbAspect;
 use craft::ui::list::{List, ListRow};
 use craft::ui::pickers::Select;
+use craft::ui::primitives::{DataWidth, DocRun, DocText, PaintShape};
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus::Initial;
 use craft::ui::runtime::keys::take_submit;
 use craft::ui::runtime::overlay;
 use craft::ui::sections::{DialogRole, FooterButton, GroupBox};
+use craft::ui::style::DataColor;
 use craft::ui::style::StyleCx;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::Slider;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_engine::script::dialogs::{cut_to, shown_text};
-use vectorcraft_engine::script::scriptui::{MAX_TEXT_BYTES, UiNode, check_event, list_index};
+use vectorcraft_engine::script::scriptui::{MAX_TEXT_BYTES, UiFont, UiGraphics, UiNode, UiPaint, UiShape, check_event, list_index};
 use vectorcraft_engine::script::{ScriptUiDialog, UiEvent, UiKind, UiValue};
 
 use super::script_run::with_host;
@@ -437,6 +442,13 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
         Stack::new().scroll(Scroll::both()).show(ui, |ui, _| {
             let origin = ui.cursor().min;
             ui.set_min_size(size);
+            let area = egui::Rect::from_min_size(origin, size);
+            let graphics = w.nodes.first().and_then(|n| n.graphics.as_deref());
+            let drawing = graphics.and_then(|g| g.drawing.as_ref()).filter(|d| d.error.is_none());
+            let shapes = drawing.map_or(&[][..], |d| d.shapes.as_slice());
+            let (below, above) = shapes.split_at(drawing.and_then(|d| d.control_at).unwrap_or(shapes.len()).min(shapes.len()));
+            let fill = ui.visuals().panel_fill;
+            paint_drawing(ui, area, graphics.and_then(|g| g.background(usable)), below, fill);
             // Each container comes before the controls it holds.
             let mut containers: Vec<Option<egui::Id>> = vec![None; w.nodes.len()];
             for (i, n) in w.nodes.iter().enumerate().skip(1) {
@@ -451,7 +463,7 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
                     parent,
                     queued_text: queued.contains(&n.id),
                 };
-                let shown = control(ui, drafts, &place, (i, n, prompt_of(w, i)));
+                let shown = control(ui, drafts, &place, (i, n, &prompt_of(w, i)));
                 if let Some(slot) = containers.get_mut(i) {
                     *slot = shown.container;
                 }
@@ -459,6 +471,7 @@ pub(crate) fn controls(ui: &mut Ui, w: &ScriptUiDialog, drafts: &BTreeMap<u64, S
                 pass.events.extend(shown.event);
                 pass.drafts.extend(shown.draft.map(|d| (n.id, d)));
             }
+            paint_drawing(ui, area, None, above, fill);
         });
     });
     pass
@@ -497,21 +510,115 @@ pub(crate) struct Pass {
 
 /// The text of the visible static text just before control `i` in its container: the visible
 /// prompt of an edit field, a list box or a drop-down list, which screen readers call one without a
-/// name by. Empty when there is none.
-pub(crate) fn prompt_of(w: &ScriptUiDialog, i: usize) -> &str {
-    let Some(parent) = w.nodes.get(i).map(|n| n.parent) else { return "" };
+/// name by. A static text whose `onDraw` drew in place of its own look gives the strings it drew,
+/// if any. Empty when there is none.
+pub(crate) fn prompt_of(w: &ScriptUiDialog, i: usize) -> Cow<'_, str> {
+    let Some(parent) = w.nodes.get(i).map(|n| n.parent) else { return Cow::Borrowed("") };
     match w.nodes[..i].iter().skip(1).rev().find(|n| n.parent == parent && n.visible) {
-        Some(n) if n.kind == UiKind::StaticText => &n.text,
-        _ => "",
+        Some(n) if n.kind == UiKind::StaticText => match n.graphics.as_deref().filter(|g| !g.shows_control()) {
+            Some(g) => drawn_strings(g.drawing.as_ref().map_or(&[][..], |d| d.shapes.as_slice())).map_or(Cow::Borrowed(""), Cow::Owned),
+            None => Cow::Borrowed(n.text.as_str()),
+        },
+        _ => Cow::Borrowed(""),
     }
 }
 
-/// Draws control `i` (`n`, with the prompt [`prompt_of`] gives) at its place.
+/// The strings `shapes` draw, joined with spaces; `None` when they draw none.
+fn drawn_strings(shapes: &[UiShape]) -> Option<String> {
+    let drawn: Vec<&str> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            UiShape::Text { text, .. } => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!drawn.is_empty()).then(|| drawn.join(" "))
+}
+
+/// The color `paint` paints with; a theme color paints with `theme`.
+fn color_of(paint: &UiPaint, theme: egui::Color32) -> egui::Color32 {
+    match paint {
+        UiPaint::Solid(rgba) => {
+            let [r, g, b, a] = rgba.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+        }
+        UiPaint::Theme(_) => theme,
+    }
+}
+
+/// Paints `background` over `rect` and then `shapes`, whose places are from `rect`'s top left
+/// corner. A theme brush paints with `fill` and a theme pen with the text color.
+fn paint_drawing(ui: &mut Ui, rect: egui::Rect, background: Option<&UiPaint>, shapes: &[UiShape], fill: egui::Color32) {
+    if rect.width() < 1.0 || rect.height() < 1.0 || (background.is_none() && shapes.is_empty()) {
+        return;
+    }
+    let aspect = ThumbAspect::new(rect.width().round().min(f32::from(u16::MAX)) as u16, rect.height().round().min(f32::from(u16::MAX)) as u16);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        // Decorative: screen readers read the control the drawing belongs to.
+        Picture::painter("", aspect, move |cx, area| {
+            let at = |p: &[f32; 2]| area.min + egui::vec2(p[0], p[1]);
+            let ink = cx.ink();
+            cx.with_draw(|draw| {
+                if let Some(b) = background {
+                    draw.data_fill(&PaintShape::Rect(area, egui::CornerRadius::ZERO), DataColor::new(color_of(b, fill)));
+                }
+                for shape in shapes {
+                    match shape {
+                        UiShape::Fill { paint, pieces } => {
+                            let pieces: Vec<Vec<egui::Pos2>> = pieces.iter().map(|p| p.iter().map(at).collect()).collect();
+                            draw.data_fill_tiled(&pieces, DataColor::new(color_of(paint, fill)));
+                        }
+                        UiShape::Stroke { paint, width, figures } => {
+                            let color = DataColor::new(color_of(paint, ink));
+                            for (points, closed) in figures {
+                                let points: Vec<egui::Pos2> = points.iter().map(at).collect();
+                                let shape = if *closed && points.len() > 2 { PaintShape::Polygon(points) } else { PaintShape::Path(points) };
+                                draw.stroke(&shape, DataWidth::points(*width), color);
+                            }
+                        }
+                        UiShape::Text { paint, text, at: place, font } => {
+                            let mut run = DocRun::new(text.as_str(), FontRef::proportional(), font.size, DataColor::new(color_of(paint, ink)));
+                            if font.bold {
+                                run = run.bold();
+                            }
+                            if font.italic {
+                                run = run.italic();
+                            }
+                            let runs = [run];
+                            let place = at(place);
+                            draw.doc(egui::Rect::from_min_max(place, area.max.max(place)), &DocText::new(&runs));
+                        }
+                    }
+                }
+            });
+        })
+        .extent(PictureSize::Fill)
+        .show(ui);
+    });
+}
+
+/// Draws control `i` (`n`, with the prompt [`prompt_of`] gives) at its place, with the background
+/// and drawing of its `graphics` object: what its `onDraw` drew before `drawOSControl()` goes
+/// under the control's own look and the rest over it. A button, check box, radio button, static
+/// text or panel whose `onDraw` did not draw its own look shows only the drawing; screen readers
+/// still read it, and a button, check box or radio button still takes clicks and the keyboard
+/// focus. The other controls always show their own look.
 fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, prompt): (usize, &UiNode, &str)) -> Shown {
     let rect = egui::Rect::from_min_size(place.origin + egui::vec2(n.rect.x, n.rect.y), egui::vec2(n.rect.w, n.rect.h));
     let mut shown = Shown::default();
     let enabled = place.enabled;
     let salt = (KIND, n.id);
+    let graphics = n.graphics.as_deref();
+    let drawing = graphics.and_then(|g| g.drawing.as_ref()).filter(|d| d.error.is_none());
+    let shapes = drawing.map_or(&[][..], |d| d.shapes.as_slice());
+    let (below, above) = shapes.split_at(drawing.and_then(|d| d.control_at).unwrap_or(shapes.len()).min(shapes.len()));
+    let replaceable = matches!(n.kind, UiKind::Button | UiKind::CheckBox | UiKind::RadioButton | UiKind::StaticText | UiKind::Panel);
+    let own_look = graphics.is_none_or(UiGraphics::shows_control) || !replaceable;
+    let fill = ui.visuals().panel_fill;
+    let background = graphics.and_then(|g| g.background(enabled));
+    let face = background.filter(|b| own_look && n.kind == UiKind::Button && matches!(b, UiPaint::Solid(_)));
+    paint_drawing(ui, rect, background.filter(|_| face.is_none()), below, fill);
     // A control in a group or a panel is that container's child in the accessibility tree.
     let builder = egui::UiBuilder::new().id_salt(n.id).max_rect(rect);
     let builder = match place.parent {
@@ -519,16 +626,39 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
         None => builder,
     };
     ui.scope_builder(builder, |ui| match n.kind {
+        _ if !own_look => {
+            let response = drawn_control(ui, rect, (n, prompt), shapes, enabled);
+            if n.kind == UiKind::Panel {
+                shown.container = Some(response.id);
+            } else if enabled && response.clicked() {
+                shown.event = Some(UiEvent::Click(i));
+            }
+        }
         UiKind::Dialog => {}
         UiKind::Group => shown.container = Some(group(ui, rect, n, enabled)),
         UiKind::Panel => shown.container = Some(panel(ui, rect, n, enabled)),
         UiKind::StaticText => {
-            Text::new(n.text.clone()).show_at(ui, rect);
+            if let Some(g) = graphics.filter(|g| g.foreground(enabled).is_some() || g.font != UiFont::default()) {
+                let ink = g.foreground(enabled).map_or_else(|| ui.visuals().text_color(), |p| color_of(p, ui.visuals().text_color()));
+                let mut run = DocRun::new(n.text.as_str(), FontRef::proportional(), g.font.size, DataColor::new(ink));
+                if g.font.bold {
+                    run = run.bold();
+                }
+                if g.font.italic {
+                    run = run.italic();
+                }
+                Text::spans(&[run]).show_at(ui, rect);
+            } else {
+                Text::new(n.text.clone()).show_at(ui, rect);
+            }
         }
         UiKind::Button => {
             let mut button = Button::new(n.text.clone()).id_salt(salt).enabled(enabled);
             if place.default {
                 button = button.variant(Variant::PRIMARY).default_stop();
+            }
+            if let Some(UiPaint::Solid(rgba)) = face {
+                button = button.tint(Rgba(rgba.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)));
             }
             if clicked(&button.show_at(ui, rect)) {
                 shown.event = Some(UiEvent::Click(i));
@@ -600,7 +730,36 @@ fn control(ui: &mut Ui, drafts: &BTreeMap<u64, String>, place: &Place, (i, n, pr
             Progress::new(n.fraction()).label(screen_reader_name(n, prompt)).id_salt(salt).show_at(ui, rect);
         }
     });
+    paint_drawing(ui, rect, None, above, fill);
     shown
+}
+
+/// The place of a control `n` that its `onDraw` draws in its own look, with the `shapes` it drew.
+/// Screen readers read it as the control it is, by the strings the drawing shows, or else by its
+/// text, or else, for a button, check box or radio button, by [`screen_reader_name`]. A button,
+/// check box or radio button also takes clicks and the keyboard focus.
+fn drawn_control(ui: &mut Ui, rect: egui::Rect, (n, prompt): (&UiNode, &str), shapes: &[UiShape], enabled: bool) -> egui::Response {
+    let clickable = matches!(n.kind, UiKind::Button | UiKind::CheckBox | UiKind::RadioButton);
+    let sense = if enabled && clickable { egui::Sense::click() } else { egui::Sense::hover() };
+    let r = ui.interact(rect, ui.scope_id().with("drawn"), sense);
+    let name = if let Some(drawn) = drawn_strings(shapes) {
+        drawn
+    } else if n.text.is_empty() && clickable {
+        screen_reader_name(n, prompt)
+    } else {
+        n.text.clone()
+    };
+    r.widget_info(|| match n.kind {
+        UiKind::CheckBox => egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, n.checked, &name),
+        UiKind::RadioButton => egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, n.checked, &name),
+        UiKind::StaticText => egui::WidgetInfo::labeled(egui::Role::Label, enabled, &name),
+        UiKind::Panel => egui::WidgetInfo::labeled(egui::Role::Group, enabled, &name),
+        _ => egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name),
+    });
+    if r.has_focus() {
+        ui.painter().rect_stroke(rect, 2.0, ui.visuals().selection.stroke, egui::StrokeKind::Outside);
+    }
+    r
 }
 
 /// A panel: a group box titled by its text over the panel's place; screen readers read it as a

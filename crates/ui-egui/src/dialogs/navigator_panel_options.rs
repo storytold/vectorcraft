@@ -21,7 +21,7 @@ use crate::VectorcraftApp;
 use crate::panels::navigator::{VIEW_BOX_RED, resolve, view_box_colors};
 
 /// The key of the Navigator Panel Options dialog.
-const KEY: &str = "ui.navigatorPanelOptions";
+pub(super) const KEY: &str = "ui.navigatorPanelOptions";
 
 /// The options the dialog edits.
 #[derive(Clone, Debug, PartialEq)]

@@ -152,7 +152,7 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
 pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
     let row = Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
         let units: Vec<Entry<String>> =
-            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), u.label())).collect();
+            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
         let mut unit = fields.text("unit").map_or_else(|| Unit::Millimeters.label().to_string(), str::to_string);
         let mut scale = Some(fields.number("scale").unwrap_or(1.0));
         let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());

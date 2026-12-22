@@ -1273,28 +1273,78 @@ pub fn filter_targets(doc: &Document, selected: &[NodeId]) -> Vec<NodeId> {
 /// group are left out, inside a group that clips one too, and so is anything inside a symbol, a
 /// placed document or a live object).
 pub fn filter_targets_with(doc: &Document, selected: &[NodeId], kinds: &[InputKind]) -> Vec<NodeId> {
-    /// `source`: `list` is inside the clipping object of a clip group.
-    fn visit(list: &[Arc<Node>], sel: &HashSet<NodeId>, inside: bool, clips: bool, source: bool, kinds: &[InputKind], out: &mut Vec<NodeId>) {
-        for (i, n) in list.iter().enumerate() {
-            if !n.visible || n.locked {
-                continue;
+    let walk = FilterWalk { selected: selected.iter().copied().collect(), scoped: false, kinds };
+    let mut out = vec![];
+    walk.list(&doc.layers, false, false, false, &mut out);
+    out
+}
+
+/// [`filter_targets_with`] for a few complete roots, in paint order. Resolves their paths in one
+/// document pass, then filters only those roots. Template layers are left out as well.
+pub fn filter_targets_within(doc: &Document, roots: &[NodeId], kinds: &[InputKind]) -> Vec<NodeId> {
+    let walk = FilterWalk { selected: roots.iter().copied().collect(), scoped: true, kinds };
+    let mut paths: Vec<Vec<usize>> = doc.index_paths(walk.selected.iter().copied()).into_values().collect();
+    paths.sort_unstable();
+    let mut out = vec![];
+    'roots: for path in paths {
+        let Some((&last, above)) = path.split_last() else { continue };
+        let (mut list, mut clips, mut source) = (&doc.layers, false, false);
+        for &index in above {
+            let Some(node) = list.get(index) else { continue 'roots };
+            let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else { continue 'roots };
+            if walk.skips(node) || walk.selected.contains(&node.id) {
+                continue 'roots;
             }
-            let picked = inside || sel.contains(&n.id);
-            let clipping = source || (clips && i == 0);
-            match &n.kind {
-                NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } if picked && !clipping && !is_guide(n) => {
-                    out.push(n.id)
-                }
-                NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => visit(children, sel, picked, n.clips(), clipping, kinds, out),
-                _ if picked && !clipping && input_kind(n).is_some_and(|k| kinds.contains(&k)) => out.push(n.id),
-                _ => {}
-            }
+            source = source || (clips && index == 0);
+            clips = node.clips();
+            list = children;
+        }
+        if let Some(node) = list.get(last) {
+            walk.node(last, node, false, clips, source, &mut out);
         }
     }
-    let sel: HashSet<NodeId> = selected.iter().copied().collect();
-    let mut out = vec![];
-    visit(&doc.layers, &sel, false, false, false, kinds, &mut out);
     out
+}
+
+/// The selection walk and its scoped variant share clipping and object-kind rules.
+struct FilterWalk<'a> {
+    selected: HashSet<NodeId>,
+    scoped: bool,
+    kinds: &'a [InputKind],
+}
+
+impl FilterWalk<'_> {
+    fn skips(&self, node: &Node) -> bool {
+        !node.visible
+            || node.locked
+            || (self.scoped
+                && (node.is_template()
+                    || matches!(&node.kind, NodeKind::Compound { children, .. }
+                        if children.iter().any(|child| self.skips(child) || is_guide(child) || child.is_clipping_path()))))
+    }
+
+    /// `source`: the list is inside the clipping object of a clip group.
+    fn list(&self, list: &[Arc<Node>], inside: bool, clips: bool, source: bool, out: &mut Vec<NodeId>) {
+        for (index, node) in list.iter().enumerate() {
+            self.node(index, node, inside, clips, source, out);
+        }
+    }
+
+    fn node(&self, index: usize, node: &Node, inside: bool, clips: bool, source: bool, out: &mut Vec<NodeId>) {
+        if self.skips(node) {
+            return;
+        }
+        let picked = inside || self.selected.contains(&node.id);
+        let clipping = source || (clips && index == 0);
+        match &node.kind {
+            NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } if picked && !clipping && !is_guide(node) => {
+                out.push(node.id)
+            }
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => self.list(children, picked, node.clips(), clipping, out),
+            _ if picked && !clipping && input_kind(node).is_some_and(|kind| self.kinds.contains(&kind)) => out.push(node.id),
+            _ => {}
+        }
+    }
 }
 
 /// The tree edits of [`apply_output`], made in one pass over the document.

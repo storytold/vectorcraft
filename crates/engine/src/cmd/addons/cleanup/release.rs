@@ -291,10 +291,13 @@ impl<'a> Release<'a> {
                 self.node(d, Arc::clone(c), member, &mut kept)?;
             }
         }
-        if self.total() != before
-            && let Some(ch) = Arc::make_mut(&mut n).children_mut()
-        {
-            *ch = kept;
+        if self.total() != before {
+            let node = Arc::make_mut(&mut n);
+            self.remap_clip_paint(node);
+            if let Some(ch) = node.children_mut() {
+                *ch = kept;
+            }
+            node.drop_marks_of_other_kinds();
         }
         out.push(n);
         Ok(())
@@ -324,6 +327,26 @@ impl<'a> Release<'a> {
         match self.left.get(&id) {
             Some(ids) => into.extend(ids),
             None => into.push(id),
+        }
+    }
+
+    /// Transfer a separated paint group or path's exclusion to the objects it leaves.
+    fn remap_clip_paint(&self, node: &mut Node) {
+        let Some(bounds) = node.clip_paint_bounds() else { return };
+        let children: HashSet<_> = node.children().into_iter().flatten().map(|child| child.id).collect();
+        let replacement = |id| self.left.get(&id).filter(|_| children.contains(&id));
+        if !bounds.paint.iter().copied().any(|id| replacement(id).is_some()) {
+            return;
+        }
+        let mut sources = HashSet::new();
+        let mut replacements = HashSet::new();
+        let mut paint = Vec::new();
+        for id in bounds.paint.iter().copied().filter(|id| sources.insert(*id)) {
+            let parts = replacement(id).map_or(std::slice::from_ref(&id), Vec::as_slice);
+            paint.extend(parts.iter().copied().filter(|id| replacements.insert(*id)));
+        }
+        if let Some(bounds) = node.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+            bounds.paint = paint;
         }
     }
 }
@@ -455,6 +478,12 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
     if run.total() == 0 {
         let ids: Vec<u64> = sel.objects.iter().map(|i| i.0).collect();
         return Ok(json!({ "scope": name, "ids": ids, "groups": 0, "clipGroups": 0, "compoundPaths": 0 }));
+    }
+    let parents: HashSet<_> = items.iter().filter(|(id, _)| run.left.contains_key(id)).filter_map(|(id, _)| d.parent_of(*id)).collect();
+    for parent in parents {
+        if let Some(node) = d.node_mut(parent) {
+            run.remap_clip_paint(node);
+        }
     }
     d.insert_beside(items, true)?;
     let mut ids = vec![];

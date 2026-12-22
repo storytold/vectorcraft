@@ -1861,3 +1861,239 @@ fn held_arc_side_survives_release_until_the_path_ends() {
         }
     }
 }
+
+/// A line stored as (220, 250)–(280, 250) in a key that Align to Path turns a quarter turn, so the
+/// canvas shows it as (250, 220)–(250, 280). With `grouped`, the key also holds a square from
+/// (200, 200) to (300, 300), so what is drawn inside the square does not move the key's center.
+/// Returns the line, which is selected, and the blend.
+fn quarter_turned_line(s: &mut Session, grouped: bool) -> (NodeId, NodeId) {
+    let made = |s: &mut Session, command: &str, p: Value| NodeId(s.execute(command, &p).unwrap()["id"].as_u64().unwrap());
+    let first = made(s, "shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20}));
+    let square = grouped.then(|| made(s, "shape.rectangle", json!({"x": 200, "y": 200, "width": 100, "height": 100})));
+    let line = made(s, "path.create", json!({"d": "M220 250 L280 250"}));
+    let key = square.map_or(line, |square| made(s, "object.group", json!({"ids": [square.0, line.0]})));
+    let blend = made(s, "object.blend.make", json!({"ids": [first.0, key.0], "steps": 1, "orientation": "path"}));
+    s.execute("object.blend.spine.addAnchor", &json!({"id": blend.0, "x": 150, "y": 150})).unwrap();
+    bend(s, blend, 250.0, 50.0);
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    assert_near(&drawn_points(s, line), &[pt(250.0, 220.0), pt(250.0, 280.0)]);
+    (line, blend)
+}
+
+/// Moves the middle point of the spine of `blend` to (`x`, `y`).
+fn bend(s: &mut Session, blend: NodeId, x: f64, y: f64) {
+    s.execute("object.blend.spine.moveAnchor", &json!({"id": blend.0, "anchor": 1, "x": x, "y": y})).unwrap();
+}
+
+fn stored_path(s: &Session, id: NodeId) -> SubPath {
+    s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].clone()
+}
+
+/// The points of path `id` where the canvas shows them.
+fn drawn_points(s: &Session, id: NodeId) -> Vec<Point> {
+    let shown = vectorcraft_doc::hit::drawn_object(&s.doc().unwrap().doc, id).unwrap();
+    shown.path_data().unwrap().anchors().map(|(_, _, a)| a.p).collect()
+}
+
+#[track_caller]
+fn assert_near(at: &[Point], want: &[Point]) {
+    assert!(at.len() == want.len() && at.iter().zip(want).all(|(a, w)| a.distance(*w) < 1e-6), "{at:?}, not {want:?}");
+}
+
+/// `path.quickPen` with `drawn` ends its pieces where the canvas shows them on a turned blend key,
+/// and the points before them stay where they are drawn, in one undo step. Without it the pieces end
+/// in stored coordinates.
+#[test]
+fn path_quick_pen_draws_on_a_turned_key_where_the_canvas_shows_it() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, false);
+    let (before, undo) = (stored_path(&s, line), undo_steps(&s));
+    let pieces = json!([{"x": 250, "y": 300}, [250, 340]]);
+    s.execute("path.quickPen", &json!({"id": line.0, "pieces": pieces, "drawn": true})).unwrap();
+    assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 280.0), pt(250.0, 300.0), pt(250.0, 340.0)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(stored_path(&s, line), before, "one undo step");
+
+    for bad in [json!({"drawn": 1, "pieces": pieces}), json!({"drawn": true, "pieces": [{"x": 250}]}), json!({"drawn": true, "pieces": [[250]]})] {
+        let mut p = bad.clone();
+        p["id"] = json!(line.0);
+        assert!(s.execute("path.quickPen", &p).is_err(), "{bad}");
+        assert_eq!((stored_path(&s, line), undo_steps(&s)), (before.clone(), undo), "{bad}");
+    }
+
+    s.execute("path.quickPen", &json!({"id": line.0, "pieces": [{"x": 340, "y": 250}]})).unwrap();
+    let stored: Vec<Point> = stored_path(&s, line).anchors.iter().map(|a| a.p).collect();
+    assert_eq!(stored, [pt(220.0, 250.0), pt(280.0, 250.0), pt(340.0, 250.0)]);
+}
+
+/// Far from the origin, where turning a point and turning it back rounds it by more than the
+/// distance that joins points, a drawn piece on the last point still adds nothing and one on the
+/// first point closes the path without a short segment. Only some places round that far, so the
+/// test tries many.
+#[test]
+fn drawn_pieces_join_the_points_of_a_turned_key_far_from_the_origin() {
+    let mut s = session();
+    let (line, blend) = quarter_turned_line(&mut s, false);
+    bend(&mut s, blend, 80.0, 90.0);
+    let (mut short, mut added) = (0, 0);
+    let mut step = (-3_990_000.3, 3_990_000.7);
+    for _ in 0..300 {
+        s.execute("select.set", &json!({"ids": [blend.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": step.0, "dy": step.1})).unwrap();
+        step = (317.3, -211.9);
+        let (before, at) = (stored_path(&s, line), drawn_points(&s, line));
+        s.execute("path.quickPen", &json!({"id": line.0, "pieces": [[at[1].x, at[1].y]], "drawn": true})).unwrap();
+        if stored_path(&s, line) != before {
+            added += 1;
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let pieces = json!([[at[1].x + 40.0, at[1].y], [at[0].x, at[0].y]]);
+        s.execute("path.quickPen", &json!({"id": line.0, "pieces": pieces, "closed": true, "drawn": true})).unwrap();
+        let closed = stored_path(&s, line);
+        assert!(closed.closed);
+        short += usize::from(closed.anchors.len() != 3);
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!((added, short), (0, 0), "points added at the last point, and short segments at the first");
+}
+
+/// `path.quickPenLength` with `drawn` makes the line of a turned blend key longer and leaves its
+/// other point where it is drawn.
+#[test]
+fn path_quick_pen_length_keeps_the_place_of_a_turned_key() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, false);
+    let undo = undo_steps(&s);
+    assert!(s.execute("path.quickPenLength", &json!({"id": line.0, "length": 90, "drawn": "yes"})).is_err());
+    s.execute("path.quickPenLength", &json!({"id": line.0, "length": 90, "drawn": true})).unwrap();
+    assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 310.0)]);
+    s.execute("path.quickPenLength", &json!({"id": line.0, "end": "start", "length": 100, "drawn": true})).unwrap();
+    assert_near(&drawn_points(&s, line), &[pt(250.0, 210.0), pt(250.0, 310.0)]);
+    assert_eq!(undo_steps(&s), undo + 2);
+}
+
+/// The Quick Pen goes on drawing a turned blend key from the end the canvas shows: the hovered and
+/// the dragged arc leave from there, each piece ends under the pointer, C flips the last arc in
+/// place, and a click on the first point shown closes the path.
+#[test]
+fn drawing_goes_on_from_the_shown_end_of_a_turned_key() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, true);
+    quick_pen(&mut s);
+    click(&mut s, 250.0, 280.0);
+    let (end, way) = s.tool_drawing_end(view()).expect("the path goes on");
+    assert_near(&[end, way.unwrap().to_point()], &[pt(250.0, 280.0), pt(0.0, 1.0)]);
+    let undo = undo_steps(&s);
+    click(&mut s, 270.0, 280.0);
+    let mut want = vec![pt(250.0, 220.0), pt(250.0, 280.0), pt(270.0, 280.0)];
+    assert_near(&drawn_points(&s, line), &want);
+    assert_eq!(undo_steps(&s), undo + 1);
+
+    // A half circle upward, around (270, 250).
+    s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Move, 270.0, 220.0), view()).unwrap();
+    assert_eq!(crosses_at(&s.overlays(view()), pt(270.0, 250.0)), 2, "hovering");
+    s.pointer(&PointerEvent::new(PointerKind::Down, 265.0, 230.0), view()).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 270.0, 220.0), view()).unwrap();
+    assert_eq!(crosses_at(&s.overlays(view()), pt(270.0, 250.0)), 2, "dragging");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 270.0, 220.0), view()).unwrap();
+    want.extend([pt(240.0, 250.0), pt(270.0, 220.0)]);
+    assert_near(&drawn_points(&s, line), &want);
+    key(&mut s, ToolKey::Letter('c'));
+    want[3] = pt(300.0, 250.0);
+    assert_near(&drawn_points(&s, line), &want);
+
+    s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "line"})).unwrap();
+    click(&mut s, 250.0, 220.0);
+    assert!(stored_path(&s, line).closed, "a click on the first point");
+    assert_near(&drawn_points(&s, line), &want);
+}
+
+/// The length handles of a turned blend key stand beyond the ends the canvas shows, and a drag moves
+/// the end with the pointer, with the key selected and while its path is being drawn.
+#[test]
+fn length_handles_of_a_turned_key_follow_the_pointer() {
+    for drawing in [false, true] {
+        let mut s = session();
+        let (line, _) = quarter_turned_line(&mut s, false);
+        quick_pen(&mut s);
+        if drawing {
+            click(&mut s, 250.0, 280.0);
+        }
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 300.0), view()).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 250.0, 330.0), view()).unwrap();
+        let held = s.overlays(view()).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(pt(250.0, 330.0)) < 1e-6));
+        assert!(held, "the handle follows, drawing {drawing}");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 250.0, 330.0), view()).unwrap();
+        assert_near(&drawn_points(&s, line), &[pt(250.0, 220.0), pt(250.0, 310.0)]);
+        assert_eq!(undo_steps(&s), undo + 1, "drawing {drawing}");
+    }
+}
+
+/// An arc that moves the center of its key bends the blend's spine, which turns the key. C then
+/// flips the arc between the points the canvas shows, so its chord keeps its length.
+#[test]
+fn c_flips_an_arc_that_turned_its_key_between_the_shown_points() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, false);
+    quick_pen(&mut s);
+    s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+    click(&mut s, 250.0, 280.0);
+    click(&mut s, 290.0, 280.0);
+    let turned = drawn_points(&s, line);
+    assert!(turned.last().unwrap().distance(pt(290.0, 280.0)) > 1.0, "the key turned: {turned:?}");
+    let before = stored_path(&s, line);
+    key(&mut s, ToolKey::Letter('c'));
+    let flipped = stored_path(&s, line);
+    assert_ne!(flipped, before);
+    let chord = |sp: &SubPath| sp.anchors[1].p.distance(sp.anchors[3].p);
+    assert!((chord(&before) - 40.0).abs() < 1e-6 && (chord(&flipped) - 40.0).abs() < 1e-6, "{} and {}", chord(&before), chord(&flipped));
+}
+
+/// An arc that brings the center of its key level with the middle point of the spine takes the
+/// turn away. C then flips the arc between the points the canvas shows.
+#[test]
+fn c_flips_an_arc_that_took_the_turn_of_its_key_away() {
+    let mut s = session();
+    let (line, _) = quarter_turned_line(&mut s, false);
+    quick_pen(&mut s);
+    s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+    click(&mut s, 250.0, 280.0);
+    // A half circle upward of radius 460, whose key then has its center at (710, 50).
+    click(&mut s, 1170.0, 280.0);
+    let shown = drawn_points(&s, line);
+    assert_near(&shown, &[pt(880.0, 510.0), pt(940.0, 510.0), pt(480.0, 50.0), pt(940.0, -410.0)]);
+    let stored: Vec<Point> = stored_path(&s, line).anchors.iter().map(|a| a.p).collect();
+    assert_near(&stored, &shown);
+    key(&mut s, ToolKey::Letter('c'));
+    assert_near(&drawn_points(&s, line), &[pt(880.0, 510.0), pt(940.0, 510.0), pt(1400.0, 50.0), pt(940.0, -410.0)]);
+}
+
+/// When another command bends the spine of the blend, the path being drawn, which the canvas then
+/// shows elsewhere, ends, and a press on one of its points no longer moves the point.
+#[test]
+fn a_bent_spine_ends_the_drawing_of_a_key() {
+    let mut s = session();
+    let (line, blend) = quarter_turned_line(&mut s, true);
+    quick_pen(&mut s);
+    click(&mut s, 250.0, 280.0);
+    let before = stored_path(&s, line);
+    assert!(s.tool_drawing_end(view()).is_some());
+    bend(&mut s, blend, 50.0, 250.0);
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    assert_eq!(stored_path(&s, line), before, "only its place changed");
+    assert_eq!(s.tool_drawing_end(view()), None);
+    key(&mut s, ToolKey::Escape);
+
+    bend(&mut s, blend, 250.0, 50.0);
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 250.0, 280.0), view()).unwrap();
+    bend(&mut s, blend, 50.0, 250.0);
+    s.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    let undo = undo_steps(&s);
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 260.0, 290.0), view()).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 260.0, 290.0), view()).unwrap();
+    assert_eq!((stored_path(&s, line), undo_steps(&s)), (before, undo), "the pressed point stays");
+}

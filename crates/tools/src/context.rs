@@ -30,6 +30,9 @@ pub struct PaintDefaults {
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
+    /// The patterns taken out of these paints while the document in front lacks them
+    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
@@ -45,6 +48,7 @@ impl Default for PaintDefaults {
             style: None,
             style_doc: None,
             inherited: false,
+            patterns: Default::default(),
         }
     }
 }
@@ -236,15 +240,20 @@ pub struct ToolContext<'a> {
     pub paint: &'a PaintDefaults,
     pub outline: bool,
     pub smart_guides: bool,
+    /// A marked width and height used by selection resize snapping.
+    pub snap_size_reference: Option<[f64; 2]>,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
+    /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,
+    /// Allow guides and artwork to snap before falling back to the grid.
+    pub prefer_snap_targets_over_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -274,6 +283,10 @@ pub struct ToolContext<'a> {
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
     pub shape_widgets: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats shows a handle at the center of a
+    /// selected radial repeat's circle when the radius is above 0. Dragging it moves the center
+    /// while keeping the instance count and radius the same ([`crate::repeat_radial`]).
+    pub radial_repeat_center: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
     /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For
@@ -303,6 +316,9 @@ pub struct ToolContext<'a> {
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
+    /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
+    /// instance scales the strokes in its art too.
+    pub scale_symbol_art_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
@@ -335,6 +351,16 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Cut Width Profiles with Scissors (Shift+Alt) (off by default):
+    /// on, Shift+Alt with the Scissors tool splits/rotates variable-width profiles.
+    pub scissors_cut_width_profile: bool,
+    /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
+    /// modifying an unselected path's variable-width stroke with the Width tool selects it.
+    pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -346,6 +372,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection hits blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
     /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
     /// starting a marquee.
@@ -373,6 +401,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Highlight anchors on mouse over: Direct Selection marks the
     /// anchor under the pointer.
     pub highlight_anchors: bool,
+    /// Selection & Anchor Display → Highlight Nearest Scissors Cut Point: while hovering with
+    /// the Scissors tool, the nearest point a click could cut is highlighted even while the
+    /// pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     /// Selection & Anchor Display → Snap to Point (screen pixels): how near an anchor or a ruler
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
@@ -404,12 +436,16 @@ pub struct ToolContext<'a> {
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
     /// Smart Guides → Spacing Guides: a moved selection snaps to spacing equal to the gap between
     /// two other objects in its row or column, or evenly between its two neighbours, and the
     /// equal gaps show.
     pub spacing_guides: bool,
+    /// Whether the drawing gesture can snap to equal spacing.
+    pub drawing_spacing_guides: bool,
     /// Smart Guides → Invoke Distance Guides: with the Selection tool, Alt/Option held over another
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).
@@ -418,6 +454,11 @@ pub struct ToolContext<'a> {
     /// bounding box, the Rotate tool, Free Transform) shows 5° angle ticks around its pivot and
     /// snaps its turn to one within Snapping Tolerance ([`guides::ticks::rotation_ticks`]).
     pub rotation_angle_ticks: bool,
+    /// Smart Guides → Level Guides While Rotating: with Smart Guides on, a rotation drag of art (the
+    /// bounding box, the Rotate tool, Free Transform) snaps its turn to one that lines two of the
+    /// selection's anchors up horizontally or vertically, within Snapping Tolerance, and shows a
+    /// line through them ([`guides::level::LevelSnap`]).
+    pub rotation_level_guides: bool,
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
@@ -532,6 +573,10 @@ impl ToolContext<'_> {
                 PixelOp::Scaling => self.pixel_snap.scaling,
             }
     }
+    /// Whether the grid excludes nearby artwork and Smart Guide targets.
+    pub(crate) fn grid_overrides_snap_targets(&self) -> bool {
+        self.snap_to_grid && !self.prefer_snap_targets_over_grid
+    }
     /// What Snap to Grid snaps to: the grid's subdivisions (or its lines without any).
     pub fn grid_step(&self) -> f64 {
         self.doc.grid.spacing / self.doc.grid.subdivisions.max(1) as f64
@@ -583,6 +628,7 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -601,13 +647,26 @@ impl ToolContext<'_> {
     /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
     /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
     /// ([`HitOptions::unfilled_interiors`]).
-    /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
-    /// acts on what is drawn and takes [`Self::hit_options`].
+    /// Only for what a press or a hover selects: loaded text acts on what is drawn and takes
+    /// [`Self::hit_options`], and a double-click or a guide's release takes
+    /// [`Self::double_click_hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions {
+            clip_outlines: true,
+            unfilled_interiors: self.unfilled_interiors,
+            painted_live_art_only: self.painted_live_art_only,
+            ..self.hit_options()
+        }
+    }
+
+    /// [`Self::hit_options`] for a double-click with a selection tool: it acts on what is drawn, not
+    /// on a clipping path's outline, and passes through the gaps of a blend or an envelope where a
+    /// press does ([`Self::painted_live_art_only`]).
+    pub fn double_click_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
+        vectorcraft_doc::hit::HitOptions { painted_live_art_only: self.painted_live_art_only, ..self.hit_options() }
     }
 }
 

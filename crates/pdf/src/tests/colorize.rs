@@ -667,6 +667,67 @@ fn a_black_and_white_colorized_image_asks_viewers_not_to_smooth_it() {
     }
 }
 
+/// A preserved overprinting stencil becomes opaque during Flatten Transparency. It writes the
+/// same binary ink coverage as the original mask and asks PDF viewers not to smooth it, including
+/// PDF print jobs. An ordinary opaque Separation image retains its interpolation policy.
+#[test]
+fn a_flattened_overprinting_stencil_writes_hard_binary_ink_samples() {
+    let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let mut d = doc(ColorMode::Cmyk, Some(ink));
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+    let written =
+        |d: &Document| [pdf(d), crate::print::print(d, &PrintOptions { created: Some(1_700_000_000), ..Default::default() }).unwrap().bytes];
+    let originals = written(&d);
+    {
+        let mut e = d.node_mut(id).unwrap().extras_mut();
+        (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
+    }
+    for (original, flattened) in originals.into_iter().zip(written(&d)) {
+        assert_eq!(interpolated(&original), [false, false], "the source mask has hard coverage");
+        assert_eq!(image_samples(&flattened), [("DeviceN".into(), vec![255, 0])], "the opaque image keeps the source ink coverage");
+        assert_eq!(interpolated(&flattened), [false], "the opaque image's binary samples stay hard");
+    }
+
+    // One resource may be used by a preserved stencil and an ordinary opaque image. Either
+    // order must retain both interpolation choices in the image cache.
+    for marker_first in [false, true] {
+        let mut pair = d.clone();
+        pair.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = marker_first;
+        let mut second = pair.node(id).unwrap().clone();
+        second.id = pair.alloc_id();
+        second.extras_mut().colorize_clear_on_screen = !marker_first;
+        let NodeKind::Image(im) = &mut second.kind else { panic!("the image") };
+        im.xf = Affine::translate((1.0, 0.0)) * im.xf;
+        pair.insert(Some(pair.layers[0].id), 1, second).unwrap();
+        let mut flags = interpolated(&pdf(&pair));
+        flags.sort_unstable();
+        assert_eq!(flags, [false, true], "marker first {marker_first}: the two image policies are distinct");
+    }
+}
+
+/// The marker does not make grayscale or an alpha-bearing replacement image a binary stencil.
+#[test]
+fn a_flattened_stencil_with_nonbinary_or_translucent_samples_writes_interpolation() {
+    let ink = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    let mut alpha = vec![];
+    image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, 96])
+        .unwrap()
+        .write_to(&mut std::io::Cursor::new(&mut alpha), image::ImageFormat::Png)
+        .unwrap();
+    for bytes in [gray_png(2, 1, vec![0, 128]), alpha] {
+        let mut d = doc(ColorMode::Cmyk, Some(ink.clone()));
+        d.images.insert("pic".into(), ImageBlob::png(bytes));
+        let id = d.layers[0].children().unwrap()[0].id;
+        {
+            let mut e = d.node_mut(id).unwrap().extras_mut();
+            (e.colorize_opaque, e.colorize_overprint, e.colorize_clear_on_screen) = (true, true, true);
+        }
+        let flags = interpolated(&pdf(&d));
+        assert!(!flags.is_empty() && flags.iter().all(|smooth| *smooth), "fractional coverage is still smoothed: {flags:?}");
+    }
+}
+
 /// A pixelated colorized image (an envelope's with Anti-Alias off) is written without
 /// /Interpolate, as an uncolorized one is. (Its pixels are gray: a black-and-white one never is.)
 #[test]

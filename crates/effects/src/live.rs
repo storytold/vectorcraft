@@ -119,6 +119,12 @@ pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
     with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
 }
 
+/// [`expand_live_deep`], with the groups that hold the copies of distorted Repeaters marked
+/// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
+pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node) -> Node {
+    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, ..h }))
+}
+
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
 pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))

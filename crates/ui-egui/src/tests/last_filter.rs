@@ -175,6 +175,47 @@ fn last_filter_opens_its_dialog_with_the_last_parameters() {
     assert_eq!(width(h.state(), &again), 30.0);
 }
 
+#[test]
+fn scoped_filter_dialogs_use_the_opening_document_and_current_selection() {
+    let mut h = window(app());
+    let id = "test.ui.last.scope";
+    let manifest = json!({
+        "id": id, "name": "Scoped Filter", "kind": "filter", "api": 7,
+        "permissions": ["doc.read", "doc.write"], "inputScope": "document",
+        "params": serde_json::from_str::<Value>(N).unwrap(),
+    });
+    let wasm = wat::parse_str(tpl::returning(&manifest.to_string(), r#"{"objects":[]}"#)).unwrap();
+    h.state_mut()
+        .run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}))
+        .unwrap();
+    h.state_mut().run("plugin.run", json!({"id": id, "ids": []})).unwrap();
+    let mut rect = |x| {
+        h.state_mut().run("shape.rectangle", json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+        h.state().session.active().unwrap().selection.objects[0]
+    };
+    let (first, second) = (rect(0), rect(40));
+    h.state_mut().run("select.set", json!({"ids": [first.0]})).unwrap();
+    open(&mut h, LAST, json!({}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("select.set", json!({"ids": [second.0]})).unwrap();
+    answer(&mut h, true);
+    let doc = &h.state().session.active().unwrap().doc;
+    assert!(doc.node(first).is_some());
+    assert!(doc.node(second).is_none());
+
+    h.state_mut().run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = h.state_mut().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let other = vectorcraft_doc::NodeId(other["id"].as_u64().unwrap());
+    h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+    open(&mut h, "plugin.dialog", json!({"id": id}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+    step(&mut h);
+    assert!(top(h.state()).is_none());
+    assert!(h.state().session.active().unwrap().doc.node(other).is_some());
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// Each filter's own dialog opens with the parameters that filter last ran with, never another
 /// filter's; one that hasn't run opens with its defaults.
 #[test]

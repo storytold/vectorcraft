@@ -12,7 +12,7 @@
 //! leaves them as they were.
 //!
 //! Fields: `fonts` (the composite fonts as `type.compositeFonts.set` takes them), `selected` (the
-//! index of the one picked) and `name` (its name as typed); `custom` (whether the custom character
+//! index of the one picked), `name` (its name as typed) and `units` (`percent` or `q`, the display mode); `custom` (whether the custom character
 //! sets show), `set` (the index of the set picked), `setName` (its name as typed), `entryMode`
 //! (`direct` or `unicode`), `entry` (the characters or code typed) and `char` (the index of the
 //! character picked in the set); `sample` (whether the sample shows), `zoom` (its magnification in
@@ -27,9 +27,10 @@
 use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use craft::behavior::{ColumnKey, ColumnWidth, Selection, SelectionChange, keyed};
+use craft::font_manager::picker::{FontFilters, FontPickerSettings, FontPickerStore};
 use craft::host::{PickRequest, Picked};
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, ToggleButton};
@@ -37,7 +38,8 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
-use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
+use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ListRow, ThumbSize};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -46,7 +48,7 @@ use craft::ui::patterns::presets::{
     PresetFiles, PresetPicker, PresetRow, PresetSource, PresetState, PresetWords,
 };
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
@@ -62,7 +64,7 @@ use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
 use crate::file_asks::{Owner, ask_while, open_params, save};
-use crate::font_menu::{PickerHold, family_picker, family_sets};
+use crate::font_menu::{PickerHold, family_picker_with_store, family_sets};
 
 mod sample;
 
@@ -109,6 +111,52 @@ impl EntryMode {
     }
 }
 
+/// The dialog's display unit; the composite part stores percentages in either mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum CompositeUnits {
+    #[default]
+    Percent,
+    Q,
+}
+
+impl CompositeUnits {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Q => "q",
+        }
+    }
+
+    fn kind(self) -> UnitKind {
+        match self {
+            Self::Percent => UnitKind::Percent,
+            Self::Q => UnitKind::Q,
+        }
+    }
+
+    fn decimals(self) -> usize {
+        match self {
+            Self::Percent => 2,
+            Self::Q => 3,
+        }
+    }
+
+    /// The Q display uses a fixed reference of 13 Q per 100 percent for all four attributes.
+    fn display(self, percent: f64) -> f64 {
+        match self {
+            Self::Percent => percent,
+            Self::Q => percent / 100.0 * 13.0,
+        }
+    }
+
+    fn percent(self, value: f64) -> f64 {
+        match self {
+            Self::Percent => value,
+            Self::Q => value / 13.0 * 100.0,
+        }
+    }
+}
+
 /// What a button of the custom character sets asks for.
 enum SetAction {
     /// A new set named so, based on the set picked.
@@ -133,14 +181,119 @@ enum PartEdit {
     ScaleAtCenter(bool),
 }
 
-/// The Composite Fonts dialog on the dialog host. OK files the fonts for [`pump`], which runs
-/// [`COMMAND`] and answers whether the dialog may close.
+/// The preferences last read from the app, and what the dialog's pickers have changed since.
+struct PickerDraft {
+    hold: PickerHold,
+    before_settings: FontPickerSettings,
+    before_filters: FontFilters,
+    /// The families picked for parts since the dialog opened, newest last. The cells list them as recent, and an
+    /// accepted OK records those its fonts use in the app's recent fonts.
+    picks: Vec<String>,
+}
+
+impl PickerDraft {
+    fn new(mut hold: PickerHold, picks: Vec<String>) -> Self {
+        for family in &picks {
+            hold.settings.note_recent(family);
+        }
+        Self { before_settings: hold.settings.clone(), before_filters: hold.filters.clone(), hold, picks }
+    }
+}
+
+/// Every returned cell shares these preferences; the close hook keeps them alive through Cancel.
+#[derive(Clone)]
+struct PickerStore(Arc<Mutex<PickerDraft>>);
+
+impl PickerStore {
+    fn new(hold: PickerHold) -> Self {
+        Self(Arc::new(Mutex::new(PickerDraft::new(hold, Vec::new()))))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut PickerDraft) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn sets(&self) -> (Option<Arc<[String]>>, Arc<[String]>) {
+        self.with(|d| (d.hold.document.clone(), Arc::clone(&d.hold.recently_added)))
+    }
+
+    /// Store only the changes made here, then refresh the family sets and preferences for the next pass.
+    fn flush(&self, app: &mut VectorcraftApp) {
+        let (before, settings, before_filters, filters) =
+            self.with(|d| (d.before_settings.clone(), d.hold.settings.clone(), d.before_filters.clone(), d.hold.filters.clone()));
+        crate::font_menu::store_picker_settings(app, &before, settings);
+        let target = &mut app.ui.font_filters;
+        changed(&mut target.class, before_filters.class, filters.class);
+        changed(&mut target.favorites, before_filters.favorites, filters.favorites);
+        changed(&mut target.variable, before_filters.variable, filters.variable);
+        changed(&mut target.similar, before_filters.similar, filters.similar);
+        changed(&mut target.script, before_filters.script, filters.script);
+        changed(&mut target.indic_preset, before_filters.indic_preset, filters.indic_preset);
+        changed(&mut target.sets, before_filters.sets, filters.sets);
+        changed(&mut target.properties.weight, before_filters.properties.weight, filters.properties.weight);
+        changed(&mut target.properties.width, before_filters.properties.width, filters.properties.width);
+        changed(&mut target.properties.height, before_filters.properties.height, filters.properties.height);
+        changed(&mut target.properties.contrast, before_filters.properties.contrast, filters.properties.contrast);
+        changed(&mut target.properties.case, before_filters.properties.case, filters.properties.case);
+        changed(&mut target.properties.figures, before_filters.properties.figures, filters.properties.figures);
+        let hold = crate::font_menu::hold(app);
+        self.with(|d| *d = PickerDraft::new(hold, std::mem::take(&mut d.picks)));
+    }
+
+    /// Remember `family`, picked for a part, as the newest of this dialog's picks.
+    fn note_pick(&self, family: &str) {
+        self.with(|d| {
+            d.picks.retain(|picked| picked != family);
+            d.picks.push(family.to_owned());
+        });
+    }
+
+    /// Record the picks that a part of the accepted `fonts` uses in the app's recent fonts.
+    fn record_recents(&self, app: &mut VectorcraftApp, fonts: &[CompositeFont]) {
+        let used = |family: &str| {
+            fonts.iter().any(|f| CharClass::ALL.iter().map(|c| f.parts.get(*c)).chain(f.custom.iter().map(|s| &s.part)).any(|p| p.font == family))
+        };
+        for family in self.with(|d| d.picks.clone()).iter().filter(|family| used(family)) {
+            app.note_recent_font(family);
+        }
+    }
+}
+
+/// Apply this control's edit without replacing another control's newer value.
+fn changed<T: PartialEq>(target: &mut T, before: T, after: T) {
+    if before != after {
+        *target = after;
+    }
+}
+
+impl FontPickerStore for PickerStore {
+    fn settings(&self) -> FontPickerSettings {
+        self.with(|d| d.hold.settings.clone())
+    }
+
+    fn filters(&self) -> FontFilters {
+        self.with(|d| d.hold.filters.clone())
+    }
+
+    fn set_settings(&self, settings: FontPickerSettings) {
+        self.with(|d| d.hold.settings = settings);
+    }
+
+    fn set_filters(&self, filters: FontFilters) {
+        self.with(|d| d.hold.filters = filters);
+    }
+}
+
+/// The Composite Fonts dialog on the dialog host. Its held OK runs [`COMMAND`]; [`pump`] stores picker
+/// preferences and serves its file requests.
 pub struct CompositeFontsDialog {
     /// The document whose fonts the draft edits.
     document: (u64, u64),
     fonts: Vec<CompositeFont>,
     /// The index of the font picked.
     selected: usize,
+    /// Display units for the numeric part attributes in this dialog.
+    units: CompositeUnits,
     /// The index of the custom set picked, in the font picked.
     set: usize,
     /// Whether the custom character sets show.
@@ -155,8 +308,8 @@ pub struct CompositeFontsDialog {
     /// The view settings of the Composite Font row's picker and of the Character Set row's.
     pickers: (PresetState<String>, PresetState<String>),
     /// What the family pickers of the Font column read.
-    hold: PickerHold,
-    /// OK, from the click to the answer of [`pump`].
+    hold: PickerStore,
+    /// OK, from the click to the app's held-dialog verdict.
     held: HeldAnswer<Vec<CompositeFont>>,
     /// The file dialog a Load…, Replace… or Save… asked for, which [`pump`] takes.
     file: Option<PresetFileRequest>,
@@ -171,10 +324,36 @@ pub struct CompositeFontsDialog {
 /// Open Composite Fonts on the active document's composite fonts, the first one picked, with the
 /// custom character sets and the sample hidden and nothing typed.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
+    // The host can reopen the key after Cancel but before its close hook is pumped.
+    // Keep one preference store in this window so that replacement cannot discard its edits.
+    let context = app.ui_ctx.clone().ok_or("no window to show the dialog in")?;
+    let preference_key = egui::Id::unique((KIND, "pickerPreferences"));
+    if let Some(store) = context.data(|data| data.get_temp::<PickerStore>(preference_key)) {
+        store.flush(app);
+    }
     let document = app.session.active().ok_or("no document open")?;
-    let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
+    app.dialogs().ok_or("no window to show the dialog in")?;
     let dialog = CompositeFontsDialog::new((document.uid, document.reverts), document.doc.composite_fonts.to_vec(), crate::font_menu::hold(app));
-    dialogs.with(|host| host.open(dialog));
+    let (store, cancelled) = (dialog.hold.clone(), dialog.hold.clone());
+    context.data_mut(|data| data.insert_temp(preference_key, dialog.hold.clone()));
+    super::host::open_held_with(
+        app,
+        dialog,
+        move |app, (document, fonts)| {
+            store.flush(app);
+            match app.session.active().filter(|active| active.uid == document.0) {
+                Some(active) if active.reverts == document.1 => {
+                    app.run(COMMAND, json!({ "fonts": fonts }))?;
+                    store.record_recents(app, fonts);
+                    Ok(())
+                }
+                Some(_) => Err(tl!("The document was reverted. Reopen this dialog to continue.").to_owned()),
+                None => Err(tl!("Composite Fonts can only change the document where it was opened.").to_owned()),
+            }
+        },
+        super::host::HeldOptions { cancel: Some(Box::new(move |app| cancelled.flush(app))), ..Default::default() },
+    )
+    .ok_or("no window to show the dialog in")?;
     Ok(Value::Null)
 }
 
@@ -252,6 +431,7 @@ impl CompositeFontsDialog {
             document,
             fonts,
             selected: 0,
+            units: CompositeUnits::default(),
             set: 0,
             custom: false,
             entry: String::new(),
@@ -259,7 +439,7 @@ impl CompositeFontsDialog {
             picked_char: None,
             sample,
             pickers: (PresetState::new(), PresetState::new()),
-            hold,
+            hold: PickerStore::new(hold),
             held: HeldAnswer::new(),
             file: None,
             file_owner: Arc::new(()),
@@ -475,6 +655,7 @@ impl CompositeFontsDialog {
                     return;
                 }
                 part.style = style.unwrap_or_else(|| db.styles(&family).first().cloned().unwrap_or_else(|| "Regular".into()));
+                self.hold.note_pick(&family);
                 part.font = family;
             }
             PartEdit::Style(style) => part.style = style,
@@ -486,7 +667,7 @@ impl CompositeFontsDialog {
         }
     }
 
-    /// Files OK's answer for [`pump`], unless one waits.
+    /// Files OK's answer for the shared held-dialog path, unless one waits.
     fn file_ok(&mut self) {
         if !self.held.is_waiting() {
             self.held.file(self.fonts.clone());
@@ -500,6 +681,10 @@ impl CompositeFontsDialog {
         if self.font().is_none() {
             return;
         }
+        let units = [Entry::new(CompositeUnits::Percent, "%"), Entry::new(CompositeUnits::Q, "Q")];
+        Field::new(tl!("Units")).show(ui, |ui, _| {
+            Select::new(tl!("Units"), Bind::bound(&mut self.units), &units).show(ui);
+        });
         self.parts_table(ui);
         let shown = sample::shown(&self.sample);
         Row::new().show(ui, |ui, _| {
@@ -510,8 +695,8 @@ impl CompositeFontsDialog {
                 self.sample.insert("sample".into(), json!(on));
             }
         });
-        if shown && let Some(f) = self.fonts.get(self.selected).cloned() {
-            sample::show(ui, &mut self.sample, &f);
+        if shown && let Some(f) = self.fonts.get(self.selected) {
+            sample::show(ui, &mut self.sample, f);
         }
         if self.custom {
             self.custom_sets(ui);
@@ -573,13 +758,15 @@ impl CompositeFontsDialog {
         ];
         let keys: Vec<usize> = (0..rows.len()).collect();
         let edits: RefCell<Vec<(usize, PartEdit)>> = RefCell::new(Vec::new());
-        let (settings, filters) = (self.hold.settings.clone(), self.hold.filters.clone());
+        let store = self.hold.clone();
+        let (document, recently_added) = store.sets();
         let size = Percent { column: SIZE, label: tl!("Size"), range: &COMPOSITE_SIZE, edit: PartEdit::Size };
         let baseline = Percent { column: BASELINE, label: tl!("Baseline"), range: &COMPOSITE_BASELINE, edit: PartEdit::Baseline };
         let h_scale = Percent { column: H_SCALE, label: tl!("Horizontal Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::HScale };
         let v_scale = Percent { column: V_SCALE, label: tl!("Vertical Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::VScale };
+        let units = self.units;
         {
-            let sets = family_sets(self.hold.document.as_deref(), &self.hold.recently_added);
+            let sets = family_sets(document.as_deref(), &recently_added);
             let edits = &edits;
             Table::<usize>::new(tl!("Composite Font"), columns)
                 .select(SelectMode::None)
@@ -590,11 +777,7 @@ impl CompositeFontsDialog {
                     let at = *key;
                     let Some(row) = rows.get(at) else { return ListRow::new(Label::Empty) };
                     let p = &row.part;
-                    // PLAN: the picker's settings and filters are given by value: `Bind::bound` can't be built in this
-                    // closure (the row it returns outlives the call), so a favourite or filter changed from a cell does
-                    // not reach `hold` and `hold.store` has nothing to write back.
-                    let picker =
-                        family_picker(tl!("Font"), Bind::given(p.font.clone()), Bind::given(settings.clone()), Bind::given(filters.clone()), &sets);
+                    let picker = family_picker_with_store(tl!("Font"), Bind::given(p.font.clone()), &store, &sets);
                     let style = Select::new(tl!("Style"), Bind::given(p.style.clone()), &row.styles);
                     let mut list = ListRow::new(row.label.clone())
                         .cells(icx.cells())
@@ -608,11 +791,11 @@ impl CompositeFontsDialog {
                                 edits.borrow_mut().push((at, PartEdit::Style(style)));
                             }
                         });
-                    list = percent(list, &size, p.size, at, edits);
-                    list = percent(list, &baseline, p.baseline, at, edits);
+                    list = part_value(list, &size, p.size, units, at, edits);
+                    list = part_value(list, &baseline, p.baseline, units, at, edits);
                     if row.scales {
-                        list = percent(list, &h_scale, p.h_scale, at, edits);
-                        list = percent(list, &v_scale, p.v_scale, at, edits);
+                        list = part_value(list, &h_scale, p.h_scale, units, at, edits);
+                        list = part_value(list, &v_scale, p.v_scale, units, at, edits);
                     }
                     if row.center {
                         let center = Checkbox::new(Bind::given(p.scale_at_center)).label(tl!("Scale at Center"));
@@ -715,14 +898,45 @@ struct Percent {
 }
 
 /// `list` with a field of the column `spec` names showing `value`, the value of row `at`, which reports what is typed into `edits`.
-fn percent<'r>(list: ListRow<'r>, spec: &Percent, value: f64, at: usize, edits: &'r RefCell<Vec<(usize, PartEdit)>>) -> ListRow<'r> {
+fn part_value<'r>(
+    list: ListRow<'r>,
+    spec: &Percent,
+    value: f64,
+    units: CompositeUnits,
+    at: usize,
+    edits: &'r RefCell<Vec<(usize, PartEdit)>>,
+) -> ListRow<'r> {
     let Percent { column, label, range, edit } = spec;
-    let (edit, field) = (*edit, NumberField::new(*label, Bind::given(Some(value))).range((*range).clone()).unit("%"));
+    let (edit, low, high) = (*edit, *range.start(), *range.end());
+    let shown = units.display(value);
+    let field = NumberField::new(*label, Bind::given(Some(shown)))
+        .range(units.display(low)..=units.display(high))
+        .unit_kind(units.kind())
+        .display_max_decimals(units.decimals())
+        .edit_target(units);
     list.cell_field(column.clone(), field, move |out| {
         if let Some(Some(v)) = out.edit.events.landed().copied() {
-            edits.borrow_mut().push((at, edit(v)));
+            // Keep the stored value exactly when the displayed value has not changed.
+            let percent = if v == shown { value } else { units.percent(v).clamp(low, high) };
+            edits.borrow_mut().push((at, edit(percent)));
         }
     })
+}
+
+impl HoldsOk for CompositeFontsDialog {
+    type Answer = ((u64, u64), Vec<CompositeFont>);
+
+    fn held_ok(self) -> Self {
+        self
+    }
+
+    fn take_ok(&mut self) -> Option<Self::Answer> {
+        self.held.take().map(|fonts| (self.document, fonts))
+    }
+
+    fn answer_ok(&mut self, answer: Result<(), Label>) {
+        self.held.answer(answer);
+    }
 }
 
 impl StackDialog for CompositeFontsDialog {
@@ -746,7 +960,7 @@ impl StackDialog for CompositeFontsDialog {
             FooterButton::new(common.ok.clone(), DialogRole::Accept).stays_open(true).enabled(!self.held.is_waiting()),
             FooterButton::new(common.cancel.clone(), DialogRole::Cancel),
         ];
-        let shown = Dialog::new(tl!("Composite Fonts")).buttons(buttons).close_on_enter(true).show(ui, |ui, cx| {
+        let shown = Dialog::new(tl!("Composite Fonts")).buttons(buttons).enabled(!finish).close_on_enter(true).show(ui, |ui, cx| {
             if finish {
                 cx.request_close_as(CloseReason::Activated);
             }
@@ -766,7 +980,7 @@ impl StackDialog for CompositeFontsDialog {
         output.closed.map(|_| DialogResult::Cancel)
     }
 
-    /// OK as the button: files the fonts for [`pump`] and answers none; once the app accepted them, it answers.
+    /// OK as the button: files the fonts for the app and answers none; once the app accepted them, it answers.
     fn confirm(&mut self, _: &Context) -> Option<()> {
         if self.held.is_accepted() {
             return self.held.finish().map(|_| ());
@@ -784,6 +998,7 @@ impl StackDialog for CompositeFontsDialog {
         fields.insert("fonts".into(), json!(self.fonts));
         fields.insert("selected".into(), json!(self.selected));
         fields.insert("name".into(), json!(self.font().map(|f| f.name.as_str()).unwrap_or_default()));
+        fields.insert("units".into(), json!(self.units.key()));
         fields.insert("custom".into(), json!(self.custom));
         fields.insert("entryMode".into(), json!(self.entry_mode.name()));
         fields.insert("entry".into(), json!(self.entry));
@@ -818,6 +1033,13 @@ impl StackDialog for CompositeFontsDialog {
                 let name = text(&value)?;
                 self.fonts.get_mut(self.selected).ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
             }
+            "units" => {
+                self.units = match value.as_str() {
+                    Some("percent") => CompositeUnits::Percent,
+                    Some("q") => CompositeUnits::Q,
+                    _ => return Err(rejected(&value)),
+                };
+            }
             "custom" => self.custom = value.as_bool().ok_or_else(|| rejected(&value))?,
             "entryMode" => {
                 self.entry_mode = match value.as_str() {
@@ -851,26 +1073,16 @@ impl StackDialog for CompositeFontsDialog {
     }
 }
 
-// PLAN: hub-w2 owns `dialogs/host.rs` (`pump` calls `composite_fonts::pump`) and `dialogs.rs` (its `CompositeFonts` row
-// and the `field_set` branch go: `SPEC` and `field_set` no longer exist here).
-/// Runs once per frame after the shell pass: answers OK's held fonts with the command's result, and takes the
-/// file dialog a Load…, Replace… or Save… asked for.
+/// Runs once per frame after the shell pass: stores picker preferences and takes the file dialog a Load…,
+/// Replace… or Save… asked for. The shared held-dialog path answers OK.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &Context) {
-    let Some((held, request)) = with_dialog(app, |d| {
-        let held = d.held.take().map(|fonts| (d.document, fonts));
+    let Some((store, request)) = with_dialog(app, |d| {
         let request = d.file.take().map(|request| (request, Arc::clone(&d.file_owner)));
-        (held, request)
+        (d.hold.clone(), request)
     }) else {
         return;
     };
-    if let Some(((document, reverts), fonts)) = held {
-        let answer = match app.session.active().filter(|active| active.uid == document) {
-            Some(active) if active.reverts == reverts => app.run(COMMAND, json!({ "fonts": fonts })).map(|_| ()).map_err(Label::from),
-            Some(_) => Err(Label::from(tl!("The document was reverted. Reopen this dialog to continue."))),
-            None => Err(Label::from(tl!("Composite Fonts can only change the document where it was opened."))),
-        };
-        with_dialog(app, |d| d.held.answer(answer));
-    }
+    store.flush(app);
     if let Some((request, owner)) = request {
         ask_file(app, request, owner);
     }

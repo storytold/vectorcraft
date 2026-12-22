@@ -314,6 +314,13 @@ impl Opened {
         crate::page_widths::page_widths(pages.iter().map(|p| p.resources()))
     }
 
+    /// Does any page state where its art is, by an art, trim or bleed box? The notice that an `.ai`
+    /// saved without its PDF part shows in place of its art states none, and its fonts aren't the
+    /// art's.
+    pub fn states_art(&self) -> bool {
+        self.pdf.pages().iter().any(|p| states_art(p))
+    }
+
     /// How many pages the PDF has, as [`info`] lists them.
     pub fn page_count(&self) -> usize {
         self.pdf.pages().len()

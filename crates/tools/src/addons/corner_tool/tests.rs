@@ -23,6 +23,31 @@ fn doc_with_corner() -> (Document, NodeId) {
     (d, id)
 }
 
+#[test]
+fn nearby_cut_markers_choose_the_nearest_and_keep_the_first_tie() {
+    let (mut doc, id) = doc_with_corner();
+    let other_id = doc.alloc_id();
+    let mut other = doc.node(id).unwrap().clone();
+    other.id = other_id;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 1, other).unwrap();
+    let nearby_id = doc.alloc_id();
+    let mut nearby = doc.node(id).unwrap().clone();
+    nearby.id = nearby_id;
+    nearby.transform(Affine::translate((4.0, 0.0)), false);
+    doc.insert(Some(layer), 2, nearby).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let cx = cx(&doc, &selection, &paint);
+    let tool = CornerTool::default();
+    let marks = tool.markers(&cx);
+    assert_eq!(marks.len(), 3);
+    let first = marks.iter().find(|spot| spot.id != nearby_id).unwrap();
+    let nearby = marks.iter().find(|spot| spot.id == nearby_id).unwrap();
+    assert_eq!(tool.spot_at(&cx, nearby.at()).unwrap().id, nearby_id);
+    assert_eq!(tool.spot_at(&cx, first.at()).unwrap().id, first.id);
+    assert!(tool.spot_at(&cx, Point::new(500.0, 500.0)).is_none());
+}
+
 fn ev(kind: PointerKind, x: f64, y: f64) -> PointerEvent {
     PointerEvent::new(kind, x, y)
 }

@@ -484,6 +484,67 @@ fn a_round_that_fails_names_the_folder_in_use_and_what_to_do() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Hold the serial worker while the next copy is planned, then temporarily hide the marker.
+/// The write itself must fail, not the planning step. Restore the marker and check that the
+/// previous good draft and its details survived the failure.
+fn fail_next_copy(app: &mut VectorcraftApp, folder: &std::path::Path, during: impl FnOnce(&mut VectorcraftApp)) {
+    let name = app.session.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+    let copy = folder.join(format!("{name}.vectorcraft"));
+    let details = folder.join(format!("{name}.json"));
+    let before = (std::fs::read(&copy).unwrap(), std::fs::read(&details).unwrap());
+    let marker = copy.parent().unwrap().join(".vectorcraft-recovery-area");
+    let parked = marker.with_extension("parked");
+    app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+    super::background::threaded(app);
+    let (release, wait) = std::sync::mpsc::channel();
+    let queued = background::run(app, true, String::new(), None, move |_| wait.recv().map_err(|e| e.to_string()), |_, r| r).unwrap();
+    assert_eq!(queued["background"], true);
+    assert_eq!(recovery::tick(app, 240.0), 1);
+    std::fs::rename(&marker, &parked).unwrap();
+    during(app);
+    release.send(json!(null)).unwrap();
+    background::wait_all(app);
+    std::fs::rename(&parked, &marker).unwrap();
+    assert_eq!((std::fs::read(copy).unwrap(), std::fs::read(details).unwrap()), before);
+    assert_eq!(app.session.doc().unwrap().recovery.as_ref().unwrap().file, name);
+}
+
+/// A collision known before planning no longer causes a worker failure. The worker must save
+/// to a different name, preserve the obstructing folder and leave the edited draft restorable.
+#[test]
+fn a_preexisting_folder_collision_preserves_its_contents_and_saves_the_edited_draft() {
+    let dir = scratch("preexisting");
+    let folder = dir.join("recovery");
+    let shown = folder.to_string_lossy().into_owned();
+    let mut app = app_in_folder(&shown, on_the_worker());
+    assert_eq!(recovery::tick(&mut app, 120.0), 1);
+    background::wait_all(&mut app);
+    let name = app.session.doc().unwrap().recovery.as_ref().unwrap().file.clone();
+    let copy = folder.join(format!("{name}.vectorcraft"));
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::write(copy.join("in-the-way"), b"keep me").unwrap();
+    app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
+    assert_eq!(recovery::tick(&mut app, 240.0), 1);
+    background::wait_all(&mut app);
+    let next = app.session.doc().unwrap();
+    let fresh = next.recovery.as_ref().unwrap().file.clone();
+    assert_ne!(name, fresh);
+    assert!(folder.join(format!("{fresh}.vectorcraft")).is_file());
+    let count = next.doc.node_count();
+    assert_eq!(app.ui.status, "Saved recovery data for Untitled-1");
+    drop(app);
+    let mut launch = Session::new();
+    launch.recovery.set_default_folder(Some(shown));
+    let r = launch.execute("file.recovery.restore", &json!({"file":fresh})).unwrap();
+    assert_eq!(r["restored"].as_array().unwrap().len(), 1);
+    assert_eq!(launch.doc().unwrap().doc.node_count(), count);
+    assert!(copy.is_dir());
+    assert_eq!(std::fs::read(copy.join("in-the-way")).unwrap(), b"keep me");
+    drop(launch);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A copy that fails on the background worker is reported the same way, not as the job's own
 /// "Saving recovery data for … failed" line.
 #[test]
@@ -497,17 +558,10 @@ fn a_copy_that_fails_in_the_background_names_the_folder_and_what_to_do() {
     assert_eq!(app.background.jobs.len(), 1, "on the worker");
     background::wait_all(&mut app);
     assert_eq!(app.ui.status, "Saved recovery data for Untitled-1");
-    // A folder with a file in it takes the copy's place, so the next copy can't be written.
-    let name = app.session.doc().unwrap().recovery.as_ref().unwrap().file.clone();
-    let copy = folder.join(format!("{name}.vectorcraft"));
-    std::fs::remove_file(&copy).unwrap();
-    std::fs::create_dir(&copy).unwrap();
-    std::fs::write(copy.join("in-the-way"), b"").unwrap();
-    app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
-    assert_eq!(recovery::tick(&mut app, 240.0), 1);
-    // A folder chosen while the copy runs isn't the one that failed.
-    app.session.prefs.recovery_folder = dir.join("chosen-later").to_string_lossy().into_owned();
-    background::wait_all(&mut app);
+    fail_next_copy(&mut app, &folder, |app| {
+        // A folder chosen while the copy runs isn't the one that failed.
+        app.session.prefs.recovery_folder = dir.join("chosen-later").to_string_lossy().into_owned();
+    });
     let end = format!(". Copies go to {shown}, the default recovery folder{TO_DO}");
     assert!(app.ui.status.starts_with("Couldn't save recovery data for Untitled-1: ") && app.ui.status.ends_with(&end), "{}", app.ui.status);
     // Kept for replies to automation clients, which hide it outside their read roots.
@@ -628,16 +682,7 @@ fn a_copy_that_fails_later_keeps_a_newer_status() {
     let mut app = app_in_folder(&shown, on_the_worker());
     assert_eq!(recovery::tick(&mut app, 120.0), 1);
     background::wait_all(&mut app);
-    // A folder with a file in it takes the copy's place, so the next copy can't be written.
-    let name = app.session.doc().unwrap().recovery.as_ref().unwrap().file.clone();
-    let copy = folder.join(format!("{name}.vectorcraft"));
-    std::fs::remove_file(&copy).unwrap();
-    std::fs::create_dir(&copy).unwrap();
-    std::fs::write(copy.join("in-the-way"), b"").unwrap();
-    app.run("shape.ellipse", json!({"x": 100, "y": 10, "width": 20, "height": 20})).unwrap();
-    assert_eq!(recovery::tick(&mut app, 240.0), 1);
-    app.status("Newer");
-    background::wait_all(&mut app);
+    fail_next_copy(&mut app, &folder, |app| app.status("Newer"));
     assert_eq!(app.ui.status, "Newer");
     assert_eq!(app.recovery.named, std::slice::from_ref(&shown));
     drop(app);
@@ -664,4 +709,178 @@ fn a_resumed_tab_writes_again_the_copies_another_tab_discarded() {
     recovery::frame(&mut a, 410.0);
     assert_eq!(copies(&store), 1);
     assert_eq!(a.ui.status, "Saved recovery data for Untitled-1");
+}
+
+/// Exercise the real startup caller and the dialog host, with timed saves off. A copy-only
+/// draft is not a destructive choice, including for automation and in a mixed recovery queue.
+#[test]
+fn a_copy_only_recovery_prompt_can_skip_or_open_without_discard() {
+    use crate::recovery::CopyPrompt;
+    for choice in ["cancel", "alternate", "proceed"] {
+        let root = scratch("mixed-recovery");
+        let crash = || {
+            let mut app = app_in_folder(&root.to_string_lossy(), Services::default());
+            app.run("file.recovery.save", json!({})).unwrap();
+            root.join(app.session.recovery.own_area().unwrap())
+        };
+        let legacy = crash();
+        std::fs::remove_file(legacy.join(".vectorcraft-recovery-area")).unwrap();
+        // Make its order deterministic even if the second save crosses a clock boundary.
+        let first = root.join("100-1");
+        std::fs::rename(legacy, &first).unwrap();
+        let source = first.join("Untitled-1-1.vectorcraft");
+        let bytes = std::fs::read(&source).unwrap();
+        let owned = crash().join("Untitled-1-1.vectorcraft");
+        let mut app = VectorcraftApp::new(Session::new(), Services::default());
+        app.session.recovery.set_default_folder(Some(root.to_string_lossy().into_owned()));
+        app.session.prefs.autosave_recovery = false;
+        app.adopt_context(&crate::testing::ui_context());
+        recovery::frame(&mut app, 0.0);
+        frame(&mut app);
+        assert_eq!(app.recovery.offered.len(), 2);
+        assert!(is_open::<CopyPrompt>(&app));
+        assert!(!is_open::<RecoveryDialog>(&app));
+        let ctx = app.ui_ctx.clone().unwrap();
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(listed["key"], "recoveryCopy");
+        assert_eq!(listed["fields"], json!({"choice":"proceed"}));
+        let set =
+            |app: &mut VectorcraftApp, value: &str| crate::testing::control_reply(app, "ui.dialog.set", json!({"field":"choice","value":value}));
+        assert_eq!(set(&mut app, "discard")["ok"], false);
+        if choice == "cancel" {
+            dismiss::<CopyPrompt>(&mut app);
+            assert!(app.recovery.offered.is_empty());
+            assert!(owned.exists());
+        } else {
+            assert_eq!(set(&mut app, choice)["ok"], true);
+            assert_eq!(crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}))["ok"], true);
+            frame(&mut app);
+            assert!(is_open::<RecoveryDialog>(&app));
+            assert!(!is_open::<CopyPrompt>(&app));
+            answer::<RecoveryDialog>(&mut app, Some("discard"));
+            assert!(!owned.exists());
+        }
+        assert_eq!(app.session.documents().len(), usize::from(choice == "proceed"));
+        if choice == "proceed" {
+            let doc = app.session.doc().unwrap();
+            assert!(doc.is_dirty() && doc.path.is_none());
+        }
+        assert_eq!(std::fs::read(source).unwrap(), bytes);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A store with an area that can't be listed, where document copies can't be written while `full`.
+struct Unlistable {
+    inner: Arc<MemoryStore>,
+    full: bool,
+}
+
+impl RecoveryStore for Unlistable {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.inner.list()
+    }
+    fn areas(&self) -> Result<Vec<String>, String> {
+        let mut areas = self.inner.areas()?;
+        areas.push("unreadable".into());
+        Ok(areas)
+    }
+    fn list_area(&self, area: &str) -> Result<Vec<String>, String> {
+        if area == "unreadable" { Err("the area is unreadable".into()) } else { self.inner.list_area(area) }
+    }
+    fn read(&self, name: &str) -> Result<Vec<u8>, String> {
+        self.inner.read(name)
+    }
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        if self.full && name.ends_with(".vectorcraft") { Err("the store is full".into()) } else { self.inner.write(name, bytes) }
+    }
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.inner.remove(name)
+    }
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+    fn lock(&self, area: &str) -> Result<vectorcraft_engine::cmd::recovery::Lock, String> {
+        self.inner.lock(area)
+    }
+    fn now(&self) -> Option<i64> {
+        self.inner.now()
+    }
+}
+
+/// The warning that some recovery data couldn't be checked stays in the status line's notes after a
+/// discard, which opens nothing, and after a restore that fails.
+#[test]
+fn a_discard_and_a_failed_restore_keep_the_startup_warning() {
+    const WARNING: &str = "Some recovery data could not be checked. Check access to the Data Recovery folder.";
+    for (choice, full) in [("discard", false), ("recover", true)] {
+        let inner = Arc::new(MemoryStore::default());
+        let mut crashed = app_with(&inner, Services::default());
+        crashed.run("file.recovery.save", json!({})).unwrap();
+        drop(crashed);
+        let store: Arc<dyn RecoveryStore> = Arc::new(Unlistable { inner: inner.clone(), full });
+        let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store), ..Default::default() });
+        app.adopt_context(&crate::testing::ui_context());
+        assert!(recovery::offer(&mut app));
+        frame(&mut app);
+        answer::<RecoveryDialog>(&mut app, Some(choice));
+        assert!(app.session.documents().is_empty());
+        let status = app.ui.status.clone();
+        let (shown, notes) = app.ui.status_notes.clone().expect("the warning is kept");
+        assert_eq!(shown, status);
+        if choice == "discard" {
+            assert_eq!(status, format!("Discarded 1 recovered document: {WARNING}"));
+            assert_eq!(notes, [WARNING]);
+            assert_eq!(copies(&inner), 0);
+        } else {
+            assert!(status.contains("the store is full"), "{status}");
+            assert_eq!(notes, [status.as_str(), WARNING]);
+            assert_eq!(copies(&inner), 1);
+        }
+    }
+}
+
+/// Even an error cleaning up a sibling must not silence the one startup offer. A committed
+/// destination still opens if the source cannot be unlinked, with the warning in the UI.
+#[cfg(unix)]
+#[test]
+fn startup_recovery_shows_a_cleanup_warning_without_losing_the_document() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use vectorcraft_engine::cmd::recovery::FolderStore;
+    let root = scratch("cleanup-warning");
+    let mut crashed = app_in_folder(&root.to_string_lossy(), Services::default());
+    crashed.run("file.recovery.save", json!({})).unwrap();
+    let source = root.join(crashed.session.recovery.own_area().unwrap());
+    drop(crashed);
+    let store = FolderStore::new(&root);
+    drop(store.lock("100-1").unwrap());
+    store.write("100-1/old-1.json", b"{}").unwrap();
+    let stale = root.join("100-1");
+    let mode = |dir: &std::path::Path, m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(&stale, 0o500);
+    mode(&source, 0o500);
+    if std::fs::write(stale.join("writable"), b"").is_ok() {
+        // Root is not subject to these permissions.
+        mode(&stale, 0o700);
+        mode(&source, 0o700);
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    app.session.recovery.set_default_folder(Some(root.to_string_lossy().into_owned()));
+    app.adopt_context(&crate::testing::ui_context());
+    recovery::frame(&mut app, 0.0);
+    frame(&mut app);
+    assert!(app.ui.status.contains("clean up"), "{}", app.ui.status);
+    answer::<RecoveryDialog>(&mut app, None);
+    mode(&stale, 0o700);
+    mode(&source, 0o700);
+    assert!(source.join("Untitled-1-1.vectorcraft").exists());
+    assert!(stale.join("old-1.json").exists());
+    assert_eq!(app.session.documents().len(), 1);
+    assert_eq!(app.views.len(), 1);
+    assert!(app.ui.status.contains("Restored") && app.ui.status.contains("clean up"), "{}", app.ui.status);
+    drop(app);
+    std::fs::remove_dir_all(root).unwrap();
 }

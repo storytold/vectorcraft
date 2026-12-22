@@ -151,3 +151,83 @@ fn the_assets_tab_leaves_3d_assets_out() {
     let names = Window::default().names(&mut app);
     assert!(shows(&names, "Flat") && !shows(&names, "Solid"), "{names:?}");
 }
+
+/// A saved opt-in controls collection across different groups, while an explicit command
+/// parameter takes precedence in either direction.
+#[test]
+fn export_selection_per_object_preference_and_explicit_override() {
+    for (saved, params, multiple) in [
+        (false, json!({}), false),
+        (true, json!({}), true),
+        (true, json!({"multiple": false}), false),
+        (false, json!({"multiple": true}), true),
+        (true, json!({"multiple": null}), false),
+    ] {
+        let (mut app, _, ids) = app(true);
+        for id in ids {
+            app.run("select.set", json!({"ids": [id]})).unwrap();
+            app.run("object.group", json!({})).unwrap();
+        }
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let mut prefs = serde_json::to_value(&app.session.prefs).unwrap();
+        prefs["exportSelectionPerObject"] = json!(saved);
+        app.session.prefs = serde_json::from_value(prefs).unwrap();
+        let reply = app.run("file.exportSelection", params.clone()).unwrap();
+        let list = assets(&mut app);
+        let expected: Vec<Value> = if multiple { ids.iter().map(|id| json!([id])).collect() } else { vec![json!(ids)] };
+        let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+        assert_eq!(members, expected, "saved={saved}, params={params}: collected artwork grouping");
+        let collected: Vec<Value> = list.iter().map(|asset| asset["id"].clone()).collect();
+        assert_eq!(reply["assets"], json!(collected));
+        assert_eq!(field(&app, "assets"), json!(collected), "every collected asset is checked");
+        assert_eq!(kind(&app).as_deref(), Some(export_for_screens::KIND));
+        cancel(&mut app);
+    }
+}
+
+/// Changing the preference through the registry affects the next export and survives saving and
+/// restoring preferences in another app.
+#[test]
+fn export_selection_per_object_prefs_set_and_roundtrip() {
+    for enabled in [true, false] {
+        let (mut live, _, live_ids) = app(true);
+        live.run("prefs.set", json!({"key": "exportSelectionPerObject", "value": true})).unwrap();
+        live.run("prefs.set", json!({"key": "exportSelectionPerObject", "value": enabled})).unwrap();
+        let saved = serde_json::to_string(&live.session.prefs).unwrap();
+        let (mut restored, _, restored_ids) = app(true);
+        restored.session.prefs = serde_json::from_str(&saved).unwrap();
+        for (mut app, ids) in [(live, live_ids), (restored, restored_ids)] {
+            let error = app.run("file.exportSelection", json!({"multiple": "true"})).unwrap_err();
+            assert!(error.contains("`multiple` must be true or false"), "{error}");
+            assert!(assets(&mut app).is_empty());
+            assert_eq!(kind(&app), None);
+            let reply = app.run("file.exportSelection", json!({})).unwrap();
+            let list = assets(&mut app);
+            let expected: Vec<Value> = if enabled { ids.iter().map(|id| json!([id])).collect() } else { vec![json!(ids)] };
+            let members: Vec<Value> = list.iter().map(|asset| asset["nodes"].clone()).collect();
+            assert_eq!(members, expected, "enabled={enabled}");
+            assert_eq!(field(&app, "assets"), reply["assets"]);
+            cancel(&mut app);
+        }
+    }
+}
+
+/// A legacy or malformed saved value leaves export combined without discarding other settings.
+#[test]
+fn export_selection_per_object_missing_or_malformed_saved_preference() {
+    for saved in [None, Some(Value::Null), Some(json!("true")), Some(json!(1)), Some(json!([])), Some(json!({}))] {
+        let (mut app, _, ids) = app(true);
+        let mut prefs = json!({"keyboardIncrement": 7});
+        if let Some(value) = saved {
+            prefs["exportSelectionPerObject"] = value;
+        }
+        app.session.prefs = serde_json::from_value(prefs.clone()).unwrap();
+        assert_eq!(app.run("prefs.get", json!({"key": "keyboardIncrement"})).unwrap().as_f64(), Some(7.0));
+        app.run("file.exportSelection", json!({})).unwrap();
+        let list = assets(&mut app);
+        assert_eq!(list.len(), 1, "{prefs}");
+        assert_eq!(list[0]["nodes"], json!(ids), "{prefs}");
+        assert_eq!(field(&app, "assets"), json!([list[0]["id"]]));
+        cancel(&mut app);
+    }
+}

@@ -1079,6 +1079,34 @@ fn two_reflect_clicks_reflect_across_their_line_as_one_undo_step() {
     assert_eq!(children(&s), 1);
 }
 
+/// #12853: with Shift held, the line hovered from the first Reflect click steps to the vertical axis
+/// near the pointer, and the second click reflects the selection across that line in one undo step.
+#[test]
+fn a_second_reflect_click_with_shift_reflects_across_the_hovered_line() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    s.select_tool("reflect", ViewInfo::default()).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        drag_at(&mut s, kind, (300.0, 50.0), false);
+    }
+    let n = undo_len(&s);
+    let shift = Mods { shift: true, ..Mods::default() };
+    let send = |s: &mut Session, kind: PointerKind| s.pointer(&PointerEvent::new(kind, 315.0, 250.0).with_mods(shift), ViewInfo::default()).unwrap();
+    send(&mut s, PointerKind::Move);
+    let line = s.overlays(ViewInfo::default()).into_iter().find_map(|o| match o {
+        vectorcraft_tools::Overlay::Line { a, b, dashed: true, .. } => Some((a, b)),
+        _ => None,
+    });
+    let (from, to) = line.unwrap();
+    assert!((from.x - 300.0).abs() < 1e-9 && (to.x - from.x).abs() < 1e-9 && to.y > from.y, "{from:?} {to:?}");
+    send(&mut s, PointerKind::Down);
+    send(&mut s, PointerKind::Up);
+    assert!(close(bounds(&s, a), Rect::new(400.0, 100.0, 500.0, 150.0)), "{:?}", bounds(&s, a));
+    assert_eq!(undo_len(&s), n + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(close(bounds(&s, a), Rect::new(100.0, 100.0, 200.0, 150.0)));
+}
+
 /// Reflect and Shear return an error for an `axis` they don't take, naming it (both also take an
 /// angle, Shear's from -359° to 359°): nothing moves and no undo step is recorded. A null `axis` counts as not given: Reflect
 /// then reflects across the vertical axis and Shear shears along the horizontal one.

@@ -1404,3 +1404,17 @@ fn a_live_effect_shows_an_overlay_with_or_instead_of_its_geometry() {
         registry::remove(id);
     }
 }
+
+#[test]
+fn content_subscriptions_validate_new_names_and_reject_duplicates() {
+    let manifest = reacting_manifest("test.events.content", r#"["document.changed"]"#);
+    assert!(Plugin::load(&build(&tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).is_ok());
+    let duplicate = reacting_manifest("test.events.content", r#"["document.changed","document.changed"]"#);
+    assert!(Plugin::load(&build(&tpl::reacting(&duplicate, tpl::HOST_IMPORTS, tpl::LOG_EVENT)), Limits::default()).is_err());
+
+    for (subscriptions, valid) in [(r#"["document","selection"]"#, true), (r#"["document","document"]"#, false), (r#"["document.changed"]"#, false)] {
+        let manifest = tpl::panel("test.panel.content", r#"["select.all"]"#, subscriptions);
+        let wasm = build(&tpl::returning(&manifest, r#"{"panel":{}}"#));
+        assert_eq!(Plugin::load(&wasm, Limits::default()).is_ok(), valid, "{subscriptions}");
+    }
+}

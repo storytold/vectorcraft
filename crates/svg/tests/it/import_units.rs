@@ -239,6 +239,26 @@ fn a_point_sized_svg_exports_in_points_again() {
 }
 
 #[test]
+fn a_tiny_side_keeps_its_ratio_in_the_root_and_the_viewbox() {
+    for (unit, suffix) in [(Unit::Points, "pt"), (Unit::Millimeters, "mm")] {
+        let src = r#"<svg xmlns="http://www.w3.org/2000/svg" width="216pt" height="100pt"/>"#;
+        let mut d = import(src).unwrap();
+        d.units = unit;
+        d.artboards[0].rect = Rect::new(0.0, 0.0, 0.0006, 2.0);
+        let out = export(&d, &ExportOptions::default());
+        let attr = |name: &str| -> String {
+            let at = out.find(&format!(" {name}=\"")).unwrap_or_else(|| panic!("{name} in {out}")) + name.len() + 3;
+            out[at..at + out[at..].find('"').unwrap()].to_string()
+        };
+        let num = |s: &str| s.trim_end_matches(suffix).parse::<f64>().unwrap();
+        let view: Vec<f64> = attr("viewBox").split(' ').map(|v| v.parse().unwrap()).collect();
+        let root = num(&attr("width")) / num(&attr("height"));
+        let viewbox = view[2] / view[3];
+        assert!((root / viewbox - 1.0).abs() < 0.01, "{unit:?}: root {root}, viewBox {viewbox} in {out}");
+    }
+}
+
+#[test]
 fn export_physical_units_writes_unit_suffixes() {
     // Millimeters (#864 / G11: avoid 75% scale in external tools like LightBurn, LaserGRBL, Inkscape)
     let mut d = Document::new(50.0 * 72.0 / 25.4, 30.0 * 72.0 / 25.4);

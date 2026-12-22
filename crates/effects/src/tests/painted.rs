@@ -18,6 +18,25 @@ fn install_painting(id: &str, output: &serde_json::Value) {
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
 }
 
+/// Without a document, a painted effect whose pieces name a swatch is left to the evaluation that
+/// has one, and one whose result is refused is incomplete.
+#[test]
+fn a_painted_effect_without_a_document_is_incomplete_only_when_it_fails() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let mut named = serde_json::to_value(Paint::solid(Color::BLACK)).unwrap();
+    named["swatch"] = json!("Ink");
+    for (id, output, whole) in [
+        ("test.effects.nodoc.named", json!({"objects": [{"path": square, "fills": [named]}]}), true),
+        ("test.effects.nodoc.refused", json!({"objects": "none"}), false),
+    ] {
+        install_painting(id, &output);
+        let effects = [Effect { id: format!("plugin.{id}"), params: json!({}), visible: true }];
+        let drawn = crate::try_whole_effects(|| crate::apply_geometry(&effects, &square, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        assert_eq!(drawn, if whole { Ok(square.clone()) } else { Err(crate::IncompleteEffect) }, "{id}");
+        vectorcraft_plugins::registry::remove(id);
+    }
+}
+
 /// An open path of `curves` tall curves, each drawn with about 5,200 lines.
 fn tall_curves(curves: u32) -> PathData {
     let h = 3_000_000.0;
@@ -131,7 +150,8 @@ type PaintedPath = (Option<Rect>, Vec<Paint>);
 /// The paths of the art a painted effect `name` that returns `square` with eight fills makes, each
 /// path with its paints, when a later effect returns `first` on the first fill and `rest` on the
 /// others, painting what it returns when `paints`; and the eight paints. Checks that the plug-in
-/// results kept from one fill to the next never cost more than the effects' budget together.
+/// results kept from one fill to the next never cost more than the effects' budget together, and
+/// that an evaluation of whole effects fails exactly when a fill stays on `square`.
 fn eight_fills_then(name: &str, square: &PathData, paints: bool, results: (&PathData, &PathData)) -> (Vec<PaintedPath>, Vec<Paint>) {
     let (paths, colors, _) = fills_then(name, 8, square, paints, results);
     (paths, colors)
@@ -170,6 +190,9 @@ fn fills_then(name: &str, n: u8, square: &PathData, paints: bool, (first, rest):
     });
     let peak = HELD_PEAK.with(std::cell::Cell::get);
     assert!(Budget::EFFECTS.fits(peak), "the results kept cost {peak:?}");
+    let whole = crate::try_whole_effects(|| reshape(None, &n, None)).is_ok();
+    let left = paths.iter().any(|(bounds, _)| *bounds == square.bounds());
+    assert_eq!(whole, !left, "a fill left on the square is an effect left incomplete");
     (paths, colors, runs)
 }
 
@@ -263,6 +286,7 @@ fn a_built_in_result_on_the_path_before_it_is_taken_near_the_budget() {
     });
     // One path, scaled about a reference point of the piece's own, painted by both strokes.
     assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(crate::try_whole_effects(|| reshape(None, &n, None)).is_ok(), "the second stroke's first result, with no room, is not used");
     let (bounds, paints) = &paths[0];
     assert_eq!(paints, &colors.to_vec());
     let height = |b: Option<Rect>| b.map_or(0.0, |b| b.height());
@@ -460,6 +484,7 @@ fn many_heavy_pieces(on: HeavyOn) {
     // On a fill, the fill and the stroke are paths of their own.
     assert!(!bounds.is_empty() && bounds.iter().all(|b| *b == square.bounds()), "{on:?}: {bounds:?}");
     assert!(Budget::EFFECTS.fits(drawn), "{on:?}: the art costs {drawn:?}");
+    assert!(crate::try_whole_effects(|| reshape(None, &n, None)).is_err(), "{on:?}: the effect is left out");
     vectorcraft_plugins::registry::remove(&id);
     vectorcraft_plugins::registry::remove(&first);
 }
