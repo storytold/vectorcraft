@@ -1186,7 +1186,10 @@ the suite) keep the agent to the folders you give it:
   outside the read roots, also those the person or an earlier request put there. In `plugin.list`, the plug-in
   folder last loaded is `null` in `folder.folder`, and a failed file in `folder.failed` and in `failed` and a plug-in's
   `source` (also in `plugin.info`) are named by their file name, in the errors too. `plugin.retry {file}` takes that
-  name when no other failed file has it, and names the file and its folder by their names in its errors. A plug-in
+  name when no other failed file has it, and names the file and its folder by their names in its errors. On
+  Linux, Android, Apple platforms and Windows it also checks a file by its real path once open: the reply says why a
+  file was refused, and `plugin.list` lists a refused file of the plug-in store with a reason that names no path. On
+  other systems, such as FreeBSD, it checks only the file's path, before opening it. A plug-in
   turned off for the next launch (`disabled`, and `pendingItem` and `pendingItems` in `plugin.safeMode`) has a file
   outside the read roots named by its file name. `plugin.setEnabled {file}` takes that name, a plug-in's `source` name
   and a `failed` file's name, when no other listed file has it. In `file.recovery.list` and `file.recovery.restore`, a
@@ -5132,6 +5135,12 @@ through `$`:
   hold the members the scripting constants page lists. `app.open`'s
   `options` is a `PDFFileOptions` record (https://ai-scripting.docsforadobe.dev/jsobjref/PDFFileOptions/) with
   `pageToOpen` and `pDFCropToBox`. These options require PDF content, including PDF-compatible `.ai` and `.ait` files.
+  For DXF and DWG, pass a `new OpenOptionsAutoCAD()` as the third argument (see the
+  [open options reference](https://ai-scripting.docsforadobe.dev/jsobjref/OpenOptionsAutoCAD/)).
+  Set `selectedLayoutName`, `centerArtwork`, `mergeLayers` and `scaleLineweights` to control what comes in.
+  `globalScaleOption` defaults to `AutoCADGlobalScaleOption.FitArtboard`; `OriginalSize` applies the specified
+  `AutoCADUnit` and `unitScaleRatio`. `ScaleByValue` also applies `globalScalePercent`. A zero or out-of-range
+  resulting scale is rejected. Omit the options entirely to use the CAD drawing's normal open defaults.
   `app.open` rejects a file over 128 MiB before reading it.
   Optional arguments to `saveAs`, `exportFile`, `app.open` and `close` use defaults when omitted or `undefined`;
   explicit `null` throws a type error. `app.userInteractionLevel` is `UserInteractionLevel.DISPLAYALERTS` at the start of
@@ -10631,6 +10640,13 @@ the user library folder (category `user`, User Defined). `symbol.loadLibrary {pa
 loads the symbols of any document VectorCraft opens as a library to add from (a `.ai` or EPS whose editing data holds
 symbols and no layers gives the symbols it defines, in the order of its symbol list); a file it can't read is an
 error.
+
+## Ink coverage
+
+`color.samplePlate {x, y, plate}` samples a process or spot plate at document coordinates in points.
+Get the plate name from `color.plates`. The reply contains `plate` and `percent`. It uses the
+current proof setup and composited separations, including overprint. Both the command and the desktop
+Separations Preview panel measure the same one-point document cell containing the sample point.
 
 ## Brush libraries
 
