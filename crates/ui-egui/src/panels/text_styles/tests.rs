@@ -138,6 +138,23 @@ fn overridden(app: &mut VectorcraftApp, kind: Kind, name: &str) -> bool {
 }
 
 #[test]
+fn an_empty_style_definition_has_no_overrides_of_selected_type() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Hi"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("text.setFormat", json!({"kerning": 40, "composer": "singleLine"})).unwrap();
+    let empty = Map::new();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(!has_overrides(&app, kind, &empty), "an undefined attribute is not an override");
+    }
+    app.run("select.none", json!({})).unwrap();
+    for kind in [Kind::Char, Kind::Para] {
+        assert!(has_overrides(&app, kind, &empty), "the no-selection result stays distinct");
+    }
+}
+
+#[test]
 fn auto_leading_style_marks_only_real_overrides() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
