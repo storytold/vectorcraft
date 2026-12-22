@@ -4117,6 +4117,35 @@ fn an_object_a_clipping_layer_in_symbol_art_hides_is_not_picked_there() {
     assert!((b.x1 - 100.0).abs() < 1e-6, "the layer's outline is cut to the mask: {b:?}");
 }
 
+/// In a dynamic symbol's art, the outline of a clipped object is cut to the shapes that clip it,
+/// without a symbol instance in the clipping path, and a clipping path of such an instance alone
+/// leaves no outline.
+#[test]
+fn a_symbol_parts_outline_leaves_an_instance_in_its_clipping_path_out() {
+    for square in [true, false] {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let (mask, art) = half_clipped(&mut d);
+        let xf = craft_geom::Affine::translate((150.0, 50.0));
+        let far = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let members = [square.then_some(mask), Some(far)].into_iter().flatten().map(Arc::new).collect();
+        let mask = Node::group(d.alloc_id(), members);
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        clip.set_clips(true);
+        let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        d.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
+        let inst = d.alloc_id();
+        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+        let outline = symbol_part_outline(&d, d.node(inst).unwrap(), &[0, 1]).unwrap();
+        if square {
+            let b = craft_geom::kurbo::Shape::bounding_box(&outline);
+            assert!((b.x1 - 100.0).abs() < 1e-6, "the outline is cut to the square: {b:?}");
+        } else {
+            assert!(outline.elements().is_empty(), "nothing is drawn, so nothing is outlined");
+        }
+    }
+}
+
 /// In a dynamic symbol's art, an object in a clipping layer whose clipping path has a live effect
 /// is picked and outlined in the region the effect gives the clipping path. In Outline view, and
 /// when Preview is off for the layer in the art or for the layer the instance is on, the plain

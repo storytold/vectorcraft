@@ -494,10 +494,10 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     measured.map_or(Drawn::Nothing, Drawn::Bounds)
 }
 
-/// The region the clipping path of a clip group or clipping layer with `children` clips to: its
-/// geometric bounds, without its strokes.
+/// The region the clipping path of a clip group or clipping layer with `children` clips to: the box
+/// of its shapes ([`Node::clip_box`]), without its strokes.
 fn clip_region(children: &[Arc<Node>], symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
-    children.first()?.geometric_bounds_with(symbols)
+    children.first()?.clip_box(Some(symbols))
 }
 
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the

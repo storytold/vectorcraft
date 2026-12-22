@@ -348,7 +348,8 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     let clip_box = match &evaluated {
         Some(Some((bp, _))) => bp.bounding_box(),
         Some(None) => return Some(vec![]),
-        None => clip.geometric_bounds()?,
+        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None => clip.clip_box(Some(&cx.symbols))?,
     };
     let art_box = art.iter().filter_map(|a| a.visual_bounds_with(&cx.symbols)).reduce(|a, b| a.union(b));
     match art_box {

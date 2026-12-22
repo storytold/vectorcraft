@@ -341,6 +341,32 @@ fn each_check_finds_and_fixes_its_issue_and_leaves_clean_art_alone() {
     }
 }
 
+/// A clip group whose clipping path lies away from its art is needless though the clipping path
+/// also holds a symbol instance over the art, which adds nothing to the region. So is one whose
+/// clipping path is that instance alone.
+#[test]
+fn a_clip_group_is_needless_when_only_an_instance_in_its_clipping_path_meets_the_art() {
+    for square in [true, false] {
+        let mut s = session();
+        let art = rect(&mut s, 200.0, 200.0, 50.0, 50.0);
+        s.edit("t", |d, _| {
+            let away = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default());
+            let xf = craft_geom::Affine::translate((225.0, 225.0));
+            let over = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+            let members = [square.then_some(away), Some(over)].into_iter().flatten().map(std::sync::Arc::new).collect();
+            let mask = Node::group(d.alloc_id(), members);
+            let clip = d.alloc_id();
+            d.wrap(&[art], |c| {
+                let children = std::iter::once(std::sync::Arc::new(mask)).chain(c).collect();
+                Node::new(clip, NodeKind::Group { children, clip: true })
+            })?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(found(&mut s, "needlessClipGroups", "document"), 1, "a square beside the instance: {square}");
+    }
+}
+
 /// The pixel at (100, 100) of the document drawn on white.
 fn pixel(s: &Session) -> [u8; 4] {
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
