@@ -1251,7 +1251,7 @@ selection and receive eligible objects in paint order. The active layer scope in
 sublayers. Both scopes respect isolation and exclude hidden, locked, template, guide, and clipping
 artwork. A command can override the manifest's scope, including by choosing `"selection"`. Explicit
 `ids` take precedence, including an empty array. Replaying a scoped run without explicit IDs evaluates
-the scope again against the current document.
+the scope again against the current document. Switching documents closes an open scoped filter dialog.
 
 An **exporter** gets something else: the native `.vectorcraft` document JSON without indentation, optional preview/PDF
 renditions or save-preference metadata (the format is documented in

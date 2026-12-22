@@ -8704,6 +8704,20 @@ fn a_filter_reads_eligible_objects_from_all_layers_without_a_selection() {
 }
 
 #[test]
+fn document_filter_excludes_new_art_on_locked_artboards() {
+    let mut s = session();
+    let id = "test.engine.scope.locked-artboard-new-art";
+    install_scoped_echo(&mut s, id, "document");
+    run(&mut s, "artboard.setProps", json!({"index": 0, "locked": true}));
+    let art = NodeId(run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}))["id"].as_u64().unwrap());
+    let scoped = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id})).unwrap();
+    let explicit = cmd::plugin::FilterRun::prepare(&s, &json!({"id": id, "ids": [art.0]})).unwrap();
+    assert!(scoped.inputs().is_empty());
+    assert_eq!(explicit.inputs(), &[art]);
+    run(&mut s, "plugin.remove", json!({"id": id}));
+}
+
+#[test]
 fn recorded_filter_selection_uses_current_ids() {
     let mut s = session();
     let scene = scoped_input_scene(&mut s);

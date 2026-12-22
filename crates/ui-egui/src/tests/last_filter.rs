@@ -176,7 +176,7 @@ fn last_filter_opens_its_dialog_with_the_last_parameters() {
 }
 
 #[test]
-fn last_filter_confirms_on_the_current_selection() {
+fn scoped_filter_dialogs_use_the_opening_document_and_current_selection() {
     let mut h = window(app());
     let id = "test.ui.last.scope";
     let manifest = json!({
@@ -202,6 +202,18 @@ fn last_filter_confirms_on_the_current_selection() {
     let doc = &h.state().session.active().unwrap().doc;
     assert!(doc.node(first).is_some());
     assert!(doc.node(second).is_none());
+
+    h.state_mut().run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = h.state_mut().run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+    let other = vectorcraft_doc::NodeId(other["id"].as_u64().unwrap());
+    h.state_mut().run("document.activate", json!({"index": 0})).unwrap();
+    open(&mut h, "plugin.dialog", json!({"id": id}));
+    set(&mut h, "preview", json!(false));
+    h.state_mut().run("document.activate", json!({"index": 1})).unwrap();
+    step(&mut h);
+    assert!(top(h.state()).is_none());
+    assert!(h.state().session.active().unwrap().doc.node(other).is_some());
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
 /// Each filter's own dialog opens with the parameters that filter last ran with, never another

@@ -21341,9 +21341,10 @@ schema, defaults). `plugin.list`'s `failed` lists the plug-in files that didn't 
 together (`runtime` and `script` in its entry); it runs in an interpreter of its own with no file, command or clock
 access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, ids?}` runs an object filter on paths and compound paths.
 When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
-unselected artwork. Pass explicit `ids` to limit the run to specific objects. Every scope excludes artwork on locked artboards.
+unselected artwork. Pass explicit `ids` to limit the run to specific objects.
 With `params` present and `ids` omitted, set `useSelection: true` to run on the current selection.
-If all supplied IDs are on locked artboards, the filter receives no objects. The default scope is the selection. A run is one
+Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
+while it remains selected on a locked artboard. The default scope is the selection. A run is one
 undo step. It may change, delete or add objects, and the result is selected. A run that changes no object and no kept
 data records no undo step and leaves the document unmodified. The result is `{plugin, ids, notice?, pluginName?}`.
 `notice` is the text the filter's output reports in its `notice` key, escaped and cut at 200 characters
@@ -21556,7 +21557,7 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. A plug-in's own commands and live effects don't change what they run. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A plug-in's own commands and live effects don't change what they run. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns
