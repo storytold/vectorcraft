@@ -313,12 +313,12 @@ impl Return {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
     }
 
-    /// Lets the redo steps of the outermost return held by this one go → whether any did. The
-    /// return keeps the state its entry started from, so leaving that entry again without an edit
-    /// still takes its step back, and drops the returns it holds, whose entering steps were among
-    /// those redo steps.
-    pub(crate) fn drop_outermost_redo(&mut self) -> bool {
-        let Some(depth) = self.chain().enumerate().skip(1).filter(|(_, r)| !r.redo.is_empty()).map(|(i, _)| i).last() else { return false };
+    /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
+    /// one) → whether any did. The return keeps the state its entry started from, so leaving that
+    /// entry again without an edit still takes its step back, and drops the returns it holds, whose
+    /// entering steps were among those redo steps.
+    pub(crate) fn drop_outermost_redo(&mut self, first: usize) -> bool {
+        let Some(depth) = self.chain().enumerate().skip(first).filter(|(_, r)| !r.redo.is_empty()).map(|(i, _)| i).last() else { return false };
         let Some(outer) = self.link_mut(depth) else { return false };
         outer.redo = Arc::default();
         outer.outer = None;

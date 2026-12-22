@@ -950,12 +950,21 @@ impl History {
     }
 
     /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]), plus any
-    /// identity prefix kept for script consolidation and the bookmarks ([`Bookmark::bytes`]).
+    /// identity prefix kept for script consolidation, the bookmarks ([`Bookmark::bytes`]) and the
+    /// redo steps parked by symbol editing entries that were undone.
     pub fn bytes(&self) -> usize {
         let prefix = self.swatch_prefix.as_ref().map_or(0, SwatchPrefix::bytes);
         let bookmarks = self.bookmarks.iter().map(Bookmark::bytes).sum::<usize>();
-        let parked = self.symbol_edit_return.chain().skip(1).flat_map(|back| back.redo.iter());
+        let parked = self.symbol_edit_return.chain().skip(self.first_parked_return()).flat_map(|back| back.redo.iter());
         self.undo.iter().chain(&self.redo).chain(parked).map(|e| e.bytes).sum::<usize>().saturating_add(prefix).saturating_add(bookmarks)
+    }
+
+    /// Where the parked returns start in the chain of the symbol editing return: 0 once the step
+    /// that entered symbol editing for it is among the redo steps, else 1, because leaving symbol
+    /// editing now can give its redo steps back.
+    fn first_parked_return(&self) -> usize {
+        let top = &self.symbol_edit_return;
+        usize::from(!self.redo.iter().any(|e| top.entered_by(e)))
     }
 
     /// The bookmarks, in the order they were added. [`History::bookmark_row`] gives a bookmark
@@ -1063,12 +1072,13 @@ impl History {
     }
 
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the
-    /// step that entered symbol editing for the return now is gone. If the current return has the
-    /// same entry and redo, restores its saved `outer` chain, including any trimmed parked redo,
-    /// while keeping the current `before` states of matching links.
+    /// step that entered symbol editing for the return now is gone. If the current return is for the
+    /// same entry, restores its saved redo steps and `outer` chain, including any trimmed parked
+    /// redo, while keeping the current `before` states of matching links.
     pub(crate) fn restore_symbol_edit_return(&mut self, mut saved: crate::cmd::symboledit::Return) {
         let now = &self.symbol_edit_return;
-        let same = now.entry == saved.entry && Arc::ptr_eq(&now.redo, &saved.redo);
+        // An entry's redo steps change only when the memory budget lets them go.
+        let same = now.entry == saved.entry && (now.entry.is_some() || Arc::ptr_eq(&now.redo, &saved.redo));
         if same {
             let before_changed = |(live, snapshot): (&crate::cmd::symboledit::Return, &crate::cmd::symboledit::Return)| {
                 live.before.as_ref().map(Arc::as_ptr) != snapshot.before.as_ref().map(Arc::as_ptr)
@@ -1094,6 +1104,7 @@ impl History {
                     outer = &mut snapshot.outer;
                 }
             }
+            self.symbol_edit_return.redo = saved.redo;
             self.symbol_edit_return.outer = saved.outer;
             return;
         }
@@ -1245,16 +1256,24 @@ impl History {
         self.trim_redo(n, holds);
     }
 
-    /// Lets go of the returns the symbol editing return holds ([`crate::cmd::symboledit::Return::outer`])
-    /// once their entering steps are out of reach, with the redo steps they saved. An open undo
-    /// group keeps its own copy, which canceling it puts back.
+    /// Lets go of the symbol editing return and the returns it holds
+    /// ([`crate::cmd::symboledit::Return::outer`]) once their entering steps are out of reach, with
+    /// the redo steps they saved. An open undo group keeps its own copy, which canceling it puts
+    /// back. A script's working history keeps them all: the entering steps are in the history the
+    /// run started from.
     fn release_unreachable_returns(&mut self, holds: Holds<'_>) {
-        if self.symbol_edit_return.outer.is_none() {
+        let top = &self.symbol_edit_return;
+        if self.swatch_prefix.is_some() || (top.entry.is_none() && top.outer.is_none()) {
             return;
         }
         let steps = || self.steps().chain(holds.group.into_iter().flat_map(crate::UndoGroup::saved_redo));
-        let keep = reachable_returns(&self.symbol_edit_return, |back| steps().any(|e| back.entered_by(e))).len();
-        self.symbol_edit_return.cut_after(keep.max(1));
+        let keep = reachable_returns(top, |back| steps().any(|e| back.entered_by(e))).len();
+        if keep == 0 && top.entry.is_some() {
+            self.symbol_edit_return = Default::default();
+        } else {
+            // A return without a recorded entering step stays.
+            self.symbol_edit_return.cut_after(keep.max(1));
+        }
     }
 
     /// Dropped undo steps have already been applied. A working script keeps only their
@@ -1418,7 +1437,11 @@ fn trim_parked_redo(histories: &mut [(&mut History, Holds<'_>)], budget: usize) 
     let mut total = total_history_bytes(histories);
     while total > budget
         && histories.iter_mut().any(|(h, holds)| {
-            if h.held || !h.symbol_edit_return.drop_outermost_redo() {
+            if h.held {
+                return false;
+            }
+            let first = h.first_parked_return();
+            if !h.symbol_edit_return.drop_outermost_redo(first) {
                 return false;
             }
             h.prune_bookmarks(*holds);

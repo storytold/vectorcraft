@@ -2915,6 +2915,11 @@ impl Session {
             st.recovery.clone_from(&b.recovery);
             if changed {
                 let before = st.saved_from(&b.doc);
+                // When the run only entered symbol editing, the run's step is the entering step from now on.
+                let back = &mut st.history.symbol_edit_return;
+                if back.before.as_ref().is_some_and(|d| Arc::ptr_eq(d, &before)) {
+                    back.entry = None;
+                }
                 // A step of the run's own goes back to what Transform Again repeated before the run.
                 let repeat = crate::history::TransformAgain::at(b);
                 let after = st.history_transform_again.replace(repeat);
