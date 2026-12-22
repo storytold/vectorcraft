@@ -53,8 +53,9 @@ pub(crate) use symbols::{
     place_xf, sampled_instance_stays_linked, set_natural_size, store_symbol, stored_natural_size,
 };
 use symbols::{
-    symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_instance_reset_transform, symbol_list, symbol_new, symbol_options,
-    symbol_place, symbol_replace, symbol_select_instances, symbol_set_current, symbol_sort, symbol_spray, symbol_unused, symbol_update,
+    symbol_adjust, symbol_break_link, symbol_delete, symbol_duplicate, symbol_duplicate_linked, symbol_instance_reset_transform, symbol_list,
+    symbol_new, symbol_options, symbol_place, symbol_replace, symbol_select_instances, symbol_set_current, symbol_sort, symbol_spray, symbol_unused,
+    symbol_update,
 };
 
 const SIZES_KEY: &str = vectorcraft_doc::SYMBOL_SIZES;
@@ -220,6 +221,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{name?, ids?|id?, registration?: 0..8 (9-point grid, 4 = centre; Symbol Options › Registration), exportType?: movieClip (default)|graphic, nineSlice?: bool, nineSliceGuides?: array, type?: static (default)|dynamic (Symbol Options › Symbol Type), alignToPixelGrid?: bool (default false; Symbol Options › Align to Pixel Grid), keepArt?: false} make a symbol from the selection and replace it with an instance, or with keepArt: true leave the selection as ordinary art where it is, still selected, with id null; a frame of threaded text in the selection that becomes an instance leaves its thread with the text it shows, which the symbol's art holds; nineSlice is Symbol Options › Enable Guides for 9-Slice Scaling, nineSliceGuides [left, top, right, bottom] as fractions of the natural size in from each edge, each -16..16 (below 0 or above 1 puts a guide outside the art), with left + right < 1 and top + bottom < 1 (default a quarter each); an instance of a symbol with guides keeps its corners' size when scaled, its edges stretch along their length and its center in both directions; alignToPixelGrid keeps the symbol's instances on the pixel grid as symbol.options describes → {name, id, registration, exportType, nineSlice, type, alignToPixelGrid}",
             has_selection,
             symbol_new
+        ),
+        cmd!(
+            "symbol.duplicateLinked",
+            "Duplicate Linked",
+            ["Object"],
+            None,
+            "{ids?|id?, dx?, dy?} create a linked copy offset from the selected artwork (dx and dy default to the Paste Offset preference, in points); a single symbol instance keeps its existing definition; other artwork becomes a shared static symbol, and both instances use it. The selected objects keep their order in the symbol, and its instance takes the frontmost one's place in the stacking order, as object.group places its group, so an unselected object between two of them ends up behind it; an object in a compound path or compound shape stands for the outermost one it is in, and a clipping path without its clip group is an error. The new instance is selected, and the operation is one undo step. Edit the shared artwork with symbol.edit or make one instance independent with symbol.breakLink → {name, original, id}",
+            has_selection,
+            symbol_duplicate_linked
         ),
         cmd!(
             "symbol.options",
@@ -422,12 +432,15 @@ fn set_unknown(s: &mut Session, key: &str, v: Option<Value>) -> Result<()> {
 
 /// The selection as one art node (a group for several objects), ids kept.
 pub(crate) fn selection_art(s: &Session, p: &Value) -> Result<Option<Node>> {
-    let d = &s.doc()?.doc;
-    let ids = roots(s, p)?;
+    Ok(art_of(&s.doc()?.doc, &roots(s, p)?))
+}
+
+/// The objects `ids` as one art node (a group for several objects, in the order of `ids`), ids kept.
+fn art_of(d: &Document, ids: &[NodeId]) -> Option<Node> {
     let nodes: Vec<Node> = ids.iter().filter_map(|id| d.node(*id).cloned()).collect();
-    Ok(match nodes.len() {
+    match nodes.len() {
         0 => None,
         1 => nodes.into_iter().next(),
         _ => Some(Node::group(NodeId(0), nodes.into_iter().map(Arc::new).collect())),
-    })
+    }
 }
