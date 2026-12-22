@@ -76,7 +76,8 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     let mut depths = HashMap::new();
     let below = rules.below && nodes.iter().all(|n| plain_symbol_depth(doc, n, false, DEEPEST, &mut depths).is_some());
     let rules = Rules { below, ..*rules };
-    let only_drawn_leaf = nodes.iter().map(drawn_leaves).sum::<usize>() == 1;
+    let mut leaves = HashMap::new();
+    let only_drawn_leaf = nodes.iter().map(|n| drawn_leaves(doc, n, &mut leaves)).sum::<usize>() == 1;
     let walked = |seen, clip_elements_left, evaluated_left| {
         let mut walk = Walk {
             doc,
@@ -208,15 +209,36 @@ pub fn paint_bounds(doc: &Document, nodes: &[Node]) -> Vec<Rect> {
     out
 }
 
-fn drawn_leaves(n: &Node) -> usize {
+/// How many leaf objects `n` draws, counted up to two, with the counts of the symbols met so far.
+/// An instance with changes of its own can show objects that its symbol does not: it counts as two.
+fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a str, usize>) -> usize {
     if not_drawn(n, false) || n.opacity <= 0.0 {
         return 0;
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            children.iter().skip(usize::from(n.clips() && !paints_clip(n))).map(|c| drawn_leaves(c)).sum()
+            let mut leaves = 0;
+            for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
+                leaves += drawn_leaves(doc, c, symbols);
+                if leaves > 1 {
+                    break;
+                }
+            }
+            leaves
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => usize::from(n.appearance.items.iter().any(shows)),
+        NodeKind::SymbolInstance { symbol, .. } if n.extras().symbol_overrides.is_empty() => {
+            if let Some(leaves) = symbols.get(symbol.as_str()) {
+                return *leaves;
+            }
+            // A symbol inside its own art is not followed.
+            symbols.insert(symbol, 2);
+            let leaves = doc.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| drawn_leaves(doc, &s.art, symbols));
+            symbols.insert(symbol, leaves);
+            leaves
+        }
+        // They can hold several.
+        NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => 2,
         _ => 1,
     }
 }

@@ -320,13 +320,18 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     // `as_drawn` is the document when `n` is drawn as it is stored, so that its halftone can be made
     // again: symbols, tiles, the members of live objects and art under another effect are placed or
     // changed first.
-    fn may_leave_strokes(n: &Node, as_drawn: Option<&Document>, hidden_layers: bool, live_member: bool) -> bool {
+    fn may_leave_strokes(
+        n: &Node,
+        as_drawn: Option<&Document>,
+        brushed: &dyn Fn(&AppearanceItem) -> bool,
+        hidden_layers: bool,
+        live_member: bool,
+    ) -> bool {
         if !n.visible && !live_member && !(hidden_layers && matches!(n.kind, NodeKind::Layer { .. })) {
             return false;
         }
-        // Placed documents, brushes, inline graphics and type frames can bring in a halftone that is
-        // not looked for here.
-        let brushed = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some());
+        // Placed documents, inline graphics and type frames can bring in a halftone that is not
+        // looked for here.
         let brings_art = match &n.kind {
             NodeKind::PlacedDocument(_) => true,
             NodeKind::Text(t) => t.type_path_appearance().is_some() || t.runs.iter().any(|r| r.inline.is_some()),
@@ -348,7 +353,7 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
         }
         let live = vectorcraft_doc::live::is_live(n);
         let as_drawn = as_drawn.filter(|_| !live);
-        let within = |m: &Node| may_leave_strokes(m, as_drawn, hidden_layers, live);
+        let within = |m: &Node| may_leave_strokes(m, as_drawn, brushed, hidden_layers, live);
         n.children().is_some_and(|ch| ch.iter().any(|c| within(c))) || n.extras().mask.as_ref().is_some_and(|m| within(&m.art))
     }
 
@@ -359,8 +364,30 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     let artwork = used.as_ref().unwrap_or(&*artwork);
     let tiles = artwork.patterns.iter().flat_map(|p| &p.art);
     let mut placed = artwork.symbols.iter().map(|s| &s.art).chain(tiles);
-    let written = placed.any(|n| may_leave_strokes(n, None, hidden_layers, false))
-        || without_lobe_fallback(|| artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), hidden_layers, false)));
+    // Whether a stroke's brush has art with a halftone, or with art of its own that can have one.
+    let brushes = vectorcraft_brush::BrushLookup::default();
+    let known = std::cell::RefCell::new(std::collections::HashMap::new());
+    let brushed = |item: &AppearanceItem| {
+        let AppearanceItem::Stroke(stroke) = item else { return false };
+        let Some(brush) = brushes.stroke(doc, stroke).filter(|_| stroke.visible) else { return false };
+        let nested = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some());
+        // The lookup keeps each brush, so its address stands for it.
+        let key = Arc::as_ptr(&brush);
+        if let Some(held) = known.borrow().get(&key) {
+            return *held;
+        }
+        let mut held = false;
+        for part in brush.art() {
+            part.walk(&mut |n| {
+                let brings_art = matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::Text(_));
+                held |= brings_art || has_halftone(n) || n.extras().mask.is_some() || n.appearance.items.iter().any(nested);
+            });
+        }
+        known.borrow_mut().insert(key, held);
+        held
+    };
+    let written = placed.any(|n| may_leave_strokes(n, None, &brushed, hidden_layers, false))
+        || without_lobe_fallback(|| artwork.layers.iter().any(|n| may_leave_strokes(n, Some(artwork), &brushed, hidden_layers, false)));
     if !written {
         restore_uncut_strokes(before);
     }

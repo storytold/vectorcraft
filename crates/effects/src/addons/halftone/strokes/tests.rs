@@ -465,9 +465,20 @@ fn a_clipped_shadow_beside_later_see_through_art_keeps_the_white_stroke() {
     assert_eq!(alone.art[0].appearance.items, [fill(BLACK)]);
     assert_eq!(alone.above.len(), 1);
 
-    let together = apart(vec![n.clone(), group(7, vec![later])]);
+    let together = apart(vec![n.clone(), group(7, vec![later.clone()])]);
     assert_eq!(together.art[0], n);
     assert_eq!(together.above.len(), 1);
+
+    // The same in a symbol: alone, and with the later object.
+    for (members, sampled) in [(vec![n.clone()], 0), (vec![n, later], 1)] {
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols.push(Symbol { name: "Mark".into(), art: Arc::new(group(7, members)), dynamic: false });
+        let placed = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        let out = without_white_strokes(&d, vec![placed], &RULES);
+        let mut stroked = 0;
+        out.art.iter().for_each(|n| n.walk(&mut |n| stroked += usize::from(n.appearance.stroke().is_some())));
+        assert_eq!((stroked, out.above.len()), (sampled, 1));
+    }
 }
 
 #[test]
