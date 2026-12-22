@@ -31,7 +31,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -462,6 +462,18 @@ fn held_aki(v: f64) -> f64 {
     if v.is_nan() { 0.0 } else { v.clamp(0.0, MAX_AKI) }
 }
 
+/// Character Rotation `v` as the reader reads key 10 back: its remainder after whole turns
+/// (exact), written to eight decimals; one that reaches a whole turn there comes back as 0 (360°
+/// is upright), and below that the rounding is within the tolerance of the other lengths. 0 for
+/// a value that is not finite.
+fn held_turn(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let turn = v % 360.0;
+    if ((turn * 1e8).round() / 1e8).abs() >= 360.0 { 0.0 } else { turn }
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
 /// fonts already resolved; `scripts` are the proportions the text settings hold.
 fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
@@ -486,6 +498,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             leading: s.leading,
             tracking: s.tracking.round(),
             baseline_shift: s.baseline_shift,
+            rotation: held_turn(s.rotation),
             h_scale: s.h_scale,
             v_scale: s.v_scale,
             fill: unlinked(&s.fill),
@@ -1038,6 +1051,12 @@ impl TextDoc {
             (8, V::Int(num(st.tracking, 0.0).round() as i64)),
             (9, real(num(st.baseline_shift, 0.0) / scale)),
         ]);
+        // Character Rotation in degrees, counter-clockwise, as the reader reads key 10. No key is
+        // upright: neither the stories' character attributes nor `[Normal Character Style]` set one.
+        let turn = held_turn(st.rotation);
+        if turn != 0.0 {
+            d.push((10, real(turn)));
+        }
         let caps = if st.all_caps {
             2
         } else if st.small_caps.is_some() {

@@ -4834,9 +4834,10 @@ fn editing_text() -> String {
         "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceCMYK XN\n[ 4 0 0 4 10 30 ] 2 1 0 Xh\n[ 4 0 0 4 10 30 ] 0 0 2 1 2 1 8 4 1 0 0 0 4 4 0 0\n\
          %%BeginData: 18\rXI\nff000000000000ff80ff\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
-        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
+        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex: it
+        // ends with `F`, as Illustrator writes a mask it colorizes (`N` leaves one black).
         "0 0 0 1 (Black global) 0.4 0 Xk\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 10 30 ] 9 2 0 Xh\n\
-         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nN"
+         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nF"
             .into(),
     ]
     .join("\n");
@@ -9200,6 +9201,79 @@ fn symbols_in_symbols_are_drawn_only_so_deep() {
             assert!(!s.doc().unwrap().doc.too_deep(None), "{cmd} {p}");
         }
     });
+}
+
+/// The PDF writer draws art as deep as it may be on a 640 KB stack. The 1 MB of a Windows main
+/// thread then has room for larger frames there and for what called the writer.
+#[test]
+fn art_as_deep_as_it_is_drawn_exports_to_pdf_on_a_small_stack() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+    use vectorcraft_doc::{Appearance, Knockout, Node, NodeKind, PatternDef, Symbol};
+    fn square(doc: &mut Document, fill: Paint) -> Node {
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+        Node::path(doc.alloc_id(), square, Appearance::basic(fill, Paint::None, 0.0))
+    }
+    fn red() -> Paint {
+        Paint::solid(Color::rgb8(200, 0, 0))
+    }
+    // Only the deepest object is green.
+    fn green() -> Paint {
+        Paint::solid(Color::rgb8(0, 255, 0))
+    }
+    let instance =
+        |doc: &mut Document, of: String| Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: of, xf: craft_geom::Affine::IDENTITY });
+    let pattern = |of: String| Paint::Pattern { pattern: of, xf: craft_geom::Affine::IDENTITY };
+    // Symbols in one another, each one's art `levels` groups of a kind around the next instance.
+    let nested = |levels: usize, group: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut doc = nested_document(1);
+        // Under the layer and the first instance.
+        let symbols = (MAX_DRAWN_DEPTH - 2) / (levels + 1);
+        for i in 0..symbols {
+            let inner = if i + 1 < symbols { instance(&mut doc, format!("s{}", i + 1)) } else { square(&mut doc, green()) };
+            let art = (0..levels).fold(inner, |inner, _| group(&mut doc, inner));
+            doc.symbols.push(Symbol { dynamic: false, name: format!("s{i}"), art: std::sync::Arc::new(art) });
+        }
+        let first = instance(&mut doc, "s0".into());
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, first).unwrap();
+        doc
+    };
+    let plain = |doc: &mut Document, inner: Node| Node::group(doc.alloc_id(), vec![std::sync::Arc::new(inner)]);
+    let clipped = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(square(doc, red())), std::sync::Arc::new(inner)];
+        Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true })
+    };
+    let knockout = |doc: &mut Document, inner: Node| {
+        let children = vec![std::sync::Arc::new(inner), std::sync::Arc::new(square(doc, red()))];
+        let mut group = Node::group(doc.alloc_id(), children);
+        group.knockout = Knockout::On;
+        group
+    };
+    // Patterns painted with one another.
+    let mut patterns = nested_document(1);
+    for i in 0..MAX_DRAWN_DEPTH - 2 {
+        let fill = if i + 3 < MAX_DRAWN_DEPTH { pattern(format!("p{}", i + 1)) } else { green() };
+        let tile = square(&mut patterns, fill);
+        patterns.patterns.push(PatternDef::new(&format!("p{i}"), vec![std::sync::Arc::new(tile)]));
+    }
+    let painted = square(&mut patterns, pattern("p0".into()));
+    let layer = patterns.layers[0].id;
+    patterns.insert(Some(layer), usize::MAX, painted).unwrap();
+    for (what, doc) in [
+        ("instances", nested(0, &plain)),
+        // Six symbols, each one's art 21 deep, under the layer and an instance: all 128 levels.
+        ("groups", nested(20, &plain)),
+        ("clipping groups", nested(20, &clipped)),
+        ("knockout groups", nested(20, &knockout)),
+        ("patterns", patterns),
+    ] {
+        assert!(!doc.clone().limit_depth(), "{what}: within the caps");
+        let export = move || vectorcraft_engine::export_pdf(&doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+        let pdf = std::thread::Builder::new().stack_size(640 << 10).spawn(export).unwrap().join().unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.contains(" 0 1 0 rg "), "{what}: the deepest object is written");
+    }
 }
 
 #[test]

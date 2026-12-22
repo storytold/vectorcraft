@@ -165,6 +165,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     let convert = clicked(&Button::new(tl!("Convert to Parametric Shape")).sizing(Sizing::FillWidth).enabled(plain).show(ui));
+    let sliced = app.session.active().is_some_and(|st| {
+        st.selection.objects.iter().any(|id| st.doc.is_editable(*id) && st.doc.node(*id).and_then(read).is_some_and(|shape| shape.sliced()))
+    });
+    let reverse = clicked(&Button::new(tl!("Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
+    let duplicate = clicked(&Button::new(tl!("Duplicate and Reverse Slice")).sizing(Sizing::FillWidth).enabled(sliced).show(ui));
     match id {
         // One undo step per gesture; a cancel reverts it.
         Some(id) => {
@@ -186,6 +191,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if convert {
         run(app, "addon.pathtools.shape.convert", json!({}));
+    } else if reverse {
+        run(app, "addon.pathtools.shape.reverseSlice", json!({}));
+    } else if duplicate {
+        run(app, "addon.pathtools.shape.duplicateReverseSlice", json!({}));
     }
 }
 

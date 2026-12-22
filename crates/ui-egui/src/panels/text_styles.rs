@@ -83,7 +83,7 @@ pub(crate) struct StylesPanel {
 /// The styles highlighted in the panel, in the order they were picked, among the styles `listed`; a
 /// highlight made in another document is dropped. A highlight made before the panel first read one (an
 /// action from the panel menu before the list drew) is the active document's.
-fn highlighted(app: &mut VectorcraftApp, kind: Kind, listed: &[&str]) -> Vec<String> {
+fn highlighted<'a>(app: &'a mut VectorcraftApp, kind: Kind, listed: &[&str]) -> &'a [String] {
     let document = app.session.active().map(|st| st.uid);
     let panel = app.ui.text_styles.of(kind);
     if panel.document.is_some_and(|made| Some(made) != document) {
@@ -91,7 +91,7 @@ fn highlighted(app: &mut VectorcraftApp, kind: Kind, listed: &[&str]) -> Vec<Str
     }
     panel.document = document;
     panel.highlight.retain(|n| listed.contains(&n.as_str()));
-    panel.highlight.clone()
+    &panel.highlight
 }
 
 /// Highlights `names` in the panel; the first of them leads.
@@ -215,10 +215,17 @@ fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
 /// Whether any character (paragraph styles: paragraph) the panel acts on differs from the style
 /// attributes `attrs` in one of them.
 fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -> bool {
-    let differs = |m: Map<String, Value>| attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+    let found = std::cell::Cell::new(false);
+    let differs = |m: Map<String, Value>| {
+        let different = attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+        found.set(different);
+        different
+    };
+    // The shared readers still visit the selection. An empty definition has nothing to compare,
+    // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => shared(app, |s| differs(textstyles::char_attrs(s))),
-        Kind::Para => shared_para(app, |p| differs(textstyles::para_attrs(p))),
+        Kind::Char => shared(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_attrs(s)))),
+        Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)
 }
@@ -294,12 +301,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
     highlighted(app, kind, &listed);
     if let Some(name) = take_made(app, kind) {
         highlight_made(app, kind, vec![name]);
+        highlighted(app, kind, &listed);
     }
-    let names = highlighted(app, kind, &listed);
     let panel = app.ui.text_styles.of(kind);
-    let (lead, anchor, reveal) = (panel.lead.clone(), panel.anchor.clone(), panel.reveal.take());
+    let reveal = panel.reveal.take();
     let scope = (panel.document, panel.scope_generation);
-    let mut sel = Selection::new(names.iter().filter_map(|n| id_of(n)).collect(), lead.as_deref().and_then(id_of), anchor.as_deref().and_then(id_of));
+    let mut sel = Selection::new(
+        panel.highlight.iter().filter_map(|n| id_of(n)).collect(),
+        panel.lead.as_deref().and_then(id_of),
+        panel.anchor.as_deref().and_then(id_of),
+    );
     let cur_id = current(app, kind).and_then(|n| match n {
         None => Some(0),
         Some(n) => id_of(&n),
@@ -319,11 +330,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
     }
     // The framework's row menu and footer drag use list indices that are local to this document.
     let out = ui.push_id(("text-styles-document", kind.panel_kind(), scope), |ui| list.show(ui)).inner;
-    let name_of = |id: &u64| listed.get(*id as usize).map(|n| n.to_string());
+    let name_of = |id: &u64| listed.get(*id as usize).copied();
     let panel = app.ui.text_styles.of(kind);
-    panel.highlight = sel.items.iter().filter_map(name_of).collect();
-    panel.lead = sel.lead.as_ref().and_then(name_of);
-    panel.anchor = sel.anchor.as_ref().and_then(name_of);
+    if panel.highlight.iter().map(String::as_str).ne(sel.items.iter().filter_map(name_of)) {
+        panel.highlight = sel.items.iter().filter_map(name_of).map(str::to_owned).collect();
+    }
+    let lead = sel.lead.as_ref().and_then(name_of);
+    if panel.lead.as_deref() != lead {
+        panel.lead = lead.map(str::to_owned);
+    }
+    let anchor = sel.anchor.as_ref().and_then(name_of);
+    if panel.anchor.as_deref() != anchor {
+        panel.anchor = anchor.map(str::to_owned);
+    }
     if let Some(msg) = out.status {
         app.status(msg.text.as_str());
     }
