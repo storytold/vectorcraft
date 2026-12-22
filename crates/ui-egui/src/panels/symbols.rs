@@ -81,9 +81,9 @@ struct SymbolPictures<'a> {
 }
 
 impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
-    /// The key already names the symbol's content, so one key has one picture.
+    /// The key names the symbol's content. Stroke trimming can change how it is drawn.
     fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(key)
+        Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
     }
 
     /// Rendered on the UI thread, which the store limits to a few renders a pass. An art picture is
@@ -139,7 +139,7 @@ pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Docu
 /// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
 /// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
 /// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
-/// through ink planes), so a thumbnail renders again when one of those changes and stays cached when
+/// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
 /// anything else does.
 pub(crate) struct Thumbs {
     keys: HashMap<String, u64>,
@@ -157,7 +157,7 @@ impl Thumbs {
             counters::KEYED.with(|c| c.set(c.get() + 1));
             let deps = art_resources(doc, [&*s.art]);
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).hash(&mut h);
+            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, super::color_key()).hash(&mut h);
             keys.entry(s.name.clone()).or_insert(h.finish());
             kept.push((Arc::downgrade(&s.art), deps));
         }
@@ -171,20 +171,20 @@ impl Thumbs {
     }
 }
 
-/// [`Thumbs`] of document `doc` at `revision`.
+/// [`Thumbs`] of document `doc` at `revision` and the current color context.
 pub(crate) fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision, || Thumbs::of(doc)))
+    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
 }
 
-/// [`Thumbs`] of symbol library `lib`.
+/// [`Thumbs`] of symbol library `lib` and the current color context.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
         static MEMO: RefCell<Memo<SymbolLibrary, Thumbs>> = RefCell::new(Memo::default());
     }
-    MEMO.with(|m| m.borrow_mut().get(lib, 0, || Thumbs::of(&lib.doc)))
+    MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
 }
 
 /// Symbol thumbnails' keys worked out and thumbnails rendered on this test thread.
@@ -328,16 +328,14 @@ fn instance_flags(app: &VectorcraftApp) -> InstanceFlags {
 
 /// The names of the symbols the instances `ids` of `doc` are instances of, each once and sorted.
 fn symbol_names(doc: &Document, ids: &[NodeId]) -> Vec<String> {
-    let mut names: Vec<String> = ids
+    let names: std::collections::BTreeSet<&str> = ids
         .iter()
         .filter_map(|id| match doc.node(*id).map(|n| &n.kind) {
-            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.clone()),
+            Some(NodeKind::SymbolInstance { symbol, .. }) => Some(symbol.as_str()),
             _ => None,
         })
         .collect();
-    names.sort();
-    names.dedup();
-    names
+    names.into_iter().map(str::to_owned).collect()
 }
 
 /// The names of the symbols the selected instances are instances of, each once, looked up once per
@@ -488,7 +486,11 @@ fn selected_shared_symbol(app: &mut VectorcraftApp) -> Option<String> {
 pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let Some(shared) = selected_shared_symbol(app) else { return false };
     let Some(st) = app.session.active() else { return false };
-    let entries: Vec<Entry<String>> = st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect();
+    thread_local! {
+        static REPLACE_ROWS: RefCell<Memo<Document, Vec<Entry<String>>>> = RefCell::new(Memo::default());
+    }
+    let entries = REPLACE_ROWS
+        .with(|m| m.borrow_mut().get(&st.doc, st.revision, || st.doc.symbols.iter().map(|s| Entry::new(s.name.clone(), s.name.clone())).collect()));
     // Reset: Reset Transformation, enabled while an instance's scale, rotation or shear differs
     // from its symbol's.
     let transformed = transformed_instances_selected(app);
@@ -504,7 +506,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
                 .clicked();
         // The select reports a pick of another symbol only.
         let replace = Field::new(tl!("Replace:"))
-            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), &entries).show(ui))
+            .show(ui, |ui, _| Select::new(tl!("Replace:"), Bind::given(shared.clone()), entries.as_slice()).show(ui))
             .inner
             .and_then(|out| out.events.committed().cloned());
         let reset = Button::new(tl!("Reset")).tooltip(tl!("Reset Transformation")).enabled(transformed).show(ui).clicked();
@@ -1002,6 +1004,13 @@ impl LibraryKind for SymbolLibraries {
     }
     fn get(app: &VectorcraftApp, id: &str) -> Option<(String, Self::Lib)> {
         let (info, lib) = symbollib::library(&app.session, id)?;
+        let panel = library_panel::panel_id(Self::KIND, id);
+        if let Some(shown) = library_panel::cached_library::<Self>(&panel)
+            && shown.len() == lib.len()
+            && shown.first().is_none_or(|symbol| Arc::ptr_eq(&symbol.lib, &lib))
+        {
+            return Some((info.name, shown));
+        }
         let shown = (0..lib.len()).map(|index| LibSymbol { lib: lib.clone(), index }).collect();
         Some((info.name, Arc::new(shown)))
     }
@@ -1011,7 +1020,7 @@ impl LibraryKind for SymbolLibraries {
     fn path(app: &VectorcraftApp, id: &str) -> Option<String> {
         app.session.symbol_libraries.path(id).map(str::to_string)
     }
-    /// [`get`](LibraryKind::get) wraps the library anew each time: by the library the symbols are in.
+    /// Compare the original library even if its wrapper was rebuilt.
     fn same(a: &Self::Lib, b: &Self::Lib) -> bool {
         a.len() == b.len() && a.first().zip(b.first()).is_none_or(|(a, b)| Arc::ptr_eq(&a.lib, &b.lib))
     }

@@ -156,6 +156,10 @@ impl StackDialog for RunQuestion {
     fn preview_color(&mut self, key: &str, color: Option<craft::theme::Srgba>) {
         self.0.preview_color(key, color);
     }
+
+    fn drawn_colors(&mut self, drawn: Option<craft::ui::dialog::DrawnColors>) {
+        self.0.drawn_colors(drawn);
+    }
 }
 
 /// The question a run asks when it has added a great deal.
@@ -539,11 +543,13 @@ pub(crate) fn asking_to_print(app: &VectorcraftApp) -> bool {
 /// panel in an icon column's flyout shows beside them ([`VectorcraftApp::dialog_has_keys`]), so
 /// neither is counted.
 pub(crate) fn busy(app: &VectorcraftApp) -> bool {
-    let other = |host: &mut DialogHost| {
-        let open = host.open_dialogs();
-        !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
-    };
-    app.dialog_has_keys() || with_host(app, |host, _| other(host)).unwrap_or(false)
+    app.dialog_has_keys() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false)
+}
+
+/// Whether a dialog other than a script's palettes is open, or a dialog waits to open while none is.
+fn other_than_palettes(host: &DialogHost) -> bool {
+    let open = host.open_dialogs();
+    !host.is_empty() && (open.is_empty() || open.iter().any(|d| d.key.as_deref() != Some(crate::script_palettes::KIND)))
 }
 
 /// Whether the run's question can open now: over nothing, or over the script's ScriptUI dialog
@@ -1056,11 +1062,12 @@ pub(crate) const PRINT_ENABLE_DELAY_SECS: f64 = 1.0;
 
 /// Opens the question before the jobs a script prepared for a printer are sent, once the run has
 /// ended, no question or popup is open and nothing is being typed: while a text field or text on the
-/// canvas has the keyboard it waits, and a later poll opens it.
+/// canvas has the keyboard it waits, and a later poll opens it. A script's palettes stay open beside
+/// the question.
 pub(crate) fn ask_print(app: &mut VectorcraftApp) {
     // Between two queued runs, the jobs the ended run prepared are asked about before the next starts.
     let between_runs = app.session.script_name().is_none();
-    let blocked = app.asking_dialog_open() || with_host(app, |host, _| !host.is_empty()).unwrap_or(false);
+    let blocked = app.asking_dialog_open() || with_host(app, |host, _| other_than_palettes(host)).unwrap_or(false);
     if (app.session.script_running() && !between_runs) || !app.session.script_prints_waiting() || blocked {
         return;
     }
@@ -1225,6 +1232,7 @@ mod tests {
             color: None,
             cmyk_document: false,
             profiles: (None, None),
+            picker_document: None,
         };
         let ctx = egui::Context::default();
         // A script's own confirm with the same text takes Yes.

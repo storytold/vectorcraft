@@ -59,6 +59,11 @@ fn texts(command: &str, params: Value) -> Vec<(String, Rect)> {
     for _ in 0..6 {
         step(&mut h);
     }
+    drawn(&h)
+}
+
+/// The texts the window's last frame painted, as [`texts`] gives them.
+fn drawn(h: &Window) -> Vec<(String, Rect)> {
     crate::tests_labels::text_shapes(h.output())
         .into_iter()
         .map(|(t, transform)| (t.galley.text().trim().trim_end_matches(':').to_owned(), transform * t.visual_bounding_rect()))
@@ -98,6 +103,42 @@ fn the_transform_effect_names_its_reflect_options() {
 fn transform_each_names_its_reference_point() {
     let shown = texts("object.transformEach", json!({}));
     one(&shown, "Reference Point");
+}
+
+/// Smart Punctuation draws Replace In once, over its two choices.
+#[test]
+fn smart_punctuation_names_its_scope_once() {
+    let shown = texts("type.smartPunctuation", json!({}));
+    let heading = one(&shown, "Replace In");
+    for choice in ["Selected Text Only", "Entire Document"] {
+        assert!(heading.bottom() <= one(&shown, choice).top(), "`{choice}` under Replace In");
+    }
+}
+
+/// Rearrange All Artboards draws and names its Move Artwork with Artboard check box, beside Options.
+#[test]
+fn rearrange_artboards_names_its_move_artwork_check_box() {
+    const NAME: &str = "Move Artwork with Artboard";
+    let mut h = window();
+    let (id, params) = crate::menus::click_target("Rearrange All Artboards…", "artboard.rearrange", &Value::Null);
+    crate::menus::invoke(h.state_mut(), &id, params);
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let shown = drawn(&h);
+    let caption = one(&shown, NAME);
+    assert!(all(&shown, "Options").into_iter().any(|options| beside(options, caption)), "`{NAME}` beside Options");
+    assert_eq!(h.query_all_by_role_and_label(egui::accesskit::Role::CheckBox, NAME).count(), 1, "one check box named `{NAME}`");
+}
+
+/// The effects that take a texture file caption its path row with what the row holds.
+#[test]
+fn texture_effects_caption_their_file_row() {
+    for effect in ["distort.glass", "texture.texturizer", "artistic.roughPastels"] {
+        let shown = texts("effect.dialog", json!({"effect": effect}));
+        assert_eq!(all(&shown, "Texture File").len(), 1, "{effect}");
+        assert!(shown.iter().all(|(t, _)| !t.contains("Load Texture")), "{effect}");
+    }
 }
 
 /// Roughen's Relative and Absolute stand on one line, and so do Smooth and Corner.
@@ -265,6 +306,33 @@ fn scroll_down(h: &mut Window, screen: Rect, at: Pos2) -> Vec<(String, Rect)> {
     }
     found.extend(seen(h, screen));
     found
+}
+
+#[test]
+fn document_setup_scrolls_to_the_last_general_option_above_its_footer() {
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 220.0));
+    let mut h = window_in(screen.size());
+    h.state_mut().run("file.documentSetup", json!({})).unwrap();
+    for _ in 0..6 {
+        step(&mut h);
+    }
+    let top = seen(&h, screen);
+    assert!(top.iter().any(|(text, _)| text == "OK"), "the footer is initially in reach");
+    let at = top.iter().find(|(text, _)| text.trim_end_matches(':') == "Units").expect("the General tab's first row").1.center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for _ in 0..30 {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::default(),
+            source: egui::MouseWheelSource::Unknown,
+        });
+        step(&mut h);
+    }
+    let end = seen(&h, screen);
+    assert!(end.iter().any(|(text, _)| text == "Highlight Substituted Glyphs"), "the last option scrolls into view");
+    assert!(end.iter().any(|(text, _)| text == "OK"), "the footer stays in reach");
 }
 
 /// Dialogs whose lists or rows fit themselves to the screen stay on a short screen with every

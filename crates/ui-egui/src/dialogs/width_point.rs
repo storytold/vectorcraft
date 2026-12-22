@@ -383,6 +383,21 @@ enum Target {
 }
 
 impl Target {
+    /// The matched seam pair of `id`'s profile on a closed stroke, when the dialog's points include
+    /// either of its two points.
+    fn matched_seam(&self, app: &VectorcraftApp, id: u64) -> Option<(usize, usize)> {
+        let active = app.session.active()?;
+        let profile = active.doc.node(NodeId(id))?.appearance.stroke()?.profile.as_ref()?;
+        let (a, b) = profile.seam()?;
+        let includes = |i| i == a || i == b;
+        let selected = match self {
+            Self::One { index, .. } => index.is_some_and(includes),
+            Self::Several { open, .. } => open.iter().any(|e| includes(e.index)),
+        };
+        (selected && WidthProfile::matched_seam(&profile.points).is_some() && vectorcraft_tools::distort::closed_stroke(&active.doc, NodeId(id)))
+            .then_some((a, b))
+    }
+
     /// How many sets of side widths the dialog shows.
     fn sets(&self) -> usize {
         match self {
@@ -399,6 +414,8 @@ struct Form {
     path: u64,
     /// The document's UID and revert count when the dialog opened.
     doc: Option<(u64, u64)>,
+    /// The matched seam if it was part of the edit when the dialog opened.
+    seam: Option<(usize, usize)>,
     /// Adjust Adjoining Width Points.
     adjust: bool,
     target: Target,
@@ -409,6 +426,7 @@ impl Default for Form {
         Form {
             path: 0,
             doc: None,
+            seam: None,
             adjust: false,
             target: Target::Several { open: Vec::new(), points: Vec::new(), discontinuous: false, linked: [false; 2] },
         }
@@ -428,6 +446,7 @@ enum Pressed {
 struct Filed {
     pressed: Pressed,
     form: Form,
+    select_on_change: bool,
 }
 
 /// An entry's opening widths and the identities of the gesture's last writes.
@@ -502,11 +521,22 @@ pub(crate) struct WidthPointDialog {
     choice: Pressed,
     /// Per-field gesture state outside the values OK and Delete compare.
     gestures: [[Gesture; 3]; 2],
+    /// Select `form.path` if this confirmation changes the document while it is unselected
+    /// (when opened from a Width tool double-click).
+    select_on_change: bool,
 }
 
 impl WidthPointDialog {
-    fn new(form: Form, lengths: LengthUnits) -> Self {
-        WidthPointDialog { id: dialog_id(KIND), form, lengths, held: HeldAnswer::new(), choice: Pressed::Ok, gestures: Default::default() }
+    fn new(form: Form, lengths: LengthUnits, select_on_change: bool) -> Self {
+        WidthPointDialog {
+            id: dialog_id(KIND),
+            form,
+            lengths,
+            held: HeldAnswer::new(),
+            choice: Pressed::Ok,
+            gestures: Default::default(),
+            select_on_change,
+        }
     }
 }
 
@@ -652,7 +682,7 @@ impl StackDialog for WidthPointDialog {
             _ => None,
         };
         if let Some(pressed) = pressed.filter(|_| !waiting) {
-            self.held.file(Filed { pressed, form: self.form.clone() });
+            self.held.file(Filed { pressed, form: self.form.clone(), select_on_change: self.select_on_change });
         }
         if self.held.refusal().is_some_and(|(_, filed)| filed.form != self.form) {
             self.held.clear_refusal();
@@ -676,7 +706,7 @@ impl StackDialog for WidthPointDialog {
         }
         if !self.held.is_waiting() {
             let pressed = std::mem::take(&mut self.choice);
-            self.held.file(Filed { pressed, form: self.form.clone() });
+            self.held.file(Filed { pressed, form: self.form.clone(), select_on_change: self.select_on_change });
         }
         None
     }
@@ -793,6 +823,14 @@ impl StackDialog for WidthPointDialog {
 /// adjustAdjoining?}`). Opening only samples the stroke: confirmation creates the point.
 /// Adjoining adjustment defaults to false. Either half of a discontinuous point opens both.
 pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_with(app, p, false)
+}
+
+pub(crate) fn open_from_tool(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    open_with(app, p, true)
+}
+
+fn open_with(app: &mut VectorcraftApp, p: &Value, select_on_change: bool) -> Result<Value, String> {
     let id = p.get("id").and_then(Value::as_u64).ok_or("give the path `id`")?;
     let active = app.session.active().ok_or("no document")?;
     let document = (active.uid, active.reverts);
@@ -821,7 +859,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         None => one_point(app, id, index, p)?,
     };
-    let dialog = WidthPointDialog::new(Form { path: id, doc: Some(document), adjust, target }, stroke_lengths(app));
+    let seam = target.matched_seam(app, id);
+    let dialog = WidthPointDialog::new(Form { path: id, doc: Some(document), seam, adjust, target }, stroke_lengths(app), select_on_change);
     app.dialogs().ok_or("no window")?.with(|host| host.open(dialog));
     Ok(Value::Null)
 }
@@ -904,12 +943,23 @@ fn opened_profile(app: &VectorcraftApp, id: u64, open: &[Entry]) -> Result<(Widt
 /// from the widths when the dialog opened, and a point next to two changed points takes both
 /// changes, in path order.
 fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], adjust: bool) -> Result<Vec<[f64; 3]>, String> {
-    let (WidthProfile { points: old }, half) = opened_profile(app, id, open)?;
+    let (profile, half) = opened_profile(app, id, open)?;
     if open.len() != new.len() || open.iter().zip(new).any(|(o, e)| o.index != e.index) {
         return Err("no such width point".into());
     }
+    let seam = profile
+        .seam()
+        .zip(WidthProfile::matched_seam(&profile.points))
+        .filter(|_| app.session.active().is_some_and(|s| vectorcraft_tools::distort::closed_stroke(&s.doc, NodeId(id))));
+    let seam_entry = |i| seam.is_some_and(|((a, b), _)| i == a || i == b);
+    let seam_edit = new.iter().find(|e| seam_entry(e.index));
+    let assigned = seam_edit.map(|e| (e.left / half, e.right / half));
+    let old = profile.points;
     let mut points = old.clone();
-    let selected = |j: usize| open.binary_search_by_key(&j, |o| o.index).is_ok();
+    // A smooth seam is not a point of its own: the nearest points are looked for round the loop
+    // past it, and it stays on the curve through the edited points.
+    let round = assigned.is_none() && app.session.active().is_some_and(|s| vectorcraft_tools::distort::runs_round(&s.doc, NodeId(id)));
+    let selected = |j: usize| ((round || assigned.is_some()) && seam_entry(j)) || open.binary_search_by_key(&j, |o| o.index).is_ok();
     // The nearest unselected point before and after each point.
     let (mut prev, mut next) = (vec![None; old.len()], vec![None; old.len()]);
     let mut last = None;
@@ -926,15 +976,16 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
             last = Some(j);
         }
     }
+    // The first and last unselected points, next to each other round a smooth seam.
+    let (first, last) = ((0..old.len()).find(|j| !selected(*j)), (0..old.len()).rev().find(|j| !selected(*j)));
+    let mut incoming_adjustment = None;
     for (o, e) in open.iter().zip(new).filter(|_| adjust) {
         if o.left == e.left && o.right == e.right {
             continue;
         }
-        // The point's place; both halves of a discontinuous point measure from the incoming half's.
-        let t = old[if o.sets[0] { o.index } else { o.index.saturating_sub(1) }].0;
         // The nearest unselected point farther than SAME_T from that place on one side.
-        let nearest = |side: &[Option<usize>]| {
-            let mut j = side[o.index];
+        let nearest = |side: &[Option<usize>], index: usize, t: f64| {
+            let mut j = side[index];
             while let Some(k) = j
                 && (old[k].0 - t).abs() <= SAME_T
             {
@@ -942,8 +993,25 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
             }
             j
         };
-        let before = nearest(&prev).filter(|_| o.sets[0]);
-        let after = nearest(&next).filter(|_| o.sets[1]);
+        let (before, after) = if let Some(((a, b), _)) = seam.filter(|_| seam_entry(o.index)) {
+            if seam_edit.is_some_and(|entry| entry.index != o.index) {
+                continue;
+            }
+            (nearest(&prev, b, old[b].0), nearest(&next, a, old[a].0))
+        } else {
+            // Both halves of a discontinuous point measure from the incoming half's place.
+            let t = old[if o.sets[0] { o.index } else { o.index.saturating_sub(1) }].0;
+            let far = |j: &usize| round && (old[*j].0 - t).abs() > SAME_T;
+            let before = nearest(&prev, o.index, t).or(last.filter(far));
+            let after = nearest(&next, o.index, t).or(first.filter(far));
+            (before.filter(|_| o.sets[0]), after.filter(|_| o.sets[1]))
+        };
+        let after = after.filter(|&j| before != Some(j) && seam.is_none_or(|((a, b), _)| before != Some(a) || j != b));
+        // A shared neighbor changes with the incoming half if it changed.
+        let after = after.filter(|&j| !round || o.sets != [false, true] || incoming_adjustment != Some((o.index, j)));
+        if round && o.sets == [true, false] {
+            incoming_adjustment = before.map(|j| (o.index + 1, j));
+        }
         for j in before.into_iter().chain(after) {
             let q = &mut points[j];
             (q.1, q.2) = (scale(q.1, o.left / half, e.left / half), scale(q.2, o.right / half, e.right / half));
@@ -951,6 +1019,12 @@ fn edited_profile(app: &VectorcraftApp, id: u64, open: &[Entry], new: &[Entry], 
     }
     for e in new {
         (points[e.index].1, points[e.index].2) = (e.left / half, e.right / half);
+    }
+    if let Some((_, before)) = seam {
+        WidthProfile::rejoin_seam(&mut points, before, assigned);
+        if round {
+            WidthProfile::snap_seam(&mut points);
+        }
     }
     if points.iter().any(|q| !q.1.is_finite() || !q.2.is_finite()) {
         return Err("invalid stroke widths".into());
@@ -975,9 +1049,13 @@ fn unchanged_point(app: &VectorcraftApp, id: u64, at: &[[f64; 3]], index: usize,
 /// is the reason the dialog shows; nothing changed then.
 // PLAN: the sheet's `answer(app, &WidthPointDialog, Pressed)` cannot work: the held press is cloned out of the
 // dialog before the host is released, and `HeldAnswer` needs the answer to be `Clone`, so the press carries the `Form`.
-fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed) -> Result<(), String> {
+fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed, select_on_change: bool) -> Result<(), String> {
     let id = form.path;
-    let (command, params) = match &form.target {
+    if form.seam != form.target.matched_seam(app, id) {
+        same_document(app, form.doc)?;
+        return Err("no such width point".into());
+    }
+    let (command, mut params) = match &form.target {
         Target::Several { open, points, .. } => {
             same_document(app, form.doc)?;
             opened_profile(app, id, open)?;
@@ -1023,6 +1101,9 @@ fn answer(app: &mut VectorcraftApp, form: &Form, pressed: Pressed) -> Result<(),
             }
         }
     };
+    if select_on_change && app.session.prefs.select_width_edited_paths {
+        params["select"] = json!(true);
+    }
     app.run(command, params).map(|_| ())
 }
 
@@ -1048,8 +1129,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let _ = host.take::<WidthPointDialog>();
         host.get_mut::<WidthPointDialog>().and_then(|dialog| dialog.held.take())
     });
-    let Some(Filed { pressed, form }) = filed else { return };
-    let result = answer(app, &form, pressed).map_err(Label::from);
+    let Some(Filed { pressed, form, select_on_change }) = filed else { return };
+    let result = answer(app, &form, pressed, select_on_change).map_err(Label::from);
     dialogs.with(|host| {
         if let Some(dialog) = host.get_mut::<WidthPointDialog>() {
             dialog.held.answer(result);

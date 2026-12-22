@@ -255,6 +255,82 @@ fn fill_area_keeps_outline_parts_on_the_mask_edge() {
     assert_eq!((undo_len(&s), stack(&s)), (undo, kids));
 }
 
+/// `ids` clipped by a compound path of `parts` (x, y, side) under `rule`, each a square, or a circle
+/// with `round`, as the clipping group's id.
+fn clip_by_compound(s: &mut Session, ids: &[NodeId], parts: &[(f64, f64, f64)], round: bool, rule: &str) -> NodeId {
+    let kind = if round { "shape.ellipse" } else { "shape.rectangle" };
+    let parts: Vec<u64> =
+        parts.iter().map(|&(x, y, w)| id_of(&s.execute(kind, &json!({"x": x, "y": y, "width": w, "height": w})).unwrap()).0).collect();
+    s.execute("select.set", &json!({"ids": parts})).unwrap();
+    let mask = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    s.execute("path.setFillRule", &json!({"rule": rule})).unwrap();
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).chain([mask.0]).collect();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap())
+}
+
+/// A compound clipping mask of two copies of one square under even-odd shows nothing, so neither
+/// the art it clips nor the mask's own outline bounds an area, unless a stroke on the mask draws
+/// that outline. A ring mask of two squares or two circles under even-odd still bounds its hole
+/// with its inner outline.
+#[test]
+fn fill_area_finds_nothing_in_an_even_odd_mask_that_shows_nothing() {
+    for fill in [true, false] {
+        let mut s = session();
+        if !fill {
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        }
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (0.0, 0.0, 100.0)], false, "evenOdd");
+        deselect(&mut s);
+        let (undo, kids) = (undo_len(&s), stack(&s));
+        assert!(s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).is_err(), "fill {fill}");
+        assert_eq!((undo_len(&s), stack(&s)), (undo, kids));
+    }
+
+    // A stroke on that mask draws its outline, which then bounds the square.
+    let mut s = session();
+    let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let clip = clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (0.0, 0.0, 100.0)], false, "evenOdd");
+    let mask = node(&s, clip).children().unwrap()[0].id;
+    s.edit("stroke the mask", |d, _| {
+        d.node_mut(mask).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        Ok(())
+    })
+    .unwrap();
+    deselect(&mut s);
+    let r = s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).unwrap();
+    assert!((area(&s, id_of(&r)) - 10000.0).abs() < 1.0, "{}", area(&s, id_of(&r)));
+
+    for (round, hole) in [(false, 2500.0), (true, std::f64::consts::PI * 625.0)] {
+        let mut s = session();
+        s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (25.0, 25.0, 50.0)], round, "evenOdd");
+        deselect(&mut s);
+        let r = s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 50]})).unwrap();
+        assert!((area(&s, id_of(&r)) - hole).abs() < 2.0, "round {round}: {}", area(&s, id_of(&r)));
+    }
+}
+
+/// A narrow ring still bounds its large hole when the filled band requires samples close to
+/// each outline.
+#[test]
+fn fill_area_fills_the_hole_of_a_narrow_even_odd_mask() {
+    for round in [false, true] {
+        for (origin, band) in [(0.0, 0.00005), (0.0, 0.00000005), (1_000_000.0, 0.00005)] {
+            let mut s = session();
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+            let square = rect(&mut s, origin, origin, 100.0, 100.0);
+            clip_by_compound(&mut s, &[square], &[(origin, origin, 100.0), (origin + band, origin + band, 100.0 - 2.0 * band)], round, "evenOdd");
+            deselect(&mut s);
+            let result = s.execute("shapeBuilder.copyRegion", &json!({"point": [origin + 50.0, origin + 50.0]})).unwrap();
+            let minimum = if round { 7800.0 } else { 9900.0 };
+            assert!(area(&s, id_of(&result)) > minimum, "the large hole remains enclosed: round {round}, origin {origin}, band {band}");
+        }
+    }
+}
+
 /// In a clipping group inside another, clipped art shows only where both masks show it.
 #[test]
 fn fill_area_takes_art_in_nested_clipping_groups_only_where_every_mask_shows_it() {
@@ -902,6 +978,57 @@ fn fill_area_tool_drives_the_command() {
     s.set_tool_option_cmd(&json!({"tool": "fillArea", "values": {"gapLength": 5, "openFilledAsClosed": false}})).unwrap();
     let opts = s.tool_options_of("shapeBuilder");
     assert_eq!((opts["gapLength"].clone(), opts["openFilledAsClosed"].clone()), (json!(5.0), json!(false)));
+}
+
+/// Fill Area over a ring of circles whose turned copies miss the ring's circles by hairlines: the
+/// Shape Builder's Gap Length of 0.05 pt bridges them, so the outlined area and the path a click
+/// adds are one pocket between the small circles; at 0.01 pt the pockets are still one area.
+#[test]
+fn fill_area_tool_bridges_hairlines_between_circles() {
+    use super::build::{ring_of_circles, ring_pocket_area, ring_point};
+    let mut s = session();
+    ring_of_circles(&mut s);
+    deselect(&mut s);
+    let v = ViewInfo::default();
+    s.select_tool("fillArea", v).unwrap();
+    let (at, beside) = (ring_point(30.0), ring_point(90.0));
+    let inside = |bp: &kurbo::BezPath, p: Point| kurbo::Shape::winding(bp, kurbo::Point::new(p.x, p.y)) != 0;
+    let outlined = |s: &mut Session| {
+        s.pointer(&PointerEvent::new(PointerKind::Move, at.x, at.y), v).unwrap();
+        let red: Vec<kurbo::BezPath> = s
+            .overlays(v)
+            .into_iter()
+            .filter_map(|o| match o {
+                Overlay::Path { path, color: [0xff, 0x2a, 0x2a], .. } => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(red.len(), 1, "the area under the pointer is outlined");
+        inside(&red[0], beside)
+    };
+    let fill = |s: &mut Session| {
+        let (undo, kids) = (undo_len(s), stack(s));
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x, at.y), v).unwrap();
+        assert_eq!(s.journal.last().unwrap().0, "shapeBuilder.copyRegion");
+        assert_eq!(undo_len(s), undo + 1);
+        let added: Vec<_> = stack(s).into_iter().filter(|id| !kids.contains(id)).collect();
+        assert_eq!(added.len(), 1, "one path is added");
+        let a = area(s, added[0]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(stack(s), kids, "one undo step removes the path");
+        a
+    };
+    let pocket = ring_pocket_area();
+    assert!(outlined(&mut s), "Gap Detection off: the pockets are one area");
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapDetection": true, "gapLength": 0.01}})).unwrap();
+    assert!(outlined(&mut s), "the hairlines are wider than 0.01 pt");
+    let a = fill(&mut s);
+    assert!(a > 2.0 * pocket, "the added path covers more than one pocket: {a}");
+    s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": {"gapLength": 0.05}})).unwrap();
+    assert!(!outlined(&mut s), "the hairlines are bridged");
+    let a = fill(&mut s);
+    assert!((a - pocket).abs() < 0.01 * pocket, "the added path is one pocket: {a} for {pocket}");
 }
 
 /// The hover search for a document of more than 128 segments runs on another thread: nothing is

@@ -53,6 +53,29 @@ fn the_profile_row_wraps_in_a_narrow_stroke_panel() {
 }
 
 #[test]
+fn the_profile_select_paints_every_built_in_profile_whole() {
+    use crate::i18n::LangExt as _;
+
+    let mut cut = Vec::new();
+    for code in ["en", "de"] {
+        let Some(lang) = crate::i18n::Lang::from_code(code) else { panic!("no {code} catalog") };
+        crate::i18n::set_current(lang);
+        let mut panel = Panel::new(app_with_rect(), stroke::show);
+        for preset in vectorcraft_doc::WidthProfile::PRESETS {
+            run(&mut panel.app(), "stroke.set", json!({ "profile": preset.id }));
+            panel.frame();
+            let label = crate::i18n::t(preset.label);
+            assert!(!panel.painted(label).is_empty(), "{code}: no {label:?} in {:?}", panel.texts());
+            if panel.elided(label) {
+                cut.push(format!("{code}: {label:?} in a select {} wide", panel.rect("Profile").width()));
+            }
+        }
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(cut.is_empty(), "cut short: {cut:#?}");
+}
+
+#[test]
 fn the_attributes_rows_wrap_in_a_narrow_panel() {
     let cut = cut_off_in_a_narrow_panel("attributes", "en", &["Fill Rule", "Image Map", "Browser", "URL"]);
     assert!(cut.is_empty(), "cut off: {cut:?}");

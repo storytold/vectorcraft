@@ -22,6 +22,27 @@ fn line() -> SubPath {
     SubPath::polyline(&[Point::new(100.0, 100.0), Point::new(200.0, 100.0)], false)
 }
 
+#[test]
+fn smart_pen_labels_a_visible_direction_handle() {
+    let mut path = line();
+    path.anchors[1].h_in = Point::new(180.0, 130.0);
+    let (d, _, s) = doc(path);
+    let p = paint();
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &s, &p) };
+    let mut t = SmartPenTool::default();
+    let label = |t: &SmartPenTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(180.0, 130.0) && text == "handle"))
+    };
+    t.pointer(&c, &ev(PointerKind::Move, 181.0, 131.0, NO));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { zoom: 2.0, ..c }));
+    assert!(!label(&t, &ToolContext { smart_guides: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { anchor_path_labels: false, ..cx(&d, &s, &p) }));
+    assert!(!label(&t, &ToolContext { handles_multiple: false, ..cx(&d, &s, &p) }));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+}
+
 fn ev(kind: PointerKind, x: f64, y: f64, m: Mods) -> PointerEvent {
     PointerEvent::new(kind, x, y).with_mods(m)
 }
@@ -315,6 +336,34 @@ fn the_rubber_band_shows_the_next_segment_and_ending_the_path() {
     assert!(t.overlays(&cx).is_empty());
 }
 
+#[test]
+fn rubber_band_matches_the_last_segment_of_the_extended_path() {
+    let points = [Point::new(10.0, 20.0), Point::new(40.0, 70.0), Point::new(100.0, 100.0), Point::new(200.0, 100.0)];
+    let straight = SubPath::polyline(&points, false);
+    let mut curved_back = straight.clone();
+    curved_back.anchors.get_mut(2).unwrap().h_out = Point::new(150.0, 140.0);
+    let mut handled = curved_back.clone();
+    handled.anchors.get_mut(3).unwrap().h_in = Point::new(170.0, 120.0);
+    let h = Point::new(220.0, 200.0);
+    for sp in [SubPath::polyline(&points[..1], false), straight, curved_back, handled] {
+        for curved in [false, true] {
+            let t = SmartPenTool { curved, ..Default::default() };
+            let mut extended = sp.clone();
+            extended.anchors.push(Anchor::corner(h));
+            let prev = extended.anchors.len() - 2;
+            if curved {
+                leave_handle(&mut extended, prev, true, SMOOTH_RATIO);
+            } else {
+                straighten_segment(&mut extended, prev);
+            }
+            let tail = extended.anchors.get_range(prev..).unwrap();
+            let mut expected = BezPath::new();
+            SubPath::new(tail, false).to_bezpath_into(&mut expected);
+            assert_eq!(t.rubber_band(&sp, h), Some(expected));
+        }
+    }
+}
+
 /// With Enable Rubber Band for the Pen off, the preview segment is hidden but Measurement Labels
 /// still shows the readout from the last anchor to the pointer.
 #[test]
@@ -363,4 +412,24 @@ fn an_alt_drag_away_from_paths_selects_the_points_inside_a_marquee() {
     t.pointer(&cx, &ev(PointerKind::Drag, 320.0, 150.0, Mods { shift: true, ..ALT }));
     let acts = t.pointer(&cx, &ev(PointerKind::Up, 320.0, 150.0, Mods { shift: true, ..ALT }));
     assert_eq!(acts, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": id.0, "anchors": [[0, 2]]}], "mode": "toggle"}))]);
+}
+
+/// The marquee takes the points of a turned blend key where the blend draws them, not where they
+/// are stored.
+#[test]
+fn a_marquee_selects_the_points_of_a_turned_blend_key_where_they_are_drawn() {
+    let (d, _, rows, _) = crate::testutil::doc_with_turned_rows(1);
+    let (s, p) = (Selection::default(), paint());
+    let cx = plain(&d, &s, &p);
+    let marquee = |from: Point, to: Point| {
+        let mut t = SmartPenTool::default();
+        t.pointer(&cx, &ev(PointerKind::Down, from.x, from.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y, ALT));
+        t.pointer(&cx, &ev(PointerKind::Up, to.x, to.y, ALT))
+    };
+    // The path's right end, stored at (130, 90), is drawn at (110, 130).
+    let drawn = marquee(Point::new(60.0, 125.0), Point::new(140.0, 135.0));
+    assert_eq!(drawn, [Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": rows[0].0, "anchors": [[0, 1]]}], "mode": "set"}))]);
+    let stored = marquee(Point::new(125.0, 60.0), Point::new(135.0, 95.0));
+    assert_eq!(stored, [Action::Exec("select.none".into(), json!({}))]);
 }

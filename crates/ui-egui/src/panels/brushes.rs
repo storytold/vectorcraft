@@ -34,13 +34,12 @@ use craft::ui::tile_grid::GroupHeads;
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{AngleProfile, Appearance, Document, Node, PressureProfile, color::Color, color::Paint};
+use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, color::Color, color::Paint};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
 use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 
-use super::first_node;
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
 use crate::VectorcraftApp;
@@ -99,7 +98,7 @@ fn by_name(shown: &[Shown]) -> HashMap<&str, &Shown> {
 }
 
 /// The cache key of the stroke preview of brush definition `def` in `doc` (`art`: its art): the
-/// definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
+/// color settings, definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
 /// options, symbols, swatches and colour groups, gradients, images, styles…), so the preview
 /// renders again when one of those changes and stays cached when anything else does. With what
 /// keeps the key's addresses from being reused.
@@ -111,6 +110,8 @@ fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResourc
     let mut h = std::collections::hash_map::DefaultHasher::new();
     def.to_string().hash(&mut h);
     deps.key.hash(&mut h);
+    with_preview_colors(doc, || vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())).hash(&mut h);
+    std::mem::discriminant(&doc.color_mode).hash(&mut h);
     (h.finish(), deps)
 }
 
@@ -143,20 +144,30 @@ struct BrushPictures<'a> {
 
 impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        Revision::new(thumb.key)
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key()))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
         #[cfg(test)]
         counters::RENDERED.with(|r| r.set(r.get() + 1));
-        let side = request.side as f32;
-        let aspect = thumb.aspect as f32 / 1000.0;
-        let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
-        match doc_image([w.round().max(1.0) as usize, h.round().max(1.0) as usize], |w, h| preview_doc(self.doc, self.def, w, h)) {
+        with_preview_colors(self.doc, || match doc_image(preview_size(thumb, request), |w, h| preview_doc(self.doc, self.def, w, h)) {
             Some(image) => ThumbRender::Ready(image),
             None => ThumbRender::Blank,
-        }
+        })
     }
+}
+
+/// Both preview display and sampling use the resource document's profiles, including library documents.
+fn with_preview_colors<T>(doc: &Document, render: impl FnOnce() -> T) -> T {
+    use vectorcraft_color::cms;
+    cms::with_active(cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref()), render)
+}
+
+fn preview_size(thumb: &BrushThumb, request: &ThumbRequest) -> [usize; 2] {
+    let side = request.side as f32;
+    let aspect = thumb.aspect as f32 / 1000.0;
+    let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
+    [w.round().max(1.0) as usize, h.round().max(1.0) as usize]
 }
 
 /// The stroke preview of brush definition `def` (with the resources of `doc`), stored by `key` ([`preview_key`]), on
@@ -199,6 +210,40 @@ pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&D
     });
 }
 
+/// Samples the preview geometry in working RGB, before display conversion or white-paper compositing.
+/// The number-preserving RGB proof renders working RGB channels directly, keeping colors outside sRGB.
+pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egui::Pos2, pixels_per_point: f32) -> Option<Color> {
+    use vectorcraft_color::cms::{ProofSetup, ProofTarget, SRGB};
+
+    if !rect.is_positive() || !rect.contains(at) {
+        return None;
+    }
+    with_preview_colors(doc, || {
+        let request = ThumbRequest::for_cell(rect.width().max(rect.height()), pixels_per_point);
+        let [width, height] = preview_size(&BrushThumb::of(0, rect), &request);
+        let mut preview = preview_doc(doc, def, width as f64, height as f64)?;
+        // The sample is RGB even in a CMYK document; the proof converts its inks to working RGB.
+        preview.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        let opts = vectorcraft_render::RenderOptions {
+            skip_templates: true,
+            proof: Some(ProofSetup { target: ProofTarget::Rgb(SRGB.into()), preserve_numbers: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let image = vectorcraft_render::Renderer::new().render_region_with(
+            &preview,
+            craft_geom::Rect::new(0.0, 0.0, width as f64, height as f64),
+            1.0,
+            &opts,
+        );
+        let x = ((at.x - rect.left()) / rect.width() * width as f32) as usize;
+        let y = ((at.y - rect.top()) / rect.height() * height as f32) as usize;
+        let offset = (y.min(height.checked_sub(1)?) * width + x.min(width.checked_sub(1)?)) * 4;
+        let pixel = image.pixels.get(offset..offset + 4)?;
+        let [r, g, b, a] = egui::Color32::from_rgba_premultiplied(pixel[0], pixel[1], pixel[2], pixel[3]).to_srgba_unmultiplied();
+        (a > 0).then(|| Color::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0))
+    })
+}
+
 /// What a stroke preview of brush definition `def`, `w` × `h` pt, renders: a copy of `resources`
 /// (a document whose patterns, symbols, swatches and images the brush art may use) without its art,
 /// and a stroke painted with the brush across it. The stroke goes from light to heavy pen pressure
@@ -209,11 +254,9 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let mut doc = resources.clone();
     let layer = doc.alloc_id();
     doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
-    doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([def]));
-    let name = def["name"].as_str()?.to_string();
+    let brush = Brush::from_json(def.clone()).ok()?;
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     let st = ap.stroke_mut()?;
-    st.brush = Some(name);
     st.pressure = Some(PressureProfile::sample());
     st.tilt = Some(PressureProfile::sample());
     st.bearing = Some(AngleProfile::sample());
@@ -225,13 +268,36 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
-    let id = doc.alloc_id();
-    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
+    // Expand directly with the original resources. A temporary library entry could shadow
+    // a brush name in the source artwork, including one that is intentionally unresolved.
+    let mut pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    // The renderer forces generated roots to draw. Ordinary group children must be visible here,
+    // while each root's descendants keep their own visibility.
+    for piece in &mut pieces {
+        piece.visible = true;
+    }
+    let art = Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect());
+    let art = doc.reid(&art);
+    doc.insert(Some(layer), 0, art).ok()?;
     Some(doc)
 }
 
+/// The brush the first selected object's top stroke draws with ([`vectorcraft_engine::cmd::drawn_brush`]).
 fn selected_brush(app: &VectorcraftApp) -> Option<String> {
-    first_node(app).and_then(|n| n.appearance.stroke().and_then(|s| s.brush.clone()))
+    let st = app.session.active()?;
+    vectorcraft_engine::cmd::drawn_brush(&st.doc, *st.selection.objects.first()?).map(str::to_string)
+}
+
+/// Whether Remove or Expand can act on any resolved target, including a lower stroke row.
+fn brush_actions(app: &VectorcraftApp) -> (bool, bool) {
+    let Some(st) = app.session.active() else { return (false, false) };
+    let mut remove = false;
+    let mut expand = false;
+    for n in vectorcraft_engine::cmd::brush_targets(&st.doc, &st.selection.objects).into_iter().filter_map(|id| st.doc.node(id)) {
+        remove |= n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(row) if row.brush.is_some()));
+        expand |= vectorcraft_brush::has_brush(n);
+    }
+    (remove, expand)
 }
 
 /// What the panel's last click was made with: the document, its selected objects and the current
@@ -247,8 +313,9 @@ fn click_key(app: &VectorcraftApp, current: Option<&str>) -> Option<ClickKey> {
 /// left, and once another document, other objects or another current brush is active than the click was made with;
 /// `Some` of an empty selection after Cmd/Ctrl-clicks deselected every brush or Select All Unused found none.
 fn picked(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str>) -> Option<Selection<String>> {
-    let (key, sel) = app.ui.brush_selection.as_ref()?;
-    if click_key(app, current).as_ref() != Some(key) {
+    let ((uid, objects, brush), sel) = app.ui.brush_selection.as_ref()?;
+    let st = app.session.active()?;
+    if st.uid != *uid || !st.selection.objects.iter().map(|id| id.0).eq(objects.iter().copied()) || current != brush.as_deref() {
         return None;
     }
     if sel.items.is_empty() {
@@ -329,11 +396,19 @@ impl BrushKey {
 /// The panel's rows: a group per shown type in [`KINDS`] order, without the `hidden` types, each over its brushes of
 /// `shown` in library order. Of two brushes with one name only the first, the one a stroke that names it draws with,
 /// has a row, so row keys stay unique.
-fn rows(doc: (u64, u64), shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
-    let first = by_name(shown);
+fn rows(doc: (u64, u64), shown: &[Shown], first: &HashMap<&str, &Shown>, hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
+    let visible = KINDS.map(|(ty, _)| !hidden.iter().any(|h| h == ty));
+    let mut grouped: [Vec<&Shown>; KINDS.len()] = std::array::from_fn(|_| Vec::new());
+    for brush in shown {
+        if let Some(kind) = KINDS.iter().position(|(ty, _)| *ty == brush.ty)
+            && visible[kind]
+            && first.get(brush.name.as_str()).is_some_and(|f| std::ptr::eq(*f, brush))
+        {
+            grouped[kind].push(brush);
+        }
+    }
     let mut rows = Vec::new();
-    for (ty, label) in KINDS.iter().filter(|(ty, _)| !hidden.iter().any(|h| h == ty)) {
-        let of_type: Vec<&Shown> = shown.iter().filter(|b| b.ty == *ty && first.get(b.name.as_str()).is_some_and(|f| std::ptr::eq(*f, *b))).collect();
+    for ((ty, label), of_type) in KINDS.iter().zip(grouped) {
         if of_type.is_empty() {
             continue;
         }
@@ -354,22 +429,23 @@ struct BrushSource<'a> {
     doc: Option<&'a Document>,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
     shown: &'a [Shown],
+    #[memo_props(covered_by = "revision", reason = "the name index points into the shown brushes of this document version")]
+    first: &'a HashMap<&'a str, &'a Shown>,
     hidden: Vec<String>,
 }
 
 /// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview.
 fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
-    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, &s.hidden))
+    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, s.first, &s.hidden))
         .accepts(|s, drag, over, _| {
             if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
                 return false;
             }
-            let first = by_name(s.shown);
-            over.and_then(|over| type_of(&first, over)).is_some_and(|ty| type_of(&first, &drag.grabbed) == Some(ty))
+            over.and_then(|over| type_of(s.first, over)).is_some_and(|ty| type_of(s.first, &drag.grabbed) == Some(ty))
         })
         .thumb(|s, cx, rect, info| {
             // The first brush of a name is the one its row stands for, as `by_name` keeps it.
-            if let (Some(doc), false, Some(b)) = (s.doc, info.key.group, s.shown.iter().find(|b| b.name == info.key.name)) {
+            if let (Some(doc), false, Some(b)) = (s.doc, info.key.group, s.first.get(info.key.name.as_str()).copied()) {
                 paint_brush(cx, rect, doc, b);
             }
         });
@@ -476,7 +552,8 @@ const NEW: usize = 4;
 #[derive(Clone, Copy)]
 struct FooterOn {
     libraries_open: bool,
-    brushed: bool,
+    remove: bool,
+    expand: bool,
     document: bool,
     targets: bool,
 }
@@ -486,8 +563,8 @@ fn footer(app: &mut VectorcraftApp, ui: &mut Ui, on: FooterOn) -> FooterOutput {
     let action = |icon: &'static str, label: &'static str| FooterAction::new(IconSpec::svg(IconId::new(icon)), label);
     let actions = [
         action("library", BrushLibraries::MENU).popup(PopupKind::Menu).pressed(on.libraries_open),
-        action("dc-remove-brush", tl!("Remove Brush Stroke")).enabled(on.brushed),
-        action("dc-options", tl!("Expand Brush Strokes")).enabled(on.brushed),
+        action("dc-remove-brush", tl!("Remove Brush Stroke")).enabled(on.remove),
+        action("dc-options", tl!("Expand Brush Strokes")).enabled(on.expand),
         action("trash-2", tl!("Delete Brush")).enabled(on.targets),
         // New Brush asks for the type, then opens that type's Brush Options.
         action("dc-new-item", tl!("New Brush")).enabled(on.document),
@@ -561,24 +638,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(sel) => store_selection(app, sel.clone()),
         None => app.ui.brush_selection = None,
     }
-    let sel_brush = selected_brush(app);
-    let highlighted = sel_brush.clone().or_else(|| current.clone());
+    let highlighted = selected_brush(app).or_else(|| current.clone());
     let given = match &multi {
         Some(sel) => keys_of(sel, (uid, reverts)),
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
-    let targets = targets(app, &list, current.as_deref());
+    // The footer acts on the same selection the panel started this pass with.
+    let targets = match &multi {
+        Some(sel) => sel.items.as_slice(),
+        None => highlighted.as_slice(),
+    };
+    let (remove, expand) = brush_actions(app);
     let on = FooterOn {
         libraries_open: library_panel::any_open::<BrushLibraries>(&app.ui),
-        brushed: sel_brush.is_some(),
+        remove,
+        expand,
         document: doc.is_some(),
         targets: !targets.is_empty(),
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, hidden: hidden.clone() });
+    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() });
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         let ctx = ctx.clone();
@@ -645,7 +727,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             PresetEvent::Menu { target, command, .. } => item_command(app, &target, &command, multi.as_ref()),
-            PresetEvent::Reorder(edit) => move_brush(app, &rows((uid, reverts), &memo, &hidden), first, &edit),
+            PresetEvent::Reorder(edit) => move_brush(app, &rows((uid, reverts), &memo, first, &hidden), first, &edit),
             PresetEvent::Dropped { at, payload, .. } => {
                 if let (DropAt::Onto(key), Some(ids)) = (&at, payload.get::<PanelDrag>().and_then(|p| art_of(p, uid, reverts))) {
                     crate::dialogs::brush_replace_art::replace(app, &key.name, &ids);
@@ -664,7 +746,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, &targets);
+        run_footer(app, &out, targets);
     }
 }
 
@@ -740,7 +822,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let (list, current) = brushes(app);
     let document = app.session.active().is_some();
     let has_sel = app.session.active().is_some_and(|d| !d.selection.is_empty());
-    let brushed = selected_brush(app).is_some();
+    let (remove, expand) = brush_actions(app);
     let targets = !targets(app, &list, current.as_deref()).is_empty();
     let on = |on: bool| CommandState::new().enabled(on);
     let new = CommandRef::new("ui.newBrush");
@@ -755,8 +837,8 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
     states.set(CommandRef::new(DUPLICATE), on(targets));
     states.set(CommandRef::new(DELETE_BRUSH), on(targets));
-    states.set(CommandRef::new("brush.remove"), on(brushed));
-    states.set(CommandRef::new("object.expandBrush"), on(brushed));
+    states.set(CommandRef::new("brush.remove"), on(remove));
+    states.set(CommandRef::new("object.expandBrush"), on(expand));
     states.set(CommandRef::new("ui.brushOptions"), on(brush_options::available(app)));
     states.set(CommandRef::new("ui.brushObjectOptions"), on(brush_options::object_available(app)));
     states.set(CommandRef::new(SELECT_UNUSED), on(document));

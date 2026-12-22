@@ -9,13 +9,15 @@ use craft_geom::Rect;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use vectorcraft_doc::{Artboard, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
+use vectorcraft_doc::{Artboard, CanvasKind, Document, Node, NodeKind, SYMBOL_SIZES, SymbolOverride};
 use vectorcraft_render::AntiAlias;
+use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::jpeg::{self, JpegOptions};
 use vectorcraft_render::encode::quantize::{Dither, PaletteOptions, Reduction};
 use vectorcraft_render::encode::tiff::{ByteOrder, TiffOptions};
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, bmp, psd, tga};
 
+use super::super::links::LinkBase;
 use super::super::{EngineError, Result, bad, color_value, parse_range};
 use super::Format;
 use super::imagemap::{self, MapKind};
@@ -951,13 +953,42 @@ pub(super) fn page_rect(f: &Format, p: &Value) -> Result<Option<Rect>> {
     Ok(Some(Rect::new(x, y, x1, y1)))
 }
 
-/// A copy of `doc` with one artboard, `rect` (exports of the art's or the selection's bounds).
+/// The artboards a raster export writes of a document with `count` of them: with `use_artboards` on,
+/// the ones `pick` names (default all), one file each; else the one it names (default the first).
+fn raster_boards(pick: &ArtboardPick, use_artboards: Option<bool>, count: usize) -> std::result::Result<Vec<usize>, String> {
+    match use_artboards {
+        Some(true) => Ok(pick.resolve(count)?.unwrap_or_else(|| (0..count).collect())),
+        _ => Ok(vec![pick.one(count)?]),
+    }
+}
+
+/// The areas of the page that an export of `doc` in the raster format `f` with the params `p` draws:
+/// its `rect`, else its artboards. `None` when it draws the bounds of all visible art
+/// (`useArtboards: false`) and when the params do not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn raster_regions(doc: &Document, f: &Format, p: &Value) -> Option<Vec<Rect>> {
+    let use_artboards = use_artboards(C, p).ok()?;
+    if use_artboards == Some(false) {
+        return None;
+    }
+    if let Some(rect) = page_rect(f, p).ok()? {
+        return Some(vec![rect]);
+    }
+    let pick: ArtboardPick = options(f, p).ok()?;
+    let chosen = raster_boards(&pick, use_artboards, doc.artboards.len()).ok()?;
+    chosen.into_iter().map(|b| doc.artboards.get(b).map(|board| board.rect)).collect()
+}
+
+/// A copy of `doc` with one artboard, `rect`(exports of the art's or the selection's bounds).
 pub(super) fn single_artboard(doc: &Document, rect: Rect, name: &str) -> Document {
     with_single_artboard(doc.clone(), rect, name)
 }
 
 /// `d` with one artboard, `rect`.
 pub(crate) fn with_single_artboard(mut d: Document, rect: Rect, name: &str) -> Document {
+    if !CanvasKind::Standard.contains_rect(rect) {
+        d.canvas = CanvasKind::Infinite;
+    }
     d.artboards = vec![Artboard {
         id: 1,
         name: name.into(),
@@ -1051,8 +1082,12 @@ pub fn encode_with_warnings(doc: &Document, format: &str, p: &Value) -> Result<(
 
 /// Like [`encode_with_warnings`], with each note's kind ([`Encoded::kinded_notes`]).
 pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec<u8>, Vec<Note>)> {
+    encode_with_notes_and_base(doc, format, p, LinkBase::default())
+}
+
+pub(crate) fn encode_with_notes_and_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<(Vec<u8>, Vec<Note>)> {
     let f = super::writable(C, Some(format), None)?;
-    let enc = encode_all(doc, f.id, p)?;
+    let enc = encode_all_with_base(doc, f.id, p, base)?;
     // The error for a version 7 .ai of several artboards names the legacy .ai.
     let legacy = f.id == "ai" && super::legacy_ai::wanted(C, f, p)?;
     enc.single(&if legacy { super::legacy_ai::named(f) } else { *f })
@@ -1060,35 +1095,50 @@ pub fn encode_with_notes(doc: &Document, format: &str, p: &Value) -> Result<(Vec
 
 /// [`encode`], with every file the export writes.
 pub fn encode_all(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+    encode_all_with_base(doc, format, p, LinkBase::default())
+}
+
+pub(super) fn encode_all_with_base(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let format = super::writable(C, Some(format), None)?.id;
     // Formats with editing data prepare their drawn output separately from their original
     // document. Other formats only need the placed files' art.
     if !matches!(format, "vectorcraft" | "template" | "ai" | "pdf" | "eps" | "svg" | "svgz") {
         let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+        let _reads = full.use_prepared_placed_reads();
         if !warnings.is_empty() {
-            let mut enc = encode_all_of(&full, format, p)?;
+            let mut enc = encode_all_of(&full, format, p, base)?;
             enc.warnings.extend(warnings);
             return Ok(enc);
         }
-        return encode_all_of(&full, format, p);
+        return encode_all_of(&full, format, p, base);
     }
-    encode_all_of(doc, format, p)
+    encode_all_of(doc, format, p, base)
 }
 
 /// [`encode_all`] of `doc` as it is.
-fn encode_all_of(doc: &Document, format: &str, p: &Value) -> Result<Encoded> {
+fn encode_all_of(doc: &Document, format: &str, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let f = super::writable(C, Some(format), None)?;
     if let Some(plugin) = vectorcraft_plugins::export::by_format(f.id) {
         return plugin_file(doc, &plugin, f, p);
     }
     let failed = vectorcraft_render::decode_failures();
-    let mut enc = encode_files(doc, f, p)?;
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let (encoded, fallback) = with_lobe_fallback(|| encode_files(doc, f, p, base));
+    let mut enc = encoded?;
     // Baking, flattening and drawing stop early when cancelled and leave a truncated result.
     vectorcraft_doc::cancel::check()?;
+    if fallback && !enc.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
+        enc.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
     // An image the renderer couldn't decode draws nothing: say so rather than write a picture
     // that silently lacks it.
     if f.raster
         && let Some(w) = crate::cmd::rasterfx::undecoded_warning(failed)
+    {
+        enc.warnings.push(w.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !enc.warnings.iter().any(|note| note.as_str() == w)
     {
         enc.warnings.push(w.into());
     }
@@ -1115,7 +1165,8 @@ fn plugin_file(doc: &Document, plugin: &vectorcraft_plugins::Plugin, f: &Format,
     use vectorcraft_plugins::{Error, export};
     let doc = doc.without_edit_modes();
     let doc = &*super::access::with_readable_settings_folder(&doc);
-    let file = vectorcraft_format::save_with(doc, &vectorcraft_format::SaveOptions::default()).map_err(|e| EngineError::Other(e.to_string()))?;
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let file = vectorcraft_format::save_with(doc, &options).map_err(|e| EngineError::Other(e.to_string()))?;
     let path = p.get("path").and_then(Value::as_str);
     let listed = path.map(super::extension).and_then(|e| f.extensions.iter().copied().find(|x| *x == e));
     let extension = listed.or(f.extensions.first().copied()).unwrap_or_default();
@@ -1194,7 +1245,7 @@ mod seconds_tests {
 }
 
 /// [`encode_all`] without the font substitution warning.
-fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
+fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Result<Encoded> {
     let doc = &*doc.without_edit_modes();
     let n = doc.artboards.len();
     // SVG reads its own `useArtboards` (an SVG option).
@@ -1207,7 +1258,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             o.remove("rect");
             o.remove("useArtboards");
         }
-        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q);
+        return encode_files(&single_artboard(doc, rect, "Rect"), f, &q, base);
     }
     // A PDF of the art's bounds carries no editing data (it would replace the artboards).
     if use_artboards == Some(false)
@@ -1227,7 +1278,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
     if use_artboards == Some(false)
         && let Some((art, q)) = art_page(C, doc, p, left_out)?
     {
-        return encode_files(&art, f, &q);
+        return encode_files(&art, f, &q, base);
     }
     let bytes = match f.id {
         "vectorcraft" => super::native::encode(C, f, doc, p)?,
@@ -1238,7 +1289,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             super::native::encode(C, f, &d, p)?
         }
         "txt" => super::text::encode(doc, p)?,
-        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz").map_err(|e| bad(C, e)),
+        "svg" | "svgz" => return super::svg::encode(doc, p, f.id == "svgz", base).map_err(|e| bad(C, e)),
         "dxf" | "dwg" => return super::dxf::encode(doc, p, use_artboards, f.id == "dwg"),
         // EPS reads its own `useArtboards` (the art's bounds unless asked).
         "eps" => return super::eps::encode(doc, p),
@@ -1280,10 +1331,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value) -> Result<Encoded> {
             }
             check_options(format, &settings)?;
             // Use Artboards: one file per chosen artboard (default all); else the one chosen.
-            let chosen = match use_artboards {
-                Some(true) => boards(o.boards.resolve(n))?.unwrap_or_else(|| (0..n).collect()),
-                _ => vec![boards(o.boards.one(n))?],
-            };
+            let chosen = boards(raster_boards(&o.boards, use_artboards, n))?;
             // JPEG Options → Image Map.
             let map = match (format, o.image_map.as_deref()) {
                 (RasterFormat::Jpeg, Some(m)) => MapKind::from_id(m).ok_or_else(|| bad(C, format!("imageMap `{m}`: none, client or server")))?,

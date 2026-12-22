@@ -737,11 +737,176 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
     let view = app.view_info();
     crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 80.0, 70.0), view);
     frame(&mut app, vec![]);
-    let [r, g, b] = fields_of(&app).color("keyColor").expect("the sample answers the dialog's Key Color");
-    assert_eq!(vectorcraft_color::Color::rgb(r, g, b).to_hex(), "#336699");
+    assert_eq!(preview_key_color(&fields_of(&app)).to_hex(), "#336699");
     assert_eq!(app.session.tool_id(), back);
     assert!(app.ui.brush_key_color_pick.is_none());
     assert_ne!(fields_of(&app).bool("keyColorPick"), Some(true), "the pick is over");
+}
+
+#[test]
+fn the_key_color_eyedropper_samples_the_original_art_in_the_brush_preview() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#d03368"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "art", "ids": [shape]})).unwrap();
+    app.select_tool("paintbrush");
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    panel.frame();
+    assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    let blank = panel.rect("Sample Key Color from Brush Preview").left_top() + vec2(1.0, 1.0);
+    panel.click_at(blank);
+    assert_eq!(fields_of(&panel.app()).bool("keyColorPick"), Some(true), "transparent space keeps sampling active");
+    assert_eq!(panel.app().session.tool_id(), "eyedropper");
+    panel.click("Sample Key Color from Brush Preview");
+    panel.frame();
+    let app = panel.app();
+    let fields = fields_of(&app);
+    assert_eq!(preview_key_color(&fields).to_hex(), "#d03368");
+    assert_eq!(app.session.tool_id(), "paintbrush");
+    assert_ne!(fields.bool("keyColorPick"), Some(true));
+    assert!(is_open(&app));
+}
+
+#[test]
+fn sampling_the_scatter_preview_uses_source_color_and_preserves_jitter_settings() {
+    use crate::tests::panel_harness::Panel;
+
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#d03368"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 90, "height": 22})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "scatter", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(
+        &mut panel.app(),
+        json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true,
+               "hueJitter": 90, "saturationJitter": 50, "brightnessJitter": 30}),
+    );
+    panel.frame();
+    panel.click("Sample Key Color from Brush Preview");
+    panel.frame();
+
+    let mut app = panel.app();
+    let fields = fields_of(&app);
+    assert_eq!(preview_key_color(&fields).to_hex(), "#d03368");
+    assert_ne!(fields.bool("keyColorPick"), Some(true));
+    confirm(&mut app).unwrap();
+    let brush = app.run("brush.get", json!({"name": "Preview color"})).unwrap();
+    assert_eq!(brush["hue_jitter"], 90.0);
+    assert_eq!(brush["saturation_jitter"], 50.0);
+    assert_eq!(brush["brightness_jitter"], 30.0);
+}
+
+fn preview_key_color(fields: &DialogFields) -> vectorcraft_color::Color {
+    serde_json::from_value(brush_art_options::params(fields)["colorization"]["key"].clone()).expect("the preview supplied a color")
+}
+
+#[test]
+fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_color::cms;
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::sampling_the_brush_preview_preserves_the_document_rgb_profile") {
+        return;
+    }
+
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    let source = json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0});
+    app.run("paint.setFill", json!({"color": source})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("brush.new", json!({"name": "Preview color", "type": "art", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Preview color");
+    set(&mut panel.app(), json!({"colorization": "hueShift", "keyColor": "#446688", "keyColorPick": true}));
+    panel.frame();
+    panel.click("Sample Key Color from Brush Preview");
+
+    let actual = json!(preview_key_color(&fields_of(&panel.app())));
+    for channel in ["r", "g", "b"] {
+        let expected = source[channel].as_f64().unwrap();
+        let got = actual[channel].as_f64().unwrap();
+        assert!((got - expected).abs() < 0.01, "Display P3 channel {channel}: got {got}, expected {expected}");
+    }
+}
+
+/// With another drawing in front, the Key Color swatches keep the names and colors that the profile of the drawing the
+/// dialog opened on gives them.
+#[test]
+fn key_color_swatches_show_through_their_own_drawings_profile() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing, previews_of};
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::key_color_swatches_show_through_their_own_drawings_profile") {
+        return;
+    }
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#2a7b9d"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("brush.new", json!({"name": "Wide blue", "type": "art", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Wide blue");
+    set(&mut panel.app(), json!({"colorization": "hueShift"}));
+    let [own, front] = behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#2a7b9d").unwrap());
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows(&own.to_hex()), "the swatch is named by the color it shows");
+    assert_eq!([own, front].map(|color| previews_of(&mut panel, color)), [1, 0]);
+}
+
+/// The Key Color sampled from the canvas is the color of the art under the pointer, also one outside sRGB in a document
+/// with a wider RGB space.
+#[test]
+fn the_sampled_key_color_is_the_arts_color_in_a_wide_rgb_space() {
+    use vectorcraft_color::cms;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::the_sampled_key_color_is_the_arts_color_in_a_wide_rgb_space") {
+        return;
+    }
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("paint.setFill", json!({"color": {"model": "rgb", "r": 0.0, "g": 1.0, "b": 0.0}})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    let view = app.view_info();
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 80.0, 70.0), view);
+    frame(&mut app, vec![]);
+    let fill = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap();
+    assert_eq!(preview_key_color(&fields_of(&app)), fill);
+}
+
+/// The Key Color eyedropper samples the drawing the dialog opened on: it does not start while another one is in front.
+#[test]
+fn key_color_pick_cannot_start_on_another_drawing() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    frame(&mut app, vec![]);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let tool = app.session.tool_id().to_string();
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    assert_eq!(fields_of(&app).bool("keyColorPick"), Some(true));
+    for _ in 0..2 {
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_id(), tool);
+        assert!(app.ui.brush_key_color_pick.is_none());
+        assert_eq!(fields_of(&app).bool("keyColorPick"), None);
+    }
+    assert_eq!(app.ui.status, "Return to the original drawing to edit its brush");
 }
 
 /// #8024: the first Escape ends the Key Color pick and returns to the tool that armed it, leaving
@@ -840,6 +1005,57 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
     assert!(brush_art_options::original_available(&d, "outer_corner"));
     d.set("outerCornerTile", "original");
     assert_eq!(brush_art_options::tile_choice(&d, "outerCornerTile"), "original");
+}
+
+/// The pictures of a Pattern brush's tiles keep the colors of the drawing the dialog opened on while another one is in
+/// front, and are drawn again when that drawing's profile changes.
+#[test]
+fn pattern_tiles_follow_their_own_drawings_profile() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing};
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::pattern_tiles_follow_their_own_drawings_profile") {
+        return;
+    }
+    const FILL: &str = "#2a7b9d";
+
+    fn pattern_panel() -> Panel {
+        let mut app = app();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        app.run("paint.setFill", json!({"color": FILL})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        let side = serde_json::to_value(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap()).unwrap();
+        app.run("brush.new", json!({"type": "pattern", "name": "Blue Tiles", "params": {"side": side}})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1200.0, 1200.0));
+        open(&mut panel.app(), "Blue Tiles");
+        panel
+    }
+
+    /// Whether the pictures the next frames upload hold each of the two `colors`.
+    fn uploads_hold(panel: &mut Panel, colors: [[u8; 4]; 2]) -> [bool; 2] {
+        let uploads: Vec<_> = (0..3).flat_map(|_| panel.paint_at(1.0).1).collect();
+        colors.map(|[r, g, b, _]| {
+            uploads.iter().any(|(_, delta)| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image
+                    .pixels
+                    .iter()
+                    .any(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
+            })
+        })
+    }
+
+    let stored = Color::from_hex(FILL).unwrap();
+    let mut panel = pattern_panel();
+    let colors = behind_an_srgb_drawing(&mut panel.app(), stored).map(|color| color.to_rgba8(1.0));
+    assert_eq!(uploads_hold(&mut panel, colors), [true, false], "first drawn behind another drawing");
+
+    let mut panel = pattern_panel();
+    assert_eq!(uploads_hold(&mut panel, colors), [true, false], "drawn in Display P3");
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert!(uploads_hold(&mut panel, colors)[1], "assigning sRGB draws the side tile again");
 }
 
 #[test]
@@ -1119,7 +1335,7 @@ fn select(app: &mut VectorcraftApp, ids: &[u64]) {
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
-    brush_art_options::rows(ty, true).into_iter().map(|row| row.key).collect()
+    brush_art_options::rows(ty, true, &OwnerProfiles::default()).into_iter().map(|row| row.key).collect()
 }
 
 #[test]
@@ -1269,6 +1485,30 @@ fn options_of_selected_object_keep_the_modes_they_show_when_a_value_changes() {
     assert_eq!(drawn_modes(&app, c, "6 pt. Flat")[0], Variation::Fixed);
 }
 
+/// With a member of a compound selected, Brush Options opens on the compound's brush and Options of
+/// Selected Object edits the compound's stroke.
+#[test]
+fn a_compounds_member_opens_the_compounds_brush() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let members = [50.0, 100.0].map(|y| brushed_line(&mut app, y, "6 pt. Flat"));
+        select(&mut app, &members);
+        let compound = app.run(make, json!({})).unwrap()["id"].as_u64().unwrap();
+        let member_appearance = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(members[0])).unwrap().appearance.clone();
+        let before = member_appearance(&app);
+        app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
+        app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+        select(&mut app, &members[..1]);
+        assert_eq!(target(&app).as_deref(), Some("Arrow"), "{make}");
+        assert!(object_available(&app), "{make}");
+        app.run("ui.brushObjectOptions", json!({})).unwrap();
+        set(&mut app, json!({"width": 150}));
+        confirm(&mut app).unwrap();
+        assert_eq!(own_options(&app, compound), json!({"width": 150.0}), "{make}");
+        assert_eq!(member_appearance(&app), before, "{make}: the selected member keeps its appearance");
+    }
+}
+
 #[test]
 fn options_of_selected_object_show_what_a_path_can_set_for_each_type() {
     let mut app = app();
@@ -1329,4 +1569,45 @@ fn options_of_selected_object_change_nothing_after_another_document_became_activ
     assert_eq!(own_options(&app, other), json!({}), "the second document's path keeps the brush's settings");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(own_options(&app, a), json!({}), "the first document's path keeps the brush's settings");
+}
+
+#[test]
+fn object_options_follow_targeted_layers_selected_objects() {
+    let mut app = app();
+    let path = NodeId(brushed_line(&mut app, 40.0, "Arrow"));
+    app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+    let layer = app.session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, available) in [(true, false, true), (false, false, false), (true, true, false)] {
+        app.session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        app.run("layer.target", json!({"id": layer.0})).unwrap();
+        assert_eq!(object_available(&app), available, "visible={visible}, locked={locked}");
+        assert_eq!(target(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
+        assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
+    }
+}
+
+/// A Calligraphic brush's Size on Pressure with a Variation of 0 says under its Variation field that the size does
+/// not change, until a Variation above 0 is set; values on Fixed say nothing.
+#[test]
+fn a_calligraphic_pressure_value_with_no_variation_says_it_does_not_change() {
+    use crate::tests::panel_harness::Panel;
+    let help = "At a Variation of 0, the value does not change.";
+    let mut app = app();
+    let params = json!({"variation": [0, 0, 0], "modes": ["fixed", "fixed", "pressure"]});
+    app.run("brush.options", json!({"name": "6 pt. Flat", "params": params})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "6 pt. Flat");
+    panel.frame();
+    assert_eq!(panel.painted(help).len(), 1, "only the Size row is on Pressure");
+    set(&mut panel.app(), json!({"sizeVariation": 2}));
+    panel.frame();
+    assert!(panel.painted(help).is_empty(), "a Variation above 0 takes the line away");
 }

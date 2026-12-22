@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::in_prophoto;
 
 #[test]
 fn sample_endpoints_and_mid() {
@@ -361,6 +362,64 @@ fn close(a: Point, b: Point) -> bool {
 
 fn linear(start: (f64, f64), end: (f64, f64)) -> GradientGeom {
     GradientGeom { start: start.into(), end: end.into(), aspect: 1.0, focal: None }
+}
+
+#[test]
+fn refit_moves_a_placement_as_the_fit_moves() {
+    let (from, to) = (Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(200.0, 0.0, 500.0, 50.0));
+    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Diamond] {
+        let mut g = GradientGeom::fit(kind, from, 45.0);
+        g.refit(kind, from, to);
+        let fitted = GradientGeom::fit(kind, to, 45.0);
+        assert!(g.start.distance(fitted.start) < 1e-6 && g.end.distance(fitted.end) < 1e-6, "{kind:?}: {g:?} {fitted:?}");
+    }
+    // A box without size has no length to compare with: the vector keeps its own.
+    let mut g = linear((0.0, 0.0), (10.0, 0.0));
+    g.refit(GradientKind::Linear, Rect::new(5.0, 0.0, 5.0, 0.0), Rect::new(20.0, 20.0, 30.0, 30.0));
+    assert!(close(g.start, Point::new(20.0, 25.0)) && close(g.end, Point::new(30.0, 25.0)), "{g:?}");
+}
+
+#[test]
+fn placements_interpolate_by_middle_angle_and_length() {
+    // A vector without length takes the other's direction.
+    let g = linear((50.0, 0.0), (50.0, 0.0)).lerp(&linear((100.0, 0.0), (100.0, 40.0)), GradientKind::Linear, 0.5);
+    assert!(close(g.start, Point::new(75.0, 0.0)) && close(g.end, Point::new(75.0, 20.0)), "{g:?}");
+    // A focal point keeps its place in the extent while the vector turns.
+    let focal = GradientGeom { focal: Some(Point::new(5.0, 0.0)), ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let turned = GradientGeom { focal: Some(Point::new(0.0, 5.0)), ..linear((0.0, 0.0), (0.0, 10.0)) };
+    let g = focal.lerp(&turned, GradientKind::Radial, 0.5);
+    assert!(g.focal.is_some_and(|f| f.distance(g.start.midpoint(g.end)) < 1e-6), "{g:?}");
+    // Between a conic and its mirror image the sweep turns over without going flat.
+    for magnitude in [1.0_f64, 0.0] {
+        let original = GradientGeom { aspect: magnitude, ..linear((0.0, 0.0), (10.0, 0.0)) };
+        let mirrored = GradientGeom { aspect: -magnitude, ..original };
+        for (from, to) in [(original, mirrored), (mirrored, original)] {
+            let aspect = |t: f64| from.lerp(&to, GradientKind::Conic, t).aspect;
+            assert_eq!(aspect(0.4).to_bits(), from.aspect.to_bits());
+            assert_eq!(aspect(0.5).to_bits(), to.aspect.to_bits());
+            assert_eq!(aspect(0.6).to_bits(), to.aspect.to_bits());
+        }
+    }
+    let from = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (10.0, 0.0)) };
+    let to = GradientGeom { aspect: -0.0, ..linear((0.0, 0.0), (0.0, 10.0)) };
+    assert_eq!(from.lerp(&to, GradientKind::Conic, 0.5).aspect.to_bits(), (-0.0_f64).to_bits());
+}
+
+#[test]
+fn colors_at_reads_the_gradient_where_each_point_is() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let points = [Point::new(75.0, 10.0), Point::new(25.0, 90.0)];
+    let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let reds = |p: &GradientPaint| p.colors_at(bounds, &points).map(|c| c.iter().map(|(c, _)| c.to_rgb()[0]).collect::<Vec<_>>());
+    assert!(reds(&paint).is_some_and(|r| (r[0] - 0.75).abs() < 1e-4 && (r[1] - 0.25).abs() < 1e-4));
+    // Repeated twice, both points are halfway through a run.
+    (paint.gradient.spread, paint.gradient.repeats) = (GradientSpread::Repeat, 2);
+    assert!(reds(&paint).is_some_and(|r| r.iter().all(|r| (r - 0.5).abs() < 1e-4)));
+    paint.gradient.kind = GradientKind::Contour;
+    assert_eq!(reds(&paint), None);
+    paint.gradient = Gradient::new(GradientKind::Linear, vec![]);
+    assert_eq!(reds(&paint), None);
 }
 
 #[test]
@@ -765,6 +824,82 @@ fn hue_methods_turn_one_way_around_the_wheel() {
     assert_eq!(hue_mix(&red, &blue, f32::NAN, true).to_hex(), "#ff0000");
 }
 
+/// Every channel of two display colors within half a color level.
+fn same_display(a: [f32; 3], b: [f32; 3]) -> bool {
+    a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.5 / 255.0)
+}
+
+/// Under a working RGB space other than sRGB, a gradient shows the mix of its stops' display
+/// colors: what the same two display colors give with sRGB as the working space. The stops on its
+/// curve follow that mix without many more of them, and the span meets its end stop's own color.
+#[test]
+fn gradients_show_the_display_mix_under_a_wide_working_space() {
+    let (a, b) = (Color::rgb(0.6, 0.3, 0.2), Color::rgb(0.3, 0.4, 0.7));
+    let shown = in_prophoto(|| [a, b].map(|c| c.to_rgb()));
+    assert!(!same_display(shown[0], a.to_rgb()), "the working space changes how the stops show");
+    let [p, q] = shown.map(|[r, g, b]| Color::rgb(r, g, b));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        let (mut g, mut srgb) = (two_stops(a, b, method), two_stops(p, q, method));
+        // Off center, so a Classic curve has a mixed stop too.
+        (g.stops[0].midpoint, srgb.stops[0].midpoint) = (0.3, 0.3);
+        for t in [0.2, 0.5, 0.8] {
+            let want = srgb.sample(t).0.to_rgb();
+            let [scan, prepared, kept] = in_prophoto(|| [g.sample(t), g.sampler()(t), g.sample_keep_model(t)].map(|(color, _)| color.to_rgb()));
+            assert!(
+                [scan, prepared, kept].iter().all(|got| same_display(*got, want)),
+                "{method:?} at {t}: {scan:?} {prepared:?} {kept:?}, not {want:?}"
+            );
+        }
+        let end = in_prophoto(|| g.sample(1.0).0.to_rgb());
+        assert!(same_display(end, shown[1]), "{method:?} ends at {end:?}, not {:?}", shown[1]);
+        // Renderers mix linearly between the curve's stops.
+        let (count, ramp) = in_prophoto(|| (g.expanded_stops().len(), Ramp::new(&g, &Color::to_rgb)));
+        assert!(count <= 2 * srgb.expanded_stops().len(), "{method:?}: {count} stops");
+        for t in [0.1, 0.35, 0.65, 0.9] {
+            let ([r, g, b, _], want) = (ramp.at(t), srgb.sample(t).0.to_rgb());
+            let off = [r, g, b].iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(off < 1.0 / 255.0, "{method:?}: the curve strays {off} at {t}");
+        }
+    }
+}
+
+/// A Perceptual gradient between two CMYK stops mixes their inks at the same weights whatever the
+/// working RGB space is.
+#[test]
+fn ink_mixes_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let g = two_stops(Color::cmyk(0.1, 0.8, 0.7, 0.1), Color::cmyk(0.1, 0.0, 0.3, 0.0), GradientMethod::Perceptual);
+    let (srgb, wide) = (g.ink_mixes().unwrap(), in_prophoto(|| g.ink_mixes()).unwrap());
+    // The curve is halved at the same offsets, though rounding can add or leave out one.
+    let pairs: Vec<_> = wide.iter().filter_map(|w| Some((w, srgb.iter().find(|s| s.0 == w.0)?))).collect();
+    assert!(pairs.iter().filter(|(w, _)| w.2 > 0.0).count() >= 3, "{wide:?} and {srgb:?}");
+    for (w, s) in pairs {
+        assert!((w.2 - s.2).abs() < 0.01, "at {}: {} of the second stop's inks, not {}", w.0, w.2, s.2);
+    }
+
+    // Device CMYK gives saturated green shades outside the narrow RGB gamut.
+    let g = two_stops(Color::cmyk(1.0, 0.0, 1.0, 0.7), Color::cmyk(1.0, 0.0, 1.0, 0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Mix Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_mixes()).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    // The midpoint is present even when the curve is halved at different offsets.
+    let midpoint = |mixes: &[(f32, usize, f32, f32)]| mixes.iter().find(|m| m.0 == 0.5).unwrap().2;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+}
+
+/// Stops of different models mix to a color that shows as the mix of what they show.
+#[test]
+fn stops_of_different_models_show_the_display_mix_under_a_wide_working_space() {
+    let g = two_stops(Color::cmyk(0.1, 0.7, 0.2, 0.1), Color::rgb(0.3, 0.6, 0.4), GradientMethod::Classic);
+    let (from, to, half) = in_prophoto(|| (g.stops[0].color.to_rgb(), g.stops[1].color.to_rgb(), g.sample_keep_model(0.5).0.to_rgb()));
+    let want = std::array::from_fn(|k| (from[k] + to[k]) / 2.0);
+    assert!(same_display(half, want), "{half:?}, not {want:?}");
+}
+
 /// A color without a hue does not turn the wheel: a gray takes the hue of the stop it mixes
 /// with, black its saturation too, two grays mix as grays, and two stops of one hue keep that
 /// hue, whichever way the method turns.
@@ -1036,6 +1171,30 @@ fn ink_tints_follow_the_perceptual_curve() {
     g.stops = (0..n).map(|i| GradientStop::new(i as f32 / (n - 1) as f32, if i % 2 == 0 { ink } else { Color::WHITE })).collect();
     assert_eq!(g.ink_tints(&ink, &[]), None);
     assert!(!g.fits_ink_tints());
+}
+
+/// The tint at a Perceptual midpoint is independent of clipping by the working RGB space.
+#[test]
+fn ink_tints_do_not_depend_on_the_working_rgb_space() {
+    use crate::cms::{self, Cms, ColorSettings, DEVICE_CMYK, with_active};
+
+    let ink = Color::cmyk(1.0, 0.0, 1.0, 0.0);
+    let g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
+    let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+    let srgb = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    let narrow = cms::register_icc(&crate::tests::narrow_rgb_icc(), Some("Ink Tint Narrow RGB".into())).unwrap().name;
+    let settings = ColorSettings { rgb: narrow.clone(), ..settings };
+    let mixed = with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || g.ink_tints(&ink, &[])).unwrap();
+    assert!(cms::unregister_icc(&narrow));
+    let midpoint = |tints: &[(f32, f32, f32)]| tints.iter().find(|t| t.0 == 0.5).unwrap().1;
+    assert!((midpoint(&mixed) - midpoint(&srgb)).abs() < 1e-4, "{mixed:?} and {srgb:?}");
+    // Mixed linearly between its stops, the ramp has the same tints at every stop of the other.
+    for &(t, want, _) in &srgb {
+        let k = mixed.partition_point(|m| m.0 < t).clamp(1, mixed.len() - 1);
+        let ((t0, a, _), (t1, b, _)) = (mixed[k - 1], mixed[k]);
+        let got = a + (b - a) * (t - t0) / (t1 - t0);
+        assert!((got - want).abs() < 0.5 / 255.0, "at {t}: tint {got}, not {want}");
+    }
 }
 
 /// A Perceptual gradient's curve as mixes of its stops' inks: the stops on the curve at their
@@ -1543,4 +1702,71 @@ fn diamond_pixels_follow_the_squares() {
     assert_eq!(px[2 * 5 + 1], px[2 * 5 + 3]);
     assert_eq!(px[5 + 2], px[3 * 5 + 2]);
     assert_eq!(px[2 * 5 + 1], px[5 + 2]);
+}
+
+#[test]
+fn spans_keep_copied_ink_links_but_not_derived_colors() {
+    let mut ink = GradientStop::new(0.5, Color::cmyk(0.8, 0.1, 0.4, 0.0));
+    ink.swatch = Some("Ink".into());
+    ink.tint = 0.7;
+    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), ink.clone(), GradientStop::new(1.0, Color::WHITE)]);
+    for (from, to) in [(0.0, 1.0), (1.0, 0.0), (0.5, 1.0), (0.0, 0.5), (0.5, 0.5)] {
+        let span = g.span(from, to);
+        let linked: Vec<_> = span.stops.iter().filter(|s| s.swatch.is_some()).collect();
+        assert!(!linked.is_empty(), "the copied stop retains its link: {from}..{to}");
+        assert!(linked.iter().all(|s| s.swatch == ink.swatch && s.tint == ink.tint));
+        assert!(linked.iter().all(|s| s.color.to_rgb().iter().zip(ink.color.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-4)));
+        for t in [0.0, 0.25, 0.75, 1.0] {
+            let a: [f32; 3] = span.sample(t).0.to_rgb();
+            let b = g.sample(from + (to - from) * t).0.to_rgb();
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4), "slicing preserves the displayed curve");
+        }
+    }
+    let mut coincident = g.clone();
+    let mut other_ink = ink.clone();
+    other_ink.swatch = Some("Other ink".into());
+    coincident.stops.insert(2, other_ink);
+    let span = coincident.span(0.0, 1.0);
+    let names: Vec<_> = span.stops.iter().filter_map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(names, vec!["Ink", "Other ink"], "coincident stops keep separate source identities");
+    let derived = g.span(0.1, 0.4);
+    assert!(!derived.stops.is_empty(), "a sampled span must contain paint");
+    assert!(derived.stops.iter().all(|s| s.swatch.is_none()), "sampled colors have no source link");
+    let empty = Gradient::new(GradientKind::Linear, vec![]).span(0.2, 0.8);
+    assert!(!empty.stops.is_empty(), "an empty source still produces a constant fallback span");
+    assert!(empty.stops.iter().all(|s| s.swatch.is_none()));
+}
+
+#[test]
+fn indexed_ramps_keep_the_first_matching_span() {
+    for offsets in [
+        [0.0, 0.6, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NAN, 0.3, 0.6, 0.6, 0.9, 0.8, 1.0],
+        [0.0, f32::NEG_INFINITY, 0.3, 0.6, f32::INFINITY, 0.9, 0.8, 1.0],
+    ] {
+        let stops: Vec<_> = offsets.iter().enumerate().map(|(i, t)| (*t, [i as f32 / 8.0, 1.0])).collect();
+        let ramp = Ramp::from_stops(stops.clone());
+        for t in [-1.0, 0.0, 0.2, 0.6, 0.60001, 0.8, 0.9, 1.0, 2.0, f32::NAN] {
+            let expected = if t.partial_cmp(&stops[0].0) != Some(std::cmp::Ordering::Greater) {
+                stops[0].1
+            } else if let Some(w) = stops.windows(2).find(|w| t <= w[1].0) {
+                let ((a, ca), (b, cb)) = (w[0], w[1]);
+                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+                std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u)
+            } else {
+                stops.last().unwrap().1
+            };
+            let actual = ramp.at(t);
+            for k in 0..expected.len() {
+                assert!(actual[k] == expected[k] || (actual[k].is_nan() && expected[k].is_nan()), "at {t}, channel {k}");
+            }
+        }
+    }
+    assert_eq!(Ramp::<4>::from_stops(vec![]).at(0.5), [0.0; 4]);
+    let single = Ramp::from_stops(vec![(0.5, [0.3, 0.7])]);
+    assert_eq!(single.at(2.0), single.at(-1.0));
+    let many = Ramp::from_stops((0..16000).map(|i| (i as f32 / 15999.0, [i as f32, 1.0])).collect());
+    RAMP_COMPARISONS.with(|n| n.set(0));
+    assert!(many.at(0.999)[0] > many.at(0.5)[0]);
+    assert!(RAMP_COMPARISONS.with(std::cell::Cell::get) < 40, "span lookup is logarithmic");
 }

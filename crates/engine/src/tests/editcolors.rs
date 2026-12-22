@@ -172,14 +172,20 @@ fn adjust_balance_refuses_a_channel_that_is_not_a_number() {
     let mut s = session();
     let a = rect(&mut s, json!("#808080"));
     let undo = s.doc().unwrap().history.undo.len();
-    for p in [json!({"mode": "rgb", "r": "40"}), json!({"c": "10"}), json!({"gray": true}), json!({"tint": "5"})] {
+    for p in [
+        json!({"mode": "rgb", "r": "40"}),
+        json!({"c": "10"}),
+        json!({"gray": true}),
+        json!({"tint": "5"}),
+        json!({"mode": "rgb", "r": 20, "g": null}),
+    ] {
         let e = s.execute("edit.colors.adjustBalance", &p).unwrap_err().to_string();
         assert!(e.contains("must be a number"), "{p}: {e}");
     }
     assert_eq!(fill_of(&s, a).to_hex(), "#808080");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    // A null is read as a channel left out.
-    s.execute("edit.colors.adjustBalance", &json!({"mode": "rgb", "r": 20, "g": null})).unwrap();
+    // A channel left out is not changed.
+    s.execute("edit.colors.adjustBalance", &json!({"mode": "rgb", "r": 20})).unwrap();
     assert_eq!(fill_of(&s, a).to_hex(), "#b38080");
 }
 
@@ -200,6 +206,7 @@ fn edit_colors_refuse_a_param_of_the_wrong_type() {
         ("edit.colors.adjustBalance", json!({"tint": 20, "convert": "true"}), "`convert` must be true or false"),
         ("edit.colors.adjustBalance", json!({"tint": 20, "fill": "false"}), "`fill` must be true or false"),
         ("edit.colors.adjustBalance", json!({"mode": 1, "r": 20}), "`mode` must be a string"),
+        ("edit.colors.invert", json!({"fill": null}), "`fill` must be true or false"),
     ];
     for (id, p, want) in cases {
         let e = s.execute(id, &p).unwrap_err().to_string();
@@ -207,8 +214,8 @@ fn edit_colors_refuse_a_param_of_the_wrong_type() {
     }
     assert_eq!(fill_of(&s, a).to_hex(), "#ff0000");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    // A null is read as a switch left out.
-    s.execute("edit.colors.invert", &json!({"fill": null, "stroke": null})).unwrap();
+    // A switch left out takes its default.
+    s.execute("edit.colors.invert", &json!({})).unwrap();
     assert_eq!(fill_of(&s, a).to_hex(), "#00ffff");
 }
 
@@ -414,6 +421,103 @@ fn blend_moves_a_mesh_to_the_blended_colour() {
     assert_ne!(before, after);
 }
 
+/// `f` with ProPhoto RGB as the working RGB space.
+fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), f)
+}
+
+/// `c` shows as the display color `want`, to one color level.
+fn shows(c: Color, want: [f32; 3], what: &str) {
+    let got = c.to_rgb();
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{what}: {c:?} shows {got:?}, not {want:?}");
+}
+
+/// Under a working RGB space other than sRGB, Convert to RGB keeps what a color shows, and
+/// Saturate and Adjust Colors show the change they make to the color shown.
+#[test]
+fn edit_colors_change_what_a_color_shows_under_a_wide_working_space() {
+    in_prophoto(|| {
+        let mut s = session();
+        let a = rect(&mut s, json!("#000000"));
+        for c in [Color::cmyk(0.2, 0.5, 0.3, 0.1), Color::gray(0.4), Color::lab(60.0, 30.0, 20.0), Color::rgb(0.5, 0.3, 0.4)] {
+            let shown = c.to_rgb();
+            let [h, sat, v] = c.to_hsb();
+            let [r, g, b] = shown;
+            let mut run = |cmd: &str, p: Value| {
+                s.edit("Fill", |d, _| {
+                    d.node_mut(a).unwrap().appearance.set_fill(Paint::solid(c));
+                    Ok(())
+                })
+                .unwrap();
+                s.execute(cmd, &p).unwrap();
+                fill_of(&s, a)
+            };
+            let rgb = run("edit.colors.toRGB", json!({}));
+            assert!(matches!(rgb, Color::Rgb { .. }));
+            shows(rgb, shown, "Convert to RGB");
+            let warmer = [r + 0.1, g, b - 0.1];
+            shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10, "convert": true})), warmer, "Adjust Colors, converting to RGB");
+            // The profile-free CMYK and Gray the other two keep show through their own profiles.
+            if matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
+                shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10})), warmer, "Adjust Colors");
+                shows(run("edit.colors.saturate", json!({"intensity": -50})), vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]), "Saturate");
+            }
+        }
+    });
+}
+
+/// Under a working RGB space other than sRGB, Blend moves a mesh's shown average to the blended
+/// color, its points' shown colors by the same amount.
+#[test]
+fn blend_moves_a_mesh_by_what_it_shows_under_a_wide_working_space() {
+    in_prophoto(|| {
+        let mut s = session();
+        let left = rect(&mut s, json!("#404040"));
+        let m = mesh(&mut s);
+        s.execute("object.transform", &json!({"ids": [m.0], "matrix": [1, 0, 0, 1, 100, 0]})).unwrap();
+        let right = rect(&mut s, json!("#808080"));
+        s.execute("object.transform", &json!({"ids": [right.0], "matrix": [1, 0, 0, 1, 200, 0]})).unwrap();
+        let points = [Color::rgb(0.5, 0.4, 0.4), Color::rgb(0.4, 0.5, 0.4), Color::rgb(0.4, 0.4, 0.5), Color::rgb(0.45, 0.45, 0.4)];
+        s.edit("Points", |d, _| {
+            let NodeKind::Mesh(mesh) = &mut d.node_mut(m).unwrap().kind else { panic!("not a mesh") };
+            for (p, c) in mesh.points.iter_mut().zip(points) {
+                p.color = c;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [left.0, m.0, right.0]})).unwrap();
+        let blended = vectorcraft_doc::live::lerp_color(&fill_of(&s, left), &fill_of(&s, right), 0.5).to_rgb();
+        let before = points.map(|c| c.to_rgb());
+        let mean = [0, 1, 2].map(|i| before.iter().map(|c| c[i]).sum::<f32>() / 4.0);
+        s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+        let after = mesh_colors(&s, m);
+        assert_eq!(after.len(), before.len());
+        for (c, was) in after.into_iter().zip(before) {
+            shows(c, [0, 1, 2].map(|i| was[i] + blended[i] - mean[i]), "a point");
+        }
+    });
+}
+
+/// Convert to Grayscale reads an untagged image's pixels as the display colors they are, so the
+/// grays stay the same under a working RGB space other than sRGB.
+#[test]
+fn image_grays_do_not_depend_on_the_working_space() {
+    let grays = || {
+        let mut s = session();
+        let id = image_of(&mut s, [[200, 100, 50, 255], [20, 180, 90, 255], [60, 60, 200, 255], [128, 128, 128, 255]]);
+        s.execute("edit.colors.toGrayscale", &json!({})).unwrap();
+        pixels(&s, id)
+    };
+    let (want, got) = (grays(), in_prophoto(grays));
+    assert_eq!((got.len(), want.len()), (4, 4));
+    for (g, w) in got.iter().zip(&want) {
+        assert!((0..4).all(|i| g[i].abs_diff(w[i]) <= 1), "{got:?}, not {want:?}");
+    }
+}
+
 /// A 2×2 RGBA image as a PNG.
 fn png(px: [[u8; 4]; 4]) -> Vec<u8> {
     let img = image::RgbaImage::from_raw(2, 2, px.concat()).unwrap();
@@ -489,9 +593,19 @@ fn image_node(s: &mut Session) -> NodeId {
 
 /// A selected embedded 2×2 image of the pixels `px`.
 fn image_of(s: &mut Session, px: [[u8; 4]; 4]) -> NodeId {
-    let bytes = png(px);
+    place_blob(s, vectorcraft_doc::ImageBlob::png(png(px)))
+}
+
+/// A selected embedded 2×2 CMYK image of the inks `inks` (C, M, Y and K bytes per pixel).
+fn cmyk_image_of(s: &mut Session, inks: [[u8; 4]; 4]) -> NodeId {
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, inks.concat()).unwrap();
+    place_blob(s, vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap())
+}
+
+/// A selected embedded 2×2 image of `blob`.
+fn place_blob(s: &mut Session, blob: vectorcraft_doc::ImageBlob) -> NodeId {
     s.edit("Place", |d, sel| {
-        d.images.insert("pic".into(), vectorcraft_doc::ImageBlob::png(bytes));
+        d.images.insert("pic".into(), blob);
         let id = d.alloc_id();
         let im = vectorcraft_doc::ImageObject {
             key: "pic".into(),
@@ -593,6 +707,82 @@ fn adjust_colors_converting_to_gray_stores_an_image_as_grayscale() {
     };
     assert!(source(true).is_some(), "converted to gray");
     assert!(source(false).is_none(), "the colors keep their model");
+}
+
+/// The inks of image object `id`, `None` when it is not a CMYK image.
+fn inks_of(s: &Session, id: NodeId) -> Option<Vec<u8>> {
+    s.doc().unwrap().doc.images[&image_key(s, id)].cmyk().map(|i| i.data)
+}
+
+/// `c`'s ink bytes, 0 to 255 per ink.
+fn ink_bytes(c: Color) -> [u8; 4] {
+    c.to_cmyk().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// A color of ink bytes `px`.
+fn ink_color(px: [u8; 4]) -> Color {
+    let [c, m, y, k] = px.map(|v| f32::from(v) / 255.0);
+    Color::cmyk(c, m, y, k)
+}
+
+/// Convert to CMYK stores an opaque RGB image as a CMYK image of the converted colors in one undo
+/// step, and has nothing more to convert after that.
+#[test]
+fn convert_to_cmyk_stores_an_opaque_rgb_image_as_cmyk() {
+    let mut s = session();
+    let px = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]];
+    let id = image_of(&mut s, px);
+    let r = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1);
+    let want: Vec<u8> = px.iter().flat_map(|p| ink_bytes(Color::rgb8(p[0], p[1], p[2]).in_model(vectorcraft_color::cms::Model::Cmyk))).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "the converted inks");
+    let again = s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(again["changed"], 0, "a CMYK image has nothing to convert");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(inks_of(&s, id), None, "one undo step restores the RGB image");
+}
+
+/// Convert to CMYK leaves an image with transparent pixels as RGB, keeping its alpha.
+#[test]
+fn convert_to_cmyk_keeps_an_image_with_transparency_rgb() {
+    let mut s = session();
+    let id = image_node(&mut s);
+    s.execute("edit.colors.toCMYK", &json!({})).unwrap();
+    assert_eq!(inks_of(&s, id), None);
+    assert_eq!(pixels(&s, id)[3][3], 128, "alpha kept");
+}
+
+const CMYK_PX: [[u8; 4]; 4] = [[255, 0, 0, 0], [0, 128, 0, 0], [0, 0, 64, 32], [10, 20, 30, 40]];
+
+/// Invert, Saturate and Adjust Colors in CMYK mode recolor a CMYK image from its inks and keep it
+/// CMYK.
+#[test]
+fn edit_colors_keep_a_cmyk_image_cmyk() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    s.execute("edit.colors.invert", &json!({})).unwrap();
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| ink_bytes(ink_color(*p).invert_keep_model())).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "inverted inks");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.colors.adjustBalance", &json!({"c": 10})).unwrap();
+    let cyan = |v: u8| ((f32::from(v) / 255.0 + 0.1).clamp(0.0, 1.0) * 255.0).round() as u8;
+    let want: Vec<u8> = CMYK_PX.iter().flat_map(|p| [cyan(p[0]), p[1], p[2], p[3]]).collect();
+    assert_eq!(inks_of(&s, id), Some(want), "10% more cyan, the other inks kept");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.colors.saturate", &json!({"intensity": 50})).unwrap();
+    assert!(inks_of(&s, id).is_some_and(|i| i != CMYK_PX.concat()), "saturated, still CMYK");
+}
+
+/// Convert to RGB stores a CMYK image as an RGB image of the inks as shown.
+#[test]
+fn convert_to_rgb_stores_a_cmyk_image_as_rgb() {
+    let mut s = session();
+    let id = cmyk_image_of(&mut s, CMYK_PX);
+    let r = s.execute("edit.colors.toRGB", &json!({})).unwrap();
+    assert_eq!(r["changed"], 1);
+    assert_eq!(inks_of(&s, id), None);
+    let want: Vec<[u8; 4]> = CMYK_PX.iter().map(|p| ink_color(*p).to_rgba8(1.0)).collect();
+    assert_eq!(pixels(&s, id), want);
 }
 
 /// Convert to Indexed Color stores an image as a palette PNG in one undo step; an image with few

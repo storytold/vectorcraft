@@ -238,6 +238,90 @@ fn shaper_face_paint_survives_source_edits_and_expand_discards_only_sources() {
     assert_eq!(fill(&s, g, 75.0, 50.0).as_deref(), Some("#00ff00"));
 }
 
+#[test]
+fn mesh_create_refuses_live_shaper_output_until_expanded() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let output = |prefix: &str| {
+        node(&s, group).children().unwrap().iter().find(|n| n.name.as_deref().is_some_and(|name| name.starts_with(prefix))).unwrap().id
+    };
+    let face = output(FILL_PREFIX);
+    let edge = output(STROKE_PREFIX);
+    let plain = rectangle(&mut s, 250.0, "#00ff00");
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1}));
+    assert_eq!(s.doc().unwrap().doc, before, "a refused conversion must keep the live appearance");
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert!(attempted.unwrap_err().to_string().contains("expand the Shaper group first"));
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0, edge.0, plain.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(node(&s, group), before.node(group).unwrap());
+    assert_eq!(result["ids"], json!([plain.0]));
+    let skipped = result["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 2);
+    for id in [face, edge] {
+        assert!(skipped.iter().any(|skip| skip["id"] == id.0 && skip["reason"] == result["warning"]));
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, [plain]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    s.execute("shaper.expand", &json!({"id": group.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([face.0]));
+    assert!(matches!(node(&s, face).kind, NodeKind::Mesh(_)));
+}
+
+#[test]
+fn mesh_create_refuses_grouped_shaper_output_until_expanded() {
+    let mut s = session();
+    rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let shaper = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let face = node(&s, shaper).children().unwrap().iter().find(|n| n.name.as_deref().is_some_and(|name| name.starts_with(FILL_PREFIX))).unwrap().id;
+    s.execute("select.set", &json!({"ids": [face.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(face), Some(group));
+    assert_eq!(s.doc().unwrap().doc.parent_of(group), Some(shaper));
+    let before = s.doc().unwrap().doc.clone();
+
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1}));
+    assert!(s.doc().unwrap().doc == before, "grouping must preserve the protection of live output");
+    assert!(attempted.unwrap_err().to_string().contains("expand the Shaper group first"));
+
+    s.execute("shaper.expand", &json!({"id": shaper.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [face.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([face.0]));
+    assert!(matches!(node(&s, face).kind, NodeKind::Mesh(_)));
+}
+
+#[test]
+fn mesh_create_skips_shaper_sources_until_released() {
+    let mut s = session();
+    let source = rectangle(&mut s, 0.0, "#ff0000");
+    rectangle(&mut s, 50.0, "#0000ff");
+    let group = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    let plain = rectangle(&mut s, 250.0, "#00ff00");
+    let live = node(&s, group).clone();
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [source.0, plain.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(node(&s, group), &live);
+    assert_eq!(result["ids"], json!([plain.0]));
+    assert_eq!(result["skipped"][0]["id"], source.0);
+    assert_eq!(result["skipped"][0]["reason"], result["warning"]);
+    assert!(result["warning"].as_str().unwrap().contains("remove the source from the Shaper group first"));
+
+    s.execute("shaper.releaseSource", &json!({"source": source.0})).unwrap();
+    let result = s.execute("object.mesh.create", &json!({"ids": [source.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([source.0]));
+    assert!(matches!(node(&s, source).kind, NodeKind::Mesh(_)));
+}
+
 /// Send to Back on a Shaper Group's face sends it to the bottom of the shown art: the group's
 /// original shapes stay its first child.
 #[test]
@@ -836,6 +920,34 @@ fn shaper_outside_test_handles_flat_and_touching_bounds() {
     let square = Rect::new(0.0, 0.0, 100.0, 100.0);
     assert!(!wholly_outside(Rect::new(100.0, 0.0, 200.0, 100.0), square));
     assert!(wholly_outside(Rect::new(100.5, 0.0, 200.0, 100.0), square));
+}
+
+#[test]
+fn releasing_the_last_shaper_source_marks_the_new_mask() {
+    let mut s = session();
+    let art = rectangle(&mut s, 300.0, "#00ff00");
+    let a = rectangle(&mut s, 0.0, "#ff0000");
+    let b = rectangle(&mut s, 50.0, "#0000ff");
+    let shaper = scribble(&mut s, &[[25.0, 20.0], [75.0, 35.0], [30.0, 50.0], [125.0, 65.0]]);
+    s.execute("shaper.releaseSource", &json!({"source": b.0})).unwrap();
+    s.edit("Load Shaper mask", |doc, _| {
+        let id = doc.alloc_id();
+        doc.wrap(&[art, shaper], |mut children| {
+            children.sort_by_key(|child| child.id != shaper);
+            Node::new(id, NodeKind::Group { children, clip: true })
+        })?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(node(&s, shaper).is_clipping_path());
+
+    s.execute("shaper.releaseSource", &json!({"source": a.0})).unwrap();
+
+    assert!(s.doc().unwrap().doc.node(shaper).is_none());
+    assert!(node(&s, a).is_clipping_path());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(node(&s, shaper).is_clipping_path());
+    assert!(!node(&s, a).is_clipping_path());
 }
 
 /// `shaper.releaseSource` takes the named original shape out, refuses a shape of another group or

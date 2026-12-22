@@ -188,7 +188,7 @@ fn layer_set_name(h: &Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("a layer's name has at most {MAX_LAYER_NAME} characters")));
     }
     let params = json!({"name": &name});
-    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()), params)
+    set_layer(h, a, "layer.setProps", |n| n.name.as_deref() == Some(name.as_str()) && n.extras().auto_layer_name.is_none(), params)
 }
 
 fn layer_visible(h: &Host, a: &[Data]) -> Answer {
@@ -422,8 +422,12 @@ fn put_layer(h: &Host, doc: Doc, id: NodeId, parent: Option<NodeId>, index: usiz
     if now.is_some_and(|(p, i, _)| p == parent && i == index) {
         return Ok(());
     }
-    let parent = parent.map_or(Value::Null, |p| json!(p.0));
-    on_doc(h, doc.uid, true, |h| command(h, "node.move", &json!({"id": id.0, "parent": parent, "index": index})))?;
+    // Left out, `parent` is the top level.
+    let mut p = json!({"id": id.0, "index": index});
+    if let Some(parent) = parent {
+        p["parent"] = json!(parent.0);
+    }
+    on_doc(h, doc.uid, true, |h| command(h, "node.move", &p))?;
     Ok(())
 }
 
@@ -879,16 +883,23 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     }
     going.extend(emptied.iter().copied());
     ids.iter()
-        .chain(&emptied)
-        .filter(|i| {
+        .map(|id| (id, true))
+        .chain(emptied.iter().map(|id| (id, false)))
+        .filter(|(i, removes_mask)| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
                 p.clips()
                     && kids.first().is_some_and(|f| f.id == **i)
-                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                    && kids.iter().any(|k| {
+                        if *removes_mask {
+                            crate::cmd::has_remaining_clip_art(k, &|id| going.contains(&id))
+                        } else {
+                            !going.contains(&k.id) && !k.is_ruler_guide()
+                        }
+                    })
             })
         })
-        .map(|i| i.0)
+        .map(|(i, _)| i.0)
         .take(20)
         .collect()
 }
@@ -1284,7 +1295,7 @@ fn rect_arg(h: &Host, st: &DocState, d: &Data, what: &str) -> Result<craft_geom:
     if rect.width() > super::MAX_SIZE || rect.height() > super::MAX_SIZE {
         return Err(HostError::Range(format!("{what} must be at most 3999856 points wide and tall")));
     }
-    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > crate::MAX_COORD) {
+    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().any(|v| v.abs() > st.doc.coord_limit()) {
         return Err(HostError::Range(format!("{what} is outside the canvas")));
     }
     Ok(rect)

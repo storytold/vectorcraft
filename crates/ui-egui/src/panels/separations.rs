@@ -1,11 +1,14 @@
 //! Separations Preview panel: process plates C/M/Y/K plus spot plates with eye toggles (one visible
-//! plate renders as grayscale ink coverage; Alt-click an eye to show only that plate, and Alt-click
+//! plate renders in grayscale or in its ink color; Alt-click an eye to show only that plate, and Alt-click
 //! the eye of the plate shown alone to show every plate), and the
 //! colour-management controls behind Edit → Color Settings… / Assign Profile… and View → Proof
 //! Setup (working spaces, color management policies, intent, black-point compensation, proof
 //! target, gamut check).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, DisplayOrder, EditEvent, IconId, ItemSource};
 use craft::host::{PickRequest, Picked};
@@ -29,6 +32,7 @@ use craft::ui::runtime::env::Label;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Intent, Policy, ProfileKind};
+use vectorcraft_doc::Document;
 use vectorcraft_render::proof;
 
 use crate::VectorcraftApp;
@@ -128,6 +132,38 @@ fn chip(rgb: [f32; 3]) -> Color32 {
     Color32::from_rgb(q(rgb[0]), q(rgb[1]), q(rgb[2]))
 }
 
+/// The plate catalog and display colors depend on document content and color settings, while
+/// each eye's visibility is read from the current preview independently.
+struct PlateCatalog {
+    document: Weak<Document>,
+    revision: u64,
+    colors: u64,
+    plates: Rc<Vec<proof::Plate>>,
+}
+
+fn panel_plates(app: &VectorcraftApp, doc: &Arc<Document>, revision: u64) -> Rc<Vec<proof::Plate>> {
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return Rc::new(proof::plates(doc));
+    }
+    thread_local! {
+        static CATALOG: RefCell<Option<PlateCatalog>> = const { RefCell::new(None) };
+    }
+    let colors = super::color_key();
+    CATALOG.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(doc)
+            && cached.revision == revision
+            && cached.colors == colors
+        {
+            return Rc::clone(&cached.plates);
+        }
+        let plates = Rc::new(proof::plates(doc));
+        *held = Some(PlateCatalog { document: Arc::downgrade(doc), revision, colors, plates: Rc::clone(&plates) });
+        plates
+    })
+}
+
 /// The Plates section: the separations preview switch and the plates with their eyes.
 fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let v = proof::view();
@@ -135,11 +171,14 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(want) = check(ui, tl!("Overprint Preview (separations)"), on, app.session.active().is_some()) {
         act(app, "view.separationsPreview", json!({"on": want}));
     }
-    let Some((document, doc)) = app.session.active().map(|d| (d.uid, d.doc.clone())) else {
+    let Some((document, doc, revision)) = app.session.active().map(|d| (d.uid, d.doc.clone(), d.revision)) else {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
-    let plates = proof::plates(&doc);
+    if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+    }
+    let plates = panel_plates(app, &doc, revision);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
     rows.extend(plates.iter().map(|p| PlateRow {
@@ -226,11 +265,28 @@ pub(crate) fn profile_entries(kind: ProfileKind, extra: Option<&str>) -> Vec<(St
         .map(str::to_string)
         .into_iter()
         .chain(cms::profiles().into_iter().filter(|p| p.kind == kind).map(|p| p.name))
-        .map(|n| {
-            let shown = super::label_or_name(&n, extra == Some(n.as_str())).to_string();
-            (n, shown)
-        })
+        .map(|n| profile_entry(n, extra))
         .collect()
+}
+
+fn profile_entry(name: String, extra: Option<&str>) -> (String, String) {
+    let shown = super::label_or_name(&name, extra == Some(name.as_str())).to_string();
+    (name, shown)
+}
+
+/// The RGB and CMYK picker entries, listed from one ordered profile inventory. Each picker can prepend
+/// its own localized built-in choice, as [`profile_entries`] does for an individual picker.
+pub(crate) fn rgb_cmyk_profile_entries(extras: [Option<&str>; 2]) -> [Vec<(String, String)>; 2] {
+    let mut entries = extras.map(|extra| extra.into_iter().map(|name| profile_entry(name.to_owned(), extra)).collect::<Vec<_>>());
+    for profile in cms::profiles() {
+        let at = match profile.kind {
+            ProfileKind::Rgb => 0,
+            ProfileKind::Cmyk => 1,
+            ProfileKind::Gray => continue,
+        };
+        entries[at].push(profile_entry(profile.name, extras[at]));
+    }
+    entries
 }
 
 /// The Color Settings section's rows: the RGB and CMYK working spaces, intent, black point
@@ -244,8 +300,9 @@ fn settings_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The rows of [`settings_rows`].
 fn settings_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = cms::working_settings();
-    for (key, name, kind, current) in [("rgb", tl!("RGB:"), ProfileKind::Rgb, &st.rgb), ("cmyk", tl!("CMYK:"), ProfileKind::Cmyk, &st.cmyk)] {
-        if let Some(n) = pick(ui, name, true, true, current.clone(), profile_entries(kind, None)) {
+    let working = [("rgb", tl!("RGB:"), &st.rgb), ("cmyk", tl!("CMYK:"), &st.cmyk)];
+    for ((key, name, current), entries) in working.into_iter().zip(rgb_cmyk_profile_entries([None, None])) {
+        if let Some(n) = pick(ui, name, true, true, current.clone(), entries) {
             act(app, "edit.colorSettings", json!({ key: n }));
         }
     }
@@ -596,6 +653,44 @@ mod tests {
         assert!(czech && !english, "the menu shows {shown:?}");
     }
 
+    /// In a narrow panel the CMYK working space is cut short in its menu, and a rest on the menu shows the
+    /// profile's whole name.
+    #[test]
+    fn a_cut_cmyk_working_space_shows_its_whole_name_on_hover() {
+        use craft::ui::contract::Role;
+        // The working spaces are process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::a_cut_cmyk_working_space_shows_its_whole_name_on_hover") {
+            return;
+        }
+        let name = cms::working_settings().cmyk;
+        assert_eq!(name, cms::GENERIC_CMYK);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut panel = Panel::new(app, settings_rows);
+        panel.room(egui::vec2(240.0, 600.0));
+        panel.frame();
+        let at = panel.rect_role("CMYK:", Role::COMBO_BOX);
+        assert!(at.width() < 240.0, "the CMYK menu fits the panel: {at:?}");
+        assert!(panel.elided(&name), "the narrow menu cuts the profile name");
+        let before = panel.painted(&name).len();
+        panel.frame_with(vec![egui::Event::PointerMoved(at.center())]);
+        assert_eq!(panel.painted(&name).len(), before, "the tooltip waits for a rest");
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        let shown = panel.painted_runs(&name);
+        assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
+        assert!(
+            shown.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect) && !at.contains_rect(*rect)),
+            "the whole name is visible outside the menu: {shown:?} {at:?}"
+        );
+        panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(239.0, 599.0))]);
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted(&name).len(), before, "leaving the menu dismisses the tooltip");
+    }
+
     /// The Color Settings menus share one label column: RGB, CMYK, Intent and the two policies start at one x whatever
     /// the length of their own labels.
     #[test]
@@ -777,9 +872,12 @@ mod tests {
             panel.app().run(id, json!({})).unwrap();
             panel.frame();
             assert!(!panel.app().ui.color_settings_scroll, "{id}: the pass that read the request spent it");
-            // The scroll glides; let it end.
-            panel.advance(1.0);
-            panel.frame();
+            // The glide starts in a later pass, its clock starts when it leaves rest, and its aim is
+            // worked out again from where the section was placed after each run; let it end.
+            for _ in 0..4 {
+                panel.advance(1.0);
+                panel.frame();
+            }
             panel.frame();
             let shown = panel.rect(BPC);
             assert!(panel.in_view(BPC) && shown.top() >= 0.0 && shown.bottom() <= HEIGHT, "{id} scrolls the section into the view: {shown:?}");
