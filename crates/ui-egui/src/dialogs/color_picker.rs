@@ -979,6 +979,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .working_rgb(WorkingRgb);
         if let Some(profiles) = picker_inks {
             child = child.working_rgb(DocumentRgb(profiles.clone()));
+            if let Some(converter) = working_cmyk(profiles) {
+                child = child.cmyk(&converter);
+            }
         }
         let profiles = owner.or(active).map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
         let dimension = dialogs.with(|h| h.get_by_id::<super::dimension::DimensionDialog>(parent).is_some());
