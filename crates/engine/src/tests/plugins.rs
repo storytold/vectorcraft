@@ -8709,6 +8709,7 @@ fn recorded_filter_selection_uses_current_ids() {
     let scene = scoped_input_scene(&mut s);
     let id = "test.engine.scope.recorded-selection";
     install_scoped_echo(&mut s, id, "document");
+    assert!(s.execute("plugin.run", &json!({"id": id, "useSelection": true})).is_err());
     let journal = json!({"id": id, "params": {}, "useSelection": true, "_resolvedSelectionIds": [scene.selected]});
     let selected = json!({"ids": [scene.on_layer[0]]});
     run(&mut s, "select.set", selected.clone());

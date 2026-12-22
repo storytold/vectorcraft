@@ -318,11 +318,11 @@ impl FilterRun {
         let st = s.doc()?;
         let ids = ids_param(p, "ids", c)?;
         let declared = command.as_ref().and_then(|cmd| cmd.input_scope).unwrap_or(m.input_scope);
-        let use_selection = p
-            .get("params")
-            .filter(|_| command.is_none())
-            .and_then(|_| p.get("useSelection"))
-            .map_or(Ok(false), |value| value.as_bool().ok_or_else(|| bad(c, "useSelection must be a boolean")))?;
+        let use_selection = match p.get("useSelection").filter(|_| command.is_none()) {
+            Some(value) if p.get("params").is_some() => value.as_bool().ok_or_else(|| bad(c, "useSelection must be a boolean"))?,
+            Some(_) if !m.params.iter().any(|(name, _)| name == "useSelection") => return Err(bad(c, "useSelection requires params")),
+            _ => false,
+        };
         let scope = if ids.is_some() || use_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
         let inputs = if scope.is_selection() {
