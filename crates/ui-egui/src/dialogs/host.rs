@@ -262,6 +262,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         super::warichu::pump,
         super::kinsoku_sets::pump,
         super::composite_fonts::pump,
+        super::compare_fonts::pump,
+        crate::canvas::font_comparison::pump,
         super::bullets_numbering::pump,
         super::find_replace::pump,
         super::check_spelling::pump,

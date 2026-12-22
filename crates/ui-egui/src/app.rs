@@ -207,6 +207,7 @@ impl VectorcraftApp {
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
+                font_comparison: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,

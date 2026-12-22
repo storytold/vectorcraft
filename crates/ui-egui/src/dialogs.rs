@@ -27,6 +27,7 @@ pub mod color_group_options;
 pub mod color_guide_options;
 pub(crate) mod color_picker;
 pub(crate) mod command;
+pub(crate) mod compare_fonts;
 pub mod composite_fonts;
 pub mod confirm;
 pub mod corners;

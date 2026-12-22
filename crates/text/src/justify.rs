@@ -64,7 +64,7 @@ pub(crate) fn is_word_space(g: &SGlyph) -> bool {
 /// zero-width space stays a line break opportunity ([`SGlyph::is_space`]), and it takes the letter
 /// spacing of the letter before it, which a line that breaks there trims. The Hangul fillers,
 /// which fonts draw with a width, are letters.
-pub(crate) fn is_format_control(ch: char) -> bool {
+pub fn is_format_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
