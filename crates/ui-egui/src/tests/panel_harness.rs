@@ -34,6 +34,29 @@ pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
     shapes.iter().filter(shows).count()
 }
 
+/// Opens an sRGB drawing in front of the one drawing of `app`, whose RGB profile is another one. Gives what `stored`, a
+/// color of the drawing now behind, shows as through that drawing's profile and through the front one's.
+///
+/// Activating a drawing changes the process's color settings: the caller runs in a process of its own
+/// ([`crate::testing::in_own_process`]).
+pub(crate) fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) -> [Color; 2] {
+    use vectorcraft_color::cms;
+
+    let own = stored.to_hex();
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    let front = stored.to_hex();
+    assert_ne!(own, front, "the two profiles show {stored:?} differently");
+    [own, front].map(|hex| Color::from_hex(&hex).unwrap())
+}
+
+/// Whether a hex field of the panel shows `color`.
+pub(crate) fn shows_hex(panel: &Panel, color: Color) -> bool {
+    let hex = color.to_hex();
+    panel.shows_value_with(|value| value.trim_start_matches('#').eq_ignore_ascii_case(hex.trim_start_matches('#')))
+}
+
 /// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
 /// reproduction, and none shows it as stored. Returns that reproduction.
 pub(crate) fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
