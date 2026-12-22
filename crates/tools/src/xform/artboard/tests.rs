@@ -185,6 +185,28 @@ fn the_snapping_scope_leaves_a_dragged_artboard_its_slices() {
     }
 }
 
+/// With Snap to Grid on, an artboard resized in proportion goes to the grid and not to a slice, also
+/// with snap targets taking priority over the grid.
+#[test]
+fn a_proportional_resize_on_the_grid_leaves_the_slices_alone() {
+    let mut d = two_boards();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(760.0, 300.0, 822.0, 340.0), options: Default::default() });
+    let (s, p) = (Selection::default(), paint());
+    let shift = Mods { shift: true, ..Default::default() };
+    // The width after the bottom right corner is dragged to x 820, 2 pt left of the slice's right edge.
+    let width = |snap_to_grid: bool, snap_to_slices: bool| {
+        let c = ToolContext { snap_to_grid, snap_to_slices, prefer_snap_targets_over_grid: true, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 800.0, 200.0));
+        preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 820.0, 220.0).with_mods(shift)))["width"].as_f64().unwrap()
+    };
+    assert!((width(false, true) - 222.0).abs() < 1e-9, "without the grid, the slice is in reach");
+    let grid = width(true, false);
+    assert!((grid - 222.0).abs() > 1.0, "{grid}");
+    assert_eq!(width(true, true), grid, "the grid");
+}
+
 /// A slice clipped at the dragged artboard's own edge does not hold the artboard there: the
 /// artboard lines up with the whole slice, while a copy of it lines up with the slice as drawn.
 #[test]

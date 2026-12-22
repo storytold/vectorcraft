@@ -470,12 +470,6 @@ impl<'a> SnapArt<'a> {
     fn keeps_artboard(&self, i: usize) -> bool {
         !self.isolating() && (self.board().is_none() || self.scope.artboard == Some(i))
     }
-
-    /// Whether a user slice drawn at `r` gives targets: like art, it must touch the artboard the
-    /// targets are limited to, and like the artboards it is outside an isolated node.
-    fn keeps_slice(&self, r: Rect) -> bool {
-        !self.isolating() && self.keeps(r)
-    }
 }
 
 /// The objects a moved selection (`moving`) spaces itself evenly with, by their bounds: each
@@ -1051,11 +1045,15 @@ impl Targets {
 
     /// These targets and, with Snap to Slices on ([`ToolContext::snap_to_slices`]), the edges and
     /// centers of the user slices as drawn but `skip` (the slice being resized), at most [`BUDGET`]
-    /// of them, limited as the art is ([`SnapArt::keeps_slice`]). An object slice adds none, since
-    /// its object is a target already.
+    /// of them. The Snapping Scope preferences limit them: like art, a slice must touch the artboard
+    /// the targets are limited to, and like the artboards it is outside an isolated node. An object
+    /// slice adds none, since its object is a target already.
     pub(crate) fn with_slices(self, cx: &ToolContext, skip: Option<NodeId>) -> Self {
         let art = cx.snap_art();
-        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| Some(*id) != skip && art.keeps_slice(*r));
+        if art.isolating() {
+            return self;
+        }
+        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| Some(*id) != skip && art.keeps(*r));
         self.with_slice_rects(cx, kept.map(|(_, r)| r))
     }
 

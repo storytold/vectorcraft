@@ -624,7 +624,8 @@ impl Tool for ArtboardTool {
                     let bounds = OrientedBox { rect, angle: 0.0 };
                     self.guides.clear();
                     if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
-                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        let snap = PointSnap::scaling_without_slices(cx, Targets::default);
+                        let (scale, guides) = snap.snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         scale
                     } else if cx.smart_guides
