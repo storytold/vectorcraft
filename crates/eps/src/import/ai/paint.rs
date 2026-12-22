@@ -37,6 +37,14 @@ use super::obj::{NameEncoding, Names, V};
 /// Largest number of stops read in one gradient.
 pub(crate) const MAX_STOPS: usize = 256;
 
+/// The position of a pattern's name and its four tile bounds in the first operands.
+pub(super) fn pattern_head(vals: &[V]) -> Option<(usize, [f64; 4])> {
+    let at = vals.iter().position(|v| matches!(v, V::Str(_)))?;
+    let tile: Vec<_> = vals.get(at + 1..at + 5)?.iter().filter_map(V::num).collect();
+    let [x0, y0, x1, y1] = tile.as_slice() else { return None };
+    Some((at, [*x0, *y0, *x1, *y1]))
+}
+
 /// A colour read with the swatch it names (spot and global colours).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Named {
@@ -252,8 +260,9 @@ impl GradientDef {
 /// The names of the named colors in the tokens [`Self::token`] is given: those the color operators
 /// (`x`, `Xx`, `Xk` and their stroke forms) and gradient stops (`Bs` between `Bd` and `BD`) use,
 /// also in the color and tile strings of patterns in the version 7 form (`(…) @`, `(…) &`). It
-/// also keeps the names of the gradients `BD` finishes ([`GradientDef::finish`]), and in a CMYK
-/// document the colors of the named colors, including CMYK image separations (`XC`).
+/// also keeps the names of the gradients `BD` finishes ([`GradientDef::finish`]). One made with
+/// [`Self::inks`] keeps no names but the colors of the named colors, with those of CMYK image
+/// separations (`XC`).
 #[derive(Default)]
 pub(super) struct ColorNames {
     pub names: HashSet<String>,
@@ -266,6 +275,14 @@ pub(super) struct ColorNames {
     /// The colors of each section of brush art, by the art's name, with the section's number.
     brush_art: HashMap<String, (usize, Inks)>,
     brush_sections: usize,
+    /// The names of the art the brushes read so far use, and how many brushes those are.
+    used_brush_art: HashSet<String>,
+    brushes: usize,
+    /// The colors are collected, not the names.
+    collect_inks: bool,
+    /// The head of a pattern or a symbol comes next.
+    pattern_head: bool,
+    symbol_head: bool,
     vals: Vec<V>,
     /// The operands of a flat array, for an image's separation ink.
     array: Option<Vec<V>>,
@@ -280,13 +297,11 @@ pub(super) struct ColorNames {
 /// Where the tokens given to [`ColorNames`] are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ColorPlace {
-    /// The art and the definitions of gradients and patterns.
+    /// The art and the definitions of gradients, patterns and symbols.
     #[default]
     Art,
     /// A brush's art.
     BrushArt,
-    /// A symbol's art: the colors of its named colors are kept, not the names.
-    Symbol,
     /// The art styles: the names of the named colors are kept, not their colors.
     Styles,
 }
@@ -326,6 +341,50 @@ impl ColorNames {
         Self { decoder: Names::new(encoding), ..Self::default() }
     }
 
+    /// Collects the colors of a CMYK document's named colors, not their names.
+    pub fn inks(encoding: NameEncoding) -> Self {
+        Self { collect_inks: true, ..Self::new(encoding) }
+    }
+
+    /// A pattern starts: its head ([`pattern_head`]), then its art.
+    pub fn begin_pattern(&mut self) {
+        self.pattern_head = true;
+    }
+
+    /// A symbol's head is just its name, without tile bounds.
+    pub fn begin_symbol(&mut self) {
+        self.symbol_head = true;
+    }
+
+    /// Clear operands and unfinished gradients at a definition's boundary.
+    pub fn end_definition(&mut self) {
+        self.pattern_head = false;
+        self.symbol_head = false;
+        self.vals.clear();
+        self.array = None;
+        self.closed_array = None;
+        self.def = None;
+    }
+
+    /// Keep the art names from a brush object the reader can parse.
+    pub fn plugin_object(&mut self, section: &[u8]) {
+        use super::brush::{self, DraftKind};
+        if !self.decoder.cmyk || self.brushes >= brush::MAX_BRUSHES {
+            return;
+        }
+        let Some((kind, Some(name), params)) = brush::plugin_strings(section, &self.decoder) else { return };
+        let Some(tool) = brush::tool(&kind) else { return };
+        let Ok(draft) = brush::parse_tool_object(tool, &self.decoder.quiet(&name), &params) else { return };
+        self.brushes += 1;
+        match draft.kind {
+            DraftKind::Scatter { art, .. } | DraftKind::Art { art, .. } => {
+                self.used_brush_art.insert(art);
+            }
+            // Pattern brushes aren't kept.
+            _ => {}
+        }
+    }
+
     /// The document is CMYK or not (`%AI9_ColorModel`).
     pub fn set_cmyk(&mut self, cmyk: bool) {
         self.decoder.cmyk = cmyk;
@@ -335,7 +394,7 @@ impl ColorNames {
     /// take: a name's swatch in `palette`, else the color found here.
     pub fn into_names(mut self, palette: &super::palette::Palette) -> Names {
         self.end_brush_art();
-        let mut sections: Vec<_> = self.brush_art.into_values().collect();
+        let mut sections: Vec<_> = self.brush_art.into_iter().filter(|(name, _)| self.used_brush_art.contains(name)).map(|(_, art)| art).collect();
         sections.sort_by_key(|(place, _)| *place);
         for (name, (color, rank)) in sections.into_iter().flat_map(|(_, inks)| inks) {
             keep_ink(&mut self.inks, &name, color, rank);
@@ -368,19 +427,26 @@ impl ColorNames {
     }
 
     pub fn token(&mut self, tok: Tok<'_>) {
+        if std::mem::take(&mut self.symbol_head) && matches!(tok, Tok::Str(_)) {
+            return;
+        }
         if let (Tok::Str(s) | Tok::Hex(s), Some(brush)) = (&tok, self.brush.as_mut())
             && brush.name.is_none()
         {
             brush.name = Some(self.decoder.quiet(s));
+            return;
         }
         self.take(tok, true);
     }
 
     /// Keep the color of `n`, a gradient stop's when `stop`, in a CMYK document. Where the file gives
-    /// one name several colors, the first by [`InkRank`] is kept, as its swatch does. The art of
-    /// brushes that aren't used counts too: which ones are isn't known here.
+    /// one name several colors, the first by [`InkRank`] is kept, as its swatch does.
     fn define_ink(&mut self, n: &Named, stop: bool) {
-        if !self.decoder.cmyk || self.place == ColorPlace::Styles || (self.place == ColorPlace::BrushArt && self.brush.is_none()) {
+        if !self.collect_inks
+            || !self.decoder.cmyk
+            || self.place == ColorPlace::Styles
+            || (self.place == ColorPlace::BrushArt && self.brush.is_none())
+        {
             return;
         }
         let rank = match (self.place == ColorPlace::BrushArt, stop) {
@@ -422,10 +488,15 @@ impl ColorNames {
             Tok::Word(w) => w,
             _ => return,
         };
-        let vals = std::mem::take(&mut self.vals);
+        let mut vals = std::mem::take(&mut self.vals);
+        if std::mem::take(&mut self.pattern_head)
+            && let Some((at, _)) = pattern_head(&vals)
+        {
+            vals.drain(..at + 5);
+        }
         let array = self.closed_array.take();
         match w {
-            b"[" if self.decoder.cmyk => self.array = Some(Vec::new()),
+            b"[" if self.collect_inks && self.decoder.cmyk => self.array = Some(Vec::new()),
             b"]" => self.closed_array = self.array.take().map(V::Arr),
             b"XC" => {
                 if let Some(a) = array
@@ -438,7 +509,7 @@ impl ColorNames {
             b"Bd" => self.def = GradientDef::begin(&vals, &mut self.decoder),
             b"BD" => {
                 if let Some((name, _)) = self.def.take().and_then(GradientDef::finish)
-                    && self.place != ColorPlace::Symbol
+                    && !self.collect_inks
                 {
                     self.gradients.push(name);
                 }
@@ -456,8 +527,13 @@ impl ColorNames {
             b"@" | b"&" if outer => {
                 for v in &vals {
                     if let V::Str(s) = v {
-                        let mut inner =
-                            ColorNames { decoder: self.decoder.part(), place: self.place, inks: std::mem::take(&mut self.inks), ..Self::default() };
+                        let mut inner = ColorNames {
+                            decoder: self.decoder.part(),
+                            place: self.place,
+                            collect_inks: self.collect_inks,
+                            inks: std::mem::take(&mut self.inks),
+                            ..Self::default()
+                        };
                         let mut lex = Lexer::new(s);
                         while let Some(t) = lex.next_token() {
                             inner.take(t.tok, false);
@@ -474,7 +550,7 @@ impl ColorNames {
         }
         for n in std::mem::take(&mut self.spots) {
             self.define_ink(&n, w == b"Bs");
-            if self.place != ColorPlace::Symbol {
+            if !self.collect_inks {
                 self.names.insert(n.name);
             }
         }

@@ -379,6 +379,90 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
     r.finish_boxed()
 }
 
+/// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind open
+/// inside it.
+fn closes(begin: &str, end: &str, depth: &mut usize, m: &str) -> bool {
+    if !begin.is_empty() && m == begin {
+        *depth += 1;
+    } else if m == end {
+        match depth.checked_sub(1) {
+            Some(d) => *depth = d,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// The colors of a CMYK document's named colors, found by [`swatch_names`] as it goes over the data.
+/// They come from other places than the names: also from symbols, but not from a section nested in a
+/// pattern, a symbol or brush art, whose colors the reader drops.
+struct InkScan {
+    colors: paint::ColorNames,
+    /// The nested section being passed over: its markers, and how many of its kind are open in it.
+    nested: Option<(&'static str, &'static str, usize)>,
+    /// Where the plug-in object being passed over starts.
+    plugin_at: Option<usize>,
+}
+
+impl InkScan {
+    /// Whether the section that starts with the marker `begin` is a pattern, a symbol or brush art.
+    fn defines(begin: &str) -> bool {
+        matches!(begin, "BeginPattern" | "BeginSymbol" | "BeginBrushPattern")
+    }
+
+    /// The top-level section `begin` starts at `at`.
+    fn begin(&mut self, begin: &str, at: usize) {
+        if Self::defines(begin) {
+            self.colors.end_definition();
+        }
+        match begin {
+            "BeginPattern" => self.colors.begin_pattern(),
+            "BeginSymbol" => self.colors.begin_symbol(),
+            "BeginBrushPattern" => self.colors.begin_brush_art(),
+            "BeginPluginObject" => self.plugin_at = Some(at),
+            _ => {}
+        }
+    }
+
+    /// The marker `m` in the top-level section `begin`.
+    fn marker(&mut self, begin: &str, m: &str) {
+        if let Some((b, e, depth)) = self.nested.as_mut() {
+            if closes(b, e, depth, m) {
+                self.nested = None;
+            }
+        } else if Self::defines(begin) {
+            self.nested = types::SKIPPED.iter().find(|(b, _)| *b == m).map(|(b, e)| (*b, *e, 0));
+        }
+    }
+
+    /// The top-level section `begin` of the data `lex` reads ends at `end`.
+    fn end(&mut self, begin: &str, lex: &Lexer<'_>, end: usize) {
+        if begin == "BeginBrushPattern" {
+            self.colors.end_brush_art();
+        }
+        if Self::defines(begin) {
+            self.colors.end_definition();
+        }
+        if let Some(at) = self.plugin_at.take() {
+            self.colors.plugin_object(lex.slice(at, end));
+        }
+        self.nested = None;
+    }
+
+    /// The token `tok`, in the top-level section `section`.
+    fn token(&mut self, tok: &Tok<'_>, section: Option<&str>) {
+        if self.nested.is_some() || self.plugin_at.is_some() {
+            return;
+        }
+        self.colors.place = match section {
+            Some("BeginBrushPattern") => paint::ColorPlace::BrushArt,
+            Some("BeginArtStyles" | "BeginArtStyleList") => paint::ColorPlace::Styles,
+            _ => paint::ColorPlace::Art,
+        };
+        self.colors.token(tok.clone());
+    }
+}
+
 /// The names the gradients and patterns of the editing data `data` get in the document
 /// ([`ShownNames`]), with the names its other swatches can have reserved first: Registration, the
 /// default swatches of both color modes when the palette the reader keeps is missing or empty, the
@@ -393,24 +477,12 @@ pub fn read_beside(data: &[u8], large_canvas: bool, ps: &[u8], page_art: bool, n
 fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8]>, obj::Names) {
     /// The sections the reader reads on their own whose definitions and colors it keeps.
     const READ_APART: &[&str] = &["BeginPattern", "BeginBrushPattern", "BeginPluginObject", "BeginArtStyles", "BeginArtStyleList"];
-    /// Whether the marker `m` ends what began with `begin` and ends with `end`, `depth` of its kind
-    /// open inside it.
-    fn closes(begin: &str, end: &str, depth: &mut usize, m: &str) -> bool {
-        if !begin.is_empty() && m == begin {
-            *depth += 1;
-        } else if m == end {
-            match depth.checked_sub(1) {
-                Some(d) => *depth = d,
-                None => return true,
-            }
-        }
-        false
-    }
     let mut names = ShownNames::default();
     names.reserve(vectorcraft_color::swatch::REGISTRATION);
     // The reader reads these names again, and keeps the notes on them.
     let mut decoder = obj::Names::new(encoding);
     let mut colors = paint::ColorNames::new(encoding);
+    let mut inks = InkScan { colors: paint::ColorNames::inks(encoding), nested: None, plugin_at: None };
     let mut lex = Lexer::new(data);
     // What the reader skips wherever it is (the marker of one of its kind nested in it, its end
     // marker, how many are open inside it, and where reading goes on when it doesn't end), the
@@ -463,13 +535,12 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                 } else if m == "%BeginResource" {
                     skip = Some(("", "%EndResource", 0, None));
                 } else if let Some((begin, end, depth, _)) = section.as_mut() {
+                    inks.marker(begin, m);
                     if closes(begin, end, depth, m) {
                         if let Some(at) = styles_at.take().filter(|_| *begin == "BeginArtStyles") {
                             styles = Some(lex.slice(at, before));
                         }
-                        if *begin == "BeginBrushPattern" {
-                            colors.end_brush_art();
-                        }
+                        inks.end(begin, &lex, before);
                         section = None;
                     }
                 } else if m == "BeginPalette" {
@@ -477,15 +548,14 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
                 } else if let Some((begin, end)) = types::SKIPPED.iter().find(|(b, _)| *b == m) {
                     section = Some((begin, end, 0, READ_APART.contains(begin)));
                     head = m == "BeginPattern";
-                    if m == "BeginBrushPattern" {
-                        colors.begin_brush_art();
-                    }
+                    inks.begin(begin, lex.offset());
                     if m == "BeginArtStyles" && styles.is_none() {
                         styles_at = Some(lex.offset());
                     }
                 } else if let Some(cmyk) = cmyk_model(&line) {
                     decoder.cmyk = cmyk;
                     colors.set_cmyk(cmyk);
+                    inks.colors.set_cmyk(cmyk);
                 } else if matches!(m, "%PageTrailer" | "%Trailer") {
                     break;
                 }
@@ -501,13 +571,12 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
             }
             _ => {}
         }
-        colors.place = match section.map(|s| s.0) {
-            Some("BeginBrushPattern") => paint::ColorPlace::BrushArt,
-            Some("BeginSymbol") => paint::ColorPlace::Symbol,
-            Some("BeginArtStyles" | "BeginArtStyleList") => paint::ColorPlace::Styles,
-            _ => paint::ColorPlace::Art,
-        };
-        colors.token(t.tok);
+        if decoder.cmyk {
+            inks.token(&t.tok, section.map(|s| s.0));
+        }
+        if section.is_none_or(|s| s.3) {
+            colors.token(t.tok);
+        }
     }
     colors.gradients.iter().filter(|n| !n.contains('\n')).for_each(|n| names.reserve(n));
     let palette = palette.map(|p| super::palette::palette(p, &mut decoder)).unwrap_or_default();
@@ -523,7 +592,7 @@ fn swatch_names(data: &[u8], encoding: NameEncoding) -> (ShownNames, Option<&[u8
     }
     palette.own_names().for_each(|n| names.reserve(n));
     colors.names.iter().for_each(|n| names.reserve(n));
-    (names, styles, colors.into_names(&palette))
+    (names, styles, inks.colors.into_names(&palette))
 }
 
 /// What the brushes and brush art read so far give a brushed stroke.

@@ -813,6 +813,19 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     let r = read_all(CMYK_MODEL, &symbols(&symbol("Dot", &used, 5)), "");
     assert_eq!(image_ink(&r), Some(INK_CMYK), "{:?}", r.warnings);
     assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
+    // A pattern's bounds are not the CMYK values of its first color.
+    let pattern = format!(
+        "%AI3_BeginPattern: (P)\n(P) 0 0 8 8\n0.733333 0 0.078431 (Ink Red) 0 1 Xx\n{}f\nE\n%AI3_EndPattern\n",
+        rect_path(0.0, 0.0, 8.0, 8.0)
+    );
+    let r = read_all(CMYK_MODEL, &pattern, "");
+    assert_eq!(image_ink(&r), Some(INK_RGB));
+    assert_eq!(r.doc.swatch("Ink Red").unwrap().paint.color(), Some(INK_RGB));
+    let mut tile_colors = vec![];
+    for n in &r.doc.pattern("P").unwrap().art {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| tile_colors.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+    }
+    assert!(tile_colors.contains(&INK_RGB), "{tile_colors:?}");
     // The image takes the swatch's values: the palette's, then the art's and brush art's color
     // operators, then their gradient stops in the same order, then the first style's by name.
     // A later alternative of versioned content gives none.
@@ -830,7 +843,7 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     let continuation = format!("{CMYK_MODEL}%%CMYKCustomColor: 0 0 0 1 (Another Ink)\n%%+ 0.18 1 1 0.1 (Ink Red)\n");
     let stroke_style = styles(&style("Inked", &other).replace(" Xx\n", " XX\n").replace("0 1 Xd", "1 0 Xd"));
     for (header, setup) in [(header.as_str(), ""), (continuation.as_str(), stroke_style.as_str())] {
-        let alone = read(stream_with_header(header, setup).as_bytes()).unwrap().doc;
+        let alone = read(stream_with_header(header, &format!("{setup}{}", layer(""))).as_bytes()).unwrap().doc;
         assert_eq!(alone.swatch("Ink Red").unwrap().paint.color(), Some(INK_CMYK));
         let r = read_all(header, setup, "");
         assert_eq!(image_ink(&r), Some(INK_CMYK), "{setup}");
@@ -842,12 +855,22 @@ fn images_and_meshes_in_an_ink_defined_in_rgb_match_its_swatch_in_a_cmyk_documen
     );
     let other_used = used.replace(RGB_INK, &other);
     let brush = |colors: &str| brush_art("Dot art", 4.0).replace("0 g\n", colors) + &plugin_object(SCATTER, "Spray", SPRAY);
+    let unused_brush_art = brush_art("Unused art", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n"));
     let cases = [
         (palette, layer(&other_used)),
         (gradient(&other), layer(&used)),
         (brush(&format!("{other} 0 1 Xx\n")), layer(&used)),
         (brush_art("Dot art", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n")) + &brush(&format!("{RGB_INK} 0 1 Xx\n")), layer("")),
         (gradient(&other) + &brush(&format!("{RGB_INK} 0 1 Xx\n")), layer("")),
+        (unused_brush_art.clone() + &gradient(RGB_INK), layer("")),
+        (
+            brush_art("Tile one", 4.0).replace("0 g\n", &format!("{other} 0 1 Xx\n"))
+                + &plugin_object(PATTERN_BRUSH, "Fence", FENCE)
+                + &gradient(RGB_INK),
+            layer(""),
+        ),
+        (symbols(&symbol("Outer", &(symbol("Inner", &other_used, 5) + &dot()), 5)), layer(&used)),
+        (symbols(&symbol("Outer", &(unused_brush_art + &dot()), 5)), layer(&used)),
         (brush(&(gradient(&other).replace("Fade", "Brush Fade") + "0 g\n")) + &gradient(RGB_INK), layer("")),
         (symbols(&symbol("Dot", &(dot() + &versioned(&other_used)), 5)), layer(&used)),
         (styles(&style("Inked", &other)) + &gradient(RGB_INK), layer("")),

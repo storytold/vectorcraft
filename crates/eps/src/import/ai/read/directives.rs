@@ -9,7 +9,7 @@ use super::types::{
     FLIP, GState, Kind, MAX_DEPTH, MAX_LISTED, MAX_NODES, MAX_NOTE, MAX_PATTERNS, MAX_PLACED_FOLDER, MAX_STACK, MAX_SUBREADERS, MAX_SYMBOLS,
     PatternHead, Place, Raster, SKIPPED, SymbolHead, VERSIONED_UNENDED,
 };
-use super::{Arc, BrushArtColors, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj};
+use super::{Arc, BrushArtColors, Global, Lexer, Node, NodeKind, PatternDef, Reader, Rect, Tok, V, marker, obj, paint};
 use vectorcraft_doc::{NodeId, Symbol, SymbolRegistration};
 
 impl<'a> Reader<'a> {
@@ -942,12 +942,10 @@ impl<'a> Reader<'a> {
     pub(super) fn take_head(&mut self, mut vals: Vec<V>) -> Vec<V> {
         let Some(head) = self.pattern.as_mut().filter(|h| !h.taken) else { return vals };
         head.taken = true;
-        let Some(at) = vals.iter().position(|v| matches!(v, V::Str(_))) else { return vals };
-        let tile = Self::nums(vals.get(at + 1..at + 5).unwrap_or_default());
-        let [x0, y0, x1, y1] = tile.as_slice() else { return vals };
+        let Some((at, [x0, y0, x1, y1])) = paint::pattern_head(&vals) else { return vals };
         let Some(name) = vals.get(at).and_then(|v| self.names.text(v)) else { return vals };
         head.name = name;
-        head.tile = Some(Rect::new(*x0, *y0, *x1, *y1));
+        head.tile = Some(Rect::new(x0, y0, x1, y1));
         vals.split_off(at + 5)
     }
 }
