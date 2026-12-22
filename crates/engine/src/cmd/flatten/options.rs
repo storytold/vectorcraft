@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use vectorcraft_doc::appearance::AppearanceItem;
 use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
@@ -6,7 +6,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, plan};
+use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
 use super::{
@@ -329,16 +329,46 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let plan = plan(&src, &roots, &o, true, None)?;
-    let mut warnings: Vec<_> =
-        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)].into_iter().flatten().map(str::to_owned).collect();
+    let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
+    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
+    let planning_warnings = || {
+        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     let options = serde_json::to_value(&o).unwrap_or_default();
-    if plan.flat.is_empty() && !plan.work.iter().any(|k| k.changes) {
+    if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
-        let out = apply(d, sel, plan, &o, placed)?;
+        let out = if let Some(planned) = planned {
+            apply(d, sel, planned, &o, placed)?
+        } else {
+            // The selected source roots become their placed copies before the plan measures or
+            // replaces artwork. Keep all placements in the same bounded expansion operation.
+            let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
+            let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
+            let planned = plan_placed_sources(d, &roots, &o, true)?;
+            warnings = planning_warnings();
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let mut linked = expansion.into_linked();
+            if !linked.is_empty() {
+                let mut surviving = HashSet::new();
+                for layer in &d.layers {
+                    vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+                        if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                            surviving.insert(n.id);
+                        }
+                    });
+                }
+                linked.retain(|id| surviving.contains(id));
+            }
+            (ids, vector, rasterized, linked)
+        };
         // Frames of threaded text that were outlined or flattened leave their threads with the
         // text they show.
         crate::cmd::threads::leave_threads(d, &threaded);

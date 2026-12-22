@@ -102,6 +102,10 @@ fn active_drawing(app: &VectorcraftApp) -> Option<(u64, u64)> {
 }
 
 impl Open {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        self.source.map(|(uid, _)| (self.id, uid))
+    }
+
     fn check_source(&self, app: &VectorcraftApp) -> Result<(), String> {
         let active = active_drawing(app);
         if active == self.source {
@@ -412,8 +416,13 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         .then(|| form::fields_of(&rows, &Map::from_iter([("corners".to_string(), json!(super::free_distort::IDENTITY))])));
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::new(&ctx, "effect", fields, move |f| {
-        let rows = effect_params(&cx, f);
-        let dialog = ParamDialog::new("effect", title.clone(), rows).values(Bind::bound(f)).previews(true);
+        let (rows, tabs) = if let Some(plugin) = vectorcraft_plugins::effect::installed(&cx.id) {
+            form::plugin_layout(plugin.manifest())
+        } else {
+            (effect_params(&cx, f), Vec::new())
+        };
+        // These tabs contain form fields, so the outer dialog owns their scrolling.
+        let dialog = ParamDialog::new("effect", title.clone(), rows).tabs(tabs).collection_body(false).values(Bind::bound(f)).previews(true);
         let dialog = match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -1525,6 +1534,66 @@ mod tests {
         ok(&mut app);
         assert_eq!(params(&app, original)["size"], 16.0);
         assert_eq!(steps(&app), history + 1);
+    }
+
+    #[test]
+    fn standalone_effect_color_row_follows_the_opening_drawing() {
+        use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
+        use vectorcraft_color::Color;
+
+        let raw = Color::rgb8(3, 7, 250);
+        let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+        for (opening_mode, other_mode) in [("cmyk", "rgb"), ("rgb", "cmyk")] {
+            let mut app = app();
+            let original = rect(&mut app, 10);
+            app.run("select.all", json!({})).unwrap();
+            app.run("file.documentColorMode", json!({"mode": opening_mode})).unwrap();
+            let mut panel = Panel::new(app, |app, ui| {
+                if let Some(dialogs) = app.dialogs() {
+                    dialogs.with(|host| host.run(ui));
+                }
+                super::super::host::pump(app, ui.ctx());
+            });
+            panel.room(egui::vec2(900.0, 700.0));
+            {
+                let mut app = panel.app();
+                app.run("effect.dialog", json!({"effect": DROP_SHADOW})).unwrap();
+                set(&mut app, "shade", json!("color"));
+                set(&mut app, "color", json!(picked));
+            }
+            panel.frame();
+            panel.frame();
+            let dialog = id(&panel.app());
+            assert_eq!(fields(&panel.app(), dialog).color("color"), Some(picked));
+            let expected = if opening_mode == "cmyk" {
+                assert_shown_printable(&mut panel, raw, 1);
+                let app = panel.app();
+                let doc = &app.session.active().unwrap().doc;
+                let gamut = crate::panels::color::gamut_of(vectorcraft_engine::cmd::colormgmt::doc_cms(doc));
+                let shown = gamut.nearest(craft::theme::Srgba::rgb(picked[0], picked[1], picked[2])).unwrap();
+                let printable = Color::rgb(shown.r, shown.g, shown.b);
+                assert_ne!(printable.to_hex(), raw.to_hex());
+                printable
+            } else {
+                assert_eq!(previews_of(&mut panel, raw), 1);
+                raw
+            };
+
+            panel.app().run("file.new", json!({"width": 200, "height": 200, "colorMode": other_mode})).unwrap();
+            panel.app().run("document.activate", json!({"index": 1})).unwrap();
+            panel.frame();
+            panel.frame();
+            assert_eq!(previews_of(&mut panel, expected), 1, "the row still follows the {opening_mode} drawing over {other_mode}");
+            if opening_mode == "cmyk" {
+                assert_eq!(previews_of(&mut panel, raw), 0);
+            }
+            assert_eq!(fields(&panel.app(), dialog).color("color"), Some(picked), "the row keeps the picked value");
+
+            let mut app = panel.app();
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            ok(&mut app);
+            assert_eq!(params(&app, original)["color"], "#0307fa", "OK stores the picked color");
+        }
     }
 
     #[test]

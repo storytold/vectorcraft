@@ -271,7 +271,7 @@ fn edit_path(key: u64, path: &PathData, color: Color32) -> EditPath {
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
 }
 
-/// The points of a gradient mesh or an envelope's mesh, each an open subpath of one corner anchor.
+/// The points of a gradient mesh, an envelope's mesh or a top object's outline, each an open subpath of one corner anchor.
 fn grid_path(key: u64, points: impl Iterator<Item = Point>, color: Color32) -> EditPath {
     let subpaths = points.map(|p| EditSubpath::new(vec![Knot::corner(p)], false)).collect();
     EditPath::new(key, subpaths).colored(Some(srgba(color)))
@@ -322,6 +322,11 @@ pub(super) fn anchors(app: &VectorcraftApp, st: &DocState, tool: &str, tool_poin
             };
             if let Some(grid) = grid {
                 out.paths.push(grid_path(c.id.0, grid.points.iter().map(|q| q.p), color));
+                return;
+            }
+            // A top object envelope's points are the anchors of its outline.
+            if let Some(path) = vectorcraft_doc::live::envelope_outline(c) {
+                out.paths.push(grid_path(c.id.0, path.anchors().map(|(.., a)| a.p), color));
                 return;
             }
             let NodeKind::Path { path, .. } = &c.kind else { return };
@@ -421,7 +426,7 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
+    if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
     if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
@@ -500,7 +505,14 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview || app.session.tool_busy() {
+    if !still
+        || !prefs.allow_snapping
+        || !view.smart_guides
+        || !prefs.object_highlighting
+        || view.snap_to_grid
+        || view.pixel_preview
+        || app.session.tool_busy()
+    {
         return None;
     }
     let info = app.view_info();

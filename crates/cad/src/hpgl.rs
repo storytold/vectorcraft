@@ -154,7 +154,12 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
 /// before it, placed that way, would pass the canvas's edge. Without it (placing scales the art
 /// into a rectangle), no page is left out for passing the canvas's edge.
 pub fn import_to_place(bytes: &[u8], placed: Option<Affine>) -> Result<Imported, String> {
-    read(bytes, placed.map_or(Keep::All, Keep::Placed), false)
+    import_to_place_with_limit(bytes, placed, MAX_COORD)
+}
+
+/// Read a plot for placement within the destination document's coordinate limit.
+pub fn import_to_place_with_limit(bytes: &[u8], placed: Option<Affine>, limit: f64) -> Result<Imported, String> {
+    read(bytes, placed.map_or(Keep::All, |m| Keep::Placed(m, limit)), false)
 }
 
 /// Which pages of a plot [`build`] keeps for the canvas's edge.
@@ -164,7 +169,7 @@ enum Keep {
     Canvas,
     /// The pages whose art, with the art of the pages before them, stays on the canvas when its
     /// center is moved to the origin and the transform is applied.
-    Placed(Affine),
+    Placed(Affine, f64),
     /// Every page.
     All,
 }
@@ -195,7 +200,7 @@ fn rgb(c: [u8; 3]) -> Paint {
 /// next row starts [`ARTBOARD_GAP`] below it. The first page that `keep` doesn't keep is left out,
 /// with the pages after it and a warning: with [`Keep::Canvas`] the first page that would still
 /// pass [`MAX_COORD`], with [`Keep::Placed`] the first page whose art, with the art before it,
-/// placed by the transform from its center, would pass [`MAX_COORD`] on either side.
+/// placed by the transform from its center, would pass the destination limit on either side.
 /// With `cap` set, the pages past the [`MAX_PAGES`]th go on the last artboard, with a warning; when
 /// they don't fit there, it holds the [`MAX_PAGES`]th page alone if that fits, and the pages after
 /// it are left out.
@@ -225,11 +230,11 @@ fn build(mut plot: Plot, keep: Keep, cap: bool) -> Imported {
         let (x, y) = if x > 0.0 && x + w > MAX_COORD { (0.0, row_bottom + ARTBOARD_GAP) } else { (x, y) };
         let fits = match keep {
             Keep::Canvas => x + w <= MAX_COORD && y + h <= MAX_COORD,
-            Keep::Placed(m) => {
+            Keep::Placed(m, limit) => {
                 let own = Rect::new(x, y, x + frame.width(), y + frame.height());
                 let all = art.map_or(own, |a| a.union(own));
                 let r = m.transform_rect_bbox(all - all.center().to_vec2());
-                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)
+                [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= limit)
             }
             Keep::All => true,
         };
