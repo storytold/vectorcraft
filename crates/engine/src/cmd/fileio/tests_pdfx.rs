@@ -215,6 +215,34 @@ fn short_of_bleed(s: &mut Session) -> Vec<String> {
 
 const MM: f64 = 72.0 / 25.4;
 
+#[test]
+fn artwork_from_a_neighbouring_artboard_in_the_bleed_warns() {
+    let mut s = bleed_session(json!(9));
+    s.execute("artboard.new", &json!({"x": 0, "y": 120, "width": 200, "height": 100})).unwrap();
+    // The first page has its own background extending into its bleed. The other page has
+    // an object centred inside it whose top edge enters the first page's bleed alone.
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let intrusion = plain_rect(&mut s, [20.0, 105.0, 90.0, 155.0]);
+    let warn = |warnings: &[String]| warnings.iter().any(|w| w == super::pdf::NEIGHBOURING_BLEED);
+    let (_, warnings) = pdf(&mut s, json!({"bleed":{"useDocument":true}}));
+    assert!(warn(&warnings), "{warnings:?}");
+    let (_, warnings) = pdf(&mut s, json!({"artboard":0,"bleed":{"useDocument":true}}));
+    assert!(warn(&warnings), "{warnings:?}");
+    let (_, warnings) = pdf(&mut s, json!({"artboard":1,"bleed":{"useDocument":true}}));
+    assert!(!warn(&warnings), "{warnings:?}");
+    let (_, warnings) = pdf(&mut s, json!({"bleed":{"top":0,"bottom":0,"left":0,"right":0}}));
+    assert!(!warn(&warnings), "{warnings:?}");
+    s.execute("object.hide", &json!({"ids": [intrusion]})).unwrap();
+    let (_, warnings) = pdf(&mut s, json!({"bleed":{"useDocument":true}}));
+    assert!(!warn(&warnings), "{warnings:?}");
+
+    plain_rect(&mut s, [20.0, 100.125, 90.0, 155.0]);
+    plain_rect(&mut s, [110.0, 80.0, 170.0, 99.625]);
+    let (_, warnings) = pdf(&mut s, json!({"artboard": 0, "bleed": {"bottom": 0.25}}));
+    assert!(warn(&warnings), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| super::pdf::is_short_of_bleed(w)), "{warnings:?}");
+}
+
 /// A bleed raised from 2 mm to 5 mm leaves a background that filled the old bleed, and a band
 /// placed against the trim edge, short of the new one: the export warns once, counting both.
 #[test]

@@ -196,6 +196,14 @@ impl Model {
         app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
     }
 
+    fn same_art(app: &VectorcraftApp, last: &Option<SelectedArt>) -> bool {
+        match (app.session.active(), last) {
+            (Some(st), Some((uid, ids))) => st.uid == *uid && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied()),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// The selected names, in click order, whether they are groups or swatches.
     pub(crate) fn names(&self) -> Vec<String> {
         self.state.selection.items.iter().map(|k| name_of(k).to_string()).collect()
@@ -210,8 +218,7 @@ impl Model {
     /// Whether the selection is still the one the panel showed last: neither another document nor other art has been
     /// selected since, which [`Model::focus`] clears it for on the next pass.
     fn selection_is_current(&self, app: &VectorcraftApp) -> bool {
-        let art = Self::art(app);
-        self.seen.as_ref().is_none_or(|(last, _)| *last == art)
+        self.seen.as_ref().is_none_or(|(last, _)| Self::same_art(app, last))
     }
 
     /// The swatch highlighted for the active paint (`active`): with art selected, its swatch; once the art is
@@ -238,13 +245,14 @@ impl Model {
     /// The swatch the browser scrolls to this pass, once: the active paint's swatch when it changed, or when other art
     /// was selected. Selecting other art also clears the panel's own selection, so its swatch is the one highlighted.
     fn focus(&mut self, app: &VectorcraftApp, active: Option<&str>) -> Option<String> {
-        let art = Self::art(app);
-        let reselected = self.seen.as_ref().is_some_and(|(last, _)| *last != art);
+        let reselected = !self.selection_is_current(app);
         if reselected {
             self.state.selection = Selection::default();
         }
         let changed = reselected || self.seen.as_ref().is_none_or(|(_, swatch)| swatch.as_deref() != active);
-        self.seen = Some((art, active.map(str::to_string)));
+        if changed {
+            self.seen = Some((Self::art(app), active.map(str::to_string)));
+        }
         active.filter(|_| changed).map(str::to_string)
     }
 
