@@ -445,7 +445,9 @@ fn text_on_path_roundtrip() {
 }
 
 /// Centred and right-aligned type on a path anchors where the layout aligns it: the middle or the
-/// end of its span, wrapped on a closed path. It reads back drawn where it was.
+/// end of its span, wrapped on a closed path. It reads back drawn where it was. Tracked type is
+/// anchored by its whole advance, which a reader counts the tracking after its last character in
+/// and the layout leaves out of its alignment: on an open path the end can pass the path's end.
 #[test]
 fn aligned_text_on_path_anchors_within_its_span() {
     use craft_geom::Shape;
@@ -455,25 +457,40 @@ fn aligned_text_on_path_anchors_within_its_span() {
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let circle = craft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
     let drawn = |t: &TextObject| t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    for (path, start, justify, offset) in [
-        (&curve, 0.25, Justify::Center, "62.5%"),
-        (&curve, 0.25, Justify::Right, "100%"),
-        (&curve, 0.25, Justify::Left, "25%"),
-        (&circle, 0.7, Justify::Center, "20%"),
+    let offset = |svg: &str| -> f64 {
+        let at = svg.split("startOffset=\"").nth(1).and_then(|r| r.split('%').next()).unwrap();
+        at.parse().unwrap()
+    };
+    // Half or all of the last character's tracking (400 at 14 pt: 5.6 pt) past the middle or the
+    // end of the span, as a share of the path's length.
+    let past = |path: &craft_geom::BezPath, pt: f64| 100.0 * pt / craft_geom::ArcPath::new(&PathData::from_bezpath(path)).len();
+    for (path, start, justify, tracking, expected) in [
+        (&curve, 0.25, Justify::Center, 0.0, 62.5),
+        (&curve, 0.25, Justify::Right, 0.0, 100.0),
+        (&curve, 0.25, Justify::Left, 0.0, 25.0),
+        (&circle, 0.7, Justify::Center, 0.0, 20.0),
+        (&curve, 0.25, Justify::Center, 400.0, 62.5 + past(&curve, 2.8)),
+        (&curve, 0.25, Justify::Right, 400.0, 100.0 + past(&curve, 5.6)),
+        (&circle, 0.7, Justify::Center, 400.0, 20.0 + past(&circle, 2.8)),
     ] {
         let mut d = Document::new(200.0, 200.0);
-        let mut t = TextObject::point(Point::ZERO, "Aligned", CharStyle { size: 14.0, ..CharStyle::default() });
+        let mut t = TextObject::point(Point::ZERO, "Aligned", CharStyle { size: 14.0, tracking, ..CharStyle::default() });
         t.kind = TextKind::OnPath { path: PathData::from_bezpath(path), start, end: None };
         t.para.justify = justify;
         let before = drawn(&t);
         let id = d.alloc_id();
         let d = doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]);
         let svg = export(&d, &ExportOptions::default());
-        assert!(svg.contains(&format!("startOffset=\"{offset}\"")), "{justify:?} at {start}: {svg}");
-        if path == &curve {
+        let at = offset(&svg);
+        let case = format!("{justify:?} at {start}, tracked {tracking}");
+        assert!((at - expected).abs() < 2e-3, "{case}: {at}%, not {expected}%");
+        // Read back, type is left aligned where the reader starts it, and the tracking after the
+        // last character of right-aligned tracked type then runs past the path's end: it doesn't
+        // fit there, so that case isn't read back.
+        if path == &curve && !(tracking != 0.0 && justify == Justify::Right) {
             let r = import(&svg).unwrap();
             let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
-            assert!(close_rect(drawn(t), before, 0.5), "{justify:?}: {:?} {before:?}", drawn(t));
+            assert!(close_rect(drawn(t), before, 0.5), "{case}: {:?} {before:?}", drawn(t));
         }
     }
 }

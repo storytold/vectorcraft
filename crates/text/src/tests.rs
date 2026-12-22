@@ -428,6 +428,25 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
         assert!(short.overflow && short.glyphs.len() == 3, "{justify:?}: a path shorter than the line doesn't hold it");
         assert!(near(short.glyphs[0].origin.x, 0.0), "{justify:?}: what fits starts at the path's start, not {}", short.glyphs[0].origin.x);
     }
+    let plain = style(20.0);
+    // A last character whose tracking takes its advance to nothing still leaves the tracking out.
+    let w = width(&point("W", plain.clone()));
+    let mut o = point("WaveW", plain.clone());
+    o.runs = vec![TextRun::new("Wave", plain.clone()), TextRun::new("W", CharStyle { tracking: -w / 20.0 * 1000.0, ..plain.clone() })];
+    o.para.justify = Justify::Center;
+    let total = width(&o);
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(500.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.glyphs[4].advance.abs() < 1e-9, "the last W takes {}", lay.glyphs[4].advance);
+    let start = lay.glyphs[0].origin.x;
+    assert!(near(start, (500.0 - (total + w)) / 2.0), "centred from {start}, not {}", (500.0 - (total + w)) / 2.0);
+}
+
+/// On an open path a centred or right-aligned line moves no further than keeps the middle of every
+/// glyph's step on the path, at its end and at its start, unless the text starts before the path.
+#[test]
+fn a_line_on_an_open_path_keeps_every_glyph_on_it() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
     // On an open path the last glyph stays on it, even with more tracking than its width.
     let wide = CharStyle { tracking: 2000.0, ..style(20.0) };
     let mut o = point("Wil", wide.clone());
@@ -492,6 +511,13 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
         "right aligned, the last glyph ends {} from the path's end",
         last.origin.x + last.advance + 4.0 - 100.0
     );
+}
+
+/// With Spacing, type on a path is spaced from where the line starts: where it starts without the
+/// tracking after its last character when it fits, and with it when it doesn't.
+#[test]
+fn a_line_on_a_path_with_spacing_is_spaced_from_where_it_starts() {
+    let plain = style(20.0);
     // With Spacing on an open path that bends near its end, the glyphs are spaced from where the
     // line starts: right aligned, they sit as left-aligned type started there sits.
     let mut bent = straight_path(300.0);
@@ -499,7 +525,7 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
     let bent = PathData::from_bezpath(&bent);
     let len = craft_geom::ArcPath::new(&bent).len();
     let mut o = point("Wavelengths", plain.clone());
-    o.runs = vec![TextRun::new("Wavelength", plain.clone()), TextRun::new("s", CharStyle { tracking: 2000.0, ..plain })];
+    o.runs = vec![TextRun::new("Wavelength", plain.clone()), TextRun::new("s", CharStyle { tracking: 2000.0, ..plain.clone() })];
     o.para.justify = Justify::Right;
     o.path_spacing = 10.0;
     o.kind = TextKind::OnPath { path: bent.clone(), start: 0.0, end: None };
@@ -514,6 +540,31 @@ fn a_line_on_a_path_leaves_its_last_characters_tracking_out() {
     assert_eq!(left.glyphs.len(), right.glyphs.len() - 1);
     for (r, l) in right.glyphs.iter().zip(&left.glyphs) {
         assert!((r.origin - l.origin).hypot() < 1e-6, "byte {}: right aligned at {:?}, left aligned from there at {:?}", r.byte, r.origin, l.origin);
+    }
+    // Text that doesn't fit is placed with the tracking counted, its glyphs spaced from there: with
+    // Spacing on a path that bends near its start, overflowing right-aligned type sits as
+    // left-aligned type does.
+    let bent = |straight: f64| {
+        let mut p = kurbo::BezPath::new();
+        p.move_to((0.0, 90.0));
+        p.quad_to((0.0, 50.0), (40.0, 50.0));
+        p.line_to((40.0 + straight, 50.0));
+        PathData::from_bezpath(&p)
+    };
+    let on = |o: &TextObject, path: PathData, justify: Justify| {
+        let mut o = o.clone();
+        o.para.justify = justify;
+        o.kind = TextKind::OnPath { path, start: 0.0, end: None };
+        layout(db(), &o)
+    };
+    let curve = craft_geom::ArcPath::new(&bent(0.0)).len();
+    let whole = on(&o, bent(400.0), Justify::Left).path_fill.unwrap().0;
+    // A path 10 pt shorter than the line: it fits with the tracking after the "s" left out.
+    let short = bent(whole - 10.0 - curve);
+    let (right, left) = (on(&o, short.clone(), Justify::Right), on(&o, short, Justify::Left));
+    assert!(right.overflow && left.overflow && right.glyphs.len() == left.glyphs.len(), "both overflow alike");
+    for (r, l) in right.glyphs.iter().zip(&left.glyphs) {
+        assert!((r.origin - l.origin).hypot() < 1e-6, "byte {}: overflowing right aligned at {:?}, left aligned at {:?}", r.byte, r.origin, l.origin);
     }
 }
 
