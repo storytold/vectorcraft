@@ -482,6 +482,20 @@ fn a_clipped_shadow_beside_later_see_through_art_keeps_the_white_stroke() {
 }
 
 #[test]
+fn a_clipped_shadow_on_the_objects_of_a_blend_keeps_their_white_strokes() {
+    let mut key = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    key.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 10, "y": 0, "blur": 0})).unwrap());
+    let mut last = leaf(6, 75.0, key.appearance.items.clone());
+    last.appearance.effects = key.appearance.effects.clone();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
+    let out = apart(vec![Node::new(NodeId(7), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(last)], spec })]);
+    let mut stroked = 0;
+    out.art.iter().for_each(|n| n.walk(&mut |n| stroked += usize::from(n.appearance.stroke().is_some())));
+    assert_ne!(stroked, 0);
+    assert!(!out.above.is_empty());
+}
+
+#[test]
 fn a_clipped_shadow_keeps_the_white_stroke_under_a_half_opacity_fill() {
     let mut half = FillLayer::new(Paint::solid(BLACK));
     half.opacity = 0.5;

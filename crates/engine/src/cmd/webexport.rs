@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
 use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
 use vectorcraft_render::AntiAlias;
-use vectorcraft_render::addons::halftone::uncut_strokes;
+use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 use vectorcraft_render::encode::quantize::{self, Dither, Indexed, PaletteOptions, Reduction};
 use vectorcraft_render::encode::web::{self, ColorSort};
@@ -1263,7 +1263,19 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None => super::fileio::safe_file_name(&super::fileio::file_stem(&st.doc.title)),
     };
     let stem = if stem.trim().is_empty() { "Untitled".to_string() } else { stem };
-    let ((files, (width, height)), warnings) = render_with_warnings(|| export_files(&st.doc, &selected, &settings, &stem)).map_err(|e| bad(C, e))?;
+    let uncut_before = uncut_strokes();
+    let ((files, (width, height)), mut warnings) =
+        render_with_warnings(|| export_files(&st.doc, &selected, &settings, &stem)).map_err(|e| bad(C, e))?;
+    let areas = if settings.slices == SliceScope::None { vec![] } else { st.doc.slice_layout() };
+    let is_image = |a: &SliceArea| a.id.and_then(|id| st.doc.slice_options(id)).is_none_or(|o| o.kind == SliceKind::Image);
+    let in_scope = |a: &SliceArea| settings.slices == SliceScope::All || a.id.is_some_and(|id| selected.contains(&id));
+    let written: Vec<Rect> = areas.iter().filter(|a| in_scope(a) && is_image(a)).map(|a| a.rect).collect();
+    if written.is_empty() && !areas.is_empty() {
+        // Only text cells: no image shows the dots.
+        restore_uncut_strokes(uncut_before);
+    } else {
+        warnings.extend(super::fileio::uncut_strokes_warning_over(&st.doc, &written, false, uncut_before));
+    }
     let total: usize = files.iter().map(|f| f.bytes.len()).sum();
     let Some(path) = path else {
         let rows: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "dataBase64": vectorcraft_format::base64_encode(&f.bytes) })).collect();
@@ -1297,16 +1309,15 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "path": written.first(), "files": written, "bytes": total, "width": width, "height": height, "warnings": warnings }))
 }
 
-/// Collect warnings for missing images, Rasterize resolution, halftone strokes, and stroke lobes.
+/// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the
+/// one for halftone strokes, which depends on the slices it writes.
 fn render_with_warnings<T>(render: impl FnOnce() -> std::result::Result<T, String>) -> std::result::Result<(T, Vec<&'static str>), String> {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
-    let uncut_before = uncut_strokes();
     let (result, fallback) = with_lobe_fallback(render);
     let warnings = super::rasterfx::undecoded_warning(failed)
         .into_iter()
         .chain(super::rasterfx::rasterize_band_warning(band_fallbacks))
-        .chain(super::rasterfx::uncut_strokes_warning(uncut_before))
         .chain(fallback.then_some(STROKE_OUTLINE_LOBES))
         .collect();
     Ok((result?, warnings))
@@ -1363,7 +1374,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     };
     let st = s.doc()?;
     let doc = &st.doc;
-    let (r, warnings) = render_with_warnings(|| render(doc, settings)).map_err(|e| bad(cmd, e))?;
+    let uncut_before = uncut_strokes();
+    let (r, mut warnings) = render_with_warnings(|| render(doc, settings)).map_err(|e| bad(cmd, e))?;
     let areas = doc.slice_layout();
     let cells = if count_images || slice.is_some() {
         let selected = super::slices::selected_slices(doc, &st.selection);
@@ -1376,6 +1388,8 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
     } else {
         0
     };
+    let written: Vec<Rect> = areas.iter().filter(|a| slice.is_some_and(|n| a.number as u64 == n)).map(|a| a.rect).collect();
+    warnings.extend(super::fileio::uncut_strokes_warning_over(doc, &written, false, uncut_before));
     let o = match slice {
         Some(n) => {
             let c =
@@ -1795,7 +1809,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(O, e))?;
     let st = s.doc()?;
     let doc = &st.doc;
-    let (r, warnings) = render_with_warnings(|| render(doc, &settings)).map_err(|e| bad(O, e))?;
+    let uncut_before = uncut_strokes();
+    let (r, mut warnings) = render_with_warnings(|| render(doc, &settings)).map_err(|e| bad(O, e))?;
     let areas = doc.slice_layout();
     let selected = super::slices::selected_slices(doc, &st.selection);
     let cells = cells(&areas, &selected, &settings, &r).map_err(|e| bad(O, e))?;
@@ -1811,6 +1826,8 @@ fn optimize_to_file_size(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => image_cells,
     };
+    let written: Vec<Rect> = picked.iter().map(|c| c.area.rect).collect();
+    warnings.extend(super::fileio::uncut_strokes_warning_over(doc, &written, false, uncut_before));
     let files: Vec<[u32; 4]> = if cells.is_empty() { vec![[0, 0, r.width, r.height]] } else { picked.iter().map(|c| c.px).collect() };
     let fit = optimize_to_size(doc, &r, &files, &settings, start, scope == "eachSlice", target).map_err(|e| bad(O, e))?;
     Ok(json!({

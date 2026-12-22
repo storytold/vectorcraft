@@ -272,7 +272,8 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a st
             leaves
         }
         // They can hold several.
-        NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => 2,
+        NodeKind::SymbolInstance { .. } => 2,
+        _ if is_live(n) => 2,
         _ => 1,
     }
 }

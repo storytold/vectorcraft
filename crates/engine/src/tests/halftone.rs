@@ -226,6 +226,35 @@ fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
     }
 }
 
+#[test]
+fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let mut slice = |at: f64| s.execute("object.slice.create", &json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let (over, away) = (slice(0.0), slice(100.0));
+    for (id, warns) in [(over.clone(), true), (away, false)] {
+        s.execute("object.slice.select", &json!({"slices": [id.clone()]})).unwrap();
+        let layout = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+        let number = layout.iter().find(|a| a["id"] == id).unwrap()["number"].clone();
+        for (command, params) in [
+            ("document.exportForWeb", json!({"slices": "selected"})),
+            ("document.exportForWeb.preview", json!({"slice": number})),
+            ("webExport.optimizeToFileSize", json!({"desiredK": 100, "use": "currentSlice"})),
+        ] {
+            let result = s.execute(command, &params).unwrap();
+            assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), warns, "{command}");
+        }
+    }
+    // A slice without an image does not show the dots.
+    s.execute("object.slice.select", &json!({"slices": [over]})).unwrap();
+    s.execute("object.slice.options", &json!({"kind": "noImage"})).unwrap();
+    for slices in ["all", "selected"] {
+        let result = s.execute("document.exportForWeb", &json!({"slices": slices, "output": "html"})).unwrap();
+        assert!(!result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), "{slices}");
+    }
+}
+
 /// The dot path Vector Halftone makes from a gray square with `params`.
 fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
     let mut s = session();

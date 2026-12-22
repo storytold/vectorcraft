@@ -24418,7 +24418,8 @@ art covers them. A blend mode other than Normal anywhere in the art sends every 
 The part of a stroke under see-through art is sampled and drawn below the dots. The sample keeps the whole stroke
 when another painted row is above it on the same object or a shadow needs it. When the dots are clipped, an object's
 Drop Shadow or Outer Glow is cast without its white strokes only when it is the only drawn leaf object in the sampled
-art and its fills are solid. A symbol instance with appearance changes of its own counts as several objects.
+art and its fills are solid. A live object such as a blend, and a symbol instance with appearance changes of its own, count
+as several objects.
 A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
 effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:
 
@@ -24429,6 +24430,7 @@ effect needs. White strokes in groups, clip groups, type and symbols are kept th
   not count here. `object.vectorHalftone` samples them, so they count there;
 - strokes with an effect that repaints them, such as a blur, on them or on an object they are in (geometry effects, Drop
   Shadow and Outer Glow keep them);
+- strokes on an object with Outline Stroke on the object or on its fill, which makes the stroke part of the filled area;
 - strokes in placed documents and in type with inline graphics;
 - every white stroke when the strokes cannot be cut apart from the art over them, including when more than 4096 cuts are needed.
 
