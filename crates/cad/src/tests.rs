@@ -1296,6 +1296,160 @@ fn a_gradient_with_only_clear_stops_is_left_out() {
     }
 }
 
+/// A blending mode, clipping mask or raster effect is reported only for art that was written. Fills
+/// and strokes at 0% opacity are written, with that opacity, only from 2004; a gradient with only
+/// clear stops never is.
+#[test]
+fn the_look_of_art_that_is_left_out_gives_no_warning() {
+    use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = |d: &mut Document, fill, stroke| path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, stroke, 1.0);
+    // One object, and one in a clipping group, each blended.
+    let blended = |d: &mut Document, mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        let (clip, mut inner) = (square(d, Paint::None, Paint::None), n.clone());
+        inner.id = d.alloc_id();
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inner)], clip: true });
+        group.blend = BlendMode::Multiply;
+        vec![n, group]
+    };
+    let clear_items = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        n.appearance.fill_mut().unwrap().opacity = 0.0;
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+        blended(d, n)
+    });
+    let clear_gradients = doc_with(|d| {
+        let stop = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let n = square(d, paint.clone(), paint);
+        blended(d, n)
+    });
+    let clear_blurred_fill = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.opacity = 0.0;
+        vec![n]
+    });
+    for (version, items_written) in [(DxfVersion::R12, false), (DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+        for group_blocks in [false, true] {
+            let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, ..opts(d) }).unwrap();
+            for (name, d, written) in [("items", &clear_items, items_written), ("gradients", &clear_gradients, false)] {
+                let what = format!("{name}, {version:?}, blocks {group_blocks}");
+                let out = run(d);
+                assert_eq!(entities(&out).is_empty(), !written, "{what}: {:?}", kinds(&out));
+                for loss in ["blending modes", "clipping masks"] {
+                    assert_eq!(out.warnings.iter().any(|w| w.contains(loss)), written, "{what}, {loss}: {:?}", out.warnings);
+                }
+            }
+            let out = run(&clear_blurred_fill);
+            assert!(!out.warnings.iter().any(|w| w.contains("raster effects")), "{version:?}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops: it is written, or with Maximize
+/// Editability the line that stands for it, and the blur of its stroke is reported. A stroke with no
+/// brush, or with one that draws with the stroke's paint, is clear.
+#[test]
+fn brush_art_under_a_clear_gradient_is_written() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
+        for filled in [false, true] {
+            let d = doc_with(|d| {
+                let fill = if filled { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, paint.clone(), 1.0);
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.brush = brush.map(Into::into);
+                stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+                vec![n]
+            });
+            for (preserve, lines) in [(Preserve::Appearance, false), (Preserve::Editability, true)] {
+                let what = format!("{brush:?}, filled {filled}, lines {lines}");
+                let out = export(&d, &DxfOptions { preserve, alter_paths: false, ..opts(&d) }).unwrap();
+                assert_eq!(entities(&out).is_empty(), !art && !filled, "{what}: {:?}", kinds(&out));
+                let warned = |loss: &str| out.warnings.iter().any(|w| w.contains(loss));
+                assert_eq!(warned("raster effects"), art, "{what}: {:?}", out.warnings);
+                assert_eq!(warned("arrowheads and brushes are left out"), art && lines, "{what}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// The blur of a brushed stroke isn't reported when the path is too short for the brush's first
+/// copy, so that the stroke draws nothing.
+#[test]
+fn the_blur_of_a_brush_that_places_no_copy_gives_no_warning() {
+    for (side, art) in [(60.0, true), (1.0, false)] {
+        let d = doc_with(|d| {
+            let (fill, stroke) = (Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+            let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side)), fill, stroke, 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = Some("Leaves".into());
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d)).unwrap();
+        assert!(!entities(&out).is_empty(), "side {side}: the fill is written");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "side {side}: {:?}", out.warnings);
+    }
+}
+
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is cropped off the drawing. The shadow of objects or fills at 0% opacity isn't,
+/// except from 2004 on, when a file holds that art and its opacity.
+#[test]
+fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
+    for (object, fill) in [(1.0, 1.0), (0.0, 1.0), (1.0, 0.0)] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let mut n = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                n.opacity = object;
+                n.appearance.fill_mut().unwrap().opacity = fill;
+                Arc::new(n)
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        for (version, holds_clear) in [(DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+            let what = format!("{version:?}, object {object}, fill {fill}");
+            let out = export(&d, &DxfOptions { version, crop: true, ..opts(&d) }).unwrap();
+            assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+            let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+            assert_eq!(warned, holds_clear || object * fill > 0.0, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
+/// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
+/// is reported.
+#[test]
+fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for opacity in [0.0, 1.0] {
+        let d = doc_with(|d| {
+            let sides = [-35.0, 205.0].map(|x| {
+                let keys = [(); 2].map(|()| {
+                    let mut key = path(d, shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    (key.visible, key.opacity) = (false, opacity);
+                    Arc::new(key)
+                });
+                let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+                Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec }))
+            });
+            let mut group = Node::group(d.alloc_id(), sides.to_vec());
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+            vec![group]
+        });
+        let out = export(&d, &DxfOptions { version: DxfVersion::R2000, crop: true, ..opts(&d) }).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}: {:?}", out.warnings);
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

@@ -625,6 +625,140 @@ fn a_flat_gradient_with_only_clear_stops_is_left_out() {
     }
 }
 
+/// A blending mode, clipping mask or raster effect is reported only for art that was written: not
+/// for fills, strokes and gradients that are all at 0% opacity, nor for a group that holds only
+/// such art. A gradient with only clear stops is left out with clipping too, not written as an image.
+#[test]
+fn the_look_of_art_that_is_left_out_gives_no_warning() {
+    use vectorcraft_color::{BlendMode, GradientKind, GradientStop};
+    let square = |fill, stroke| path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, stroke, 4.0);
+    let solids = |opacity| {
+        let mut n = square(red(), blue());
+        n.appearance.fill_mut().unwrap().opacity = opacity;
+        n.appearance.stroke_mut().unwrap().opacity = opacity;
+        n
+    };
+    let gradients = |last| {
+        let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.0), stop(1.0, last)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        square(paint.clone(), paint)
+    };
+    let multiplied = |mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        n
+    };
+    let multiplied_items = |mut n: Node| {
+        n.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+        n.appearance.stroke_mut().unwrap().blend = BlendMode::Multiply;
+        n
+    };
+    let grouped = |n: Node| {
+        let clip = square(Paint::None, Paint::None);
+        multiplied(Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true }))
+    };
+    for clips in [true, false] {
+        for opacity in [0.0, 1.0] {
+            let cases = [
+                ("object", multiplied(solids(opacity))),
+                ("object with gradients", multiplied(gradients(opacity))),
+                ("gradient fill and stroke", multiplied_items(gradients(opacity))),
+                ("clipping group", grouped(solids(opacity))),
+            ];
+            for (name, n) in cases {
+                let what = format!("{name}, opacity {opacity}, clips {clips}");
+                let d = doc_with(100.0, 100.0, vec![n]);
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                if opacity > 0.0 {
+                    assert!(warnings.iter().any(|w| w.contains("blending modes")), "{what}: {warnings:?}");
+                    assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), name == "clipping group" && !clips, "{what}: {warnings:?}");
+                } else {
+                    assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Image { .. })), "{what}: {ops:?}");
+                    assert!(warnings.is_empty(), "{what}: {warnings:?}");
+                }
+            }
+        }
+        // The stroke is written; only the blurred fill is clear.
+        for opacity in [0.0, 1.0] {
+            let mut n = square(red(), blue());
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            fill.opacity = opacity;
+            let d = doc_with(100.0, 100.0, vec![n]);
+            let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "clips {clips}, fill opacity {opacity}: {warnings:?}");
+        }
+    }
+}
+
+/// The art of a brush is written under a gradient with only clear stops, so the blur of its stroke
+/// is reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear,
+/// and so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    use vectorcraft_color::{GradientKind, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side)), red(), paint.clone(), 1.0);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = brush.map(Into::into);
+        stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![n]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(fills(&ops).len() > 1, art, "{brush:?}, side {side}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
+/// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
+/// though the art is off the page. The shadow of art that draws nothing isn't: objects or fills at
+/// 0% opacity, and groups of such objects.
+#[test]
+fn the_shadow_of_art_off_the_page_gives_a_warning() {
+    for (object, fill, nested) in [(1.0, 1.0, false), (0.0, 1.0, false), (1.0, 0.0, false), (1.0, 1.0, true), (1.0, 0.0, true)] {
+        let what = format!("object {object}, fill {fill}, nested {nested}");
+        let square = |x: f64| {
+            let mut n = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
+            n.opacity = object;
+            n.appearance.fill_mut().unwrap().opacity = fill;
+            Arc::new(if nested { Node::group(NodeId(0), vec![Arc::new(n)]) } else { n })
+        };
+        let mut group = Node::group(NodeId(0), vec![square(-35.0), square(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(fills(&ops).is_empty(), "{what}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), object * fill > 0.0, "{what}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
+/// The steps of a blend with hidden keys draw, so the shadow of such blends off the page is
+/// reported.
+#[test]
+fn the_shadow_of_blend_steps_off_the_page_gives_a_warning() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    for opacity in [0.0, 1.0] {
+        let blend = |x: f64| {
+            let mut key = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
+            (key.visible, key.opacity) = (false, opacity);
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+            Arc::new(Node::new(NodeId(0), NodeKind::Blend { children: vec![Arc::new(key.clone()), Arc::new(key)], spec }))
+        };
+        let mut group = Node::group(NodeId(0), vec![blend(-35.0), blend(105.0)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let d = doc_with(100.0, 100.0, vec![group]);
+        for clips in [true, false] {
+            let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "keys at {opacity}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// PICT outlines the pen at write time and keeps only the trimmed band.
 #[test]
 fn pict_keeps_the_pen_for_a_trimmed_stroke() {

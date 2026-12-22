@@ -17031,7 +17031,10 @@ blending, opacity masks, raster effects, clipping) comes back in `warnings`. Fro
 entities, images included, hold their opacity. Before 2004, entities have no opacity: art below 99.8% opacity is written
 opaque with a warning, and objects, fills and strokes at 0% opacity are left out without that warning. Transparent pixels
 inside an image written in R13 or later are kept with `rasterFormat: "png"` and written over white with `"jpeg"`, and give
-no warning. A gradient whose every stop is at 0% opacity is left out in every version, and so is a stroke without a paint, with its brush art. A text entity takes the color of the character fill, or that of the
+no warning. A gradient whose every stop (every point, for a freeform gradient that has points) is at 0% opacity is left
+out in every version, except on a stroke whose brush has art of its own, which draws under it: `preserve: "appearance"`
+writes the art, and `"editability"` writes a line in the average color of the stops. A stroke without a paint is left out in
+every version, with its brush art. A text entity takes the color of the character fill, or that of the
 character stroke when the fill paints nothing and the stroke has a weight; type with neither is left out. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
@@ -17762,12 +17765,25 @@ outlines; gradients become images clipped to their shape, pattern fills their ti
 effects images rendered at the document's raster effects resolution. The header's frame is the artboard in 0.01 mm.
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
-white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. Transparent paths are
-written opaque in both formats, with a warning; objects, fills and strokes at 0% opacity, and gradients written as one
-colour whose every stop is at 0% opacity, draw nothing and are left out without that warning, as is a stroke
-without a paint, with its brush art. When the picture
-would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded
-and is missing from the picture" once for all such images.
+white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. A gradient fill or
+stroke that EMF writes as an image keeps its opacity. Other transparent fills and strokes are written opaque, in both
+formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every stop (every point, for a
+freeform gradient that has points) is at 0% opacity, draw nothing and are left out without one, whatever their blending
+mode, clipping, shadows or blurs. The art of a brush draws under such a gradient too, so it is written. A stroke without
+a paint is left out in the same way, with its brush art. An SVG filter or a Rasterize with a white background, which
+paint without art, still give a warning.
+
+The warning that raster effects are left out is given when the art they apply to draws something. It is left out when
+that art is hidden, has no paint, is at 0% opacity in a format that leaves such art out, has only gradients whose every
+stop or freeform point is at 0% opacity, or is a stroke on a path too short for the first copy of its brush. The steps of a blend
+count, also between hidden objects. Art off the page counts too, as its shadow can reach the page.
+One export looks at up to 100,000 objects for this, with the objects and anchor points of the brush copies it makes to see whether a stroke draws (VectorCraft's own limit), and art
+past them counts as drawing. PICT, CMX and DXF export follow the same rule. EPS and HP-GL export follow it for the
+effects of a fill or stroke, and give the warning for the effects of any visible object, group or layer above 0%
+opacity on the page.
+
+When the picture would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image
+couldn't be decoded and is missing from the picture" once for all such images.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,
