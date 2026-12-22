@@ -881,7 +881,7 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         let crop = |doc: &vectorcraft_doc::Document| super::export::export_crop(doc, &[template.1]);
         assert_eq!(crop(&template.0), crop(&empty.0), "{look}: crop of a selection");
         assert_ne!(crop(&art.0), crop(&empty.0), "{look}: an ordinary sublayer counts");
-        let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
+        let exported = |doc: &vectorcraft_doc::Document, id| super::export::isolated(doc, &[id], "Part").unwrap().0;
         assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
         assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
     }
