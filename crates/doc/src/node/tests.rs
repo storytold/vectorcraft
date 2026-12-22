@@ -1600,6 +1600,45 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
     assert_eq!(plain, path);
 }
 
+/// The parts a clipping path paints share its mask, and pieces of its fills and strokes share
+/// those of their group. A mask with other options, a disabled one, one that a single object uses
+/// and those in the art of another mask are not shared.
+#[test]
+fn the_parts_of_a_clipping_path_share_its_masks() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mask = OpacityMask::new(square(1), true);
+    let mut path = square(2);
+    path.extras_mut().mask = Some(Box::new(mask.clone()));
+    let paint = path.clip_paint();
+    let (fill, stroke) = (Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap()));
+    let shared = OpacityMask::shared_by([&fill, &stroke]);
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[&mask.id()].len(), 2);
+    assert!(OpacityMask::shared_by([&fill]).is_empty(), "one part draws its mask once");
+
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(Node::group(NodeId(4), vec![Arc::new(path.clone())]))]);
+    pieces.extras_mut().clip_pieces = true;
+    let paint = pieces.clip_paint();
+    let parts = [Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap())];
+    assert_eq!(OpacityMask::shared_by(&parts)[&mask.id()].len(), 2, "the piece in each part");
+
+    let changed = [
+        ("clip", OpacityMask { clip: false, ..mask.clone() }),
+        ("invert", OpacityMask { invert: true, ..mask.clone() }),
+        ("disabled", OpacityMask { disabled: true, ..mask.clone() }),
+    ];
+    for (what, m) in changed {
+        let other = (*stroke).clone().with_mask(Some(Box::new(m)));
+        assert!(OpacityMask::shared_by([&fill, &Arc::new(other)]).is_empty(), "{what}");
+    }
+
+    let mut outer = [square(5), square(6)];
+    for n in &mut outer {
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(path.clone(), true)));
+    }
+    assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
+}
+
 /// Changing clipping kind normalizes marks just as saving and reopening would.
 #[test]
 fn clipping_kind_transitions_normalize_marks() {
@@ -1724,6 +1763,94 @@ fn clipping_marks_can_be_set_and_cleared_on_different_node_kinds() {
     assert!(matches!(back.kind, NodeKind::Path { clipping: true, .. }));
     q.set_clipping_path(false);
     assert!(!q.is_clipping_path() && q.extras_box().is_none());
+}
+
+/// `depth` Smooth Color blends, each one the first key of the blend around it. `wrap` makes the key
+/// from the blend inside it.
+fn nested_smooth_blends(depth: u64, wrap: fn(Node) -> Node) -> Node {
+    let square = |id: u64, x: f64| {
+        let art = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), art))
+    };
+    let blend = |level: u64, first: Arc<Node>| {
+        let children = vec![first, square(10 * level + 1, 100.0 * level as f64)];
+        Node::new(NodeId(10 * level), NodeKind::Blend { children, spec: Box::default() })
+    };
+    (2..=depth).fold(blend(1, square(1, 0.0)), |inner, level| blend(level, Arc::new(wrap(inner))))
+}
+
+/// `node` as a separation plate has it: its blends keep their source keys, and its paths lose their
+/// strokes.
+fn on_a_plate(node: &Node) -> Node {
+    let mut plate = node.clone();
+    if let NodeKind::Blend { children, spec } = &mut plate.kind {
+        crate::blend::retain_plate_sources(children, spec);
+    }
+    if matches!(plate.kind, NodeKind::Path { .. }) {
+        plate.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    }
+    for child in plate.children_mut().into_iter().flatten() {
+        *child = Arc::new(on_a_plate(child));
+    }
+    plate
+}
+
+/// Nested blends on a plate hold the same source keys, so a transform reaches the art drawn and
+/// the source art once each, however deep the blends are, and leaves the source keys shared.
+#[test]
+fn nested_plate_source_keys_are_transformed_once() {
+    let transformed = |node: &mut Node| {
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        node.transform(Affine::translate((5.0, 5.0)), false);
+        NODES_TRANSFORMED.with(std::cell::Cell::get) - before
+    };
+    let group = |inner| Node::group(NodeId(1000), vec![Arc::new(inner)]);
+    type Wrap = fn(Node) -> Node;
+    let wraps: [(&str, Wrap); 2] = [("a blend", |inner| inner), ("a group", group)];
+    for (key, wrap) in wraps {
+        for depth in [1, 2, 6] {
+            let mut composite = nested_smooth_blends(depth, wrap);
+            let mut plate = on_a_plate(&composite);
+            let nodes = transformed(&mut composite);
+            // The source art is every node except the outermost blend.
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep");
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
+        }
+    }
+}
+
+/// The blends of a transformed plate count their steps from the composite's keys under the same
+/// transforms, at every depth, and the art drawn is the plate's own.
+#[test]
+fn transformed_plates_keep_the_composites_step_counts() {
+    fn blends(node: &Node) -> Vec<(&Vec<Arc<Node>>, &BlendSpec)> {
+        let mut found = Vec::new();
+        node.walk(&mut |n| {
+            if let NodeKind::Blend { children, spec } = &n.kind {
+                found.push((children, &**spec));
+            }
+        });
+        found
+    }
+    let mut composite = nested_smooth_blends(4, |inner| inner);
+    let mut plate = on_a_plate(&composite);
+    let transforms = [
+        (Affine::translate((30.0, -20.0)), false),
+        (Affine::scale(2.5), true),
+        (Affine::rotate(0.4), false),
+        (Affine::scale_non_uniform(-0.5, 3.0), false),
+    ];
+    for (a, strokes) in transforms {
+        composite.transform(a, strokes);
+        plate.transform(a, strokes);
+        assert_eq!(plate, on_a_plate(&composite), "transforming the plate gives the plate of the transformed art");
+        let (shown, separated) = (blends(&composite), blends(&plate));
+        assert_eq!((shown.len(), separated.len()), (4, 4));
+        for ((keys, spec), (plate_keys, plate_spec)) in shown.into_iter().zip(separated) {
+            assert_eq!(&plate_spec.plate_source_keys, keys);
+            assert_eq!(crate::blend::blend_steps(plate_keys, plate_spec), crate::blend::blend_steps(keys, spec));
+        }
+    }
 }
 
 /// A copy of a node is equal to it until any one field changes, and copies that share their

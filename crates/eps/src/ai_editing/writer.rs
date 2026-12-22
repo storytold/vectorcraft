@@ -1,5 +1,6 @@
 //! The program's art and swatches (see [`super`] for the form).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -43,9 +44,13 @@ pub(super) use texts::wraps_held;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
+pub(crate) use images::OPAQUE_INK_KEY;
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
-pub(super) use images::{COLORIZED, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
+pub(super) use images::{
+    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS,
+    SAMPLES_KEPT,
+};
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
@@ -88,7 +93,6 @@ pub(super) const EFFECTS: &str = "live effects other than geometry effects are l
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all is left out of the editing data for other apps";
-const TEMPLATES: &str = "template layers are written as dimmed layers that don't print in the editing data for other apps";
 pub(super) const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at in the editing data for other apps";
 
 /// The transparency `mode opacity isolate knockout shape Xy` sets: the blending mode ([`blend_code`]),
@@ -175,6 +179,12 @@ pub(super) struct Writer<'a> {
     /// The document → art space.
     to_art: Affine,
     cms: Arc<Cms>,
+    /// Reduction applied to the document canvas; definitions keep their coordinate spaces.
+    pub(super) mask_canvas_scale: f64,
+    /// Ordinary expanded symbol artwork already has reduced stroke and effect lengths.
+    expanded_mask_art: bool,
+    /// Expanded pattern tiles already reach layer units through to_art.
+    pattern_mask_art: bool,
     pub(super) body: String,
     pub(super) warnings: Vec<String>,
     /// The lock and hidden state (`A`, `Xw`) the last operators set; `None` at a layer's start.
@@ -238,6 +248,9 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
+    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
+    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
+    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -358,9 +371,9 @@ pub(super) struct Writer<'a> {
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
-    /// The pixels read last that were written as an ink's tints, the ink's `XC` operands and tint,
-    /// and the tints ([`Self::inked`]).
-    last_inked: Option<(images::Read, (String, u32), images::Read)>,
+    /// The pixels read last that were written colorized, what colorized them, and the pixels
+    /// written ([`Self::colorized`]).
+    last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
     /// with the index of its samples in [`Self::payloads`].
     whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
@@ -400,12 +413,16 @@ impl<'a> Writer<'a> {
         Self {
             doc,
             to_art,
+            mask_canvas_scale: 1.0,
+            expanded_mask_art: false,
+            pattern_mask_art: false,
             grad_space: to_art,
             tile_grad_space: Affine::translate((-origin.0, origin.1)),
             canvas: Affine::new([1.0, 0.0, 0.0, -1.0, origin.0, origin.1]) * to_art,
             gradients: paints::GradientDefs::default(),
             next_gradient: 1,
             patterns: paints::PatternDefs::default(),
+            pattern_tiles_fit: RefCell::default(),
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
@@ -479,7 +496,7 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
-            last_inked: None,
+            last_colorized: None,
             whole_images: HashMap::new(),
             shown: vec![],
             windowed: None,
@@ -676,9 +693,6 @@ impl<'a> Writer<'a> {
     fn write_layer(&mut self, n: &Node, after: &[Arc<Node>]) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
-        if *template {
-            self.warn(TEMPLATES);
-        }
         self.effects(n);
         if n.extras().mask.is_some() {
             self.warn(LAYER_MASKS);
@@ -693,14 +707,16 @@ impl<'a> Writer<'a> {
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others).
         let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
+        // A template layer doesn't print and shows dimmed, and has a flag of its own.
         let _ = writeln!(
             self.body,
-            "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} 0 {dim} {} Lb\n{} Ln",
+            "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} {} {dim} {} Lb\n{} Ln",
             flag(n.visible),
             flag(*preview),
             flag(!n.locked),
             flag(*printable && !*template),
             flag(dim_images.is_some() || *template),
+            flag(*template),
             flag(clips),
             ps::bytes(name.as_bytes()),
         );
@@ -897,7 +913,7 @@ impl<'a> Writer<'a> {
                     .mask
                     .as_ref()
                     .filter(|m| m.clip && !m.invert && !m.disabled && self.nest < MAX_NEST)
-                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &m.art));
+                    .and_then(|m| vectorcraft_render::painted_bounds(self.doc, &self.mask_art_in_layer(m)));
                 if let Some(b) = masked {
                     self.shown.push(b.to_path(0.1));
                 }
@@ -952,7 +968,9 @@ impl<'a> Writer<'a> {
                         art.name = None;
                         self.nest += 1;
                         self.drawn += 1;
+                        let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                         self.node(&art);
+                        self.expanded_mask_art = expanded_mask_art;
                         self.drawn -= 1;
                         self.nest -= 1;
                     } else {
@@ -1217,6 +1235,27 @@ impl<'a> Writer<'a> {
         id
     }
 
+    fn reduces_mask(&self, mask: &OpacityMask) -> bool {
+        !mask.linked && self.mask_canvas_scale != 1.0 && !self.in_symbol && self.defining.is_empty()
+    }
+
+    /// The mask's geometry in the same units as its owner, for the dictionary and image clipping.
+    fn mask_art_in_layer(&self, mask: &OpacityMask) -> Arc<Node> {
+        let mut art = mask.art.clone();
+        if self.reduces_mask(mask) && !self.pattern_mask_art {
+            Arc::make_mut(&mut art).transform(
+                Affine::scale(1.0 / self.mask_canvas_scale),
+                vectorcraft_doc::Scaling {
+                    strokes: !self.expanded_mask_art,
+                    effects: Some(vectorcraft_effects::scale_effect),
+                    patterns: true,
+                    ..Default::default()
+                },
+            );
+        }
+        art
+    }
+
     /// An opacity mask, as an entry of its object's dictionary: `/Mask :`, `X=`, its art on `%_`
     /// lines (from the state a dictionary's art starts in: unlocked, shown, opaque), `X+`, `(Art) ,`,
     /// its options as the `/Bool` entries `Clipping`, `Inverted`, `Disabled` and `Linked`, and
@@ -1231,20 +1270,16 @@ impl<'a> Writer<'a> {
         (self.state, self.gs) = (Some((false, false)), Some(Xy::OPAQUE));
         // The canvas draws the art's root even when it is hidden, and the reader puts a hidden object
         // in a group that doesn't draw it, so a hidden root is written shown.
-        let shown;
-        let art = if m.art.visible {
-            &m.art
-        } else {
-            let mut a = (*m.art).clone();
-            a.visible = true;
-            shown = Arc::new(a);
-            &shown
-        };
+        let reduced = self.reduces_mask(m);
+        let mut art = self.mask_art_in_layer(m);
+        if !art.visible {
+            Arc::make_mut(&mut art).visible = true;
+        }
         // A plain group of two or more objects, or of none, is the group the art is read into. A group
         // of one object is written as a group, because the reader makes one shown object the art.
         // A group that may be written with its art style is written as one object.
         let plain = matches!(art.kind, NodeKind::Group { clip: false, .. })
-            && Xy::of(art) == Xy::PLAIN
+            && Xy::of(&art) == Xy::PLAIN
             && art.visible
             && !art.locked
             && art.name.as_deref().is_none_or(str::is_empty)
@@ -1252,7 +1287,7 @@ impl<'a> Writer<'a> {
             && !self.styled.contains_key(&art.id);
         let members = match art.children() {
             Some(c) if plain && c.len() != 1 => c.as_slice(),
-            _ => std::slice::from_ref(art),
+            _ => std::slice::from_ref(&art),
         };
         self.nest += 1;
         self.hidden += 1;
@@ -1281,6 +1316,9 @@ impl<'a> Writer<'a> {
         self.body.push_str("%_X+\n%_(Art) ,\n");
         for (key, on) in [("Clipping", m.clip), ("Inverted", m.invert), ("Disabled", m.disabled), ("Linked", m.linked)] {
             let _ = writeln!(self.body, "%_{} /Bool ({key}) ,", u8::from(on));
+        }
+        if reduced {
+            let _ = writeln!(self.body, "%_1 /Bool ({}) ,", super::COMPACT_UNLINKED_MASK);
         }
         self.body.push_str("%_; (AI9_Mask) ,\n");
         // The dictionary ends with the state before it, except the transparency its art set last.
@@ -1629,9 +1667,11 @@ impl<'a> Writer<'a> {
                 self.instance_space *= *xf;
                 self.nest += 1;
                 self.drawn += 1;
+                let pattern_mask_art = std::mem::replace(&mut self.pattern_mask_art, true);
                 for t in &tiles {
                     self.node(t);
                 }
+                self.pattern_mask_art = pattern_mask_art;
                 self.drawn -= 1;
                 if let Some((locked, hidden)) = state {
                     self.state(locked, hidden);
@@ -1855,7 +1895,9 @@ impl<'a> Writer<'a> {
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;
                 self.drawn += 1;
+                let expanded_mask_art = std::mem::replace(&mut self.expanded_mask_art, true);
                 self.node(&art_node);
+                self.expanded_mask_art = expanded_mask_art;
                 self.drawn -= 1;
                 self.nest -= 1;
             }

@@ -17,6 +17,7 @@
 //! The panel also shows in pop-ups ([`Place::Popup`]), which keep their own Hide Options and Show
 //! Recent Colors. The mode and the RGB units are the same in every place.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -37,6 +38,7 @@ use egui::Ui;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms;
 use vectorcraft_color::{Color, GradientPaint, Paint};
+use vectorcraft_doc::inks::shown_gradient_paint;
 
 use super::{Live, active_paint, color_json, proxy_events, try_live_run};
 use crate::VectorcraftApp;
@@ -335,13 +337,15 @@ fn map_to_gamut(c: Color) -> Color {
     Color::lab(lab.l, lab.a, lab.b)
 }
 
-/// A gradient shown in a CMYK document's colour indicators: each stop and freeform point shows
-/// the nearest CMYK reproduction, while the stored gradient keeps its colours.
+/// A gradient as the active document's colour indicators show it: two spot inks side by side print
+/// over each other ([`shown_gradient_paint`]), and in a CMYK document each stop and freeform point
+/// shows the nearest CMYK reproduction. The stored gradient keeps its colours.
 pub(crate) fn indicator_gradient(app: &VectorcraftApp, gradient: &GradientPaint) -> GradientPaint {
-    printable_gradient(cmyk_document(app), gradient)
+    let shown = app.session.active().map_or(Cow::Borrowed(gradient), |st| shown_gradient_paint(&st.doc, gradient));
+    printable_gradient(cmyk_document(app), &shown)
 }
 
-/// [`indicator_gradient`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// [`indicator_gradient`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
     let mut gradient = gradient.clone();
     for stop in &mut gradient.gradient.stops {
@@ -356,13 +360,16 @@ fn printable_gradient(cmyk: bool, gradient: &GradientPaint) -> GradientPaint {
 }
 
 /// The paint a Fill/Stroke colour indicator shows in `app`'s document: a solid RGB colour in a
-/// CMYK document shows its nearest CMYK reproduction, gradients map each stop or point, and the
-/// stored paint stays as it is.
+/// CMYK document shows its nearest CMYK reproduction, a gradient shows as [`indicator_gradient`]
+/// gives it, and the stored paint stays as it is.
 pub(crate) fn indicator_paint(app: &VectorcraftApp, paint: &Paint) -> Paint {
-    printable_paint(cmyk_document(app), paint)
+    match paint {
+        Paint::Gradient(gradient) => Paint::Gradient(Box::new(indicator_gradient(app, gradient))),
+        _ => printable_paint(cmyk_document(app), paint),
+    }
 }
 
-/// [`indicator_paint`] for a painter without the app, with `cmyk` as [`printable_color`] takes it.
+/// [`indicator_paint`]'s CMYK reproduction for a painter without the app, with `cmyk` as [`printable_color`] takes it.
 pub(crate) fn printable_paint(cmyk: bool, paint: &Paint) -> Paint {
     match paint {
         Paint::Solid { color, .. } => Paint::solid(printable_color(cmyk, *color)),

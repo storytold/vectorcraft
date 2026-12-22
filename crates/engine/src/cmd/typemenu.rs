@@ -2167,7 +2167,9 @@ fn paste_plain(s: &mut Session, p: &Value) -> Result<Value> {
         strip_formatting(n);
     }
     let paste = find_command("edit.paste").map(|c| c.run).ok_or_else(|| EngineError::Other("paste unavailable".into()))?;
+    s.clipboard.unformatted = true;
     let r = paste(s, p);
+    s.clipboard.unformatted = false;
     s.clipboard.nodes = saved;
     if r.is_ok()
         && let Some(e) = s.active_mut().and_then(|d| d.history.undo.last_mut())

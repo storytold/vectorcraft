@@ -1690,3 +1690,74 @@ fn colr_glyphs_export_as_vector_art() {
     let sweep = page(true, COLR_SWEEP_CHAR, true);
     assert!(leaves(&sweep).iter().any(|n| matches!(n.kind, NodeKind::Image(_))), "a sweep glyph is an image");
 }
+
+/// The layers of a COLR glyph drawn as art are written on an artboard away from the document's
+/// origin, for type that is moved, and for type that is turned and scaled too.
+#[test]
+fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let page = |v1: bool, turned: Affine| {
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        let fill = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let st = CharStyle { font_family: colr_family(v1).into(), size: 24.0, fill, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &COLOUR_CHAR.to_string(), st);
+        t.xf *= turned;
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        import_with_report(&export(&d, &o).unwrap(), &ImportOptions::default()).unwrap().document
+    };
+    let fills = |d: &Document| -> Vec<Paint> { leaves(d).iter().map(|n| n.appearance.fill_paint()).collect() };
+    let near =
+        |p: &Paint, rgb: [f32; 3]| matches!(p, Paint::Solid { color, .. } if color.to_rgb().iter().zip(rgb).all(|(a, b)| (a - b).abs() < 0.02));
+    for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+        let v0 = fills(&page(false, turned));
+        assert!(v0.iter().any(|p| near(p, [1.0, 0.0, 0.0])), "the red layer ({turned:?}): {v0:?}");
+        assert!(v0.iter().any(|p| near(p, [0.0, 0.0, 1.0])), "the foreground layer in the fill ({turned:?}): {v0:?}");
+        let v1 = fills(&page(true, turned));
+        assert!(v1.iter().any(|p| matches!(p, Paint::Gradient(_))), "the clipped layers with their gradients ({turned:?}): {v1:?}");
+    }
+}
+
+/// The mask that carries the opacity of a color glyph's group is filled when the type is scaled
+/// down so far that the page, in the type's own space, is beyond the coordinates a file holds. An
+/// empty mask hides the group.
+#[test]
+fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
+    use kurbo::Shape as _;
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    const FAMILY: &str = "Svgtest Opacity";
+    // Stands in for the SVG importer: a square one em wide that multiplies, in a group at 50%.
+    vectorcraft_text::set_svg_glyph_reader(|_, _, upem, _, _| {
+        let path = PathData::from_bezpath(&Rect::new(0.0, -upem, upem, 0.0).to_path(0.1));
+        let mut square = Node::path(NodeId(u64::MAX), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        square.blend = BlendMode::Multiply;
+        let mut group = Node::group(NodeId(u64::MAX), vec![Arc::new(square)]);
+        group.opacity = 0.5;
+        Some((group, false))
+    });
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    vectorcraft_text::FontDb::global().add_font(svg_font(FAMILY, &[(g, g, "<svg/>")]).unwrap());
+    // At the last size the square ends half a unit below the largest coordinate a file holds, so
+    // the mask has no room for its whole margin of one unit.
+    for size in [24.0, 24e7, 999_999_999.5] {
+        let scale = 24.0 / size;
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        // 24 pt on the page at every size.
+        let st = CharStyle { font_family: FAMILY.into(), size, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &SVG_CHAR.to_string(), st);
+        t.xf *= Affine::scale(scale);
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        let pdf = String::from_utf8_lossy(&export(&d, &o).unwrap()).replace(' ', "");
+        assert!(pdf.contains("/S/Alpha") && pdf.contains("/BM/Multiply"), "the group, through a mask (size {size}): {pdf}");
+        // Nothing else on the page is white.
+        assert!(pdf.contains("111rg"), "the mask's fill (size {size}): {pdf}");
+    }
+}

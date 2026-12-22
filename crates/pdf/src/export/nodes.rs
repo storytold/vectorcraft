@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use craft_geom::Vec2;
 use krilla::geom::Transform;
+use vectorcraft_doc::{MaskId, OpacityMask};
 
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
@@ -65,7 +67,7 @@ struct KnockoutShape<'a> {
     /// under an element that blends with or overprints what is below it.
     level: u8,
     /// The element's opacity mask, which `level` is drawn through.
-    mask: Option<&'a vectorcraft_doc::OpacityMask>,
+    mask: Option<&'a OpacityMask>,
 }
 
 impl KnockoutShape<'_> {
@@ -87,6 +89,19 @@ impl KnockoutShape<'_> {
         };
         Some(Self { level: (opacity * 255.0).round().clamp(0.0, 254.0) as u8, mask, ..self })
     }
+}
+
+/// The opacity masks that the painted parts of a clipping path share, each with its drawing once
+/// one of the parts has drawn it.
+pub(super) type SharedMasks = HashMap<MaskId, Option<DrawnMask>>;
+
+/// The drawing of an opacity mask.
+pub(super) struct DrawnMask {
+    /// The space and the page it is drawn for.
+    transform: Transform,
+    page: Rect,
+    /// `None` when it can't be drawn whole ([`Exporter::soft_mask`]).
+    stream: Option<krilla::stream::Stream>,
 }
 
 /// Box `b` grown by `reach`, the room brush art can paint past it; `b` itself when `reach` is 0.
@@ -129,23 +144,28 @@ fn unfolded_patch(points: [(f32, f32); 12]) -> bool {
 std::thread_local! {
     /// The objects this thread has measured for the walk and for the links (tests).
     pub(crate) static MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The opacity masks this thread has drawn (tests).
+    pub(crate) static MASKS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static GENERATION_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(vectorcraft_doc::live::MAX_GENERATED) };
 }
 
 #[cfg(test)]
-fn generation_limit() -> usize {
+pub(super) fn generation_limit() -> usize {
     GENERATION_LIMIT.get()
 }
 
 #[cfg(not(test))]
-fn generation_limit() -> usize {
+pub(super) fn generation_limit() -> usize {
     vectorcraft_doc::live::MAX_GENERATED
 }
 
 impl Exporter<'_> {
     /// Opacity mask → luminosity soft mask. Outside the art the backdrop is black (clip) or white;
     /// invert is a white Difference rect on top (luminance is linear, so luma(1 − c) = 1 − luma(c)).
-    fn soft_mask(&mut self, s: &mut Surface, m: &vectorcraft_doc::OpacityMask, page: Rect) -> Option<krilla::mask::Mask> {
+    /// `None` when an image of the art is left out, which would change what the mask hides.
+    fn soft_mask(&mut self, s: &mut Surface, m: &OpacityMask, page: Rect) -> Option<krilla::stream::Stream> {
+        #[cfg(test)]
+        MASKS_DRAWN.with(|n| n.set(n.get() + 1));
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
         let mut ms = Surface::stream(sb.surface());
@@ -162,7 +182,9 @@ impl Exporter<'_> {
         let darken = std::mem::take(&mut self.darken_overprints);
         let image_left_out = self.image_left_out.replace(false);
         let brush_plate = self.brush_plate.take();
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
+        self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;
         let incomplete = self.image_left_out.unwrap_or(false);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
@@ -179,7 +201,7 @@ impl Exporter<'_> {
         }
         ms.pop();
         ms.finish();
-        Some(krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity))
+        Some(sb.finish())
     }
 
     /// The children of a group, as the elements of a knockout group when it is one.
@@ -335,6 +357,8 @@ impl Exporter<'_> {
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
         if left_out {
             *self.mask_counter() = before;
+            // The masks may hold a shared opacity mask drawn without all of its art.
+            self.shared_masks.values_mut().for_each(|drawn| *drawn = None);
             self.warn(KNOCKOUT_SHAPES);
             return None;
         }
@@ -546,6 +570,11 @@ impl Exporter<'_> {
         Measured { bounds: brushed(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
     }
 
+    /// The box `n` paints in, as the walk measures it.
+    pub(super) fn painted_box(&self, n: &Node) -> Option<Rect> {
+        self.measure(n).bounds
+    }
+
     pub(super) fn node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool) {
         self.measured_node(s, n, page, force, None);
     }
@@ -553,29 +582,39 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
-        let Some(stroke) = self.open_clip(s, clip, page) else { return };
+        let Some((stroke, mut shared)) = self.open_clip(s, clip, page) else { return };
         self.children(s, rest, page);
         s.pop();
         if let Some(stroke) = stroke {
-            self.node(s, &stroke, page, false);
+            self.clip_part(s, &stroke, page, &mut shared);
         }
     }
 
+    /// Draw `part` of what a clipping path paints, whose parts share the masks in `shared`.
+    fn clip_part(&mut self, s: &mut Surface, part: &Node, page: Rect, shared: &mut SharedMasks) {
+        std::mem::swap(&mut self.shared_masks, shared);
+        self.node(s, part, page, false);
+        std::mem::swap(&mut self.shared_masks, shared);
+    }
+
     /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns the strokes to paint over the artwork, or `None`, with nothing clipped, when the
-    /// object has no outline.
+    /// it. Returns the strokes to paint over the artwork and the opacity masks they share with what
+    /// is painted here, or `None`, with nothing clipped, when the object has no outline.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, page: Rect) -> Option<Option<Box<Node>>> {
+    fn open_clip(&mut self, s: &mut Surface, clip: &Node, page: Rect) -> Option<(Option<Arc<Node>>, SharedMasks)> {
         let paint = clip.clip_paint();
-        if let Some(background) = &paint.background {
-            self.node(s, background, page, false);
+        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let parts = [&background, &fill, &stroke].into_iter().flatten();
+        let mut shared: SharedMasks = OpacityMask::shared_by(parts).into_keys().map(|id| (id, None)).collect();
+        if let Some(background) = &background {
+            self.clip_part(s, background, page, &mut shared);
         }
         let (p, r) = vectorcraft_effects::clip_outline(clip).and_then(|(bp, r)| to_path(s, &bp).map(|p| (p, r)))?;
         s.push_clip_path(&p, &rule(r));
-        if let Some(fill) = &paint.fill {
-            self.node(s, fill, page, false);
+        if let Some(fill) = &fill {
+            self.clip_part(s, fill, page, &mut shared);
         }
-        Some(paint.stroke.map(Box::new))
+        Some((stroke, shared))
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
@@ -673,9 +712,21 @@ impl Exporter<'_> {
     /// Open opacity mask `m` over what is drawn next. `false`, with nothing opened, when it can't
     /// be drawn whole ([`Self::soft_mask`]).
     #[inline(never)]
-    fn push_soft_mask(&mut self, s: &mut Surface, m: &vectorcraft_doc::OpacityMask, page: Rect) -> bool {
-        let Some(mask) = self.soft_mask(s, m, page) else { return false };
-        s.push_mask(mask);
+    fn push_soft_mask(&mut self, s: &mut Surface, m: &OpacityMask, page: Rect) -> bool {
+        let (id, transform) = (m.id(), s.group_transform());
+        let drawn = self.shared_masks.get(&id).and_then(Option::as_ref).filter(|d| (d.transform, d.page) == (transform, page));
+        let stream = match drawn {
+            Some(d) => d.stream.clone(),
+            None => {
+                let stream = self.soft_mask(s, m, page);
+                if let Some(shared) = self.shared_masks.get_mut(&id) {
+                    *shared = Some(DrawnMask { transform, page, stream: stream.clone() });
+                }
+                stream
+            }
+        };
+        let Some(stream) = stream else { return false };
+        s.push_mask(krilla::mask::Mask::new(stream, krilla::mask::MaskType::Luminosity));
         true
     }
 
@@ -1867,6 +1918,41 @@ mod tests {
         assert!(pixels.over_white(50, 15)[0] < 32, "the ordinary instance uses one symbol node");
         assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
         assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
+    }
+
+    /// The pieces of a clipping path that knock each other out share one opacity mask. When the
+    /// knockout masks run out of symbol objects while they draw it, it is drawn again, whole, for the
+    /// PDF knockout group written instead.
+    #[test]
+    fn a_shared_opacity_mask_left_incomplete_by_a_knockout_mask_is_drawn_again() {
+        use vectorcraft_color::Color;
+
+        let mut doc = Document::new(20.0, 20.0);
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let square = |color| Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        doc.symbols.push(Symbol { name: "White".into(), art: Arc::new(square(Color::WHITE)), dynamic: false });
+        let mask = OpacityMask::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY }), true);
+        let mut piece = square(Color::rgb(0.0, 0.0, 1.0)).with_mask(Some(Box::new(mask)));
+        piece.appearance.fill_mut().unwrap().opacity = 0.5;
+        let mut pieces = Node::group(NodeId(0), vec![Arc::new(piece.clone()), Arc::new(piece)]);
+        pieces.extras_mut().clip_pieces = true;
+        let mut clip = Node::group(NodeId(0), vec![Arc::new(pieces)]);
+        clip.set_clips(true);
+        clip.knockout = vectorcraft_doc::Knockout::On;
+
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.mask_symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES;
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 20.0);
+        exporter.node(&mut surface, &clip, page, true);
+        surface.finish();
+        written.finish();
+
+        assert!(exporter.warnings.iter().any(|w| w == KNOCKOUT_SHAPES), "{:?}", exporter.warnings);
+        let pixels = vectorcraft_testkit::raster::render_artboard(&crate::import(&pdf.finish().unwrap()).unwrap());
+        vectorcraft_testkit::raster::assert_rgb(&pixels, 10, 10, [128, 128, 255], 4);
     }
 
     /// An instance of a dynamic symbol whose art holds an instance of the same symbol with the same
