@@ -2449,7 +2449,10 @@ fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
     assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
 
     let before = GAMUT_MAPS.get();
-    let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let mut panel = swatch_view_panel("rgb", |app| {
+        let doc = app.session.active().map(|state| state.doc.clone());
+        open_for_script(app, Color::WHITE, true, profiles.clone(), doc.as_deref());
+    });
     let mapped = GAMUT_MAPS.get();
     assert!(mapped > before, "the first frame maps the swatches");
     let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));

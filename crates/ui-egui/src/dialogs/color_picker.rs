@@ -666,6 +666,7 @@ pub(crate) fn open_for_script(
     let inks = script_inks(&profiles);
     let (swatches, view) = swatch_view_for_document(app, doc, Some(&inks));
     let dialog = picker(app, SCRIPT_KEY, &color, cmyk, Some(&inks)).swatch_view(swatches).kept(model_values(&color)).web_colors_remembered(false);
+    let dialog = drawn_in_print(dialog, &view, cmyk, Some(&inks), false);
     let start = opened_on(&dialog, &color);
     let id = dialogs.with(|h| h.open(dialog));
     app.color_dialogs.pickers.retain(|o| o.id != id);
