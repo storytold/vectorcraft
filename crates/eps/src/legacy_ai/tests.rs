@@ -3431,6 +3431,49 @@ fn review6_baked_frame_preserves_lock() {
     }
 }
 
+/// The symbols and pattern tiles that a placed document's art uses are in that document, and the file
+/// holds them as their art.
+#[test]
+fn a_placed_documents_symbols_and_tiles_are_written() {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let frame = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let mut linked = Document::new(200.0, 100.0);
+    let cyan = shape(&mut linked, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None);
+    linked.patterns.push(vectorcraft_doc::PatternDef::new("Cyan", vec![Arc::new(cyan)]));
+    let disc = shape(&mut linked, shapes::rectangle(Rect::new(120.0, 20.0, 180.0, 80.0)), red(), Paint::None);
+    linked.symbols.push(vectorcraft_doc::Symbol { name: "Red".into(), art: Arc::new(disc), dynamic: false });
+    let tiled =
+        shape(&mut linked, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), vectorcraft_doc::pattern::pattern_paint("Cyan"), Paint::None);
+    let shown = Node::new(linked.alloc_id(), NodeKind::SymbolInstance { symbol: "Red".into(), xf: Affine::IDENTITY });
+    let art = Node::group(linked.alloc_id(), vec![Arc::new(tiled), Arc::new(shown)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("tiles.vectorcraft"),
+        key: "legacy-ai-tiles-and-symbols".into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: frame.width(),
+        height: frame.height(),
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (linked, art, frame));
+    let mut d = Document::new(200.0, 100.0);
+    d.images.insert(placed.key.clone(), blob);
+    let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+    d.insert(d.default_layer(), 0, node).unwrap();
+    let mut fills = vec![];
+    crate::import(&write(&d).bytes).unwrap().document.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { clipping: false, .. })
+            && let Some(color) = n.appearance.fill().and_then(|f| f.paint.color())
+            && !fills.contains(&color)
+        {
+            fills.push(color);
+        }
+    });
+    assert_eq!(fills, [Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)], "the tiles, then the symbol");
+}
+
 /// A foreign legacy file is checked against its printed page. Both process and spot
 /// image masks keep their editable color and layer, and the spot ink keeps its swatch.
 #[test]

@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 use craft::platform::clipboard::{CRAFT_OBJECTS, ClipCopy, ClipFormat, Clipboard, ClipboardError, ClipboardLimits, CopyPart, Flavor, RGBA8, Written};
 use craft::ui::runtime::overlay::OpenFilter;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_engine::cmd::clipboard::Clipboard as InternalClipboard;
 use vectorcraft_engine::cmd::clipboard::objects::{Requirement, requirement};
 use vectorcraft_engine::cmd::clipboard::{
@@ -59,10 +60,10 @@ pub const CLIPBOARD_LIMITS: ClipboardLimits = ClipboardLimits::DEFAULT;
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<Vec<String>>>) -> Vec<CopyPart> {
     let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
     // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
-    let private_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
+    let app_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
     let mut parts = vec![
-        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(private_max)),
-        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle()),
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
     ];
     let types = clip.flavour_types(svg, pdf, emf);
     // The SVG markup is made once, for the SVG and the text.
@@ -153,9 +154,9 @@ enum Got {
 
 /// The copy `f` holds when it is one of [`COPIES`] and decodes; `None` otherwise (a copy that
 /// doesn't decode is logged).
-fn decoded_copy(f: &Flavor) -> Option<(Box<InternalClipboard>, Report)> {
+fn decoded_copy(f: &Flavor, destination: &Cms) -> Option<(Box<InternalClipboard>, Report)> {
     let mime = COPIES.iter().find(|m| **m == f.mime)?;
-    InternalClipboard::from_copy(mime, &f.data)
+    InternalClipboard::from_copy_in(mime, &f.data, destination)
         .inspect_err(|e| log::warn!("the clipboard's {mime} can't be pasted: {e}"))
         .ok()
         .map(|(clip, report)| (Box::new(clip), report))
@@ -163,13 +164,13 @@ fn decoded_copy(f: &Flavor) -> Option<(Box<InternalClipboard>, Report)> {
 
 /// The first of `order` that `read` gives, a copy ([`COPIES`]) decoded: one that doesn't decode
 /// gives way to the types after it.
-fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, E>) -> Result<Got, E> {
+fn read_first<E>(order: &[&str], read: &mut impl FnMut(&[&str]) -> Result<Option<Flavor>, E>, destination: &Cms) -> Result<Got, E> {
     let mut rest = order;
     let mut undecodable = false;
     loop {
         match read(rest)? {
             Some(f) if COPIES.contains(&&*f.mime) => {
-                if let Some((clip, report)) = decoded_copy(&f) {
+                if let Some((clip, report)) = decoded_copy(&f, destination) {
                     return Ok(Got::Copy(clip, report));
                 }
                 undecodable = true;
@@ -601,7 +602,7 @@ fn deferred_picture(picture: Flavor) -> Option<Flavour> {
 
 /// Checks saved text, reads a copy ([`COPIES`]), art or text in paste order, and reads the bitmap if
 /// text stands in for it.
-fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> MakeFlavour {
+fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>, destination: Arc<Cms>) -> MakeFlavour {
     Box::new(move || {
         let mut forget = false;
         let flavour = (|| {
@@ -629,7 +630,7 @@ fn defer_system_flavour(mut read: DeferredClipboardRead, held: Option<Held>) -> 
             let mut matched_saved_text = false;
             let mut undecodable = false;
             let at_once = non_bitmap_paste_order();
-            match read_first(&at_once, &mut read) {
+            match read_first(&at_once, &mut read, &destination) {
                 Ok(Got::Copy(clip, report)) => return Ok(Some(SystemPaste::Copy(clip, report))),
                 Ok(Got::Undecodable) => undecodable = true,
                 Ok(Got::Other(Some(f))) if check_recovered_text(&f) => matched_saved_text = true,
@@ -677,6 +678,7 @@ fn non_bitmap_paste_order() -> Vec<&'static str> {
 mod deferred_tests {
     use craft::platform::clipboard::{ClipboardBackend, ClipboardImage, MemoryClipboard, TryLaterRead};
     use std::path::PathBuf;
+    use vectorcraft_color::cms;
     use vectorcraft_engine::Session;
 
     use super::{
@@ -781,7 +783,7 @@ mod deferred_tests {
             called.send(()).unwrap();
             response
         });
-        let result = run(defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec()))));
+        let result = run(defer_system_flavour(read, Some(held.map(|text| text.as_bytes().to_vec())), cms::working()));
         assert_eq!(calls.try_iter().count(), expected_count, "clipboard read count");
         result
     }
@@ -873,7 +875,7 @@ mod deferred_tests {
                     Ok(None)
                 }
             });
-            let (result, forget) = run(defer_system_flavour(read, None));
+            let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
             if error.is_terminal() {
                 assert_eq!(result.unwrap_err(), error.to_string());
             } else {
@@ -936,7 +938,7 @@ mod deferred_tests {
             assert!(mimes.contains(&BITMAP));
             Ok(Some(Flavor { mime: PNG.into(), data: crate::tests::sysclip::blue_png() }))
         });
-        let (result, forget) = run(defer_system_flavour(read, None));
+        let (result, forget) = run(defer_system_flavour(read, None, cms::working()));
         assert!(!forget);
         assert_eq!(result.unwrap().unwrap().mime, PNG);
     }
@@ -960,7 +962,7 @@ mod deferred_tests {
                     Ok(None)
                 }
             });
-            assert_eq!(run(defer_system_flavour(read, None)).0.unwrap_err(), "SVG read failed");
+            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), "SVG read failed");
             assert!(calls.load(Ordering::Relaxed) > 1);
         }
     }
@@ -975,7 +977,7 @@ mod deferred_tests {
                 called = true;
                 Err(error.clone())
             });
-            assert_eq!(run(defer_system_flavour(read, None)).0.unwrap_err(), expected);
+            assert_eq!(run(defer_system_flavour(read, None, cms::working())).0.unwrap_err(), expected);
         }
     }
 }
@@ -1614,7 +1616,7 @@ impl VectorcraftApp {
                 if defer && let Some(prepare) = &self.services.clipboard_read_later {
                     let Some(read) = prepare(&PASTE_ORDER) else { return Ok(None) };
                     let held = self.clipboard_publishing.unwritten.as_ref().map(|u| u.held.clone());
-                    return Ok(Some(defer_system_flavour(read, held)));
+                    return Ok(Some(defer_system_flavour(read, held, self.clipboard_destination())));
                 }
                 if self.holds_unwritten_copy().map_err(|e| format!("Couldn't paste from the clipboard: {e}"))? {
                     return Ok(None);
@@ -1705,11 +1707,12 @@ impl VectorcraftApp {
             Err(error) if matches!(error.as_str(), BUSY | OFFER_CHANGED) => return Err(ClipboardError::Other(error)),
             rest => rest,
         };
+        let destination = self.clipboard_destination();
         Ok(Some(Box::new(move || {
             for read in copies {
                 match read() {
                     Ok(Some(f)) => {
-                        if let Some((clip, report)) = decoded_copy(&f) {
+                        if let Some((clip, report)) = decoded_copy(&f, &destination) {
                             return (Ok(Some(SystemPaste::Copy(clip, report))), false);
                         }
                     }
@@ -1733,7 +1736,8 @@ impl VectorcraftApp {
     /// that only names it.
     fn read_system_flavour(&mut self) -> Result<Option<SystemPaste>, String> {
         let before = self.clipboard_change_count();
-        let first = read_first(&PASTE_ORDER, &mut |mimes: &[&str]| self.clipboard.read(mimes)).map_err(read_failed)?;
+        let destination = self.clipboard_destination();
+        let first = read_first(&PASTE_ORDER, &mut |mimes: &[&str]| self.clipboard.read(mimes), &destination).map_err(read_failed)?;
         let f = match first {
             Got::Copy(clip, report) => return Ok(Some(SystemPaste::Copy(clip, report))),
             Got::Undecodable => return Err(unreadable("no copy on offer decodes")),
@@ -1750,6 +1754,10 @@ impl VectorcraftApp {
         };
         self.copy_check(before, asking).verify(&f.data)?;
         Ok(Some(SystemPaste::Flavour(picture)))
+    }
+
+    fn clipboard_destination(&self) -> Arc<Cms> {
+        self.session.active().map_or_else(cms::working, |doc| vectorcraft_engine::cmd::colormgmt::doc_cms(&doc.doc))
     }
 
     fn clipboard_change_count(&self) -> Option<u64> {
