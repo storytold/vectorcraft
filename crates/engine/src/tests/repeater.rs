@@ -1272,6 +1272,74 @@ fn resizing_a_grid_repeater_past_the_layout_work_limit_is_refused() {
     }
 }
 
+/// Widening the inner Repeater by a quarter moves both pieces of its boundary between columns, so it draws no
+/// copies. That is refused only where a Repeater around it repeats those copies.
+#[test]
+fn resizing_a_nested_repeater_cannot_leave_the_repeater_around_it_without_a_source() {
+    let scale = ("object.scale", json!({"sx": 125, "sy": 100, "basis": "page", "repeaterExtent": true}));
+    let each = ("object.transformEach", json!({"scaleH": 125, "scaleV": 100, "repeaterExtent": true}));
+    // How the inner Repeater is held, whether a group holds it, and the error expected.
+    let cases = [
+        ("none", false, None),
+        ("grid", false, Some("the Repeater around the resized one")),
+        ("grid", true, Some("the Repeater around the resized one")),
+        ("template", false, Some("the Template Repeater around this one")),
+    ];
+    for (around, grouped, refused) in cases {
+        for (command, params) in [&scale, &each] {
+            let mut s = session();
+            let outer = rect(&mut s, -200.0, -200.0, 500.0, 500.0);
+            let area = rect(&mut s, 400.0, 0.0, 100.0, 20.0);
+            let d = "M8 48 L12 48 L12 52 L8 52 Z M88 48 L92 48 L92 52 L88 52 Z";
+            let boundary = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+            let tile = rect(&mut s, 49.0, 49.0, 2.0, 2.0);
+            select(&mut s, &[boundary, tile]);
+            let grid = json!({"boundary": boundary.0, "clipped": false, "extentW": 2, "extentH": 2, "spaceX": 38, "spaceY": 38});
+            let inner = id_of(&s.execute("object.repeater.make", &grid).unwrap());
+            assert_eq!(cells_and_copies(&mut s).2, 2);
+            let target = if grouped { id_of(&s.execute("object.group", &json!({"ids": [inner.0]})).unwrap()) } else { inner };
+            match around {
+                "grid" => {
+                    s.execute("object.repeater.make", &json!({"ids": [outer.0, target.0], "boundary": outer.0, "clipped": false})).unwrap();
+                }
+                "template" => {
+                    s.edit("Name template fixture", |doc, _| {
+                        for id in [area, inner] {
+                            doc.node_mut(id).unwrap().name = Some("Tile".into());
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    let template = id_of(&s.execute("object.group", &json!({"ids": [area.0]})).unwrap());
+                    let layout = json!({
+                        "ids": [outer.0, inner.0, template.0], "boundary": outer.0,
+                        "geometry": "template", "templateId": template.0, "clipped": false
+                    });
+                    s.execute("object.repeater.make", &layout).unwrap();
+                }
+                _ => {}
+            }
+            select(&mut s, &[target]);
+            let (before, undo) = (s.doc().unwrap().doc.clone(), undo_steps(&s));
+
+            let result = s.execute(command, params);
+
+            if let Some(message) = refused {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(message), "{command} in {around}, grouped {grouped}: {error}");
+                assert_eq!(s.doc().unwrap().doc, before, "{command} in {around}, grouped {grouped}");
+                assert_eq!(undo_steps(&s), undo);
+                // A resize that keeps a copy is accepted in the same place.
+                s.execute("object.scale", &json!({"sx": 101, "sy": 100, "basis": "page", "repeaterExtent": true})).unwrap();
+                assert_eq!(undo_steps(&s), undo + 1);
+            } else {
+                result.unwrap();
+                assert_eq!(cells_and_copies(&mut s).2, 0, "{command}");
+            }
+        }
+    }
+}
+
 #[test]
 fn canceling_a_refused_repeater_copy_preview_restores_the_interaction_snapshot() {
     let mut s = session();
@@ -1575,6 +1643,40 @@ fn transform_again_after_a_pattern_only_preview_matches_the_direct_command() {
         ("object.transformEach", json!({"scaleH": 200, "objects": false, "patterns": true, "repeaterExtent": true})),
     ] {
         assert_eq!(repeat(true, command, &params), repeat(false, command, &params), "{command}");
+    }
+}
+
+/// The replayed batch of a pattern-only preview records the same Repeater option as the live commit: no boundary
+/// resized, so Transform Again scales the whole Repeater.
+#[test]
+fn replaying_a_pattern_only_preview_batch_keeps_the_resolved_extent_option() {
+    let mut live = session();
+    let tile = rect(&mut live, 0.0, 0.0, 4.0, 4.0);
+    select(&mut live, &[tile]);
+    live.execute("object.pattern.make", &json!({"name": "Tiles", "width": 20, "height": 20})).unwrap();
+    live.execute("object.pattern.done", &json!({})).unwrap();
+    let other = rect(&mut live, 200.0, 0.0, 10.0, 10.0);
+    let (boundary, square) = shapes(&mut live);
+    live.execute("paint.setFill", &json!({"swatch": "Tiles", "ids": [square.0]})).unwrap();
+    let repeater = id_of(&live.execute("object.repeater.make", &json!({"boundary": boundary.0})).unwrap());
+    let before = cells_and_copies(&mut live);
+
+    live.begin_interaction("Transform").unwrap();
+    let params = json!({"ids": [repeater.0], "matrix": [2, 0, 0, 1, 0, 0], "objects": false, "patterns": true, "repeaterExtent": true});
+    live.preview("object.transform", &params).unwrap();
+    live.execute("paint.setFill", &json!({"ids": [other.0], "color": "#ff0000"})).unwrap();
+    live.commit_interaction().unwrap();
+    assert_eq!(live.journal.last().unwrap().0, "command.batch");
+
+    let mut replayed = Session::new();
+    for (id, params) in &live.journal {
+        replayed.replay(id, params).unwrap();
+    }
+    for s in [&mut live, &mut replayed] {
+        select(s, &[repeater]);
+        assert_eq!(cells_and_copies(s), before);
+        s.execute("object.transformAgain", &json!({"objects": true})).unwrap();
+        assert_eq!(cells_and_copies(s), (2.0 * before.0, before.1, before.2));
     }
 }
 

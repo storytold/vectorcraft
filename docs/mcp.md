@@ -11044,8 +11044,10 @@ stretch scales along two perpendicular axes, the page's or a turned bounding box
 turn, skew or reflection. The cells keep their size, spacing and angle, so more or fewer copies fit. The repeated
 shapes keep their size and move as far as the center of the boundary's bounds moves, and the Repeater's own strokes
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
-nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Turns,
-skews and reflections transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
+nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Resizing a
+Repeater inside another Repeater is also refused if it would leave the outer one no source to repeat or take its
+layout past the work limit. Turns, skews and reflections transform the whole Repeater, as does any transform of another
+geometry or of a Template Repeater, and so do
 `artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
 An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
 With `objects: false` no boundary resizes,

@@ -8,7 +8,7 @@ use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
 use crate::session::EditValidation;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::AngledGuides;
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
 
@@ -197,8 +197,8 @@ impl RepeaterExtentCheck {
     }
 }
 
-/// Reject a newly invalid layout in a Repeater that resizes by its boundary alone.
-/// Check the targets, their descendants, and linked opacity masks. The earlier document includes
+/// Reject a newly invalid layout in a Repeater that resizes by its boundary alone, or in a Repeater around it.
+/// Check the targets, their descendants, linked opacity masks and ancestors. The earlier document includes
 /// any copies made before the transform. Repeaters in the source art of another Repeat scale whole.
 fn check_repeater_extent(after: &Document, before: &Document, ids: &ExtentTargets, label: &str) -> Result<()> {
     // Each Repeater is matched with the one at the same place in the walk of `before`: a transform
@@ -213,7 +213,35 @@ fn check_repeater_extent(after: &Document, before: &Document, ids: &ExtentTarget
             return Err(bad(label, "the resized Repeater boundary has no usable area or its layout exceeds the work limit"));
         }
     }
+    check_containing_repeaters(after, before, &ids.objects, label)
+}
+
+/// Reject a resize by the boundary alone that leaves a Repeater around the resized one without a
+/// usable layout: with no copies left to draw, the resized Repeater gives it no source to place.
+fn check_containing_repeaters(after: &Document, before: &Document, ids: &[NodeId], label: &str) -> Result<()> {
+    let resized: Vec<_> = ids.iter().copied().filter(|id| after.node(*id).is_some_and(holds_extent_repeater)).collect();
+    crate::cmd::repeater::validate_containing(before, after, &resized, label)?;
+    let mut seen: HashSet<_> = resized.iter().copied().collect();
+    for id in resized.iter().flat_map(|id| after.ancestry(*id).unwrap_or_default()) {
+        if seen.insert(id)
+            && let Some(NodeKind::Repeat(spec)) = after.node(id).map(|n| &n.kind)
+            && !spec.repeater_fit_valid_with_doc(after)
+            && let Some(NodeKind::Repeat(was)) = before.node(id).map(|n| &n.kind)
+            && was.repeater_fit_valid_with_doc(before)
+        {
+            return Err(bad(label, "the Repeater around the resized one would have no source to repeat or its layout would exceed the work limit"));
+        }
+    }
     Ok(())
+}
+
+/// Whether `node` is or holds a Repeater that resizes by its boundary alone. Mask art does not count:
+/// it adds nothing to the source of a Repeater around `node`.
+fn holds_extent_repeater(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Repeat(spec) => spec.is_extent_grid(),
+        _ => node.children().into_iter().flatten().any(|child| holds_extent_repeater(child)),
+    }
 }
 
 /// Walk the Grid Repeaters in the targets and their linked masks, including the masks of

@@ -224,7 +224,7 @@ fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Docum
 /// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
 /// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
 /// that every Repeater around the edited ones lays out.
-fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
+pub(crate) fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
     let mut seen = HashSet::new();
     for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
         if !seen.insert(id) {
