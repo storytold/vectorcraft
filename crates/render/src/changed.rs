@@ -529,9 +529,15 @@ fn skips_stroke(st: &StrokeLayer) -> bool {
     !st.visible || st.paint.is_none() || st.width <= 0.0
 }
 
+fn hairline_reach(st: &StrokeLayer, px: f64) -> f64 {
+    // A profile can put the full half pixel on one side.
+    let width = if st.profile.is_some() { px } else { px / 2.0 };
+    crate::renderer::crop_reach(st, width, px, 0.0)
+}
+
 /// Reach of widened path strokes. Placement transforms their geometry before they are stroked.
 fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut SymbolReach) -> f64 {
-    use crate::renderer::{crop_reach, min_display_width};
+    use crate::renderer::min_display_width;
 
     let mut reach: f64 = 0.0;
     let px = known.px;
@@ -543,12 +549,10 @@ fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut
         if stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
             continue;
         }
-        // The least width a stroke is drawn at is half a pixel.
-        let width = px / 2.0;
         let extra = if let Some(brush) = known.brushes.stroke(doc, st) {
             *known.by_brush.entry(Arc::as_ptr(&brush) as usize).or_insert_with(|| brush_reach(&brush, px))
         } else {
-            crop_reach(st, width, px, 0.0)
+            hairline_reach(st, px)
         };
         reach = reach.max(extra);
     }
@@ -571,7 +575,7 @@ fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64) -> f64 {
                 if let AppearanceItem::Stroke(st) = item
                     && !skips_stroke(st)
                 {
-                    reach = reach.max(crate::renderer::crop_reach(st, px / 2.0, px, 0.0));
+                    reach = reach.max(hairline_reach(st, px));
                 }
             }
         });

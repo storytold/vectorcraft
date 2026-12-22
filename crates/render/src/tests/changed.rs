@@ -1409,6 +1409,22 @@ fn drag_bounds_cover_a_hairline_miter_at_a_distant_zoom() {
             .expect("the hairline draws");
         assert!(pixels.contains(leftmost), "moved {id:?}: the rendered miter tip at {leftmost:?} lies outside {pixels:?}");
     }
+
+    let measure = |old: &Document| {
+        let new = moved_by(old, &[below], (100.0, 0.0));
+        let moved = moved_rigidly(old, &new).unwrap();
+        let mut r = Renderer::new();
+        let bounds = r.drawn_around(&new, &moved, &opts, px).above[0];
+        let stored = r.bounds_of(&new.symbol_boxes(), new.node_arc(miter).unwrap()).unwrap();
+        (bounds.width(), bounds.width() - stored.width())
+    };
+    let (plain_width, plain_padding) = measure(&old);
+    old.node_mut(miter).unwrap().appearance.stroke_mut().unwrap().profile =
+        Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 2.0, 0.0), (1.0, 2.0, 0.0)] });
+    let (profile_width, profile_padding) = measure(&old);
+    assert!(profile_width > plain_width);
+    // Compare padding too, since the profile can change the stored box.
+    assert!(profile_padding > plain_padding + px);
 }
 
 /// What is drawn after the moved art is measured with the document's symbols as they are now: an
