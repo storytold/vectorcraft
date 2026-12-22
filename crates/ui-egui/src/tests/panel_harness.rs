@@ -12,13 +12,61 @@ use std::{
 
 use craft::behavior::PartRef;
 use craft::ui::contract::Role;
-use craft::ui::runtime::frame::take_output;
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::{frame::take_output, measure};
 use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use serde_json::json;
+use vectorcraft_color::Color;
 
 use crate::VectorcraftApp;
+
+/// How many of the panel's filled rectangles and gradient meshes show `color`, a mesh at one of its vertices at least.
+pub(crate) fn previews_of(panel: &mut Panel, color: Color) -> usize {
+    let [r, g, b, _] = color.to_rgba8(1.0);
+    let color = egui::Color32::from_rgb(r, g, b);
+    let (shapes, _) = panel.paint_at(1.0);
+    let shows = |shape: &&egui::Shape| match shape {
+        egui::Shape::Rect(rect) => rect.fill == color,
+        egui::Shape::Mesh(mesh) => mesh.vertices.iter().any(|v| v.color == color),
+        _ => false,
+    };
+    shapes.iter().filter(shows).count()
+}
+
+/// Opens an sRGB drawing in front of the one drawing of `app`, whose RGB profile is another one. Gives what `stored`, a
+/// color of the drawing now behind, shows as through that drawing's profile and through the front one's.
+///
+/// Activating a drawing changes the process's color settings: the caller runs in a process of its own
+/// ([`crate::testing::in_own_process`]).
+pub(crate) fn behind_an_srgb_drawing(app: &mut VectorcraftApp, stored: Color) -> [Color; 2] {
+    use vectorcraft_color::cms;
+
+    let own = stored.to_hex();
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+    app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert_eq!(app.session.documents().len(), 2);
+    let front = stored.to_hex();
+    assert_ne!(own, front, "the two profiles show {stored:?} differently");
+    [own, front].map(|hex| Color::from_hex(&hex).unwrap())
+}
+
+/// Whether a hex field of the panel shows `color`.
+pub(crate) fn shows_hex(panel: &Panel, color: Color) -> bool {
+    let hex = color.to_hex();
+    panel.shows_value_with(|value| value.trim_start_matches('#').eq_ignore_ascii_case(hex.trim_start_matches('#')))
+}
+
+/// `previews` previews of the panel show `stored`, an out-of-gamut color of its CMYK document, as its nearest CMYK
+/// reproduction, and none shows it as stored. Returns that reproduction.
+pub(crate) fn assert_shown_printable(panel: &mut Panel, stored: Color, previews: usize) -> Color {
+    let printable = crate::panels::color::indicator_color(&panel.app(), stored);
+    assert_ne!(printable.to_hex(), stored.to_hex(), "{stored:?} is outside the CMYK gamut");
+    assert_eq!(previews_of(panel, printable), previews, "previews of {stored:?} as its nearest CMYK color");
+    assert_eq!(previews_of(panel, stored), 0, "previews of {stored:?} as stored");
+    printable
+}
 
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
 pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
@@ -67,6 +115,22 @@ impl Panel {
     /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
     pub(crate) fn showing(app: VectorcraftApp, draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         Self::with_paint(app, draw, false)
+    }
+
+    /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
+    /// panel's content changes. A container keeps a measure over frames that change nothing it knows of, so this
+    /// measures the panel itself.
+    pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, move |app, ui| {
+            let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+            measure::run(&ctx, || {
+                measure_slot(ui, room.x, |unseen| {
+                    unseen.set_max_height(room.y);
+                    draw(app, unseen);
+                })
+            });
+            draw(app, ui);
+        })
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.
@@ -148,6 +212,22 @@ impl Panel {
     fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter_map(|key| tree.name_of(key)).map(str::to_owned).collect()
+    }
+
+    /// What screen readers read in the latest frame, in reading order: each node's depth, role and name.
+    pub(crate) fn read_out(&self) -> Vec<String> {
+        fn walk(tree: &craft::ui::testing::access::AccessTree, key: craft::ui::testing::access::NodeKey, depth: usize, out: &mut Vec<String>) {
+            for child in tree.seen_children_of(key) {
+                out.push(format!("{depth} {:?} {}", tree.role_of(child), tree.name_of(child).unwrap_or_default()));
+                walk(tree, child, depth + 1, out);
+            }
+        }
+        let tree = self.fixture.tree();
+        let mut out = Vec::new();
+        if let Some(root) = tree.root_key() {
+            walk(tree, root, 0, &mut out);
+        }
+        out
     }
 
     /// The control named `name` in the latest frame.
@@ -628,19 +708,19 @@ impl Panel {
         self.look(name).rect
     }
 
-    /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and the images of
-    /// the textures it made.
-    pub(crate) fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::ImageData)>) {
+    /// One frame with no input at `pixels_per_point`; the shapes it painted, nested shapes flattened, and its texture
+    /// uploads, whole or in part.
+    pub(crate) fn paint_at(&mut self, pixels_per_point: f32) -> (Vec<egui::Shape>, Vec<(egui::TextureId, egui::epaint::ImageDelta)>) {
         self.fixture.pixels_per_point(pixels_per_point).record_paint();
         self.take_input();
         self.fixture.frame(Vec::new());
         let Some(mut paint) = self.fixture.take_paint() else { return (Vec::new(), Vec::new()) };
-        let images = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.image.clone()))).collect();
-        // The test reads the images; no renderer applies them.
+        let uploads = paint.textures_delta.set.iter().flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta.clone()))).collect();
+        // The test reads the uploads; no renderer applies them.
         paint.textures_delta.clear();
         // Last painted first.
         let shapes = crate::tests_labels::flat_painted_shapes(&paint.shapes).into_iter().rev().collect();
-        (shapes, images)
+        (shapes, uploads)
     }
 
     /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
@@ -714,6 +794,11 @@ impl Panel {
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
     pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
+    }
+
+    /// The node of a named control of `role`, for a shared crate's `testing` function that finds a part by it.
+    pub(crate) fn node_role(&self, name: &str, role: Role) -> egui::accesskit::NodeId {
+        self.look_role(name, role).node.into()
     }
 
     /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
@@ -820,6 +905,24 @@ impl Panel {
     pub(crate) fn controls(&self) -> usize {
         let tree = self.fixture.tree();
         tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
+    }
+
+    /// The role, name, value text and automation key of each interactive node the latest frame shows to assistive
+    /// technology, sorted.
+    pub(crate) fn control_list(&self) -> Vec<String> {
+        let tree = self.fixture.tree();
+        let shown = |key| !tree.is_hidden(key) && craft::ui::testing::access::is_interactive(tree, key);
+        let described = |key| format!("{:?} {:?} {:?} {:?}", tree.role_of(key), tree.name_of(key), tree.value_of(key), tree.key_of(key));
+        let mut list: Vec<String> = tree.keys().into_iter().filter(|key| shown(*key)).map(described).collect();
+        list.sort();
+        list
+    }
+
+    /// The role and name of the node that has the keyboard focus in the latest frame.
+    pub(crate) fn focus_stop(&self) -> String {
+        let tree = self.fixture.tree();
+        let key = tree.focused_key();
+        format!("{:?} {:?}", tree.role_of(key), tree.name_of(key))
     }
 
     /// The toggle state of the control named `name`.

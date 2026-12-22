@@ -1244,8 +1244,8 @@ fn a_native_save_options_draft_cannot_redirect_its_path_to_another_drawing() {
     assert!(app.session.documents()[1].path.is_none());
 }
 
-/// #4931: a native file's Version is a menu of the versions VectorCraft writes, the current one
-/// first and chosen, each named by the releases that read it. An older version without
+/// #4931: a native file's Version is a menu of the versions VectorCraft writes, newest first, each
+/// named by the releases that read it; a standard canvas starts at version 5. An older version without
 /// compression saves plain, whatever Use Compression held.
 #[test]
 fn native_version_is_a_menu_of_the_versions_vectorcraft_writes() {
@@ -1254,7 +1254,7 @@ fn native_version_is_a_menu_of_the_versions_vectorcraft_writes() {
     assert_eq!(listed, writable, "every version VectorCraft writes, newest first");
     let (mut app, written, _) = desktop("art.vectorcraft");
     assert_eq!(save_as(&mut app, "file.saveAs").as_deref(), Some(KIND));
-    assert_eq!(native_version_of(&dialog(&mut app)), vectorcraft_format::VERSION);
+    assert_eq!(native_version_of(&dialog(&mut app)), vectorcraft_format::LIVE_STAR_SINCE);
     // Use Compression takes input only while the version can be compressed: set it first.
     set(&mut app, "compress", json!(true));
     set(&mut app, "version", json!("2"));

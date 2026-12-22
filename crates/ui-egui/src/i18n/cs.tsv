@@ -1114,6 +1114,14 @@
 	Missing Profiles:	Chybějící profily:
 	Embedded Profile Mismatch	Nesoulad vloženého profilu
 	Missing Profile	Chybějící profil
+	The document “{name}” has an embedded color profile that does not match the current {mode} working space.	Dokument „{name}“ obsahuje vložený barevný profil, který neodpovídá aktuálnímu pracovnímu prostoru {mode}.
+	The document “{name}” does not have an embedded {mode} profile.	Dokument „{name}“ nemá vložený profil {mode}.
+	Working: {working}	Pracovní prostor: {working}
+	Use the embedded profile ({profile})	Použít vložený profil ({profile})
+	Convert to the working space ({profile})	Převést do pracovního prostoru ({profile})
+	Discard the embedded profile (don't color manage)	Zahodit vložený profil (bez správy barev)
+	Leave as is (don't color manage)	Ponechat beze změny (bez správy barev)
+	Assign working space	Přiřadit pracovní prostor
 	Paste Profile Mismatch	Nesoulad profilu při vkládání
 	“{name}” is not tagged with a {model} profile.	„{name}“ nemá přiřazen profil {model}.
 	“{name}” is tagged with the {model} profile “{profile}”, which is not the {model} working space “{working}”.	„{name}“ má profil {model} „{profile}“, který není pracovním prostorem {model} „{working}“.

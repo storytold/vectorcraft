@@ -4,8 +4,8 @@ use super::blobs::{
 };
 use super::clock::now;
 use super::frame::{
-    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PtrMap, SliceEntry,
-    Slices, StrokeEntry,
+    ClipEntry, ClipPaintEntry, Frame, FrameStats, GeomEntry, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, PlacedEntry, PlacedKey, PlacedSlice, PtrMap,
+    SliceEntry, Slices, StrokeEntry,
 };
 use super::geometry::{MAX_GUIDE_DASHES, polygon_length, rects_overlap, region_pixels};
 use super::node_checks::{
@@ -22,13 +22,15 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
 mod nodes;
+#[cfg(test)]
+pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]
@@ -109,12 +111,12 @@ impl Renderer {
             brush_library: None,
             placed_reads: vectorcraft_doc::placed_document::reads_revision(),
             layout_fonts: vectorcraft_text::layout_inputs(),
-            raster_ppi: 0,
             painting_plugins: false,
             paint_names: 0,
             strokes: PtrMap::default(),
             moved_strokes: PtrMap::default(),
             char_strokes: FrameCache::new(lru::CHAR_STROKE_BUDGET, 0),
+            effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
             fx_owner: None,
@@ -124,6 +126,7 @@ impl Renderer {
             fx_placement: None,
             stamp: 0,
             alpha: 1.0,
+            band: None,
             contexts: Vec::new(),
             resources: Resources::new(),
             stats: FrameStats::default(),
@@ -141,6 +144,7 @@ impl Renderer {
             fx_arts: FrameCache::new(lru::FX_ART_BUDGET, 256),
             three_d_draft: false,
             measured: PtrMap::default(),
+            measured_fx_geom: PtrMap::default(),
             measured_bytes: 0,
             measured_budget: lru::MEASURED_BUDGET,
             measuring: false,
@@ -156,18 +160,22 @@ impl Renderer {
             nested: 0,
             backdrop: None,
             blends: PtrMap::default(),
+            #[cfg(test)]
+            blends_swept: 0,
             clip_paths: vec![],
             picture: None,
             image_left_out: None,
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
+            work_asked: Default::default(),
             rasterize_band: None,
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
             band_extra_stack_work: 0,
             banded_pixels: 0,
             twice_drawn: 0,
+            knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
@@ -182,6 +190,7 @@ impl Renderer {
             outline_type_ids: Vec::new(),
             outline_type: false,
             proof_art: None,
+            proof_source_art: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
             hairline: 1.0,
@@ -191,6 +200,7 @@ impl Renderer {
             bilevel: HashMap::new(),
             stack_work: 0,
             stack_budget: u64::MAX,
+            stack_spent: 0,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -309,7 +319,9 @@ impl Renderer {
         self.check_plugins(doc);
         // The document's own symbols: proofing rewrites the colors and blend modes of their art.
         self.check_symbols(doc);
-        let unseparated = opts.proof.as_ref().is_some_and(|proof| proof.separations.is_some()).then(|| doc.symbol_boxes().quick());
+        let source = proof::source_colors(doc, opts, &mut self.proof_source_art);
+        let unseparated = source.as_ref().map(|_| doc.symbol_boxes().quick());
+        let bitmap_source = source.as_deref().map(|doc| doc.symbol_boxes().quick());
         let prepared = proof::prepare(doc, opts, &mut self.proof_art);
         let doc: &Document = &prepared;
         let w = width.clamp(1, MAX_CONTEXT_SIDE) as u16;
@@ -348,6 +360,8 @@ impl Renderer {
             editor_probe: None,
             blending_editor_marks: false,
             unseparated: unseparated.as_ref(),
+            bitmap_source: bitmap_source.as_ref(),
+            mask_source: unseparated.as_ref(),
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             exact_pans: !display || exact_pans,
             patch,
@@ -432,8 +446,10 @@ impl Renderer {
             let deferred = self.stats.stacks_deferred;
             self.stats = stats;
             self.stats.stacks_deferred = deferred;
-            let pixels = if matches!(output, FrameOutput::Inks) {
-                ink::amounts(&cmy, &k)
+            if matches!(output, FrameOutput::Inks) {
+                let pixels = ink::amounts(&cmy, &k);
+                drop((cmy, k));
+                P::from_bytes(pixels)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
                     self.black_coverage(budgets, initial_band_work, banded, |r, ink| {
@@ -450,15 +466,14 @@ impl Renderer {
                     for (i, pixel) in cmy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         *pixel = [rich.get(i).copied().unwrap_or(0); 4];
                     }
-                    std::mem::take(&mut cmy)
+                    drop(k);
+                    P::from_bytes(cmy)
                 } else {
-                    let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, threads);
                     self.stats.ink_threads = composed;
                     pixels
                 }
-            };
-            drop((cmy, k));
-            P::from_bytes(pixels)
+            }
         } else if matches!(output, FrameOutput::BlackCoverage) {
             P::blank(usize::from(w) * usize::from(h))
         } else {
@@ -549,6 +564,19 @@ impl Renderer {
         self.stack_budget = budget;
     }
 
+    /// Start the frames drawn from now on with `spent` of their budget ([`Self::set_stack_budget`])
+    /// already used, for a view drawn in several frames that share one budget: pass
+    /// [`Self::stack_work`] after each of them, and 0 before the next view.
+    pub fn set_stack_spent(&mut self, spent: u64) {
+        self.stack_spent = spent;
+    }
+
+    /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
+    /// before it ([`Self::set_stack_spent`]).
+    pub fn stack_work(&self) -> u64 {
+        self.stack_work
+    }
+
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
@@ -559,6 +587,7 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        self.work_asked = Default::default();
         self.rasterize_band = None;
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
@@ -570,8 +599,11 @@ impl Renderer {
             self.band_extra_symbol_nodes = BAND_EXTRA_SYMBOL_START.get();
         }
         self.twice_drawn = 0;
+        self.knockout_passes = 0;
         self.placed_frame = None;
-        self.stack_work = 0;
+        self.stack_work = self.stack_spent;
+        // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
+        self.sweep_blends();
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -586,8 +618,10 @@ impl Renderer {
         // the whole layer does not look at them.
         let geom = &self.geom;
         self.wide_layers.retain(|&(_, mode), versions| {
-            versions
-                .retain(|e| g - e.stamp <= 3 || geom.get(&(Arc::as_ptr(&e.layer) as usize | mode)).is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer)));
+            versions.retain(|e| {
+                let bounds = geom.get(&(Arc::as_ptr(&e.layer) as usize | mode));
+                g - e.stamp <= 3 || bounds.is_some_and(|k| Arc::ptr_eq(&k.node, &e.layer) && k.raster_ppi == e.raster_ppi)
+            });
             !versions.is_empty()
         });
         self.outline_plain.retain(|_, e| g - e.2 <= 3);
@@ -607,8 +641,7 @@ impl Renderer {
         }
         self.stamp += 1;
         self.sweep_node_geometry();
-        let g = self.stamp;
-        self.blends.retain(|_, e| g - e.2 <= 3);
+        self.sweep_blends();
         self.let_go_of_measured();
     }
 
@@ -646,6 +679,7 @@ impl Renderer {
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
         self.char_strokes.sweep(g);
+        self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
@@ -951,6 +985,8 @@ impl Renderer {
             unseparated_art: None,
             editor_marks: None,
             unseparated: None,
+            bitmap_source: None,
+            mask_source: None,
             brush_plate: doc.brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
             blended_editor_marks: None,
             editor_probe: None,
@@ -1000,7 +1036,7 @@ impl Renderer {
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
             let shown = RenderOptions { background, ..opts.clone() };
-            P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
+            ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {
             let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {

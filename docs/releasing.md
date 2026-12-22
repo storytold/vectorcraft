@@ -132,7 +132,9 @@ to the target triple, so host build scripts aren't affected.
   `vectorcraft-cli.exe`, which it runs from its own folder. The MSI writes the handler's
   registration under `Software\Classes` in the installation's scope and removes it on uninstall;
   in the portable folder, `regsvr32 vectorcraft_thumbnail_handler.dll` registers it for the
-  current user.
+  current user. The handler makes no thumbnails while `ExplorerAppIcon` (`REG_DWORD`) in
+  `HKEY_CURRENT_USER\Software\VectorCraft` is 1. The app writes that value for Preferences › File
+  Handling › Show App Icon Instead of Artwork in File Explorer, and uninstalling leaves it.
 - **Portable zip:** it ships `packaging/windows/portable.txt` beside `vectorcraft.exe`. That
   marker (or a `VectorCraft.portable` file) switches on portable mode, as in PhotoCraft: `ui.json`
   and the folders next to it (Swatches, Graphic Styles, Fonts, Data Recovery, logs…) go to

@@ -124,6 +124,30 @@ fn an_opaque_colorized_image_draws_its_white_pixels_as_paper() {
     }
 }
 
+/// An opaque overprinting colorized image that Flatten Transparency made opaque draws its white
+/// pixel clear with Overprint Preview off; one opaque of its own (as a PDF image in one ink) keeps
+/// drawing it as paper.
+#[test]
+fn an_opaque_colorized_image_clear_on_screen_shows_the_band_below_its_white_pixels() {
+    let ink = Color::rgb(1.0, 0.0, 0.0);
+    for clear in [false, true] {
+        let mut d = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::solid(ink)));
+        let Some(id) = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id) else { panic!("the image") };
+        {
+            let mut e = d.node_mut(id).unwrap().extras_mut();
+            (e.colorize_opaque, e.colorize_overprint, e.colorize_clear_on_screen) = (true, true, clear);
+        }
+        let out = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { smooth_images: false, ..Default::default() });
+        assert_eq!(out.pixel(10, 10), [255, 0, 0, 255], "clear {clear}: the black pixel takes the color");
+        let white = if clear { [0, 255, 0, 255] } else { [255, 255, 255, 255] };
+        assert_eq!(out.pixel(30, 10), white, "clear {clear}: the white pixel");
+        // A raster export draws it opaque either way.
+        let png = RenderOptions { smooth_images: false, ..encode::RasterExportOptions::default().render_options(encode::RasterFormat::Png) };
+        let exported = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &png);
+        assert_eq!(exported.pixel(30, 10), [255, 255, 255, 255], "clear {clear}: the exported white pixel hides the band below");
+    }
+}
+
 /// Separations Preview shows an opaque spot-colorized image knocking out a cyan square under its
 /// white pixel as well as under its black one.
 #[test]
@@ -816,6 +840,72 @@ fn separations_preview_keeps_a_multiply_groups_black_guide_visible() {
         assert!(g > r + 20 && b > r + 20, "adjacent artwork still shows Cyan: {r}, {g}, {b}");
         assert_eq!(preview.pixel(19, 4), preview.pixel(19, 8), "artwork covers the guide without leaving an untinted line");
     }
+}
+
+/// A blend object draws the guides among its keys in its own blend mode, as a group does.
+#[test]
+fn separations_preview_keeps_a_multiply_blend_objects_black_guides_visible() {
+    use vectorcraft_color::BlendMode as Blend;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    for blend in [Blend::Multiply, Blend::Overlay, Blend::SoftLight, Blend::HardLight] {
+        let mut doc = Document::new_with_mode(40.0, 20.0, vectorcraft_doc::ColorMode::Cmyk);
+        let layer = doc.layers[0].id;
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+        doc.insert(Some(layer), 0, ink).unwrap();
+        let keys = [Rect::new(5.5, 4.5, 23.5, 15.5), Rect::new(28.5, 4.5, 36.5, 15.5)].map(|rect| {
+            let mut key = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::default());
+            if let NodeKind::Path { guide, .. } = &mut key.kind {
+                *guide = true;
+            }
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let mut object = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+        object.blend = blend;
+        doc.insert(Some(layer), 1, object).unwrap();
+        let cover = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(13.0, 0.0, 23.0, 10.0)), Appearance::basic(cyan, Paint::None, 0.0));
+        doc.insert(Some(layer), 2, cover).unwrap();
+        let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+        let preview = Renderer::new().render(&doc, 40, 20, Affine::IDENTITY, &opts);
+        let [r, g, b, _] = preview.pixel(12, 4);
+        assert!(r.max(g).max(b) < 30, "{blend:?}: the key's guide remains black: {r}, {g}, {b}");
+        let [r, g, b, _] = preview.pixel(12, 8);
+        assert!(g > r + 20 && b > r + 20, "{blend:?}: adjacent artwork still shows Cyan: {r}, {g}, {b}");
+        assert_eq!(preview.pixel(19, 4), preview.pixel(19, 8), "{blend:?}: artwork covers the guide without leaving an untinted line");
+    }
+}
+
+/// A brushed stroke draws the guides in its brush art in the stroke's blend mode.
+#[test]
+fn separations_preview_keeps_a_multiply_brush_strokes_black_guides_visible() {
+    use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+    let mut doc = Document::new_with_mode(80.0, 40.0, vectorcraft_doc::ColorMode::Cmyk);
+    let layer = doc.layers[0].id;
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let ink = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 40.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    doc.insert(Some(layer), 0, ink).unwrap();
+    let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.5, -5.5, 5.5, 5.5)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut art.kind {
+        *guide = true;
+    }
+    vectorcraft_brush::store(
+        &mut doc,
+        &[Brush { name: "Guides".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) }],
+    );
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.brush = Some("Guides".into());
+    stroke.blend = vectorcraft_color::BlendMode::Multiply;
+    let line = Node::path(doc.alloc_id(), shapes::line((15.0, 20.0).into(), (65.0, 20.0).into()), appearance);
+    doc.insert(Some(layer), 1, line).unwrap();
+    let opts = RenderOptions { artboards: true, color_single_plate: true, guide: ([0; 3], false), ..separations(&["Cyan"]) };
+    let preview = Renderer::new().render(&doc, 80, 40, Affine::IDENTITY, &opts);
+    // The first copy is centered half its width along the line, at (20.5, 20).
+    let [r, g, b, _] = preview.pixel(20, 14);
+    assert!(r.max(g).max(b) < 30, "the brush art's guide remains black: {r}, {g}, {b}");
+    let [r, g, b, _] = preview.pixel(20, 17);
+    assert!(g > r + 20 && b > r + 20, "the artwork inside the guide still shows Cyan: {r}, {g}, {b}");
 }
 
 #[test]
@@ -2140,6 +2230,83 @@ fn an_opaque_black_and_white_colorized_image_is_smoothed() {
     let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
     assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed as other images are");
     assert_ne!(draw(&RenderOptions::default()), draw(&nearest), "not drawn hard");
+}
+
+/// Flatten Transparency with Preserve Overprints makes a stencil opaque for printing, keeping its
+/// normal canvas behavior. A binary stencil should also retain the same magnified ink coverage
+/// in Overprint Preview and on each separate plate.
+#[test]
+fn a_flattened_overprinting_stencil_keeps_hard_pixels_in_print_previews() {
+    let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut original = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::Solid { color: ink, swatch: Some("Ink".into()), tint: 1.0 }));
+    original.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    original.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    let children = original.layers[0].children().unwrap();
+    let (band, id) = (children[0].id, children[1].id);
+    original.node_mut(band).unwrap().appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    original.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+    let mut flattened = original.clone();
+    {
+        let mut e = flattened.node_mut(id).unwrap().extras_mut();
+        (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
+    }
+    let draw = |doc: &Document, opts: &RenderOptions| Renderer::new().render(doc, 40, 20, Affine::IDENTITY, opts).pixels;
+    for (label, opts) in [
+        ("screen", RenderOptions::default()),
+        ("overprint", RenderOptions { overprint_preview: true, ..Default::default() }),
+        ("spot", RenderOptions { smooth_images: true, ..separations(&["Ink"]) }),
+        ("cyan", RenderOptions { smooth_images: true, ..separations(&["Cyan"]) }),
+    ] {
+        for image_mips in [false, true] {
+            let opts = RenderOptions { image_mips, ..opts.clone() };
+            let expected = draw(&original, &opts);
+            assert!(draw(&flattened, &opts) == expected, "{label}, mips {image_mips}: ink coverage must match");
+            let kept = RenderOptions { kept_images_only: true, ..opts };
+            assert!(draw(&flattened, &kept) == expected, "{label}, mips {image_mips}: kept pixels retain hard coverage");
+        }
+    }
+    let soft = RenderOptions { overprint_preview: true, hard_image_masks: false, ..Default::default() };
+    let ordinary = RenderOptions { overprint_preview: true, ..Default::default() };
+    let reduced = |opts: &RenderOptions| Renderer::new().render(&flattened, 40, 20, Affine::scale_non_uniform(1.0, 0.03), opts).pixels;
+    assert_eq!(reduced(&ordinary), reduced(&soft), "reduced coverage still uses smoothing");
+    let mut exported = flattened.clone();
+    exported.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = false;
+    let export = RenderOptions { skip_templates: true, ..ordinary };
+    assert_eq!(draw(&flattened, &export), draw(&exported, &export), "ordinary raster exports keep their sampling");
+}
+
+/// Neither fractional source darkness nor partially opaque paper sources should take binary
+/// filtering, even if the black-and-white classification for the clear mask was already cached.
+#[test]
+fn a_flattened_stencil_with_partial_coverage_still_smooths() {
+    let ink = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let gray_alpha = |alpha| {
+        let mut bytes = vec![];
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |doc: &Document, opts: &RenderOptions| Renderer::new().render(doc, 40, 20, Affine::IDENTITY, opts).pixels;
+    for (label, bytes) in [("gray", gray_png_of(2, 1, vec![64, 255])), ("partial paper alpha", gray_alpha(96)), ("clear paper alpha", gray_alpha(0))]
+    {
+        let mut d = doc(ImageBlob::new("image/png", bytes), ink.clone());
+        let id = d.layers[0].children().unwrap()[1].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+        // Warm the clear mask's classification first. A partially transparent white pixel is
+        // binary as a clear mask, but only partly covers paper when the image is opaque.
+        let _ = draw(&d, &opts);
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let ordinary = draw(&d, &opts);
+        assert!(ordinary != draw(&d, &nearest), "{label}: ordinary opaque image is smoothed");
+        d.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = true;
+        assert!(draw(&d, &opts) == ordinary, "{label}: the marker does not make partial coverage binary");
+        let kept = RenderOptions { kept_images_only: true, ..opts.clone() };
+        assert!(draw(&d, &kept) == ordinary, "{label}: the kept classification is also correct");
+    }
 }
 
 /// A black-and-white colorized image stacked on one pixel grid with a grey one (the plates of a

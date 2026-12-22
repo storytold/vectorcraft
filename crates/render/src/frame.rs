@@ -32,13 +32,26 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, whether its editor marks paint neutrally and whether a
-/// transparent Bitmap effect around it paints its ink passes ([`Renderer::raster_key`]).
-pub(crate) type RasterKey = (usize, usize, Ink, bool, bool);
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
 /// stroke's place in it, width bits, tolerance level).
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
+
+/// A plain stroke on an immutable live-effect path. The exact width and tolerance, cap, join,
+/// miter and curve fitting mode distinguish the outlines this path can draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EffectStrokeKey {
+    pub(crate) geometry: usize,
+    pub(crate) width: u64,
+    pub(crate) tolerance: u64,
+    pub(crate) cap: vectorcraft_doc::LineCap,
+    pub(crate) join: vectorcraft_doc::LineJoin,
+    pub(crate) miter: u64,
+    pub(crate) fine: bool,
+    pub(crate) trim: u64,
+}
 
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
 /// object has changed: (the object's id, the stroke's place in its appearance items, width bits,
@@ -90,6 +103,8 @@ pub(crate) struct GeomEntry {
     pub(crate) node: Arc<Node>,
     pub(crate) bounds: Option<Rect>,
     pub(crate) path: Option<Arc<BezPath>>,
+    /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
+    pub(crate) raster_ppi: u64,
     pub(crate) stamp: u64,
 }
 
@@ -121,10 +136,25 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// How the art was placed through 9-slice guides ([`Renderer::sliced_art`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
-    /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    /// function that made it.
+    pub(crate) slice: Option<PlacedSlice>,
+}
+
+/// What symbol art kept by [`Renderer::sliced_art`] was placed with.
+#[derive(Clone)]
+pub(crate) struct PlacedSlice {
+    /// The 9-slice map: the art is placed again through any other.
+    pub(crate) map: vectorcraft_doc::NineSliceMap,
+    /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
+    pub(crate) most: u64,
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
+    pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew
@@ -320,8 +350,12 @@ pub(crate) struct Frame<'a> {
     pub(crate) patch: Option<&'a std::cell::Cell<bool>>,
     pub(crate) doc: &'a Document,
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
-    /// Original resources and their shared symbol index while drawing separated art.
+    /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
+    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
+    /// Original resources for opacity masks, also while drawing a Bitmap source.
+    pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,
     /// `doc`'s symbol art boxes, which culling measures symbol instances by ([`SymbolBoxes::quick`]).
     pub(crate) symbols: &'a SymbolBoxes<'a>,
     pub(crate) view: Affine,

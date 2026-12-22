@@ -22,6 +22,7 @@ fn extras_are_written_flat_in_order() {
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
         e.colorize_opaque = true;
+        e.colorize_clear_on_screen = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -73,6 +74,7 @@ fn extras_are_written_flat_in_order() {
         "perspective",
         "live_paint_gaps",
         "colorize_opaque",
+        "colorize_clear_on_screen",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -83,6 +85,7 @@ fn extras_are_written_flat_in_order() {
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
     assert_eq!(v["colorize_opaque"], true);
+    assert_eq!(v["colorize_clear_on_screen"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);
@@ -285,8 +288,124 @@ fn a_polygon_reports_and_takes_its_radius_angle_and_equal_sides() {
     let LiveShape::Polygon { xf, .. } = &p else { panic!("polygon") };
     assert_eq!(*xf * Point::ZERO, Point::new(100.0, 50.0));
     // Other shapes have none of it.
-    let e = LiveShape::Ellipse { w: 1.0, h: 1.0, pie: (0.0, 360.0), xf: Affine::IDENTITY };
+    let e = LiveShape::Ellipse { w: 1.0, h: 1.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 };
     assert_eq!((e.polygon_radius(), e.polygon_angle()), (None, None));
+}
+
+/// An ellipse's arc anchors: those of `pie` on a 200 × 100 ellipse with `anchors` anchors, without
+/// the slice's center, each with its angle in degrees counterclockwise from the right.
+fn arc_anchor_angles(pie: (f64, f64), anchors: u32) -> Vec<f64> {
+    let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie, xf: Affine::translate((-100.0, -50.0)), anchors }.to_path();
+    let sp = &path.subpaths[0];
+    assert!(sp.closed && path.subpaths.len() == 1);
+    assert_eq!(sp.anchors[0].p, Point::ZERO, "a slice starts at the center");
+    sp.anchors
+        .iter()
+        .skip(1)
+        .map(|a| {
+            let (x, y) = (a.p.x / 100.0, -a.p.y / 50.0);
+            assert!((x.hypot(y) - 1.0).abs() < 1e-9, "{:?} is off the ellipse", a.p);
+            y.atan2(x).to_degrees().rem_euclid(360.0)
+        })
+        .collect()
+}
+
+/// A pie of a live ellipse with another count than 4 has that many anchors on its arc, evenly
+/// spaced from its start angle to its end, the ones between smooth. 4 keeps an anchor at each end
+/// and one more per quarter turn passed.
+#[test]
+fn a_pie_spreads_an_ellipses_anchors_along_its_arc() {
+    let apart = |a: f64, b: f64| ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs();
+    let close = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| apart(*a, *b) < 1e-9);
+    for (pie, anchors, want) in [
+        ((0.0, 90.0), 6, vec![0.0, 18.0, 36.0, 54.0, 72.0, 90.0]),
+        ((300.0, 60.0), 5, vec![300.0, 330.0, 0.0, 30.0, 60.0]),
+        ((0.0, 90.0), 2, vec![0.0, 90.0]),
+        ((0.0, 90.0), 4, vec![0.0, 90.0]),
+        ((10.0, 190.0), 4, vec![10.0, 100.0, 190.0]),
+        // Too wide for the curves of 2 or 3 anchors: one more.
+        ((0.0, 270.0), 2, vec![0.0, 135.0, 270.0]),
+        ((0.0, 300.0), 3, vec![0.0, 100.0, 200.0, 300.0]),
+    ] {
+        let got = arc_anchor_angles(pie, anchors);
+        assert!(close(&got, &want), "{pie:?} with {anchors}: {got:?}");
+    }
+    let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 90.0), xf: Affine::IDENTITY, anchors: 6 }.to_path();
+    let kinds: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.kind).collect();
+    use craft_geom::AnchorKind::{Corner, Smooth};
+    assert_eq!(kinds, [Corner, Corner, Smooth, Smooth, Smooth, Smooth, Corner]);
+    // The curves between the anchors stay on the ellipse.
+    for seg in path.to_bezpath().segments().skip(1).take(5) {
+        let p = craft_geom::kurbo::ParamCurve::eval(&seg, 0.5);
+        let on = ((p.x - 100.0) / 100.0).hypot((p.y - 50.0) / 50.0);
+        assert!((on - 1.0).abs() < 1e-5, "{p:?}: {on}");
+    }
+}
+
+#[test]
+fn a_pie_with_two_anchors_stays_within_the_ellipse_bounds() {
+    use craft_geom::Shape as _;
+
+    for (height, angles) in [(100.0, (45.0, 404.0)), (1e-10, (0.0, 120.0))] {
+        let ellipse = Rect::new(0.0, 0.0, 200.0, height);
+        let pie = LiveShape::Ellipse { w: 200.0, h: height, pie: angles, xf: Affine::IDENTITY, anchors: 2 }.to_path();
+        let bounds = pie.to_bezpath().bounding_box();
+        assert!(ellipse.inflate(1e-9, height * 1e-10).contains_rect(bounds), "{bounds:?} protrudes past {ellipse:?}");
+    }
+}
+
+/// A whole ellipse, whether its angles run all the way around, meet or aren't finite, has its full
+/// count of smooth anchors and no center; as an open arc it closes on itself with both ends.
+#[test]
+fn a_whole_ellipse_keeps_its_anchor_count() {
+    use craft_geom::shapes::EllipseMode;
+    let r = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let whole = shapes::ellipse_with_anchors(r, 7);
+    for pie in [(0.0, 360.0), (45.0, 45.0), (f64::NAN, 90.0)] {
+        let path = LiveShape::Ellipse { w: 200.0, h: 100.0, pie, xf: Affine::IDENTITY, anchors: 7 }.to_path();
+        assert_eq!(path, whole, "{pie:?}");
+    }
+    assert_eq!(ellipse_arc_with_anchors(r, 0.0, 90.0, EllipseMode::Whole, 7), whole);
+    let open = ellipse_arc_with_anchors(r, 0.0, 360.0, EllipseMode::Arc, 7);
+    let sp = &open.subpaths[0];
+    assert!(!sp.closed && sp.anchors.len() == 8, "{sp:?}");
+    assert!(sp.anchors[0].p.distance(sp.anchors[7].p) < 1e-9, "{sp:?}");
+    // A chord is closed and has no center anchor.
+    let chord = ellipse_arc_with_anchors(r, 0.0, 90.0, EllipseMode::Chord, 7);
+    assert!(chord.subpaths[0].closed && chord.subpaths[0].anchors.len() == 7);
+}
+
+/// An arc uses the angles within one turn, even when their difference would overflow.
+#[test]
+fn an_ellipse_arc_wraps_large_angles() {
+    use craft_geom::shapes::EllipseMode;
+    let r = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let arc = |start, end| ellipse_arc_with_anchors(r, start, end, EllipseMode::Arc, 6);
+    let extreme = arc(-1e308, 1e308);
+    assert_eq!(extreme.anchor_count(), 6);
+    for a in &extreme.subpaths[0].anchors {
+        for p in [a.p, a.h_in, a.h_out] {
+            assert!(p.x.is_finite() && p.y.is_finite(), "{p:?}");
+        }
+    }
+    assert_eq!(arc(3_600_090.0, 3_600_180.0), arc(90.0, 180.0));
+}
+
+/// An ellipse's anchor count is saved unless it is 4, so a file with 4 is what it was before the
+/// count was kept. A file without one reads as 4, and one out of range is brought into 2 to 1000.
+#[test]
+fn an_ellipses_anchor_count_is_saved_and_read() {
+    let ellipse = |anchors| LiveShape::Ellipse { w: 20.0, h: 10.0, pie: (0.0, 90.0), xf: Affine::IDENTITY, anchors };
+    let six = serde_json::to_value(ellipse(6)).unwrap();
+    assert_eq!(serde_json::from_value::<LiveShape>(six.clone()).unwrap(), ellipse(6));
+    let four = serde_json::to_value(ellipse(4)).unwrap();
+    assert!(four.get("anchors").is_none(), "{four}");
+    assert_eq!(serde_json::from_value::<LiveShape>(four).unwrap(), ellipse(4));
+    for (count, want) in [(0u32, 2), (1, 2), (1001, 1000), (u32::MAX, 1000)] {
+        let mut v = six.clone();
+        v["anchors"] = serde_json::json!(count);
+        assert_eq!(serde_json::from_value::<LiveShape>(v).unwrap(), ellipse(want), "{count}");
+    }
 }
 
 /// A very large angle turns a rectangle to that angle modulo 360, whatever angle it had before.
@@ -346,8 +465,15 @@ fn assert_round_corners(n: &Node, back: Affine, r: f64) {
     }
 }
 
-const KEEP_CORNERS: Scaling =
-    Scaling { strokes: false, effects: None, keep_type_strokes: false, keep_corners: true, patterns: false, keep_fit_when_flat: false };
+const KEEP_CORNERS: Scaling = Scaling {
+    strokes: false,
+    effects: None,
+    keep_type_strokes: false,
+    symbol_art_strokes: false,
+    keep_corners: true,
+    patterns: false,
+    keep_fit_when_flat: false,
+};
 
 #[test]
 fn uneven_scales_keep_live_corners_circular() {
@@ -418,16 +544,24 @@ fn rotated_and_reflected_live_rectangles_scale_along_their_own_sides() {
 }
 
 #[test]
-fn shears_and_moves_keep_the_old_transform() {
-    // Scaling a rotated rectangle along the page axes shears it: `xf` takes it all, as before.
+fn shears_cut_corners_in_the_document_and_moves_keep_the_transform() {
+    // Scaling a rotated rectangle along the page axes shears it: its corners are cut on its
+    // outline in the document, with its radii scaled by the mean scale (#12608).
     let rot = Affine::rotate(30f64.to_radians());
     let mut n = live_rect(100.0, 50.0, 10.0, rot);
-    let before = n.clone();
     let a = Affine::scale_non_uniform(2.0, 1.0);
     n.transform(a, Scaling::default());
+    let NodeKind::Path { path, live: Some(live), .. } = &n.kind else { panic!("not live") };
     assert_eq!(live_of(&n), (100.0, 50.0, [10.0; 4], a * rot));
-    let (NodeKind::Path { path, .. }, NodeKind::Path { path: old, .. }) = (&n.kind, &before.kind) else { panic!() };
-    assert_eq!(*path, old.transformed(a));
+    assert_eq!(*path, live.to_path());
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0 * 2f64.sqrt()), 4);
+    let mut kept = live_rect(100.0, 50.0, 10.0, rot);
+    kept.transform(a, KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
+    kept.transform(Affine::scale_non_uniform(1.5, 1.0), KEEP_CORNERS);
+    let NodeKind::Path { path, .. } = &kept.kind else { panic!("not a path") };
+    assert_eq!(crate::corners::tests::circular_arcs(path, 10.0), 4);
     // A file saved with an uneven scale in `xf` keeps its exact geometry when moved...
     let legacy = Affine::translate((5.0, 5.0)) * Affine::scale_non_uniform(2.0, 1.0);
     let mut n = live_rect(100.0, 100.0, 20.0, legacy);
@@ -603,6 +737,59 @@ fn type_path_gradients_follow_rotation() {
                 assert!(moved.end.distance(a * old.end) < 1e-9, "{on_path} {placed}: {moved:?}");
             }
             assert_eq!(after.appearance.gradients().count(), geoms.len());
+        }
+    }
+}
+
+/// Gradients kept for a print plate follow a rotation and a move when the fills and strokes
+/// themselves have no gradient, on an object and on a type path, placed or fitted to the bounds.
+#[test]
+fn plate_source_gradients_alone_follow_transforms() {
+    use crate::appearance::AppearanceItem;
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let grad = || Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let keep_sources = |ap: &mut Appearance| {
+        for item in &mut ap.items {
+            match item {
+                AppearanceItem::Fill(f) => f.plate_source = Some(Box::new(std::mem::replace(&mut f.paint, Paint::None))),
+                AppearanceItem::Stroke(s) => s.plate_source = Some(Box::new(std::mem::replace(&mut s.paint, Paint::solid(Color::BLACK)))),
+            }
+        }
+    };
+    for a in [Affine::rotate(std::f64::consts::FRAC_PI_2), Affine::translate((40.0, 30.0))] {
+        for placed in [false, true] {
+            for type_path in [false, true] {
+                let mut n = if type_path {
+                    gradient_type_path_node(false, placed)
+                } else {
+                    let mut ap = Appearance::basic(grad(), grad(), 8.0);
+                    if placed {
+                        ap.pin_gradients(Rect::new(-80.0, -60.0, -10.0, -20.0));
+                    }
+                    Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), ap)
+                };
+                // The object its fills and strokes paint: the type path, or the path itself.
+                let painted = |n: &Node| if type_path { n.type_path_shape().unwrap() } else { n.clone() };
+                match &mut n.kind {
+                    NodeKind::Text(t) => keep_sources(t.type_path_paint.as_deref_mut().unwrap()),
+                    _ => keep_sources(&mut n.appearance),
+                }
+                let drawn = |n: &Node| {
+                    let shape = painted(n);
+                    let bounds = shape.geometric_bounds().unwrap();
+                    let stroke_bounds = shape.appearance.stroke().unwrap().paint_bounds(bounds);
+                    assert_eq!(shape.appearance.gradients().count(), 0, "only the plate sources are gradients");
+                    shape.appearance.drawing_gradients().zip([bounds, stroke_bounds]).map(|(g, b)| g.resolve(b)).collect::<Vec<_>>()
+                };
+                let before = drawn(&n);
+                n.transform(a, false);
+                let after = drawn(&n);
+                assert_eq!((before.len(), after.len()), (2, 2));
+                for (old, new) in before.iter().zip(&after) {
+                    assert!(new.start.distance(a * old.start) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                    assert!(new.end.distance(a * old.end) < 1e-9, "{a:?} {placed} {type_path}: {new:?}");
+                }
+            }
         }
     }
 }
@@ -1332,16 +1519,32 @@ fn clipping_marks_read_only_for_their_container_kind() {
     let plain = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
     let mut clip = plain.clone();
     clip.set_clips(true);
-    for (node, overlap, wrapper) in [(path, false, false), (plain, true, false), (clip, false, true)] {
+    let frame = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let paint = Node::group(NodeId(3), vec![Arc::new(clip.clone()), Arc::new(frame)]);
+    for (node, overlap, wrapper, paint_bounds) in
+        [(path, false, false, false), (plain, true, false, false), (clip, false, true, false), (paint, true, false, true)]
+    {
         let mut value = serde_json::to_value(&node).unwrap();
         let old: Node = serde_json::from_value(value.clone()).unwrap();
-        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper, "old files have no marks");
+        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper && old.extras().clip_paint_bounds.is_none(), "old files have no marks");
         value["clip_intersect"] = true.into();
         value["clip_wrapper"] = true.into();
+        value["clip_paint_bounds"] = serde_json::json!({"clip": NodeId(2), "paint": [NodeId(4)]});
         let back: Node = serde_json::from_value(value.clone()).unwrap();
         assert_eq!((back.extras().clip_intersect, back.extras().clip_wrapper), (overlap, wrapper));
+        assert_eq!(back.clip_paint_bounds().is_some(), paint_bounds);
         let roundtrip: Node = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
         assert_eq!(roundtrip, back);
+        if paint_bounds {
+            let copy = crate::Document::new(10.0, 10.0).reid(&back);
+            let bounds = copy.clip_paint_bounds().unwrap();
+            let children = copy.children().unwrap();
+            assert_eq!(bounds.clip, children[0].id);
+            assert_eq!(bounds.paint, vec![children[1].id]);
+            let read = || serde_json::from_value::<Node>(value.clone());
+            assert!(with_node_budget(5, read).is_ok(), "four objects and one paint reference");
+            assert!(with_node_budget(4, read).is_err(), "the paint reference counts against the budget");
+        }
         value["clip_intersect"] = "invalid".into();
         assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
     }

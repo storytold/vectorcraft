@@ -430,6 +430,76 @@ fn raised_black_rgb() -> IccProfile {
 }
 
 #[test]
+fn a_forward_only_rgb_profile_is_a_source_of_tagged_colors() {
+    let source = raised_black_rgb();
+    assert!(!source.usable());
+    let dest = Cms::new(&ColorSettings { rgb: PROPHOTO_RGB.into(), ..ColorSettings::default() }).unwrap();
+    assert!(dest.tagged_to_rgb(&source, &[0.6, 0.3, 0.2]).is_some());
+}
+
+#[test]
+fn untagged_srgb_converts_with_the_destination_intent_as_tagged_srgb_does() {
+    // Tables that differ by intent, read as Lab to RGB.
+    let mut profile = parse(&raised_black_rgb().bytes().unwrap());
+    profile.profile_class = moxcms::ProfileClass::DisplayDevice;
+    profile.lut_b_to_a_perceptual = profile.lut_a_to_b_perceptual.clone();
+    profile.lut_b_to_a_colorimetric = profile.lut_a_to_b_colorimetric.clone();
+    profile.lut_b_to_a_saturation = profile.lut_a_to_b_saturation.clone();
+    let rgb = RgbSpace::Icc(Arc::new(IccProfile::from_profile(None, profile).unwrap()));
+    let dest = Cms { rgb, ..Cms::new(&ColorSettings { intent: Intent::Perceptual, ..ColorSettings::default() }).unwrap() };
+    let srgb = builtin_rgb_cache(SRGB).unwrap();
+    let numbers = [0.3, 0.2, 0.25];
+    let assumed = dest.assumed_srgb_to_rgb(numbers);
+    assert_eq!(assumed, dest.tagged_to_rgb(&srgb, &numbers));
+    assert_ne!(assumed.unwrap(), dest.srgb_to_rgb(numbers), "the fixture distinguishes the intents");
+}
+
+#[test]
+fn tagged_inks_outside_srgb_keep_their_color_in_a_builtin_press() {
+    let bytes = icc_bytes(FOGRA51_CMYK).unwrap();
+    let source = Arc::new(IccProfile::from_bytes(None, &bytes).unwrap());
+    let dest = Cms::default();
+    let (intent, bpc) = (dest.settings().intent, dest.settings().bpc);
+    let cyan = [1.0, 0.0, 0.0, 0.0];
+    let appearance = source.to_d50_lab(&cyan, intent, bpc).unwrap().0;
+    let error = |inks: Color| delta_e2000(dest.lab(&inks), appearance);
+    let direct = error(dest.tagged_cmyk(&source, cyan).unwrap());
+    let through_srgb = error(dest.with_cmyk_icc(&bytes).unwrap().convert_into(&dest, &Color::cmyk(1.0, 0.0, 0.0, 0.0), intent));
+    assert!(direct < through_srgb, "directly {direct}, through sRGB {through_srgb}");
+}
+
+#[test]
+fn forward_only_inks_reach_device_cmyk_with_the_chosen_intent() {
+    let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    profile.lut_b_to_a_perceptual = None;
+    profile.lut_b_to_a_colorimetric = None;
+    profile.lut_b_to_a_saturation = None;
+    let source = Arc::new(IccProfile::from_profile(None, profile).unwrap());
+    let srgb = builtin_rgb_cache(SRGB).unwrap();
+    let inks = [0.3, 0.2, 0.1, 0.2];
+    for intent in [Intent::AbsoluteColorimetric, Intent::Perceptual, Intent::Saturation] {
+        let dest = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), intent, bpc: true, ..ColorSettings::default() }).unwrap();
+        let [c, m, y, k] = naive_rgb_to_cmyk(source.to_rgb_of(&srgb, &inks, intent, false).unwrap());
+        assert_eq!(dest.tagged_cmyk(&source, inks), Some(Color::cmyk(c, m, y, k)), "{intent:?}");
+    }
+}
+
+#[test]
+fn inks_whose_profile_lacks_the_intent_do_not_convert() {
+    let mut profile = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
+    profile.lut_a_to_b_saturation = None;
+    let source = Arc::new(IccProfile::from_profile(None, profile).unwrap());
+    let loaded = icc_bytes(GENERIC_CMYK).unwrap();
+    for (intent, converts) in [(Intent::RelativeColorimetric, true), (Intent::Saturation, false)] {
+        let press = Cms::new(&ColorSettings { intent, ..ColorSettings::default() }).unwrap();
+        let device = Cms::new(&ColorSettings { cmyk: DEVICE_CMYK.into(), intent, ..ColorSettings::default() }).unwrap();
+        for dest in [press.with_cmyk_icc(&loaded).unwrap(), press, device] {
+            assert_eq!(dest.tagged_cmyk(&source, [0.3, 0.2, 0.1, 0.2]).is_some(), converts, "{intent:?} into {}", dest.settings().cmyk);
+        }
+    }
+}
+
+#[test]
 fn a_forward_only_rgb_profiles_device_black_maps_to_the_press_black_with_bpc() {
     let source = raised_black_rgb();
     let dest = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
@@ -613,4 +683,17 @@ fn a_cmyk_profile_from_bytes_converts_as_a_loaded_one_without_registering() {
     let rgb = icc::builtin_rgb_bytes(PROPHOTO_RGB).unwrap();
     assert!(matches!(working.with_cmyk_icc(&rgb), Err(CmsError::Unsupported(_))));
     assert!(matches!(working.with_cmyk_icc(b"not a profile"), Err(CmsError::BadProfile(_))));
+}
+
+/// Black-point compensation applies to sRGB → CMYK through a loaded output profile, not only to
+/// CMYK → RGB: the same blue separates with less ink when compensation is on.
+#[test]
+fn black_point_compensation_applies_to_rgb_separation_through_a_loaded_cmyk_profile() {
+    let bytes = craft_cms::Builtin::CoatedFogra39.profile().to_bytes();
+    let load = |bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
+    let (on, off) = (load(true), load(false));
+    let separate = |c: &Cms| c.srgb_to_cmyk([0.0, 0.0, 1.0], Intent::RelativeColorimetric);
+    let (with, without) = (separate(&on), separate(&off));
+    assert_ne!(with, without, "BPC changes how sRGB blue separates");
+    assert!(with.iter().sum::<f32>() < without.iter().sum::<f32>(), "BPC separates sRGB blue with less total ink: {with:?} vs {without:?}");
 }

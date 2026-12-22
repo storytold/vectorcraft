@@ -78,6 +78,23 @@ pub fn build(doc: &Document, region: Rect, scale: f64, kind: MapKind, file: usiz
     (!areas.is_empty()).then_some(Map { kind, file, width, height, areas })
 }
 
+/// Whether `doc` has a visible object with a URL and an Image Map shape, of which [`build`] makes an
+/// area in an export of one of `regions`; without `regions`, anywhere in the document.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn has_areas(doc: &Document, regions: Option<&[Rect]>) -> bool {
+    doc.layers.iter().any(|l| any_area(l, regions))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn any_area(n: &Node, regions: Option<&[Rect]>) -> bool {
+    if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return false;
+    }
+    let shape = n.extras().attrs.as_deref().filter(|a| !a.url.is_empty()).map(|a| a.image_map).unwrap_or_default();
+    let shown = || regions.is_none_or(|regions| n.visual_bounds().is_some_and(|b| regions.iter().any(|region| b.overlaps(*region))));
+    (n.url().is_some() && shape != ImageMap::None && shown()) || n.children().into_iter().flatten().any(|c| any_area(c, regions))
+}
+
 fn collect(n: &Node, region: Rect, scale: f64, out: &mut Vec<Area>) {
     if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
         return;

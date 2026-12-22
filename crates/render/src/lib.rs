@@ -16,15 +16,20 @@ pub mod encode;
 mod freeform;
 mod fx;
 mod group;
+mod guard;
 mod images;
-pub use images::{image_cached, keep_decoded_image, physical_memory};
+pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
 pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
-pub use fx::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use fx::{
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
+    without_rasterize_band_fallbacks,
+};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -46,9 +51,9 @@ use ink::Ink;
 use lru::FrameCache;
 
 pub use brush_fx::instance_art;
-pub use changed::{Changed, changed, placed_area, view_pixels};
+pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
-pub use fx::{casts_alone, pinned_appearance_for_geometry_edit, plugin_effect_objects, plugin_overlays};
+pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
 pub use live::expand_live;
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
@@ -109,10 +114,12 @@ struct FlatLayerBounds {
 
 /// The cull bounds of the members of a wide layer, in drawing order, as `layer` holds them. A
 /// member's entry is `None` until it has been measured; hidden members, sublayers, guides and
-/// templates stay `None`. `stamp` is the frame the boxes were last used in.
+/// templates stay `None`. `raster_ppi` holds the bits of the raster effects resolution
+/// ([`Document::raster_ppi`]) they were measured at, and `stamp` the frame they were last used in.
 struct WideLayerBoxes {
     layer: Arc<Node>,
     boxes: Arc<[Option<Option<Rect>>]>,
+    raster_ppi: u64,
     stamp: u64,
 }
 
@@ -190,9 +197,6 @@ pub struct Renderer {
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
     layout_fonts: u64,
-    /// The bits of the document raster effects resolution ([`Document::raster_ppi`]) that `geom`'s
-    /// bounds were measured at (see [`Self::check_symbols`]); 0 before the first check.
-    raster_ppi: u64,
     /// Is a live-effect plug-in that paints its pieces installed (found when `plugin_revision`
     /// changes)?
     painting_plugins: bool,
@@ -211,6 +215,8 @@ pub struct Renderer {
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
     char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
+    /// Expanded strokes of kept live-effect geometry, with a weak reference to the exact path.
+    effect_strokes: FrameCache<frame::EffectStrokeKey, (std::sync::Weak<BezPath>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
@@ -238,6 +244,10 @@ pub struct Renderer {
     stamp: u64,
     /// Opacity folded into paint alpha for the leaf being drawn (avoids a compositing layer).
     alpha: f32,
+    /// While a stroke of a shape cut to the guard band is drawn: the band without the stroke reach
+    /// and the flattening tolerance (document units) that its outlines, heads, clips and gradient
+    /// slices are cut with ([`guard`]).
+    band: Option<(Rect, f64)>,
     /// The contexts kept for the next frames, with the threads they draw on, the last used last: a
     /// frame of the size of one reuses it instead of making a context and its threads. Two are
     /// kept, so a view's frames and the parts of them drawn again ([`changed`]) each keep theirs.
@@ -266,7 +276,7 @@ pub struct Renderer {
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
-    type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
+    type_edges: FrameCache<(usize, Ink, bool, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
@@ -285,7 +295,10 @@ pub struct Renderer {
     /// outside the object when it was made (`None`: nothing): drawing one keeps it in `fx_arts`
     /// while that is unchanged; the frame's end lets go of the rest.
     measured: PtrMap<usize, MeasuredArt>,
-    /// The bytes of the art in `measured` ([`lru::node_bytes`]), within `measured_budget`
+    /// Exact per-fill geometry made to measure a path, kept only until drawing it or the end of
+    /// the measurement pass. The size is charged to the same temporary art budget.
+    measured_fx_geom: PtrMap<usize, (fx::FxGeom, usize)>,
+    /// The bytes of the art in `measured` and `measured_fx_geom`, within `measured_budget`
     /// ([`lru::MEASURED_BUDGET`]).
     measured_bytes: usize,
     measured_budget: usize,
@@ -327,8 +340,12 @@ pub struct Renderer {
     /// Copy of the backdrop of the non-isolated group being drawn offscreen, in its context's
     /// pixels: the elements of a non-isolated knockout group composite against it.
     backdrop: Option<Arc<Pixmap>>,
-    /// [`Node::blends_through`] per container, keyed like `geom`.
+    /// [`Node::blends_through`] per container, keyed by its address, with the stamp of the frame
+    /// that last asked ([`Self::sweep_blends`]).
     blends: PtrMap<usize, (Arc<Node>, bool, u64)>,
+    /// How many entries of `blends` its sweeps have looked at.
+    #[cfg(test)]
+    blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
     /// again from a picture of it pushes them again (see [`Self::group`]).
     clip_paths: Vec<(BezPath, FillRule, Affine)>,
@@ -344,6 +361,9 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the draws of the raster being made asked of the symbol and band allowances
+    /// ([`fx::WorkAsked`]).
+    work_asked: fx::WorkAsked,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
     /// The current band draws into a nested Rasterize image on its fixed grid.
@@ -356,6 +376,9 @@ pub struct Renderer {
     banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
+    /// Knockout elements drawn once per pass that hold what is being drawn (see
+    /// [`Self::draw_knockout`]).
+    knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
@@ -401,6 +424,8 @@ pub struct Renderer {
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
+    /// The same art prepared for overprints only, without mapping the source paints to plates.
+    proof_source_art: Option<proof::Prepared>,
     /// Plate lookups for the current canvas, retained through other documents' redraws.
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
@@ -428,6 +453,8 @@ pub struct Renderer {
     /// image by image ([`FrameStats::stacks_deferred`]) and made in the frames after.
     stack_work: u64,
     stack_budget: u64,
+    /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
+    stack_spent: u64,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,

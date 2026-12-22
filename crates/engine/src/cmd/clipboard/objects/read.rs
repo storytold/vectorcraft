@@ -9,6 +9,7 @@ use craft_objects::model::{
     SubPath,
 };
 use craft_objects::{Decoded, Payload, Report};
+use vectorcraft_color::cms::{self, Cms, IccProfile, ProfileKind};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::appearance::{ArrowAlign, Arrowhead, Dash, FillLayer, LineCap, LineJoin, StrokeAlign, StrokeLayer};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, TextObject};
@@ -17,10 +18,20 @@ use super::super::Clipboard;
 use super::text;
 use super::write::ARROWHEAD_WIDTHS;
 
-pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
+pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
-    let mut r = Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new() };
+    let mut r = Reader {
+        doc: Document::new(100.0, 100.0),
+        payload,
+        report,
+        next_id: 0,
+        texts: HashMap::new(),
+        frame_ids: HashMap::new(),
+        threads: Vec::new(),
+        destination,
+        profiles: HashMap::new(),
+    };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
@@ -36,6 +47,13 @@ pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
     let roots = std::mem::take(&mut r.payload.nodes);
     text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
+    for thread in &r.threads {
+        if let Some(frames) = thread.iter().map(|id| r.frame_ids.get(id).copied()).collect::<Option<Vec<_>>>() {
+            r.doc.text_threads.push(frames);
+        } else {
+            r.report.drop_feature(Feature::ThreadedText);
+        }
+    }
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = nodes;
@@ -44,6 +62,7 @@ pub(super) fn read(decoded: Decoded) -> (Clipboard, Report) {
     r.doc.fix_next_id();
     let mut clip = Clipboard::from_document(&r.doc);
     clip.source_artboard = r.payload.page.map(|size| Rect::from_origin_size(Point::ZERO, size));
+    clip.source_profiles = Some([destination.settings().rgb.clone(), destination.settings().cmyk.clone()]);
     (clip, r.report)
 }
 
@@ -67,7 +86,7 @@ fn insert_after(nodes: &mut Vec<co::Node>, frame: co::NodeId, xf: Affine, node: 
     }
 }
 
-pub(super) struct Reader {
+pub(super) struct Reader<'a> {
     /// Receives the swatches, images and text styles the nodes use.
     pub(super) doc: Document,
     /// The payload's tables (its nodes are taken out).
@@ -76,9 +95,13 @@ pub(super) struct Reader {
     next_id: u64,
     /// The type each text node pastes as, in its own space ([`text::prepare`]).
     pub(super) texts: HashMap<co::NodeId, TextObject>,
+    pub(super) frame_ids: HashMap<co::NodeId, NodeId>,
+    pub(super) threads: Vec<Vec<co::NodeId>>,
+    destination: &'a Cms,
+    profiles: HashMap<co::ProfileId, Option<Arc<IccProfile>>>,
 }
 
-impl Reader {
+impl Reader<'_> {
     pub(super) fn id(&mut self) -> NodeId {
         self.next_id += 1;
         NodeId(self.next_id)
@@ -289,7 +312,7 @@ impl Reader {
                 } else if swatch.is_none()
                     && let Some(ink) = &s.colour.spot
                 {
-                    swatch = Some(self.spot_swatch(ink, color, tint));
+                    swatch = Some(self.spot_swatch(ink, &s.colour, tint));
                 }
                 Paint::Solid { tint: if swatch.is_some() { tint } else { 1.0 }, color, swatch }
             }
@@ -330,8 +353,10 @@ impl Reader {
     }
 
     fn colour(&mut self, c: &Colour) -> Color {
+        if let Some(converted) = self.tagged_colour(c) {
+            return converted;
+        }
         if c.profile.is_some() {
-            // VectorCraft colours are in their document's profiles: the numbers paste as they are.
             self.report.drop_feature(Feature::Profile);
         }
         let v = |i: usize| c.components.get(i).copied().unwrap_or(0.0) as f32;
@@ -340,30 +365,86 @@ impl Reader {
             // The format's gray is lightness (0 black); VectorCraft's is ink (0 white).
             ColourSpace::Gray => Color::gray(1.0 - v(0)),
             ColourSpace::Lab => Color::lab(v(0), v(1), v(2)),
+            ColourSpace::Rgb if c.profile.is_none() && !self.destination.rgb_is_srgb() => {
+                let srgb = [v(0), v(1), v(2)];
+                let [r, g, b] = self.destination.assumed_srgb_to_rgb(srgb).unwrap_or_else(|| {
+                    self.report.drop_feature(Feature::Profile);
+                    srgb
+                });
+                Color::rgb(r, g, b)
+            }
             _ => Color::rgb(v(0), v(1), v(2)),
         }
     }
 
+    fn tagged_colour(&mut self, c: &Colour) -> Option<Color> {
+        let id = c.profile?;
+        let profile = self.profiles.entry(id).or_insert_with(|| read_profile(&self.payload, id)).as_ref()?;
+        let component = |i: usize| c.components.get(i).copied().unwrap_or(0.0) as f32;
+        match (c.space, profile.kind) {
+            (ColourSpace::Rgb, ProfileKind::Rgb) => {
+                let rgb = [component(0), component(1), component(2)];
+                let [r, g, b] = if self.destination.uses_rgb_icc(profile) { rgb } else { self.destination.tagged_to_rgb(profile, &rgb)? };
+                Some(Color::rgb(r, g, b))
+            }
+            (ColourSpace::Cmyk, ProfileKind::Cmyk) => {
+                let inks = [component(0), component(1), component(2), component(3)];
+                self.destination.tagged_cmyk(profile, inks)
+            }
+            (ColourSpace::Gray, ProfileKind::Gray) => {
+                let [r, g, b] = self.destination.tagged_to_rgb(profile, &[component(0)])?;
+                Some(Color::rgb(r, g, b))
+            }
+            _ => None,
+        }
+    }
+
     /// The spot swatch of ink `ink`, made from `color` at `tint` when the document has none.
-    fn spot_swatch(&mut self, ink: &str, color: Color, tint: f32) -> String {
+    fn spot_swatch(&mut self, ink: &str, color: &Colour, tint: f32) -> String {
         if !self.doc.swatches.iter().any(|s| s.name == ink) {
-            // The colour is the ink at `tint`: at full tint the ink is the colour as far from paper.
-            let full = if tint > 0.0 && tint < 1.0 { untint(color, tint) } else { color };
+            // Recover the full ink in its own space before applying the profile transform.
+            let full = if tint > 0.0 && tint < 1.0 {
+                let mut full = color.clone();
+                let paper = match full.space {
+                    ColourSpace::Cmyk => [0.0; 4],
+                    ColourSpace::Lab => [100.0, 0.0, 0.0, 0.0],
+                    _ => [1.0; 4],
+                };
+                for (index, (channel, paper)) in full.components.iter_mut().zip(paper).enumerate() {
+                    *channel = paper + (*channel - paper) / f64::from(tint);
+                    *channel = match (full.space, index) {
+                        (ColourSpace::Lab, 0) => channel.clamp(0.0, 100.0),
+                        (ColourSpace::Lab, _) => *channel,
+                        _ => channel.clamp(0.0, 1.0),
+                    };
+                }
+                self.colour(&full)
+            } else {
+                self.colour(color)
+            };
             self.doc.swatches.push(Swatch { name: ink.to_string(), paint: Paint::solid(full), global: true, spot: true });
         }
         ink.to_string()
     }
 }
 
-/// The colour that is `c` at tint `t` ([`Color::tinted`] undone).
-fn untint(c: Color, t: f32) -> Color {
-    let up = |v: f32, paper: f32| paper + (v - paper) / t;
-    match c {
-        Color::Rgb { r, g, b } => Color::rgb(up(r, 1.0).clamp(0.0, 1.0), up(g, 1.0).clamp(0.0, 1.0), up(b, 1.0).clamp(0.0, 1.0)),
-        Color::Cmyk { c, m, y, k } => Color::cmyk((c / t).min(1.0), (m / t).min(1.0), (y / t).min(1.0), (k / t).min(1.0)),
-        Color::Gray { k } => Color::gray((k / t).min(1.0)),
-        Color::Lab { l, a, b } => Color::lab(up(l, 100.0).clamp(0.0, 100.0), a / t, b / t),
-    }
+fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>> {
+    let profile = payload.profiles.get(id.0 as usize)?;
+    let parsed = if let Some(asset) = profile.bytes {
+        let bytes = &payload.assets.get(asset)?.bytes;
+        let space: [u8; 4] = bytes.get(16..20)?.try_into().ok()?;
+        if !matches!(&space, b"RGB " | b"CMYK" | b"GRAY") || !vectorcraft_doc::cmyk::valid_icc(bytes, space) {
+            return None;
+        }
+        IccProfile::from_bytes(None, bytes).ok()?
+    } else {
+        let bytes = [cms::SRGB, cms::DISPLAY_P3]
+            .into_iter()
+            .filter_map(|name| cms::icc_bytes(name).ok())
+            .find(|bytes| super::write::icc_hash(bytes) == profile.icc_hash)?;
+        IccProfile::from_bytes(None, &bytes).ok()?
+    };
+    parsed.device_or_color_space().then(|| Arc::new(parsed))
 }
 
 fn arrowhead(s: ArrowheadShape) -> Option<Arrowhead> {
@@ -402,30 +483,96 @@ fn blend_mode(b: co::BlendMode) -> BlendMode {
     }
 }
 
-/// The path a `file:` URI names; `None` for another scheme.
-fn file_path(uri: &str) -> Option<String> {
-    let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| char::from(b).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).and_then(|b| hex(*b)), bytes.get(i + 2).and_then(|b| hex(*b))) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (b, ..) => {
-                out.push(b);
-                i += 1;
-            }
-        }
+/// Decode a file URL into a link path without accessing the file. Keep the clipboard's
+/// existing path policy, including mapping a verbatim path only when its plain form
+/// refers to the same file. Following the link still checks the destination document's share.
+pub(super) fn file_path(uri: &str) -> Option<String> {
+    if uri.chars().any(char::is_control) {
+        return None;
     }
-    let path = String::from_utf8(out).ok()?;
-    // `file:///C:/…` names a Windows path.
-    Some(match path.as_bytes() {
-        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => path[1..].to_string(),
-        _ => path,
-    })
+    let path = craft_docpath::read_file_url(uri).ok().or_else(|| read_escaped_windows_tail(uri))?;
+    // Require an absolute spelling before passing the decoded text to resolve(), which
+    // also accepts stored URLs. An encoded second file: scheme must never re-enter it.
+    if !rooted(&path) {
+        return None;
+    }
+    let resolved = if let Some(unc) = path.strip_prefix(r"\\") {
+        // An authority of localhost is local, including when percent-escaped. Preserve
+        // the existing refusal of a nested network path under that local authority.
+        let url_path = uri.get(5..)?.split(['?', '#']).next()?;
+        if !(url_path.strip_prefix("////").is_some_and(|tail| !tail.starts_with(['/', '\\']))
+            || url_path.strip_prefix("//").is_some_and(|tail| {
+                let authority = tail.split(['/', '\\']).next().unwrap_or_default();
+                !authority.is_empty() && craft_docpath::read_file_url(&format!("file://{authority}/share")).is_ok_and(|host| host.starts_with(r"\\"))
+            }))
+        {
+            return None;
+        }
+        resolve_network_or_verbatim(unc)?
+    } else {
+        craft_docpath::resolve(&path, None).ok()?
+    };
+    let path = resolved.into_os_string().into_string().ok()?;
+    rooted(&path).then_some(path)
+}
+
+/// Some producers escape path separators after a literal boundary. Keep the original
+/// server component intact, and also accept an escaped separator after a verbatim drive.
+fn read_escaped_windows_tail(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next()?;
+    let host_and_path = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
+    let boundary = host_and_path.find(['/', '\\'])?;
+    let (host, tail) = host_and_path.split_at(boundary);
+    let expanded = tail.replace("%5C", "/").replace("%5c", "/").replace("%2F", "/").replace("%2f", "/");
+    if expanded == tail {
+        return None;
+    }
+    if rest.starts_with("////") && host.eq_ignore_ascii_case("%3F") {
+        let path = craft_docpath::read_file_url(&format!("file:////{host}{expanded}")).ok()?;
+        let drive = path.strip_prefix(r"\\?\")?;
+        return matches!(drive.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()).then_some(path);
+    }
+    if host.is_empty() || !craft_docpath::read_file_url(&format!("file://{host}/share")).is_ok_and(|path| path.starts_with(r"\\")) {
+        return None;
+    }
+    craft_docpath::read_file_url(&format!("file://{host}{expanded}")).ok()
+}
+
+fn rooted(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+fn resolve_network_or_verbatim(path: &str) -> Option<std::path::PathBuf> {
+    let mut segments = path.split('\\');
+    let first = segments.next()?;
+    let server = if first == "?" {
+        let prefix = segments.next()?;
+        // Removing the prefix must not change what any component names.
+        if segments.clone().any(|part| part.ends_with(['.', ' '])) || segments.clone().rev().skip(1).any(str::is_empty) {
+            return None;
+        }
+        if matches!(prefix.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+            segments.clone().next()?;
+            return craft_docpath::resolve(&format!(r"{prefix}\{}", segments.collect::<Vec<_>>().join(r"\")), None).ok();
+        }
+        if !prefix.eq_ignore_ascii_case("UNC") {
+            return None;
+        }
+        segments.next()?
+    } else {
+        first
+    };
+    let share = segments.next()?;
+    let plain = |part: &str| !part.trim_matches(['.', ' ']).is_empty() && !part.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
+    if !plain(server) || !plain(share) || server.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let root = format!(r"\\{server}\{share}");
+    let document = format!(r"{root}\document");
+    let path = segments.collect::<Vec<_>>().join(r"\");
+    craft_docpath::resolve(&format!(r"{root}\{path}"), Some(std::path::Path::new(&document))).ok()
 }

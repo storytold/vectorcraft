@@ -32,6 +32,12 @@ fn plugin_budget<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
     Ok(if saved.as_str() == Some("large") { PluginBudget::Large } else { PluginBudget::Normal })
 }
 
+/// An off-by-default option that only a saved `true` turns on; malformed values leave other preferences intact.
+fn saved_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    let saved = <Value as serde::Deserialize>::deserialize(d)?;
+    Ok(saved.as_bool().unwrap_or(false))
+}
+
 /// A saved Default Language as its tag: older preferences hold the language's name, and one the list
 /// no longer has reads as the default.
 fn language_tag<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
@@ -72,10 +78,22 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
+    /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
+    /// plain path.
+    pub keep_ellipse_anchors_live: bool,
     /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
     pub paintbrush_click_draws_dot: bool,
+    /// General › Repeat › Open Repeat Options After Making a Repeat (off by default).
+    /// Radial, Grid and Mirror open Repeat Options after making a repeat. Cancel can undo
+    /// a standalone make only while it is still the document's last edit.
+    pub repeat_options_on_make: bool,
+    /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
+    /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
+    pub repeat_preview_radial_mirror: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
     /// General › Show Tool Cards: with tool tips on, a tool button's tool tip is a card with what the
@@ -92,9 +110,19 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
+    /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
+    /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
+    pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
+    /// The Align panel, the Control bar and the Properties panel show the outside-edge align
+    /// buttons (`object.align` with `outsideLeft`, `outsideRight`, `outsideTop` and `outsideBottom`).
+    pub align_outside_edges: bool,
+    /// The Align panel shows the Push Together buttons (`object.pushTogether`), which send the
+    /// Distribute Spacing value.
+    pub align_push_together: bool,
     /// Align panel menu › Align to Glyph Bounds › Point Text: Align and Distribute measure point
     /// type by the ink of its glyphs instead of its em box.
     pub align_glyph_bounds_point: bool,
@@ -122,16 +150,30 @@ pub struct Prefs {
     /// document in an inch of the display. A preferences file without the key reads as on.
     pub display_print_size: bool,
     pub double_click_to_isolate: bool,
+    /// General › Ungroup Keeps Clipping Masks (off by default): the default of `object.ungroup`'s
+    /// `includeClipGroups` param, inverted. On, Ungroup leaves selected clip groups, and selected groups used as
+    /// clipping paths, whole and selected;
+    /// Object › Clipping Mask › Release still removes the mask.
+    pub ungroup_keeps_clipping_masks: bool,
     pub transform_pattern_tiles: bool,
     pub scale_corners: bool,
     /// Scale Strokes & Effects.
     pub scale_strokes: bool,
+    /// General › Scale Strokes in Symbol Instances (off by default): with Scale Strokes & Effects
+    /// on, scaling a symbol instance also scales the strokes in its symbol's art, for that instance
+    /// only ([`vectorcraft_doc::Node::art_stroke_scale`]). Off, they keep their weight.
+    pub scale_symbol_art_strokes: bool,
     /// General › Trim Inner Stroke Lobes on Tight Curves (process-wide, off by default): where a
     /// stroke is wider than twice the radius a curve turns with, its inner side stops at the
     /// center of the turn when the trimmed outline can be filled. This applies on the canvas,
     /// in Outline Stroke and in exports ([`vectorcraft_render::effects::stroke::set_trim_inner_lobes`]).
     /// With trimming off, plain, solid, centered strokes paint up to half their width along the curve's normals.
     pub trim_inner_stroke_lobes: bool,
+    /// General › Transform Again Follows Undo History: on, Undo and Redo also put back the
+    /// transformation Object › Transform › Transform Again repeats as it was on the side of the
+    /// step they go to, so Transform Again repeats the transformation the history now ends on.
+    /// Off (the default), Undo and Redo leave it as the last transformation made.
+    pub transform_again_follows_history: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -169,6 +211,16 @@ pub struct Prefs {
     /// default), it hides during a move and while a shape is drawn, except that a Selection tool
     /// move with Real-time Drawing off still moves the box.
     pub bounding_box_while_moving_and_drawing: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats (VectorCraft's own, off by
+    /// default). A selected radial repeat whose radius is above 0 shows a handle at the center of
+    /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
+    /// `center`), and the instance count and radius stay the same.
+    pub radial_repeat_center_handle: bool,
+    /// General › Repeat › Select Only the Shapes When Releasing a Repeater (VectorCraft's own, off
+    /// by default): the default of `object.repeat.release`'s `selectShapesOnly` param. On, Release
+    /// selects each Repeater's shapes and leaves its boundary unselected. Off, it selects the
+    /// shapes and the boundary, or the group that keeps the Repeater's effects or transparency.
+    pub repeater_release_selects_shapes: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -176,16 +228,26 @@ pub struct Prefs {
     /// Selection-tool marquee: touching (default), enclosed, or screen drag direction.
     pub marquee_selection: String,
     pub object_selection_by_path_only: bool,
+    pub select_blends_and_envelopes_by_art: bool,
     /// Off (the default), a selection tool click inside a closed path with no fill starts a
     /// marquee; on, it selects the path when no other object is hit there (#9175).
     pub select_inside_unfilled_shapes: bool,
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
+    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
+    /// default); off, Shift+Alt adds an anchor point like Alt.
+    pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
     pub select_width_edited_paths: bool,
+    /// Show the Width tool's start arrow, a triangle beside each closed subpath of a selected or
+    /// hovered stroke with a width profile that drags where the profile starts. Off (the default),
+    /// the tool does not draw it and it takes no clicks or drags; a start already set keeps drawing
+    /// as it was set.
+    pub width_tool_start_arrow: bool,
     /// On (the default), while the Selection tool is active, one object is selected and Global Edit
     /// is off, the canvas outlines the other objects Start Global Edit would take, except while a
     /// drag edits the document (a marquee does not). Off, they are outlined only while Global Edit
@@ -205,6 +267,10 @@ pub struct Prefs {
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
+    /// Selection & Anchor Display › Highlight Nearest Scissors Cut Point (off by default): while
+    /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
+    /// while the pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -215,6 +281,10 @@ pub struct Prefs {
     pub baseline_shift_increment: f64,
     pub show_east_asian_options: bool,
     pub show_indic_options: bool,
+    /// Type › Preview Warichu Settings as Values Change (VectorCraft's own, off by default): Warichu
+    /// Settings opens with its Preview box on. The dialog's Preview box writes it back when the
+    /// dialog closes.
+    pub warichu_preview: bool,
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
@@ -248,6 +318,7 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
     pub guide_color: String,
@@ -264,6 +335,10 @@ pub struct Prefs {
     pub grids_in_back: bool,
     pub show_pixel_grid: bool,
     // Smart Guides
+    /// Allow View snapping during tool gestures without changing individual modes.
+    pub allow_snapping: bool,
+    /// Snap selection resizes to a size marked in the current document.
+    pub snap_to_size_reference: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -276,11 +351,17 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
+    pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
+    /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
+    pub prefer_snap_targets_over_grid: bool,
     pub snapping_tolerance: f64,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
@@ -319,9 +400,21 @@ pub struct Prefs {
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
     pub show_artboard_shadows: bool,
     pub auto_collapse_icon_panels: bool,
+    /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
+    pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
+    /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
+    pub swatch_group_folders: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
+    /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
+    /// default, a strip opens as one column. A strip that is already open keeps its layout.
+    pub tool_strips_in_row: bool,
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
+    /// The menu lists the tools directly by default.
+    pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -330,6 +423,8 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
+    /// Use fixed labels with checkmarks for menu rows that toggle a state.
+    pub menu_toggle_checkmarks: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -385,6 +480,11 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
+    /// File Handling › Export Selection: one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when File › Export
+    /// Selection is invoked without that parameter. Off by default.
+    #[serde(deserialize_with = "saved_true")]
+    pub export_selection_per_object: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -417,11 +517,14 @@ pub struct Prefs {
     pub update_links: String,
     /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
     /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
-    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
-    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// outlines the file draws). The app sends it as `textAsDefault`, which applies to PDF pages
+    /// imported from `.ai` files only when `pdf_text_as_for_ai` is enabled, never to `.ait` files,
+    /// to a PDF saved with an editor's copy of its art or with Preserve Editing, or
     /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
     /// picked there.
     pub pdf_text_as: String,
+    /// Apply the PDF text choice to .ai files when their artwork is imported from PDF pages.
+    pub pdf_text_as_for_ai: bool,
     // Clipboard Handling
     pub copy_as_svg: bool,
     /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
@@ -516,6 +619,12 @@ pub struct Prefs {
     /// File Handling → Use Compression: native saves are gzip-compressed (`document.save
     /// {compress}` overrides it).
     pub use_compression: bool,
+    /// File Handling → Show App Icon Instead of Artwork in File Explorer (Windows desktop app, off
+    /// by default): File Explorer and the file dialogs show the app icon for native documents and
+    /// templates instead of a picture of the first artboard. The desktop app carries it to the
+    /// Explorer thumbnail handler (`apps/vectorcraft/src/windows_explorer_icons.rs`).
+    #[serde(deserialize_with = "saved_true")]
+    pub explorer_app_icon: bool,
     /// File Handling → Save Files Opened by the Host Page Back Under Their Name (web): a document
     /// the hosting page opens keeps the file's name, so Save writes it back under that name in its
     /// format when that format saves back; off, the document opens untitled and its first Save asks.
@@ -537,6 +646,9 @@ pub struct Prefs {
     /// Preferences dialog field: resetting the preferences keeps it; `print.presets.*` edit it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub print_presets: Vec<cmd::printpresets::PrintPreset>,
+    /// Repeater Geometry presets available to every drawing.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
     /// Print or Done or a script: a document with no print settings of its own opens Print on it.
     /// Not a Preferences dialog field.
@@ -717,7 +829,10 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
+            repeat_options_on_make: false,
+            repeat_preview_radial_mirror: false,
             use_precise_cursors: false,
             show_tool_tips: true,
             show_tool_cards: false,
@@ -727,8 +842,11 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
+            align_outside_edges: false,
+            align_push_together: false,
             align_glyph_bounds_point: false,
             align_glyph_bounds_area: false,
             type_glyph_bounds: false,
@@ -740,10 +858,13 @@ impl Default for Prefs {
             transparency_grid_color2: GRID_COLOR_PRESETS[0].1[1].to_hex(),
             display_print_size: true,
             double_click_to_isolate: true,
+            ungroup_keeps_clipping_masks: false,
             transform_pattern_tiles: false,
             scale_corners: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
+            transform_again_follows_history: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -756,13 +877,18 @@ impl Default for Prefs {
             key_hold_delay: KEY_HOLD_DELAY,
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
+            radial_repeat_center_handle: false,
+            repeater_release_selects_shapes: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
+            select_blends_and_envelopes_by_art: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
+            width_tool_start_arrow: false,
             highlight_similar_objects: true,
             snap_to_point_tolerance: 2.0,
             ctrl_click_selects_behind: true,
@@ -773,6 +899,7 @@ impl Default for Prefs {
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
+            highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
@@ -782,6 +909,7 @@ impl Default for Prefs {
             baseline_shift_increment: 2.0,
             show_east_asian_options: false,
             show_indic_options: false,
+            warichu_preview: false,
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
@@ -801,6 +929,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
             guide_style: s("lines"),
@@ -821,11 +950,18 @@ impl Default for Prefs {
             type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             spacing_guides: true,
+            drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_level_guides: false,
             snap_to_last_location: false,
+            allow_snapping: true,
+            snap_to_size_reference: false,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
             snap_tangent: true,
             snap_perpendicular: true,
@@ -846,11 +982,16 @@ impl Default for Prefs {
             canvas_color: s("matchUi"),
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
+            task_bar_paint_popover: false,
+            swatch_group_folders: false,
             tool_group_labels: false,
+            tool_strips_in_row: false,
+            add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
+            menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
@@ -869,6 +1010,7 @@ impl Default for Prefs {
             background_save: true,
             background_export: true,
             export_for_screens_extended: false,
+            export_selection_per_object: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),
@@ -883,6 +1025,7 @@ impl Default for Prefs {
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
+            pdf_text_as_for_ai: false,
             copy_as_svg: true,
             copy_as_pdf: true,
             copy_aicb: false,
@@ -917,11 +1060,13 @@ impl Default for Prefs {
             edit_original_system_defaults: true,
             append_converted: true,
             use_compression: false,
+            explorer_app_icon: false,
             host_save_in_place: false,
             web_export_presets: vec![],
             native_save_options: serde_json::Map::new(),
             web_export_settings: None,
             print_presets: vec![],
+            repeater_presets: Default::default(),
             last_print_paper: serde_json::Map::new(),
             constrain_proportions: false,
             single_corner_radius: true,

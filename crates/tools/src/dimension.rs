@@ -1092,6 +1092,7 @@ impl DimensionTool {
             source,
             orientation: Orientation::Aligned,
             moved: None,
+            inks: Default::default(),
         }
     }
     /// The dimension a target gives when dragged from.
@@ -1371,6 +1372,13 @@ impl Tool for DimensionTool {
     }
     fn busy(&self) -> bool {
         self.pending.is_some() || !self.points.is_empty() || !self.lines.is_empty()
+    }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() && self.press.is_none() {
+            self.hover = None;
+            self.snapped = None;
+            self.snap.clear();
+        }
     }
     fn cursor(&self, _: &ToolContext, _: Point, _: Mods) -> Cursor {
         Cursor::Crosshair
@@ -1672,6 +1680,10 @@ mod tests {
         let quarter_circumference = std::f64::consts::PI * 2.5;
         // Allow for the circle's cubic approximation and the rounding in the label.
         assert!((inches - quarter_circumference).abs() < 0.01, "expected about {quarter_circumference:.3} in, got {inches} in");
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty(), "idle segment highlight and measurements disappear when leaving the canvas");
+        tool.pointer(&context, &PointerEvent::new(PointerKind::Move, 615.0, 105.0));
+        assert!(tool.overlays(&context).iter().any(|overlay| matches!(overlay, Overlay::Measure { .. })));
     }
 
     /// A dropped click picks nothing and keeps the point an earlier click picked. A dropped drag
@@ -1686,6 +1698,8 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Down, 400.0, 400.0));
         t.pointer(&c, &ev(PointerKind::Up, 400.0, 400.0));
         assert_eq!(t.points.len(), 1);
+        t.hover_ended(&c);
+        assert_eq!(t.points.len(), 1, "leaving the canvas keeps the first pick");
         // The engine sends the release after the drop.
         t.pointer(&c, &ev(PointerKind::Down, 450.0, 420.0));
         assert!(t.drop_press(&c).is_empty());

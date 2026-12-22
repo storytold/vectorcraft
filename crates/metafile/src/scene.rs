@@ -193,6 +193,13 @@ impl<'a> Scene<'a> {
         self
     }
 
+    /// The scene with `tiles` pattern tiles to write in place of [`MAX_TILES`].
+    #[cfg(test)]
+    pub fn with_tiles(mut self, tiles: usize) -> Self {
+        self.tiles_left = tiles;
+        self
+    }
+
     /// The operations (clipped to the region when the format clips) and the warnings.
     pub fn run(mut self) -> (Vec<Op>, Vec<String>) {
         let doc = self.doc;
@@ -305,6 +312,10 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
+                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+                }
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);

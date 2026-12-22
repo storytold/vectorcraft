@@ -25,6 +25,10 @@ use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
 
+/// How many symbol editing returns are held at once, the current one included. Entering again after
+/// undoing the entry adds one, and no step limit counts them.
+pub(crate) const MAX_RETURNS: usize = 32;
+
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
@@ -139,8 +143,20 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         super::distortcmds::finish_edit_text(s.doc_mut()?, i);
     }
     s.end_text_edit();
-    let st = s.doc()?;
-    let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()) };
+    let st = s.doc_mut()?;
+    // The return of an earlier entry whose step is among the redo steps this entry moves aside: Redo
+    // can still enter through that step, and leaving it again without an edit gives its redo steps back.
+    let saved = &st.history.symbol_edit_return;
+    let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
+    let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
+    // The oldest return kept lets its redo steps go: they hold the entering step of the return that goes.
+    if back.chain().nth(MAX_RETURNS).is_some()
+        && let Some(oldest) = back.link_mut(MAX_RETURNS - 1)
+    {
+        oldest.redo = Arc::default();
+        oldest.outer = None;
+    }
+    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let layer = s.edit(ENTER, |d, sel| {
         let layer = begin(d, sel, &name, xf, instance)?;
@@ -149,8 +165,15 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
             e.back_layer = active_layer;
         }
         Ok(layer)
-    })?;
-    s.doc_mut()?.symbol_edit_return = back;
+    });
+    let st = s.doc_mut()?;
+    let layer = match layer {
+        Ok(layer) => layer,
+        Err(err) => {
+            st.history.symbol_edit_return = previous;
+            return Err(err);
+        }
+    };
     show_editing(s, layer)?;
     let mut out = json!({ "name": name, "layer": layer.0 });
     if let Some(i) = instance {
@@ -202,7 +225,6 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     s.end_text_edit();
     let st = s.doc_mut()?;
     let unchanged = !st.doc.symbol_edit.as_ref().is_some_and(|e| e.changed);
-    let Return { redo, before } = std::mem::take(&mut st.symbol_edit_return);
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
     let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
     let clean = !st.is_dirty();
@@ -211,12 +233,13 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // entering step only when it starts from the document entering started from: a batch step
     // that entered after other edits starts from before them. Palette identity edits joined to
     // that step must stay even when the symbol's art did not change.
+    let mut outer = Return::default();
     if unchanged
         && !saved_here
         && st.history.redo.is_empty()
         && let Some(entry) = st.history.undo.last()
         && entry.swatch_edits.is_empty()
-        && before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
+        && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);
@@ -224,18 +247,23 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.
         if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
+            let back = Arc::as_ptr(&st.doc);
             let d = Arc::make_mut(&mut st.doc);
             d.unknown = now.unknown.clone();
             d.export_settings = now.export_settings.clone();
             d.grid = now.grid.clone();
+            // A bookmark on the restored state stays on it.
+            st.history.rebind_bookmarks(back, &st.doc);
         }
         st.selection = Arc::unwrap_or_clone(entry.selection);
         st.selection.prune(&st.doc);
-        st.history.redo = Arc::unwrap_or_clone(redo);
+        let back = std::mem::take(&mut st.history.symbol_edit_return);
+        st.history.redo = Arc::unwrap_or_clone(back.redo);
+        outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
         st.revision += 1;
         st.rollbacks += 1;
     } else {
-        s.edit("Exit Symbol Editing Mode", |d, sel| {
+        edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
             Ok(())
         })?;
@@ -243,10 +271,24 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
             s.doc_mut()?.mark_saved();
         }
     }
-    leave_editing(s, &se)?;
+    leave_editing_to(s, &se, outer)?;
     let st = s.doc_mut()?;
     st.choose_isolation(st.isolation);
     Ok(json!({ "name": se.symbol }))
+}
+
+/// [`Session::edit`] with a step that leaves symbol editing when `leaving`. The redo steps saved on
+/// entry go before the step is counted against the history's memory budget; a failed edit keeps them.
+pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+    if !leaving {
+        return s.edit(label, f);
+    }
+    let back = std::mem::take(&mut s.doc_mut()?.history.symbol_edit_return);
+    let r = s.edit(label, f);
+    if r.is_err() {
+        s.doc_mut()?.history.symbol_edit_return = back;
+    }
+    r
 }
 
 /// Leave symbol editing inside an edit (no-op when not editing): drop the editing layer and select
@@ -261,12 +303,73 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 }
 
 /// The redo steps entering symbol editing mode cleared, which leaving without an edit gives back,
-/// and the document entering started from, which tells the entering step apart from any other.
-/// Copies of the document's state share the redo steps.
+/// and the state and step that entered the mode. Copies of the document's state share the redo steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
-    redo: Arc<Vec<crate::HistoryEntry>>,
-    before: Option<Arc<Document>>,
+    /// The redo steps displaced by entering symbol editing.
+    pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
+    /// The state that the entering step started from.
+    pub(crate) before: Option<Arc<Document>>,
+    /// The original serial of the entering step, once recorded.
+    pub(crate) entry: Option<u64>,
+    /// The return of an earlier entry whose step was among the redo steps displaced here. Leaving
+    /// without an edit puts it back, so redoing that entry and leaving it again without an edit
+    /// gives its own redo steps back.
+    pub(crate) outer: Option<Arc<Return>>,
+}
+
+impl Return {
+    /// This return and the returns it holds ([`Return::outer`]), innermost first.
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
+        std::iter::successors(Some(self), |r| r.outer.as_deref())
+    }
+
+    /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
+    /// one) → whether any did. The return keeps the state its entry started from, so leaving that
+    /// entry again without an edit still takes its step back, and drops the returns it holds, whose
+    /// entering steps were among those redo steps.
+    pub(crate) fn drop_outermost_redo(&mut self, first: usize) -> bool {
+        let Some(depth) = self.chain().enumerate().skip(first).filter(|(_, r)| !r.redo.is_empty()).map(|(i, _)| i).last() else { return false };
+        let Some(outer) = self.link_mut(depth) else { return false };
+        outer.redo = Arc::default();
+        outer.outer = None;
+        true
+    }
+
+    /// Lets go of the returns held past the first `keep` of the chain (this return counts as one).
+    pub(crate) fn cut_after(&mut self, keep: usize) {
+        if let Some(last) = keep.checked_sub(1).and_then(|i| self.link_mut(i))
+            && last.outer.is_some()
+        {
+            last.outer = None;
+        }
+    }
+
+    /// The return `depth` links into the chain (0 is this one), unshared so it can change.
+    fn link_mut(&mut self, depth: usize) -> Option<&mut Return> {
+        let mut link = self;
+        for _ in 0..depth {
+            link = Arc::make_mut(link.outer.as_mut()?);
+        }
+        Some(link)
+    }
+
+    /// Moves the state each return of the chain started from from `was` to its replacement `now`.
+    pub(crate) fn rebind(&mut self, was: *const Document, now: &Arc<Document>) {
+        let from = |r: &Return| r.before.as_ref().is_some_and(|b| std::ptr::eq(Arc::as_ptr(b), was));
+        let Some(last) = self.chain().enumerate().filter(|(_, r)| from(r)).map(|(i, _)| i).last() else { return };
+        let mut link = self;
+        for depth in 0..=last {
+            if from(link) {
+                link.before = Some(now.clone());
+            }
+            if depth == last {
+                break;
+            }
+            let Some(outer) = link.outer.as_mut() else { break };
+            link = Arc::make_mut(outer);
+        }
+    }
 }
 
 /// Isolate the editing layer `layer` and draw into it.
@@ -281,8 +384,15 @@ fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
 /// Return to the document after leaving the editing session `se`: to the isolation and current
 /// layer from before it, while they are still there.
 pub(crate) fn leave_editing(s: &mut Session, se: &SymbolEdit) -> Result<()> {
+    leave_editing_to(s, se, Return::default())
+}
+
+/// [`leave_editing`] with `back` as the symbol editing return afterwards: the return of an earlier
+/// entry that leaving without an edit gives back, else the default.
+fn leave_editing_to(s: &mut Session, se: &SymbolEdit, back: Return) -> Result<()> {
     let st = s.doc_mut()?;
-    st.symbol_edit_return = Return::default();
+    st.history.symbol_edit_return = back;
+    st.prune_bookmarks();
     go_back(st, se);
     st.revision += 1;
     Ok(())

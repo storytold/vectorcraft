@@ -1298,6 +1298,26 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Show App Icon Instead of Artwork in File Explorer is a row of File Handling on Windows only. Elsewhere prefs.set
+/// stores it and OK in Preferences keeps it, and Reset Section of the page turns it off everywhere.
+#[test]
+fn the_file_explorer_icon_setting_shows_on_windows_only() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "explorerAppIcon", "value": true})).unwrap();
+    open(&mut a, Some("File Handling"));
+    assert_eq!(row_state(&mut a, "explorerAppIcon").is_some(), cfg!(windows));
+    assert!(row_state(&mut a, "useCompression").is_some(), "the page's other rows show everywhere");
+    confirm(&mut a).unwrap();
+    assert!(a.session.prefs.explorer_app_icon, "OK keeps it");
+
+    open(&mut a, Some("File Handling"));
+    let mut w = a.prefs.take().expect("Preferences is open");
+    model::Live { app: &mut a, w: &mut w }.reset_page("File Handling");
+    a.prefs = Some(w);
+    confirm(&mut a).unwrap();
+    assert!(!a.session.prefs.explorer_app_icon, "Reset Section turns it off");
+}
+
 /// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
 /// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
 /// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
@@ -1394,6 +1414,7 @@ fn dimmed_rows_follow_the_settings_they_depend_on() {
     let switches = [
         ("holdShortcuts", "keyHoldDelay", json!(true), json!(false)),
         ("fontPreview", "fontSamplesOnWhite", json!(true), json!(false)),
+        ("showEastAsianOptions", "warichuPreview", json!(true), json!(false)),
         ("showToolTips", "showToolCards", json!(true), json!(false)),
         ("saveToFileAutomatically", "saveToFileInterval", json!(true), json!(false)),
     ];
@@ -2561,6 +2582,7 @@ const MOVED: &[(&str, &str, &str)] = &[
     ("selectSameTintPercent", "General", "Selection & Anchor Display"),
     ("moveLockedWithArtboard", "Selection & Anchor Display", "General"),
     ("forceSnapToGrid", "Smart Guides", "Guides & Grid"),
+    ("preferSnapTargetsOverGrid", "Smart Guides", "Guides & Grid"),
     ("linuxDisplayServer", "Performance", "User Interface"),
     ("monitorProfileDisplay", "Performance", "User Interface"),
     ("smoothBitmaps", "File Handling", "User Interface"),
@@ -2854,6 +2876,66 @@ fn named(tree: &egui::accesskit::TreeUpdate, name: &str, role: egui::accesskit::
 fn act(a: &mut VectorcraftApp, node: egui::accesskit::NodeId, action: egui::accesskit::Action) {
     use egui::accesskit::{ActionRequest, TreeId};
     app_tree(a, vec![egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: TreeId::ROOT, target_node: node, data: None })]);
+}
+
+#[test]
+fn preferences_opens_at_its_compact_size_with_visible_footer() {
+    use egui::accesskit::Role;
+
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let tree = settled_tree(&mut a);
+    let bounds = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == Role::Dialog && n.label() == Some("Preferences"))
+        .and_then(|(_, n)| n.bounds())
+        .expect("Preferences dialog bounds");
+    assert!((780.0..=840.0).contains(&(bounds.x1 - bounds.x0)), "{bounds:?}");
+    assert!((580.0..=640.0).contains(&(bounds.y1 - bounds.y0)), "{bounds:?}");
+    for label in ["Previous", "Next", "Apply", "Cancel", "OK"] {
+        let button = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Button && n.label() == Some(label))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Preferences footer button");
+        assert!(button.x1 > button.x0 && button.y1 > button.y0, "{label}: {button:?}");
+        assert!(
+            button.x0 >= bounds.x0 && button.y0 >= bounds.y0 && button.x1 <= bounds.x1 && button.y1 <= bounds.y1,
+            "{label}: {button:?} in {bounds:?}"
+        );
+    }
+}
+
+#[test]
+fn preferences_footer_steps_through_the_categories() {
+    use egui::accesskit::{Action, Role};
+
+    // The whole-app tree also has an app-bar Next Artboard command. Match the footer's exact label.
+    let footer_step = |app: &mut VectorcraftApp, name: &str| {
+        let tree = settled_tree(app);
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(name))
+            .filter(|(_, n)| n.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(buttons.len(), 1, "{name}: {:?}", names(&tree));
+        buttons[0]
+    };
+    let mut a = app();
+    open(&mut a, Some("General"));
+    let next = footer_step(&mut a, "Next");
+    act(&mut a, next, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("Selection & Anchor Display"));
+
+    let previous = footer_step(&mut a, "Previous");
+    act(&mut a, previous, Action::Click);
+    settled_tree(&mut a);
+    assert_eq!(page(&a), Some("General"));
 }
 
 /// The texts one frame of the whole app paints.
@@ -3255,6 +3337,34 @@ fn automation_reports_both_kinds_of_options_confirmation_refusal() {
     assert!(r["error"].as_str().unwrap().contains("precision must be"), "{r}");
     assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
     assert_eq!(a.session.prefs.to_json()["pathfinder"], before);
+}
+
+#[test]
+fn a_refused_preferences_batch_leaves_the_entire_draft_unchanged() {
+    let mut a = app();
+    open(&mut a, None);
+    set_field(&mut a, "keyboardIncrement", json!(7)).unwrap();
+    let before = fields(&a).unwrap();
+    let reply = crate::testing::control_reply(
+        &mut a,
+        "ui.dialog.set",
+        json!({
+            "dialog": "preferences",
+            "fields": [
+                {"field": "__category", "value": "Smart Guides"},
+                {"field": "__search", "value": "grid"},
+                {"field": "keyboardIncrement", "value": 9},
+                {"field": "keyboardIncrement", "value": "invalid"},
+            ],
+            "action": "confirm"
+        }),
+    );
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(fields(&a).unwrap(), before);
+    assert!(is_open(&a));
+    let reply = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({"dialog": "preferences"}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(a.session.prefs.to_json()["keyboardIncrement"].as_f64(), Some(7.0));
 }
 
 /// `ui.inspect` lists the options dialog, `ui.dialog.set` with `"top"` or its id edits and answers it, and requests

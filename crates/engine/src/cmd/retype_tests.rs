@@ -2760,6 +2760,35 @@ fn image_letters_need_a_tolerance_and_a_threshold_that_finds_ink() {
 }
 
 #[test]
+fn matching_fonts_ranks_a_readable_raster_selection_without_changing_it() {
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 40, "y": 220, "text": "Live", "font": "Source Sans 3", "style": "Bold", "size": 36})).unwrap();
+    let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Bold"}), 3.0);
+    let before = s.doc().unwrap().doc.clone();
+    let selected = s.doc().unwrap().selection.clone();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    assert!(enabled(&s).is_ok(), "a readable selected image is searchable");
+
+    // The normal panel route traces on the search thread, preserving the installed search's
+    // outline-only scope. The command consumes the traced letters without changing the image.
+    let p = json!({"count": 96});
+    let run = super::RetypeRun::prepare(&s, "type.retypeFonts", &p).unwrap().unwrap();
+    assert!(run.traces_images());
+    let found = run.search().run().unwrap();
+    assert_eq!(found.json(), json!({"read": 0, "skipped": 0}));
+    found.hand_in(&mut s);
+    let result = s.execute("type.retypeFonts", &p).unwrap();
+    assert_eq!(result["shapes"], json!(4), "{result}");
+    assert!(
+        result["fonts"].as_array().unwrap().iter().any(|f| { f["family"] == "Source Sans 3" && f["style"] == "Bold" && f["matched"] == 4 }),
+        "{result}"
+    );
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selected);
+    assert!(s.doc().unwrap().doc.node(NodeId(img)).is_some());
+}
+
+#[test]
 fn outlines_and_an_image_selected_together_both_retype() {
     let mut s = session();
     let (img, _) = lettering(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}), 3.0);
@@ -3987,6 +4016,71 @@ fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
 }
 
 #[test]
+fn image_retained_ink_preserves_display_rgb_in_working_space() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    let mut ring = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.extend(Rect::new(2.0, 2.0, 8.0, 8.0).to_path(0.1).iter());
+    let raster = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| {
+        if (2..8).contains(&x) && (2..8).contains(&y) {
+            [0, 0, 0, 255]
+        } else if x == 0 {
+            [0, 0, 0, 127]
+        } else {
+            [200, 60, 40, 255]
+        }
+    });
+    let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
+    for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
+        let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            if profile == cms::PROPHOTO_RGB {
+                let misread = Color::rgb8(200, 60, 40).to_rgb();
+                assert!(misread.iter().zip(want).any(|(a, b)| (a - b).abs() > 5.0 / 255.0), "{misread:?}");
+            }
+            let ink = super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap();
+            assert!(matches!(ink, Color::Rgb { .. }));
+            let shown = ink.to_rgb();
+            assert!(shown.iter().zip(want).all(|(a, b)| (a - b).abs() <= 2.0 / 255.0), "{profile}: {shown:?} vs {want:?}");
+            let empty = super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap().to_rgb();
+            assert!(empty.iter().all(|v| v.abs() <= 1.0 / 255.0), "{profile}: empty ink {empty:?}");
+        });
+    }
+}
+
+#[test]
+fn fitted_image_ink_averages_converted_source_pixels() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::{Color, cms};
+    use vectorcraft_doc::source_icc::{SampleProfile, Scratch};
+    use vectorcraft_trace::Raster;
+
+    let cms = std::sync::Arc::new(cms::Cms::default());
+    cms::with_active(cms, || {
+        let source = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+        let profile = SampleProfile::resolve(Some(&source), true);
+        assert!(profile.needs_conversion());
+        let raw = Raster::from_fn(5, 3, |x, y| {
+            if x == 1 && y == 0 {
+                [255, 255, 255, 0]
+            } else if x.is_multiple_of(2) {
+                [100, 0, 10, 255]
+            } else {
+                [0, 70, 40, 255]
+            }
+        });
+        let fitted = Raster::fitted(&raw, 4);
+        let mut converted = raw;
+        profile.convert_rgba(converted.rgba.as_chunks_mut::<4>().0, &mut Scratch::default());
+        let expected = Raster::fitted(&converted, 4);
+        let [r, g, b, _] = expected.pixel(0, 0);
+        let path = Rect::new(0.0, 0.0, 1.0, 1.0).to_path(0.1);
+        let ink = super::image::profiled_ink_color(&fitted, 128, &[path], &profile, Some(&converted)).unwrap();
+        assert_eq!(ink, Color::rgb8(r, g, b), "conversion precedes the alpha-weighted source average");
+    });
+}
+
+#[test]
 fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
     use kurbo::{Rect, Shape};
     let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
@@ -4025,6 +4119,95 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
         }
     }
+}
+
+#[test]
+fn image_letters_preserve_tagged_working_rgb() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
+}
+
+#[test]
+fn image_letters_use_displayed_colors_of_other_rgb_profiles() {
+    image_letters_tagged_rgb(vectorcraft_color::cms::SRGB);
+    image_letters_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
+}
+
+#[test]
+fn image_letters_average_displayed_ink_without_changing_raw_recognition() {
+    use crate::tests::prophoto_png;
+    use vectorcraft_color::{Paint, cms};
+
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            if x % 2 == 0 { [80, 20, 20, 255] } else { [20, 80, 20, 255] }
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let src = cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap();
+    let raw = image::load_from_memory(&png).unwrap();
+    let shown = vectorcraft_doc::source_icc::in_srgb(raw, Some(&src)).into_rgba8();
+    let [r, g, b, _] = shown.get_pixel(10, 20).0;
+    let [r2, g2, b2, _] = shown.get_pixel(11, 20).0;
+    let expected =
+        [r, g, b].map(f32::from).into_iter().zip([r2, g2, b2].map(f32::from)).map(|(a, b)| ((a + b) * 0.5).round() / 255.0).collect::<Vec<_>>();
+    let settings = cms::ColorSettings { rgb: cms::SRGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::SRGB})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1, "raw ink remains a single recognized contour");
+        assert!(!cut);
+        let Paint::Solid { color, .. } = pieces[0].appearance.fill_paint() else { panic!("a solid letter fill") };
+        let rgb = color.to_rgb();
+        assert_eq!(rgb.len(), expected.len());
+        for (actual, wanted) in rgb.into_iter().zip(&expected) {
+            assert!((actual - *wanted).abs() <= 2.0 / 255.0, "{rgb:?} vs {expected:?}");
+        }
+    });
+}
+
+fn image_letters_tagged_rgb(working: &str) {
+    use crate::tests::{TAGGED_INK, assert_tagged_ink, prophoto_png, tagged_working_display};
+    use vectorcraft_color::{Paint, cms};
+
+    if !crate::tests::in_own_process("cmd::retype::tests::image_letters_preserve_tagged_working_rgb") {
+        return;
+    }
+    let [r, g, b] = TAGGED_INK;
+    let png = prophoto_png(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [r, g, b, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": working})).unwrap();
+        let (id, _) = placed_image(&mut s, &png);
+        let d = &s.doc().unwrap().doc;
+        let n = d.node(NodeId(id)).unwrap();
+        let NodeKind::Image(img) = &n.kind else { panic!("image") };
+        let expected = tagged_working_display(&d.images[&img.key]);
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, 1, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert!(cut, "the second letter was omitted");
+        let first = &pieces[0];
+        assert_eq!(first.image, Some(n.id));
+        assert_eq!(first.opacity, n.opacity);
+        let Paint::Solid { color, .. } = first.appearance.fill_paint() else { panic!("expected a solid letter fill") };
+        assert_tagged_ink(color, expected);
+    });
 }
 
 #[test]

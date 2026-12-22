@@ -281,6 +281,8 @@ impl Live<'_> {
             "animatedZoom" => self.bool_of("gpuPerformance"),
             // Draws the samples that Enable in-menu font previews shows.
             "fontSamplesOnWhite" => self.bool_of("fontPreview"),
+            // Warichu Settings is in the Character panel menu only with the East Asian options.
+            "warichuPreview" => self.bool_of("showEastAsianOptions"),
             "keyHoldDelay" => self.bool_of("holdShortcuts"),
             // Automatic Render Threads holds -1 while it is on. The web version always draws without worker threads.
             "renderThreads" => !cfg!(target_arch = "wasm32") && !self.threads_automatic(),
@@ -306,6 +308,7 @@ impl Live<'_> {
             "systemTitleBar" => cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))),
             "appTitleBar" => APP_TITLE_BAR_SHOWN,
             "linuxDisplayServer" => cfg!(target_os = "linux"),
+            "explorerAppIcon" => cfg!(windows),
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),

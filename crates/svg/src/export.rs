@@ -32,7 +32,7 @@ mod text;
 mod variables;
 
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
-use nodes::{SymbolDef, SymbolKey};
+use nodes::{MaskLog, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
@@ -187,6 +187,7 @@ fn write(
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
+        masks: MaskLog::default(),
         region_boxes: None,
         art_reach: HashMap::new(),
         warnings: vec![],
@@ -435,6 +436,8 @@ struct Writer<'a> {
     /// The filters that paint art black keeping its alpha (knockout masks), by the region
     /// attributes they were defined with.
     knockout_filters: HashMap<String, String>,
+    /// The masks written with the picture being written, which knockout shapes use again.
+    masks: MaskLog,
     /// The document's symbol boxes, measured once for every mask and filter region.
     region_boxes: Option<vectorcraft_doc::SymbolBoxes<'a>>,
     /// How far each symbol's art paints past its box, by name, once measured for a region.
@@ -457,9 +460,9 @@ struct Writer<'a> {
     stroke_instance_xf: Affine,
     /// How the strokes of the current art follow its placement.
     stroke_space: StrokeSpace,
-    /// What each symbol's instances can share, by name, sampled Lab paint and applicable depth.
+    /// What each symbol's instances can share, by name, appearance and applicable depth.
     symbols: HashMap<SymbolKey, SymbolDef>,
-    /// Whether a sampled definition can write another symbol and is therefore depth-sensitive.
+    /// Whether a modified definition can write another symbol and is therefore depth-sensitive.
     symbol_has_placements: HashMap<String, bool>,
     /// The document's symbols, found by name ([`vectorcraft_doc::SymbolBoxes::symbol`]) in time
     /// independent of how many symbols the document holds.

@@ -230,10 +230,14 @@ fn listed_nodes(tree: &DocLayers<'_>, filter: &LayerFilter) -> Vec<NodeId> {
         let mut any = false;
         for row in tree.children(parent) {
             let at = out.len();
+            if let RowId::Node(id) = &row {
+                out.push(*id);
+            }
             let inner = if filtered || tree.is_open(&row) { walk(tree, filter, Some(&row), out) } else { false };
             let keep = !filtered || inner || tree.listed(&row, filter);
-            if keep && let RowId::Node(id) = row {
-                out.insert(at, id);
+            if !keep {
+                // No descendant was kept either. Discard the provisional row without shifting any retained children.
+                out.truncate(at);
             }
             any |= keep;
         }
@@ -261,12 +265,12 @@ pub(super) fn target_marks(targeted: bool, styled: bool) -> (Option<f32>, Option
     (targeted.then_some(TARGET_RING), styled.then_some(mark))
 }
 
-/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group or layer:
-/// it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
+/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group, layer or
+/// blend: it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
 /// isolation, knockout or an opacity mask) is not the default.
 pub(super) fn has_styled_target(n: &Node) -> bool {
     !n.appearance.is_basic()
-        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.appearance.items.is_empty())
+        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.appearance.items.is_empty())
         || !n.has_default_transparency()
 }
 
