@@ -2910,7 +2910,8 @@ given in `flattener` are not used). In every PDF, an opaque image alone in a cli
 125,000 pt where the page shows it is written once for each of several shorter parts of the path, which overlap; the file holds the image once.
 When that path holds one more clipping path around the image, as when the image is also clipped to the pixels its art
 paints, each part is in both paths, so the gaps stay open. The path stays whole when it has a fill, when the inner path has a fill or a stroke, when the image or the group of the inner path
-has opacity, a blend mode, an effect or an opacity mask, when the image has a color or a distortion, and when it needs more than 128 parts or its detail is too dense to divide. Layers the file leaves out (non-printing ones, unless
+has opacity, a blend mode, an effect or an opacity mask, when the image has a color or a distortion, when it needs more than 128 parts or its detail is too dense to divide, and when a part is more than
+32,767 pt from the document's origin in a PDF 1.3, PDF 1.4 or PDF/A file. Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops

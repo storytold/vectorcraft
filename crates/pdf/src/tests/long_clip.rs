@@ -230,6 +230,24 @@ fn the_parts_on_a_page_in_larger_units_are_as_short_in_points() {
     assert!(outlines.len() > 2 && outlines.iter().all(|l| l * 1.389 <= LONGEST), "{outlines:?}");
 }
 
+/// PDF 1.3 and 1.4 files hold no fractions past 32,767, where parts can meet: a path that far along
+/// the page stays whole, and the file is written.
+#[test]
+fn a_long_clipping_path_far_along_a_page_stays_whole_in_early_files() {
+    let along = Affine::translate((39_000.0, 0.0));
+    let mut d = squares(300, 255, |clip, image| {
+        let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&mut clip.kind, &mut image.kind) else { panic!("not a path and an image") };
+        *path = path.transformed(along);
+        im.xf = along * im.xf;
+    });
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 40_000.0, 600.0);
+    for (version, whole) in [("1.4", 1), ("1.7", 0)] {
+        let settings = json!({"compatibility": version, "longPagesInPoints": true, "compression": {"compressText": false}});
+        let outlines = clip_outlines(&pdf_with(&d, settings));
+        assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), whole, "{version}: {outlines:?}");
+    }
+}
+
 /// A color mask draws other pixels than the image's own.
 #[test]
 fn a_color_mask_that_shows_through_keeps_its_long_clipping_path_whole() {

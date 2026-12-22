@@ -116,6 +116,9 @@ pub(crate) struct Exporter<'a> {
     /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
     /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
     see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
+    /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
+    /// bytes, which the kept image holds.
+    opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
