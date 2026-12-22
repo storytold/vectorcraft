@@ -205,8 +205,8 @@ impl<'a> Writer<'a> {
 
     // ---------- layers and objects ----------
 
-    /// `name` with each character outside Windows-1252 (the encoding type and names are written
-    /// in) replaced by `?`; adds the warning `warning` when it replaces one.
+    /// `name` with each character outside Windows-1252 (the encoding names are written in)
+    /// replaced by `?`; adds the warning `warning` when it replaces one.
     pub(super) fn latin_name(&mut self, name: &str, warning: &str) -> String {
         let mut lost = false;
         let kept = name
@@ -226,7 +226,7 @@ impl<'a> Writer<'a> {
         kept
     }
 
-    /// A layer's name as a PostScript string in Windows-1252, like the type; a character outside it
+    /// A layer's name as a PostScript string in Windows-1252; a character outside it
     /// is written as `?`, with a warning.
     fn layer_name(&mut self, name: &str) -> String {
         latin_string(&self.latin_name(name, LAYER_NAME))

@@ -1,7 +1,7 @@
 use super::writer::Writer;
 use super::{
-    Affine, AreaOptions, BezPath, CharPosition, CharStyle, CompositeFont, Document, Gradient, GradientKind, Paint, ParaStyle, PathAlign, PathEffect,
-    StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
+    Affine, Arc, AreaOptions, BezPath, CharAlign, CharPosition, CharStyle, CompositeFont, Document, GlyphForm, Gradient, GradientKind, LeadingModel,
+    Paint, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun, Write, japanese_code, latin, ps, with_selectors,
 };
 
 /// A gradient definition: `%AI5_BeginGradient: (name)`, `(name) type stops Bd`, `[`, the stops
@@ -111,12 +111,11 @@ pub(super) fn in_japanese(text: &str) -> bool {
 
 /// Can the strings of a run in style `st` hold its characters `text`? Each is in Windows-1252, or
 /// each of the others is in the Japanese encoding and the run's font is a Japanese one. An installed
-/// font is Japanese when it has kana, and it must have a glyph for each of the others too: the file
+/// font is Japanese when it has あ or ア, and it must have a glyph for each of the others too: the file
 /// names one font for the run, not the one the canvas draws a missing glyph in. A font that isn't
-/// installed is taken as Japanese when the run has kana, ideographs or full-width characters, not
-/// only characters the encoding shares with other scripts (Greek, Cyrillic, arrows). A character in
-/// Windows-1252 that the font lacks stays text in its font, as in a run of only those.
-fn encodable(text: &str, st: &CharStyle) -> bool {
+/// installed is taken as Japanese when any run in the same family has kana, ideographs or full-width
+/// characters. Windows-1252 characters stay text even when the font lacks their glyphs.
+fn encodable(text: &str, st: &CharStyle, japanese_family: bool) -> bool {
     if !in_japanese(text) {
         return true;
     }
@@ -124,9 +123,9 @@ fn encodable(text: &str, st: &CharStyle) -> bool {
         return false;
     }
     let mut others = with_selectors(text).map(|(c, _)| c).filter(|&c| latin::encode(c).is_none());
-    match vectorcraft_text::FontDb::global().face_version(&st.font_family, &st.font_style, st.font_version.as_deref()) {
-        Some(face) => face.covers('あ') && others.all(|c| c.is_whitespace() || face.covers(c)),
-        None => others.any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')),
+    match named_face(st) {
+        Some(face) => (face.covers('あ') || face.covers('ア')) && others.all(|c| c.is_whitespace() || face.covers(c)),
+        None => japanese_family,
     }
 }
 
@@ -135,6 +134,12 @@ fn encodable(text: &str, st: &CharStyle) -> bool {
 /// ([`encodable`]), filled and stroked with colours?
 pub(super) fn holds_as_text(t: &TextObject) -> bool {
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. } | Paint::None);
+    let japanese_families: std::collections::HashSet<_> = t
+        .runs
+        .iter()
+        .filter(|r| r.text.chars().any(|c| matches!(c, '\u{3000}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')))
+        .map(|r| r.style.font_family.as_str())
+        .collect();
     !t.vertical
         && t.ruby.is_empty()
         && !t.stacks_warichu()
@@ -146,7 +151,7 @@ pub(super) fn holds_as_text(t: &TextObject) -> bool {
                 // Long dash lists can reject the entire AI file. Keep their glyph paint by
                 // taking the existing type-outline path instead of writing a solid stroke.
                 && (!r.style.has_stroke() || crate::ai_ops::dash_fits(&r.style.stroke_layer()))
-                && encodable(&shown_text(r), &r.style)
+                && encodable(&shown_text(r), &r.style, japanese_families.contains(r.style.font_family.as_str()))
         })
 }
 
@@ -161,10 +166,14 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
             // Its text operators (§15.4) have no Insert Aki.
             || s.aki_left != 0.0
             || s.aki_right != 0.0
+            || s.tsume != 0.0
+            || s.char_align != CharAlign::default()
             || !s.features.is_empty()
+            || s.glyph_form != GlyphForm::default()
+            || s.glyph_alternate.is_some()
             || !s.font_axes.is_empty()
     };
-    let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty() || p.list.is_some();
+    let para_lost = |p: &ParaStyle| p.space_after != 0.0 || !p.tabs.is_empty() || p.list.is_some() || p.leading_model != LeadingModel::default();
     t.runs.iter().any(|r| run_lost(&r.style))
         || t.paragraph_styles().iter().any(para_lost)
         || (t.runs.iter().any(|r| in_japanese(&shown_text(r))) && lost_japanese_attributes(t))
@@ -181,19 +190,18 @@ pub(super) fn lost_attributes(t: &TextObject) -> bool {
         || several_paths(&t.kind)
 }
 
-/// Has Japanese type `t` settings for Japanese type that the file is written without: tsume,
-/// Proportional Metrics and Character Alignment, and a paragraph's mojikumi, kinsoku, burasagari,
-/// repeated-character processing and leading model?
+/// Has type `t` settings that change only Japanese type and that the file is written without:
+/// Proportional Metrics, and a paragraph's mojikumi, kinsoku, burasagari and repeated-character
+/// processing?
 fn lost_japanese_attributes(t: &TextObject) -> bool {
-    let run = |s: &CharStyle| s.tsume != 0.0 || s.proportional_metrics || s.char_align != CharStyle::default().char_align;
     let default = ParaStyle::default();
     let settings = |p: &ParaStyle| {
         (
-            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.leading_model, p.burasagari),
+            (p.mojikumi, p.mojikumi_before_roman, p.mojikumi_after_roman, p.burasagari),
             (p.kinsoku, p.kinsoku_set.clone(), p.kinsoku_type, p.bunri_kinshi, p.kurikaeshi_moji_shori),
         )
     };
-    t.runs.iter().any(|r| run(&r.style)) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
+    t.runs.iter().any(|r| r.style.proportional_metrics) || t.paragraph_styles().iter().any(|p| settings(p) != settings(&default))
 }
 
 /// Does type on a path `t` end before its path does (an open path's end, or once around a
@@ -211,11 +219,26 @@ fn several_paths(kind: &TextKind) -> bool {
     path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() > 1
 }
 
-/// The font type in style `st` is set in: its PostScript name, whether it's TrueType, and its
-/// ascent and descent (ems). A font that isn't installed is named after its family and style.
-pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
+/// The document or installed face that type in style `st` is written in; `None` for a family that
+/// is missing, which the file names itself. A family name that no PostScript name can be made from
+/// (other than ASCII) gives the face the canvas draws the type in instead.
+fn named_face(st: &CharStyle) -> Option<Arc<vectorcraft_text::FontFace>> {
     let db = vectorcraft_text::FontDb::global();
-    match db.face_version(&st.font_family, &st.font_style, st.font_version.as_deref()) {
+    let family = &st.font_family;
+    if st.file_font_id.is_some_and(|id| db.is_file_font(id)) {
+        return db.style_face(st);
+    }
+    if family.is_ascii() && family.contains(|c: char| c.is_ascii_alphanumeric()) && !db.has_family(family) {
+        return None;
+    }
+    db.face_version(family, &st.font_style, st.font_version.as_deref())
+}
+
+/// The font type in style `st` is written in: its PostScript name, whether it's TrueType, and its
+/// ascent and descent (ems). A font that isn't installed is named after its family and style,
+/// or the face it is drawn in if its family name is non-ASCII.
+pub(super) fn font_of(st: &CharStyle) -> (String, bool, f64, f64) {
+    match named_face(st) {
         Some(face) => {
             let (ascent, descent) = face.vertical_metrics();
             let em = face.units_per_em().max(1.0);

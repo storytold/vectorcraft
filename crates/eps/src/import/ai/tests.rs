@@ -5812,6 +5812,9 @@ fn legacy_manual_pair_kerning_is_kept() {
     // Inside a run, the character before it takes the value alone.
     let runs = legacy_kerning(&point_type("(WAVE) Tx\n0 50 Tk", "S"));
     assert_eq!(runs, [(s("WAV"), None, 0.0), (s("E"), Some(50.0), 0.0), (s("S"), None, 0.0)]);
+    // A kanji and its variation selector take the kerning together.
+    let art = point_type("(\\223\\372\\214\\256) Tx\n0 50 Tk", "A").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+    assert_eq!(legacy_kerning(&art), [(s("日"), None, 0.0), (s("鍵\u{e0100}"), Some(50.0), 0.0), (s("A"), None, 0.0)]);
     // `autoKern` 1 gives the pair the automatic kerning, whatever its value.
     let runs = legacy_kerning(&point_type("0 TA\n(AV) Tx\n1 -50 Tk", "A"));
     assert_eq!(runs, [(s("A"), Some(0.0), 0.0), (s("V"), None, 0.0), (s("A"), Some(0.0), 0.0)]);

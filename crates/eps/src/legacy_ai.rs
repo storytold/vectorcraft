@@ -61,7 +61,7 @@
 //! doesn't size), transparent image pixels over white. Hidden objects go to a hidden layer of
 //! their own above their layer, are left out or show, as [`HiddenObjects`] says (in a hidden
 //! layer they stay where they are). Type that text strings can't hold (characters outside
-//! Windows-1252 and the Japanese encoding, Japanese characters an installed font has no glyph for,
+//! Windows-1252 and the Japanese encoding, Japanese characters in a font without kana or without their glyphs,
 //! vertical type, ruby, inline graphics, gradient or pattern fills) is written as its
 //! outlines, and so is type with rotated characters (a text object has no character rotation), and
 //! all type with [`LegacyAiOptions::outline_text`]. Layer, spot color and gradient
@@ -79,8 +79,8 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, AreaOptions, CharPosition, CharStyle, CompositeFont, Document, FillLayer, ImageBlob, Justify, Node, NodeKind, ParaDirection,
-    ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
+    AppearanceItem, AreaOptions, CharAlign, CharPosition, CharStyle, CompositeFont, Document, FillLayer, GlyphForm, ImageBlob, Justify, LeadingModel,
+    Node, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject, TextRun,
 };
 use vectorcraft_effects::stroke;
 
@@ -108,9 +108,9 @@ const MAX_IMAGE_PIXELS: u64 = 1 << 26;
 const HEX_LINE: usize = 60;
 
 pub const SUBLAYERS: &str = "sublayers are written as groups in their top-level layer (legacy .ai files have no sublayers)";
-pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters the font doesn't have, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
+pub const TYPE: &str = "type a legacy .ai can't hold as text (characters outside Windows Latin-1 and its Japanese encoding, Japanese characters in a font without kana or without their glyphs, vertical type, ruby, inline graphics, gradient or pattern fills) is written as outlines";
 pub const ROTATED_TYPE: &str = "type with rotated characters is written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate characters)";
-pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, OpenType features, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, and in Japanese type tsume, Proportional Metrics, Character Alignment, mojikumi, kinsoku, burasagari, repeated-character processing and leading model settings) are left out";
+pub const TYPE_ATTRIBUTES: &str = "type attributes legacy .ai files don't have (underline, strikethrough, optical kerning, small caps, superscript and subscript, Insert Aki, tsume, Character Alignment, OpenType features, alternate glyphs and East Asian glyph forms, Variable Font settings, optical margin alignment, System Layout, fractional widths off, area type options, type on a path's effect, alignment and spacing, an end bracket short of the path's end, subpaths after the first in an area type frame or a type path, space after paragraphs, tabs, bulleted and numbered lists, top-to-top leading, and in Japanese type Proportional Metrics and mojikumi, kinsoku, burasagari and repeated-character processing settings) are left out";
 pub const DYNAMIC_TEXT: &str = "Dynamic Text is written as the sizes the type is drawn at (legacy .ai files don't have it)";
 pub const HIDDEN: &str = "hidden objects are left out (hidden layers are kept, hidden)";
 pub const HIDDEN_LAYER: &str = "hidden objects are moved to a hidden layer above their own (legacy .ai files can hide only layers)";

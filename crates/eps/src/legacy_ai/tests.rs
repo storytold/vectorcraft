@@ -423,7 +423,7 @@ fn write_with(doc: &Document, o: LegacyAiOptions) -> LegacyAiOutput {
 
 /// `doc` as the prolog prints the file written from it with options `o`: without its layers that
 /// don't print, its type as its glyphs' outlines where the writer writes them (all type with
-/// [`LegacyAiOptions::outline_text`], else the type 8-bit text can't hold) and left out where it
+/// [`LegacyAiOptions::outline_text`], else the type text strings can't hold) and left out where it
 /// writes text objects, its
 /// hidden objects shown when `o` writes them visible, and its gradient fills and strokes painted
 /// in their first stop's color.
@@ -2963,22 +2963,22 @@ fn typed_in(family: &str, text: &str, change: impl FnOnce(&mut vectorcraft_doc::
 
 /// Horizontal Japanese type is written as text in its font's Japanese form (`name-83pv-RKSJ-H`,
 /// specification §15.4.12), with é, which that encoding lacks, in the font's Windows-1252 form;
-/// it reads back as one run with its characters, paragraphs and kerning. 鍵 reads back with the
+/// it reads back as one run with its characters and paragraphs. 鍵 reads back with the
 /// variation selector that names the form of the glyph its code stands for, and is written the same
 /// with it.
 #[test]
 fn japanese_type_is_written_as_text_and_reads_back() {
-    let plain = typed_in("Ryumin", "日本 key 鍵\nCafé", |_| ());
+    let plain = typed_in("Missingmincho", "日本 key 鍵\nCafé", |_| ());
     let out = write(&plain);
     assert!(!out.warnings.iter().any(|w| w == TYPE || w == TYPE_ATTRIBUTES), "{:?}", out.warnings);
     let text = String::from_utf8(out.bytes.clone()).unwrap();
     for needle in [
-        "%%DocumentFonts: Ryumin-83pv-RKSJ-H\n%%+ Ryumin\n",
-        "%%IncludeFont: Ryumin-83pv-RKSJ-H\n",
-        "%AI3_BeginEncoding: _Ryumin-83pv-RKSJ-H Ryumin-83pv-RKSJ-H\n\
-         [/_Ryumin-83pv-RKSJ-H/Ryumin-83pv-RKSJ-H 0 1 0 TZ\n%AI3_EndEncoding AdobeType\n",
+        "%%DocumentFonts: Missingmincho-83pv-RKSJ-H\n%%+ Missingmincho\n",
+        "%%IncludeFont: Missingmincho-83pv-RKSJ-H\n",
+        "%AI3_BeginEncoding: _Missingmincho-83pv-RKSJ-H Missingmincho-83pv-RKSJ-H\n\
+         [/_Missingmincho-83pv-RKSJ-H/Missingmincho-83pv-RKSJ-H 0 1 0 TZ\n%AI3_EndEncoding AdobeType\n",
         "(\\223\\372\\226{ key \\214\\256\\r) Tx\n",
-        "(Caf) Tx\n/_Ryumin 12 9 3 Tf\n(\\351) Tx\n",
+        "(Caf) Tx\n/_Missingmincho 12 9 3 Tf\n(\\351) Tx\n",
     ] {
         assert!(text.contains(needle), "missing {needle:?} in\n{text}");
     }
@@ -2989,12 +2989,65 @@ fn japanese_type_is_written_as_text_and_reads_back() {
     let again = String::from_utf8(write(&imported).bytes).unwrap();
     assert!(again.contains("(\\223\\372\\226{ key \\214\\256\\r) Tx\n"), "{again}");
     assert_eq!(back[0].1.runs.len(), 1, "one font: {:?}", back[0].1.runs);
-    assert_eq!(back[0].1.runs[0].style.font_family, "Ryumin");
+    assert_eq!(back[0].1.runs[0].style.font_family, "Missingmincho");
+}
 
-    let kerned = typed_in("Ryumin", "日é本", |t| t.runs[0].style.kerning = Some(40.0));
-    let back = texts(&crate::import(&write(&kerned).bytes).unwrap().document);
-    assert_eq!(back[0].1.plain_text(), "日é本");
-    assert!(back[0].1.runs.iter().all(|r| r.style.kerning == Some(40.0)), "{:?}", back[0].1.runs);
+/// Manual kerning stays with each character of Japanese type, across the switch to the font's
+/// Windows-1252 form, and a kanji and its variation selector stay in one run.
+#[test]
+fn japanese_type_keeps_its_manual_kerning() {
+    let kerned = typed_in("Missingmincho", "鍵é本鍵", |t| (t.runs[0].style.kerning, t.runs[0].style.kerning_before) = (Some(40.0), 20.0));
+    let imported = crate::import(&write(&kerned).bytes).unwrap().document;
+    let runs: Vec<_> = texts(&imported)[0].1.runs.iter().map(|r| (r.text.clone(), r.style.kerning, r.style.kerning_before)).collect();
+    assert_eq!(runs, [("鍵\u{e0100}".to_string(), Some(40.0), 20.0), ("é本鍵\u{e0100}".to_string(), Some(40.0), 0.0)]);
+    assert!(!write(&imported).warnings.iter().any(|w| w == TYPE), "written as text again");
+}
+
+/// A run split by kerning shares the missing font's Japanese encoding.
+#[test]
+fn japanese_type_with_greek_keeps_its_manual_kerning() {
+    let doc = typed_in("Missingmincho", "日Ω", |t| t.runs[0].style.kerning_before = 20.0);
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
+    let imported = crate::import(&out.bytes).unwrap().document;
+    let runs: Vec<_> = texts(&imported)[0].1.runs.iter().map(|r| (r.text.clone(), r.style.kerning_before)).collect();
+    assert_eq!(runs, [("日".to_string(), 20.0), ("Ω".to_string(), 0.0)]);
+    let again = write(&imported);
+    assert!(!again.warnings.iter().any(|w| w == TYPE), "{:?}", again.warnings);
+    assert_eq!(texts(&crate::import(&again.bytes).unwrap().document)[0].1.plain_text(), "日Ω");
+}
+
+/// Half-width kana, a tab, a yen sign and the characters ASCII codes stand for in the Japanese
+/// encoding read back from area type, whose `|` is in the font's Windows-1252 form.
+#[test]
+fn japanese_area_type_keeps_its_one_byte_characters() {
+    let doc = typed_in("Missingmincho", "ｱｲｳ\t¥100 ~|\\ …日本", |t| {
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 150.0, 40.0)) };
+    });
+    let out = write(&doc);
+    let text = String::from_utf8_lossy(&out.bytes);
+    assert!(
+        text.contains(concat!(
+            "(\\261\\262\\263\\t\\\\100 ~) Tx\n",
+            "/_Missingmincho 12 9 3 Tf\n",
+            "(|) Tx\n",
+            "/_Missingmincho-83pv-RKSJ-H 12 9 3 Tf\n",
+            "(\\200 \\201c\\223\\372\\226{) Tx\n",
+        )),
+        "{text}"
+    );
+    let back = texts(&crate::import(&out.bytes).unwrap().document);
+    assert!(matches!(back[0].1.kind, TextKind::Area { .. }));
+    assert_eq!(back[0].1.plain_text(), "ｱｲｳ\t¥100 ~|\\ …日本");
+}
+
+/// Latin type in a font that isn't installed names that font, not the one it is drawn in.
+#[test]
+fn type_in_a_missing_font_names_that_font() {
+    let text = String::from_utf8(write(&typed_in("Missing Sans", "Latin", |_| ())).bytes).unwrap();
+    for needle in ["%%DocumentFonts: MissingSans\n", "\n/_MissingSans 12 9 3 Tf\n", "(Latin) Tx\n"] {
+        assert!(text.contains(needle), "missing {needle:?} in\n{text}");
+    }
 }
 
 /// An installed Japanese font is written by its own name for the characters it has.
@@ -3017,18 +3070,21 @@ fn japanese_type_in_an_installed_font_reads_back_in_it() {
 }
 
 /// Type stays outlines, with the warning, when the Japanese encoding lacks a character (髙) or the
-/// form a variation selector asks for (日 and U+E0100), when
-/// the encoding has the characters but the font isn't Japanese (Greek in a font that has it, or in
-/// one that isn't installed), and when the type is vertical.
+/// form a variation selector asks for (日 and U+E0100), when the encoding has the characters but
+/// the font isn't Japanese (Greek in a font that has it, or in one that isn't installed; 々 in a
+/// font without kana), and when the type is vertical.
 #[test]
 fn type_the_japanese_encoding_cant_hold_is_outlines() {
+    use vectorcraft_text::test_fonts::{RARE_REPEAT_MARK_FAMILY, rare_repeat_mark_font};
+    vectorcraft_text::FontDb::global().add_font(rare_repeat_mark_font().unwrap());
     let latin = vectorcraft_doc::CharStyle::default().font_family;
     for (family, text, vertical) in [
-        ("Ryumin", "髙橋", false),
-        ("Ryumin", "日\u{e0100}本", false),
+        ("Missingmincho", "髙橋", false),
+        ("Missingmincho", "日\u{e0100}本", false),
         (&latin, "Ωmega", false),
-        ("Ryumin", "Ωmega", false),
-        ("Ryumin", "日本", true),
+        ("Missingmincho", "Ωmega", false),
+        (RARE_REPEAT_MARK_FAMILY, "々", false),
+        ("Missingmincho", "日本", true),
     ] {
         let doc = typed_in(family, text, |t| t.vertical = vertical);
         let out = export_legacy_ai(&doc, &LegacyAiOptions::default()).unwrap();
@@ -3037,15 +3093,34 @@ fn type_the_japanese_encoding_cant_hold_is_outlines() {
     }
 }
 
-/// Settings of Japanese type that the file is written without give the warning when the type is
-/// Japanese, and not when it is Latin, where they show nothing.
+/// Mojikumi and Proportional Metrics give the warning that they are left out when the type is
+/// Japanese, and not when it is Latin, where they show nothing. Tsume and an East Asian glyph form
+/// change Latin type too, and give it in either.
 #[test]
 fn japanese_type_settings_are_warned_as_left_out() {
+    use vectorcraft_doc::{Burasagari, CharAlign, GlyphChoice, Kinsoku, KinsokuShoriType, LeadingModel, ParaStyle};
     let warned = |doc: &Document| write(doc).warnings.iter().any(|w| w == TYPE_ATTRIBUTES);
     let mojikumi = vectorcraft_doc::ParaStyle { mojikumi: vectorcraft_doc::Mojikumi::YakumonoHankaku, ..vectorcraft_doc::ParaStyle::default() };
-    assert!(warned(&typed_in("Ryumin", "日本", |t| t.runs[0].style.proportional_metrics = true)));
-    assert!(warned(&typed_in("Ryumin", "日本", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
-    assert!(!warned(&typed_in("Ryumin", "Latin", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.proportional_metrics = true)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(!warned(&typed_in("Missingmincho", "Latin", |t| t.set_paragraph_styles(vec![mojikumi.clone()]))));
+    assert!(warned(&typed_in("Missingmincho", "Latin", |t| t.runs[0].style.tsume = 50.0)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.glyph_form = vectorcraft_doc::GlyphForm::Traditional)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| t.runs[0].style.char_align = CharAlign::EmBoxCenter)));
+    assert!(warned(&typed_in("Missingmincho", "日本", |t| {
+        t.runs[0].style.glyph_alternate = Some(GlyphChoice { ch: '日', gid: 42, font: "Missingmincho".into(), version: "1".into() });
+    })));
+    for para in [
+        ParaStyle { leading_model: LeadingModel::EmBoxTop, ..ParaStyle::default() },
+        ParaStyle { mojikumi_before_roman: Some(25), ..ParaStyle::default() },
+        ParaStyle { kinsoku: Kinsoku::None, ..ParaStyle::default() },
+        ParaStyle { kinsoku_type: KinsokuShoriType::PushInFirst, ..ParaStyle::default() },
+        ParaStyle { bunri_kinshi: true, ..ParaStyle::default() },
+        ParaStyle { burasagari: Burasagari::Standard, ..ParaStyle::default() },
+        ParaStyle { kurikaeshi_moji_shori: true, ..ParaStyle::default() },
+    ] {
+        assert!(warned(&typed_in("Missingmincho", "日本", |t| t.set_paragraph_styles(vec![para]))));
+    }
 }
 
 /// A legacy `.ai` text object has no character rotation: point type and area type with a rotated
