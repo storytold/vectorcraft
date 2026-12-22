@@ -79,6 +79,8 @@ pub(crate) fn colored_plate(opts: &RenderOptions) -> Option<&str> {
 }
 
 /// Whether an effect raster can reuse editing marks without painting them in the current frame.
+/// `node` and the art of each symbol in it count as drawn whatever their own visibility, as
+/// [`crate::Renderer::draw_forced_arc`] draws them. The objects inside keep theirs.
 pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node) -> bool {
     // None is a definition being visited. A cycle can draw a placeholder; completed results
     // are reused so shared symbol and pattern graphs are scanned only once.
@@ -93,16 +95,16 @@ pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node)
         marks
     }
     fn symbol(f: &crate::frame::Frame, name: &str, seen: &mut Definitions) -> bool {
-        definition(format!("symbol:{name}"), seen, |seen| f.symbols.symbol(name).is_some_and(|s| holds(f, &s.art, seen)))
+        definition(format!("symbol:{name}"), seen, |seen| f.symbols.symbol(name).is_some_and(|s| drawn_holds(f, &s.art, seen)))
     }
     fn paint(f: &crate::frame::Frame, paint: &Paint, seen: &mut Definitions) -> bool {
         let Paint::Pattern { pattern, .. } = paint else { return false };
         definition(format!("pattern:{pattern}"), seen, |seen| f.doc.pattern(pattern).is_none_or(|p| p.art.iter().any(|art| holds(f, art, seen))))
     }
     fn holds(f: &crate::frame::Frame, node: &Node, seen: &mut Definitions) -> bool {
-        if crate::node_checks::left_out(f.opts, f.doc, node) {
-            return false;
-        }
+        !crate::node_checks::left_out(f.opts, f.doc, node) && drawn_holds(f, node, seen)
+    }
+    fn drawn_holds(f: &crate::frame::Frame, node: &Node, seen: &mut Definitions) -> bool {
         let own = match &node.kind {
             NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
             NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
@@ -121,7 +123,7 @@ pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node)
                     || r.inline.as_ref().is_some_and(|inline| symbol(f, &inline.symbol, seen))
             }))
     }
-    f.opts.outline || holds(f, node, &mut HashMap::new())
+    f.opts.outline || drawn_holds(f, node, &mut HashMap::new())
 }
 
 /// Whether Proof Colors sends the colors' own numbers to the device it simulates (Preserve CMYK
