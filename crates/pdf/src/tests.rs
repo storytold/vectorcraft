@@ -1722,3 +1722,39 @@ fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
         assert!(v1.iter().any(|p| matches!(p, Paint::Gradient(_))), "the clipped layers with their gradients ({turned:?}): {v1:?}");
     }
 }
+
+/// The mask that carries the opacity of a color glyph's group is filled when the type is scaled
+/// down so far that the page, in the type's own space, is beyond the coordinates a file holds. An
+/// empty mask hides the group.
+#[test]
+fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
+    use kurbo::Shape as _;
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    const FAMILY: &str = "Svgtest Opacity";
+    // Stands in for the SVG importer: a square one em wide that multiplies, in a group at 50%.
+    vectorcraft_text::set_svg_glyph_reader(|_, _, upem, _, _| {
+        let path = PathData::from_bezpath(&Rect::new(0.0, -upem, upem, 0.0).to_path(0.1));
+        let mut square = Node::path(NodeId(u64::MAX), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        square.blend = BlendMode::Multiply;
+        let mut group = Node::group(NodeId(u64::MAX), vec![Arc::new(square)]);
+        group.opacity = 0.5;
+        Some((group, false))
+    });
+    let g = source_sans_gid(SVG_CHAR).unwrap();
+    vectorcraft_text::FontDb::global().add_font(svg_font(FAMILY, &[(g, g, "<svg/>")]).unwrap());
+    for scale in [1.0, 1e-7] {
+        let mut d = doc(100.0, 100.0);
+        d.artboards[0].rect = Rect::new(700.0, 400.0, 1000.0, 500.0);
+        // 24 pt on the page at either scale.
+        let st = CharStyle { font_family: FAMILY.into(), size: 24.0 / scale, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(710.0, 450.0), &SVG_CHAR.to_string(), st);
+        t.xf *= Affine::scale(scale);
+        add(&mut d, Node::new(NodeId(0), NodeKind::Text(Box::new(t))));
+        let mut o = PdfOptions::uncompressed();
+        o.settings.advanced.outline_text = true;
+        let pdf = String::from_utf8_lossy(&export(&d, &o).unwrap()).replace(' ', "");
+        assert!(pdf.contains("/S/Alpha") && pdf.contains("/BM/Multiply"), "the group, through a mask (scale {scale}): {pdf}");
+        // Nothing else on the page is white.
+        assert!(pdf.contains("111rg"), "the mask's fill (scale {scale}): {pdf}");
+    }
+}

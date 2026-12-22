@@ -141,7 +141,8 @@ impl Exporter<'_> {
                 if let Some(text_page) = text_page
                     && let Some(art) = g.placed_colour(Affine::IDENTITY)
                 {
-                    self.node(s, &art, text_page, true);
+                    let shown = self.glyph_page(s, &art, text_page);
+                    self.node(s, &art, shown, true);
                 }
             }
             s.pop();
@@ -559,6 +560,23 @@ impl Exporter<'_> {
         };
         self.fonts.insert(id, font.clone());
         font
+    }
+
+    /// The page to draw color glyph `art` on, in the space of `s`: `page`, or the part of it round
+    /// the art when a mask covering all of `page` can't be written. The page of type scaled down
+    /// very far is too large in the type's own space.
+    fn glyph_page(&self, s: &Surface, art: &Node, page: Rect) -> Rect {
+        // Masks are filled one unit past the page (`cover`).
+        let fits = |b: Rect| writable(s, Affine::IDENTITY, b.inflate(1.0, 1.0));
+        if fits(page) {
+            return page;
+        }
+        let Some(art) = art.visual_bounds_with(&self.symbols) else { return page };
+        let part = |b: Rect| if page.is_finite() { page.intersect(b) } else { b };
+        // With a little room where it fits, so that the edge of a mask does not soften the edge of
+        // the art.
+        let roomy = part(art.inflate(art.width() / 100.0, art.height() / 100.0));
+        if fits(roomy) { roomy } else { part(art) }
     }
 }
 
