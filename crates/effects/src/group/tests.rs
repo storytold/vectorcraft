@@ -2362,6 +2362,151 @@ fn a_compound_shape_takes_a_nested_pathfinder_result() {
     assert!((got - 200.0).abs() < 0.01, "{got}");
 }
 
+/// A green 30 by 30 square with a 10 by 10 hole in its middle, as a compound shape with effect `id`.
+fn framed_shape(id: &str, params: serde_json::Value) -> Node {
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), black());
+    let mut hole = square(12, Rect::new(10.0, 10.0, 20.0, 20.0));
+    hole.extras_mut().shape_mode = ShapeMode::Subtract;
+    let mut g = Node::group(NodeId(10), vec![Arc::new(square(11, Rect::new(0.0, 0.0, 30.0, 30.0))), Arc::new(hole)]);
+    g.extras_mut().compound_shape = true;
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0).into();
+    with_effect(g, effect(id, params))
+}
+
+/// Does `n` take part in an operation around it as one shape without area?
+fn takes_part_without_area(n: &Node) -> bool {
+    let mut out = vec![];
+    leaves(None, n, None, &SymbolNodes::default(), &mut out);
+    matches!(out.as_slice(), [one] if is_empty_operand(one))
+}
+
+/// A compound shape takes part in the operation around it as the shapes its own Pathfinder effect
+/// leaves: Outline leaves the two outlines of an area with a hole, which its fill paints, so the
+/// hole is filled, in a group with an effect and in another compound shape.
+#[test]
+fn a_nested_compound_shapes_outline_takes_part_as_its_outlines() {
+    let framed = || framed_shape("pathfinder.outline", serde_json::json!({}));
+    for op in ["pathfinder.add", "pathfinder.divide"] {
+        for member in [framed(), Node::group(NodeId(13), vec![Arc::new(framed())])] {
+            let g = with_effect(Node::group(NodeId(20), vec![Arc::new(member)]), effect(op, serde_json::json!({})));
+            let out = pathfinder_children(None, &g, None).unwrap();
+            let got: f64 = out.iter().map(|n| area(n)).sum();
+            assert!((got - 900.0).abs() < 0.01, "{op}: {got}");
+            for n in &out {
+                assert_eq!(n.appearance.fill_paint().color(), Some(Color::rgb(0.0, 1.0, 0.0)), "{op}: the compound shape's fill");
+                assert_eq!(n.appearance.items.iter().filter(|i| !i.is_fill() && paints(i)).count(), 1, "{op}: Outline's stroke, once");
+            }
+        }
+    }
+    let mut outer = Node::group(NodeId(20), vec![Arc::new(framed())]);
+    outer.extras_mut().compound_shape = true;
+    let got = po::area(&compound_shape_area(None, &outer, None).unwrap(), FillRule::NonZero).abs();
+    assert!((got - 900.0).abs() < 0.01, "{got}");
+}
+
+/// An effect that leaves nothing of a compound shape's area, or nothing its fills paint, makes it
+/// take part without area: Crop, which has nothing below the area to crop, and Divide with Remove
+/// Unpainted Artwork on a compound shape without a fill.
+#[test]
+fn a_nested_compound_shape_its_effect_leaves_nothing_of_takes_part_without_area() {
+    let mut unfilled = framed_shape("pathfinder.divide", serde_json::json!({"removeUnpainted": true}));
+    unfilled.appearance.items = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).items;
+    let moved = with_effect(framed_shape("pathfinder.crop", serde_json::json!({})), effect("distort.transform", serde_json::json!({"moveH": 2})));
+    let gone = [framed_shape("pathfinder.crop", serde_json::json!({})), unfilled, moved];
+    for (k, gone) in gone.into_iter().enumerate() {
+        assert!(takes_part_without_area(&gone), "member {k}");
+        let gone = Arc::new(gone);
+        assert_eq!(combined(vec![sq(1, 0.0, Color::BLACK), gone.clone()], "pathfinder.intersect"), (0.0, None), "member {k}");
+        let (got, _) = combined(vec![sq(1, 0.0, Color::BLACK), gone], "pathfinder.subtract");
+        assert!((got - 100.0).abs() < 0.01, "member {k}: {got}");
+    }
+}
+
+/// A compound shape's Pathfinder effect runs before its geometry effects, and its opacity and blend
+/// mode apply once to each shape the effect leaves.
+#[test]
+fn a_nested_compound_shapes_effect_runs_before_its_geometry_effects() {
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 100}));
+    let mut shape = with_effect(framed_shape("pathfinder.outline", serde_json::json!({})), moved);
+    (shape.opacity, shape.blend) = (0.5, BlendMode::Multiply);
+    let out = member_leaves(None, &shape, None);
+    let total: f64 = out.iter().map(area).sum();
+    assert_eq!(out.len(), 2, "the outer outline and the hole's: {out:?}");
+    assert!((total - 1000.0).abs() < 0.01, "{total}");
+    let bounds = out.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)).unwrap();
+    assert!((bounds.x0 - 100.0).abs() < 0.01 && (bounds.x1 - 130.0).abs() < 0.01, "{bounds:?}");
+    for n in &out {
+        assert!((n.opacity - 0.5).abs() < 1e-6, "{}", n.opacity);
+        assert_eq!(n.blend, BlendMode::Multiply);
+    }
+}
+
+/// The fills and strokes of a compound shape paint each shape its effect leaves below or above the
+/// stroke Outline gives it, as its contents slot says, and an unplaced gradient spans them all.
+#[test]
+fn a_nested_compound_shapes_paints_keep_their_order_and_gradient() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for slot in [0, 1] {
+        let mut shape = framed_shape("pathfinder.outline", serde_json::json!({}));
+        shape.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(red.clone()))];
+        shape.appearance.set_contents_at(slot);
+        let out = member_leaves(None, &shape, None);
+        assert_eq!(out.len(), 2, "slot {slot}");
+        for n in &out {
+            let fills: Vec<bool> = n.appearance.items.iter().map(|i| i.is_fill()).collect();
+            assert_eq!(fills, [slot == 1, slot == 0], "slot {slot}: bottom to top");
+        }
+    }
+    // Two squares apart, 0 to 10 and 20 to 30, are two pieces of Divide.
+    use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let place = |a: &Appearance| -> GradientGeom {
+        let Paint::Gradient(g) = a.fill_paint() else { panic!("a gradient fill: {a:?}") };
+        g.geom.expect("placed")
+    };
+    let mut shape = with_effect(
+        Node::group(NodeId(10), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]),
+        effect("pathfinder.divide", serde_json::json!({})),
+    );
+    shape.extras_mut().compound_shape = true;
+    shape.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(gradient))];
+    let mut whole = (*shape.appearance).clone();
+    whole.pin_gradients(Rect::new(0.0, 0.0, 30.0, 10.0));
+    let want = place(&whole);
+    let out = member_leaves(None, &shape, None);
+    assert_eq!(out.len(), 2, "{out:?}");
+    for n in &out {
+        assert!((area(n) - 100.0).abs() < 0.01);
+        let got = place(&n.appearance);
+        assert!(got.start.distance(want.start) < 0.01 && got.end.distance(want.end) < 0.01, "one gradient across both: {got:?}, not {want:?}");
+    }
+}
+
+/// Past the budget a compound shape's members take part as their own shapes, as without an effect,
+/// and an evaluation that requires whole effects fails.
+#[test]
+fn a_nested_compound_shape_past_its_budget_takes_part_as_its_members() {
+    for id in ["pathfinder.divide", "pathfinder.outline"] {
+        let mut shape = crossing_bars(130, id);
+        shape.extras_mut().compound_shape = true;
+        assert_eq!(member_leaves(None, &shape, None).len(), 260, "{id}");
+        assert_eq!(crate::try_whole_effects(|| member_leaves(None, &shape, None).len()), Err(crate::IncompleteEffect), "{id}");
+    }
+}
+
+/// A Trap effect or a hidden Pathfinder effect on a nested compound shape leaves its area, with the
+/// hole.
+#[test]
+fn a_nested_compound_shape_without_an_operation_takes_part_as_its_area() {
+    let mut hidden = framed_shape("pathfinder.outline", serde_json::json!({}));
+    hidden.appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    for shape in [framed_shape(crate::trap::TRAP, serde_json::json!({})), hidden] {
+        let (got, _) = combined(vec![Arc::new(shape)], "pathfinder.add");
+        assert!((got - 800.0).abs() < 0.01, "{got}");
+    }
+}
+
 /// A Trap effect has a limit of its own, on the pairs of shapes near each other, which shapes that
 /// don't overlap can pass: it then adds no traps and is incomplete.
 #[test]

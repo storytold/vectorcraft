@@ -227,6 +227,33 @@ fn make(s: &mut Session, mode: &str) -> NodeId {
     NodeId(run(s, "object.compoundShape.make", json!({"mode": mode}))["id"].as_u64().unwrap())
 }
 
+/// A compound shape made with another in front takes that one's fills and strokes, without the
+/// stroke that an Outline effect on the front one gives its outlines. When a Crop effect leaves
+/// nothing of the front one, the square behind it gives the paint.
+#[test]
+fn a_compound_shape_takes_the_paint_of_a_member_shape_with_a_pathfinder_effect() {
+    let paints = |effect: Option<&str>| {
+        let (mut s, _, _) = two_squares();
+        let inner = make(&mut s, "add");
+        if let Some(id) = effect {
+            let effect = vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible: true };
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(inner).unwrap().appearance.effects.push(effect);
+        }
+        let back = square(&mut s, 200.0, "#00ff00");
+        run(&mut s, "object.arrange.sendToBack", json!({}));
+        run(&mut s, "select.set", json!({"ids": [back.0, inner.0]}));
+        let outer = make(&mut s, "add");
+        [outer, inner, back].map(|id| node(&s, id).appearance.items.clone())
+    };
+    for effect in [None, Some("pathfinder.outline")] {
+        let [outer, front, back] = paints(effect);
+        assert_eq!(outer, front, "{effect:?}");
+        assert_ne!(outer, back, "{effect:?}");
+    }
+    let [outer, _, back] = paints(Some("pathfinder.crop"));
+    assert_eq!(outer, back);
+}
+
 /// The area compound shape `id` draws, symbol instances among its members as their symbols' art.
 fn drawn(s: &Session, id: NodeId) -> f64 {
     let d = &s.doc().unwrap().doc;

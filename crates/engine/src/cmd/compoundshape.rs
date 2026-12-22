@@ -235,6 +235,20 @@ fn adds_no_area(d: &Document, n: &Node, hook: effects::OutlineHook) -> bool {
 /// that has a shape. A shape taken from inside a group, or from the art of a blend, an envelope or
 /// a warped group, also takes that object's opacity and blend mode.
 fn top_style(d: &Document, n: &Node, hook: effects::OutlineHook) -> Option<Style> {
+    // A compound shape gives its own paint, not that of the pieces its Pathfinder effects leave, and
+    // none when they leave nothing.
+    let area;
+    let n = if n.is_compound_shape() && n.appearance.effects.iter().any(|e| effects::is_pathfinder(&e.id)) {
+        if effects::member_leaves(Some(d), n, Some(hook)).is_empty() {
+            return None;
+        }
+        let mut plain = n.clone();
+        plain.appearance.effects.retain(|e| !effects::is_pathfinder(&e.id));
+        area = plain;
+        &area
+    } else {
+        n
+    };
     if let Some(art) = effects::shape_art(Some(d), n, Some(hook)) {
         let mut lv = vec![];
         pf_leaves(d, &art, &mut lv);
