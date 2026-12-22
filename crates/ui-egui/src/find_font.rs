@@ -393,12 +393,16 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
         d.used = used.clone();
         d.offer_folder = offer_folder;
         let action = d.pending.take();
-        Some((d.clone(), action, fresh))
+        // Only a fresh reading or a button action needs a copy outside the host lock.
+        let work = (fresh || action.is_some()).then(|| (d.clone(), action));
+        Some((d.find_in.clone(), work))
     });
-    let Some((mut d, action, fresh)) = taken else { return };
-    if fresh || action.is_some() {
-        d.families = replacement_families(app, &d.replace_from, &used);
-    }
+    let Some((find_in, work)) = taken else { return };
+    let Some((mut d, action)) = work else {
+        app.ui.find_font_in = find_in;
+        return;
+    };
+    d.families = replacement_families(app, &d.replace_from, &used);
     let mut folder = false;
     match action {
         Some(Action::Source(i)) => set_source(app, &mut d, SOURCES.get(i).copied().unwrap_or("system"), &used),

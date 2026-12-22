@@ -280,9 +280,9 @@ fn outlined_glyphs_under_a_varying_soft_mask_are_masked_one_by_one() {
     assert_eq!(masked_outlines(&report.document), 3, "each path has its own mask");
 }
 
-/// A vertical line (upright glyphs) with one glyph filled and stroked: its glyphs aren't kept as
-/// outlines, so it can't come in as the outlines of that glyph alone, losing the glyph filled
-/// only. Every glyph comes in filled (#8015).
+/// A vertical line (upright glyphs) with one glyph filled and stroked stays type: it doesn't come
+/// in as the outlines of that glyph alone, losing the glyph filled only. Every glyph comes in
+/// filled (#8015).
 #[test]
 fn a_vertical_line_with_one_glyph_filled_and_stroked_keeps_every_glyph_filled() {
     let bytes = page_in("Identity-V", |id| format!("1 0 0 rg 0 0 1 RG 2 w {} Tj 2 Tr {} Tj 0 Tr", id(KA), id(SIGN_I)), "", &[], None);

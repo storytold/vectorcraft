@@ -7,6 +7,8 @@ use write_fonts::{
     tables::{glyf::SimpleGlyph, name::Name},
 };
 
+mod cff2;
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Features {
@@ -636,7 +638,56 @@ fn mapped_composition(
         sort_marks(&mut classified, shaper);
         chars = compose_marks(classified, |a, b| shaper.compose(a, b, hebrew_mark_positioning).filter(mapped));
     }
+    if shaper == ShaperNormalization::Khmer {
+        reorder_khmer_prebase(&mut chars, reading);
+    }
     (chars != original).then(|| chars.into_iter().collect())
+}
+
+/// Reorder the pre-base vowel sign and the coeng-ro subscript of a Khmer syllable.
+/// A shaped input can start before a syllable or include the pre-base vowel of the
+/// syllable after it, so preserve those existing prefix forms.
+fn reorder_khmer_prebase(chars: &mut [char], reading: Reading) {
+    const PREBASE: char = '\u{17c1}';
+    const COENG: char = '\u{17d2}';
+    const RO: char = '\u{179a}';
+    let base = |ch| matches!(ch, '\u{1780}'..='\u{17a2}' | '\u{17a5}'..='\u{17b3}' | DOTTED_CIRCLE);
+    let mut start = 0;
+    while start < chars.len() {
+        if !base(chars[start]) || start > 0 && chars[start - 1] == COENG {
+            start += 1;
+            continue;
+        }
+        let after_robatic = |i: usize| {
+            let joiner = matches!(chars.get(i), Some('\u{200c}' | '\u{200d}'));
+            let sign = i + usize::from(joiner);
+            if matches!(chars.get(sign), Some('\u{17c9}' | '\u{17ca}')) { sign + 1 } else { i }
+        };
+        let mut end = after_robatic(start + 1);
+        let mut coeng_ro = None;
+        for _ in 0..2 {
+            if chars.get(end) != Some(&COENG) || !chars.get(end + 1).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if reading == Reading::Shaped && chars[end + 1] == RO && chars.get(end + 2).is_some_and(|&ch| base(ch)) {
+                break;
+            }
+            if chars[end + 1] == RO && coeng_ro.is_none() {
+                coeng_ro = Some(end);
+            }
+            end = after_robatic(end + 2);
+        }
+        let next_base = chars.get(end + 1).is_some_and(|&ch| base(ch))
+            || chars.get(end + 1..end + 3).is_some_and(|prefix| prefix == [COENG, RO]) && chars.get(end + 3).is_some_and(|&ch| base(ch));
+        let prebase = chars.get(end) == Some(&PREBASE) && !(reading == Reading::Shaped && next_base);
+        if let Some(ro) = coeng_ro {
+            chars[start..ro + 2].rotate_right(2);
+        }
+        if prebase {
+            chars[start..=end].rotate_right(1);
+        }
+        start = end + usize::from(prebase);
+    }
 }
 
 /// The Thai and Lao shaper's preprocessing: each sara am becomes nikhahit and sara aa, mapped or not,
@@ -2502,9 +2553,6 @@ fn add_variations(
     cff: bool,
 ) -> Result<(u16, BTreeMap<char, AdvanceVariations>), String> {
     let plan = &letters.plan;
-    if cff {
-        return Err("Choose TTF, WOFF or WOFF2 for variable fonts.".into());
-    }
     let definitions = [
         (!plan.masters.is_empty(), b"wght", "Weight", 400, 400, 900),
         (plan.width_axis, b"wdth", "Width", 75, 100, 100),
@@ -2559,6 +2607,9 @@ fn add_variations(
         |axis: usize, edge: f32| (0..count).map(|i| Tent::new(F2Dot14::from_f32(if i == axis { edge } else { 0. }), None)).collect::<Vec<_>>();
     font.add_table(&Fvar::new(AxisInstanceArrays::new(axes, instances))).map_err(|e| e.to_string())?;
     font.add_table(&Stat::new(stat, values, NameId::new(2))).map_err(|e| e.to_string())?;
+    if cff {
+        return cff2::add(font, letters, count as u16);
+    }
     let has_weight = !plan.masters.is_empty();
     let slant_axis = plan.slant_axis.then_some(usize::from(has_weight) + usize::from(plan.width_axis));
     let space =
@@ -2753,6 +2804,76 @@ mod tests {
     }
 
     #[test]
+    fn variable_otf_preserves_cubic_weight_masters_and_combined_axes() -> Result<(), String> {
+        let mut glyphs = sample();
+        glyphs.glyphs.get_mut(&'B').unwrap().1 = 800;
+        glyphs.glyphs.get_mut(&'C').unwrap().1 = 700;
+        Features {
+            width_axis: true,
+            slant_axis: true,
+            weight_masters: "A=B".into(),
+            intermediate_masters: BTreeMap::from([(650, "A=C".into())]),
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Cubic Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        assert!(face.tables().cff2.is_some());
+        assert!(face.tables().hvar.is_some());
+        assert!(face.tables().gvar.is_none(), "CFF2 uses CharString variation data");
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        assert_eq!(face.variation_axes().len(), 3);
+        for (weight, right, advance) in [(400., 300, 600), (650., 450, 700), (900., 500, 800)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), weight).ok_or("Missing weight axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(right));
+            assert_eq!(face.glyph_hor_advance(id), Some(advance));
+        }
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(375));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), -12.).ok_or("Missing slant axis")?;
+        assert!(face.glyph_bounding_box(id).is_some_and(|r| r.x_max > 500));
+        assert_eq!(face.glyph_hor_advance(id), Some(600));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_obtains_switching_side_bearings_from_the_cubic_outline() -> Result<(), String> {
+        let mut triangle = craft_geom::BezPath::new();
+        triangle.move_to((0., 0.));
+        triangle.line_to((-100., 1000.));
+        triangle.line_to((200., 0.));
+        triangle.close_path();
+        let mut glyphs = Letters::from([('A', (triangle.clone(), 600))]);
+        Features { slant_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Slant Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_eq!(&hvar[12..20], &[0; 8], "Cubic outline bounds supply side bearings when extrema can switch");
+        for (slant, left) in [(0., -100), (-6., 0), (-12., 0)] {
+            face.set_variation(ttf_parser::Tag::from_bytes(b"slnt"), slant).ok_or("Missing slant axis")?;
+            assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(left));
+            assert_eq!(face.glyph_hor_advance(id), Some(600));
+        }
+        let mut glyphs = Letters::from([('A', (triangle, 600))]);
+        Features { width_axis: true, ..Default::default() }.apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Width Proof", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let hvar = face.raw_face().table(ttf_parser::Tag::from_bytes(b"HVAR")).ok_or("Missing HVAR")?;
+        assert_ne!(&hvar[12..16], &[0; 4], "Positive width scaling retains linear side-bearing maps");
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        // Verify the stored metric and HVAR delta directly; ttf-parser's negative
+        // side-bearing convenience accessor adds 0.5 before truncation toward zero.
+        assert_eq!(face.tables().hmtx.and_then(|hmtx| hmtx.side_bearing(id)), Some(-100));
+        assert_eq!(face.tables().hvar.and_then(|hvar| hvar.left_side_bearing_offset(id, face.variation_coordinates())), Some(25.0));
+        assert_eq!(face.glyph_bounding_box(id).map(|bounds| bounds.x_min), Some(-75));
+        assert_eq!(face.glyph_hor_advance(id), Some(450));
+        Ok(())
+    }
+
+    #[test]
     fn linked_metrics_measure_the_exported_advance_of_positioned_marks() -> Result<(), String> {
         use craft_font_metrics::{Link, Links, Metric};
 
@@ -2811,6 +2932,43 @@ mod tests {
         let mut points = OutlinePoints::default();
         face.outline_glyph(id, &mut points).ok_or("Missing glyph outline")?;
         Ok(points.0)
+    }
+
+    #[test]
+    fn variable_otf_keeps_a_thin_contour_alongside_wider_art() -> Result<(), String> {
+        let mut glyphs = sample();
+        let mut alternate = craft_geom::Rect::new(100., 0., 200., 200.).to_path(0.1);
+        alternate.extend(craft_geom::Rect::new(2., 400., 3., 700.).to_path(0.1));
+        glyphs.named_glyphs.insert("A.alt".into(), (alternate, 700));
+        Features {
+            width_axis: true,
+            variation_sequences: vec![VariationSequence { base: 'A', selector: '\u{FE01}', glyph: Some("A.alt".into()) }],
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Narrow Alternate", "", "otf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        let alternate = face.glyph_variation_index('A', '\u{FE01}').ok_or("Missing named alternate")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wdth"), 75.).ok_or("Missing width axis")?;
+        let points = outline_points(&face, alternate)?;
+        let upper: Vec<_> = points.iter().filter(|(_, y)| *y > 300.).map(|(x, _)| *x).collect();
+        let left = upper.iter().copied().reduce(f32::min).ok_or("Missing upper contour")?;
+        let right = upper.iter().copied().reduce(f32::max).ok_or("Missing upper contour")?;
+        assert!(right > left, "the upper contour retains positive width");
+        assert!(points.iter().any(|(x, y)| *x > 50. && *y < 250.), "the wider lower contour stays in place");
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_rejects_weight_master_winding_that_changes_on_the_grid() -> Result<(), String> {
+        let outer = "M-20,-20 L-20,20 L20,20 L20,-20 Z";
+        let base = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1,2 L1,3 Z")).map_err(|error| error.to_string())?;
+        let heavy = craft_geom::BezPath::from_svg(&format!("{outer} M0,0 L1.49,2 L1.51,3 Z")).map_err(|error| error.to_string())?;
+        let mut glyphs = Letters::from([('A', (base, 600)), ('B', (heavy, 600))]);
+        Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
+        let error = export(&glyphs, "Weight Counter", "", "otf").expect_err("rounding reverses the heavy counter");
+        assert!(error.contains("winding"), "{error}");
+        Ok(())
     }
 
     #[test]
@@ -2952,15 +3110,22 @@ mod tests {
         }
         features.weight_masters = "A=B".into();
         features.apply(&mut glyphs)?;
-        assert!(export(&glyphs, "Sample", "", "otf").is_err());
-        let bytes = export(&glyphs, "Sample", "", "ttf")?;
-        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
-        let id = face.glyph_index('A').ok_or("Missing A")?;
-        let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
-        assert_ne!(head[17] & 2, 0);
-        for (w, x) in [(400., 300), (650., 400), (900., 500)] {
-            face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
-            assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+        for kind in ["ttf", "otf"] {
+            let bytes = export(&glyphs, "Sample", "", kind)?;
+            let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            assert!(face.tables().gsub.is_some());
+            assert!(face.is_color_glyph(id));
+            if kind == "otf" {
+                assert!(face.tables().cff2.is_some());
+                assert!(face.tables().hvar.is_some());
+            }
+            let head = face.raw_face().table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+            assert_ne!(head[17] & 2, 0);
+            for (w, x) in [(400., 300), (650., 400), (900., 500)] {
+                face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), w).ok_or("Missing weight axis")?;
+                assert_eq!(face.glyph_bounding_box(id).map(|r| r.x_max), Some(x));
+            }
         }
         Ok(())
     }
@@ -3399,6 +3564,36 @@ mod tests {
         features.ligatures = "\u{17c1}\u{1780}\u{17be}=A".into();
         features.apply(&mut glyphs)?;
         assert_eq!(glyphs.plan.ligatures.get(['\u{17c1}', '\u{1780}', '\u{17be}'].as_slice()), Some(&'A'));
+        Ok(())
+    }
+
+    #[test]
+    fn ligature_rules_follow_khmer_prebase_reordering() -> Result<(), String> {
+        let mut glyphs = sample();
+        let drawing = glyphs[&'A'].clone();
+        glyphs.glyphs.extend(['\u{1780}', '\u{1781}', '\u{179a}', '\u{17d2}', '\u{17c1}'].map(|ch| (ch, drawing.clone())));
+        let mut features = Features::default();
+        for (typed, shaped) in [
+            ("\u{1780}\u{17c1}", "\u{17c1}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{1781}\u{17c1}", "\u{17c1}\u{1780}\u{17d2}\u{1781}"),
+            ("\u{1780}\u{17d2}\u{179a}", "\u{17d2}\u{179a}\u{1780}"),
+            ("\u{1780}\u{17d2}\u{179a}\u{17c1}", "\u{17c1}\u{17d2}\u{179a}\u{1780}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
+        // A pre-base vowel between two bases can belong to the latter syllable.
+        assert_eq!(suggested_input(&mut glyphs, &mut features, "\u{1780}\u{17c1}\u{1781}")?, None);
+        assert!(forms_ligature(&glyphs, "\u{1780}\u{1781}\u{17c1}", 'A')?);
+        for (typed, shaped) in [
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}", "\u{1780}\u{17d2}\u{179a}\u{1781}"),
+            ("\u{1780}\u{1781}\u{17d2}\u{179a}\u{17c1}", "\u{1780}\u{17c1}\u{17d2}\u{179a}\u{1781}"),
+        ] {
+            assert_eq!(suggested_input(&mut glyphs, &mut features, typed)?.as_deref(), Some(shaped));
+            assert_eq!(suggested_input(&mut glyphs, &mut features, shaped)?, None);
+            assert!(forms_ligature(&glyphs, typed, 'A')?, "{typed}");
+        }
         Ok(())
     }
 
@@ -4214,6 +4409,34 @@ mod tests {
         let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 650.)]));
         let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 650")?;
         assert!(caret_positions_fit(carets.iter().copied(), face.advance(gid)));
+        Ok(())
+    }
+
+    #[test]
+    fn variable_otf_carets_correct_proportions_in_a_zero_advance_region() -> Result<(), String> {
+        let rect = |advance| (Rect::new(0., 0., 4., 650.).to_path(0.1), advance);
+        let mut glyphs = Letters::from([('f', rect(9)), ('i', rect(9)), ('ﬁ', rect(9)), ('W', rect(7))]);
+        Features {
+            ligatures: "fffi=ﬁ".into(),
+            ligature_carets: "ﬁ=2+3+4".into(),
+            weight_masters: "ﬁ=W".into(),
+            width_axis: true,
+            ..Default::default()
+        }
+        .apply(&mut glyphs)?;
+        let bytes = export(&glyphs, "Caret Proof", "", "otf")?;
+        let gid = u32::from(ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?.glyph_index('ﬁ').ok_or("Missing ligature")?.0);
+        let db = vectorcraft_text::FontDb::with_font_dirs(vec![]);
+        db.add_font(bytes);
+        let regular = db.face("Caret Proof", "Regular").ok_or("Missing face")?;
+        let face = db.instance(&regular, &BTreeMap::from([("wdth".into(), 75.), ("wght".into(), 900.)]));
+        let carets = face.ligature_carets(gid, 3).ok_or("Missing carets at 75% width and weight 900")?;
+        assert_eq!(face.advance(gid), 5.);
+        assert!(caret_positions_fit(carets.iter().copied(), 5.));
+        for (caret, base) in carets.into_iter().zip([2., 3., 4.]) {
+            let target = base * 5. / 9.;
+            assert!((caret - target).abs() <= 1., "caret {caret}, target {target}");
+        }
         Ok(())
     }
 

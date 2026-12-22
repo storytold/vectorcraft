@@ -31,6 +31,27 @@ fn release_then_make_keeps_the_settings_only_with_the_preference_on() {
     }
 }
 
+/// A make that starts from the last settings keeps their cell and gaps at the copy limit, where a
+/// make from the defaults enlarges its cell.
+#[test]
+fn a_dense_grid_keeps_the_last_settings_at_the_copy_limit() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = rect(&mut s, 0.0, 0.0, 0.02, 1.0);
+    select(&mut s, &[boundary, source]);
+    s.execute("object.repeater.make", &json!({"clipped": false, "spaceX": 0})).unwrap();
+    let dense = info(&mut s);
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    select(&mut s, &[boundary, source]);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let again = info(&mut s);
+    assert_eq!(again["copies"].as_u64(), Some(vectorcraft_doc::repeater::MAX_REPEATER_CELLS as u64));
+    for key in ["extentW", "extentH", "spaceX", "spaceY"] {
+        assert_eq!(again[key], dense[key], "{key}");
+    }
+}
+
 /// Release makes the released Repeater the one new Repeaters start from, and the Repeaters made
 /// while the preference is off count once it is turned on.
 #[test]
