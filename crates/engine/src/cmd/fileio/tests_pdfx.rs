@@ -465,6 +465,40 @@ fn a_clip_groups_own_paint_counts_around_a_fold_line() {
     }
 }
 
+/// A 20 pt cut line stroke on the trim edge reaches past a 9 pt bleed, and still the fill of the
+/// group or layer that holds the line warns where it stops at the trim edge.
+#[test]
+fn a_wide_fold_line_does_not_hide_the_fill_of_what_holds_it() {
+    const TRIM: [f64; 4] = [0.0, 0.0, 200.0, 100.0];
+    let mut silent = Vec::new();
+    for container in ["group", "group of a clip group", "clip group", "layer", "clipping layer"] {
+        let mut s = bleed_session(json!(9));
+        // The outer group's fill paints the region of the clip group in it, not the smaller cut line.
+        let line = cut_line(&mut s, if container == "group of a clip group" { [20.0, 20.0, 60.0, 60.0] } else { TRIM });
+        s.execute("stroke.set", &json!({"ids": [line], "weight": 20})).unwrap();
+        let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+        let clip = container.contains("clip").then(|| plain_rect(&mut s, TRIM));
+        let mut filled = match container {
+            "group" => s.execute("object.group", &json!({"ids": [line]})).unwrap()["id"].clone(),
+            "layer" | "clipping layer" => layer.clone(),
+            _ => s.execute("object.clippingMask.make", &json!({"ids": [line, clip]})).unwrap()["id"].clone(),
+        };
+        if container == "group of a clip group" {
+            filled = s.execute("object.group", &json!({"ids": [filled]})).unwrap()["id"].clone();
+        }
+        if container == "clipping layer" {
+            s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+        }
+        assert!(short_of_bleed(&mut s).is_empty(), "{container}: the cut line alone");
+        s.execute("appearance.addFill", &json!({"ids": [filled]})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [filled], "item": 0, "color": "#ff0000"})).unwrap();
+        if short_of_bleed(&mut s).len() != 1 {
+            silent.push(container);
+        }
+    }
+    assert!(silent.is_empty(), "no warning for the fill of: {silent:?}");
+}
+
 /// The art of another artboard is looked for in a page's bleed by the same rule: a cut line there
 /// doesn't warn, the same line without a role or with a fill does.
 #[test]

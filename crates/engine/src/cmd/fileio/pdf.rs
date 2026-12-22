@@ -382,10 +382,10 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
             }
         }
     };
-    // Each object with the clipping path of the layers above it, and the roles its fold lines have: a
-    // layer's own fills and strokes paint its members' outlines, fold lines included.
-    let mut stack: Vec<(&Node, Option<craft_geom::Rect>, Option<&RoleTable>)> = doc.layers.iter().map(|l| (&**l, None, Some(&roles))).collect();
-    while let Some((n, clip, roles)) = stack.pop() {
+    // Each object with the clipping path of the layers above it, and whether one of them paints its
+    // outline: a layer's own fills and strokes paint its members' outlines, fold lines included.
+    let mut stack: Vec<(&Node, Option<craft_geom::Rect>, bool)> = doc.layers.iter().map(|l| (&**l, None, false)).collect();
+    while let Some((n, clip, outlined)) = stack.pop() {
         if let NodeKind::Layer { template, printable, children, clip: clipping, .. } = &n.kind {
             // An opacity mask decides what shows, so a masked layer's art is not measured.
             if !n.visible || *template || !(*printable || non_printing) || n.opacity <= 0.0 || n.extras().mask.is_some() {
@@ -393,24 +393,24 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
             }
             // A clipping layer's first child clips the others, and its fills and strokes are an
             // object of their own, together with the layer's own, which paint the region it clips to.
-            let (inner, members, roles) = if *clipping {
+            let (inner, members, outlined) = if *clipping {
                 let Some(own) = clip_region(children, &symbols) else { continue };
                 let inner = clip.map_or(own, |c| c.intersect(own));
-                let painted = match children.first().map(|first| clip_paint_drawn(first, inner, &symbols, roles)) {
+                let painted = match children.first().map(|first| clip_paint_drawn(first, inner, &symbols, Some(&roles))) {
                     Some(Drawn::Bounds(b)) => Some(b),
                     _ => None,
                 };
-                if let Some(b) = craft_geom::union_opt(painted, paints_itself(n).then_some(inner)) {
+                if let Some(b) = craft_geom::union_opt(painted, (outlined || paints_itself(n)).then_some(inner)) {
                     check(clip.map_or(b, |c| c.intersect(b)));
                 }
-                (Some(inner), children.get(1..).unwrap_or_default(), roles)
+                (Some(inner), children.get(1..).unwrap_or_default(), false)
             } else {
-                (clip, &children[..], roles.filter(|_| !paints_itself(n)))
+                (clip, &children[..], outlined || paints_itself(n))
             };
-            stack.extend(members.iter().map(|c| (&**c, inner, roles)));
+            stack.extend(members.iter().map(|c| (&**c, inner, outlined)));
             continue;
         }
-        let Drawn::Bounds(b) = drawn_bounds(n, &symbols, roles) else { continue };
+        let Drawn::Bounds(b) = drawn_bounds(n, &symbols, Some(&roles), outlined) else { continue };
         let b = clip.map_or(b, |c| c.intersect(b));
         check(b);
     }
@@ -495,12 +495,14 @@ fn without_role_stroke<'a>(n: &'a Node, roles: Option<&RoleTable>) -> std::borro
 /// paint nothing else ([`fold_line_only`], by `roles`) draw nothing, and a fold line that paints
 /// more is measured without its role's stroke ([`without_role_stroke`]). A group that paints fills or
 /// strokes of its own counts for them even when all it holds is fold lines: without a clipping path
-/// they paint its members' outlines, so its members are measured without `roles`, and in a clip group
-/// they paint the region it clips to, which is measured whole. Art
+/// they paint its members' outlines, and in a clip group the region it clips to, which is measured
+/// whole. `outlined` says that a group or layer above `n` paints its outline that way: a fold line
+/// then counts by its outline, still without its role's stroke, which must not hide that the paint
+/// stops short. Art
 /// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
 /// an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
-fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<&RoleTable>) -> Drawn {
-    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) || fold_line_only(n, roles) {
+fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<&RoleTable>, outlined: bool) -> Drawn {
+    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) || (!outlined && fold_line_only(n, roles)) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
@@ -509,10 +511,10 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<
     if vectorcraft_brush::reach(n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
         return Drawn::Unknown;
     }
-    let members = |children: &[Arc<Node>], roles: Option<&RoleTable>| {
+    let members = |children: &[Arc<Node>], outlined: bool| {
         let mut out = Some(None);
         for c in children {
-            out = match (out, drawn_bounds(c, symbols, roles)) {
+            out = match (out, drawn_bounds(c, symbols, roles, outlined)) {
                 (None, _) | (_, Drawn::Unknown) => None,
                 (Some(acc), Drawn::Bounds(b)) => Some(craft_geom::union_opt(acc, Some(b))),
                 (keep, Drawn::Nothing) => keep,
@@ -522,15 +524,16 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes, roles: Option<
     };
     let measured = match &n.kind {
         // A group's own fills and strokes paint its members' outlines, fold lines included.
-        NodeKind::Group { clip: false, .. } => match members(n.editing_children(), roles.filter(|_| !paints_itself(n))) {
+        NodeKind::Group { clip: false, .. } => match members(n.editing_children(), outlined || paints_itself(n)) {
             Some(art) => art.and_then(|_| n.visual_of_members(std::iter::once(art))),
             None => return Drawn::Unknown,
         },
         NodeKind::Group { clip: true, children } => {
             let Some(region) = clip_region(children, symbols) else { return Drawn::Nothing };
-            let Some(art) = members(children.get(1..).unwrap_or_default(), roles) else { return Drawn::Unknown };
-            // A clip group's own fills and strokes paint the region it clips to, not its members' outlines.
-            let art = if paints_itself(n) { Some(region) } else { art.map(|a| region.intersect(a)) }.filter(|b| b.area() > 0.0);
+            let Some(art) = members(children.get(1..).unwrap_or_default(), false) else { return Drawn::Unknown };
+            // A clip group's own fills and strokes, and those of a group above it, paint the region it
+            // clips to, not its members' outlines.
+            let art = if outlined || paints_itself(n) { Some(region) } else { art.map(|a| region.intersect(a)) }.filter(|b| b.area() > 0.0);
             match children.first().map_or(Drawn::Nothing, |first| clip_paint_drawn(first, region, symbols, roles)) {
                 Drawn::Unknown => return Drawn::Unknown,
                 Drawn::Bounds(b) => craft_geom::union_opt(art, Some(b)),
@@ -562,7 +565,7 @@ fn clip_paint_drawn(clip: &Node, region: craft_geom::Rect, symbols: &vectorcraft
     let mut out = None;
     for (part, clipped) in [(paint.background, false), (paint.fill, true), (paint.stroke, false)] {
         let Some(part) = part else { continue };
-        match drawn_bounds(&part, symbols, None) {
+        match drawn_bounds(&part, symbols, None, false) {
             Drawn::Unknown => return Drawn::Unknown,
             Drawn::Nothing => {}
             Drawn::Bounds(b) => {
