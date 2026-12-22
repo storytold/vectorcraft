@@ -87,6 +87,14 @@ pub(crate) fn revolve_editing(app: &VectorcraftApp) -> bool {
     crate::dialogs::three_d::editing_current_drawing(app)
 }
 
+/// Whether `tool`'s widgets include a Repeater's handles for the selection. The Home screen shows no widgets.
+pub(crate) fn repeater_handles_shown(app: &VectorcraftApp, tool: &str) -> bool {
+    !crate::menus::home_showing(app)
+        && app.ui.view.bounding_box
+        && selection_widgets::shown(app, tool).selecting
+        && app.session.active().is_some_and(|st| vectorcraft_tools::repeater::RepeaterHandles::offered(&st.doc, &st.selection))
+}
+
 /// The arrows the canvas takes with nothing in the window focused, as it takes every arrow while it has the focus:
 /// each modifier combination. A plain arrow nudges, Shift ten times as far, Alt nudges a copy, and an arrow an app
 /// command is bound to runs it ([`tool_adapter`]).
@@ -627,7 +635,10 @@ fn show_body(
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
-    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, marks, |ui| {
+        selection::show_outline_registrations(app, ui, space);
+        selection::show(app, ui, space, win, kind);
+    });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);

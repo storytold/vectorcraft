@@ -188,7 +188,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
 }
 
 /// The note for an image that couldn't be decoded and drew nothing.
-pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+pub const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
@@ -214,6 +214,18 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let drawn = draw();
     (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
+}
+
+/// What a PNG export of `s`'s document on `background` renders with when it is given no other
+/// options: [`RasterExportOptions`]' own, with pure CMYK black as Appearance of Black › Printing /
+/// Exporting sets it.
+///
+/// [`RasterExportOptions`]: vectorcraft_render::encode::RasterExportOptions
+pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOptions {
+    use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
+
+    let rich_black = s.prefs.black_output == "rich";
+    RasterExportOptions { background: Some(background), rich_black, ..Default::default() }.render_options(RasterFormat::Png)
 }
 
 /// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
@@ -497,6 +509,34 @@ fn raster_image_with_compression(
     use effects::stroke::{record_raster_lobe_fallback, tracks_raster_lobe_fallbacks, with_lobe_fallback, without_lobe_fallback};
 
     let make = |d: &mut Document| make_raster_image(d, n, below, members, compression, cache, report);
+    let make = |d: &mut Document| {
+        if !vectorcraft_render::tracks_band_fallback_images() {
+            return make(d);
+        }
+        // The image holds the fallbacks drawn while it was made, those of the images made inside
+        // it included: the ones given to those images move to it.
+        let (given, before) = (vectorcraft_render::band_fallbacks_given(), vectorcraft_render::rasterize_band_fallbacks());
+        let image = make(d);
+        let drawn = vectorcraft_render::rasterize_band_fallbacks().wrapping_sub(before);
+        // Without an image the fallbacks stay with nothing, and the export counts them as written.
+        if drawn > 0
+            && let Some(image) = &image
+        {
+            let inside = vectorcraft_render::band_fallbacks_given().wrapping_sub(given);
+            let mut bytes = vec![];
+            vectorcraft_doc::swatches::walk_with_masks(image, &mut |n| {
+                if let NodeKind::Image(im) = &n.kind
+                    && let Some(blob) = d.image_blob(im)
+                {
+                    bytes.push(blob.bytes.clone());
+                }
+            });
+            if !bytes.is_empty() {
+                vectorcraft_render::give_band_fallbacks(drawn.wrapping_sub(inside), &bytes);
+            }
+        }
+        image
+    };
     if !tracks_raster_lobe_fallbacks() {
         return make(d);
     }

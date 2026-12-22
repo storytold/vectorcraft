@@ -139,6 +139,30 @@ fn artboard_colors_and_editing_layers_are_drawn_as_a_png_export_draws_them() {
     same(&mut s, "symbol editing");
 }
 
+/// Pure CMYK black is drawn as Appearance of Black › Printing / Exporting (`blackOutput`) sets it,
+/// as in a PNG export, whatever the canvas shows (`blackOnScreen`).
+#[test]
+fn pure_cmyk_black_is_drawn_as_a_png_export_draws_it() {
+    let dir = vectorcraft_testkit::TempDir::new("compare-black");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20, "height": 10, "colorMode": "cmyk"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
+    for (output, other) in [("accurate", "rich"), ("rich", "accurate")] {
+        s.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
+        s.execute("prefs.set", &json!({"key": "blackOnScreen", "value": other})).unwrap();
+        let png = path_in(&dir, &format!("{output}.png"));
+        s.execute("document.export", &json!({"path": png, "format": "png", "background": "white"})).unwrap();
+        let r = compare(&mut s, json!({"path": png, "threshold": 0}));
+        assert_eq!((r["rmse"].as_f64(), r["over"].as_u64()), (Some(0.0), Some(0)), "{output}: {r}");
+        // The other choice draws the black half differently.
+        s.execute("prefs.set", &json!({"key": "blackOutput", "value": other})).unwrap();
+        let r = compare(&mut s, json!({"path": png, "threshold": 0}));
+        assert_ne!(r["over"].as_u64(), Some(0), "{output} against {other}: {r}");
+    }
+}
+
 #[test]
 fn a_linked_image_is_drawn_from_its_file_as_a_png_export_draws_it() {
     use crate::tests_links::{BLUE, Folder, RED, open, place, png, save, session, write};
