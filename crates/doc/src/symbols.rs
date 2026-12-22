@@ -987,7 +987,7 @@ impl<'a> SymbolBoxes<'a> {
     /// How much an instance with transform `xf` of the symbol named `name` stretches the most
     /// stretched direction of its art, of any of the cells its 9-slice guides cut the art into when
     /// it is placed through them.
-    pub(crate) fn placed_stretch(&self, name: &str, xf: Affine) -> f64 {
+    pub fn placed_stretch(&self, name: &str, xf: Affine) -> f64 {
         self.slice_map(name, xf).map_or_else(|| max_stretch(xf), |map| map.max_stretch())
     }
 

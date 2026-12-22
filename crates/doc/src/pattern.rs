@@ -449,9 +449,9 @@ pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scalin
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included, after [`Node::transform`] moved `n`. Masks that it moved stay
-/// ([`MaskScope`]).
-fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+/// inside mask art included. `n` is in the scope `outer`. The masks that [`Node::transform`] moves
+/// with `n` stay ([`MaskScope::moves`]): whatever moves `n` moves them.
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
     let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         let moved = scope.moves(mask);
@@ -1921,7 +1921,7 @@ impl RepeatSpec {
     /// reach past the copies that draw that source, stretched as [`Self::transforms`] places them.
     /// The named symbols of Templates are measured by `symbols`, so nested symbols keep the boxes it
     /// has made.
-    pub(crate) fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
+    pub fn reach_of_copies(&self, symbols: &SymbolBoxes<'_>, reach: &[f64]) -> f64 {
         let most = reach.iter().copied().fold(0.0, f64::max);
         // Only a Repeater scales its copies, and paint that reaches nowhere needs no layout. A
         // clipped Repeater measures as its boundary, which its copies do not paint past.

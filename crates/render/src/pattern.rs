@@ -62,14 +62,16 @@ type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
-/// document's other data (which holds its brushes), and the fonts and hyphenation exceptions
-/// ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
+/// document's swatches (which name the spot inks a gradient mixes) and other data (which holds its
+/// brushes), and the fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
 /// of a pattern that shows it as it was, so the art alone kept the tile from before (#1723). Held
 /// weakly: a weak reference keeps the allocation, so no other value gets one of these addresses
 /// while the tile is kept.
 struct Deps {
     art: Vec<Weak<Node>>,
     pixels: Vec<Weak<Vec<u8>>>,
+    swatches: Weak<Vec<vectorcraft_color::Swatch>>,
+    swatch_groups: Weak<Vec<vectorcraft_color::SwatchGroup>>,
     /// shortcut: any change to the document's other data draws the tile again, not only a brush
     /// edit; compare the brush library alone if that ever costs a frame.
     unknown: Weak<vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>>,
@@ -89,6 +91,8 @@ impl Deps {
         Self {
             art: Self::art(doc).map(Arc::downgrade).collect(),
             pixels: Self::pixels(doc).map(Arc::downgrade).collect(),
+            swatches: vectorcraft_doc::Shared::downgrade(&doc.swatches),
+            swatch_groups: vectorcraft_doc::Shared::downgrade(&doc.swatch_groups),
             unknown: vectorcraft_doc::Shared::downgrade(&doc.unknown),
             fonts: vectorcraft_text::layout_inputs(),
         }
@@ -97,6 +101,8 @@ impl Deps {
     /// Does `doc` hold what the tile was drawn from?
     fn current(&self, doc: &Document) -> bool {
         self.fonts == vectorcraft_text::layout_inputs()
+            && std::ptr::eq(self.swatches.as_ptr(), &*doc.swatches)
+            && std::ptr::eq(self.swatch_groups.as_ptr(), &*doc.swatch_groups)
             && std::ptr::eq(self.unknown.as_ptr(), &*doc.unknown)
             && self.art.iter().map(Weak::as_ptr).eq(Self::art(doc).map(Arc::as_ptr))
             && self.pixels.iter().map(Weak::as_ptr).eq(Self::pixels(doc).map(Arc::as_ptr))
@@ -254,7 +260,7 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{AppearanceItem, NodeKind};
     let pattern_can = |name: &str, seen: &mut std::collections::HashMap<(String, u32), bool>| {
-        if depth >= 3 {
+        if depth >= MAX_TILE_DEPTH {
             return true;
         }
         if let Some(&can) = seen.get(&(name.to_string(), depth)) {
@@ -465,13 +471,22 @@ fn rasterize_as<T>(
     (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels)
 }
 
+/// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray
+/// placeholder.
+pub(crate) const MAX_TILE_DEPTH: u32 = 3;
+
+/// How many pattern tiles this thread is drawing, one inside another.
+pub(crate) fn tile_depth() -> u32 {
+    CACHE.with(|c| c.borrow().depth)
+}
+
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
 /// uses a pattern whose art uses a pattern…).
 fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     let keep = !vectorcraft_effects::requires_complete_outlines();
     let r = CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.depth >= 3 {
+        if c.depth >= MAX_TILE_DEPTH {
             return None;
         }
         c.depth += 1;

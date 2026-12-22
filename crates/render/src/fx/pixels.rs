@@ -973,8 +973,9 @@ impl Renderer {
     /// return painted output and the document has patterns, the content also reads what pattern art
     /// can hold ([`Reads::with_definitions`]). It also reads whether 3D effects draw at Low quality
     /// ([`crate::RenderOptions::three_d_draft`]) when it holds a 3D effect or a placed document,
-    /// uses brushed strokes, or shows symbol or pattern art. Exact-pan frames share source rasters
-    /// with screen frames; fractional reuse is checked when drawing them.
+    /// uses brushed strokes, or shows symbol or pattern art, and the names and kinds of the
+    /// document's swatches when it has a gradient that can mix two spot inks or shows any of those.
+    /// Exact-pan frames share source rasters with screen frames; fractional reuse is checked when drawing them.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         // The frame's brush library is found before asking whether its art has a plug-in effect.
@@ -1073,6 +1074,9 @@ impl Renderer {
         }
         if reads.three_d {
             self.three_d_draft.hash(&mut h);
+        }
+        if hashed.spots {
+            doc.names.hash(&mut h);
         }
         Inputs { reads, key: h.finish(), brush_plate: f.brush_plate.cloned(), _doc: doc }
     }
@@ -1903,10 +1907,12 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
+                let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                let f = &*frame;
+                let layered = fl.opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal;
                 if layered {
                     ctx.set_transform(Affine::IDENTITY);
-                    ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                    ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                 }
                 ctx.set_transform(f.view);
                 if let vectorcraft_color::Paint::Gradient(g) = &fl.paint

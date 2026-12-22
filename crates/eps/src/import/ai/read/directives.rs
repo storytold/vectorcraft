@@ -604,6 +604,7 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         for w in &sub.warnings {
             self.warn(w);
         }
@@ -766,6 +767,7 @@ impl<'a> Reader<'a> {
         self.stop_spots.extend(sub.stop_spots);
         self.cmyk_colors += sub.cmyk_colors;
         self.rgb_colors += sub.rgb_colors;
+        self.mixed_inks |= sub.mixed_inks;
         self.drawn_looks += sub.drawn_looks;
         for w in &sub.warnings {
             self.warn(w);
@@ -964,7 +966,8 @@ impl<'a> Reader<'a> {
         .map(brush::without_frame);
         let Some(node) = node else { return };
         self.brush_art.insert(name.clone(), node);
-        let mut colors = BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors };
+        let mut colors =
+            BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
     }
