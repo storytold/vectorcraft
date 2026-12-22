@@ -349,18 +349,20 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     let named = named_ids(p)?;
     let explicit = named.is_some();
     let listed = named.map_or_else(|| selected_roots(s), Ok)?;
-    let d = &s.doc()?.doc;
-    let objects = listed.iter().filter_map(|id| d.node(*id)).filter(|n| !n.is_layer());
-    let editable = explicit.then(|| d.editable());
-    let mut owners = Vec::new();
-    for node in objects {
-        let owner = appearance_owner(d, node);
-        if editable.as_ref().is_some_and(|editable| !editable(node.id) || (owner.id != node.id && !editable(owner.id))) {
-            return Err(bad(C, "the object is hidden or locked"));
+    let ids = {
+        let d = &s.doc()?.doc;
+        let objects = listed.iter().filter_map(|id| d.node(*id)).filter(|n| !n.is_layer());
+        let editable = explicit.then(|| d.editable());
+        let mut owners = Vec::new();
+        for node in objects {
+            let owner = appearance_owner(d, node);
+            if editable.as_ref().is_some_and(|editable| !editable(node.id) || (owner.id != node.id && !editable(owner.id))) {
+                return Err(bad(C, "the object is hidden or locked"));
+            }
+            owners.push(owner.id);
         }
-        owners.push(owner.id);
-    }
-    let ids = roots_in_paint_order(d, &owners);
+        roots_in_paint_order(d, &owners)
+    };
     let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
     let st = s.doc()?;
     let existing = match ids.as_slice() {
