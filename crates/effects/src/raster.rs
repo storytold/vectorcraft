@@ -111,6 +111,9 @@ impl RasterFx {
     }
 }
 
+/// The most image pixels one call of compose reads to average over the raster pixels.
+const MAX_COMPOSE_CELLS: u64 = 1 << 31;
+
 /// Effect › Rasterize's options, read from its parameters. The image covers the object's bounds
 /// (as far as the effects before it spread the object) and `add_around` points around them, in
 /// pixels `72 / ppi` points wide whose first one starts at that area's top-left corner, as Object
@@ -224,9 +227,26 @@ impl Rasterize {
         first_row: usize,
         space: &PixelSpace,
         image: &[u8],
-        (cols, rows): (usize, usize),
-        (col0, row0): (usize, usize),
-        (whole, whole_cols, whole_rows): (Rect, usize, usize),
+        size: (usize, usize),
+        at: (usize, usize),
+        whole: (Rect, usize, usize),
+    ) {
+        self.compose_part_within(data, (w, h, first_row), space, image, (size, at, whole), MAX_COMPOSE_CELLS);
+    }
+
+    /// [`Self::compose_part`] reading at most `cells` image pixels in all to find the mean of each
+    /// raster pixel in a view that isn't turned: a raster pixel reads every image pixel it covers,
+    /// and a long image row under many raster pixels is read again for each, so past the budget
+    /// the pixel takes the image pixel at its center instead.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn compose_part_within(
+        &self,
+        data: &mut [u8],
+        (w, h, first_row): (usize, usize, usize),
+        space: &PixelSpace,
+        image: &[u8],
+        ((cols, rows), (col0, row0), (whole, whole_cols, whole_rows)): ((usize, usize), (usize, usize), (Rect, usize, usize)),
+        mut cells_left: u64,
     ) {
         let (px, rest) = data.as_chunks_mut::<4>();
         let (src, src_rest) = image.as_chunks::<4>();
@@ -258,6 +278,17 @@ impl Rasterize {
                 let (u0, u1, v0, v1) = (a.0.min(b.0), a.0.max(b.0), a.1.min(b.1), a.1.max(b.1));
                 let (i0, i1) = (u0.floor().max(c0), u1.ceil().min(c1));
                 let (j0, j1) = (v0.floor().max(r0), v1.ceil().min(r1));
+                let cells = (i1 - i0).max(0.0) * (j1 - j0).max(0.0);
+                if cells > cells_left as f64 {
+                    // Over the budget: the image pixel at the raster pixel's center.
+                    let c = to_image(space.to_doc * Point::new(x + 0.5, y + 0.5));
+                    if let Some(q) = at(c.0.floor(), c.1.floor()) {
+                        acc = q.map(f64::from);
+                    }
+                    *p = acc.map(|s| s.round().clamp(0.0, 255.0) as u8);
+                    continue;
+                }
+                cells_left -= cells as u64;
                 let mut j = j0;
                 while j < j1 {
                     let mut i = i0;

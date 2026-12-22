@@ -199,6 +199,16 @@ fn scribble_param_eq(a: &Value, b: &Value) -> bool {
 /// If removing overlaps exceeds the path-operations budget, retain the raw outline; in that
 /// fallback, overlapping bands still depend on the inherited fill rule.
 pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
+    scribble_within(path, b, p, MAX_JOIN_TESTS)
+}
+
+/// The most outline edges the tests for joining spans may look at in all, in one scribble: each
+/// test looks at every edge, so a shape of many regions and edges would take minutes. Past it, a
+/// span starts a chain of its own (a separate line) instead of testing for a join.
+const MAX_JOIN_TESTS: u64 = 400_000_000;
+
+/// [`scribble`], with `join_work` outline edges to look at for joins in all.
+pub(crate) fn scribble_within(path: &PathData, b: Rect, p: &Value, join_work: u64) -> PathData {
     let angle = num(p, "angle", 30.0).to_radians();
     let overlap = num(p, "overlap", 0.0);
     let width = num(p, "strokeWidth", 3.0).clamp(0.01, 1000.0);
@@ -234,6 +244,10 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         row: u64,
     }
     let mut chains: Vec<Chain> = vec![];
+    let edges = polys.iter().map(|pl| pl.len().saturating_sub(1) as u64).sum::<u64>().max(1);
+    let mut join_work = join_work;
+    // The chains the previous row ended on (the only ones a span can join), in the order they were made.
+    let mut last: Vec<usize> = vec![];
     let mut row = 0u64;
     // Rows are counted, not summed: adding a step that is below the spacing of the numbers at `y`
     // would never move it.
@@ -253,7 +267,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
         }
         xs.sort_by(f64::total_cmp);
         let spans: Vec<(f64, f64)> = xs.as_chunks::<2>().0.iter().map(|s| (s[0] - overlap, s[1] + overlap)).collect();
-        let open = chains.len();
+        let mut now: Vec<usize> = vec![];
         for (a, bx) in spans {
             let jitter = |k: u64, v: f64| v * noise(seed, row, k, 3);
             let (l, r) = (Point::new(a + jitter(0, along), y + jitter(1, across)), Point::new(bx + jitter(2, along), y + jitter(3, across)));
@@ -266,8 +280,19 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
             // The nearest chain of the previous row that this span can join without leaving
             // the shape.
             let prev = row.checked_sub(1);
-            let pick = (0..open)
-                .filter(|&k| Some(chains[k].row) == prev && !crosses_outline(chains[k].end, start, &polys))
+            let pick = last
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    Some(chains[k].row) == prev
+                        && match join_work.checked_sub(edges) {
+                            Some(left) => {
+                                join_work = left;
+                                !crosses_outline(chains[k].end, start, &polys)
+                            }
+                            None => false,
+                        }
+                })
                 .min_by(|&i, &j| (chains[i].end - start).hypot().total_cmp(&(chains[j].end - start).hypot()));
             match pick {
                 Some(k) => {
@@ -275,10 +300,16 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
                     c.pts.extend(pair);
                     c.bends.extend(bend);
                     (c.end, c.row) = (end, row);
+                    now.push(k);
                 }
-                None => chains.push(Chain { pts: pair.to_vec(), bends: bend.to_vec(), end, row }),
+                None => {
+                    chains.push(Chain { pts: pair.to_vec(), bends: bend.to_vec(), end, row });
+                    now.push(chains.len() - 1);
+                }
             }
         }
+        now.sort_unstable();
+        last = now;
         row += 1;
     }
     let lines: Vec<SubPath> = chains

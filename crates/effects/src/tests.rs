@@ -2106,6 +2106,27 @@ fn scribble_does_not_cross_holes() {
     assert_ne!(craft_geom::kurbo::Shape::winding(&out, Point::new(50.0, 82.5)), 0);
 }
 
+/// Testing a span for a join looks at every outline edge, so the edges looked at in all are
+/// budgeted: past the budget spans start chains of their own (separate lines) instead.
+#[test]
+fn scribble_stops_testing_for_joins_past_its_work_budget() {
+    // A comb: a bar with 40 teeth, so every row of the teeth has 40 spans.
+    let mut pts = vec![Point::new(0.0, 100.0), Point::new(0.0, 90.0)];
+    for i in 0..40 {
+        let x = f64::from(i) * 10.0;
+        pts.extend([Point::new(x, 0.0), Point::new(x + 5.0, 0.0), Point::new(x + 5.0, 90.0), Point::new(x + 10.0, 90.0)]);
+    }
+    pts.push(Point::new(400.0, 100.0));
+    let comb = PathData::single(SubPath::polyline(&pts, true));
+    let params = json!({"angle": 0, "variation": 0, "curviness": 0, "strokeWidth": 1, "spacing": 5});
+    let b = Rect::new(0.0, 0.0, 400.0, 100.0);
+    let joined = crate::stylize::scribble_within(&comb, b, &params, u64::MAX);
+    let split = crate::stylize::scribble_within(&comb, b, &params, 0);
+    assert!(!joined.is_empty() && !split.is_empty());
+    assert!(split.subpaths.len() >= joined.subpaths.len(), "{} lines without joins, {} with", split.subpaths.len(), joined.subpaths.len());
+    assert!(all_finite(&split));
+}
+
 #[test]
 fn scribble_join_coverage_survives_either_fill_rule() {
     let params = json!({
@@ -2266,6 +2287,38 @@ fn drop_shadow_darkness_replaces_its_color_when_chosen() {
     // Color is the default: a Darkness value alone leaves the shadow its color.
     assert_eq!(darkness(json!({"darkness": 60})), None);
     assert_eq!(darkness(json!({})), None);
+}
+
+/// A raster pixel reads every image pixel it covers; a long image row under many raster pixels is
+/// read again for each, so the reads in all are budgeted: past it a pixel takes the image pixel at
+/// its center.
+#[test]
+fn rasterize_compose_stops_averaging_past_its_read_budget() {
+    let r = match raster_effects(&[fx(RASTERIZE, json!({}))]).as_slice() {
+        [RasterFx::Rasterize(r)] => *r,
+        other => panic!("{other:?}"),
+    };
+    // Each raster pixel is the whole 64 pixel wide row and an eighth of its height.
+    let space = PixelSpace {
+        to_doc: Affine::new([64.0, 0.0, 0.0, 0.125, 0.0, 0.0]),
+        px: 1.0,
+        center: Point::new(32.0, 0.5),
+        size: craft_geom::Vec2::new(64.0, 1.0),
+        channels: pixel::Channels::Rgb,
+        line: 1.0,
+        extent: 1.0,
+    };
+    // Red on the left half of the row, clear on the right.
+    let image: Vec<u8> = (0..64).flat_map(|i| if i < 32 { [255, 0, 0, 255] } else { [0; 4] }).collect();
+    let whole = (Rect::new(0.0, 0.0, 64.0, 1.0), 64, 1);
+    let alphas = |cells: u64| {
+        let mut data = vec![0u8; 8 * 4];
+        r.compose_part_within(&mut data, (1, 8, 0), &space, &image, ((64, 1), (0, 0), whole), cells);
+        data.chunks(4).map(|p| p[3]).collect::<Vec<_>>()
+    };
+    assert_eq!(alphas(u64::MAX), vec![128; 8], "every pixel averages the row");
+    // Room for one pixel's 64 reads: the others take the pixel at their center, which is clear.
+    assert_eq!(alphas(64), [128, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 #[test]
