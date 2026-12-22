@@ -317,7 +317,8 @@ impl Scratch {
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
         if self.clipping {
-            let hooks = Hooks { outline: effects::text_outliner(), symbols: Some(doc), clipping: true, ..Default::default() };
+            let hooks =
+                Hooks { outline: effects::text_outliner(), symbols: Some(doc), clipping: true, visible_appearance_only: true, ..Default::default() };
             let art = expanded_group_charged(n, hooks, &mut left);
             self.symbol_nodes_left = left as u64;
             let (mut art, _) = art.filter(|_| generation_refusals() == before)?;
@@ -2507,8 +2508,11 @@ mod tests {
         let region = black_square(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0));
         let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(unused)], clip: true });
         let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
-        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip.clone()), Arc::new(shown)], clip: true });
         let bent = arched(&mut d, vec![group.clone()], Default::default());
+        let bent_clip = arched(&mut d, vec![clip], Default::default());
+        let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+        let under_bent_clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(bent_clip), Arc::new(shown)], clip: true });
         let mut sc = Scratch::new(d, Default::default());
         sc.symbol_nodes_left = 100;
 
@@ -2522,6 +2526,11 @@ mod tests {
 
         let clip = &plain.children().unwrap()[1].children().unwrap()[0];
         assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends the clip group");
+
+        let plain = sc.plain(&under_bent_clip);
+
+        let clip = &plain.children().unwrap()[0].children().unwrap()[1];
+        assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope is the clipping path");
         assert!(sc.outline_error.is_none() && !sc.live_refused);
     }
 
@@ -2545,6 +2554,53 @@ mod tests {
         });
         assert_eq!(shapes[0].len(), 2);
         assert_eq!(shapes[0], shapes[1], "strokes do not change the compound clipping paths");
+    }
+
+    /// A contour of a compound clipping path stays a path, whatever effects its own fill has: a
+    /// group in its place would drop out of the region.
+    #[test]
+    fn plain_envelopes_keep_the_contours_of_a_compound_clipping_path() {
+        use vectorcraft_doc::live::EnvelopeOptions;
+
+        let shapes = [false, true].map(|with_effect| {
+            let mut d = Document::new(40.0, 40.0);
+            let outer = black_square(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let mut inner = black_square(&mut d, Rect::new(-5.0, -5.0, 5.0, 5.0));
+            if with_effect {
+                let effect = vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2.0}), visible: true };
+                inner.appearance.items[0].effects_mut().push(effect);
+            }
+            let clip =
+                Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: craft_geom::FillRule::EvenOdd });
+            let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+            let envelope = arched(&mut d, vec![group], EnvelopeOptions { distort_appearance: true, ..Default::default() });
+            let plain = Scratch::new(d, Default::default()).plain(&envelope);
+            let clip = &plain.children().unwrap()[1].children().unwrap()[0];
+            assert!(clip.children().unwrap().iter().all(|c| matches!(c.kind, NodeKind::Path { .. })), "with an effect: {with_effect}");
+            drawn_paths(clip)
+        });
+        assert_eq!(shapes[0].len(), 2);
+        assert_eq!(shapes[0], shapes[1], "an effect on a contour's own fill does not reshape the region");
+    }
+
+    /// The art of a disabled mask does not show, so flattening generates nothing for it.
+    #[test]
+    fn plain_envelopes_leave_the_live_art_of_disabled_masks_alone() {
+        for disabled in [false, true] {
+            let mut d = Document::new(40.0, 40.0);
+            let square = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
+            let live = arched(&mut d, vec![square.clone()], Default::default());
+            let mut masked = square;
+            let mask = vectorcraft_doc::OpacityMask::new(live, true);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
+            let envelope = arched(&mut d, vec![masked], Default::default());
+
+            let plain = Scratch::new(d, Default::default()).plain(&envelope);
+
+            let mask = plain.children().unwrap()[1].extras().mask.as_ref().unwrap();
+            assert_eq!(matches!(mask.art.kind, NodeKind::Envelope { .. }), disabled, "disabled: {disabled}");
+        }
     }
 
     #[test]
