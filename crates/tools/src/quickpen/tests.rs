@@ -15,6 +15,33 @@ fn piece(x: f64, y: f64, stroke: Stroke) -> Piece {
     Piece { to: pt(x, y), stroke, turn: DEFAULT_TURN, flip: false }
 }
 
+#[test]
+fn length_handle_hit_uses_the_nearest_handle_and_keeps_the_first_tie() {
+    let (mut doc, id) = doc_with_rect();
+    let NodeKind::Path { path, .. } = &mut doc.node_mut(id).unwrap().kind else { panic!("path fixture") };
+    let line = |y| SubPath::new(vec![Anchor::corner(pt(100.0, y)), Anchor::corner(pt(200.0, y))], false);
+    *path = PathData { subpaths: vec![line(100.0), line(104.0)] };
+    let mut selection = Selection::default();
+    selection.set([id]);
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    let mut tool = QuickPenTool::default();
+    let x = 200.0 + cx.tol(LENGTH_HANDLE_PX);
+    let nearest = tool.length_handle_at(&cx, pt(x, 104.0)).unwrap();
+    assert_eq!((nearest.si, nearest.at_start), (1, false));
+    let tie = tool.length_handle_at(&cx, pt(x, 102.0)).unwrap();
+    assert_eq!((tie.si, tie.at_start), (0, false));
+    assert!(tool.length_handle_at(&cx, pt(500.0, 500.0)).is_none());
+    tool.hover = Some(pt(x, 102.0));
+    let mut overlays = Vec::new();
+    assert!(tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
+    tool.hover = Some(pt(500.0, 500.0));
+    overlays.clear();
+    assert!(!tool.length_overlays(&cx, &mut overlays));
+    assert_eq!(overlays.len(), 8);
+}
+
 /// Every sampled point of the segments from anchor `from` on lies `r` from `center`.
 fn on_circle(sp: &SubPath, from: usize, center: Point, r: f64) -> bool {
     (from..sp.segment_count()).all(|i| (0..=16).all(|k| (sp.segment(i).eval(k as f64 / 16.0).distance(center) - r).abs() < r * 1e-3))
