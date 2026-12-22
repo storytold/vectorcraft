@@ -210,9 +210,16 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
-    let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
+    let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
+    // Effects and live objects replace the placed documents in them with their files' art, whose
+    // colors name the files' swatches.
+    tmp.separate_placed_swatches();
+    let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
-    let baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let mut baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let placed_swatches = baked.private_placed_swatches().clone();
+    // The images are drawn from this art, with its private names.
+    baked.swatches.extend(placed_swatches.iter().map(|(name, w)| Swatch { name: name.clone(), ..w.clone() }));
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
     // Mounted resource definitions are not destination swatches. Resolve only definitions
@@ -221,6 +228,7 @@ fn plan_keeping(
     resources.swatch_groups = src.swatch_groups.clone();
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
+    sc.placed_swatches = placed_swatches;
     let (plain, mut outline_errors): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
@@ -230,6 +238,7 @@ fn plan_keeping(
         })
         .unzip();
     sc.prepare_patterns();
+    drop(reads);
     sc.refresh_image_alpha();
     let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
