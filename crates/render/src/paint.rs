@@ -127,7 +127,7 @@ thread_local! {
     pub(crate) static TEST_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// The images [`decode_or_reduction`] has tried to decode on this thread.
     pub(crate) static DECODE_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The images [`image_pixmap`] has converted to an RGBA image first on this thread.
+    /// The RGBA images [`pixmap_of`] has made pixmaps of on this thread.
     static RGBA_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -734,6 +734,8 @@ pub(crate) fn restore_decode_failures(n: u64) {
 
 /// An RGBA image as a premultiplied pixmap.
 fn pixmap_of(img: image::RgbaImage) -> Option<vello_cpu::Pixmap> {
+    #[cfg(test)]
+    RGBA_COPIES.with(|n| n.set(n.get() + 1));
     premultiplied(&img, |p| p.0)
 }
 
@@ -760,11 +762,7 @@ fn image_pixmap(img: &image::DynamicImage) -> Option<vello_cpu::Pixmap> {
     match img {
         image::DynamicImage::ImageLuma8(img) => premultiplied(img, |&image::Luma([v])| [v, v, v, u8::MAX]),
         image::DynamicImage::ImageLumaA8(img) => premultiplied(img, |&image::LumaA([v, a])| [v, v, v, a]),
-        img => {
-            #[cfg(test)]
-            RGBA_COPIES.with(|n| n.set(n.get() + 1));
-            pixmap_of(img.to_rgba8())
-        }
+        img => pixmap_of(img.to_rgba8()),
     }
 }
 
@@ -1018,18 +1016,24 @@ mod tests {
     }
 
     /// A gray image of every value, with and without alpha of every value, gets the pixels its RGBA
-    /// copy gets, without that copy being made.
+    /// copy gets, without that copy being made, decoded already or read from a PNG at its own size.
     #[test]
     fn a_gray_image_becomes_a_pixmap_without_an_rgba_copy() {
         let gray = image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(256, 1, |x, _| image::Luma([x as u8])));
         let alpha = image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_fn(256, 256, |x, y| image::LumaA([x as u8, y as u8])));
         for img in [gray, alpha] {
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
             let want = pixmap_of(img.to_rgba8()).unwrap();
             let copies = RGBA_COPIES.get();
-            let got = decoded_pixmap(img).unwrap();
-            assert_eq!(RGBA_COPIES.get(), copies);
-            assert_eq!((got.width(), got.height()), (want.width(), want.height()));
-            assert!(got.data() == want.data());
+            let read = decode_pixmap_fit(&png, want.width(), want.height()).unwrap();
+            assert_eq!(RGBA_COPIES.get(), copies, "decode_pixmap_fit");
+            let decoded = decoded_pixmap(img).unwrap();
+            assert_eq!(RGBA_COPIES.get(), copies, "decoded_pixmap");
+            for got in [read, decoded] {
+                assert_eq!((got.width(), got.height()), (want.width(), want.height()));
+                assert!(got.data() == want.data());
+            }
         }
     }
 }
