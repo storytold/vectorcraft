@@ -291,7 +291,8 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 
 /// Keep named toolbars, each name once whatever its case and at most [`MAX_NAME`] characters, of
 /// known tools, each once in its toolbar, each group's tool chosen last only when the group holds it,
-/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool, and each with an
+/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool or a command
+/// toolbars hold no more ([`items::retired`]), and each with an
 /// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
 /// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
 /// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
@@ -317,7 +318,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             }
         }
         let mut commands = BTreeSet::new();
-        b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && commands.insert(id.clone()));
+        b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && !items::retired(id) && commands.insert(id.clone()));
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
         b.labels.retain(|id, label| {

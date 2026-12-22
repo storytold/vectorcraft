@@ -189,6 +189,12 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
+/// Whether `id` is an engine command a toolbar held before and holds no more: Select Slices and
+/// Highlight Variable, which without params clear the choice their names say they make.
+pub(super) fn retired(id: &str) -> bool {
+    ["object.slice.select", "variable.highlight"].contains(&id)
+}
+
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
 pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     match menu_bar_items().find(id) {
