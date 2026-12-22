@@ -7491,19 +7491,35 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
-/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them,
-/// a gradient mesh that mixes a spot ink with another ink, in a layer, a pattern, a symbol or
-/// the art of a brush that is kept, and a placed file that shows only its preview.
+/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
+/// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
+/// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
+/// placed file that shows only its preview.
 #[test]
 fn art_that_loses_its_mixed_inks_is_noted() {
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
-    let foreign = |tints: &str| {
-        let resources = format!("/ColorSpace << /CS0 [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] >>", first_extra(1));
-        let page = PdfPage { resources, ..PdfPage::new(10.0, 10.0, &format!("/CS0 cs {tints} scn 1 2 4 6 re f")) };
+    let foreign_pdf = |inks: &str, resources: &str, content: &str| {
+        let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
+        let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
         let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
-        let data = ascii85_comment_lines(&pdf_with(&[page], &[function], None));
+        pdf_with(&[page], &[function], None)
+    };
+    let foreign = |pdf: &[u8]| {
+        let data = ascii85_comment_lines(pdf);
         layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
+    };
+    let solid =
+        |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
+    // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
+    // the art is placed.
+    let gradient = |inks: &str, from: &str, to: &str| {
+        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
+        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
+        let pdf = foreign_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q");
+        let r = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)), "{inks} {from} to {to}: {:?}", r.warnings);
+        foreign(&pdf)
     };
     let mesh = |other: &str| {
         let corners: String =
@@ -7518,7 +7534,9 @@ fn art_that_loses_its_mixed_inks_is_noted() {
         format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{art}%AI8_EndBrushPattern\n{object}{}", layer(""))
     };
     for (what, body, other) in [
-        ("a placed PDF", foreign("0.5 1"), foreign("0 1")),
+        ("a placed PDF", solid("0.5 1"), solid("0 1")),
+        ("a placed PDF's gradient between inks", gradient("/Harbor /Berry", "1 0", "0 1"), gradient("/Harbor /Berry", "0 0", "0 1")),
+        ("a placed PDF's gradient over a plate", gradient("/Cyan /Harbor", "0.3 0.5", "0.3 1"), gradient("/Cyan /Harbor", "0 0.5", "0 1")),
         ("a mesh", layer(&mesh("0.5")), layer(&mesh("0"))),
         ("a pattern's mesh", pattern(&mesh("0.5")), pattern(&mesh("0"))),
         ("a symbol's mesh", symbol(&mesh("0.5")), symbol(&mesh("0"))),

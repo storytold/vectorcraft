@@ -7,10 +7,11 @@ use super::types::{
     MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
-    NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
+    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
+use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
@@ -253,6 +254,7 @@ impl<'a> Reader<'a> {
         } else {
             Affine::translate((target.x0, target.y0)) * Affine::scale_non_uniform(target.width() / bbox.width(), target.height() / bbox.height())
         } * Affine::translate((-bbox.x0, -bbox.y0));
+        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
@@ -261,7 +263,6 @@ impl<'a> Reader<'a> {
         for (key, blob) in read.document.images {
             self.doc.images.entry(key).or_insert(blob);
         }
-        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w));
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
@@ -1480,6 +1481,29 @@ pub(super) fn relative_path(folder: &str, name: &str) -> Option<String> {
 /// have keys of their own, and reading one file's pixels in changes that file's images only.
 fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
+}
+
+/// Does a gradient in `doc` mix a spot ink with another ink, at a stop or between its stops? It
+/// loses that mix once its stops are unlinked.
+fn gradients_mix_inks(doc: &Document) -> bool {
+    let spots = doc.spot_ink_names();
+    // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
+    let mixes = |g: &Gradient| {
+        let mut inks = BTreeSet::new();
+        for s in &g.stops {
+            let spot = s.swatch.as_ref().filter(|n| spots.contains(*n));
+            if s.tint > 0.0 && spot.is_some() {
+                inks.insert(spot);
+            }
+            if s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)) || (spot.is_none() && !is_white(&Paint::solid(s.color))) {
+                inks.insert(None);
+            }
+        }
+        inks.len() > 1
+    };
+    let mut found = false;
+    doc.walk(|n| found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient))));
+    found
 }
 
 pub(super) fn sane(r: Rect) -> bool {

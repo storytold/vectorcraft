@@ -273,8 +273,9 @@ pub struct Structure {
     pub bindings_skipped: usize,
     /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
     /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
-    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]), or a placed file that shows only its preview,
-    /// which may lack mixed inks. Only the notes of the file's own page report them.
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
+    /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
+    /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
     pub warnings: Vec<String>,
 }
