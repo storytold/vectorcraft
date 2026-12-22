@@ -1207,16 +1207,14 @@ fn grown_in_frame(to_frame: Affine, placed: Rect, x: f64, y: f64) -> Rect {
 
 /// `estimate`, which is `placed` grown by how far the copies can draw past it, with finite
 /// coordinates. The copies can still draw at finite coordinates when that reach overflows, so a side
-/// that overflows goes to the largest finite number. When that overflows the size along an axis that
-/// `placed` has a finite size along, the axis holds `placed` and every finite coordinate within just
-/// under half the largest number of its center instead, about the most that leaves a finite size.
-/// `None` when both rectangles overflow.
+/// that overflows goes to the largest finite number. An axis whose size overflows, also between
+/// finite sides, while `placed` has a finite size along it, holds `placed` and as much of the
+/// estimate as leaves a finite size: a length just under the largest number, centered on `placed`
+/// and then moved to lie inside the estimate. `None` when both rectangles overflow.
 fn finite_estimate(estimate: Rect, placed: Rect) -> Option<Rect> {
-    // Less than half by a few units in the last place, so rounding cannot overflow the size.
-    const REACH: f64 = (0.5 - f64::EPSILON) * f64::MAX;
-    if estimate.is_finite() {
-        return Some(estimate);
-    }
+    // Less than the largest number by a few units in the last place, so rounding cannot overflow
+    // the size.
+    const SPAN: f64 = (1.0 - 2.0 * f64::EPSILON) * f64::MAX;
     let axis = |lo: f64, hi: f64, from: f64, to: f64| {
         let lo = if lo.is_finite() { lo } else { -f64::MAX };
         let hi = if hi.is_finite() { hi } else { f64::MAX };
@@ -1224,7 +1222,8 @@ fn finite_estimate(estimate: Rect, placed: Rect) -> Option<Rect> {
             return (lo, hi);
         }
         let center = 0.5 * from + 0.5 * to;
-        ((center - REACH).max(-f64::MAX).min(from), (center + REACH).min(f64::MAX).max(to))
+        let start = (center - 0.5 * SPAN).max(lo).min(hi - SPAN);
+        (start.min(from), (start + SPAN).min(hi).max(to))
     };
     let (x0, x1) = axis(estimate.x0, estimate.x1, placed.x0, placed.x1);
     let (y0, y1) = axis(estimate.y0, estimate.y1, placed.y0, placed.y1);
@@ -2560,8 +2559,9 @@ impl RepeatSpec {
             if clipped {
                 return self.placed_boxes(Rect::ZERO, &transforms).map(in_frame);
             }
-            // The nested Grids' reach can overflow while the copies draw at finite coordinates.
-            let placed = copies.iter().map(|(m, source)| m.transform_rect_bbox(*source)).reduce(|a, b| a.union(b)).map(in_frame)?;
+            // The nested Grids' reach can overflow while the copies draw at finite coordinates. Each
+            // box goes into the frame on its own, as the estimate's do, so the estimate holds them.
+            let placed = copies.iter().map(|(m, source)| in_frame(m.transform_rect_bbox(*source))).reduce(|a, b| a.union(b))?;
             self.estimated_boxes(&copies, to_frame, reach, count.geometry())
                 .and_then(|estimate| finite_estimate(estimate.inflate(pad, pad), placed))
                 .or(Some(placed))
@@ -3866,6 +3866,30 @@ mod tests {
     }
 
     #[test]
+    fn an_estimate_whose_size_overflows_is_cut_to_a_finite_size() {
+        let transposed = |r: Rect| Rect::new(r.y0, r.x0, r.y1, r.x1);
+        for (estimate, placed) in [
+            // Both sides are finite, but not the distance between them.
+            (Rect::new(-1.1e308, 0.0, 1.2e308, 1.0), Rect::new(-1e307, 0.0, 2e307, 1.0)),
+            // The placed boxes are nearly as long as the largest number.
+            (Rect::new(-1.5e308, 0.0, 1.5e308, 1.0), Rect::new(-8.9e307, 0.0, 8.9e307, 1.0)),
+            (Rect::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 1.0), Rect::new(1e308, 0.0, 1.1e308, 1.0)),
+        ] {
+            for (estimate, placed) in [(estimate, placed), (transposed(estimate), transposed(placed))] {
+                let cut = finite_estimate(estimate, placed).unwrap();
+                assert!(has_finite_size(&cut) && cut.contains_rect(placed) && estimate.contains_rect(cut), "{estimate:?} {placed:?}: {cut:?}");
+                assert!(cut.width().max(cut.height()) > 1.79e308, "{estimate:?} {placed:?}: {cut:?}");
+            }
+        }
+        // A side that the reach does not move stays, which leaves more of the other side.
+        let cut = finite_estimate(Rect::new(-1e307, 0.0, f64::INFINITY, 1.0), Rect::new(-1e307, 0.0, 1e308, 1.0)).unwrap();
+        assert!(has_finite_size(&cut) && cut.x0 == -1e307 && cut.x1 > 1.69e308, "{cut:?}");
+        // An estimate of a finite size stays as it is.
+        let estimate = Rect::new(-8e307, -1.0, 8e307, 2.0);
+        assert_eq!(finite_estimate(estimate, Rect::new(0.0, 0.0, 1.0, 1.0)), Some(estimate));
+    }
+
+    #[test]
     fn estimates_whose_grid_reach_overflows_keep_the_placed_boxes() {
         let doc = Document::new(200.0, 200.0);
         let mut wide = row_of(sq(0.0, 0.0, 1.0), 2, false);
@@ -3880,18 +3904,37 @@ mod tests {
 
         // A mirrored row lays its tiles out to the right again, past the mirrored box of the row.
         // The estimate holds them and leaves the row's height alone.
-        let mut row = row_of(sq(0.0, 0.0, 1.0), 3, false);
-        let RepeatKind::Grid { h_spacing, .. } = &mut row.kind else { panic!("expected a grid") };
-        *h_spacing = 8e307;
-        let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row)));
-        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(5e306, 0.0) }, source: vec![row] };
-        let exact = doc.symbol_boxes().with_exact_geometry();
-        let drawn = mirror.expand(Some(&doc)).iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+        let mirrored_row = |spacing: f64| {
+            let mut row = row_of(sq(0.0, 0.0, 1.0), 3, false);
+            let RepeatKind::Grid { h_spacing, .. } = &mut row.kind else { panic!("expected a grid") };
+            *h_spacing = spacing;
+            let row = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(row)));
+            let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 90.0, center: Point::new(5e306, 0.0) }, source: vec![row] };
+            let exact = doc.symbol_boxes().with_exact_geometry();
+            let copies = mirror.expand(Some(&doc));
+            let drawn = copies.iter().filter_map(|copy| copy.geometric_bounds_with(&exact)).reduce(|a, b| a.union(b)).unwrap();
+            let limited = doc.symbol_boxes().with_exact_geometry();
+            assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
+            (mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap(), drawn)
+        };
+        let (estimate, drawn) = mirrored_row(8e307);
         assert!(drawn.is_finite() && drawn.x1 > 1.65e308, "{drawn:?}");
+        assert!(estimate.is_finite() && estimate.x1 >= drawn.x1 && estimate.height() < 1e300, "{estimate:?} {drawn:?}");
+        // With closer tiles both sides of the estimate are finite, but not the distance between
+        // them. Coordinates this large round to about 1e292.
+        let (estimate, drawn) = mirrored_row(3.2e307);
+        assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{estimate:?} {drawn:?}");
+        // In a turned frame the box around both copies overflows at a corner that neither reaches.
+        let mirror = RepeatSpec { kind: RepeatKind::Mirror { angle: 45.0, center: Point::ZERO }, source: vec![sq(1.5e308, 9e307, 1e300)] };
+        let to_frame = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        let exact = doc.symbol_boxes().with_exact_geometry();
+        let copies = mirror.expand(Some(&doc));
+        let drawn = copies.iter().filter_map(|copy| copy.bounds_in_frame(&exact, to_frame, false)).reduce(|a, b| a.union(b)).unwrap();
+        assert!(has_finite_size(&drawn), "{drawn:?}");
         let limited = doc.symbol_boxes().with_exact_geometry();
         assert!(limited.charge_repeat_measurement(u64::MAX).is_none());
-        let estimate = mirror.bounds_in_frame(&limited, Affine::IDENTITY, false).unwrap();
-        assert!(estimate.is_finite() && estimate.x1 >= drawn.x1 && estimate.height() < 1e300, "{estimate:?} {drawn:?}");
+        let estimate = mirror.bounds_in_frame(&limited, to_frame, false).unwrap();
+        assert!(has_finite_size(&estimate) && estimate.inflate(1e294, 1e294).contains_rect(drawn), "{estimate:?} {drawn:?}");
 
         // The estimate made before a Repeater's copies are laid out.
         let boundary = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 1e308, 10.0)), Appearance::default_art());
