@@ -32,8 +32,8 @@ pub struct PropertiesUi {
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
-    /// The [`content_key`] the sections were last shown for.
-    content: Option<u64>,
+    /// The content and icon preferences the sections were last measured for.
+    measured: Option<(u64, crate::icons::ToolIcons)>,
     /// The document (uid, revision) the sections were last shown for.
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
@@ -213,7 +213,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
-    let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
+    let measured = (content, crate::icons::ToolIcons::of(&app.session.prefs));
+    let content_changed = app.ui.properties_panel.measured.replace(measured) != Some(measured);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
     // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
     // sections show: the sections are measured again for an edit once the drag ends, not on each move. The edit stays
@@ -353,7 +354,9 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
+    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke"]));
     let rtl = app.ui_direction().is_rtl();
+    let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
@@ -364,7 +367,7 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         for (i, action) in actions.iter().enumerate() {
-            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl));
+            unite = unite.or(quick_actions::button(ui, action, (i, actions.len()), rtl, tools));
         }
         unite = unite.or(quick_actions::more_button(app, ui, &actions));
     });
@@ -377,9 +380,12 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
+/// The default actions read the selection and never lay type out, so the fonts are left out: they change while the
+/// installed ones are scanned and when one is loaded.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    crate::icons::ToolIcons::of(&app.session.prefs).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     app.session.tool_wants_text().hash(&mut h);
     app.session.tool_composing().hash(&mut h);
@@ -388,7 +394,6 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
         crate::dock::inputs::selection(app, ctx).hash(&mut h);
     }
     crate::i18n::current().code().hash(&mut h);
-    vectorcraft_text::layout_inputs().hash(&mut h);
     app.any_dialog_open().hash(&mut h);
     if app.ui.quick_actions.is_empty() {
         // These checks can change whether a default is listed. Their published values
@@ -479,7 +484,24 @@ fn more_options(ui: &mut Ui, panel: &str, tip: &'static str) {
 /// The Quick Actions the selection offers, in order.
 #[cfg(test)]
 pub(crate) fn quick_actions(app: &mut VectorcraftApp) -> Vec<QuickAction> {
-    default_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+    prioritized_actions(app).into_iter().filter_map(|(action, on)| on.then_some(action)).collect()
+}
+
+/// The order used on the panel and when initializing a custom list.
+fn prioritized_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, bool)> {
+    let mut actions = default_actions(app);
+    let priority: &[&str] = match quick_actions::kind(app) {
+        Some("type") => &["ui.findAndReplace", "type.createOutlines", "ui.retype"],
+        Some("image") => {
+            &["ui.cropImage", "object.maskImage", crate::addons::image::REMOVE_BACKGROUND, "ui.retype", crate::panels::concept_vector::OPEN]
+        }
+        Some("path") => &["object.expandShape", "object.path.offsetPath", "object.path.simplify", "ui.recolorDialog"],
+        Some("group") => &["object.isolate", "object.ungroup", "ui.recolorDialog"],
+        Some("multiple") => &["object.group", "object.clippingMask.make", quick_actions::UNITE, "livePaint.merge"],
+        _ => &[],
+    };
+    actions.sort_by_key(|(action, _)| priority.iter().position(|command| *command == action.command).unwrap_or(priority.len()));
+    actions
 }
 
 /// Every default Quick Action in order, paired with whether the selection offers it.

@@ -165,7 +165,10 @@ impl Session {
 
 /// The owner of the requested paint kind and row, including the displayed or named frame.
 fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwner> {
-    let ids = super::typepath::gradient_targets(s, p)?;
+    let ids = match super::typepath::recorded_targets(s, p, cmd)? {
+        Some(ids) => ids,
+        None => super::typepath::gradient_targets(s, p)?,
+    };
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         let item = super::typepath::item(s, p, &[id], fill, cmd)?;
@@ -264,20 +267,24 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     // Builder's fill), the proxy shows them, and they have no freeform points (paint.freeform.get
     // finds none): an edit that names no target is refused. A bad `aligned`, `target` or `stroke`
     // is refused first, as it is otherwise.
+    let recorded = super::typepath::recorded_targets(s, p, cmd)?;
     let kind = super::paint::tool_gradient_kind(s, p, cmd)?;
-    if p.get("typePath").is_none() && super::paint::for_tool(s, p, kind) {
+    if recorded.is_none() && p.get("typePath").is_none() && super::paint::for_tool(s, p, kind) {
         super::appearance::aligned(p, cmd)?;
         super::appearance::targets_contents(p)?;
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
         return Err(bad(cmd, format!("{none} (give ids, id or item to edit an object's)")));
     }
-    let mut type_paths = super::typepath::gradient_targets(s, p)?;
+    let mut type_paths = match &recorded {
+        Some(ids) => ids.clone(),
+        None => super::typepath::gradient_targets(s, p)?,
+    };
     if let Some(v) = p.get("typePath") {
         let id = v.as_u64().map(NodeId).filter(|id| type_paths.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
         type_paths = vec![id];
     }
     let item = super::gradient::gradient_item_target(s, p, cmd)?;
-    let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+    let stroke = super::gradient::gradient_edits_stroke_with_replay_targets(s, p, item, cmd, recorded.as_deref().unwrap_or_default())?;
     let item = item.of_kind(s, !stroke);
     // The art of a graph design in a series keeps the design's gradient; a Live Paint group's fill is on its faces and its
     // stroke on its edges.
@@ -309,6 +316,9 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     if !type_paths.is_empty() {
         let rows = super::typepath::row_items(s, p, &type_paths, !stroke, cmd)?;
         let first_index = type_paths.first().and_then(|id| rows.get(id).copied()).flatten();
+        if p.get("typePath").is_none() {
+            super::typepath::note_frame_edit(s, p, first_index, Some(stroke));
+        }
         super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
             let Some(&index) = rows.get(&id) else { return Ok(()) };
             let bounds =
@@ -421,11 +431,35 @@ fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
     Ok(params)
 }
 
+/// Keep point `i` of the displayed frame's row as the target of the saved step: the one selected
+/// frame, or with several selected the one at the same place in the selection.
+fn note_point_edit(s: &mut Session, p: &Value, i: usize, cmd: &str) -> Result<()> {
+    let Some(ids) = super::typepath::replayable_frames(s) else { return Ok(()) };
+    let several = ids.len() > 1;
+    let Some(at) = ids.iter().position(|id| p["typePath"] == id.0) else { return Ok(()) };
+    if several {
+        s.note_journal("recordedTypePathAt", json!(at));
+    } else {
+        s.note_journal("recordedSingleTypePath", Value::Bool(true));
+    }
+    s.note_journal("recordedTypePath", Value::Bool(true));
+    s.note_journal("index", json!(i));
+    s.note_journal("item", p["item"].clone());
+    let item = super::gradient::gradient_item_target(s, p, cmd)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+    s.note_journal("stroke", json!(stroke));
+    Ok(())
+}
+
 fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.setPoint";
+    let implicit_frame = p.get("typePath").is_none();
     let params = implicit_point_params(s, p, C)?;
     let p = &params;
     let i = point_index(s, p, C)?;
+    if implicit_frame && p.get("typePath").is_some() {
+        note_point_edit(s, p, i, C)?;
+    }
     super::paint::check_keep_model(p, C)?;
     let mode = super::gradient::color_mode(p).map_err(|e| bad(C, e))?;
     if mode.is_some() && p.get("color").is_some() {
@@ -448,9 +482,13 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.deletePoint";
+    let implicit_frame = p.get("typePath").is_none();
     let params = implicit_point_params(s, p, C)?;
     let p = &params;
     let i = point_index(s, p, C)?;
+    if implicit_frame && p.get("typePath").is_some() {
+        note_point_edit(s, p, i, C)?;
+    }
     let selected = s.freeform_point;
     let saved = s.press_point;
     let outside = !s.in_tool_actions && !s.previewing;

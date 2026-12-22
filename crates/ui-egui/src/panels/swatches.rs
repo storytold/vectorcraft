@@ -7,7 +7,7 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -452,19 +452,21 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     let q = query.trim().to_lowercase();
-    let found = |n: &str| q.is_empty() || n.to_lowercase().contains(&q);
+    let localized = crate::i18n::current() != crate::i18n::Lang::EN;
+    let found =
+        |n: &str, group: bool| q.is_empty() || n.to_lowercase().contains(&q) || (localized && localized_name(n, group).to_lowercase().contains(&q));
     let mut top = vec![];
     let (specials, rest): (Vec<_>, Vec<_>) = d.swatches.iter().partition(|s| s.paint.is_none());
-    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
-    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION) {
+    top.extend(specials.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
+    if matches!(kind, Kind::All | Kind::Color) && found(REGISTRATION, false) {
         top.push(registration_entry());
     }
-    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name)).map(|s| entry(d, index, s)));
+    top.extend(rest.iter().filter(|s| kind.accepts(&s.paint, false) && found(&s.name, false)).map(|s| entry(d, index, s)));
     // PLAN: assumed the panel shows the first group, named "", without a folder header (the ungrouped swatches).
     let mut out = vec![SwatchGroup { name: String::new(), entries: top }];
     for g in &d.swatch_groups {
-        let all = found(&g.name);
-        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name))).collect();
+        let all = found(&g.name, true);
+        let items: Vec<_> = g.swatches.iter().filter(|s| kind.accepts(&s.paint, true) && (all || found(&s.name, false))).collect();
         // Empty groups show only among all swatches or groups, and when the find field names them.
         if items.is_empty() && !(all && matches!(kind, Kind::Groups | Kind::All)) {
             continue;
@@ -472,6 +474,36 @@ fn groups(app: &VectorcraftApp, index: &SwatchIndex, kind: Kind, query: &str) ->
         out.push(SwatchGroup { name: g.name.clone(), entries: items.into_iter().map(|s| entry(d, index, s)).collect() });
     }
     out
+}
+
+/// Translate a name from the shipped default palette's catalog, as the Swatches panel did before the shared browser.
+/// Groups and swatches store names without a separate built-in identity, so names of the same kind that match the
+/// shipped names receive the same label. The two built-in group names are only translated for groups.
+fn localized_name(name: &str, group: bool) -> &str {
+    if group == matches!(name, "Grays" | "Brights") { crate::i18n::t_name("swatch", name) } else { name }
+}
+
+/// The translated presentation names of the built-in swatches and groups. All stored keys remain the document's names.
+fn localized_labels(groups: &[SwatchGroup]) -> BTreeMap<SwatchKey, String> {
+    if crate::i18n::current() == crate::i18n::Lang::EN {
+        return BTreeMap::new();
+    }
+    let translated = |name: &str, group| {
+        let label = localized_name(name, group);
+        (label != name).then(|| label.to_owned())
+    };
+    let mut labels = BTreeMap::new();
+    for group in groups {
+        if let Some(label) = translated(&group.name, true) {
+            labels.insert(SwatchKey::Group(group.name.clone()), label);
+        }
+        for entry in &group.entries {
+            if let Some(label) = translated(&entry.name, false) {
+                labels.insert(SwatchKey::Swatch(entry.name.clone()), label);
+            }
+        }
+    }
+    labels
 }
 
 /// The swatch the active paint comes from ([`swatch_of`]); nothing for selected images.
@@ -585,6 +617,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     let focus = model.focus(app, active.as_deref());
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
     let data = groups(app, &index, model.kind, &query);
+    let labels = localized_labels(&data);
     // Without a selection the swatch of the active paint is highlighted.
     let picked = model.names();
     let base = if picked.is_empty() { active.into_iter().collect() } else { picked };
@@ -624,6 +657,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
             let start = start.clone();
             let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
+                .labels(&labels)
                 .thumb_range(View::thumb_range())
                 .drag_payload(move |drag: &ListDrag<SwatchKey>| Some(dnd::drag_of(&start, &drag.grabbed, dragged_rows(drag))))
                 .thumb(thumbs, thumb)
@@ -637,6 +671,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                 .host_version(host)
                 .select(SelectMode::Multi)
                 .select_groups(true)
+                .report_invalid_renames(true)
                 .search(search)
                 .reveal(focus.clone().map(SwatchKey::Swatch))
                 .columns(columns)
@@ -659,7 +694,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                                 if folder.take_focus {
                                     took_focus = focus::request(ui.ctx(), FocusTarget::Id(button.response.id));
                                 }
-                                Text::new(folder.name.clone()).show(ui);
+                                Text::new(localized_name(&folder.name, true).to_owned()).show(ui);
                             });
                         }
                         if show_recent {
@@ -713,6 +748,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         {
             apply(app, &entry.name, alt);
         }
+        rename_edits(app, &out.edits);
         for event in out.events {
             match event {
                 PresetEvent::Select { key: SwatchKey::Group(name), .. } | PresetEvent::Activate { key: SwatchKey::Group(name), .. } if folders => {
@@ -791,6 +827,37 @@ fn deleted_rows(edits: &[SwatchEdit]) -> Vec<String> {
         .collect()
 }
 
+/// Commit accepted inline renames through the engine. The panel has already selected the proposed name.
+fn rename_edits(app: &mut VectorcraftApp, edits: &[SwatchEdit]) {
+    for edit in edits {
+        match edit {
+            SwatchEdit::Rename { swatch, name, .. } => rename_swatch_in_place(app, swatch, name, name),
+            SwatchEdit::RenameGroup { group, name, .. } => {
+                app.run("swatch.renameGroup", json!({"group": group, "name": name})).ok();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the selection on the swatch under the name the engine actually gave it.
+fn rename_swatch_in_place(app: &mut VectorcraftApp, swatch: &str, proposed: &str, selected: &str) {
+    let proposed = proposed.trim();
+    if proposed.is_empty() || proposed == swatch {
+        return;
+    }
+    let reply = app.run("swatch.edit", json!({"name": swatch, "newName": proposed}));
+    let kept = reply.as_ref().ok().and_then(|r| r["name"].as_str()).unwrap_or(swatch);
+    let selection = &mut app.ui.swatches_panel.state.selection;
+    for key in selection.items.iter_mut().chain(selection.lead.iter_mut()).chain(selection.anchor.iter_mut()) {
+        if let SwatchKey::Swatch(name) = key
+            && name == selected
+        {
+            *name = kept.to_string();
+        }
+    }
+}
+
 /// The rows `drag` moves: the dragged rows of the grabbed row's kind (colour groups or swatches), in panel order.
 fn dragged_rows(drag: &ListDrag<SwatchKey>) -> Vec<String> {
     let groups = matches!(drag.grabbed, SwatchKey::Group(_));
@@ -815,6 +882,13 @@ fn shown_keys<'a>(groups: impl IntoIterator<Item = &'a SwatchGroup>) -> Vec<Swat
 fn on_event(app: &mut VectorcraftApp, shown: &[SwatchKey], event: PresetEvent<SwatchKey>) {
     match event {
         PresetEvent::Activate { key, .. } => activate(app, &key),
+        // The browser keeps the original selection for duplicate names. The engine may give a swatch a unique name.
+        PresetEvent::Rename { key: SwatchKey::Swatch(swatch), text, .. } => {
+            rename_swatch_in_place(app, &swatch, &text, &swatch);
+        }
+        PresetEvent::Rename { key: SwatchKey::Group(group), text, .. } => {
+            app.run("swatch.renameGroup", json!({"group": group, "name": text})).ok();
+        }
         PresetEvent::Menu { target, command, .. } => menu_command(app, &target, &command),
         PresetEvent::Dropped { at, payload, mods, .. } => {
             if let Some(drag) = payload.get::<PanelDrag>() {
