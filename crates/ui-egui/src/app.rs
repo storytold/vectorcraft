@@ -1049,6 +1049,7 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
+        dialogs::color_picker::follow_owners(self);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
         // had there.
@@ -1099,6 +1100,7 @@ impl VectorcraftApp {
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
         panels::properties::drop_unshown_tool_draft(self);
+        panels::path_length::drop_unshown_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.

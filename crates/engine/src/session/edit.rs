@@ -12,6 +12,7 @@ use super::{
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use crate::interaction::TextPlace;
+use vectorcraft_doc::hit::HeldKeys;
 use vectorcraft_doc::{Node, NodeId};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -191,12 +192,14 @@ fn refresh_path_attachments(
     snapped
 }
 
-/// Refresh a resize trial's snapped and derived geometry if it reached a required Global Edit partner.
+/// Hold the turned keys and refresh a resize trial's snapped and derived geometry. Returns false
+/// if it missed all required Global Edit partners or the held art exceeds the canvas.
 pub(crate) fn finish_snap_candidate(
     st: &DocState,
     doc: &mut Arc<Document>,
     selection: &mut Selection,
     required_partners: Option<&HashSet<NodeId>>,
+    held_keys: Option<&HeldKeys>,
 ) -> Result<bool> {
     let before = &st.doc;
     let before_sel = &st.selection;
@@ -210,6 +213,7 @@ pub(crate) fn finish_snap_candidate(
     if required_partners.is_some_and(|partners| !spread.edited.iter().any(|id| partners.contains(id))) {
         return Ok(false);
     }
+    let held_ids = held_keys.map(|keys| keys.hold(current)).unwrap_or_default();
     #[cfg(test)]
     SNAP_CANDIDATE_REFRESHES.set(SNAP_CANDIDATE_REFRESHES.get() + 1);
     cmd::refresh_positional_masks(before, current);
@@ -223,7 +227,7 @@ pub(crate) fn finish_snap_candidate(
         refresh_connectors_after_art(doc, selection, &mut wrap)?;
     }
     cmd::symboledit::sync(before, Arc::make_mut(doc), &mut wrap)?;
-    Ok(true)
+    Ok(objects_in_range(doc, &held_ids))
 }
 
 /// Reroute connectors after rebuilt art moved their ports. Returns the document as it was before
@@ -636,6 +640,17 @@ impl Session {
         effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, bool)> {
+        self.edit_reporting_snap_validated(label, effect, f, |_| Ok(()))
+    }
+
+    /// [`Self::edit_reporting_snap`] with the checks of [`Self::edit_validated`].
+    pub(crate) fn edit_reporting_snap_validated<T>(
+        &mut self,
+        label: &str,
+        effect: MeshEffect<'_>,
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<(T, bool)> {
         self.revealing(|s| {
             s.edit_unwatched(
                 label,
@@ -643,7 +658,7 @@ impl Session {
                 None,
                 effect,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
             )
         })
         .map(|(value, _, snapped)| (value, snapped))
@@ -2236,17 +2251,7 @@ impl Session {
             st.revision += 1;
         }
         let transform = if preview.0 == "object.transform" && changed {
-            cmd::matrix_param(&preview.1, "matrix").map(|m| {
-                // The options are the last preview's params with the values it noted, without the
-                // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
-                let mut options = preview.1.clone();
-                if let Some(o) = options.as_object_mut() {
-                    o.remove("matrix");
-                    o.remove("ids");
-                    o.remove("drawBehind");
-                }
-                LastTransform::Matrix(m, options)
-            })
+            committed_matrix_transform(&preview.1)
         } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
             // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
             // selected): Transform Again moves the selected anchors and the objects selected whole
@@ -2264,12 +2269,16 @@ impl Session {
         } else {
             None
         };
+        let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
             crate::history::TransformAgain::record(st, changed, transform, perspective_again);
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        let entry = preview_with_direct(preview, direct);
+        let mut entry = preview_with_direct(preview, direct);
+        if repeat_preview_transform && entry.0 == "command.batch" {
+            entry.1[cmd::fileio::REPEAT_COMMITTED_TRANSFORM] = Value::Bool(true);
+        }
         let deselected = entry.0 == "select.none"
             || (entry.0 == "command.batch"
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
@@ -3144,6 +3153,19 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
 /// Symbol parts and Objects on Path members do not load paints on replay.
 fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
     steps.iter().any(|(id, params)| cmd::select::loads_paints(id, params))
+}
+
+/// Record the resolved preview options, omitting its targets so Transform Again uses the
+/// current selection and omitting Draw Behind so its copies are placed above.
+pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform> {
+    let matrix = cmd::matrix_param(params, "matrix")?;
+    let mut options = params.clone();
+    if let Some(options) = options.as_object_mut() {
+        for key in ["matrix", "ids", "drawBehind"] {
+            options.remove(key);
+        }
+    }
+    Some(LastTransform::Matrix(matrix, options))
 }
 
 /// The journal entry for `preview` and the commands run directly inside it after it, `direct`: the preview alone, or

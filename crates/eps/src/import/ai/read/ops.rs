@@ -1,6 +1,8 @@
 use super::containers::close;
 use super::document::slot_of;
-use super::types::{BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, URL_TAG, line_width};
+use super::types::{
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TYPE_STYLE_UNREAD, URL_TAG, line_width,
+};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
@@ -188,6 +190,18 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
+        self.apply_op(w, hidden)?;
+        // Ending a placed file can read the EPS file it includes, whose own placed files are read
+        // the same way: only this small frame is on the stack for each.
+        if std::mem::take(&mut self.place_ended) {
+            self.end_place(hidden)?;
+        }
+        Ok(())
+    }
+
+    /// The operator `w`, but for the placed file it ends ([`Self::op`]).
+    #[inline(never)]
+    fn apply_op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
         if self.blend_record.is_some() {
             self.end_blend();
         }
@@ -443,7 +457,7 @@ impl<'a> Reader<'a> {
             // newer files: the version 7 form has no `%AI5_BeginPlace` before it. Before the art,
             // the setup's procedures run.
             "`" if self.place.is_some() || !self.frames.is_empty() => self.place_tick(&vals, hidden),
-            "~" if self.place.is_some() => self.end_place(hidden)?,
+            "~" if self.place.is_some() => self.place_ended = true,
             // Type in the legacy format.
             "To" => self.begin_text(&vals, hidden),
             "Tp" => self.begin_text_path(&vals),
@@ -805,7 +819,7 @@ impl<'a> Reader<'a> {
             self.looks.insert(look.id);
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
-        let mut look_drew_type = false;
+        let mut type_copies = 0;
         if after
             && let Some(f) = self.frames.last_mut()
             && let [.., look, object] = f.children.as_mut_slice()
@@ -815,7 +829,7 @@ impl<'a> Reader<'a> {
             && self.hidden_ids.contains(&look.id) == hidden
             && matches!(look.kind, NodeKind::Group { clip: false, .. })
         {
-            look_drew_type = strip_look_type(look);
+            type_copies = strip_look_type(look);
         }
         if code != 1.0 || style.is_empty() || !after {
             return;
@@ -944,7 +958,7 @@ impl<'a> Reader<'a> {
                 if !hidden {
                     strip(&mut saved, &self.hidden_ids);
                 }
-                if !look_drew_type && !holds_type(&saved) && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
+                if type_copies == 0 && !holds_type(&saved) && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
                     take_attributes(&mut saved, &object);
                     self.warped_type.push(crate::import::ai::envelope::WarpedLook { slot: object.id, look: saved, left_out });
                 }
@@ -973,6 +987,14 @@ impl<'a> Reader<'a> {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
+            // The copies of the type its look drew went. One copy beside other art is the
+            // characters themselves, under the style's drawing that stays; more copies, or a look
+            // that draws nothing else (the groups the copy was in may stay, empty) and holds no
+            // other type, carried the style's fills, strokes or effects, now left out.
+            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &self.hidden_ids) && !holds_type(look));
+            if lost && !hidden && !self.warnings.iter().any(|w| w == TYPE_STYLE_UNREAD) && self.warnings.len() < 64 {
+                self.warnings.push(TYPE_STYLE_UNREAD.to_string());
+            }
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
@@ -1789,6 +1811,8 @@ pub(crate) struct StyleRead {
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
+    /// A path or compound path can read this stack with its paints placed.
+    pub stacked: bool,
     /// An image without an opacity mask is read with it where its live warp draws as its drawn
     /// look ([`crate::import::ai::style::ArtStyle::image_warp`]).
     pub image_warp: bool,
@@ -1860,7 +1884,14 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
             s.brush = Some(brush);
         }
     }
-    Some(StyleRead { appearance, simple: st.simple, image_warp: st.image_warp, pathfinder: st.pathfinder, transparency: st.transparency })
+    Some(StyleRead {
+        appearance,
+        simple: st.simple,
+        stacked: st.stacked,
+        image_warp: st.image_warp,
+        pathfinder: st.pathfinder,
+        transparency: st.transparency,
+    })
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style
@@ -1902,18 +1933,18 @@ fn with_look(layer: &mut AppearanceItem, look: &crate::import::ai::style::ItemLo
 }
 
 /// Remove from `n` the text slots of the type its look draws ([`super::is_look_slot`]), in its groups
-/// too. Returns whether there were any.
-fn strip_look_type(n: &mut Node) -> bool {
-    let mut any = false;
+/// too. Returns how many there were.
+fn strip_look_type(n: &mut Node) -> usize {
+    let mut count = 0;
     if let Some(children) = n.children_mut() {
         let before = children.len();
         children.retain(|c| !super::is_look_slot(c.name.as_deref()));
-        any = children.len() != before;
+        count = before - children.len();
         for c in children.iter_mut().filter(|c| c.children().is_some_and(|k| !k.is_empty())) {
-            any |= strip_look_type(Arc::make_mut(c));
+            count += strip_look_type(Arc::make_mut(c));
         }
     }
-    any
+    count
 }
 
 /// Remove from `n` the children read from `%_` lines (`hidden`: the object itself, not its look).
