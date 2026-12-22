@@ -63,8 +63,9 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// selected for Change Case; the open drawings a font collection export lists by index; and the flag
 /// that keeps a screen export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 47] = [
+const REPLAY_ONLY: [(&str, &str); 48] = [
     ("action.batch", "resolvedBatchSteps"),
+    ("command.batch", crate::cmd::fileio::REPEAT_COMMITTED_TRANSFORM),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
     ("file.new", "created"),

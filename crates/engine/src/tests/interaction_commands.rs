@@ -147,6 +147,46 @@ fn a_panel_fields_preview_shows_again_after_a_command_from_outside_it() {
     }
 }
 
+#[test]
+fn transform_again_repeats_the_committed_preview_after_replaying_its_batch() {
+    let (mut live, target, other) = two_squares(true);
+    let movement = |distance| json!({"ids": [target.0], "matrix": [1, 0, 0, 1, distance, 0]});
+    let fill = json!({"ids": [other.0], "color": "#ff0000"});
+    let left = |session: &Session| session.doc().unwrap().doc.bounds_of(&[target], false).unwrap().x0;
+    live.execute("object.transform", &movement(5)).unwrap();
+
+    let mut ordinary_batch = Session::new();
+    replay_from(&live, 0, &mut ordinary_batch);
+    ordinary_batch
+        .replay(
+            "command.batch",
+            &json!({"commands": [
+                {"command": "object.transform", "params": movement(20)},
+                {"command": "paint.setFill", "params": fill},
+            ]}),
+        )
+        .unwrap();
+
+    live.begin_interaction("Transform").unwrap();
+    live.preview("object.transform", &movement(20)).unwrap();
+    live.execute("paint.setFill", &fill).unwrap();
+    live.commit_interaction().unwrap();
+    assert_eq!(live.journal.last().unwrap().0, "command.batch");
+
+    let mut replayed = Session::new();
+    replay_from(&live, 0, &mut replayed);
+    let before = left(&live);
+    assert_eq!(left(&replayed), before);
+    assert_eq!(left(&ordinary_batch), before);
+    for session in [&mut live, &mut replayed, &mut ordinary_batch] {
+        session.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        session.execute("object.transformAgain", &json!({})).unwrap();
+    }
+    assert_eq!(left(&live) - before, 20.0);
+    assert_eq!(left(&replayed), left(&live));
+    assert_eq!(left(&ordinary_batch) - before, 5.0);
+}
+
 /// A field's preview that left the text unchanged is applied again after a command from outside it changes what the
 /// preview sets, so the field's value is kept and the journal replays to the same document.
 #[test]
