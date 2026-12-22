@@ -2127,7 +2127,7 @@ fn an_invalid_saved_dimension_style_falls_back_to_the_defaults() {
     assert_eq!((style["precision"].clone(), style["lineWeight"].clone()), (json!(1), json!(3.0)));
 }
 
-/// Keep Dimension Tool Options with each document turned on during a press that is then dropped:
+/// Keep Dimension Tool Options with Each Document turned on during a press that is then dropped:
 /// the next dimension drawn uses the document's measurement units.
 #[test]
 fn a_dropped_dimension_press_keeps_the_style_the_preference_gave_during_it() {
