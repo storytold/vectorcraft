@@ -972,8 +972,9 @@ impl<'a> Reader<'a> {
             let empty = look.children().is_some_and(|c| c.is_empty());
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
-            // that was only type, carried the style's fills, strokes or effects, now left out.
-            let lost = type_copies > 1 || (type_copies == 1 && empty);
+            // that draws nothing else (the groups the copy was in may stay, empty), carried the
+            // style's fills, strokes or effects, now left out.
+            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &self.hidden_ids));
             if lost && !hidden && !self.warnings.iter().any(|w| w == TYPE_STYLE_UNREAD) && self.warnings.len() < 64 {
                 self.warnings.push(TYPE_STYLE_UNREAD.to_string());
             }
