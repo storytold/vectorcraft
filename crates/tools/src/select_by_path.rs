@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::kurbo::Shape;
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{PathTouchOptions, leaves_at, touched_by_path};
+use vectorcraft_doc::hit::{PathTouchOptions, drawn_object, leaves_at, touched_by_path};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -280,7 +280,7 @@ fn build_preview_outlines(doc: &Document, ids: &[NodeId]) -> Arc<[BezPath]> {
         return Arc::from([]);
     }
     let symbols = doc.symbol_boxes();
-    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| doc.node(id).and_then(|n| node_preview_outline(doc, n, &symbols))).collect();
+    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| drawn_object(doc, id).and_then(|n| node_preview_outline(doc, &n, &symbols))).collect();
     Arc::from(outlines)
 }
 
