@@ -441,7 +441,7 @@ impl Inputs {
 
 /// What raster contents read from the document by name or key, and the color settings, as a frame
 /// finds them ([`Renderer::doc_inputs`]): hashes of the patterns' tilings
-/// ([`crate::pattern::hash_tiling`]), of the symbols' names and art, of the images' keys and
+/// ([`crate::pattern::hash_tiling`]), of the symbols' names, art, 9-slice guides and natural sizes, of the images' keys and
 /// pixels and of the swatches' and patterns' names, the address of the color settings, and whether
 /// the patterns' and symbols' art has a plug-in effect. Art, pixels and previews are hashed by the
 /// addresses of their shared values, and names, keys, tiles, tile types and overlaps are hashed by
