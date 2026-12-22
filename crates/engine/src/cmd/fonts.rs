@@ -133,6 +133,18 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && i.opacity() > 0.0 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
+/// The paints of the fills and strokes that print on `n` itself and, for type, on its frame or
+/// path. A fill or stroke of an image prints only with an effect that gives it a shape.
+fn printed_row_paints(n: &Node) -> impl Iterator<Item = &Paint> {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let own = n.appearance.items.iter().filter(move |i| !image || vectorcraft_doc::overprint::image_row_draws(i));
+    let type_path = match &n.kind {
+        NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
+        _ => None,
+    };
+    own.chain(type_path.into_iter().flat_map(|a| a.items.iter())).filter(|i| paints(i)).map(AppearanceItem::paint)
+}
+
 /// The name of pattern paint `p`.
 fn pattern_name(p: &Paint) -> Option<&str> {
     match p {
@@ -1001,26 +1013,16 @@ impl<'a> Printed<'a> {
             NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
             _ => (vec![], false, false),
         };
-        let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i)).collect();
         let ruby = match &n.kind {
             NodeKind::Text(t) => ruby_runs(t),
             _ => HashSet::new(),
         };
-        let own_paint = items.iter().any(|i| !i.paint().is_none());
+        let own_paint = n.appearance.items.iter().any(|i| paints(i) && !i.paint().is_none());
         let run_patterns = runs.iter().flat_map(|r| match &n.kind {
             NodeKind::Text(t) => Some(drawn_run_paints(t, &ruby, r)),
             _ => None,
         });
-        // A fill or stroke of an image prints only with an effect that gives it a shape.
-        let image = matches!(n.kind, NodeKind::Image(_));
-        let drawn = items.iter().filter(|i| !image || vectorcraft_doc::overprint::image_row_draws(i));
-        let type_path = match &n.kind {
-            NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
-            _ => None,
-        };
-        let type_path_patterns = type_path.into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).map(AppearanceItem::paint);
-        let patterns: Vec<&str> =
-            drawn.map(|i| i.paint()).chain(run_patterns.flatten()).chain(type_path_patterns).filter_map(pattern_name).collect();
+        let patterns: Vec<&str> = printed_row_paints(n).chain(run_patterns.flatten()).filter_map(pattern_name).collect();
         let brushed = vectorcraft_brush::has_brush(n);
         if (mask.is_some() || !patterns.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
             if let Some(m) = mask {
