@@ -459,8 +459,9 @@ fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Optio
         let bounds = app.selection_page_box()?;
         crate::panels::transform::panel_reference(app, &bounds).point
     };
-    let offset = |value: f64, sign: f32| {
-        let grid = value / step;
+    // The displacement to the first gridline more than `least` points away.
+    let offset = |value: f64, sign: f32, least: f64| {
+        let grid = (value + f64::from(sign) * least) / step;
         let line = grid.round();
         let tolerance = (f64::EPSILON * grid.abs()).clamp(1e-9, 0.25);
         let on_line = (grid - line).abs() <= tolerance;
@@ -475,8 +476,17 @@ fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Optio
         };
         target * step - value
     };
-    let delta = craft_geom::Vec2::new(offset(point.x, direction.x), offset(point.y, direction.y));
-    (delta.x.is_finite() && delta.y.is_finite()).then_some(delta)
+    let past = |least: f64| craft_geom::Vec2::new(offset(point.x, direction.x, least), offset(point.y, direction.y, least));
+    // Pixel-aligned art goes back where it was after a move of less than half a point, so it takes the first gridline
+    // it can leave for. A move of exactly half a point reaches the next pixel in one direction only. Art that a blend
+    // draws turned, or that belongs to a symbol edited at a larger size, can need more. Art that stays put even then
+    // takes the keyboard increment.
+    [0.0, 0.5 - 1e-5, 0.5 + 1e-5]
+        .into_iter()
+        .chain((0..=14).map(|n| 2_f64.powi(n)))
+        .map(past)
+        .take_while(|delta| delta.x.is_finite() && delta.y.is_finite())
+        .find(|delta| !app.session.pixel_grid_holds_nudge(*delta))
 }
 
 /// Whether the selection is only type, and then whether all of it is vertical.
