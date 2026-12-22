@@ -122,6 +122,54 @@ fn ends(c: &CubicBez) -> (Vec2, Vec2) {
     (first([c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0]), first([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]))
 }
 
+/// `c` without the sharp turns at its ends that [`offset_cubic`] can't follow, or `None` when it has
+/// none.
+///
+/// Where a handle sits on its end point the curve has no speed and turns ever tighter toward it.
+/// [`offset_cubic`] can't tell which way it turns there, looks for a cusp that isn't there and can
+/// divide by the missing speed, which leaves points that aren't finite. A handle that is almost on
+/// its end turns the curve on the spot, between the points the fit is checked at. Such a handle is
+/// put on its end, and the curve stops just short of it.
+fn without_sharp_ends(c: &CubicBez, tol: f64) -> Option<CubicBez> {
+    /// The longest handle that counts as on its end, also as a share of the curve's size and of the
+    /// tolerance. Moving a handle moves the curve by at most 4/9 as far.
+    const ON_END: f64 = 2e-3;
+    const ON_END_SHARE: f64 = 1e-4;
+    const ON_END_TOL: f64 = 2.0;
+    /// The most and the least of the curve left out at such an end, as a share. The curve covers
+    /// about the square of it there. The closer the other handle is too, the faster the curve turns
+    /// and the less is left out.
+    const SHORT_OF: f64 = 1e-4;
+    const SHORT_OF_LEAST: f64 = 1e-6;
+    let size = [c.p1, c.p2, c.p3].iter().map(|p| (*p - c.p0).hypot()).fold(0.0, f64::max);
+    let near = ON_END.min(ON_END_SHARE * size).min(ON_END_TOL * tol).powi(2).max(SHORT2);
+    let on = |a: Point, b: Point| (a - b).hypot2() <= near;
+    let (start, end) = (on(c.p1, c.p0), on(c.p2, c.p3));
+    if !(start || end) {
+        return None;
+    }
+    let mut c = *c;
+    if start {
+        c.p1 = c.p0;
+        if on(c.p2, c.p0) {
+            c.p2 = c.p0;
+        }
+    }
+    if end {
+        c.p2 = c.p3;
+        if on(c.p1, c.p3) {
+            c.p1 = c.p3;
+        }
+    }
+    // A straight line has no turn to leave out.
+    if is_collinear(&c) {
+        return Some(c);
+    }
+    let short_of = |direction: Vec2| (0.01 * direction.hypot() / size).clamp(SHORT_OF_LEAST, SHORT_OF);
+    let (first, last) = ends(&c);
+    Some(c.subsegment(if start { short_of(first) } else { 0.0 }..if end { 1.0 - short_of(last) } else { 1.0 }))
+}
+
 /// Adds an arc around `c` from `c + from`, where `out` is, turning by `angle`.
 fn arc(out: &mut BezPath, c: Point, from: Vec2, angle: f64) {
     let a = Affine::new([from.x, from.y, -from.y, from.x, c.x, c.y]);
@@ -217,6 +265,12 @@ impl Expander<'_> {
         let (t0, t1) = ends(&c);
         self.join(self.style.join, t0, (c.p3 - c.p0).hypot());
         self.dir = t0.normalize();
+        let (whole, sharp) = (c, without_sharp_ends(&c, self.tol.min(cutoff)));
+        let c = sharp.unwrap_or(c);
+        if sharp.is_some() {
+            self.join(Join::Round, ends(&c).0, f64::INFINITY);
+            self.dir = ends(&c).0.normalize();
+        }
         // A nearly straight fold can still make a tight turn. Classify it on the
         // original curve before replacing it with straight segments.
         let parts = if is_collinear(&c) { Vec::new() } else { tight_parts(&c, self.half, cutoff, self.tol) };
@@ -227,12 +281,16 @@ impl Expander<'_> {
             for p in turns {
                 self.line_joined(Join::Round, p);
             }
-            self.join(Join::Round, t1, 0.0);
+            self.join(Join::Round, ends(&c).1, 0.0);
         } else {
             self.curve_parts(&c, &parts);
         }
+        self.at = whole.p3;
+        if sharp.is_some() {
+            self.dir = ends(&c).1.normalize();
+            self.join(Join::Round, t1, f64::INFINITY);
+        }
         self.dir = t1.normalize();
-        self.at = c.p3;
     }
 
     /// Draw the curve's tight parts and the ordinary offsets between them.

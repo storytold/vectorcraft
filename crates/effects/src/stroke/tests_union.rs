@@ -220,6 +220,65 @@ fn a_round_stroke_is_everything_near_its_path_and_nothing_else() {
     }
 }
 
+/// A curve has no speed where its handle sits on its end point, and turns sharply next to a handle
+/// that is almost there. Its stroke is whole at every weight and tolerance, at either end.
+#[test]
+fn a_handle_on_or_next_to_its_end_point_keeps_the_whole_stroke() {
+    let round = |width| kurbo::Stroke::new(width).with_caps(kurbo::Cap::Round).with_join(kurbo::Join::Round);
+    let curves = [
+        [(70.0, 175.0), (124.0, 186.0), (134.0, 176.0)],
+        [(57.0, 158.0), (188.0, 161.0), (206.0, 139.0)],
+        [(40.0, 125.0), (128.0, 123.0), (147.0, 114.0)],
+        [(55.0, 197.0), (190.0, 174.0), (205.0, 214.0)],
+        // The other handle is nearly there too.
+        [(55.0, 197.0), (205.006, 214.008), (205.0, 214.0)],
+    ];
+    let handles = [(0.0, 0.0), (0.0, -1e-5), (-1e-4, 1e-4)];
+    for ([p0, p1, p3], handle) in curves.into_iter().flat_map(|c| handles.map(|h| (c, h))) {
+        let at_end = CubicBez::new(p0.into(), p1.into(), Point::from(p3) + Vec2::from(handle), p3.into());
+        let at_both = CubicBez::new(p0.into(), Point::from(p0) - Vec2::from(handle), Point::from(p3) + Vec2::from(handle), p3.into());
+        let far = Affine::translate((1e4, 1e4)) * at_end;
+        for path in [at_end, at_both, far].into_iter().flat_map(|c| both_ways(BezPath::from_path_segments([PathSeg::Cubic(c)].into_iter()))) {
+            for width in [2.0, 8.0, 12.0, 24.0] {
+                let outlines = [0.2, 0.05, 0.01, 0.001].map(|tol| (tol, expand(&path, &round(width), tol)));
+                let area = path.bounding_box().inflate(width / 2.0, width / 2.0);
+                for (i, j) in (0..24).flat_map(|i| (0..12).map(move |j| (i, j))) {
+                    let p = Point::new(area.x0 + area.width() * (f64::from(i) + 0.37) / 24.0, area.y0 + area.height() * (f64::from(j) + 0.41) / 12.0);
+                    let away = away(&path, p);
+                    for (tol, outline) in &outlines {
+                        let (painted, slack) = (outline.winding(p) != 0, 3.0 * tol + 0.005 * width);
+                        assert!(painted || away > width / 2.0 - slack, "bare at {p:?}: {} at {width}, {tol}", path.to_svg());
+                        assert!(!painted || away < width / 2.0 + slack, "painted at {p:?}: {} at {width}, {tol}", path.to_svg());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The corner after such a curve is filled along its outer edge up to the miter point, wherever the
+/// path lies.
+#[test]
+fn a_corner_after_a_handle_on_its_end_point_reaches_its_miter_point() {
+    let path = BezPath::from_svg("M-65.008 -22.055 C-19.928 -58.119 55.789 -49.563 55.789 -49.563 C55.789 -49.563 25.536 -34.825 0 0").unwrap();
+    let corner = Vec2::new(55.789, -49.563);
+    let (to, from) = (unit(corner - Vec2::new(-19.928, -58.119)), unit(corner - Vec2::new(25.536, -34.825)));
+    let style = kurbo::Stroke::new(28.382).with_caps(kurbo::Cap::Butt).with_join(kurbo::Join::Miter).with_miter_limit(4.0);
+    // Both edges run along their direction from the corner: they meet along the sum of the two.
+    let tip = (to + from) * (14.191 / to.cross(from).abs());
+    let edge = tip - to * tip.dot(to);
+    for i in 0..100 {
+        let at = Vec2::new(f64::from(i) * 3.7093, f64::from(i) * 2.1181);
+        for tol in [0.2, 0.05, 0.01] {
+            let outline = expand(&(Affine::translate(at) * &path), &style, tol);
+            for (along, out, painted) in [(0.1, 0.9, true), (0.2, 0.9, true), (1.0, 0.9, true), (0.5, 1.1, false)] {
+                let p = at + corner + edge.lerp(tip, along) * out;
+                assert_eq!(outline.winding(p.to_point()) != 0, painted, "{along} along the edge, {out} of the way out, at {at:?}, {tol}");
+            }
+        }
+    }
+}
+
 /// A path that goes straight back on itself is round past its turn, whichever way it runs.
 #[test]
 fn a_round_join_is_past_the_end_of_an_exact_reversal() {
