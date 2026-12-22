@@ -5057,13 +5057,17 @@ fn see_through_brushes_of_the_document_flatten_in_files_without_transparency() {
 }
 
 /// A brush paints see-through art with bristles, or through a symbol or pattern that its art names.
+/// The short line holds one copy of the scatter brushes, the long line several.
 #[test]
 fn brush_detection_follows_bristles_symbols_and_patterns() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let rect = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
-    for (kind, opacity) in [("calligraphic", 1.0), ("bristle", 0.5), ("symbol", 0.5), ("symbol", 1.0), ("pattern", 0.5), ("pattern", 1.0)] {
-        let mut d = Document::new(400.0, 300.0);
+    let kinds = [("calligraphic", 1.0), ("bristle", 0.5), ("symbol", 0.5), ("symbol", 1.0), ("pattern", 0.5), ("pattern", 1.0)];
+    for ((kind, opacity), length) in kinds.into_iter().flat_map(|k| [(k, 200.0), (k, 25.0)]) {
+        let case = format!("{kind}, opacity {opacity}, length {length}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let mut art = Node::path(d.alloc_id(), rect.clone(), look(RED));
         art.opacity = opacity;
         let scatter = |art| BrushKind::Scatter(Scatter { art, ..Default::default() });
@@ -5080,12 +5084,45 @@ fn brush_detection_follows_bristles_symbols_and_patterns() {
                 scatter(Node::path(d.alloc_id(), rect.clone(), Appearance::basic(paint, Paint::None, 0.0)))
             }
         };
-        vectorcraft_brush::store(&mut d, &[Brush { name: "Tip".into(), kind: brush }]);
+        vectorcraft_brush::store(d, &[Brush { name: "Tip".into(), kind: brush }]);
         let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
         appearance.stroke_mut().unwrap().brush = Some("Tip".into());
-        let stroke = Node::path(d.alloc_id(), shapes::line((100.0, 150.0).into(), (300.0, 150.0).into()), appearance);
+        let stroke = Node::path(d.alloc_id(), shapes::line((100.0, 150.0).into(), (100.0 + length, 150.0).into()), appearance);
+        let id = stroke.id;
         d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
-        assert_eq!(cmd::flatten::brush_art_shows_transparency(&d, &Default::default()), opacity < 1.0, "{kind}, opacity {opacity}");
+        assert_eq!(cmd::flatten::brush_art_shows_transparency(d, &Default::default()), opacity < 1.0, "{case}");
+        if kind == "symbol" {
+            let before = picture(&s);
+            let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(r["vector"].as_u64().unwrap() > 0, opacity < 1.0, "{case}: {r}");
+            let after = picture(&s);
+            // In the first copy, clear of the line itself.
+            for image in [&before, &after] {
+                let expected = if opacity < 1.0 { RED.map(|c| c.midpoint(255)) } else { RED };
+                assert!(near(picture_at(image, 120, 162), expected), "{case}: {:?}", picture_at(image, 120, 162));
+            }
+        }
+    }
+}
+
+/// A brushed stroke with no paint in a dynamic symbol's art paints nothing until an instance gives
+/// it a paint. Its see-through brush then counts.
+#[test]
+fn brush_detection_counts_strokes_that_a_symbol_override_paints() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (opacity, painted) in [(0.5, true), (0.5, false), (1.0, true)] {
+        let mut d = Document::new(400.0, 300.0);
+        let mut art = pale_brushed(&mut d, opacity, shapes::line((0.0, 0.0).into(), (200.0, 20.0).into()));
+        art.appearance.set_stroke(Paint::None);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Line".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Line".into(), xf: Default::default() });
+        if painted {
+            let paint = Some(Paint::solid(Color::BLACK));
+            instance.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride { stroke: paint, ..Default::default() });
+        }
+        d.insert(Some(d.layers[0].id), 0, instance).unwrap();
+        let shows = cmd::flatten::brush_art_shows_transparency(&d, &Default::default());
+        assert_eq!(shows, painted && opacity < 1.0, "opacity {opacity}, painted {painted}");
     }
 }
 
