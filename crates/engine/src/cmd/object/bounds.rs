@@ -372,7 +372,11 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
 /// drawn registration of one projected symbol. Arbitrary origins retain their ordinary meaning.
 fn singular_registration_origin(d: &Document, ids: &[NodeId], point: Point) -> Option<Point> {
     let [id] = ids else { return None };
-    let (flat, projected) = d.instance_registration_points(d.node(*id)?, &d.symbol_boxes())?;
+    let node = d.node(*id)?;
+    if !matches!(node.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || node.projection().is_none() {
+        return None;
+    }
+    let (flat, projected) = d.instance_registration_points(node, &d.symbol_boxes())?;
     (projected == Some(point)).then_some(flat)
 }
 
