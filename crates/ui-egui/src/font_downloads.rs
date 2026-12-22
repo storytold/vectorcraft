@@ -186,25 +186,58 @@ fn weight_name(weight: u16) -> Option<&'static str> {
     })
 }
 
-/// Matches a PostScript style suffix or a named instance of `family`'s `file`. For static files of normal width without
-/// a PostScript style suffix, matches the conventional style name for the file's weight and italic flag. The suffix
-/// starts after the family's name, which can hold the hyphen itself: `PTSans-NarrowBold` is PT Sans Narrow Bold. A
-/// PostScript name that is the family's name says the width with it.
+/// The plain style that a PostScript name gives a file of the plain `family`, from the name's parts before and after the
+/// hyphen. A slant or weight after the family belongs to the style: `AlbertSansItalic-Regular` is Italic,
+/// `AlbertSansItalic-Bold` is Bold Italic and `FiraSansLight-Italic` is Light Italic. A family's name can also hold the
+/// hyphen: `PTSans-NarrowBold` is PT Sans Narrow Bold.
+fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
+    let (prefix, suffix) = (plain(prefix), plain(suffix));
+    if let Some(style) = family.strip_prefix(&prefix).and_then(|rest| suffix.strip_prefix(rest)) {
+        return style.to_string();
+    }
+    let qualifier = prefix.strip_prefix(family).unwrap_or_default();
+    // `RobotoSerifNormalItalic-Bold` is Bold Italic.
+    let qualifier = ["normal", "regular", "roman"].iter().find_map(|upright| qualifier.strip_prefix(upright)).unwrap_or(qualifier);
+    let Some((weight, italic)) = parse_style(qualifier) else { return suffix };
+    let names_weight = weight_name(weight).is_some_and(|name| name != "regular");
+    if !(italic || names_weight) || suffix.is_empty() || suffix.contains(qualifier) {
+        suffix
+    } else if suffix == "regular" {
+        qualifier.to_string()
+    } else if italic {
+        format!("{suffix}{qualifier}")
+    } else {
+        format!("{qualifier}{suffix}")
+    }
+}
+
+/// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
+/// style suffix, matches the conventional style name for the file's weight and italic flag. A file whose PostScript
+/// name is the family's name can have any width: the family's name says it.
 fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     let wanted = if style.trim().is_empty() { "regular".to_string() } else { plain(style) };
     if wanted.is_empty() {
         return false;
     }
+    let mut has_style_suffix = false;
+    // A PostScript name that is the whole family name (`Fjord-One` of Fjord One) has no style suffix.
     let family = plain(&family.family);
-    let (mut has_style_suffix, mut named_as_family) = (false, false);
-    for (start, end) in file.postscript.iter().filter_map(|name| name.split_once('-')) {
-        let end = plain(end);
-        let suffix = family.strip_prefix(&plain(start)).and_then(|rest| end.strip_prefix(rest)).unwrap_or(&end);
+    let named_as_family = file.postscript.iter().any(|name| plain(name) == family);
+    let styled = file.postscript.iter().filter(|name| plain(name) != family);
+    for name in styled {
+        // Prefer a separator after the entire family, including any internal hyphens.
+        // If the name uses a different PostScript family, keep accepting its style suffix.
+        let split = name
+            .match_indices('-')
+            .find(|(i, _)| plain(&name[..*i]) == family)
+            .map(|(i, _)| (&name[..i], &name[i + 1..]))
+            .or_else(|| name.split_once('-'));
+        let Some((prefix, suffix)) = split else { continue };
+        let suffix = suffix_style(&family, prefix, suffix);
         if suffix == wanted {
             return true;
         }
         has_style_suffix |= !suffix.is_empty();
-        named_as_family |= suffix.is_empty();
     }
     if file.instances.iter().any(|instance| plain(&instance.name) == wanted) {
         return true;
@@ -222,24 +255,17 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
     name == wanted && file.weight == weight && file.is_italic() == italic
 }
 
-/// Finds the exact family and style. Among files naming the style in a family, prefers the matching
-/// italic flag, then a static file, then the first in list order.
+/// Finds the exact family and style, preferring a static file over a variable file in that family.
 /// Then tries the family and style joined as in `FontDb::canonical_alias`. If the family was
 /// found, the joined name must belong to that same family. Only unknown families can use the
 /// family alone as a PostScript name.
 fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     let mut family_found = false;
-    let italic = parse_style(&font.style).map_or_else(
-        || {
-            let style = plain(&font.style);
-            style.contains("italic") || style.contains("oblique")
-        },
-        |(_, italic)| italic,
-    );
     for family in list.index.families_named(&font.family) {
         family_found = true;
-        let named = family.files.iter().filter(|file| names_style(family, file, &font.style));
-        if let Some(file) = named.min_by_key(|file| (file.is_italic() != italic, file.is_variable())) {
+        let mut named = family.files.iter().filter(|file| names_style(family, file, &font.style));
+        let first = named.next();
+        if let Some(file) = first.filter(|file| !file.is_variable()).or_else(|| named.find(|file| !file.is_variable())).or(first) {
             return Some(Face { family, file });
         }
     }

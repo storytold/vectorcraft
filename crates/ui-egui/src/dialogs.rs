@@ -111,6 +111,8 @@ pub mod pixel_snap_options;
 pub mod place;
 pub mod placement_options;
 pub mod plugin;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_archive;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;
@@ -169,7 +171,7 @@ mod text_export;
 pub mod text_import;
 mod text_range_picker;
 pub(crate) mod three_d;
-mod three_d_classic;
+pub(crate) mod three_d_classic;
 pub(crate) mod three_d_materials;
 pub mod three_point_arc_options;
 mod tiff_bmp_tga;

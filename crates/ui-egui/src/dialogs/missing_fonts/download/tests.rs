@@ -148,6 +148,18 @@ fn a_refused_batch_restores_the_unset_download_fields() {
 }
 
 #[test]
+fn a_download_request_names_the_style_even_when_it_is_empty() {
+    let offer = Offer { source: "Google Fonts".into(), license: "OFL-1.1".into(), size: 1000 };
+    let font = Font { family: "Zz Static".into(), style: String::new() };
+    let mut part = Part { offers: vec![(font.clone(), offer)], ..Part::default() };
+    let refused = part.set("download", &json!([{"family": "Zz Static", "weight": "Bold"}])).unwrap();
+    assert!(refused.is_err(), "`style` is missing");
+    assert!(part.wanted.is_empty());
+    part.set("download", &json!([{"family": "Zz Static", "style": ""}])).unwrap().unwrap();
+    assert_eq!(part.wanted, [font]);
+}
+
+#[test]
 fn the_last_download_action_set_is_the_one_confirmed() {
     let store = Fake::new(Access::On);
     let mut app = app_with(&folder("last-download-action"), &store);

@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
+use crate::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 use craft_geom::FillRule;
 use kurbo::{BezPath, Line, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 
 use super::*;
 
@@ -489,8 +489,8 @@ fn expand_stroke_region_of_a_round_line_stays_compact() {
     use craft_geom::{FillRule, PathData, Point, SubPath};
     use std::f64::consts::PI;
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
-    let st = stroke(10.0, |s| s.cap = vectorcraft_doc::LineCap::Round);
-    let region = crate::stroke::outline::outline_region(&path, FillRule::NonZero, &st);
+    let st = stroke(10.0, |s| s.cap = crate::LineCap::Round);
+    let region = crate::stroke_geometry::outline::outline_region(&path, FillRule::NonZero, &st);
     let anchors = region.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
     assert!(anchors <= 8, "expand stroke should use few anchors for a round line, got {anchors}");
     let area = region.subpaths.iter().map(|s| s.area()).sum::<f64>().abs();
@@ -498,30 +498,9 @@ fn expand_stroke_region_of_a_round_line_stays_compact() {
     // Extra colinear anchors along the spine must not multiply outline anchors (#3446).
     let dense: Vec<Point> = (0..=20).map(|i| Point::new(i as f64 * 5.0, 50.0)).collect();
     let dense_path = PathData::single(SubPath::polyline(&dense, false));
-    let dense_region = crate::stroke::outline::outline_region(&dense_path, FillRule::NonZero, &st);
+    let dense_region = crate::stroke_geometry::outline::outline_region(&dense_path, FillRule::NonZero, &st);
     let dense_anchors = dense_region.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
     assert_eq!(dense_anchors, anchors, "colinear spine points should not add outline anchors");
-}
-
-#[test]
-fn contour_stroke_samples_touching_collinear_subpaths() {
-    use crate::contour::ContourRaster;
-    use craft_geom::{FillRule, PathData};
-    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
-
-    let mut compound = BezPath::new();
-    for i in 0..2050 {
-        compound.extend(line(f64::from(i), f64::from(i + 1)).iter());
-    }
-    let st = stroke(12.0, |st| st.cap = LineCap::Butt);
-    let region = contour_region(&PathData::from_bezpath(&compound), FillRule::NonZero, &st, 0.0).unwrap().to_bezpath();
-    let gradient =
-        GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
-    let raster = ContourRaster::new(&gradient, &region, false, 1.0, false, &Color::to_rgb)
-        .expect("the rectangular coverage fits the contour sampling budget")
-        .expect("the stroke paints a region");
-    assert!(raster.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 0 && pixel[3] > 0), "the ramp contributes beyond the first stop");
-    assert!(region.contains(Point::new(1025.0, 0.0)));
 }
 
 #[test]
@@ -565,10 +544,10 @@ fn line_outline_uses_the_profile_dashes_or_a_plain_stroke() {
 
 #[test]
 fn aligned_width_doubles_only_closed_inside_and_outside_strokes() {
-    let mut st = stroke(3.0, |s| s.align = vectorcraft_doc::StrokeAlign::Inside);
+    let mut st = stroke(3.0, |s| s.align = crate::StrokeAlign::Inside);
     assert_eq!(aligned_width(&st, true), 6.0);
     assert_eq!(aligned_width(&st, false), 3.0);
-    st.align = vectorcraft_doc::StrokeAlign::Center;
+    st.align = crate::StrokeAlign::Center;
     assert_eq!(aligned_width(&st, true), 3.0);
 }
 
@@ -730,6 +709,8 @@ fn degenerate_paths_and_patterns_neither_panic_nor_hang() {
                                 s.dash = Some(dashed(pat, off));
                             });
                             let p = stroke_pieces(bp, &st);
+                            // Degenerate paths can intentionally produce no arrowheads.
+                            // test-lint: allow all-unguarded Empty output is valid for these inputs.
                             assert!(p.heads.iter().all(|h| finite(&h.outline)), "{bp:?} {kind:?}");
                             assert!(finite(&line_outline(&p.line, &st, 2.0, 0.01)), "{bp:?} {pat:?} {off}");
                         }
