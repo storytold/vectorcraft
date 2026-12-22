@@ -4,10 +4,10 @@ use super::{
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
     selected_roots_to_transform,
 };
-use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform};
+use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
 use std::collections::HashMap;
 use vectorcraft_doc::AngledGuides;
-use vectorcraft_doc::hit::HeldKeys;
+use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -160,6 +160,15 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
     false
 }
 
+pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
+    if !objects || !sc.patterns || frame == Affine::IDENTITY {
+        return transform_node(n, stored, sc, objects);
+    }
+    n.transform(stored, Scaling { patterns: false, ..sc });
+    vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
+}
+
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
 /// see [`resize_type_area`]; `drawn`: `xf` maps what the canvas shows, where a blend can draw a key
@@ -276,20 +285,17 @@ fn apply_transform_moving_guides(
         // and the moved objects as the transform left them, for [`moved_by`] to check after the edit.
         let from = (objects && !areas && !reindex && c[..4] == [1.0, 0.0, 0.0, 1.0]).then(|| s.doc().map(|st| st.doc.clone())).transpose()?;
         let mut held: Vec<(Vec<usize>, Arc<Node>)> = vec![];
-        // The objects a blend turns, with `xf` as a transform of where they are stored, and the keys
-        // among them whose copies keep the placement of the key.
+        // The objects a blend places, and the keys whose copies keep that placement.
         let doc = &s.doc()?.doc;
-        let turned: HashMap<NodeId, Affine> = if drawn && objects {
-            ids.iter().map(|id| (*id, stored_transform(doc, *id, xf))).filter(|(_, by)| *by != xf).collect()
-        } else {
-            HashMap::new()
-        };
+        let frames: HashMap<NodeId, Affine> =
+            if drawn && objects { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
         let originals: Vec<NodeId> = ids.iter().copied().filter(|id| paths.contains_key(id)).collect();
         let transform_mesh = |doc: &Document, id| {
             let ancestors = doc.ancestry(id)?;
             let moved = ids.iter().find(|id| ancestors.contains(id)).filter(|_| objects && !copy)?;
-            Some((turned.get(moved).copied().unwrap_or(xf), sc))
+            let frame = frames.get(moved).copied().unwrap_or(Affine::IDENTITY);
+            Some((stored_transform_in(frame, xf), sc))
         };
         let mesh_effect = crate::cmd::globaledit::MeshEffect::Transform(&transform_mesh);
         let outer_suppression = s.suppress_step_subject;
@@ -324,19 +330,16 @@ fn apply_transform_moving_guides(
             // Transforms don't move nodes in the tree, so reuse the paths found for the no-copy
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
-            let turned_copies = copy && !(turned.is_empty() && copied_keys.is_empty());
+            let turned_copies = copy && !(frames.is_empty() && copied_keys.is_empty());
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
+            let frame_for = |id: &NodeId| frames.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(Affine::IDENTITY);
             for id in &targets {
                 let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
-                let by = turned.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(xf);
-                // A blend turns a key's art but not its pattern tiles: they take the transform on the canvas.
-                let tiles = sc.patterns && by != xf;
+                let frame = frame_for(id);
+                let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
-                    snapped |= transform_node(n, by, Scaling { patterns: sc.patterns && !tiles, ..sc }, objects);
-                    if tiles {
-                        vectorcraft_doc::pattern::transform_patterns_only(n, xf);
-                    }
+                    snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                 }
             }
             copied_keys.of_copies(&copies).hold(d);
@@ -346,8 +349,15 @@ fn apply_transform_moving_guides(
             }
             if objects {
                 // The transforms above leave every object at its place, so `paths` still holds them.
-                for p in targets.iter().filter_map(|id| paths.get(id)) {
-                    snapped |= super::pixelgrid::keep_compound_aligned_at(d, p, sc);
+                for id in &targets {
+                    if let Some(path) = paths.get(id) {
+                        let frame = frame_for(id);
+                        snapped |= if frame == Affine::IDENTITY {
+                            super::pixelgrid::keep_compound_aligned_at(d, path, sc)
+                        } else {
+                            super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame)
+                        };
+                    }
                 }
                 // Moving all of the tile art moves the tile as far.
                 if let Some(before) = tile_art {
@@ -842,7 +852,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
-            if on_canvas && st.selection.objects.iter().any(turned) {
+            if on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
                 let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
                 let by = m.translation();
                 (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));

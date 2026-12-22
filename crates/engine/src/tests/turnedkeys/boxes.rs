@@ -59,6 +59,7 @@ fn the_box_of_a_turned_key_is_where_the_canvas_draws_it() {
         (vec![bar, inner], drawn_bar.union(drawn_inner), "several keys"),
         (vec![bar, plain], drawn_bar.union(Rect::new(480.0, 280.0, 520.0, 320.0)), "a key and a plain object"),
         (vec![blend], drawn_bar.union(Rect::new(40.0, 40.0, 60.0, 60.0)), "the whole blend"),
+        (vec![blend, bar], drawn_bar.union(Rect::new(40.0, 40.0, 60.0, 60.0)), "the blend and its selected key"),
     ] {
         select(&mut s, &ids);
         assert_rect(on_page(s.shown_box(&ids).unwrap()), want, why);
@@ -222,6 +223,20 @@ fn a_distort_of_a_turned_key_takes_its_drawn_corners() {
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
+#[test]
+fn drawn_distort_applies_a_small_move_to_unturned_art() {
+    let mut s = session();
+    let plain = rect(&mut s, (50.0, 50.0), (100.0, 100.0));
+    select(&mut s, &[plain]);
+    let before = stored_at(&s, plain);
+    let steps = undo_steps(&s);
+    let d = 5e-8;
+    let params = json!({"from": [0, 0, 100, 100], "corners": [[d, 0], [100.0 + d, 0], [100.0 + d, 100], [d, 100]], "drawn": true});
+    s.execute("object.distort", &params).unwrap();
+    assert!(stored_at(&s, plain).iter().zip(before).all(|(after, before)| (after.x - before.x - d).abs() < 1e-10));
+    assert_eq!(undo_steps(&s), steps + 1);
+}
+
 /// Area type inside a turned key, resized on the canvas: the frame changes as it is drawn, and the
 /// pattern tiles of the frame's fill take the same transform.
 #[test]
@@ -278,6 +293,46 @@ fn mask_tiles_in_a_turned_key_take_the_transform_on_the_canvas() {
         select(&mut s, &[id]);
         s.execute("object.transform", &p).unwrap();
         assert_eq!(mask_tiles(&s, id), tiled(scale).items.clone(), "{p}");
+    }
+}
+
+#[test]
+fn tiles_follow_the_snap_of_a_drawn_move() {
+    for mixed in [false, true] {
+        let mut s = session();
+        let (_, _, bar) = quarter_turned_group(&mut s);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(bar).unwrap();
+        n.appearance.set_fill(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY });
+        n.extras_mut().pixel_aligned = true;
+        let before = drawn(&s, bar)[0];
+        let plain = if mixed {
+            let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+            pick(&mut s, &[(plain, &[0])]);
+            s.doc_mut().unwrap().selection.add(bar);
+            Some((plain, stored_at(&s, plain)))
+        } else {
+            select(&mut s, &[bar]);
+            None
+        };
+        let params = json!({"matrix": [1, 0, 0, 1, 0, 3.25], "patterns": true, "drawn": true, "anchors": mixed});
+        for (cmd, params, requested) in [("object.transform", params, 3.25), ("object.transformAgain", json!({}), 6.5)] {
+            let previous = drawn(&s, bar)[0];
+            s.execute(cmd, &params).unwrap();
+            let after = drawn(&s, bar)[0];
+            let step = after - previous;
+            assert!(step.x.abs() < 1e-6 && step.y > 0.0, "{cmd}: {step:?}");
+            let moved = after - before;
+            assert!((moved.y - requested).abs() > 1e-6, "{moved:?}");
+            let n = stored(&s, bar);
+            let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern") };
+            assert_at(&[xf * Point::ZERO], &[moved.to_point()], "the tiles follow the snapped art");
+            if let Some((id, original)) = &plain {
+                let actual = stored_at(&s, *id);
+                assert_at(&actual[..1], &[original[0] + craft_geom::Vec2::new(0.0, requested)], "the selected anchor");
+                assert_eq!(&actual[1..], &original[1..], "unselected anchors stay put");
+            }
+        }
     }
 }
 
@@ -356,5 +411,23 @@ fn a_distort_to_the_drawn_box_changes_nothing() {
         let (before, steps) = (stored(&s, blend), undo_steps(&s));
         s.execute("object.distort", &p).unwrap();
         assert_eq!((stored(&s, blend), undo_steps(&s)), (before, steps), "{p}");
+    }
+}
+
+#[test]
+fn replaying_a_distort_preserves_inferred_box_rounding() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let blend = s.doc().unwrap().doc.parent_of(bar).unwrap();
+    let shift = 5e-8;
+    for (id, [x0, y0, x1, y1]) in [(bar, [240., 220., 260., 280.]), (blend, [40., 40., 260., 280.])] {
+        select(&mut s, &[id]);
+        let (before, steps) = (stored(&s, blend), undo_steps(&s));
+        let mut params = json!({"corners": [[x0 + shift, y0], [x1 + shift, y0], [x1 + shift, y1], [x0 + shift, y1]], "drawn": true});
+        s.execute("object.distort", &params).unwrap();
+        assert_eq!((stored(&s, blend), undo_steps(&s)), (before.clone(), steps));
+        params["resolvedFrom"] = json!([x0, y0, x1, y1]);
+        s.replay("object.distort", &params).unwrap();
+        assert_eq!((stored(&s, blend), undo_steps(&s)), (before, steps));
     }
 }

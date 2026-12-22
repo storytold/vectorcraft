@@ -711,7 +711,10 @@ impl<'a> Reader<'a> {
             paint
         });
         let gray1 = *bits == 1.0 && channels == 1 && opacity.is_none();
-        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) {
+        // Small 8-bit gray images keep the same channels as large ones. An image
+        // in one ink still needs the colorization below.
+        let gray8 = channels == 1 && *bits == 8.0 && !image_mask && ink.is_none();
+        if k > 1 || w * h > raster::SMALL || (gray1 && !image_mask) || gray8 {
             // An image mask keeps the color that colorizes it, an ink image its ink.
             let colorize = if image_mask && channels == 1 && *bits == 1.0 { Some(self.mask_paint()) } else { ink };
             return self.large_image(samples, opacity, shape, k, &m, colorize);

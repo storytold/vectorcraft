@@ -6,6 +6,7 @@ use super::{
     effects, has_multi, ok, selected_roots, str_param,
 };
 use super::{optical_center, transform::transform_patterns};
+use crate::cmd::edit::outermost;
 use crate::cmd::oncanvas::{holding, stored_move};
 use vectorcraft_doc::hit::{drawn_document, drawn_key_transforms, drawn_transform};
 use vectorcraft_doc::{NodeKind, TextKind};
@@ -26,8 +27,10 @@ impl Session {
     /// [`Session::transform_box`] of `ids` where the canvas shows them: a key that a blend turns or
     /// moves is measured there. The box around the selection and its handles.
     pub fn shown_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
-        let shown = drawn_document(&self.doc().ok()?.doc, ids.iter().copied());
-        effects::preview::oriented_bounds_with(&shown, ids, self.bounds_measure())
+        let doc = &self.doc().ok()?.doc;
+        let ids = outermost(doc, ids.to_vec());
+        let shown = drawn_document(doc, ids.iter().copied());
+        effects::preview::oriented_bounds_with(&shown, &ids, self.bounds_measure())
     }
     /// The selection's page-aligned bounds used by Transform, Properties, the Control bar and Info,
     /// with a key that a blend turns or moves measured where the canvas shows it. With Direct
@@ -42,8 +45,10 @@ impl Session {
         let st = self.active()?;
         let measure = self.bounds_measure();
         let shown = drawn_document(&st.doc, st.selection.objects.iter().chain(st.selection.anchors.keys()).copied());
-        effects::preview::anchor_page_readout_with(&st.selection, &shown, measure)
-            .or_else(|| effects::preview::page_bounds_readout_with(&shown, &st.selection.objects, measure))
+        effects::preview::anchor_page_readout_with(&st.selection, &shown, measure).or_else(|| {
+            let ids = outermost(&st.doc, st.selection.objects.clone());
+            effects::preview::page_bounds_readout_with(&shown, &ids, measure)
+        })
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds
@@ -283,7 +288,7 @@ fn apply_moves(s: &mut Session, label: &str, p: &Value, ids: &[NodeId], moves: &
                 if let Some(n) = d.node_mut(*id) {
                     n.transform(xf, if canvas_tiles { Scaling { patterns: false, ..sc } } else { sc });
                     if canvas_tiles {
-                        super::pixelgrid::move_tiles(n, Affine::translate(*dv));
+                        vectorcraft_doc::pattern::transform_patterns_only(n, Affine::translate(*dv));
                     }
                     record(*id, xf, sc);
                     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, m);

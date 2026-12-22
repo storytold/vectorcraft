@@ -42,7 +42,7 @@
 //! one, leaves that object out of the edit (`select.globalEditExclude`).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
@@ -409,8 +409,11 @@ impl MoveSnap {
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -500,8 +503,11 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -659,6 +665,8 @@ struct Measured {
     /// [`stored_selection_box`].
     stored_oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
+    /// Temporarily placed selection used by the raster-margin hit test for turned keys.
+    raster_doc: Option<Option<Box<vectorcraft_doc::Document>>>,
     /// Visual source bounds by node address and optional appearance item, independent of Use Preview Bounds.
     raster_sources: HashMap<(usize, Option<usize>), Option<Rect>>,
     /// Evaluated container art for raster margins, before measuring its potentially shared ids.
@@ -818,6 +826,7 @@ impl PreviewMemo {
             oriented: None,
             stored_oriented: None,
             by_object: HashMap::new(),
+            raster_doc: None,
             raster_sources: HashMap::new(),
             raster_art: HashMap::new(),
             painted: [None, None],
@@ -927,13 +936,26 @@ fn hit_under(cx: &ToolContext, p: Point) -> Option<Hit> {
 /// glyphs with Measure Type by Glyph Bounds ([`ToolContext::bounds_measure`]). A key that a blend
 /// turns or moves is measured where the canvas shows it ([`shown_selection`]).
 pub fn selection_bounds(cx: &ToolContext) -> Option<Rect> {
-    remembered(cx, |m| &mut m.bounds, || bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, cx.bounds_measure()))
+    remembered(cx, |m| &mut m.bounds, || bounds_of_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
 }
 
 /// [`selection_bounds`] square to the selection's own angle: the bounding box the Selection tool
 /// shows and drags (rotated after a rotation).
 pub fn selection_box(cx: &ToolContext) -> Option<OrientedBox> {
-    remembered(cx, |m| &mut m.oriented, || oriented_bounds_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, cx.bounds_measure()))
+    remembered(cx, |m| &mut m.oriented, || oriented_bounds_with(&shown_selection(cx.doc, cx.selection), &measurement_ids(cx), cx.bounds_measure()))
+}
+
+fn measurement_ids(cx: &ToolContext) -> Vec<NodeId> {
+    let mut ids = cx.selection.objects.clone();
+    if ids.len() > 1 {
+        let selected: HashSet<_> = ids.iter().copied().collect();
+        let paths = cx.doc.index_paths(ids.iter().copied());
+        ids.retain(|id| {
+            let ancestors = paths.get(id).and_then(|path| cx.doc.ancestry_at(path)).unwrap_or_default();
+            !ancestors.iter().take_while(|ancestor| *ancestor != id).any(|ancestor| selected.contains(ancestor))
+        });
+    }
+    ids
 }
 
 /// [`selection_box`] where the selection is stored, also for a key that a blend turns: the frame of
@@ -1301,14 +1323,20 @@ fn over_raster_margin_with_evaluator(
     mut evaluate: impl FnMut(&Node) -> Option<Node>,
 ) -> bool {
     let mut source = |n: &Node, item| raster_source(n, item, &mut measure);
+    let place = || drawn_document(cx.doc, cx.selection.objects.iter().copied());
     let Some(mut st) = cx.preview_memo.and_then(|memo| memo.0.try_borrow_mut().ok()) else {
-        return raster_margin_walk(cx, p, source, |n| evaluate(n).map(std::sync::Arc::new));
+        return raster_margin_walk(cx, &place(), p, source, |n| evaluate(n).map(std::sync::Arc::new));
     };
     // Check the selection/revision key once per query, as with_object_bounds does.
     let (mut measured, mut evaluated) = (0, 0);
     let entry = PreviewMemo::current(&mut st, cx);
+    let shown = entry.raster_doc.get_or_insert_with(|| match place() {
+        std::borrow::Cow::Owned(doc) => Some(Box::new(doc)),
+        std::borrow::Cow::Borrowed(_) => None,
+    });
     let over = raster_margin_walk(
         cx,
+        shown.as_deref().unwrap_or(cx.doc),
         p,
         |n, item| {
             *entry.raster_sources.entry((n as *const Node as usize, item)).or_insert_with(|| {
@@ -1445,6 +1473,7 @@ fn raster_coverage(
 
 fn raster_margin_walk(
     cx: &ToolContext,
+    shown: &vectorcraft_doc::Document,
     p: Point,
     mut measure: impl FnMut(&Node, Option<usize>) -> Option<Rect>,
     mut evaluate: impl FnMut(&Node) -> Option<std::sync::Arc<Node>>,
@@ -1611,8 +1640,7 @@ fn raster_margin_walk(
 
     cx.selection.objects.iter().any(|id| {
         !vectorcraft_doc::hit::object_outline(cx.doc, *id, cx.selection_hit_options())
-            && cx
-                .doc
+            && shown
                 .node(*id)
                 .is_some_and(|n| walk(cx, n, p, false, &mut measure, &mut evaluate).1 && raster_coverage(cx, n, p, &mut 4096, &mut evaluate))
     })

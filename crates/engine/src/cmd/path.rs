@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, AnchorKind, Anchors, PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::drawn_transform;
+use vectorcraft_doc::hit::{drawn_transform, drawn_transforms};
 use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, Scaling, SegmentRef, Selection};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -453,18 +453,11 @@ fn move_selected(s: &mut Session, p: &Value, bend: bool, label: &str) -> Result<
     let sc = Scaling { patterns: super::object::transform_patterns(s, p, &whole)?, ..Scaling::default() };
     let interpolate = interpolates_handles(s, p, C)?;
     let moves = if drawn { by_offset(&s.doc()?.doc, &sel, d, offset) } else { vec![(d, sel.clone())] };
+    let frames: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let apply = |doc: &mut Document, live: &mut Selection| -> Result<()> {
         for (by, part) in &moves {
-            transform_selected(doc, part, live, &plain, craft_geom::Affine::translate(*by), sc, interpolate)?;
-            // A blend turns a key's art but not its pattern tiles: they take the move on the canvas.
-            if sc.patterns && *by != d {
-                for id in part.objects.iter().filter(|id| !part.anchors.contains_key(id)) {
-                    if let Some(n) = doc.node_mut(*id) {
-                        n.transform(craft_geom::Affine::translate(d - *by), sc);
-                        n.transform(craft_geom::Affine::translate(*by - d), Scaling { patterns: false, ..sc });
-                    }
-                }
-            }
+            let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+            transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
         }
         for &(id, si, seg, by) in &bends {
             if let Some(sp) = path_mut(doc, id)?.subpaths.get_mut(si) {
@@ -596,6 +589,7 @@ pub(crate) fn transform_anchors(
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let whole = sel.whole();
+    let frames: HashMap<_, _> = if drawn { drawn_transforms(&st.doc, whole.iter().copied()).into_iter().collect() } else { HashMap::new() };
     let transform_mesh = |doc: &Document, id| {
         let ancestors = doc.ancestry(id)?;
         let by = || parts.iter().find(|(_, part)| part.objects.iter().any(|id| ancestors.contains(id))).map_or(xf, |(by, _)| *by);
@@ -605,15 +599,8 @@ pub(crate) fn transform_anchors(
     let edit = |doc: &mut Document, live: &mut Selection| {
         let mut snapped = false;
         for (by, part) in &parts {
-            // A blend turns a key's art but not its pattern tiles: they take the transform on the canvas.
-            let tiles = sc.patterns && *by != xf;
-            let sc = Scaling { patterns: sc.patterns && !tiles, ..sc };
-            snapped |= transform_selected(doc, part, live, &BTreeSet::new(), *by, sc, interpolate)?;
-            for id in part.objects.iter().filter(|id| tiles && !part.anchors.contains_key(id)) {
-                if let Some(n) = doc.node_mut(*id) {
-                    vectorcraft_doc::pattern::transform_patterns_only(n, xf);
-                }
-            }
+            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
+            snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
@@ -639,6 +626,26 @@ pub(super) fn transform_selected(
     sc: Scaling,
     interpolate: bool,
 ) -> Result<bool> {
+    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new() };
+    transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
+}
+
+struct SelectionTransform<'a> {
+    stored: Affine,
+    canvas: Affine,
+    frames: &'a HashMap<NodeId, Affine>,
+}
+
+fn transform_selected_in_frame(
+    doc: &mut Document,
+    sel: &Selection,
+    live_sel: &mut Selection,
+    plain: &BTreeSet<NodeId>,
+    motion: SelectionTransform<'_>,
+    sc: Scaling,
+    interpolate: bool,
+) -> Result<bool> {
+    let xf = motion.stored;
     let ids = super::edit::outermost(doc, sel.objects.clone());
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
@@ -673,11 +680,11 @@ pub(super) fn transform_selected(
                 snapped |= doc.node_mut(top).is_some_and(super::object::snap_if_aligned);
             }
             None => {
+                let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
                 if let Some(n) = doc.node_mut(*id) {
-                    n.transform(xf, sc);
-                    snapped |= super::object::keep_pixel_aligned(n, sc);
+                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
                 }
-                snapped |= super::object::keep_compound_aligned(doc, *id, sc);
+                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);
             }
         }
     }
@@ -2385,9 +2392,9 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// path. When no subpath it changed keeps two anchors, the path stays selected whole, as Remove
 /// Anchor Points leaves it. Paths with a selected segment are cut there, as without `keep_joined`
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
-/// The top object envelopes `outlines` names lose those anchors of their outlines and stay selected.
-pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, outlines: &[super::edit::OutlinePicks]) -> Result<Value> {
-    delete_path_parts(s, p, keep_joined, None, outlines)
+/// The gradient meshes and envelopes `picks` names lose those points and stay selected.
+pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, picks: &[super::edit::PointPicks]) -> Result<Value> {
+    delete_path_parts(s, p, keep_joined, None, picks)
 }
 
 fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2434,23 +2441,23 @@ fn delete_path_parts(
     p: &Value,
     keep_joined: bool,
     target: Option<(NodeId, usize, usize)>,
-    outlines: &[super::edit::OutlinePicks],
+    picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
     let ids: Vec<NodeId> = match target {
         Some((id, ..)) => vec![id],
-        None => s.doc()?.selection.anchors.keys().copied().chain(outlines.iter().map(|(id, _)| *id)).collect(),
+        None => s.doc()?.selection.anchors.keys().copied().chain(picks.iter().map(|(id, _)| *id)).collect(),
     };
-    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, outlines))
+    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, picks))
 }
 
 /// Deletes the segment `target` of a path, else the selected anchors, segments and whole objects,
-/// with the anchors `outlines` names of top object envelopes' outlines.
+/// with the points `picks` names of gradient meshes and envelopes.
 fn remove_path_parts(
     s: &mut Session,
     p: &Value,
     keep_joined: bool,
     target: Option<(NodeId, usize, usize)>,
-    outlines: &[super::edit::OutlinePicks],
+    picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
     let with_guides = switch_or(p, "guides", false, "path.deleteAnchors")?;
@@ -2468,8 +2475,8 @@ fn remove_path_parts(
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         }
-        super::edit::remove_outline_picks(d, outlines)?;
-        let reshaped = |id: NodeId| outlines.iter().any(|(o, _)| *o == id);
+        super::edit::remove_point_picks(d, picks)?;
+        let reshaped = |id: NodeId| picks.iter().any(|(o, _)| *o == id);
         let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| !reshaped(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect();
         let whole_ids: Vec<NodeId> = targets
             .iter()
@@ -2552,7 +2559,7 @@ fn remove_path_parts(
             }
         }
         super::edit::release_empty_clips(d, clipped);
-        survivors.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
+        survivors.extend(picks.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
         selection.set(survivors);
         for (id, next) in following {
             if !next.is_empty() {

@@ -38,7 +38,10 @@ pub(crate) fn stored_move(m: Affine, d: Vec2) -> Vec2 {
 /// The transform `xf` of what the canvas shows of `id` as a transform of where it is stored. A move
 /// stays an exact move.
 pub(crate) fn stored_transform(doc: &Document, id: NodeId, xf: Affine) -> Affine {
-    let m = drawn_transform(doc, id);
+    stored_transform_in(drawn_transform(doc, id), xf)
+}
+
+pub(crate) fn stored_transform_in(m: Affine, xf: Affine) -> Affine {
     if m == Affine::IDENTITY {
         xf
     } else if xf.with_translation(Vec2::ZERO) == Affine::IDENTITY {

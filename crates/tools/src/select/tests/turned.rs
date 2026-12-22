@@ -58,6 +58,7 @@ fn the_box_goes_round_a_turned_key_where_it_is_drawn() {
         (&d, vec![bar], DRAWN, "a key alone"),
         (&d, vec![bar, plain], DRAWN.union(Rect::new(200.0, 300.0, 260.0, 360.0)), "a key and a plain object"),
         (&d, vec![blend], DRAWN.union(Rect::new(-210.0, -110.0, -190.0, -90.0)), "the whole blend"),
+        (&d, vec![blend, bar], DRAWN.union(Rect::new(-210.0, -110.0, -190.0, -90.0)), "the blend and its selected key"),
         (&grouped, vec![inner], Rect::new(95.0, 110.0, 105.0, 140.0), "an object inside a key"),
     ] {
         let (s, p) = (selected(&ids), paint());
@@ -91,6 +92,27 @@ fn the_handles_of_a_turned_key_scale_it_where_it_is_drawn() {
     let (m, drawn) = drag(&selected(&[plain]), (260.0, 330.0), (320.0, 330.0));
     assert!(!drawn, "a plain object");
     assert_rect(m.transform_rect_bbox(Rect::new(200.0, 300.0, 260.0, 360.0)), Rect::new(200.0, 300.0, 320.0, 360.0), "a plain object");
+}
+
+#[test]
+fn a_turned_keys_shadow_blocks_shear_where_it_is_drawn() {
+    let (mut d, bar, _) = turned_bar();
+    d.node_mut(bar).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 8, "y": 0, "blur": 0}),
+        visible: true,
+    });
+    let (s, p) = (selected(&[bar]), paint());
+    let memo = PreviewMemo::default();
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let b = shown_box(&c).unwrap();
+    let shadow = Point::new(117.0, 120.0);
+    assert!(shear_strip(&c, &b, shadow).is_some());
+    assert!(shear_edge(&c, &b, shadow, Mods::default()).is_none());
+    let measured = memo.0.borrow().measurements;
+    assert!(shear_edge(&c, &b, Point::new(117.0, 121.0), Mods::default()).is_none());
+    assert_eq!(memo.0.borrow().measurements, measured);
+    assert!(shear_edge(&c, &b, Point::new(83.0, 120.0), Mods::default()).is_some());
 }
 
 /// Smart Guides line up the drawn edges of a moving key: its drawn right edge stops at the left

@@ -182,6 +182,9 @@ impl PointSnap {
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
     /// guide objects while they are hidden (the ruler guides also while locked).
     fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
+        if !cx.smart_guides && !cx.snap_to_point {
+            return None;
+        }
         let (t, tol) = self.targets.as_ref()?;
         Some((t.of(cx), *tol))
     }

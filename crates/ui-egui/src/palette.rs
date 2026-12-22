@@ -587,7 +587,7 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
     let params = params_texts(&drafts);
-    drafts
+    let commands = drafts
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
@@ -626,7 +626,18 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
             }
             if words.is_empty() { entry } else { entry.with_words(words) }
         })
-        .collect()
+        .collect::<Vec<_>>();
+    let preferences = crate::i18n::tr(lang, "Preferences");
+    let pages = crate::prefs_dialog::drawing_page_search_words(lang).map(|(page, words)| {
+        let shown_page = crate::i18n::tr(lang, page);
+        HelpEntry::new(CommandRef::with_params("edit.preferences", serde_json::json!({"category": page})), format!("{preferences} › {shown_page}"))
+            .with_english(format!("Preferences › {page}"))
+            .with_home(preferences)
+            .with_icon(IconSpec::svg(IconId::new("menu")))
+            .with_ids([format!("preferences:{page}")])
+            .with_words(words)
+    });
+    commands.into_iter().chain(pages).collect()
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
@@ -1718,7 +1729,11 @@ mod tests {
         let app = app_on(Session::new());
         let entries = entries(&app, Lang::EN);
         for e in &entries {
-            assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            if let Some(page) = id_of(e).strip_prefix("preferences:") {
+                assert_eq!(e.command(), &CommandRef::with_params("edit.preferences", json!({"category": page})));
+            } else {
+                assert_eq!(e.command(), &crate::keymap::command_of(id_of(e)), "{}", id_of(e));
+            }
         }
         let named = names(Lang::EN);
         let picks: Vec<(String, String)> =
@@ -1735,6 +1750,20 @@ mod tests {
                 assert_eq!(label(&app, other) != before, other == id, "{name}: {other}");
             }
         }
+    }
+
+    #[test]
+    fn searching_a_drawing_setting_opens_its_preferences_page() {
+        let mut app = app_on(Session::new());
+        let built = built_for(&app);
+        assert!(ranked(&built, "glyph").iter().any(|result| result == "preferences:Smart Guides"));
+        let id = "preferences:Guides & Grid";
+        assert!(ranked(&built, "Gridline Every").iter().any(|result| result == id));
+        let command = entry(&built.entries, id).command().clone();
+        let ctx = app.ui_ctx.clone().unwrap();
+        fire(&mut app, &ctx, command, FireSource::Palette);
+        let fields = crate::prefs_dialog::fields(&app).expect("Preferences opened");
+        assert_eq!(fields["__category"], json!("Guides & Grid"));
     }
 
     /// Each filter plug-in has one result, also when two share a name: its menu path translates,

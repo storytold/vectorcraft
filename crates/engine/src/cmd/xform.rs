@@ -1,11 +1,12 @@
 //! Commands backing transform/utility tools: free distort, eyedropper colour sampling, artboard move.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::hit::{drawn_transform, placed_within};
+use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
 use vectorcraft_tools::distort::project_node;
 
@@ -444,10 +445,13 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to distort"));
     }
     let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
-    let from = p.get("from").filter(|v| !v.is_null()).or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
+    let supplied_from = p.get("from").filter(|v| !v.is_null());
+    let from = supplied_from.or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
     // Art that a blend turns is measured with the rounding of the turn.
-    let mut turned = is_drawn(p);
+    let placements: HashMap<_, _> =
+        if is_drawn(p) { drawn_transforms(&s.doc()?.doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+    let mut turned = !placements.is_empty();
     let src = match from {
         None => {
             let doc = measured_doc(s.doc()?, p, &ids);
@@ -479,9 +483,18 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids_json = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     // Corners that stay where they are change nothing: no edit and no undo step.
-    let rounding = if turned { 1e-7 } else { 0.0 };
-    if [tl, tr, br, bl].iter().zip(src.corners()).all(|(to, at)| to.distance(at) <= rounding) {
+    let close = |tolerance| [tl, tr, br, bl].iter().zip(src.corners()).all(|(to, at)| to.distance(at) <= tolerance);
+    if close(0.0) {
         return Ok(ids_json);
+    }
+    if supplied_from.is_none() && close(1e-7) {
+        if !turned && from.is_some() {
+            let doc = &s.doc()?.doc;
+            turned = ids.iter().filter_map(|id| doc.node(*id)).any(|n| placed_within(n).is_some());
+        }
+        if turned {
+            return Ok(ids_json);
+        }
     }
     let pr = Projective::from_box(src, [tl, tr, br, bl]);
     // The corners of an image, a type object or a symbol instance follow the handles exactly, so
@@ -504,8 +517,7 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let symbols = doc.symbol_boxes();
     // With `drawn`, the corners are on the canvas, where a blend can draw a key turned or away from
     // where it is stored: each object's own warp.
-    let drawn = is_drawn(p);
-    let warp = |id| if drawn { pr.stored(drawn_transform(doc, id)) } else { pr };
+    let warp = |id| placements.get(&id).map_or(pr, |m| pr.stored(*m));
     let warps: Vec<(NodeId, Projective)> = ids.iter().map(|id| (*id, warp(*id))).collect();
     if let Some((id, kind, why)) = warps.iter().find_map(|(id, pr)| unwarpable(doc.node(*id)?, pr, &symbols)) {
         return Err(unwarpable_error(id, kind, why));
