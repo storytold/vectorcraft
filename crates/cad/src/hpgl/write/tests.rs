@@ -678,6 +678,77 @@ fn type_is_drawn_as_its_outlines() {
     assert!(t.matches("PU").count() >= 5, "{t}");
 }
 
+/// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group or in a symbol.
+fn type_in(holder: &str, kind: vectorcraft_doc::TextKind, left_indent: f64) -> Document {
+    let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let mut t = TextObject::point(Point::ZERO, "Plan A", style);
+    t.kind = kind;
+    t.para.left_indent = left_indent;
+    let type_node = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    match holder {
+        "type" => doc_with(|d| vec![type_node(d)]),
+        "group" => doc_with(|d| {
+            let text = Arc::new(type_node(d));
+            vec![Node::group(d.alloc_id(), vec![text])]
+        }),
+        "symbol" => {
+            let art = type_node(&mut Document::new(200.0, 100.0));
+            symbol_doc(art, |_| {})
+        }
+        other => panic!("no holder {other}"),
+    }
+}
+
+/// Area type whose frame is right of the artboard, and whose negative left indent sets its
+/// characters on it, is plotted, alone and in a group and a symbol. Type that stays in its frame,
+/// and type that hangs past its frame without reaching the artboard, is left out without a warning.
+#[test]
+fn area_type_whose_glyphs_hang_past_its_frame_onto_the_artboard_is_plotted() {
+    let area = |frame: Rect| vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+    let (right, above) = (Rect::new(210.0, 10.0, 300.0, 60.0), Rect::new(60.0, -60.0, 160.0, -10.0));
+    for holder in ["type", "group", "symbol"] {
+        for (frame, indent, plotted) in [(right, -60.0, true), (right, 0.0, false), (above, -60.0, false)] {
+            let d = type_in(holder, area(frame), indent);
+            let out = plot(&d, &opts(&d));
+            if plotted {
+                assert!(text(&out).contains("PD"), "{holder}: {}", text(&out));
+                assert_eq!(out.warnings, [TEXT_OUTLINES], "{holder}");
+            } else {
+                assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, {frame:?}");
+                assert!(out.warnings.is_empty(), "{holder}, {frame:?}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
+/// Type on a path below the artboard is plotted when its characters, which stand on the path, reach
+/// the artboard.
+#[test]
+fn type_on_a_path_off_the_artboard_is_plotted_where_its_glyphs_reach_it() {
+    for holder in ["type", "group", "symbol"] {
+        for (y, plotted) in [(105.0, true), (150.0, false)] {
+            let kind = vectorcraft_doc::TextKind::OnPath { path: line((10.0, y), (190.0, y)), start: 0.0, end: None };
+            let d = type_in(holder, kind, 0.0);
+            assert_eq!(text(&plot(&d, &opts(&d))).contains("PD"), plotted, "{holder}, path at {y}");
+        }
+    }
+}
+
+/// Area type past the plotter's range whose frame is right of the region asked for, and whose
+/// characters hang onto that region, is cut off with a warning.
+#[test]
+fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
+    for holder in ["type", "group", "symbol"] {
+        for (indent, warned) in [(-60.0, true), (0.0, false)] {
+            let frame = shapes::rectangle(Rect::new(700_010.0, 10.0, 700_100.0, 60.0));
+            let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, indent);
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{holder}, indent {indent}: {:?}", out.warnings);
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, indent {indent}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_or_zero_length_plot_has_no_moves() {
     let empty = Document::new(200.0, 100.0);

@@ -18163,8 +18163,9 @@ instructions is refused with "not an HP-GL file".
 (or `artboard`) for pen plotters and cutters; `useArtboards: true` writes one file per chosen artboard
 (`{stem}-{artboard}.plt`), `false` the bounds of the art it plots. Each visible path is drawn once along its own line:
 a filled shape is its closed outline, also when a stroke gives its color, and a stroked path is its center line, so
-fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, and a
-gradient mesh as its outline, also inside a blend (a mesh whose every point is at 0% opacity draws nothing). A
+fills, stroke widths, dashes, brushes and arrowheads are not painted. Type is drawn as its glyph outlines, also where
+its frame or path lies off the artboard and its glyphs reach the artboard, and a gradient mesh as its outline, also
+inside a blend (a mesh whose every point is at 0% opacity draws nothing). A
 symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a

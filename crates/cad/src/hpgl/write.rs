@@ -610,6 +610,22 @@ impl<'a> Walk<'a> {
         self.points >= MAX_POINTS
     }
 
+    /// Can the type in `n`, whose box `b` is off `area`, draw past that box onto it? Area type's box
+    /// is its frame, which its glyphs can hang past, and type on a path's is its path. Type itself is
+    /// measured by its glyphs without their strokes, as the plot draws center lines. An object that
+    /// holds type is measured by how far that type can paint past the object's box
+    /// ([`vectorcraft_effects::type_reach_within`]), and the type in it again when it is drawn.
+    fn type_reaches(&self, n: &Node, b: Rect, area: Rect) -> bool {
+        if let NodeKind::Text(t) = &n.kind
+            && n.projection().is_none()
+        {
+            let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+            return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), area);
+        }
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        reach > 0.0 && overlaps(b.inflate(reach, reach), area)
+    }
+
     fn node(&mut self, n: &Node, force: bool) {
         if n.is_ruler_guide() || n.is_template() {
             return;
@@ -628,12 +644,13 @@ impl<'a> Walk<'a> {
         // Bounds don't measure the effects in symbol art, which apply only once an instance is
         // placed: an instance of such art, and what holds one, is not skipped by its bounds.
         let unmeasured = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols);
-        // The box round all the object can paint, a blend's steps on its spine included.
+        // The box round all the object can paint, a blend's steps on its spine included, and past it
+        // the type whose glyphs lie outside its own box.
         if !n.is_layer() && !unmeasured {
             match n.reach_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.region) => {
+                Some(b) if !overlaps(b, self.region) && !self.type_reaches(n, b, self.region) => {
                     // Art over the asked-for region but past the plotter's range is cut off.
-                    if self.range.is_some_and(|(_, whole)| overlaps(b, whole)) {
+                    if self.range.is_some_and(|(_, whole)| overlaps(b, whole) || self.type_reaches(n, b, whole)) {
                         self.warn(OUT_OF_RANGE);
                     }
                     return;
