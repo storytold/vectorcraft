@@ -399,6 +399,14 @@ against 300 ms. Fit and pan meet their 100 ms budgets at the lower measured
 load and exceed them at the higher load. RC20 also exceeds the zoom and open
 budgets in both comparisons. Further performance profiling remains necessary.
 
+For the same 50,000-path document, the RC21 median native save with default
+PDF and preview options is 1,174 ms, with reopen at 407 ms. Disabling both
+PDF and preview reduces save time to 130 ms, with reopen at 369 ms. Compressed
+native files also reopen above 300 ms. RC20 has the same native payload sizes
+for each option and also exceeds the open budget. The native save and open
+measurements were taken at different system loads across the two releases, so
+the differences require further measurement.
+
 The complete weighted depth and interaction-fidelity assessment still requires
 native gestures and view navigation, broader visual fidelity, accessibility,
 dialog behavior, and generative-provider workflows. Persistence of added browser
