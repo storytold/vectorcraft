@@ -1856,14 +1856,21 @@ fn read_archive(path: &str) -> std::result::Result<Vec<u8>, String> {
     registry::read_regular_file(std::path::Path::new(path), MAX_ARCHIVE_BYTES, &opened).map_err(|e| e.to_string())
 }
 
+/// A bounded view of the Unix file types in the ZIP central directory.
+#[cfg(not(target_arch = "wasm32"))]
+fn special_archive_entries(bytes: &[u8]) -> std::result::Result<std::collections::HashSet<String>, String> {
+    let archive = craft_zip::lenient::parse(bytes, MAX_ARCHIVE_ENTRIES as usize).map_err(|error| error.to_string())?;
+    Ok(archive.entries.into_iter().filter(|entry| entry.special_kind().is_some()).map(|entry| entry.name).collect())
+}
+
 /// The plug-ins the `.zip` archive `archive` holds: the names of its `.wasm` and `.vcplugin` file
 /// entries, in the archive's order. An archive with duplicate raw or decoded entry names, or a
-/// plug-in entry that is a symbolic link, is refused. Entries whose names climb out of the archive
+/// plug-in entry that is not a regular file, is refused. Entries whose names climb out of the archive
 /// (`..`, an absolute path, a drive), contain backslashes, or hold AppleDouble metadata are left
 /// out. Archive names use `/`: a `__MACOSX` component or a file name starting with `._` marks
 /// AppleDouble metadata.
 #[cfg(not(target_arch = "wasm32"))]
-fn plugin_entries(archive: &mut craft_zip::Archive<'_>) -> std::result::Result<Vec<String>, String> {
+fn plugin_entries(archive: &mut craft_zip::Archive<'_>, special: &std::collections::HashSet<String>) -> std::result::Result<Vec<String>, String> {
     const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
     if archive.has_duplicate_names() {
         return Err(DUPLICATE_NAME.into());
@@ -1885,9 +1892,9 @@ fn plugin_entries(archive: &mut craft_zip::Archive<'_>) -> std::result::Result<V
         if !is_plugin || archive.entry_is_dir(index).map_err(show_error)? != Some(false) {
             continue;
         }
-        if archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
+        if special.contains(&name) || archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
             let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
-            return Err(format!("the .zip archive's entry {shown} is a symbolic link"));
+            return Err(format!("the .zip archive's entry {shown} is not a regular file"));
         }
         out.push(name);
     }
@@ -1910,7 +1917,7 @@ fn open_archive(bytes: &[u8]) -> std::result::Result<craft_zip::Archive<'_>, Str
 #[cfg(not(target_arch = "wasm32"))]
 pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String), String> {
     let bytes = read_archive(path)?;
-    Ok((plugin_entries(&mut open_archive(&bytes)?)?, permissions::sha256_hex(&bytes)))
+    Ok((plugin_entries(&mut open_archive(&bytes)?, &special_archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
 }
 
 /// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
@@ -1930,7 +1937,8 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         return Err(fail("the archive doesn't have the SHA-256 `archiveHash` gives: nothing was read from it".into()));
     }
     let mut archive = open_archive(&bytes).map_err(fail)?;
-    let entries = plugin_entries(&mut archive).map_err(fail)?;
+    let special = special_archive_entries(&bytes).map_err(fail)?;
+    let entries = plugin_entries(&mut archive, &special).map_err(fail)?;
     let name = match (entry, entries.as_slice()) {
         (Some(e), _) if entries.iter().any(|n| n == e) => e.to_string(),
         (Some(e), _) => {
@@ -1961,7 +1969,7 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         let index = index.ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
         let symlink = archive.entry_is_symlink(index).map_err(show_error)?;
         let dir = archive.entry_is_dir(index).map_err(show_error)?;
-        if symlink != Some(false) || dir != Some(false) {
+        if symlink != Some(false) || dir != Some(false) || special.contains(name) {
             return Err(io(format!("the archive's entry {shown} is not a regular file")));
         }
         archive.read_index(index, max as u64).map_err(show_error)?.ok_or_else(|| io(format!("the archive holds no entry {shown}")))
