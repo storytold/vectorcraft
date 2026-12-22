@@ -952,6 +952,7 @@ fn each_tips_sample_paints_the_brush_with_its_method() {
     let (black, blue) = ("#000000".to_string(), brush_art_options::TIP_STROKE.to_hex());
     let confetti = vectorcraft_brush::defaults().iter().find(|b| b.name == "Confetti").unwrap();
     let art: Vec<String> = vectorcraft_brush::art_colors(confetti.art()).iter().map(|c| c.to_hex()).collect();
+    assert!(!art.is_empty(), "Confetti's art has colors");
     let none = colors("none");
     assert!(none.len() == 2 && art.iter().all(|c| none.contains(c)), "None keeps the art's colors {art:?}: {none:?}");
     let (tints, shades, hue) = (colors("tints"), colors("tintsAndShades"), colors("hueShift"));
