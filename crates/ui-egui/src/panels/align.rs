@@ -101,6 +101,23 @@ pub const ALIGN: [(&str, &str, &str, &str); 6] = [
     ("dc-al-bottom", "Vertical Align Bottom", "vertical", "bottom"),
 ];
 
+/// The outside-edge align buttons, in [`ALIGN`]'s form: (icon, label, axis, value). The Align panel, the Control bar
+/// and the Properties panel show them while the General preference `alignOutsideEdges` is on, each pair around its
+/// axis's group.
+pub const ALIGN_OUTSIDE: [(&str, &str, &str, &str); 4] = [
+    ("dc-al-outside-left", "Horizontal Align Outside Left", "horizontal", "outsideLeft"),
+    ("dc-al-outside-right", "Horizontal Align Outside Right", "horizontal", "outsideRight"),
+    ("dc-al-outside-top", "Vertical Align Outside Top", "vertical", "outsideTop"),
+    ("dc-al-outside-bottom", "Vertical Align Outside Bottom", "vertical", "outsideBottom"),
+];
+
+/// The icon of an Align Objects button `b` as the Align panel draws it, from [`ALIGN`] or [`ALIGN_OUTSIDE`]; `None`
+/// for the other buttons.
+pub(crate) fn panel_glyph(b: Button) -> Option<&'static str> {
+    let Button::Align(axis, v) = b else { return None };
+    ALIGN.iter().chain(&ALIGN_OUTSIDE).find(|r| r.2 == axis && r.3 == v).map(|r| r.0)
+}
+
 /// The glyphs of [`ALIGN`]'s buttons, in its order, in the Control bar and the Properties panel: the reference app drew
 /// them there with Lucide's align glyphs, and only the Align panel with its own.
 const BAR_ALIGN: [&str; 6] = [
@@ -113,7 +130,7 @@ const BAR_ALIGN: [&str; 6] = [
 ];
 
 /// The glyph of align button `b` in the Control bar and the Properties panel ([`BAR_ALIGN`]); `None` for the other
-/// buttons, which draw the panel's glyph there too.
+/// buttons, the outside-edge ones included, which draw the panel's glyph there too.
 pub(crate) fn bar_glyph(b: Button) -> Option<&'static str> {
     let Button::Align(axis, v) = b else { return None };
     ALIGN.iter().position(|r| r.2 == axis && r.3 == v).map(|i| BAR_ALIGN[i])
@@ -128,6 +145,10 @@ pub const DISTRIBUTE: [(&str, &str, &str, &str); 6] = [
     ("dc-dist-right", "Horizontal Distribute Right", "horizontal", "right"),
 ];
 
+/// The Push Together buttons: (icon, axis). The Align panel's Distribute Spacing row shows them while the General
+/// preference `alignPushTogether` is on.
+pub const PUSH: [(&str, &str); 2] = [("dc-push-v", "vertical"), ("dc-push-h", "horizontal")];
+
 /// What a button of the Align panel's Align Objects, Distribute Objects and Distribute Spacing
 /// rows runs ([`run_button`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +161,8 @@ pub enum Button {
     Distribute(&'static str, &'static str),
     /// A Distribute Spacing button: `object.distributeSpacing {axis}`.
     Spacing(&'static str),
+    /// A Push Together button ([`PUSH`]): `object.pushTogether {axis}`.
+    Push(&'static str),
 }
 
 impl Button {
@@ -149,24 +172,31 @@ impl Button {
             Button::Align(..) | Button::AlignCenters => "object.align",
             Button::Distribute(..) => "object.distribute",
             Button::Spacing(_) => "object.distributeSpacing",
+            Button::Push(_) => "object.pushTogether",
         }
     }
 
-    /// The engine command the button runs on the selected artboards ([`on_artboards`]).
-    fn artboard_command(self) -> &'static str {
+    /// The engine command the button runs on the selected artboards ([`on_artboards`]). The Push
+    /// Together buttons have none.
+    fn artboard_command(self) -> Option<&'static str> {
         match self {
-            Button::Align(..) | Button::AlignCenters => "artboard.align",
-            Button::Distribute(..) => "artboard.distribute",
-            Button::Spacing(_) => "artboard.distributeSpacing",
+            Button::Align(..) | Button::AlignCenters => Some("artboard.align"),
+            Button::Distribute(..) => Some("artboard.distribute"),
+            Button::Spacing(_) => Some("artboard.distributeSpacing"),
+            Button::Push(_) => None,
         }
     }
 
     /// The engine command a click on the button runs now: the artboard command with the Artboard
-    /// tool chosen, else the object command.
+    /// tool chosen, else the object command. Push Together has no artboard command and keeps its
+    /// object command, which `run_button` refuses with the Artboard tool chosen.
     pub(crate) fn command_now(self, app: &VectorcraftApp) -> &'static str {
-        if on_artboards(app) { self.artboard_command() } else { self.command() }
+        self.artboard_command().filter(|_| on_artboards(app)).unwrap_or_else(|| self.command())
     }
 }
+
+/// Why a Push Together button is off with the Artboard tool chosen.
+const PUSH_NEEDS_OBJECTS: &str = "Push Together moves objects, not artboards";
 
 /// Whether the Align panel's buttons, and the Control bar's, align and distribute artboards: the
 /// Artboard tool is chosen. They then act on the artboards the tool has selected.
@@ -194,29 +224,34 @@ pub(crate) fn artboards_distribute(app: &VectorcraftApp) -> bool {
 /// Distribute Spacing value. With Align to Selection chosen, it sends `to: "selection"`.
 fn run_on_artboards(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> {
     let to_artboard = app.ui.align_to == AlignTo::Artboard;
+    let Some(command) = b.artboard_command() else { return Err(PUSH_NEEDS_OBJECTS.into()) };
     let mut p = match b {
         Button::Align(axis, v) | Button::Distribute(axis, v) => json!({axis: v}),
         Button::AlignCenters => json!({"horizontal": "center", "vertical": "center"}),
-        Button::Spacing(axis) => json!({"axis": axis}),
+        Button::Spacing(axis) | Button::Push(axis) => json!({"axis": axis}),
     };
     p["to"] = json!(if to_artboard { "artboard" } else { "selection" });
     if to_artboard && matches!(b, Button::Distribute(..) | Button::Spacing(_)) {
         p["spacing"] = json!(app.ui.align_spacing);
     }
-    app.run(b.artboard_command(), p)
+    app.run(command, p)
 }
 
 /// The Align panel's buttons as UI commands ([`crate::menus::UI_COMMANDS`]), in the panel's order:
 /// (command id, button). Edit › Keyboard Shortcuts lists each under Align with its button's label,
 /// with no default shortcut, and a shortcut runs what a click on the button runs.
-pub const COMMANDS: [(&str, Button); 15] = [
+pub const COMMANDS: [(&str, Button); 21] = [
+    ("align.horizontalOutsideLeft", Button::Align("horizontal", "outsideLeft")),
     ("align.horizontalLeft", Button::Align("horizontal", "left")),
     ("align.horizontalCenter", Button::Align("horizontal", "center")),
     ("align.horizontalRight", Button::Align("horizontal", "right")),
+    ("align.horizontalOutsideRight", Button::Align("horizontal", "outsideRight")),
     ("align.horizontalVerticalCenter", Button::AlignCenters),
+    ("align.verticalOutsideTop", Button::Align("vertical", "outsideTop")),
     ("align.verticalTop", Button::Align("vertical", "top")),
     ("align.verticalCenter", Button::Align("vertical", "center")),
     ("align.verticalBottom", Button::Align("vertical", "bottom")),
+    ("align.verticalOutsideBottom", Button::Align("vertical", "outsideBottom")),
     ("align.distributeVerticalTop", Button::Distribute("vertical", "top")),
     ("align.distributeVerticalCenter", Button::Distribute("vertical", "center")),
     ("align.distributeVerticalBottom", Button::Distribute("vertical", "bottom")),
@@ -225,6 +260,8 @@ pub const COMMANDS: [(&str, Button); 15] = [
     ("align.distributeHorizontalRight", Button::Distribute("horizontal", "right")),
     ("align.distributeVerticalSpace", Button::Spacing("vertical")),
     ("align.distributeHorizontalSpace", Button::Spacing("horizontal")),
+    ("align.pushTogetherVertical", Button::Push("vertical")),
+    ("align.pushTogetherHorizontal", Button::Push("horizontal")),
 ];
 
 /// The button of Align panel command `id` ([`COMMANDS`]), which [`run_button`] runs and which is
@@ -235,8 +272,9 @@ pub(crate) fn button(id: &str) -> Option<Button> {
 
 /// Runs what a click on button `b` runs. An Align Objects button sends the `to` of
 /// [`with_align_to`]. A Distribute Objects or Distribute Spacing button sends the key while there
-/// is one, else the Align To choice, and the Distribute Spacing value while there is a key. With
-/// the Artboard tool chosen, the button acts on the selected artboards ([`run_on_artboards`]).
+/// is one, else the Align To choice, and the Distribute Spacing value while there is a key. A Push
+/// Together button always sends the value. With the Artboard tool chosen, the button acts on the
+/// selected artboards ([`run_on_artboards`]), and a Push Together button is an error.
 pub fn run_button(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> {
     if on_artboards(app) {
         return run_on_artboards(app, b);
@@ -259,6 +297,7 @@ pub fn run_button(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> 
             }
             p
         }
+        Button::Push(axis) => json!({"axis": axis, "spacing": app.ui.align_spacing}),
     };
     app.run(b.command(), p)
 }
@@ -282,13 +321,25 @@ fn command_id(b: Button) -> Option<&'static str> {
     COMMANDS.iter().find(|c| c.1 == b).map(|c| c.0)
 }
 
-/// The Align Objects buttons in the panel's order, the Horizontal & Vertical Align Center button
-/// after the third: (icon, button).
-fn align_icons() -> impl Iterator<Item = (&'static str, Button)> {
-    ALIGN.iter().enumerate().flat_map(|(i, (icon, _, axis, v))| {
-        let centers = (i == 3).then_some(("dc-al-center", Button::AlignCenters));
-        centers.into_iter().chain([(*icon, Button::Align(axis, v))])
-    })
+/// The Align Objects buttons in the panel's three groups, (icon, button): the horizontal ones, the Horizontal &
+/// Vertical Align Center button, and the vertical ones. With `outside` (the `alignOutsideEdges` preference), each
+/// axis's group starts with its first outside-edge button and ends with its second ([`ALIGN_OUTSIDE`]).
+fn align_groups(outside: bool) -> [Vec<(&'static str, Button)>; 3] {
+    let group = |axis: &str| -> Vec<(&'static str, Button)> {
+        let edges = ALIGN_OUTSIDE.iter().filter(|r| outside && r.2 == axis).map(|r| (r.0, Button::Align(r.2, r.3)));
+        let mut edges: Vec<_> = edges.collect();
+        let after = edges.pop();
+        edges.extend(ALIGN.iter().filter(|r| r.2 == axis).map(|r| (r.0, Button::Align(r.2, r.3))));
+        edges.extend(after);
+        edges
+    };
+    [group("horizontal"), vec![("dc-al-center", Button::AlignCenters)], group("vertical")]
+}
+
+/// The Align Objects buttons in the panel's order ([`align_groups`]), the outside-edge ones while the
+/// `alignOutsideEdges` preference is on: (icon, button).
+fn align_icons(app: &VectorcraftApp) -> impl Iterator<Item = (&'static str, Button)> + use<> {
+    align_groups(app.session.prefs.align_outside_edges).into_iter().flatten()
 }
 
 /// The Distribute Objects buttons in the panel's order: (icon, button).
@@ -308,12 +359,13 @@ fn bar_items(buttons: impl Iterator<Item = Button>) -> BarItems {
     BarItems::new(buttons.filter_map(command_id).map(|id| BarItem::new(CommandRef::new(id))).collect())
 }
 
-/// The seven align buttons of the Control bar and the Properties panel. They align to what the
+/// The seven align buttons of the Control bar and the Properties panel, eleven with the outside-edge ones
+/// ([`align_icons`]). They align to what the
 /// Align panel's Align To says (the key object while there is one), as its own buttons do (#789),
 /// and the selected artboards with the Artboard tool chosen.
-pub(crate) fn align_buttons(_app: &mut VectorcraftApp, ui: &mut Ui) {
+pub(crate) fn align_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     Row::new().wrap(true).show(ui, |ui, _| {
-        for (icon, b) in align_icons() {
+        for (icon, b) in align_icons(app) {
             command_button(ui, bar_glyph(b).unwrap_or(icon), b);
         }
     });
@@ -330,14 +382,15 @@ pub(crate) fn button_enabled(app: &VectorcraftApp, b: &Button) -> bool {
         // Two or more objects and ruler guides (#1597), or anchor points, which may all be on one
         // path; or the artboards [`artboards_distribute`] asks for.
         Button::Distribute(..) | Button::Spacing(_) => boards.map_or(n >= 2 || has_anchors(app), |_| artboards_distribute(app)),
+        Button::Push(_) => boards.is_none() && vectorcraft_engine::find_command(b.command()).is_some_and(|c| (c.enabled)(&app.session).is_ok()),
     }
 }
 
 /// Why the Align or Distribute button `b` can't run now, as [`crate::menus::why_off`] answers for
 /// its command: `None` while it can, else `Some` with the reason when one is known. While
 /// [`button_enabled`] dims it, the reason is how many artboards it needs with the Artboard tool
-/// chosen, else the engine's for the object command it runs, whose check `button_enabled` repeats;
-/// otherwise the engine's for the command a click runs.
+/// chosen, else the engine's for the object command it runs; otherwise the engine's for the command
+/// a click runs.
 pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>> {
     if button_enabled(app, b) {
         return crate::menus::why_off(app, b.command_now(app));
@@ -350,6 +403,7 @@ pub(crate) fn why_off(app: &VectorcraftApp, b: &Button) -> Option<Option<String>
             Button::Align(..) | Button::AlignCenters => "select an artboard",
             Button::Distribute(..) | Button::Spacing(_) if app.ui.align_to == AlignTo::Artboard => "select at least two artboards",
             Button::Distribute(..) | Button::Spacing(_) => "select at least three artboards",
+            Button::Push(_) => PUSH_NEEDS_OBJECTS,
         }
         .to_string(),
     ))
@@ -363,7 +417,7 @@ pub(crate) fn control_bar_strip(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (icon, name) = align_to_icon_name(shown_align_to(app), key_is_anchor(app));
     let distributes = if on_artboards(app) { artboards_distribute(app) } else { objects_aligned(app) > 1 };
     Row::new().show(ui, |ui, _| {
-        bar_items(align_icons().map(|(_, b)| b)).show(ui);
+        bar_items(align_icons(app).map(|(_, b)| b)).show(ui);
         let button = IconButton::new(IconId::new(icon))
             .label(tl!("Align To:"))
             .choice(name)
@@ -528,8 +582,8 @@ pub(crate) fn run_align_to(app: &mut VectorcraftApp, v: AlignTo) -> Result<Value
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The reference app set the buttons apart in groups: left / centre / right of Align Objects
     // around the both-axes button, and the vertical and horizontal halves of Distribute Objects.
-    let align: Vec<_> = align_icons().collect();
-    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&align[..3], &align[3..4], &align[4..]]));
+    let [horizontal, centers, vertical] = align_groups(app.session.prefs.align_outside_edges);
+    crate::panels::subheading(tl!("Align Objects:")).show(ui, |ui, _| button_groups(ui, &[&horizontal, &centers, &vertical]));
     Divider::horizontal().show(ui);
     let distribute: Vec<_> = distribute_icons().collect();
     crate::panels::subheading(tl!("Distribute Objects:")).show(ui, |ui, _| button_groups(ui, &[&distribute[..3], &distribute[3..]]));
@@ -538,9 +592,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     // The Distribute Spacing value is sent while there is a key object or a key guide (#2143), or
-    // for artboards while Align to Artboard is chosen.
+    // for artboards while Align to Artboard is chosen. The Push Together buttons always send it.
     let spacing = app.ui.align_spacing;
-    let sent = spacing_sent(app).is_some();
+    let push = app.session.prefs.align_push_together;
+    let sent = spacing_sent(app).is_some() || (push && !on_artboards(app));
     // PLAN: assumed `crate::canvas::general_lengths(app) -> LengthUnits` (cv.B5b, canvas-w15).
     let lengths = crate::canvas::general_lengths(app);
     let min_spacing = spacing_min(app);
@@ -554,6 +609,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Row::new().show(ui, |ui, _| {
                 command_button(ui, "dc-dist-vspace", Button::Spacing("vertical"));
                 command_button(ui, "dc-dist-hspace", Button::Spacing("horizontal"));
+                for (icon, axis) in PUSH.into_iter().filter(|_| push) {
+                    command_button(ui, icon, Button::Push(axis));
+                }
                 // The value is UI state, not a document edit: a landed value is assigned.
                 let field = NumberField::length(tl!("Distribute Spacing"), Bind::given(Some(spacing)), lengths)
                     .step(1.0)

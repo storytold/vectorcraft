@@ -598,6 +598,215 @@ fn print_reports_a_rasterize_band_fallback_only_for_the_artboards_it_prints() {
     }
 }
 
+/// The warnings in `out` that contain `text`.
+fn warnings_with(out: &Value, text: &str) -> usize {
+    out["warnings"].as_array().into_iter().flatten().filter(|w| w.as_str().is_some_and(|w| w.contains(text))).count()
+}
+
+/// Two artboards side by side, with a 1000 by 1 pt Rasterize image past the band limits on the
+/// second artboard.
+fn band_fallback_on_the_second_artboard() -> Session {
+    let mut s = session(1100.0, 80.0, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": second.x0 + 30.0, "y": second.y0 + 30.0, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    s
+}
+
+const BAND_FALLBACK: &str = "made at the resolution of the drawing around it";
+
+/// A hidden object's resource is omitted by ordinary exports. The same pattern is still written
+/// when SVG explicitly keeps hidden objects, or when PDF writes a hidden layer as an optional layer.
+#[test]
+fn hidden_pattern_rasterize_band_warnings_follow_written_art() {
+    let mut s = session(1100.0, 80.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let tile = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap()["id"].as_u64().unwrap();
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    s.execute("object.pattern.make", &json!({"name": "Wide", "width": 1000, "height": 10, "edit": false})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [tile]})).unwrap();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let patterned = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [patterned], "swatch": "Wide"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("layer.new", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#108000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 50, "y": 20, "width": 20, "height": 20})).unwrap();
+
+    let exports = [
+        ("svg", "document.export", json!({"format": "svg"})),
+        ("svg hidden", "document.export", json!({"format": "svg", "hiddenLayers": true})),
+        ("pdf", "document.exportPdf", json!({"preserveEditing": false, "thumbnails": false})),
+        ("pdf layers", "document.exportPdf", json!({"preserveEditing": false, "thumbnails": false, "createLayers": true})),
+        ("emf", "document.export", json!({"format": "emf"})),
+        ("wmf", "document.export", json!({"format": "wmf"})),
+        ("pict", "document.export", json!({"format": "pict"})),
+        ("eps", "document.export", json!({"format": "eps", "previewFormat": "none", "thumbnails": false})),
+        ("print pdf", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit"}})),
+        ("print postscript", "file.print", json!({"format": "postscript", "settings": {"scaling": "fit"}})),
+        ("print all layers", "file.print", json!({"format": "pdf", "settings": {"scaling": "fit", "printLayers": "all"}})),
+    ];
+    let mut found = vec![];
+    let mut expected = vec![];
+    for state in ["visible", "hidden object", "hidden layer"] {
+        match state {
+            "hidden object" => {
+                s.execute("object.hide", &json!({"ids": [patterned]})).unwrap();
+            }
+            "hidden layer" => {
+                s.execute("object.showAll", &json!({})).unwrap();
+                s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+            }
+            _ => {}
+        }
+        for (name, command, options) in &exports {
+            let out = s.execute(command, options).unwrap();
+            found.push((state, *name, warnings_with(&out, BAND_FALLBACK)));
+            let kept = state == "visible" || *name == "svg hidden" || state == "hidden layer" && matches!(*name, "pdf layers" | "print all layers");
+            expected.push((state, *name, usize::from(kept)));
+        }
+    }
+    assert_eq!(found, expected, "(visibility, export, band warnings)");
+}
+
+/// EMF, WMF, PICT, EPS and version 7 `.ai` files of one artboard report a Rasterize band fallback
+/// only when that artboard shows the image.
+#[test]
+fn vector_export_reports_a_rasterize_band_fallback_only_on_its_artboard() {
+    let mut s = band_fallback_on_the_second_artboard();
+    let formats = ["emf", "wmf", "pict", "eps", "ai"];
+    let mut found = vec![];
+    for format in formats {
+        for board in [0, 1] {
+            let p = match format {
+                "eps" => json!({"format": format, "useArtboards": true, "artboard": board, "previewFormat": "none", "thumbnails": false}),
+                "ai" => json!({"format": format, "aiVersion": 7, "artboard": board}),
+                _ => json!({"format": format, "artboard": board}),
+            };
+            let out = s.execute("document.export", &p).unwrap();
+            found.push((format, board, warnings_with(&out, BAND_FALLBACK)));
+        }
+    }
+    let expected: Vec<_> = formats.into_iter().flat_map(|f| [(f, 0, 0), (f, 1, 1)]).collect();
+    assert_eq!(found, expected, "(format, artboard, band warnings)");
+}
+
+/// A PDF reports a Rasterize band fallback only when a page it writes shows the image, on the
+/// artboards chosen and in the layers it writes, also when it flattens transparency.
+#[test]
+fn pdf_export_reports_a_rasterize_band_fallback_only_on_its_pages_and_layers() {
+    let mut s = band_fallback_on_the_second_artboard();
+    let mut found = vec![];
+    for command in ["document.exportPdf", "document.export"] {
+        for board in [0, 1] {
+            let mut p = json!({"artboard": board, "thumbnails": false, "preserveEditing": false});
+            if command == "document.export" {
+                p["format"] = json!("pdf");
+            }
+            let out = s.execute(command, &p).unwrap();
+            found.push((command, board, warnings_with(&out, BAND_FALLBACK)));
+        }
+    }
+    let expected = [("document.exportPdf", 0, 0), ("document.exportPdf", 1, 1), ("document.export", 0, 0), ("document.export", 1, 1)];
+    assert_eq!(found, expected, "(command, artboard, band warnings)");
+
+    // A PDF 1.3 flattens the transparent image; nothing on the first artboard overlaps it.
+    let image = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id;
+    s.execute("transparency.set", &json!({"ids": [image.0], "opacity": 40})).unwrap();
+    let pdf13 = |s: &mut Session, board: usize| {
+        let p = json!({"artboard": board, "compatibility": "1.3", "thumbnails": false, "preserveEditing": false});
+        warnings_with(&s.execute("document.exportPdf", &p).unwrap(), BAND_FALLBACK)
+    };
+    assert_eq!([pdf13(&mut s, 0), pdf13(&mut s, 1)], [0, 1], "PDF 1.3 band warnings on artboards 1 and 2");
+
+    // The same image on a layer that doesn't print, on the first artboard.
+    let mut s = session(1100.0, 80.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let notes = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+    s.execute("layer.setProps", &json!({"id": notes, "printable": false})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let mut found = vec![];
+    for (include, layers) in [(false, false), (true, false), (false, true)] {
+        let p = json!({"includeNonPrinting": include, "createLayers": layers, "thumbnails": false, "preserveEditing": false});
+        let out = s.execute("document.exportPdf", &p).unwrap();
+        found.push((include, layers, warnings_with(&out, BAND_FALLBACK)));
+    }
+    // createLayers writes the layer, which doesn't print, as an optional content group.
+    assert_eq!(found, [(false, false, 0), (true, false, 1), (false, true, 1)], "(includeNonPrinting, createLayers, band warnings)");
+
+    // A non-printing sublayer of a printable layer contributes only when the PDF includes it.
+    let mut s = session(1100.0, 80.0, 1);
+    let parent = s.execute("layer.new", &json!({})).unwrap()["id"].clone();
+    let notes = s.execute("layer.newSublayer", &json!({"parent": parent})).unwrap()["id"].clone();
+    s.execute("layer.setProps", &json!({"id": notes, "printable": false})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let out = s.execute("document.exportPdf", &json!({"artboard": 0})).unwrap();
+    assert_eq!(warnings_with(&out, BAND_FALLBACK), 0, "the PDF leaves out the non-printing sublayer");
+    let out = s.execute("document.exportPdf", &json!({"artboard": 0, "includeNonPrinting": true})).unwrap();
+    assert_eq!(warnings_with(&out, BAND_FALLBACK), 1, "the PDF includes the non-printing sublayer");
+}
+
+/// A PDF reports no Rasterize band fallback for a pattern that only the fill or the opacity mask
+/// of a layer it leaves out uses.
+#[test]
+fn pdf_export_reports_no_rasterize_band_fallback_in_a_pattern_of_a_layer_it_leaves_out() {
+    use std::sync::Arc;
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::{NodeId, OpacityMask, PatternDef};
+
+    let layer_using_the_pattern = |masked: bool| {
+        let mut s = session(1100.0, 80.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        let tile = s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap()["id"].as_u64().unwrap();
+        // At 2400 ppi the image is wider than the band limit.
+        let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        let notes = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+        s.execute("layer.setProps", &json!({"id": notes, "printable": false})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let mask = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let tile = doc.remove(NodeId(tile)).unwrap();
+        doc.patterns.push(PatternDef::new("Wide", vec![tile]));
+        let fill = Paint::Pattern { pattern: "Wide".into(), xf: Default::default() };
+        let mut mask = (*doc.remove(NodeId(mask)).unwrap()).clone();
+        let layer = doc.node_mut(NodeId(notes)).unwrap();
+        if masked {
+            mask.appearance.set_fill(fill);
+            layer.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+        } else {
+            layer.appearance.set_fill(fill);
+        }
+        s
+    };
+    let mut found = vec![];
+    for masked in [false, true] {
+        let mut s = layer_using_the_pattern(masked);
+        for include in [false, true] {
+            let p = json!({"includeNonPrinting": include, "thumbnails": false, "preserveEditing": false});
+            let out = s.execute("document.exportPdf", &p).unwrap();
+            found.push((masked, include, warnings_with(&out, BAND_FALLBACK)));
+        }
+    }
+    let expected = [(false, false, 0), (false, true, 1), (true, false, 0), (true, true, 1)];
+    assert_eq!(found, expected, "(opacity mask, includeNonPrinting, band warnings)");
+}
+
 /// SVG export reports no Rasterize band fallback for a symbol that no art uses: the SVG writes
 /// only the symbols its art places or its type shows as inline graphics.
 #[test]
@@ -627,7 +836,14 @@ fn svg_export_reports_no_rasterize_band_fallback_in_an_unused_symbol() {
     // Type on the artboard that shows the symbol as an inline graphic draws it.
     let text = s.execute("text.create", &json!({"x": 10, "y": 40, "text": "x", "size": 20})).unwrap()["id"].as_u64().unwrap();
     s.execute("text.insertInline", &json!({"id": text, "at": 0, "symbol": "Wide"})).unwrap();
-    assert_eq!(fallbacks(&mut s, board), 1, "the symbol shown inline");
+    assert_eq!(fallbacks(&mut s, board.clone()), 1, "the symbol shown inline");
+    s.execute("object.hide", &json!({"ids": [text]})).unwrap();
+    assert_eq!(fallbacks(&mut s, board), 0, "the hidden inline symbol is omitted");
+    assert_eq!(
+        fallbacks(&mut s, json!({"format": "svg", "artboard": 0, "hiddenLayers": true})),
+        1,
+        "SVG that explicitly keeps the hidden inline symbol reports its fallback"
+    );
 }
 
 /// SVG export reports a Rasterize band fallback when the image's raster-effects padding reaches

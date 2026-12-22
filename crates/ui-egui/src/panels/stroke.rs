@@ -75,6 +75,12 @@ pub(crate) struct StrokePanel {
     pub brushed: Option<(BrushedKey, Option<bool>)>,
     /// The running gesture of a Stroke panel select.
     pub select_gesture: Option<SelectGesture>,
+    /// A Profile list gesture runs that no document's edit scope holds: the last document closed under it, or it began
+    /// with no document open.
+    profile_orphaned: bool,
+    /// The key of the Profile select. A document opened after [`Self::profile_orphaned`] changes it, which closes the
+    /// list and drops the gesture.
+    profile_generation: u64,
     /// The editor gesture's starting target and targeting state.
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
@@ -459,8 +465,9 @@ pub(crate) struct Target {
     symbol_part: Option<(NodeId, Vec<u32>)>,
     /// Whether the Live Paint Bucket's stroke is edited.
     bucket: bool,
-    /// The type object and characters the Type tool has selected.
-    characters: Option<(NodeId, usize, usize)>,
+    /// The type object the Type tool edits and the characters it has selected. `None` characters is a caret, where an
+    /// edit changes the whole object's text wherever the caret is.
+    characters: Option<(NodeId, Option<(usize, usize)>)>,
     /// The frame ids in thread order when the Type tool has selected the whole story.
     story: Option<Vec<NodeId>>,
     /// The members and placement transforms used to propagate Global Edit changes.
@@ -490,7 +497,7 @@ pub(crate) fn edit_target(app: &VectorcraftApp, _ctx: &egui::Context) -> EditTar
         row: app.session.appearance_item(),
         symbol_part: st.selection.symbol_part.as_ref().map(|part| (part.instance, part.path.clone())),
         bucket: app.session.tool_paints(true),
-        characters: character::text_editing(app),
+        characters: character::text_editing(app).map(|(id, start, end)| (id, (start != end).then_some((start, end)))),
         story: character::text_story(app),
         global_edit: st.global_edit.as_ref().map(|ge| ge.members.iter().map(|(id, xf)| (*id, xf.as_coeffs().map(f64::to_bits))).collect()),
         gesture: 0,
@@ -615,15 +622,36 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
 
 /// The weight field in a row labelled `label` with the side label `side`: the field response and the output of
 /// the number field when the row's body ran.
-fn weight_row(
-    app: &VectorcraftApp,
-    ui: &mut Ui,
-    label: &'static str,
-    side: SideLabel,
-    weight: Option<f64>,
-    target: &EditTarget,
-) -> Inner<Response, NumberOutput> {
-    Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, target).show(ui))
+fn weight_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Inner<Response, NumberOutput> {
+    let key = ui.scope_id().with(("stroke-weight-target", label));
+    let mut gesture = ui.data(|data| data.get_temp::<FieldGesture>(key)).unwrap_or_default();
+    let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()));
+    let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, &target).show(ui));
+    if let Some(out) = &field.inner
+        && !out.edit.events.is_empty()
+    {
+        apply_weight(app, out, WeightTarget::Shown);
+        remember_weight_target(&mut gesture, &target, &out.edit.events, edit_target(app, ui.ctx()));
+    }
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        ui.data_mut(|data| data.insert_temp(key, gesture));
+    }
+    field
+}
+
+/// The field's own committed revision still belongs to the same edit destination. Retain its
+/// key until outside artwork or selection changes; otherwise a finished wheel run appears to the
+/// shared input as a changed target and its following wheel turns are blocked.
+fn remember_weight_target<T>(gesture: &mut FieldGesture, target: &EditTarget, events: &craft::behavior::EditEvents<T>, produced: EditTarget) {
+    for event in events.iter() {
+        match event {
+            EditEvent::Begin { .. } | EditEvent::Update { .. } | EditEvent::Commit { .. } | EditEvent::Set { .. } => {
+                gesture.held = Some((target.clone(), produced.clone()));
+            }
+            EditEvent::Cancel { .. } => gesture.held = None,
+            _ => {}
+        }
+    }
 }
 
 /// The weight field whose link side label (`label`: the Control bar's "Stroke:", the Properties panel's "Stroke")
@@ -632,19 +660,27 @@ fn weight_row(
 /// wide, as the docked panel is, so the arrowhead row that fills the width does not widen it (#11320). Returns whether
 /// the popover is open after this pass.
 pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
+    link_field_for(app, ui, label, weight, false)
+}
+
+pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>) -> bool {
+    link_field_for(app, ui, label, weight, true)
+}
+
+fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let target = edit_target(app, ui.ctx());
-    let field = weight_row(app, ui, label, side, weight, &target);
+    let field = weight_row(app, ui, label, side, weight);
     let open_id = field.output.id.with("stroke_popover_open");
-    let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
+    let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)) };
     if let Some(out) = field.inner {
-        apply_weight(app, &out, WeightTarget::Shown);
         open ^= out.link;
     }
     Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
         Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
-    ui.data_mut(|d| d.insert_temp(open_id, open));
+    if !properties {
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+    }
     open
 }
 
@@ -709,12 +745,8 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
+    dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight));
     let mut target = edit_target(app, ui.ctx());
-    let weight_out = dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, &target).inner);
-    if let Some(out) = weight_out {
-        apply_weight(app, &out, WeightTarget::Shown);
-        target = edit_target(app, ui.ctx());
-    }
     if app.ui.stroke_panel.hide_options {
         app.ui.stroke_panel.editor_gesture.held = None;
         app.ui.stroke_panel.scale_gesture.held = None;
@@ -751,11 +783,13 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, target: EditTarget) {
     let scale_target = gesture_target(&mut app.ui.stroke_panel.scale_gesture, target.clone());
     let mut updated = false;
-    let custom: Vec<Arrowhead> = app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).collect();
     let entries: Vec<Entry<Option<Arrowhead>>> = std::iter::once(None)
         .chain(Arrowhead::ALL.iter().cloned().map(Some))
-        .chain(custom.into_iter().map(Some))
-        .map(|a| Entry::new(a.clone(), arrow_name(a.as_ref())))
+        .chain(app.session.arrowheads.heads().iter().cloned().map(Arrowhead::Custom).map(Some))
+        .map(|a| {
+            let name = arrow_name(a.as_ref());
+            Entry::new(a, name)
+        })
         .collect();
     let heads = [
         (st.and_then(|s| s.start_arrow.clone()), true, tl!("Start arrowhead"), "startArrow"),
@@ -1110,6 +1144,22 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     v
 }
 
+/// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
+/// shown stroke, the listed profiles, the brush state and the commands that are on.
+pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+    let shown = current_stroke(app);
+    let brushed = brush_keeps_size(app, shown.as_ref());
+    let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
+    (
+        shown,
+        brushed,
+        crate::dock::inputs::stroke_profiles(app),
+        crate::menus::control_enabled(app, "stroke.set"),
+        enabled.map(|id| crate::menus::enabled(app, id)),
+        (app.ui.stroke_panel.profile_orphaned, app.ui.stroke_panel.profile_generation),
+    )
+}
+
 /// The Profile select (Stroke panel, Properties panel, Control bar): each row shows its silhouette, the stroke's own
 /// profile is picked, the built-in profiles come first and then the saved ones. While the strokes draw with a brush
 /// ([`brush_keeps_size`]) the select says why; it is disabled while every one is uniform, and opens only the Uniform
@@ -1123,6 +1173,14 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
     {
         let cancel = EditEvent::<()>::cancel(gesture.id, CancelReason::HostChanged, None);
         apply_event(app, &cancel, &EditPath::Scope, &mut |_, _, _| {});
+        app.ui.stroke_panel.profile_orphaned = true;
+    }
+    let on = crate::menus::control_enabled(app, "stroke.set");
+    // The picker keeps that gesture running, so a document opened under it, or under one begun with no document open,
+    // draws the select under a new key, which closes the list and drops the gesture: it previews and picks nothing in
+    // the new document.
+    if on && std::mem::take(&mut app.ui.stroke_panel.profile_orphaned) {
+        app.ui.stroke_panel.profile_generation += 1;
     }
     let shown = current_stroke(app);
     let cur = shown.as_ref().and_then(|s| s.profile.as_ref());
@@ -1183,15 +1241,23 @@ pub(crate) fn profile_select(app: &mut VectorcraftApp, ui: &mut Ui) {
         // Brushed strokes with a profile still open the list, to its Uniform row.
         .enabled(brushed != Some(false))
         .tooltip(tip)
+        .id_salt(("stroke-profile", app.ui.stroke_panel.profile_generation))
         .show(ui);
     // A cancel puts back what the gesture changed instead of applying the empty id, which names no profile. With no
     // document open the list stays on for renaming and reordering: browsing it previews nothing, and only a confirmed
     // pick runs, to report why it can't apply.
-    if crate::menus::control_enabled(app, "stroke.set") {
+    if on {
         apply_select(app, "profile", &out.edit, |app, id| set(app, json!({"profile": id})));
-    } else if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
-        let id = after.clone();
-        set(app, json!({"profile": id}));
+    } else {
+        // A gesture the list runs with no document open is not applied, so a document opened under it resets the
+        // select as well.
+        if let Some(event) = out.edit.events.last() {
+            app.ui.stroke_panel.profile_orphaned = matches!(event, EditEvent::Begin { .. } | EditEvent::Update { .. });
+        }
+        if let Some(EditEvent::Commit { after, .. } | EditEvent::Set { after, .. }) = out.edit.events.ended() {
+            let id = after.clone();
+            set(app, json!({"profile": id}));
+        }
     }
     if let Some(action) = out.action {
         apply_profile_action(app, action);
@@ -1321,6 +1387,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weight_target_retains_committed_own_edit_and_resets_on_an_external_edit() {
+        let (mut app, _) = profiled_line(None);
+        let ctx = egui::Context::default();
+        let mut gesture = FieldGesture::default();
+        let start = gesture_target(&mut gesture, edit_target(&app, &ctx));
+        app.run("stroke.set", json!({"weight": 7.0})).unwrap();
+        let produced = edit_target(&app, &ctx);
+        let events = craft::behavior::EditEvents::from(EditEvent::commit(GestureId::new(1), Mixed::Same(6.0), 7.0));
+        remember_weight_target(&mut gesture, &start, &events, produced.clone());
+        assert_eq!(gesture_target(&mut gesture, produced), start);
+        app.run("stroke.set", json!({"weight": 8.0})).unwrap();
+        assert_ne!(gesture_target(&mut gesture, edit_target(&app, &ctx)), start);
+        assert!(gesture.held.is_none());
+    }
+
+    #[test]
+    fn consecutive_weight_wheel_runs_do_not_retarget_the_field() {
+        let (mut app, _) = profiled_line(None);
+        app.run("stroke.set", json!({"weight": 1.0})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.wheel_field("Weight", 1);
+        panel.end_wheel();
+        let first = current_stroke(&panel.app()).unwrap().width;
+        assert!(first > 1.0, "the first wheel run changed the stroke");
+        panel.wheel_on("Weight", 1);
+        panel.end_wheel();
+        assert!(current_stroke(&panel.app()).unwrap().width > first, "the next wheel run still changes the stroke");
     }
 
     #[test]
@@ -1864,8 +1960,8 @@ mod tests {
     }
 
     /// Closing the last document during a Uniform preview ends the gesture even though the picker still shows Uniform.
-    /// After a new document opens, an arrow key in the list still open does not resume the old gesture, and a preview
-    /// it makes runs in its own edit scope.
+    /// A new document opened under the list closes it without changing its defaults and the old gesture does not resume;
+    /// a preview in a list opened again runs in its own edit scope, and Escape puts its defaults back.
     #[test]
     fn closing_the_last_document_ends_a_keyboard_profile_preview() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -1890,12 +1986,43 @@ mod tests {
         assert_eq!(panel.app().session.new_art_stroke().profile, preview, "the document change keeps the previewed default");
 
         panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
-        panel.frame();
-        assert!(panel.shows(tl!("Lens")), "the profile list is still open");
         let was = panel.app().session.paint.clone();
-        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-        let previewed = panel.app().session.paint != was;
-        assert!(!previewed || select_running(&panel.app(), "profile"), "a preview in the new document runs in its own edit scope");
+        panel.frame();
+        assert_eq!(panel.app().session.paint, was, "the new document's first frame leaves its defaults as they were");
+        assert!(!panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the new document closes the profile list");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "Escape leaves the new document's defaults as they were");
         assert!(panel.app().ui.stroke_panel.select_gesture.as_ref().is_none_or(|gesture| gesture.id != id), "the old gesture does not resume");
+
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_ne!(panel.app().session.paint, was, "the key previews a profile in the new document");
+        assert!(select_running(&panel.app(), "profile"), "the preview runs in its own edit scope");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "Escape puts back the defaults the preview changed");
+    }
+
+    /// A Profile list browsed with no document open runs a gesture that nothing applies, so a document opened under it
+    /// draws the select under a new key; the new document's defaults stay as they were, Escape included.
+    #[test]
+    fn a_profile_list_browsed_with_no_document_previews_nothing_in_a_new_one() {
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), show);
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert!(panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the profile list is open");
+        assert!(panel.app().ui.stroke_panel.profile_orphaned, "the browsing gesture runs with no document to hold it");
+        let key = panel.app().ui.stroke_panel.profile_generation;
+
+        panel.app().session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let was = panel.app().session.paint.clone();
+        panel.frame();
+        assert_ne!(panel.app().ui.stroke_panel.profile_generation, key, "the new document draws the select under a new key");
+        assert!(!panel.shows_role(tl!("Lens"), craft::ui::contract::Role::LIST_BOX_OPTION), "the new document closes the profile list");
+        assert_eq!(panel.app().session.paint, was, "the new document's first frame leaves its defaults as they were");
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert_eq!(panel.app().session.paint, was, "the new document's defaults are as they were");
+        assert!(!select_running(&panel.app(), "profile"), "no profile gesture runs in the new document");
     }
 }

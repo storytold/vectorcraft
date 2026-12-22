@@ -98,9 +98,9 @@ pub struct RenderOptions {
     pub smooth_images: bool,
     /// A black-and-white colorized image (a 1-bit image mask) drawn magnified from its full pixels
     /// keeps them hard, as a RIP prints it, whatever `smooth_images`; off, it is drawn as other
-    /// images are. Images stacked on one pixel grid follow their stack's rule either way. The
-    /// import's page checks turn it off: the page they compare with draws a PostScript image mask
-    /// as a plain image, which is smoothed.
+    /// images are. Images stacked on one pixel grid follow their stack's rule either way.
+    /// Import comparison can pair an editable mask with a flattened image; it turns this off
+    /// to sample both representations consistently.
     pub hard_image_masks: bool,
     /// Screen view in isolation mode: the isolated group or layer. Everything around it draws
     /// dimmed ([`ISOLATION_DIM`]).
@@ -169,6 +169,9 @@ pub struct RenderOptions {
     /// export can warn when the image uses the drawing's resolution.
     /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.
     pub rasterize_bands: bool,
+    /// Draw positive object and paint opacity at full strength with Normal blending.
+    /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
+    pub coverage_opacity: bool,
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -260,6 +263,7 @@ impl Default for RenderOptions {
             solid_dashes: false,
             shadows_only: false,
             rasterize_bands: false,
+            coverage_opacity: false,
         }
     }
 }

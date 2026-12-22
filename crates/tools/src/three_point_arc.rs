@@ -24,7 +24,8 @@
 use craft_geom::shapes::CircularArc;
 use craft_geom::{PathData, Point, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{MAX_COORD, NodeKind};
+use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -76,7 +77,8 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
     let mut best: Option<(OpenEnd, f64, bool)> = None;
     cx.doc.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
-        if !editable(n.id) {
+        let mut open = path.subpaths.iter().filter(|sp| !sp.closed).peekable();
+        if open.peek().is_none() || !editable(n.id) {
             return;
         }
         // In isolation mode, only art inside the isolated node.
@@ -85,7 +87,7 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
             return;
         }
         let chosen = chain.iter().any(|id| cx.selection.objects.contains(id));
-        for sp in path.subpaths.iter().filter(|sp| !sp.closed) {
+        for sp in open {
             let ends = [false, true].map(|at_first| end_of(sp, at_first));
             let near = match ends {
                 [Some(last), Some(first)] => Some(if last.at.distance(p) <= first.at.distance(p) { last } else { first }),
@@ -172,7 +174,8 @@ pub fn arc_of(start: Point, end: Point, third: Point, direction: bool, at_end: b
     }?;
     // The curve is measured, not its handles, which can reach past the canvas while the curve stays
     // inside, as the document's own range check measures a path.
-    let inside = |x: f64, y: f64| x.abs() <= MAX_COORD && y.abs() <= MAX_COORD;
+    let limit = coord_limit();
+    let inside = |x: f64, y: f64| x.abs() <= limit && y.abs() <= limit;
     let on_canvas = path.bounds().is_some_and(|r| inside(r.x0, r.y0) && inside(r.x1, r.y1));
     on_canvas.then_some((arc, path))
 }

@@ -30,6 +30,9 @@ pub struct PaintDefaults {
     /// The template is the last selection's appearance (New Art Has Basic Appearance off): with
     /// the option on again, new art takes only its basic fill and stroke.
     pub inherited: bool,
+    /// The patterns taken out of these paints while the document in front lacks them
+    /// ([`PaintDefaults::settle_patterns`]); every value equals every other.
+    pub patterns: super::KeptPatterns,
 }
 
 impl Default for PaintDefaults {
@@ -45,6 +48,7 @@ impl Default for PaintDefaults {
             style: None,
             style_doc: None,
             inherited: false,
+            patterns: Default::default(),
         }
     }
 }
@@ -240,7 +244,8 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
-    /// View → Hide Template: omit template layers when checking what covers an anchor.
+    /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
+    /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
@@ -274,6 +279,10 @@ pub struct ToolContext<'a> {
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.
     pub shape_widgets: bool,
+    /// General › Repeat › Show a Center Handle on Radial Repeats shows a handle at the center of a
+    /// selected radial repeat's circle when the radius is above 0. Dragging it moves the center
+    /// while keeping the instance count and radius the same ([`crate::repeat_radial`]).
+    pub radial_repeat_center: bool,
     /// Which paint proxy is in front (true = Fill): the one the Gradient tool edits.
     pub fill_active: bool,
     /// The selected gradient stop (`gradient.selectStop`), marked on the gradient annotator. For
@@ -335,6 +344,13 @@ pub struct ToolContext<'a> {
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
     pub select_new_art: bool,
+    /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
+    /// modifying an unselected path's variable-width stroke with the Width tool selects it.
+    pub select_width_edited_paths: bool,
+    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
+    /// width profile, which drags where the profile starts.
+    pub width_start_arrow: bool,
     /// Selection & Anchor Display → Tolerance: how near (screen pixels) a click must be to a path
     /// or an anchor to pick it.
     pub selection_tolerance: f64,
@@ -373,6 +389,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Highlight anchors on mouse over: Direct Selection marks the
     /// anchor under the pointer.
     pub highlight_anchors: bool,
+    /// Selection & Anchor Display → Highlight Nearest Scissors Cut Point: while hovering with
+    /// the Scissors tool, the nearest point a click could cut is highlighted even while the
+    /// pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     /// Selection & Anchor Display → Snap to Point (screen pixels): how near an anchor or a ruler
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
@@ -410,6 +430,8 @@ pub struct ToolContext<'a> {
     /// two other objects in its row or column, or evenly between its two neighbours, and the
     /// equal gaps show.
     pub spacing_guides: bool,
+    /// Whether the drawing gesture can snap to equal spacing.
+    pub drawing_spacing_guides: bool,
     /// Smart Guides → Invoke Distance Guides: with the Selection tool, Alt/Option held over another
     /// object shows how far the selection is from it, and over an empty part of an artboard how
     /// far it is from the artboard's edges ([`guides::distance_guides`]).

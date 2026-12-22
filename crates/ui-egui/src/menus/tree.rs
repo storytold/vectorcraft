@@ -23,10 +23,13 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 }
 
 /// The names the menus list as rows of their own after their fixed rows.
-#[derive(Default, Hash)]
+#[derive(Default, Hash, PartialEq)]
 pub struct Listed {
     /// Whether Path Precision Tools lists its Centerline command.
     pub show_centerline_command: bool,
+    /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
+    /// (Preferences › General › Repeat), so their labels end in "…".
+    pub repeat_options_on_make: bool,
     /// Window › Workspace: the saved workspaces.
     pub workspaces: Vec<String>,
     /// Window › Toolbars: the toolbars made with New Toolbar.
@@ -42,6 +45,7 @@ impl Listed {
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
             show_centerline_command: app.session.prefs.show_centerline_command,
+            repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
@@ -91,6 +95,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Save as PDF…", "file.export.pdf"),
                 c("Save for Office Documents…", "document.exportForOffice"),
                 c("Revert", "file.revert"),
+                c("Save Changes to File Automatically", "file.saveToFileAutomatically"),
                 Sep,
                 c("Place…", "file.place"),
                 Sep,
@@ -336,10 +341,18 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 sub(
                     "Repeat",
                     vec![
-                        c("Radial", "object.repeat.radial"),
-                        c("Grid", "object.repeat.grid"),
-                        c("Mirror", "object.repeat.mirror"),
+                        c(if listed.repeat_options_on_make { "Radial…" } else { "Radial" }, "object.repeat.radial"),
+                        c(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid"),
+                        c(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror"),
                         c("Repeater", "object.repeater.make"),
+                        sub(
+                            "Nest Repeat",
+                            vec![
+                                cp(if listed.repeat_options_on_make { "Radial…" } else { "Radial" }, "object.repeat.radial", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror", json!({"nest": true})),
+                            ],
+                        ),
                         Sep,
                         c("Release", "object.repeat.release"),
                         c("Options…", "object.repeat.options"),
@@ -542,6 +555,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Create Font…", "type.createFont"),
                 c("Find Font…", "type.findFont"),
+                c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(
@@ -564,7 +578,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 Sep,
                 c("Create Outlines", "type.createOutlines"),
-                c("Retype", "type.retype"),
+                c("Retype", "ui.retype"),
+                c("Retype to Editable Text", "type.retype"),
                 c("Scale Text Attributes", "type.scaleTextAttributes"),
                 c("Optical Margin Alignment", "type.opticalMarginAlignment"),
                 Sep,
@@ -823,6 +838,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Pathfinder", "pathfinder"),
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),
+                panel("Quick Actions", crate::panels::properties::QUICK_ACTIONS_ID),
                 panel("Production Preflight", crate::panels::preflight::ID),
                 panel("Repeater", crate::panels::repeater::ID),
                 panel("Retype", crate::panels::retype::ID),

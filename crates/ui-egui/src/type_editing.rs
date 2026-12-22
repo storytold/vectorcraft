@@ -262,7 +262,7 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
         .into_iter()
         .filter_map(|def| {
             let (_, own) = TypeEditorCommand::from_ref(&def.command)?.character()?;
-            Some(def.defaults.into_iter().map(move |b| (b.trigger.chord, own)))
+            Some(def.defaults.into_iter().filter_map(move |b| Some((b.trigger.chord()?, own))))
         })
         .flatten()
         .collect();
@@ -389,7 +389,8 @@ impl<'a> TypeEditor<'a> {
                         text_key(app, ToolKey::Delete, Mods::default());
                     }
                 }
-                EditCommand::Paste => text_paste(app, pasted, false),
+                // The status bar already shows why a paste failed.
+                EditCommand::Paste => drop(text_paste(app, pasted, false)),
                 EditCommand::SelectAll => {
                     if let Err(e) = app.run("select.all", json!({})) {
                         app.status(e);

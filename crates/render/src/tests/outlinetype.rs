@@ -305,7 +305,7 @@ fn outline_view_fills_live_color_glyphs_without_filling_inlines() {
         }
     }
     let mut glyph = BezPath::new();
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut glyph);
     }
     glyph.apply_affine(t.xf);
@@ -358,7 +358,7 @@ fn outline_view_leaves_color_glyph_clip_boxes_hollow() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);
@@ -393,7 +393,7 @@ fn outline_view_clips_color_glyph_layers_to_their_clip_box() {
         }
     }
     let (mut clips, mut layers) = (BezPath::new(), BezPath::new());
-    for (_, art) in &geom.colours {
+    for art in geom.colours.iter() {
         paths(art, &mut clips, &mut layers);
     }
     clips.apply_affine(t.xf);
@@ -504,6 +504,23 @@ fn outline_view_draws_area_type_frames() {
     assert!(white(img.pixel(145, 145)), "inside the frame, away from the character");
     let filled = (12..149).flat_map(|y| (12..149).map(move |x| (x, y))).filter(|&(x, y)| dark(img.pixel(x, y))).count();
     assert!(filled > 500, "the character stays filled: {filled} dark pixels");
+}
+
+/// An unpainted frame uses the same visible-band outline path as ordinary shapes at a deep zoom.
+#[test]
+fn outline_view_cuts_area_type_frames_to_the_visible_band() {
+    let mut d = Document::new(5000.0, 5000.0);
+    let zoom = 512.0;
+    let frame = craft_geom::shapes::rectangle(Rect::new(10.5 / zoom, 10.5 / zoom, 4000.0, 4000.0));
+    let n = typed(&mut d, "", vectorcraft_doc::TextKind::Area { frame });
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { outline: true, background: Some([255; 4]), ..Default::default() };
+    let before = crate::renderer::SHAPES_CUT.with(std::cell::Cell::get);
+    let img = Renderer::new().render(&d, SIDE, SIDE, Affine::scale(zoom), &opts);
+    assert!(crate::renderer::SHAPES_CUT.with(std::cell::Cell::get) > before);
+    assert!(dark(img.pixel(10, 80)));
+    assert!(dark(img.pixel(80, 10)));
+    assert!(white(img.pixel(80, 80)));
 }
 
 /// Area type whose object has effects of its own (a geometry effect, a raster effect) still shows

@@ -83,7 +83,8 @@ use vectorcraft_js::{
 };
 
 use crate::{
-    Clipboard, DocState, DrawMode, EngineError, Journal, NodeId, PaintDefaults, Result, Session, cmd, command_specs, guard, waits_for_tool_edit,
+    Clipboard, DocState, DrawMode, EngineError, Journal, NodeId, PaintDefaults, Result, Session, cmd, command_specs, guard, history::Holds,
+    waits_for_tool_edit,
 };
 
 pub mod files;
@@ -179,6 +180,7 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "file.recovery.",
         "stroke.widthProfile.",
         "proof.",
+        "history.",
     ];
     const IDS: &[&str] = &[
         "text.addFontFiles",
@@ -495,6 +497,7 @@ struct World {
     draw_mode_picks: u64,
     clipboard: Clipboard,
     clipboard_copied: bool,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -629,6 +632,7 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
+            st.history.bookmarks.clear();
             st.history.start_swatch_prefix();
         }
         Self {
@@ -642,6 +646,7 @@ impl World {
             draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -670,6 +675,7 @@ impl World {
         swap(&mut self.draw_mode_picks, &mut s.draw_mode_picks);
         swap(&mut self.clipboard, &mut s.clipboard);
         swap(&mut self.clipboard_copied, &mut s.clipboard_copied);
+        swap(&mut self.repeater_geometry_clipboard, &mut s.repeater_geometry_clipboard);
         swap(&mut self.untitled_counter, &mut s.untitled_counter);
         swap(&mut self.menu, &mut s.menu);
         swap(&mut self.last_solid, &mut s.last_solid);
@@ -685,8 +691,16 @@ impl World {
 /// The commands that can change the clipboard and still fail, or still be put back because their
 /// result cannot reach the script, and that do not put it back themselves. The clipboard can hold
 /// a great deal, so a savepoint copies it only for these.
-const CAN_FAIL_AFTER_COPYING: &[&str] =
-    &["action.batch", "artboard.copy", "artboard.cut", "clipboard.importSvg", "command.batch", "edit.copy", "edit.cut"];
+const CAN_FAIL_AFTER_COPYING: &[&str] = &[
+    "action.batch",
+    "artboard.copy",
+    "artboard.cut",
+    "clipboard.importSvg",
+    "command.batch",
+    "edit.copy",
+    "edit.cut",
+    "object.repeater.geometry.copy",
+];
 
 /// The commands that remove a document's undo history, or the document: a savepoint keeps a whole
 /// copy of the histories for these. Any other command that removes or changes a step under the
@@ -714,6 +728,7 @@ pub(crate) struct Savepoint {
     draw_mode_picks: u64,
     /// The clipboard, [`Session::clipboard_copied`] and [`Session::copies`].
     clipboard: Option<(Clipboard, bool, u64)>,
+    repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
     untitled_counter: u32,
     menu: cmd::menucmds::MenuState,
     last_solid: crate::Color,
@@ -753,6 +768,7 @@ impl Savepoint {
             draw_inside: s.draw_inside,
             draw_mode_picks: s.draw_mode_picks,
             clipboard: CAN_FAIL_AFTER_COPYING.contains(&id).then(|| (s.clipboard.clone(), s.clipboard_copied, s.copies)),
+            repeater_geometry_clipboard: s.repeater_geometry_clipboard.clone(),
             untitled_counter: s.untitled_counter,
             menu: s.menu.clone(),
             last_solid: s.last_solid,
@@ -770,7 +786,7 @@ impl Savepoint {
     pub(crate) fn keep(self, s: &mut Session) {
         for saved in &self.docs {
             if let Some(st) = s.docs.iter_mut().find(|d| d.uid == saved.state.uid) {
-                st.history.release(&saved.mark);
+                st.history.release(&saved.mark, Holds::new(&st.doc, st.interaction.as_ref(), st.undo_group.as_ref()));
             }
         }
     }
@@ -783,16 +799,17 @@ impl Savepoint {
         let mut docs = Vec::with_capacity(self.docs.len());
         for SavedDoc { mut state, mark, whole } in self.docs {
             let now = s.docs.iter_mut().find(|d| d.uid == state.uid).map(|d| std::mem::take(&mut d.history));
+            let holds = Holds::new(&state.doc, state.interaction.as_ref(), state.undo_group.as_ref());
             state.history = match (whole, now) {
                 (Some(history), _) => history,
                 (None, Some(mut history)) => {
-                    exact &= history.put_back(mark);
+                    exact &= history.put_back(mark, holds);
                     history
                 }
                 (None, None) => {
                     exact = false;
                     let mut history = crate::History::default();
-                    history.put_back(mark);
+                    history.put_back(mark, holds);
                     history
                 }
             };
@@ -811,6 +828,7 @@ impl Savepoint {
             s.clipboard_copied = copied;
             s.copies = copies;
         }
+        s.repeater_geometry_clipboard = self.repeater_geometry_clipboard;
         s.untitled_counter = self.untitled_counter;
         s.menu = self.menu;
         s.last_solid = self.last_solid;
@@ -2400,6 +2418,7 @@ impl Session {
         // The job's working copy went with it, with the documents the run opened.
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
         cmd::compositefonts::sync(self);
@@ -2824,6 +2843,7 @@ impl Session {
         self.keep_engines_palettes();
         self.plugin_events_script_ended(false);
         raise_ids(self);
+        self.follow_bookmarks();
         self.script_stop.clear();
         self.reset_tool();
         cmd::compositefonts::sync(self);
@@ -2870,7 +2890,11 @@ impl Session {
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
                 // A document the script opened or made starts with no undo steps.
-                st.history = crate::History { limit: st.history.limit, ..crate::History::default() };
+                st.history = crate::History {
+                    limit: st.history.limit,
+                    symbol_edit_return: std::mem::take(&mut st.history.symbol_edit_return),
+                    ..crate::History::default()
+                };
                 st.revision += 1;
                 changed_names.push(st.title());
                 continue;
@@ -2885,10 +2909,17 @@ impl Session {
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
+            let symbol_edit_return = std::mem::take(&mut st.history.symbol_edit_return);
             st.history = std::mem::take(&mut b.history);
+            st.history.symbol_edit_return = symbol_edit_return;
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                let before = st.saved_from(&b.doc);
+                // A step of the run's own goes back to what Transform Again repeated before the run.
+                let repeat = crate::history::TransformAgain::at(b);
+                let after = st.history_transform_again.replace(repeat);
+                st.push_undo(STEP_LABEL.to_string(), before, Arc::new(b.selection.clone()), Some(gradient_marks), false);
+                st.history_transform_again = after;
                 if let Some(e) = st.history.undo.last_mut() {
                     e.swatch_edits.extend(swatch_edits);
                     e.recost_paints();
@@ -2905,6 +2936,8 @@ impl Session {
             }
             st.sync_new_art();
         }
+        // The run may have let go of a symbol editing return, and with it of bookmarked states.
+        self.histories_seen = None;
         // A document a frontend opened while the run went on stays open.
         for st in start.iter().filter(|b| !job.start_uids.contains(&b.uid)) {
             self.docs.push(st.clone());
@@ -3342,6 +3375,20 @@ thread_local! {
 mod history_tests {
     use super::*;
     use crate::swatch_state::SwatchEdit;
+
+    /// A script's working copy starts with no bookmarks, so the bookmarks of the steps it left out
+    /// do not count against its memory, and the live history keeps them.
+    #[test]
+    fn a_scripts_working_history_has_no_bookmarks() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 5, "height": 5})).unwrap();
+        s.execute("history.addBookmark", &json!({"index": 0})).unwrap();
+        let world = World::working(&s);
+        assert!(world.docs[0].history.bookmarks().is_empty());
+        assert_eq!(world.docs[0].history.bytes(), 0);
+        assert_eq!(s.doc().unwrap().history.bookmarks().len(), 1);
+    }
 
     /// A failed branch must put the set-aside redo back without changing trimmed edits.
     #[test]

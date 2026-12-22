@@ -152,9 +152,10 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{HexField, TextField};
 use egui::Ui;
 use serde_json::{Value, json};
+use vectorcraft_color::cms::Model;
 use vectorcraft_color::harmony::{self, Harmony, move_on_wheel};
 use vectorcraft_color::recolor::{ColorKey, GlobalAdjust, Method};
-use vectorcraft_color::{Color, keep_model};
+use vectorcraft_color::{Color, hsb_to_rgb, keep_model};
 use vectorcraft_doc::Selection as ArtworkSelection;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
@@ -3420,11 +3421,11 @@ fn wheel_axes(d: &Fields) -> DiscRadius {
 fn added_color(base: Option<Color>, h: f32, t: f32, segmented: bool, radius: DiscRadius) -> Color {
     let [_, s, v] = base.map_or([0.0, 1.0, 1.0], |b| b.to_hsb());
     let (h, t) = if segmented { patch_at(h, t) } else { (h, t) };
-    let c = match radius {
-        DiscRadius::Brightness => Color::from_hsb(h, s, t),
-        _ => Color::from_hsb(h, t, v),
+    let hsb = match radius {
+        DiscRadius::Brightness => [h, s, t],
+        _ => [h, t, v],
     };
-    base.map_or(c, |b| keep_model(b, c))
+    Color::from_display_rgb_in(hsb_to_rgb(hsb), base.map_or(Model::Rgb, |b| b.model()))
 }
 
 /// Add new color `c` as a row with no current colors, marked `added`, after the others. Returns
@@ -4289,6 +4290,25 @@ mod tests {
         assert!(matches!(added_color(Some(cmyk), 120.0, 0.5, false, sat), Color::Cmyk { .. }));
     }
 
+    /// In a working RGB space other than sRGB an added color shows as the wheel's color where the
+    /// click was, with and without a base color.
+    #[test]
+    fn an_added_color_shows_as_clicked_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            for base in [None, Some(Color::rgb(0.5, 0.3, 0.4)), Some(Color::lab(60.0, 30.0, 20.0))] {
+                let [_, s, v] = base.map_or([0.0, 1.0, 1.0], |b| b.to_hsb());
+                for (radius, want) in [(DiscRadius::Saturation, [200.0, 0.3, v]), (DiscRadius::Brightness, [200.0, s, 0.3])] {
+                    let (got, want) = (added_color(base, 200.0, 0.3, false, radius).to_rgb(), hsb_to_rgb(want));
+                    assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1.0 / 255.0), "{base:?}: {got:?}, not {want:?}");
+                }
+            }
+            let cell = edit_tab::shade_color(200.0, [0.3, 0.6]);
+            assert_eq!([cell.r, cell.g, cell.b], hsb_to_rgb([200.0, 0.3, 0.6]), "Select Shade's cell shows the shade it picks");
+        });
+    }
+
     /// On the hue and brightness wheel an added color is the hue and brightness clicked at the base
     /// color's saturation (full without one), the patch's color on the segmented wheel (its ring is
     /// a brightness step), in the base color's model. A black base adds a gray of the brightness
@@ -4875,6 +4895,40 @@ mod tests {
         rc.frame();
         let r = rc.rows()[0].clone();
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
+    }
+
+    /// A row's Color Picker over a CMYK document draws an out-of-gamut swatch as its nearest CMYK color, and over an RGB
+    /// document as it is.
+    #[test]
+    fn a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print() {
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+
+        for mode in ["cmyk", "rgb"] {
+            let mut app = app(100);
+            app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            square(&mut app, 10.0, "#808080");
+            app.run("select.all", json!({})).unwrap();
+            let mut rc = opened(app, json!({"colors": 1}));
+            rc.settled();
+            rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", Srgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }))).unwrap();
+            rc.frame().frame();
+            let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+            rc.host(|host, ctx| host.set_json_field(ctx, id, "swatches", json!(true))).unwrap().unwrap();
+            rc.settled();
+            let vivid = Color::rgb8(3, 7, 250);
+            let printable = crate::panels::color::printable_color(true, vivid);
+            let shapes = rc.frame_shapes();
+            let drawn = |color: &Color| {
+                let ink = crate::panels::c32(color);
+                shapes.iter().any(|s| matches!(s, egui::Shape::Rect(rect) if rect.fill == ink))
+            };
+            assert_eq!((drawn(&printable), drawn(&vivid)), (mode == "cmyk", mode == "rgb"), "{mode}");
+        }
     }
 
     /// A Color Picker reopened over a row picked from a spot swatch answers the color it opened with

@@ -1,5 +1,6 @@
 use super::build::MADE;
 use super::{AppearanceItem, Arc, BTreeSet, BlendMode, Document, Node, NodeId, NodeKind, PathData, Point, Rect, ai, slot_of};
+use vectorcraft_doc::text::{FileFont, FileFonts, MAX_FILE_FONTS};
 
 /// The notes that say the import left out something the file has (see [`is_loss`]).
 pub(super) const TEXT_LEFT_OUT: &str = "text objects whose type couldn't be read from the file's text document or its page are left out";
@@ -92,12 +93,13 @@ pub(super) fn few(names: BTreeSet<String>) -> String {
 
 /// A text slot of the layers.
 pub(super) struct SlotInfo {
+    pub(super) id: NodeId,
     pub(super) story: Option<u32>,
     /// Which of the story's frames it is.
     pub(super) frame: usize,
     /// It, its layer and the objects round it show.
     pub(super) shown: bool,
-    /// Its own frame or path, where the file places it ([`ai::text_frames`]).
+    /// Its own frame or path, where the file places it ([`ai::Structure::slot_frames`]).
     pub(super) art_path: Option<PathData>,
     /// For type that a layer's or group's look draws ([`ai::is_look_slot`]): the box of the group
     /// it is in, the copy of the art that the look draws (that of the group around it when it draws
@@ -128,7 +130,7 @@ fn slots_in<'a>(
             let look = ai::is_look_slot(n.name.as_deref())
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
-            out.push(SlotInfo { story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
+            out.push(SlotInfo { id: n.id, story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);
@@ -187,9 +189,11 @@ fn baseline(n: &Node) -> Option<f64> {
 
 /// The text objects the page paints, each as the run of nodes that make it up (its text, once for
 /// each fill and stroke it has, with the paths of its strokes), in painting order: those that
-/// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`.
+/// show in `shown`, those of hidden layers and objects (a PDF has them) in `hidden`. Nodes that show
+/// and nodes that don't are never one text object.
 pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Arc<Node>>>, hidden: &mut Vec<Vec<Arc<Node>>>) {
     let is_text = |n: &Node| matches!(n.kind, NodeKind::Text(_));
+    let shows = |n: &Node| on && n.visible;
     let (mut i, mut free) = (0, 0);
     while let Some(n) = nodes.get(i) {
         if !is_text(n) {
@@ -204,12 +208,14 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
         let (mut start, mut end) = (i, i);
         while start > free
             && let Some(p) = nodes.get(start - 1)
+            && shows(p) == shows(n)
             && outlines(p, bounds)
         {
             start -= 1;
             bounds = bounds.union(p.visual_bounds().unwrap_or_default());
         }
         while let Some(next) = nodes.get(end + 1)
+            && shows(next) == shows(n)
             && let Some(b) = next.visual_bounds()
             && (is_text(next)
                 && !b.intersect(bounds.inflate(OUTLINE_REACH, OUTLINE_REACH)).is_zero_area()
@@ -222,7 +228,7 @@ pub(super) fn text_objects(nodes: &[Arc<Node>], on: bool, shown: &mut Vec<Vec<Ar
             bounds = bounds.union(b);
         }
         let object = nodes.get(start..=end).unwrap_or_default().to_vec();
-        let into = if on && n.visible { &mut *shown } else { &mut *hidden };
+        let into = if shows(n) { &mut *shown } else { &mut *hidden };
         into.push(object);
         i = end + 1;
         free = i;
@@ -325,7 +331,7 @@ pub(super) enum Content {
 }
 
 /// Does `n` have transparency of its own: an opacity below 100%, a blend mode or isolation?
-fn see_through(n: &Node) -> bool {
+pub(super) fn see_through(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal || n.isolate
 }
 
@@ -632,7 +638,7 @@ pub(super) fn word_pieces(s: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Is `c` in one of Unicode's private use areas (Unicode Standard §23.5)?
-fn private_use(c: char) -> bool {
+pub(super) fn private_use(c: char) -> bool {
     matches!(u32::from(c), 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }
 
@@ -733,6 +739,13 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     }
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     for (first, rest, gaps) in &joins {
+        let pieces: Vec<_> = [first]
+            .into_iter()
+            .chain(rest)
+            .filter_map(|j| parts.get(*j))
+            .filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None })
+            .collect();
+        let Some(mut fonts) = joined_file_fonts(&pieces) else { continue };
         let mut runs: Vec<Vec<vectorcraft_doc::TextRun>> = [first]
             .into_iter()
             .chain(rest)
@@ -748,9 +761,14 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
             && let NodeKind::Text(t) = &mut node.kind
         {
             t.runs = runs.into_iter().flatten().collect();
+            if let Some(fonts) = &mut fonts {
+                fonts.text = vectorcraft_doc::text::text_hash(t.runs.iter().map(|r| r.text.as_str()));
+            }
+            t.file_fonts = fonts;
             // The layout cached for the first piece is not this text's.
             t.cached_bounds = None;
             t.cached_baselines.clear();
+            t.cached_ink = None;
         }
         gone.extend(rest);
     }
@@ -763,18 +781,69 @@ pub(super) fn join_pieces(parts: &mut Vec<Arc<Node>>, lines: &[(String, Point)])
     });
 }
 
-/// Do the regions of made type in the slots that `keep` takes cover most of `object`?
-pub(super) fn covered(object: &[Arc<Node>], content: &[Content], keep: impl Fn(usize) -> bool) -> bool {
+/// A joined text can name only one file font for a family and style. Preserve the mappings and
+/// existing faces of the fragments that can be joined without changing the font of any run.
+/// A conflicting subset or a mixture of embedded and fallback text of one style stays in pieces.
+fn joined_file_fonts(pieces: &[&vectorcraft_doc::TextObject]) -> Option<Option<Box<FileFonts>>> {
+    if pieces.iter().all(|piece| piece.file_fonts_in_use().is_empty()) {
+        return Some(None);
+    }
+    let mut styles = std::collections::BTreeMap::new();
+    let mut fonts: Vec<FileFont> = Vec::new();
+    let mut faces = std::collections::BTreeMap::<String, Arc<dyn vectorcraft_doc::text::FileFontFace>>::new();
+    for piece in pieces {
+        let in_use = piece.file_fonts_in_use();
+        for run in &piece.runs {
+            let style = (&run.style.font_family, &run.style.font_style);
+            let font = in_use.iter().find(|f| (&f.family, &f.style) == style);
+            if styles.insert(style, font).is_some_and(|previous| previous != font) {
+                return None;
+            }
+            if let Some(font) = font {
+                if !fonts.contains(font) {
+                    fonts.push(font.clone());
+                }
+                if let Some(face) = piece.file_fonts.as_ref().and_then(|f| f.face(&font.key)) {
+                    if faces.get(&font.key).is_some_and(|previous| previous.id() != face.id()) {
+                        return None;
+                    }
+                    faces.insert(font.key.clone(), face);
+                }
+            }
+        }
+    }
+    if fonts.len() > MAX_FILE_FONTS {
+        return None;
+    }
+    if fonts.is_empty() {
+        return Some(None);
+    }
+    let mut kept = FileFonts::new(fonts, "");
+    kept.bind(faces.into_iter().collect());
+    Some(Some(Box::new(kept)))
+}
+
+/// Do the regions of made type in the slots that `keep` takes cover most of `object`? A slot's
+/// region is its box in `held` (none: it holds nothing), its region past the end of `held`.
+pub(super) fn covered(object: &[Arc<Node>], content: &[Content], held: &[Option<Rect>], keep: impl Fn(usize) -> bool) -> bool {
     let Some(r) = extent(object) else { return false };
     let inside: f64 = content
         .iter()
         .enumerate()
         .filter_map(|(k, c)| match c {
-            Content::Made(_, Some(region), ..) => Some(region.intersect(r).area()).filter(|a| *a > 0.0 && keep(k)),
+            Content::Made(_, Some(region), ..) => {
+                held.get(k).copied().unwrap_or(Some(*region)).map(|h| h.intersect(r).area()).filter(|a| *a > 0.0 && keep(k))
+            }
             _ => None,
         })
         .sum();
     inside >= 0.5 * r.area().max(1e-9)
+}
+
+/// Where the made type in slot `k` that draws in `region` holds the page's type: the slot's two
+/// boxes in `boxes` (see [`matched_box`]) when `region` is the box round them, else `region` twice.
+pub(super) fn region_boxes(boxes: &[Option<[Rect; 2]>], k: usize, region: Rect) -> [Rect; 2] {
+    boxes.get(k).copied().flatten().filter(|[a, b]| a.union(*b) == region).unwrap_or([region, region])
 }
 
 /// The box round `parts`.
@@ -793,7 +862,8 @@ pub(super) fn extent(parts: &[Arc<Node>]) -> Option<Rect> {
 /// which can be wider than the type is. The node keeps no layout: the document's type is measured
 /// when it opens. Any other object's box is its visual box.
 ///
-/// `made_only` matches made type with the page's type by this box; `plan` doesn't match by it yet.
+/// `made_only` matches made type with the page's type by this box ([`matched_box`] lays type on a
+/// path out too); `plan` doesn't match by it yet.
 /// The page comparison's type areas use it for every file's layers, those `plan` fills included.
 pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
     if let NodeKind::Text(t) = &node.kind
@@ -809,6 +879,39 @@ pub(super) fn drawn_box(node: &Node) -> Option<Rect> {
     node.visual_bounds()
 }
 
+/// The boxes made type is matched with the page's type by in `made_only`: [`drawn_box`] twice, but
+/// for type on a path, its visual box (its path's) and the box of its glyphs laid out in the fonts
+/// the import has (grown by their strokes). The glyphs stand off the path by their size: outside
+/// the path's box round the outside of a circle, under it where they hang from a path, above a
+/// shallow arc. The path's box stays in (`made_content` puts the region where the story lies in its
+/// place for a level or upright straight path, whose box has no area), so where the layout spaces
+/// the glyphs tighter than the page does, the page's type it held is still held. The page's type is
+/// held by either box, not by the box round both: that also holds space neither draws in, beside
+/// the glyphs above a path that runs on past them and then bends. The node keeps no layout. The page comparison's type areas keep
+/// [`drawn_box`].
+pub(super) fn matched_box(node: &Node) -> Option<[Rect; 2]> {
+    if let NodeKind::Text(t) = &node.kind
+        && matches!(t.kind, vectorcraft_doc::TextKind::OnPath { .. })
+    {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let glyphs = path_glyph_box(node, t, &laid);
+        return match (node.visual_bounds(), glyphs) {
+            (Some(path), Some(glyphs)) => Some([path, glyphs]),
+            (one, other) => one.or(other).map(|b| [b, b]),
+        };
+    }
+    drawn_box(node).map(|b| [b, b])
+}
+
+/// The visible glyphs of an already laid-out path frame, including the text and its strokes.
+pub(super) fn path_glyph_box(node: &Node, text: &vectorcraft_doc::TextObject, laid: &vectorcraft_text::TextLayout) -> Option<Rect> {
+    let o = node.appearance.outset().max(text.char_stroke_outset());
+    Some(laid.bounds)
+        .filter(|b| !laid.glyphs.is_empty() && !b.is_zero_area() && b.is_finite())
+        .map(|b| text.xf.transform_rect_bbox(b).inflate(o, o))
+        .filter(|b| !b.is_zero_area() && b.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,15 +919,18 @@ mod tests {
     /// `n` with every id in it 0, its masks' art included.
     fn without_ids(n: &Node) -> Node {
         let mut n = n.clone();
+        n.resolve_blend_matches();
         n.id = NodeId(0);
         if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
             m.art = Arc::new(without_ids(&m.art));
         }
-        if let Some(children) = n.children_mut() {
-            for c in children.iter_mut() {
-                *c = Arc::new(without_ids(c));
+        n.remap_blend_child_ids(|n| {
+            if let Some(children) = n.children_mut() {
+                for c in children.iter_mut() {
+                    *c = Arc::new(without_ids(c));
+                }
             }
-        }
+        });
         n
     }
 
@@ -870,6 +976,33 @@ mod tests {
         assert!(right.x1 < anchor + 20.0 && (right.width() - left.width()).abs() < 1.0, "{right:?}");
         assert!((centered.center().x - anchor).abs() < 20.0 && (centered.width() - left.width()).abs() < 1.0, "{centered:?}");
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
+    }
+
+    /// Text in the same place, with a stroke before and after it, is one text object where all of it
+    /// shows. Where some of it is hidden, only what shows alike is.
+    #[test]
+    fn hidden_type_is_no_part_of_a_text_object_that_shows() {
+        use vectorcraft_doc::{Appearance, TextObject};
+        let text = |id: u64| Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 50.0), "Sale", Default::default()))));
+        let mark = craft_geom::shapes::rectangle(Rect::new(14.0, 42.0, 20.0, 48.0));
+        let stroke = |id: u64| Node::path(NodeId(id), mark.clone(), Appearance::default_art());
+        // The ids of the nodes of each object that shows and of each that doesn't.
+        let found = |on: bool, visible: [bool; 4]| {
+            let mut nodes = [stroke(1), text(2), text(3), stroke(4)];
+            for (n, visible) in nodes.iter_mut().zip(visible) {
+                n.visible = visible;
+            }
+            let (mut shown, mut hidden) = (vec![], vec![]);
+            text_objects(&nodes.map(Arc::new), on, &mut shown, &mut hidden);
+            [shown, hidden].map(|objects| objects.iter().map(|o| o.iter().map(|n| n.id.0).collect::<Vec<_>>()).collect::<Vec<_>>())
+        };
+        assert_eq!(found(true, [true; 4]), [vec![vec![1, 2, 3, 4]], vec![]]);
+        assert_eq!(found(true, [false; 4]), [vec![], vec![vec![1, 2, 3, 4]]]);
+        assert_eq!(found(true, [true, true, false, false]), [vec![vec![1, 2]], vec![vec![3, 4]]]);
+        assert_eq!(found(true, [false, true, true, false]), [vec![vec![2, 3]], vec![]]);
+        // On a hidden layer, none of them shows.
+        assert_eq!(found(false, [true, true, false, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
+        assert_eq!(found(false, [false, true, true, false]), [vec![], vec![vec![1, 2, 3, 4]]]);
     }
 
     /// Past the limits, the slots of type that looks draw go, in groups too, and other slots stay.

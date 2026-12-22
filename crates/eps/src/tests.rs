@@ -840,6 +840,25 @@ fn a_gradient_of_one_spot_ink_is_a_separation_shading() {
 }
 
 #[test]
+fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+    // #12933: 100% Harbor (cyan) to 100% Berry (magenta) in a PDF's DeviceN shading.
+    let shading = format!(
+        "<< /ShadingType 2 /Coords [0 0 100 0] /Extend [true true] /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >>",
+        first_extra(1)
+    );
+    let page = PdfPage { resources: format!("/Shading << /Sh0 {shading} >>"), ..PdfPage::new(100.0, 100.0, "/Sh0 sh") };
+    let tint = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+    let d = vectorcraft_pdf::import(&pdf_with(&[page], &[tint], None)).unwrap();
+    let out = export(&d, &opts(&d), None, None).unwrap();
+    let ps = text(&out);
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Harbor) cvn (Berry) cvn ] /DeviceCMYK"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
+}
+
+#[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.
     let mut gold = spot_stop(0.0, "Gold Ink", GOLD, 1.0);
@@ -2698,6 +2717,33 @@ fn ruby_is_written_with_its_type() {
         page_of(&d, &opts(&d)).lines().filter(|l| l.ends_with(" m")).count()
     };
     assert_eq!(moves(true), moves(false) + reading, "the reading's contours are written");
+}
+
+/// Type in 60 runs reads as many of its glyphs and ruby as the same type in one run, in an EPS and
+/// as outlines in a legacy `.ai` file.
+#[test]
+fn type_in_many_runs_reads_its_glyphs_as_often_as_in_one() {
+    use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun};
+    const CHARS: usize = 60;
+    let typed = |runs: usize| {
+        let st = CharStyle { size: 3.0, ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(10.0, 100.0), "n", st.clone());
+        t.runs = (0..runs).map(|_| TextRun::new("n".repeat(CHARS / runs), st.clone())).collect();
+        t.ruby = vec![RubySpan::new(0, 1, "x")];
+        doc_with(|d| vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))])
+    };
+    let reads = |d: &Document, write: &dyn Fn(&Document)| {
+        let before = vectorcraft_text::test_fonts::run_items_on_this_thread();
+        write(d);
+        vectorcraft_text::test_fonts::run_items_on_this_thread() - before
+    };
+    let eps = |d: &Document| drop(export(d, &opts(d), None, None).unwrap());
+    let legacy = |d: &Document| drop(export_legacy_ai(d, &LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() }).unwrap());
+    for (name, write) in [("EPS", &eps as &dyn Fn(&Document)), ("legacy .ai", &legacy)] {
+        let one = reads(&typed(1), write);
+        assert!(one >= 2 * (CHARS as u64 + 1), "{name}: every glyph and the ruby are read into the index and out of it: {one}");
+        assert_eq!(reads(&typed(CHARS), write), one, "{name}");
+    }
 }
 
 #[test]

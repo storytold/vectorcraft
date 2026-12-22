@@ -143,6 +143,15 @@ pub fn apply(art: &mut Node, overrides: &[SymbolOverride]) {
     apply_with_plate_strokes(art, overrides, &[]);
 }
 
+/// A copy of each object of symbol art `art` that `overrides` changes, with that change.
+pub(crate) fn changed_parts<'a>(art: &'a Node, overrides: &'a [SymbolOverride]) -> impl Iterator<Item = Node> + 'a {
+    overrides.iter().filter_map(|o| {
+        let mut n = part(art, &o.path)?.clone();
+        o.apply(&mut n, None);
+        Some(n)
+    })
+}
+
 fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_strokes: &[Option<Paint>]) {
     for (i, o) in overrides.iter().enumerate().filter(|(_, o)| o.path.len() <= MAX_PATH_DEPTH) {
         if let Some(n) = part_mut(art, &o.path) {
@@ -151,12 +160,43 @@ fn apply_with_plate_strokes(art: &mut Node, overrides: &[SymbolOverride], plate_
     }
 }
 
-/// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied.
+/// Symbol art `art` as instance `inst` shows it: a copy with the instance's overrides applied and
+/// its strokes scaled by the instance's [`Node::art_stroke_scale`]. Character strokes are left
+/// alone because they already scale with the instance's transform.
 pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     let mut a = art.clone();
     let extras = inst.extras();
     apply_with_plate_strokes(&mut a, &extras.symbol_overrides, extras.plate_override_strokes.as_deref().unwrap_or_default());
+    let k = inst.art_stroke_scale();
+    if k != 1.0 {
+        scale_strokes_in(&mut a, k);
+    }
     a
+}
+
+/// Whether instance `inst` draws its symbol's art with its strokes scaled
+/// ([`Node::art_stroke_scale`] other than 1), so that it cannot share the art as the symbol has it.
+pub fn scales_art_strokes(inst: &Node) -> bool {
+    inst.art_stroke_scale() != 1.0
+}
+
+/// Multiply the stroke weights and dash lengths of `n` and of every object in it by `k`, including
+/// type path paint and opacity mask art. Leave character strokes alone because they already scale
+/// with the instance's transform. The instances in it multiply their own [`Node::art_stroke_scale`] by `k`.
+fn scale_strokes_in(n: &mut Node, k: f64) {
+    n.appearance.scale_strokes(k);
+    n.scale_art_strokes(k);
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(ap) = t.type_path_paint.as_deref_mut()
+    {
+        ap.scale_strokes(k);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+        scale_strokes_in(Arc::make_mut(&mut mask.art), k);
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        scale_strokes_in(Arc::make_mut(c), k);
+    }
 }
 
 thread_local! {
@@ -413,6 +453,198 @@ mod tests {
         let mut a = Node::group(NodeId(1), vec![Arc::new(path)]);
         apply(&mut a, &[SymbolOverride { path: vec![0], stroke: Some(red.clone()), ..Default::default() }]);
         assert_eq!(part(&a, &[0]).unwrap().appearance.stroke_width(), 1.0);
+    }
+
+    /// A symbol whose art is a group holding a square from 0 to 10 with a 2 pt stroke and type
+    /// with 1 pt character strokes, in a document with an instance of it scaled by 4.
+    fn stroked_symbol() -> (crate::Document, Node) {
+        let mut d = crate::Document::new(200.0, 200.0);
+        let square = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0),
+        );
+        let style = crate::CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..crate::CharStyle::default() };
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(crate::TextObject::point(craft_geom::Point::ZERO, "Hi", style))));
+        let art = Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(text)]);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "S".into(), art: Arc::new(art) });
+        let inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::scale(4.0) });
+        (d, inst)
+    }
+
+    #[test]
+    fn an_instance_shows_its_art_with_the_strokes_scaled() {
+        let (d, mut inst) = stroked_symbol();
+        let art = &d.symbols[0].art;
+        let widths = |a: &Node| {
+            let NodeKind::Text(t) = &part(a, &[1]).unwrap().kind else { panic!("type") };
+            (part(a, &[0]).unwrap().appearance.stroke_width(), t.runs[0].style.stroke_width)
+        };
+        assert_eq!(widths(&instance_art(art, &inst)), (2.0, 1.0), "an instance without a scale keeps the art's weights");
+        assert!(!scales_art_strokes(&inst));
+        inst.scale_art_strokes(3.0);
+        assert!(scales_art_strokes(&inst));
+        assert_eq!(widths(&dynamic_art(art, &inst)), (6.0, 1.0), "path strokes scale and character strokes keep their width");
+        assert_eq!(widths(&instance_art(art, &inst)), (6.0, 1.0));
+        assert_eq!(widths(art), (2.0, 1.0), "the symbol's art keeps its weights");
+    }
+
+    #[test]
+    fn a_scale_multiplies_and_clears_at_one() {
+        let (_, mut inst) = stroked_symbol();
+        inst.scale_art_strokes(2.0);
+        inst.scale_art_strokes(1.5);
+        assert!((inst.art_stroke_scale() - 3.0).abs() < 1e-12);
+        inst.scale_art_strokes(1.0 / 3.0);
+        assert_eq!(inst.extras().art_stroke_scale, None, "back to 1 clears it");
+        for bad in [0.0, -2.0, f64::NAN, f64::INFINITY] {
+            inst.scale_art_strokes(bad);
+            assert_eq!(inst.art_stroke_scale(), 1.0, "{bad} leaves it as it is");
+        }
+        let mut path = Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default());
+        path.scale_art_strokes(2.0);
+        assert_eq!(path.extras().art_stroke_scale, None, "only instances take it");
+    }
+
+    #[test]
+    fn scaling_with_symbol_art_strokes_sets_the_scale() {
+        let scaled = |sc: crate::Scaling| {
+            let (_, mut inst) = stroked_symbol();
+            inst.transform(craft_geom::Affine::scale_non_uniform(2.0, 8.0), sc);
+            inst.art_stroke_scale()
+        };
+        let on = crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() };
+        assert!((scaled(on) - 4.0).abs() < 1e-12, "by the mean scale, the square root of 16");
+        assert_eq!(scaled(crate::Scaling { strokes: true, ..Default::default() }), 1.0, "Scale Strokes alone keeps the art's weights");
+        assert_eq!(scaled(crate::Scaling { symbol_art_strokes: true, ..Default::default() }), 1.0, "strokes off keeps them too");
+        // A group carries it to the instances in it.
+        let (_, inst) = stroked_symbol();
+        let mut g = Node::group(NodeId(50), vec![Arc::new(inst)]);
+        g.transform(craft_geom::Affine::scale(2.0), on);
+        assert_eq!(g.children().unwrap()[0].art_stroke_scale(), 2.0);
+    }
+
+    #[test]
+    fn a_native_file_keeps_the_scale_and_drops_one_it_cannot_use() {
+        let (_, mut inst) = stroked_symbol();
+        inst.scale_art_strokes(2.5);
+        let json = serde_json::to_string(&inst).unwrap();
+        assert_eq!(serde_json::from_str::<Node>(&json).unwrap().art_stroke_scale(), 2.5);
+        let (_, plain) = stroked_symbol();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("art_stroke_scale"), "an instance without one writes nothing");
+        let mut v = serde_json::to_value(&inst).unwrap();
+        for bad in [serde_json::json!(-1.0), serde_json::json!(0.0), serde_json::json!(1.0)] {
+            v["art_stroke_scale"] = bad.clone();
+            assert_eq!(serde_json::from_value::<Node>(v.clone()).unwrap().extras().art_stroke_scale, None, "{bad}");
+        }
+        let mut path = serde_json::to_value(Node::path(NodeId(9), shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0)), Appearance::default())).unwrap();
+        path["art_stroke_scale"] = serde_json::json!(2.0);
+        assert_eq!(serde_json::from_value::<Node>(path).unwrap().extras().art_stroke_scale, None, "a path drops it");
+    }
+
+    #[test]
+    fn the_visual_box_grows_with_the_scaled_strokes() {
+        let (mut d, mut inst) = stroked_symbol();
+        // Leave the type out so the square's stroke alone decides the box.
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let visual = |d: &crate::Document, n: &Node| n.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let geometric = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let kept = visual(&d, &inst);
+        assert!((kept.x1 - geometric.x1 - 1.0).abs() < 1e-6, "half the 2 pt stroke past the placed square: {kept:?}");
+        inst.scale_art_strokes(4.0);
+        let scaled = visual(&d, &inst);
+        assert!((scaled.x1 - geometric.x1 - 4.0).abs() < 1e-6, "half the 8 pt stroke: {scaled:?}");
+        assert!((scaled.x0 - geometric.x0 + 4.0).abs() < 1e-6, "{scaled:?}");
+        let quick = inst.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        assert!(quick.contains(craft_geom::Point::new(geometric.x1 + 3.5, 20.0)), "quick boxes take the strokes in too: {quick:?}");
+    }
+
+    #[test]
+    fn a_type_path_stroke_scales_with_the_art() {
+        let (mut d, mut inst) = stroked_symbol();
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Hi", crate::CharStyle::default());
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 3.0)));
+        let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+        d.symbols[0].art = Arc::new(Node::group(NodeId(71), vec![Arc::new(text)]));
+        inst.scale_art_strokes(2.0);
+        let shown = dynamic_art(&d.symbols[0].art, &inst);
+        let NodeKind::Text(t) = &part(&shown, &[0]).unwrap().kind else { panic!("type") };
+        assert_eq!(t.type_path_paint.as_deref().map(Appearance::stroke_width), Some(6.0));
+    }
+
+    #[test]
+    fn an_instance_in_symbol_art_reaches_as_far_as_its_scaled_strokes() {
+        let (mut d, mut inner) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        inner.scale_art_strokes(5.0);
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(Node::group(NodeId(61), vec![Arc::new(inner)])) });
+        let outer = Node::new(NodeId(62), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::rotate(0.4) });
+        let reach = d.symbol_boxes().art("Outer").unwrap().reach;
+        assert!((reach - d.symbol_boxes().art("S").unwrap().reach * 5.0).abs() < 1e-9, "{reach}");
+        // Quick boxes of a turned instance grow by that reach.
+        let quick = outer.visual_bounds_with(&d.symbol_boxes().quick()).unwrap();
+        let exact = outer.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        assert!(quick.union(exact) == quick, "{quick:?} holds {exact:?}");
+    }
+
+    #[test]
+    fn brush_room_grows_with_the_scaled_strokes() {
+        let (mut d, plain) = stroked_symbol();
+        let mut square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        square.appearance.stroke_mut().unwrap().brush = Some("Brush".into());
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let mut scaled = plain.clone();
+        scaled.scale_art_strokes(4.0);
+        let visual = |n: &Node| n.visual_bounds_with(&d.symbol_boxes().with_brush_art()).unwrap();
+        // 16 × the 2 pt stroke + 8 on each side, and 16 × 8 pt + 8 when the strokes scale by 4.
+        let grown = visual(&scaled).width() - visual(&plain).width();
+        assert!(grown >= 2.0 * 16.0 * 6.0, "{grown}");
+        // An instance of that scaled instance has room for it too.
+        d.symbols.push(crate::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(Node::group(NodeId(61), vec![Arc::new(scaled)])) });
+        assert_eq!(d.symbol_boxes().brush_width("Outer"), Some(8.0));
+    }
+
+    #[test]
+    fn measuring_nested_scaled_instances_is_bounded() {
+        // Each symbol holds two instances of the one before it, so an instance of the last shows
+        // 2^14 squares through 14 levels.
+        let (mut d, _) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        let mut name = "S".to_string();
+        for level in 0..14u64 {
+            let place = |x: f64, id: u64| {
+                let xf = craft_geom::Affine::translate((x, 0.0));
+                Arc::new(Node::new(NodeId(100 + id), NodeKind::SymbolInstance { symbol: name.clone(), xf }))
+            };
+            let art = Node::group(NodeId(1000 + level), vec![place(0.0, level * 2), place(20.0, level * 2 + 1)]);
+            let next = format!("L{level}");
+            d.symbols.push(crate::Symbol { dynamic: false, name: next.clone(), art: Arc::new(art) });
+            name = next;
+        }
+        let mut inst = Node::new(NodeId(5000), NodeKind::SymbolInstance { symbol: name, xf: craft_geom::Affine::scale(2.0) });
+        inst.scale_art_strokes(2.0);
+        let boxes = d.symbol_boxes();
+        let visual = inst.visual_bounds_with(&boxes).unwrap();
+        assert!(boxes.art_measured() < 1000, "{} measures", boxes.art_measured());
+        let geometric = inst.geometric_bounds_with(&boxes).unwrap();
+        assert!(visual.union(geometric) == visual && visual.width() > geometric.width(), "{visual:?} {geometric:?}");
+    }
+
+    #[test]
+    fn a_box_in_a_turned_frame_takes_in_the_scaled_strokes() {
+        let (mut d, plain) = stroked_symbol();
+        let square = part(&d.symbols[0].art, &[0]).unwrap().clone();
+        d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
+        d.set_symbol_nine_slice("S", Some(crate::SymbolNineSlice::default()));
+        let mut scaled = plain.clone();
+        scaled.scale_art_strokes(4.0);
+        let frame = craft_geom::Affine::rotate(0.3);
+        let measure = |n: &Node| n.transform_bounds_in(&d.symbol_boxes().with_exact_geometry(), frame, true).unwrap();
+        let (kept, wide) = (measure(&plain), measure(&scaled));
+        assert!(wide.union(kept) == wide && wide.width() > kept.width() + 4.0, "{kept:?} {wide:?}");
     }
 
     #[test]

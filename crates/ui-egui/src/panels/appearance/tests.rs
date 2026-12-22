@@ -1,7 +1,8 @@
 use super::*;
 use crate::i18n::LangExt as _;
-use crate::tests::panel_harness::Panel;
+use crate::tests::panel_harness::{Panel, assert_shown_printable, previews_of};
 use egui::vec2;
+use vectorcraft_color::Color;
 
 #[test]
 fn halftone_inline_editor_normalizes_stored_style_case() {
@@ -693,6 +694,106 @@ fn with_nothing_selected_it_lists_what_new_art_gets() {
     let shown = panel.shows(&want);
     crate::i18n::set_current(crate::i18n::Lang::EN);
     assert!(shown, "no {want:?}");
+}
+
+/// In a CMYK document the object's thumbnail and its Fill and Stroke swatches show out-of-gamut RGB and Lab paints as
+/// their nearest CMYK reproduction, a gradient's stops included; the object keeps the paints it has. An RGB document's
+/// panel shows them as they are.
+#[test]
+fn a_cmyk_documents_object_rows_show_printable_colors() {
+    let blue = Color::rgb8(0, 0, 255);
+    let lab = vectorcraft_color::cms::lab::srgb_to_lab([0.0, 1.0, 0.0]);
+    let green = Color::lab(lab.l, lab.a, lab.b);
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": crate::panels::color_json(&green), "keepModel": true})).unwrap();
+    let paints = |app: &VectorcraftApp| node(app).appearance.items.iter().map(|it| it.paint().clone()).collect::<Vec<_>>();
+    let stored = paints(&app);
+    assert_eq!(stored.iter().filter_map(Paint::color).collect::<Vec<_>>(), [blue, green]);
+    let mut panel = Panel::new(app, show);
+    // The fill shows in the thumbnail and its swatch, the stroke in its swatch alone.
+    let printable = assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(panel.value("Fill swatch"), Some(crate::panels::srgba(&printable).to_hex()), "the swatch reads the color it shows");
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its paints");
+
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#0000ff"}]);
+    panel.app().run("paint.setFill", json!({"gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let stored = paints(&panel.app());
+    let Paint::Gradient(gradient) = &stored[0] else { panic!("a gradient fill") };
+    assert_eq!(gradient.gradient.stops[1].color, blue);
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_eq!(paints(&panel.app()), stored, "the object keeps its gradient");
+
+    panel.app().run("file.documentColorMode", json!({"mode": "rgb"})).unwrap();
+    panel.app().run("paint.setFill", json!({"color": "#0000ff"})).unwrap();
+    panel.app().run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(previews_of(&mut panel, blue), 2, "an RGB document shows the fill itself");
+    assert_eq!(previews_of(&mut panel, Color::rgb8(0, 255, 0)), 1, "an RGB document shows the stroke itself");
+}
+
+/// The swatch list a Fill swatch opens in a CMYK document shows out-of-gamut swatches, a gradient's stops included, as
+/// printable colors, and repaints when the CMYK profile changes while it is open. Picking one applies the swatch's own
+/// color.
+#[test]
+fn a_cmyk_documents_swatch_list_shows_printable_colors() {
+    if !crate::testing::in_own_process("panels::appearance::tests::a_cmyk_documents_swatch_list_shows_printable_colors") {
+        return;
+    }
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let mut app = app_with_a_selected_rectangle();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("swatch.new", json!({"name": "Vivid Blue", "color": "#0000ff", "keepModel": true})).unwrap();
+    let stops = json!([{"offset": 0.0, "color": "#ffffff"}, {"offset": 1.0, "color": "#00ff00"}]);
+    app.run("swatch.new", json!({"name": "Vivid Ramp", "gradient": {"stops": stops}, "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Fill swatch");
+    panel.frame();
+    assert!(panel.shows("Vivid Blue") && panel.shows("Vivid Ramp"), "the list is open");
+    let shown = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    panel.app().run("edit.colorSettings", json!({"cmyk": vectorcraft_color::cms::FOGRA52_CMYK})).unwrap();
+    panel.frame();
+    let again = [blue, green].map(|c| assert_shown_printable(&mut panel, c, 1).to_hex());
+    assert_ne!(again, shown, "the other profile prints the colors differently");
+    panel.click("Vivid Blue");
+    assert_eq!(node(&panel.app()).appearance.fill_paint().color(), Some(blue), "the pick applies the stored color");
+}
+
+/// With nothing selected, the rows of a CMYK document show what new art gets as printable colors too.
+#[test]
+fn a_cmyk_documents_new_art_rows_show_printable_colors() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("No Selection"));
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    assert_shown_printable(&mut panel, blue, 2);
+    assert_shown_printable(&mut panel, green, 1);
+    let app = panel.app();
+    let stored = (app.session.paint.fill.color(), app.session.paint.stroke.color());
+    assert_eq!(stored, (Some(blue), Some(green)), "new art keeps its paints");
+}
+
+/// The Characters row of type in a CMYK document shows the characters' fill and stroke as printable colors.
+#[test]
+fn a_cmyk_documents_characters_row_shows_printable_colors() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let id = app.run("text.create", json!({"x": 0, "y": 60, "text": "AAA"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#00ff00", "keepModel": true})).unwrap();
+    let (blue, green) = (Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+    let characters = |app: &VectorcraftApp| [false, true].map(|stroke| node(app).proxy_paint_only(stroke, None).and_then(Paint::color));
+    assert_eq!(characters(&app), [Some(blue), Some(green)]);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Characters"));
+    assert_shown_printable(&mut panel, blue, 1);
+    assert_shown_printable(&mut panel, green, 1);
+    assert_eq!(characters(&panel.app()), [Some(blue), Some(green)], "the characters keep their paints");
 }
 
 /// #4174: two circles with different fills and the same stroke, effect and opacity list the

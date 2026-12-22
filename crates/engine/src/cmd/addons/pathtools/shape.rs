@@ -14,7 +14,7 @@ use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
-use crate::{EngineError, MAX_COORD, Result, Session};
+use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
 const CONVERT: &str = "Convert to Parametric Shape";
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Parametric Shape",
             [],
             None,
-            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), strokes?, patterns?: bool (Scale Strokes & Effects and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
+            "{id, kind?, center?, width?, height?, rotation?: degrees clockwise (0: upright), count?, a?, b?, radius?, sliceStart?, sliceEnd?, reference?: 0..8 (a point on the bounding box's 9-point grid, measured using the box's stored angle, which may differ from the shape's rotation), strokes?, symbolArtStrokes?, patterns?: bool (Scale Strokes & Effects, its scaling of symbol instances' art strokes and Transform Patterns, as object.scale takes them; default: the preferences)} change a parametric shape's numbers (as addon.pathtools.shape.create takes them; a new kind takes its own defaults for the values not given), as one undo step; a new center, size or rotation moves, scales or turns the object as a transform does, so a linked opacity mask, placed gradients and (with `patterns`) pattern tiles go with it, and with `strokes` its strokes and effects scale; with `reference` and no `center`, that point of the bounding box keeps its place (as object.setBounds keeps it; snapping to the pixel grid and an attachment to a path apply afterwards), with `center` the shape's center moves to it, otherwise the center stays; with none, or the same ones, nothing changes → {id, shape (its numbers now; null when snapping to the pixel grid left a plain path)}",
             has_doc,
             set
         ),
@@ -157,7 +157,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the path is locked or hidden"));
     }
     let old = d.node(id).and_then(read).ok_or_else(|| bad(C, "the object is not an editable parametric shape"))?;
-    check_switches(p, &["strokes", "corners", "patterns"], C)?;
+    check_switches(p, &["strokes", "symbolArtStrokes", "corners", "patterns"], C)?;
     let reference = match p.get("reference").filter(|v| !v.is_null()) {
         Some(_) => match whole_or(p, "reference", 4, C)? {
             i @ 0..=8 => Some(i as usize),
@@ -199,7 +199,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             // A shape named by `id` and not selected is not checked after the edit: one the edit
             // takes past the coordinate limit is an error here, and nothing changes.
             if !crate::sanity::objects_in_range(d, &[id]) {
-                return Err(bad(C, format!("coordinate out of range (limit ±{MAX_COORD} pt)")));
+                return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);

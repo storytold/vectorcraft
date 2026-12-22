@@ -28,6 +28,11 @@ impl Tool for TypeTool {
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() {
+            self.snap.clear();
+        }
+    }
     fn edits_on_release(&self) -> bool {
         self.press.is_some()
     }
@@ -197,7 +202,7 @@ impl Tool for TypeTool {
             return vec![];
         }
         let Some(t) = self.current(cx) else {
-            self.editing = None;
+            self.edit_none();
             return vec![];
         };
         let text = t.plain_text();
@@ -602,7 +607,7 @@ impl Tool for TypeTool {
             "stopEditing" => {
                 self.typing = None;
                 self.preedit = None;
-                self.editing = None;
+                self.edit_none();
                 self.fresh = None;
                 // An option cannot restore the selection. Drop the pending restoration, including
                 // the copy a dropped press could bring back.
@@ -675,7 +680,11 @@ impl Tool for TypeTool {
                 }
             }
         }
-        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else { return o };
+        let (Some(id), Some(t)) = (self.editing, self.current(cx)) else {
+            // The edited type is no longer in the document.
+            *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return o;
+        };
         let lay = self.layout(&t);
         let len = t.plain_text().len();
         let projection = Self::point_type_projection(cx, id, &t);
@@ -683,7 +692,7 @@ impl Tool for TypeTool {
         let line = |a, b| Some((page(a)?, page(b)?));
         let caret_line = |at| {
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
-            line(a, b).map(|(a, b)| Overlay::Line { a, b, color: [0, 0, 0], dashed: false })
+            line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false })
         };
         // Frame / baseline path of the edited object.
         let frame: Option<BezPath> = match &t.kind {
@@ -714,7 +723,24 @@ impl Tool for TypeTool {
                 }
             }
         } else if a == b {
-            o.extend(caret_line(self.caret.min(len)));
+            let at = self.caret.min(len);
+            let primary = caret_line(at);
+            let primary_visible = primary.is_some();
+            o.extend(primary);
+            if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
+                if let Some((a, b)) = line(top, bottom) {
+                    o.push(Overlay::TextCaret { a, b, dashed: true });
+                }
+                let (top, bottom) = vectorcraft_text::caret_position(&lay, at);
+                let d = bottom - top;
+                let toward = top + craft_geom::Vec2::new(d.y, -d.x) * if primary_rtl { -1.0 } else { 1.0 };
+                if primary_visible
+                    && let Some((a, b)) = line(top, toward)
+                    && (b - a).hypot2() > 1e-12
+                {
+                    o.push(Overlay::TextCaret { a, b: a + (b - a).normalize() * cx.tol(4.0), dashed: false });
+                }
+            }
         } else {
             for q in vectorcraft_text::selection_quads(&lay, a, b) {
                 if let [Some(a), Some(b), Some(c), Some(d)] = q.map(page) {

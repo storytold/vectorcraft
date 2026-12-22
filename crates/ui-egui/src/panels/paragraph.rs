@@ -96,8 +96,8 @@ fn set_justify(app: &mut VectorcraftApp, justify: &str) {
 }
 
 /// `type.lineComposer` (Cmd+Alt+Shift+C): the Single-line Composer for the paragraphs the panel
-/// acts on when they all break their lines every-line (either shaping), else the Every-line
-/// Composer. Paragraphs that all use a Standard composer keep it; any other mix takes the Middle
+/// acts on when they all break their lines over the whole paragraph (every-line or balanced,
+/// either shaping), else the Every-line Composer. Paragraphs that all use a Standard composer keep it; any other mix takes the Middle
 /// Eastern & South Asian one. Returns the composer set.
 pub(crate) fn toggle_composer(app: &mut VectorcraftApp) -> Result<Value, String> {
     super::character::text_editing_kept(app)?;
@@ -117,6 +117,8 @@ fn composer_id(composer: Composer) -> &'static str {
         Composer::EveryLine => "everyLine",
         Composer::StandardSingleLine => "standardSingleLine",
         Composer::StandardEveryLine => "standardEveryLine",
+        Composer::Balanced => "balanced",
+        Composer::StandardBalanced => "standardBalanced",
     }
 }
 
@@ -426,7 +428,7 @@ fn selected_alignment(app: &VectorcraftApp, fallback: &ParaStyle) -> Option<Just
 }
 
 /// The alignment the panel shows selected for the selected type, `None` while its paragraphs differ.
-fn shown_justify(app: &VectorcraftApp) -> Option<Justify> {
+pub(crate) fn shown_justify(app: &VectorcraftApp) -> Option<Justify> {
     let para = text_style(app).map_or_else(ParaStyle::default, |(_, p)| p);
     selected_alignment(app, &para)
 }
@@ -443,6 +445,11 @@ const CONTROL_BAR_ALIGNMENTS: usize = 3;
 /// and Properties; none is pressed when the paragraphs they act on have differing alignments.
 pub(crate) fn alignment_toggles(app: &mut VectorcraftApp, ui: &mut Ui, count: usize) {
     let shown = shown_justify(app);
+    alignment_toggles_showing(app, ui, count, shown);
+}
+
+/// [`alignment_toggles`] showing `shown`, which [`shown_justify`] read from `app` as it is.
+pub(crate) fn alignment_toggles_showing(app: &mut VectorcraftApp, ui: &mut Ui, count: usize, shown: Option<Justify>) {
     for (j, icon, tip, id) in ALIGNMENTS.into_iter().take(count) {
         let pressed = ToggleButton::new(tl!(tip), Bind::given(shown == Some(j))).icon(IconId::new(icon)).icon_only().id_salt(id).show(ui);
         if pressed.value().is_some()
@@ -719,9 +726,10 @@ fn more_options(app: &mut VectorcraftApp, tab: &str) {
     }
 }
 
-/// The Hyphenate checkbox for the paragraphs the panel acts on.
-pub(crate) fn hyphenate_check(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let shown = shared_hyphenate(app).map_or(Mixed::Mixed, Mixed::Same);
+/// The Hyphenate checkbox for the paragraphs the panel acts on, showing `shared`, which [`shared_hyphenate`] read
+/// from `app` as it is.
+pub(crate) fn hyphenate_check(app: &mut VectorcraftApp, ui: &mut Ui, shared: Option<bool>) {
+    let shown = shared.map_or(Mixed::Mixed, Mixed::Same);
     if Checkbox::new(Bind::given(shown)).label(tl!("Hyphenate")).show(ui).events.landed().is_some() {
         toggle_hyphenate(app).ok();
     }
@@ -798,7 +806,7 @@ fn pick_row(ui: &mut Ui, label: &'static str, salt: &'static str, entries: &[Ent
 }
 
 /// How long the kashidas are that justify Arabic lines, with the Middle Eastern (Indic) options.
-fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui, para: &ParaStyle) {
+fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kinds = [
         (tl!("None"), Kashida::None, "none"),
         (tl!("Short"), Kashida::Short, "short"),
@@ -807,7 +815,7 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui, para: &ParaStyle) {
         (tl!("Stylistic"), Kashida::Stylistic, "stylistic"),
     ];
     let entries: Vec<Entry<u32>> = kinds.iter().enumerate().map(|(i, k)| Entry::new(i as u32, k.0)).collect();
-    let current = kinds.iter().position(|k| k.1 == para.kashida).map(|i| i as u32);
+    let current = shared_para(app, |p| p.kashida).and_then(|kashida| kinds.iter().position(|k| k.1 == kashida)).map(|i| i as u32);
     if let Some(i) = pick_row(ui, tl!("Insert Kashidas"), "pa-kashida", &entries, current)
         && let Some((_, _, key)) = kinds.get(i as usize)
     {
@@ -917,10 +925,10 @@ pub(crate) fn shows_only_empty_state(app: &VectorcraftApp) -> bool {
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((_, para)) = text_style(app) else {
+    if text_style(app).is_none() {
         super::empty_state(ui, "pilcrow", tl!("No text selected"), tl!("Select a text object to edit its paragraph attributes."));
         return;
-    };
+    }
     let hidden = app.ui.paragraph_hide_options;
     let shown = values(app);
     // Paragraph direction, with the Middle Eastern (Indic) options.
@@ -943,7 +951,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     }
     if app.session.prefs.show_indic_options {
-        kashida_row(app, ui, &para);
+        kashida_row(app, ui);
     }
     if app.session.prefs.show_east_asian_options {
         mojikumi_row(app, ui);
@@ -986,13 +994,15 @@ fn kinsoku_types() -> [(&'static str, KinsokuShoriType, &'static str); 3] {
     ]
 }
 
-/// The four composers, as the menu lists them.
-fn composers() -> [(&'static str, Composer); 4] {
+/// The six composers, as the menu lists them.
+fn composers() -> [(&'static str, Composer); 6] {
     [
         (tl!("Middle Eastern & South Asian Single-line Composer"), Composer::SingleLine),
         (tl!("Middle Eastern & South Asian Every-line Composer"), Composer::EveryLine),
+        (tl!("Middle Eastern & South Asian Balanced Composer"), Composer::Balanced),
         (tl!("Standard Single-line Composer"), Composer::StandardSingleLine),
         (tl!("Standard Every-line Composer"), Composer::StandardEveryLine),
+        (tl!("Standard Balanced Composer"), Composer::StandardBalanced),
     ]
 }
 

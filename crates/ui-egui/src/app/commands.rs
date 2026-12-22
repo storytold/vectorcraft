@@ -1,6 +1,5 @@
 use serde_json::Value;
 
-use super::fonts::MAX_RECENT_FONTS;
 use super::{VectorcraftApp, canvas, dialogs, fileio, io, menus, panels};
 use crate::placing;
 use crate::state::ReplaceFontWarning;
@@ -41,17 +40,44 @@ fn reply_warnings<'a>(id: &str, v: &'a Value) -> Option<Vec<&'a str>> {
 }
 
 /// The status bar shows warnings from the reply itself or from the first step that has warnings.
-/// Batch results follow the order of the commands in `params`. Return the warnings with their command ID.
+/// A later font refresh can end the Type edit, so also keep its warning asking for a new selection.
+/// Batch results follow the order of the commands in `params`. Return the warnings with their first command ID.
 fn command_status_warning<'a, 'b>(id: &'a str, params: &'a Value, v: &'b Value) -> Option<(Vec<&'b str>, &'a str)> {
     match id {
-        "command.batch" => reply_warnings(id, v).map(|warnings| (warnings, id)).or_else(|| {
-            let results = v.get("results")?.as_array()?;
-            let steps = params.get("commands")?.as_array()?;
-            results.iter().zip(steps).find_map(|(result, step)| {
+        "command.batch" => {
+            let mut first = reply_warnings(id, v).map(|warnings| (warnings, id));
+            let (Some(results), Some(steps)) = (v["results"].as_array(), params["commands"].as_array()) else {
+                return first;
+            };
+            // An automatically reported font-selection warning stands beside the batch's first
+            // step warning. A batch's own warning still takes precedence over its steps.
+            let font_reselection = "The selected characters moved to another frame when the fonts changed. Select them again.";
+            let pending_font_warning =
+                first.take_if(|(warnings, _)| v["warning"].as_str() == Some(font_reselection) && warnings.as_slice() == [font_reselection]);
+            for (result, step) in results.iter().zip(steps) {
                 let source_id = step["command"].as_str().unwrap_or_default();
-                reply_warnings(source_id, result).map(|warnings| (warnings, source_id))
-            })
-        }),
+                match &mut first {
+                    None => first = reply_warnings(source_id, result).map(|warnings| (warnings, source_id)),
+                    Some((warnings, _)) if matches!(source_id, "text.rescanFonts" | "text.addFontFiles") => {
+                        for note in reply_warnings(source_id, result).into_iter().flatten() {
+                            if !warnings.contains(&note) {
+                                warnings.push(note);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some((pending, source_id)) = pending_font_warning {
+                let (warnings, _) = first.get_or_insert_with(|| (Vec::new(), source_id));
+                for note in pending {
+                    if !warnings.contains(&note) {
+                        warnings.push(note);
+                    }
+                }
+            }
+            first
+        }
         "plugin.panelEvent" => panels::command_warnings(v).map(|warnings| (warnings, id)),
         _ => reply_warnings(id, v).map(|warnings| (warnings, id)),
     }
@@ -105,6 +131,64 @@ fn command_status_warning_reads_listed_warnings_in_a_batch() {
         let reply = json!({"results": [preview_result, result]});
         assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.to_vec(), id)));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_status_keeps_a_later_font_reselection_warning() {
+    use serde_json::json;
+
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let params = json!({"commands": [
+        {"command": "dataset.select"},
+        {"command": "text.rescanFonts"},
+        {"command": "text.addFontFiles"},
+        {"command": "object.expand"}
+    ]});
+    let mut reply = json!({"results": [
+        {"warning": "Data Set 1 was applied"},
+        {"families": 1, "faces": 1, "warning": warning},
+        {"copied": [], "warning": warning},
+        {"warning": "Unrelated later warning"}
+    ]});
+    let expected = vec!["Data Set 1 was applied", warning];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+
+    reply["warning"] = json!("Batch warning");
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec!["Batch warning", warning], "command.batch")));
+}
+
+#[cfg(test)]
+#[test]
+fn a_batch_status_keeps_first_step_warning_with_pending_font_reselection() {
+    use serde_json::json;
+
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    let params = json!({"commands": [
+        {"command": "dataset.select"},
+        {"command": "object.expand"},
+        {"command": "text.rescanFonts"}
+    ]});
+    let mut reply = json!({"warning": warning, "results": [
+        {"warning": "Data Set 1 was applied"},
+        {"warning": "Unrelated later warning"},
+        {"warning": warning}
+    ]});
+    let expected = vec!["Data Set 1 was applied", warning];
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((expected.clone(), "dataset.select")));
+    let mut app = VectorcraftApp::new(Default::default(), Default::default());
+    let before = app.ui.status_sets;
+    app.report_command_reply_status("command.batch", &params, &reply, before, false);
+    assert_eq!(app.ui.status, expected.join("; "));
+
+    reply["results"] = json!([{}, {}, {}]);
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "command.batch")));
+    reply["results"][0] = json!({"warning": warning});
+    assert_eq!(command_status_warning("command.batch", &params, &reply), Some((vec![warning], "dataset.select")));
 }
 
 #[cfg(test)]
@@ -377,9 +461,10 @@ impl VectorcraftApp {
 
     /// A command that waits for the edit the tool computes on another thread and the input held
     /// for it waits before the app adds the view's active artboard to its params: a held press
-    /// may change it. The app's own commands (its dialogs, panels and view) wait too.
+    /// may change it. The app's own commands (its dialogs, panels and view) wait too, except the
+    /// History panel's Add Bookmark, which applies the edit itself after it checks that it can run.
     pub(crate) fn wait_for_tool_edit(&mut self, id: &str) {
-        let ui_command = vectorcraft_engine::find_command(id).is_none();
+        let ui_command = vectorcraft_engine::find_command(id).is_none() && id != "ui.history.addBookmark";
         if (ui_command || vectorcraft_engine::waits_for_tool_edit(id)) && self.session.tool_waiting() {
             let r = self.session.finish_tool_edit();
             canvas::apply_requests(self, r);
@@ -397,7 +482,9 @@ impl VectorcraftApp {
     fn add_active_artboard(&self, id: &str, params: &mut Value) {
         let paste = matches!(id, "edit.pasteInPlace" | "edit.pasteInFront" | "edit.pasteInBack");
         let clipboard_command = paste || matches!(id, "edit.copy" | "edit.cut");
+        // A batch with `discard: true` runs its steps with the params they were journaled with.
         if (vectorcraft_engine::ON_ACTIVE_ARTBOARD.contains(&id) || matches!(id, "command.batch" | "plugin.panelEvent"))
+            && !(id == "command.batch" && params["discard"] == true)
             && params.get("artboard").is_none()
             && !(paste && params.get("artboards").is_some())
             && self.view().is_some()
@@ -537,7 +624,7 @@ impl VectorcraftApp {
         }
         let draft_note = if id == "document.save" {
             let note =
-                panels::svg_source::flush_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
+                panels::svg_source::prepare_for_save(self, |session| fileio::save_plan(session, fileio::SaveMode::Save, &params)?.validate(session))
                     .map_err(|error| error.to_string())?;
             if !for_download && let Err(e) = panels::actions::before_recorded_command(self, id, &params) {
                 self.set_command_error(id, &e);
@@ -551,6 +638,8 @@ impl VectorcraftApp {
         let plugins_before = dialogs::plugin::before_command();
         let status_sets = self.ui.status_sets;
         let mut r = self.execute_engine_command(id, &params, for_download);
+        // Also when the command failed: a batch's earlier step may have saved.
+        io::save::engine_saves(self);
         let omitted_draft = draft_note.is_some();
         if let (Some(note), Ok(reply)) = (draft_note, &mut r) {
             io::prepend_save_note(reply, note);
@@ -602,17 +691,14 @@ impl VectorcraftApp {
                     _ => None,
                 };
                 if let Some(font) = applied.as_deref() {
-                    let r = &mut self.ui.recent_fonts;
-                    r.retain(|f| !f.eq_ignore_ascii_case(font));
-                    r.insert(0, font.to_string());
-                    r.truncate(MAX_RECENT_FONTS);
+                    self.note_recent_font(font);
                 }
                 if id == "text.replaceFont" {
                     self.update_replace_font_status(&params, v);
                 }
                 // A command's warning (Rasterize's when an image couldn't be decoded) shows in the
                 // status bar, as a tool preview's does. Batches and panel events return their
-                // commands' warnings in the step results; show the first when the reply has none.
+                // commands' warnings in the step results; keep a font refresh's request to reselect too.
                 self.report_command_reply_status(id, &params, v, status_sets, omitted_draft);
             }
         }
@@ -904,7 +990,7 @@ impl VectorcraftApp {
     }
 
     /// Keep typing in progress as one undo step and end the Type tool's typing session, with the
-    /// typing that Real-time Drawing off left unapplied applied first; its warning shows in the
+    /// typing that isn't in the document yet applied first; its warning shows in the
     /// status bar.
     pub(crate) fn keep_typing(&mut self) -> Result<(), String> {
         let warnings = self.session.keep_typing().map_err(|e| e.to_string())?;

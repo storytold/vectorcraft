@@ -9,7 +9,7 @@
 //! **Repeat** objects are live nodes (`NodeKind::Repeat`) holding the source art and the
 //! arrangement; `vectorcraft_doc::pattern` evaluates the instances.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Point, Rect};
@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Radial",
             ["Object", "Repeat"],
             None,
-            "{ids?, instances?: n (8), radius?: pt} radial repeat of the selection (or switch the selected repeat to radial) → {id}",
+            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_radial
         ),
@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3)} grid repeat of the selection → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror",
             ["Object", "Repeat"],
             None,
-            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10)} mirror repeat of the selection → {id}",
+            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_mirror
         ),
@@ -154,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{ids?: Repeat ids (default: selection)} release the repeats back to their source art → {ids}",
+            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
             has_repeat,
             repeat_release
         ),
@@ -172,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -224,9 +224,9 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
     if editing(s).is_some() { Err("finish editing the pattern first".into()) } else { Ok(()) }
 }
 
-/// The repeats of the selection: selected ones, and those around a selected object. None while
-/// an object of a dynamic symbol instance's art is selected.
-pub(super) fn selected_repeats(s: &Session) -> Vec<NodeId> {
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+/// Shared repeats appear once. The result is empty during dynamic symbol part selection.
+pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
@@ -1001,10 +1001,12 @@ pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &st
     Ok(())
 }
 
-/// Make a repeat from the selection, or switch the selected repeat's kind.
+/// Make a repeat from the selection, or switch the selected repeat's kind unless nesting is requested.
 fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
     let existing = selected_repeats(s);
-    if ids_param(p, "ids", cmd)?.is_none()
+    let nest = switch_or(p, "nest", false, cmd)?;
+    if !nest
+        && ids_param(p, "ids", cmd)?.is_none()
         && let [r] = existing.as_slice()
     {
         let r = *r;
@@ -1072,36 +1074,58 @@ fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
     make_repeat(s, p, "object.repeat.mirror", "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
 }
 
+/// Does Release leave each Repeater's boundary unselected, selecting only its shapes
+/// (`selectShapesOnly` param, else General › Repeat › Select Only the Shapes When Releasing a
+/// Repeater)? Noted in the journal, so a replay selects the same objects whatever the preference
+/// is at the time. A saved step without `selectShapesOnly` was recorded before the preference
+/// existed, so it selects the boundary too, as it did then.
+fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
+    let default = s.prefs.repeater_release_selects_shapes && !s.replaying();
+    let on = switch_or(p, "selectShapesOnly", default, "object.repeat.release")?;
+    s.note_journal("selectShapesOnly", json!(on));
+    Ok(on)
+}
+
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
+    let shapes_only = selects_shapes_only(s, p)?;
     let reps = repeat_targets(s, p, "object.repeat.release")?;
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
+        let mut selected = vec![];
         let mut released = Beside::replacing(d, &reps);
         for r in &reps {
             let Some(n) = d.node(*r).cloned() else { continue };
-            let art: Vec<Node> = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = super::live::carry_look(d, &n, art);
             out.extend(art.iter().map(|c| c.id));
+            match &n.kind {
+                // The shapes keep their ids, in the group that carries the Repeater's look too.
+                NodeKind::Repeat(spec) if shapes_only && spec.boundary().is_some() => selected.extend(spec.repeated().iter().map(|c| c.id)),
+                _ => selected.extend(art.iter().map(|c| c.id)),
+            }
             released.put(d, *r, art)?;
         }
         released.finish(d)?;
-        sel.set(out.iter().copied());
+        sel.set(selected);
         Ok(out)
     })?;
     Ok(ids_json(&ids))
 }
 
-fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>) {
-    if n.id == NodeId(0) {
-        n.id = d.alloc_id();
-        mark_placed_sample(n, placed);
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
+    let original = n.id;
+    n.id = d.alloc_id();
+    if let Some(copies) = tracked.get_mut(&original) {
+        copies.push(n.id);
     }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c), placed);
+    mark_placed_sample(n, placed);
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            fix_ids(d, Arc::make_mut(c), placed, tracked);
         }
-    }
+    });
     if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
-        fix_ids(d, Arc::make_mut(&mut mask.art), placed);
+        fix_ids(d, Arc::make_mut(&mut mask.art), placed, tracked);
     }
 }
 
@@ -1160,7 +1184,7 @@ pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     }
 }
 
-struct RepeatExpansion<'a> {
+pub(super) struct RepeatExpansion<'a> {
     placed: &'a mut HashSet<NodeId>,
     copies_left: usize,
     symbols_left: u64,
@@ -1168,7 +1192,7 @@ struct RepeatExpansion<'a> {
 }
 
 impl<'a> RepeatExpansion<'a> {
-    fn new(placed: &'a mut HashSet<NodeId>) -> Self {
+    pub(super) fn new(placed: &'a mut HashSet<NodeId>) -> Self {
         Self {
             placed,
             copies_left: vectorcraft_doc::live::MAX_GENERATED,
@@ -1178,36 +1202,56 @@ impl<'a> RepeatExpansion<'a> {
     }
 
     /// Install the completed subtree at the original Repeat's ID and position.
-    fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+    pub(super) fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+        self.replace_tracking(d, id, nested, &mut HashMap::new())
+    }
+
+    /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
+    /// Flattening a selected descendant uses one placement for all selected source roots.
+    pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
         let Some(n) = d.node(id).cloned() else { return Ok(()) };
-        let mut art = self.copies(d, &n)?;
-        self.finish_copies(d, &mut art, nested, 0)?;
+        let mut art = self.copies(d, &n, tracked)?;
+        let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
+        self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
+        for id in tracked.values_mut().flatten() {
+            *id = final_ids[id];
+        }
         let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         d.remove(id)?;
         d.insert(parent, index, art)?;
         Ok(())
     }
 
-    fn copies(&mut self, d: &mut Document, n: &Node) -> Result<Node> {
-        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
-        let (mut group, _) = vectorcraft_doc::live::expanded_group_charged(n, hooks, &mut self.copies_left)
+    pub(super) fn into_linked(self) -> Vec<NodeId> {
+        self.linked_sampled_symbols
+    }
+
+    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
+    /// attributes ([`super::live::keep_own_look`]).
+    fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
+        let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
             .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        super::live::keep_own_look(n, &mut group);
         for child in group.children_mut().into_iter().flatten() {
-            fix_ids(d, Arc::make_mut(child), self.placed);
+            fix_ids(d, Arc::make_mut(child), self.placed, tracked);
         }
         Ok(group)
     }
 
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a
     // nested Repeat live, including the sampled paint on its source instances.
-    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize) -> Result<()> {
+    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize, final_ids: &mut HashMap<NodeId, NodeId>) -> Result<()> {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::TOO_DEEP.into()));
         }
+        let original_id = art.id;
         let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
         if placed_depth != depth {
             // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
             mark_materialized_samples(art, self.placed);
+            if let Some(id) = final_ids.get_mut(&original_id) {
+                *id = art.id;
+            }
         }
         if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
             self.linked_sampled_symbols.push(art.id);
@@ -1226,10 +1270,10 @@ impl<'a> RepeatExpansion<'a> {
             if !nested {
                 return Ok(());
             }
-            *art = self.copies(d, art)?;
+            *art = self.copies(d, art, &mut HashMap::new())?;
         }
         for child in art.children_mut().into_iter().flatten() {
-            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1)?;
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids)?;
         }
         Ok(())
     }
@@ -1321,7 +1365,14 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("cols") {
                         *cols = (v as u32).clamp(1, 500);
                     }
-                    if let Some(t) = grid_type {
+                    if let Some(mut t) = grid_type {
+                        // Without a `brickOffset` each brick grid keeps its own.
+                        if num("brickOffset").is_none()
+                            && let TileType::BrickByRow { offset: kept } | TileType::BrickByColumn { offset: kept } = *gt
+                            && let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = &mut t
+                        {
+                            *offset = kept;
+                        }
                         *gt = t;
                     } else if let (Some(v), TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = (num("brickOffset"), &mut *gt) {
                         *offset = v;
@@ -1353,7 +1404,7 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod expansion_tests {
     use super::*;
-    use craft_geom::{Affine, shapes};
+    use craft_geom::{Affine, PathData, SubPath, shapes};
     use vectorcraft_color::Color;
     use vectorcraft_doc::node::OpacityMask;
     use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
@@ -1372,16 +1423,72 @@ mod expansion_tests {
     }
 
     #[test]
+    fn a_tracked_sampled_instance_follows_its_materialized_root() {
+        let mut doc = Document::new(100., 100.);
+        let mut inst = sampled_instance(&mut doc);
+        let original = inst.id;
+        let mut tracked = HashMap::from([(original, original)]);
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut tracked).unwrap();
+        assert!(matches!(inst.kind, NodeKind::Path { .. }));
+        assert_ne!(inst.id, original);
+        assert_eq!(tracked[&original], inst.id);
+    }
+
+    #[test]
     fn sampled_symbol_isolation_survives_repeat_expansion() {
         let mut doc = Document::new(100.0, 100.0);
         let base = sampled_instance(&mut doc);
         for isolate in [true, false] {
             let mut inst = base.clone();
             inst.isolate = isolate;
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
             assert_eq!(inst.isolate, isolate);
             assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
         }
+    }
+
+    #[test]
+    fn expanding_a_repeat_keeps_the_stretched_blends_middle_step() {
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+        let member_step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let (id, before) = s
+            .edit("Add repeated blend", |doc, sel| {
+                let keys: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+                    .into_iter()
+                    .map(|points| {
+                        let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                        let member = Node::path(doc.alloc_id(), path, Appearance::default_art());
+                        Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]))
+                    })
+                    .collect();
+                let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+                let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+                let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+                blend.transform(Affine::scale_non_uniform(1.0, 4.0), false);
+                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+                let before = member_step(children, spec);
+                assert_ne!(before, member_step(children, &plain));
+
+                let repeat = RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+                let id = doc.alloc_id();
+                doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(repeat)))?;
+                sel.set([id]);
+                Ok((id, before))
+            })
+            .unwrap();
+
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let expanded = s.doc().unwrap().doc.node(id).unwrap();
+        // The first grid copy sits at the source position.
+        let copy = &expanded.children().unwrap()[0].children().unwrap()[0];
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected an expanded blend copy") };
+        assert_eq!(member_step(children, spec), before);
+        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id]);
+        assert_eq!(spec.matches[0].members, vec![[Some(children[0].children().unwrap()[0].id), Some(children[1].children().unwrap()[0].id)]]);
     }
 
     #[test]
@@ -1650,11 +1757,11 @@ mod expansion_tests {
         let projection = projected.projection().unwrap();
         for nested in [false, true] {
             let mut art = projected.clone();
-            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0).unwrap();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0, &mut HashMap::new()).unwrap();
             assert_eq!(art.projection(), Some(projection));
             assert_eq!(art.extras().repeater_color, projected.extras().repeater_color);
         }
-        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0).unwrap();
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
         assert!(matches!(inst.kind, NodeKind::Path { .. }));
     }
 
@@ -1679,7 +1786,7 @@ mod expansion_tests {
         instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
 
         let mut placed = HashSet::new();
-        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0).unwrap();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0, &mut HashMap::new()).unwrap();
         let child = instance.children().unwrap()[0].id;
         let mask = instance.extras().mask.as_ref().unwrap().art.id;
         assert!(!original.contains(&child) && !original.contains(&mask));
@@ -1689,7 +1796,7 @@ mod expansion_tests {
         doc.insert(doc.default_layer(), 0, instance).unwrap();
         let mut doc = Arc::new(doc);
         let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
-        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, false).unwrap();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, None).unwrap();
         assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
     }
 }

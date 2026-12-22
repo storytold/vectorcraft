@@ -28,7 +28,11 @@
 //! - `ui.render {path?, scale?, artboard?, data?, traceViews?}`: render an artboard headlessly
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
-//!   a path, or with `data: true`, as `pngBase64`)
+//!   a path, or with `data: true`, as `pngBase64`; linked images and placed documents drawn from
+//!   their files; `warnings` as a PNG export gives them: type that doesn't fit its frame, a stroke
+//!   outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made
+//!   at the resolution of the drawing around it, type in a missing font or style, and linked files
+//!   drawn from their previews)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -52,6 +56,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
+use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
 use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -254,6 +259,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "nativeMenuBar": app.services.native_menu.is_some(),
         // Saves and exports still being written in the background (Background Save / Export).
         "background": app.background.jobs.iter().filter(|j| !j.label.is_empty()).map(|j| j.label.as_str()).collect::<Vec<_>>(),
+        // Current plug-in filter runs, separate from background saves and exports. Reading them
+        // does not poll a worker or apply its output.
+        "pluginRuns": crate::plugin_runs::inspect(app),
         // Documents still being read off the UI thread (File › Open, Open Recent): their paths, without
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
@@ -1547,6 +1555,30 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
+/// command as `engine.execute` does.
+fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
+    // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
+    if vectorcraft_engine::cmd::plugin::is_command_id(id) {
+        if app.session.plugins_loading() {
+            app.session.finish_plugin_loads();
+        }
+        if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, params) {
+            return Some(wrap(opened.map(|()| Value::Null)));
+        }
+    }
+    // Paste and Paste Without Formatting with no params type the clipboard's text in a drawing tool's open value box, and
+    // Select All, Copy and Cut act on its value, as the menu items do; with params, and from `engine.execute`, they act
+    // on the document.
+    if !params.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
+    if let Some(edited) = crate::canvas::value_box::menu_edit(app, ctx, id) {
+        return Some(edited.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))));
+    }
+    crate::canvas::value_box::menu_paste(app, ctx, id).map(|typed| typed.map_or_else(err, |()| ok(json!({"handledBy": "valueBox"}))))
+}
+
 fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Reply {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     match method {
@@ -1558,14 +1590,10 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             if let Err(e) = crate::menus::check_params(&app.session, id, &params) {
                 return err(e);
             }
-            // A plug-in command's menu item with parameters opens its dialog, as a click on it does.
-            if method == "ui.menu.invoke" && vectorcraft_engine::cmd::plugin::is_command_id(id) {
-                if app.session.plugins_loading() {
-                    app.session.finish_plugin_loads();
-                }
-                if let Some(opened) = crate::dialogs::plugin::try_open_command(app, id, &params) {
-                    return wrap(opened.map(|()| Value::Null));
-                }
+            if method == "ui.menu.invoke"
+                && let Some(reply) = invoke_as_menu(app, ctx, id, &params)
+            {
+                return reply;
             }
             wrap(app.run(id, params))
         }
@@ -1819,21 +1847,28 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
             let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
             opts.trace_views = trace_views == Some(true);
-            let img = app.canvas.renderer.render_region_with(&doc, r, scale, &opts);
+            // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+            let renderer = &mut app.canvas.renderer;
+            let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
             };
             let data = data == Some(true);
+            let mut out = json!({"width": img.width, "height": img.height});
+            // The notes a PNG export of the artboard gives, in its order.
+            if !warnings.is_empty() {
+                out["warnings"] = json!(warnings);
+            }
             match s("path") {
                 Some(path) => match app.services.write.as_mut() {
-                    Some(w) => wrap(
-                        w(path, &png)
-                            .map(|_| with_data(json!({"path": path, "width": img.width, "height": img.height}), data.then_some(png.as_slice()))),
-                    ),
+                    Some(w) => wrap(w(path, &png).map(|_| {
+                        out["path"] = json!(path);
+                        with_data(out, data.then_some(png.as_slice()))
+                    })),
                     None => err("no writer"),
                 },
-                None => ok(with_data(json!({"width": img.width, "height": img.height}), Some(&png))),
+                None => ok(with_data(out, Some(&png))),
             }
         }
         "app.open" => match p.get("importer").filter(|v| !v.is_null()) {

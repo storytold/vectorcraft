@@ -70,13 +70,13 @@ mod predicates;
 mod raster;
 mod renderer;
 
-pub use overlays::{plugin_effect_objects, plugin_overlays};
+pub use overlays::{PluginEffectObjects, plugin_overlays};
 pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, painted_brush_width, painted_cull_bounds, painted_reach,
-    path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
+    brushed_cull_bounds, cull_bounds, drawn_outline, drawn_outlines, effect_cull_bounds, measuring_left_out, painted_brush_width,
+    painted_cull_bounds, painted_reach, path_cull_bounds, plain_cull_bounds, rasterize_stage, three_d_art_bounds, with_own_raster_reach,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
@@ -93,7 +93,7 @@ pub(crate) use raster::{
 };
 #[cfg(test)]
 pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};
-pub use raster::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use raster::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
 pub(crate) use renderer::silhouettes;

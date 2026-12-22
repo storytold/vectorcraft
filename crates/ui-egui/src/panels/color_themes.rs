@@ -31,8 +31,8 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{HexField, TextField};
 use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
 use vectorcraft_color::harmony::{self, Harmony, THEME_SIZE, in_model_of, move_on_wheel};
+use vectorcraft_color::{Color, rgb_to_hsb};
 use vectorcraft_engine::cmd::colortheme::ColorTheme;
 
 use super::color::{color_of_values, working_rgb};
@@ -236,8 +236,7 @@ fn values_in(c: &Color, mode: ColorPanelMode) -> ModelValues {
             vec![lab.l, lab.a, lab.b]
         }
         _ => {
-            let [r, g, b] = rgb();
-            let [h, s, v] = Color::rgb(r, g, b).to_hsb();
+            let [h, s, v] = rgb_to_hsb(rgb());
             vec![h, s * 100.0, v * 100.0]
         }
     };
@@ -590,7 +589,8 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
         TextField::search(tl!("Find"), Bind::bound(&mut find)).show(ui);
         app.ui.color_themes_panel.find = find;
     }
-    let rows: Vec<(String, Vec<Color>)> = shown_themes(app).map(|t| (t.name.clone(), t.colors.clone())).collect();
+    // Only the rows the list draws need owned thumbnail colours.
+    let rows: Vec<&ColorTheme> = shown_themes(app).collect();
     if app.session.prefs.color_themes.is_empty() {
         Notice::new(Tone::Neutral, tl!("No saved themes")).lines([tl!("Make a theme on Create and save it.")]).show(ui);
     } else if rows.is_empty() {
@@ -603,8 +603,8 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
             .select(craft::ui::contract::SelectMode::Single)
             .selection(Bind::given(selection))
             .row_menu()
-            .show_items(ui, &keyed(&rows, |(name, _)| name.clone()), &mut |name, icx| {
-                let colors = rows[icx.at].1.clone();
+            .show_items(ui, &keyed(&rows, |theme| theme.name.clone()), &mut |name, icx| {
+                let colors = rows[icx.at].colors.clone();
                 ListRow::new(name.clone()).thumb(ThumbSize::Small, move |cx, rect| {
                     let w = rect.width() / colors.len().max(1) as f32;
                     cx.data_shapes(colors.iter().enumerate().map(|(i, c)| {
@@ -960,6 +960,20 @@ mod tests {
         for id in [EDIT, ADD_TO_SWATCHES, DELETE] {
             assert!(on(&app, id), "{id} with the pick shown");
         }
+    }
+
+    /// The HSB sliders' numbers for an RGB color make that color again in a working RGB space other
+    /// than sRGB.
+    #[test]
+    fn the_hsb_sliders_give_back_the_color_they_show_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let c = Color::rgb(0.5, 0.3, 0.4);
+            let back = color_of_values(&values_in(&c, ColorPanelMode::HsbSliders));
+            let (got, want) = (working_rgb(&back), working_rgb(&c));
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-3), "{back:?}, not {c:?}");
+        });
     }
 
     /// A Custom theme of five different colours with the third selected.

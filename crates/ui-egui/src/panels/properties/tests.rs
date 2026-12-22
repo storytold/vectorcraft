@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -151,6 +187,28 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 /// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
 #[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
+#[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
     let (first, second) = (group_at(&mut app, 20.0), group_at(&mut app, 160.0));
@@ -193,6 +251,26 @@ fn one_group_offers_ungroup_and_isolate_group() {
     let panel = Panel::new(app, quick_action_buttons);
     assert!(panel.shows("Ungroup") && panel.shows("Isolate Group"));
     assert!(!panel.shows("Unite") && !panel.shows("Make Clipping Mask"), "one group");
+}
+
+/// A clip group offers Ungroup while Ungroup Keeps Clipping Masks is off, and not while it is on; a plain group
+/// selected with it still offers Ungroup.
+#[test]
+fn ungroup_keeps_clipping_masks_hides_ungroup_for_a_clip_group() {
+    let mut app = new_app();
+    let (art, mask) = (rect(&mut app, 20.0, 20.0, 80.0, 80.0), rect(&mut app, 30.0, 30.0, 40.0, 40.0));
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+
+    let mut panel = Panel::new(app, quick_action_buttons);
+    assert!(panel.shows("Ungroup"), "off: a clip group offers Ungroup");
+    panel.app().run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Ungroup"), "on: a clip group does not offer Ungroup");
+    let plain = group_at(&mut panel.app(), 200.0);
+    panel.app().run("select.set", json!({"ids": [clip, plain]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Ungroup"), "on: a plain group selected with it still offers Ungroup");
 }
 
 /// Several paths, or a compound path with another path, offer Group, Make Clipping Mask and Unite.
@@ -806,6 +884,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     let black = vectorcraft_color::Color::BLACK;
     assert_eq!(colors(&panel), [Some(black), None, Some(black)]);
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+}
+
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
 }
 
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
@@ -2546,6 +2641,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     assert!(!panel.shows("Guides") && panel.shows("Width"));
 }
 
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
+}
+
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),
 /// with the group selected → the group.
 fn objects_on_path(app: &mut VectorcraftApp, y: f64, rotate: f64) -> Value {
@@ -3394,6 +3517,49 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "Retype shows the Retype panel");
     panel.click("Retype");
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
+}
+
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
 }
 
 #[test]

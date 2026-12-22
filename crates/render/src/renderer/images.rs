@@ -13,6 +13,21 @@ use crate::images;
 /// paints them. An opaque colorized image ([`Node::colorize_opaque`]) also has paper white as `ink`
 /// paints it.
 pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>) -> Option<images::Tint> {
+    tint_of(doc, n, ink, proof, n.colorize_opaque())
+}
+
+/// [`image_tint`] for image node `n` as frame `f` draws it: an image that draws its white pixels
+/// clear on screen ([`Node::colorize_clear_on_screen`]) is not opaque in a screen view (one that
+/// keeps templates, unlike exports and thumbnails) while overprinting does not show
+/// ([`proof::overprints`]).
+pub(crate) fn frame_image_tint(f: &Frame, n: &Node) -> Option<images::Tint> {
+    let screen = !f.opts.skip_templates && !proof::overprints(f.opts);
+    let opaque = n.colorize_opaque() && !(screen && n.colorize_clear_on_screen());
+    tint_of(f.doc, n, f.ink, f.opts.proof.as_ref(), opaque)
+}
+
+/// [`image_tint`], opaque (paper white under the color) when `opaque` is.
+fn tint_of(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>, opaque: bool) -> Option<images::Tint> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
@@ -25,13 +40,9 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proo
         Some(images::Tint {
             rgb: rgb(&c),
             direct: false,
-            conversion: n.colorize_opaque().then(|| images::TintConversion(cms, ink::conversion_identity())),
-            plates: if n.colorize_opaque() {
-                proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink))
-            } else {
-                None
-            },
-            paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
+            conversion: opaque.then(|| images::TintConversion(cms, ink::conversion_identity())),
+            plates: if opaque { proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink)) } else { None },
+            paper: opaque.then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
         })
     })
 }
@@ -174,9 +185,16 @@ impl Renderer {
         // fine dither shows its tone instead of aliasing. The key of the full pixels drawn, and
         // the pixels when this frame decoded them: a frame that draws only kept pixels uses the
         // answer an earlier frame found ([`Self::image_bilevel`]). In a stack, the stack decides.
-        // An opaque colorized image is an image in one ink, not a mask: it is smoothed, as PDF
-        // export lets viewers smooth it.
-        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none());
+        // An ordinary opaque colorized image is an image in one ink: it is smoothed. A stencil
+        // made opaque by Flatten Transparency with Preserve Overprints keeps the original binary
+        // coverage in the canvas's Overprint and Separations previews, if it is still a stencil.
+        let preserved_stencil = !f.opts.skip_templates
+            && proof::overprints(f.opts)
+            && extras.colorize_opaque
+            && extras.colorize_overprint
+            && extras.colorize_clear_on_screen
+            && tint.as_ref().is_some_and(|t| t.paper.is_some());
+        let mask = tint.as_ref().is_some_and(|t| t.paper.is_none()) || preserved_stencil;
         let magnified = mask && !in_stack && f.opts.hard_image_masks && images::magnified(f.view * im.xf);
         let mut full: Option<(images::ImageKey, Option<Arc<Pixmap>>)> = None;
         let shown = if let Some(pm) = stacked {
@@ -246,7 +264,7 @@ impl Renderer {
                 Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
-        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref()));
+        let bilevel = full.is_some_and(|(key, pm)| Self::image_bilevel(key, pm.as_deref(), preserved_stencil));
         if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
             crate::effects::stroke::note_raster_lobe_fallback(|| f.doc.image_blob(im).map(|blob| &blob.bytes));
             // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
@@ -420,12 +438,15 @@ impl Renderer {
     /// store, where every renderer reads it. Without `pm` (a frame
     /// that draws only kept pixels, as the canvas's quick fill does on its own renderer) only a
     /// kept answer is given, else `false`. The pixels are scanned outside the store's lock.
-    fn image_bilevel(key: images::ImageKey, pm: Option<&Pixmap>) -> bool {
+    fn image_bilevel(mut key: images::ImageKey, pm: Option<&Pixmap>, preserved_stencil: bool) -> bool {
+        if preserved_stencil {
+            key.tint = Some(images::Tint::OPAQUE);
+        }
         if let Some(b) = images::store().kept_bilevel(&key) {
             return b;
         }
         let Some(pm) = pm else { return false };
-        let b = images::bilevel(pm, false);
+        let b = if preserved_stencil { images::opaque_stencil_bilevel(pm) } else { images::bilevel(pm, false) };
         images::store().keep_bilevel(key, b);
         b
     }

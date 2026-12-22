@@ -15,7 +15,12 @@ pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<boo
 /// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     if super::labels::flips_label(id) {
-        return None;
+        return if app.session.prefs.menu_toggle_checkmarks {
+            // The Show Slices label describes visibility; the command's own toggle state describes hiding.
+            super::labels::flip_state(app, id).map(|state| if id == "view.slices.hide" { !state } else { state })
+        } else {
+            None
+        };
     }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");
@@ -61,6 +66,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
         "view.snapToGlyph" => v.snap_to_glyph,
+        "file.saveToFileAutomatically" => app.session.prefs.save_to_file_automatically,
         // Type on a Path effect of the selected path type.
         "type.pathOptions" if p.get("effect").is_some() => selected_text(|k| matches!(k, vectorcraft_engine::doc::TextKind::OnPath { .. }))
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
@@ -81,7 +87,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .get("group")
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
-        "window.toolbar" => crate::toolbar::shown(&app.ui),
+        "window.toolbar" => crate::toolbar::shown(&app.ui) && !crate::panel_docking::home_hides_floating_tools(app),
         // With an `advanced` param the item picks that layout (the Edit Toolbar drawer's Basic and Advanced rows), and
         // is checked while the Tools panel has it; omitted or null, it turns Advanced on and off. Any other `advanced`,
         // which the command rejects, is never checked.
@@ -208,6 +214,12 @@ pub(crate) fn shown_state_with(
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
+        && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
+            || p.get("nest").and_then(Value::as_bool) != Some(true)
+            || app
+                .session
+                .active()
+                .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(vectorcraft_doc::pattern::is_repeat))))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -251,9 +263,7 @@ pub(crate) fn command_shortcuts(app: &VectorcraftApp) -> impl Fn(&CommandRef) ->
         let ctx = ctx.filter(|_| window.is_some())?;
         match &pending {
             None => commands::chord(ctx, command),
-            Some(keymap) => {
-                keymap.bindings(command).into_iter().find(|b| b.trigger.press == craft::keymap::PressKind::Single).map(|b| b.trigger.chord)
-            }
+            Some(keymap) => keymap.bindings(command).into_iter().find_map(|b| b.trigger.single_chord()),
         }
     }
 }
@@ -280,7 +290,12 @@ pub(crate) fn home_covers_document(app: &VectorcraftApp) -> bool {
 
 /// Whether there is an active document and the Home screen leaves it visible.
 fn document_shown(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some() && app.ui.home.is_none()
+    shown_document(app).is_some()
+}
+
+/// The active document ([`vectorcraft_engine::DocState::uid`]) while the Home screen leaves it visible.
+pub(crate) fn shown_document(app: &VectorcraftApp) -> Option<u64> {
+    app.session.active().filter(|_| app.ui.home.is_none()).map(|d| d.uid)
 }
 
 /// Whether command `id` requires the active document to be shown, so that the Home screen holds it back while it
@@ -396,6 +411,11 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     WHY_OFF_ASKED.with_borrow_mut(|asked| asked.push(id.to_string()));
     if waits_for_ime(app, id) || hidden_by_home(app, id) {
         return Some(None);
+    }
+    // Select All, Copy, Cut and Paste act on a drawing tool's open value box while it has the keys, whatever is
+    // selected or on the clipboard ([`crate::canvas::value_box::menu_takes`]).
+    if crate::canvas::value_box::menu_takes(app, id) {
+        return None;
     }
     if SUBJECT_COMMANDS.contains(&id) {
         return (!has_subject(app)).then_some(None);
@@ -581,7 +601,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.recolorRedo" => document_shown() && crate::dialogs::recolor::can_step(app, false),
         "ui.dialogReset" => crate::dialogs::host::can_reset_top(app),
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
-        "links.editOriginal" => document_shown() && (selected_image(app, |im| im.link.is_some()) || selected_placed(app)),
+        "links.editOriginal" => document_shown() && crate::place::selection_can_edit_original(app),
         "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
         "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
@@ -594,6 +614,9 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb" => app.session.active().is_some(),
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
+        // The web saves by downloading: it makes no automatic saves.
+        "file.saveToFileAutomatically" => !crate::io::is_web(app),
+        "type.addSessionFonts" => crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

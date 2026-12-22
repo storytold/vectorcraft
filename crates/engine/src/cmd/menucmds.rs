@@ -2,12 +2,13 @@
 //! Bounding Box, Rotate Bounding Box, Rasterize, Crop Image, Mask (an image), Create Trim Marks,
 //! Convert to Shape and Artboards → Convert / Rearrange. (Live blends are in `live.rs`.)
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Anchor, Homography, PathData, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::hit::{drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::marks::{MarkStyle, TrimMarks};
 use vectorcraft_doc::{Appearance, ImageObject, LiveShape, Node, NodeId, NodeKind, RasterColorModel, Scaling};
 use vectorcraft_render::AntiAlias;
@@ -97,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
             has_selection,
             transform_each
         ),
@@ -106,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Bounding Box",
             ["Object", "Transform"],
             None,
-            "{} square the bounding box of the selected objects, and of every object inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks), to the page again after a rotation (their geometry stays; one undo step, none when no box is rotated) → {changed: objects reset, the objects inside included}",
+            "{} square the bounding box of the selected objects, and of every object inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks), to the page again after a rotation, a key that a blend turns where the canvas draws it (their geometry stays; one undo step, none when no box is rotated) → {changed: objects reset, the objects inside included}",
             has_selection,
             reset_bounding_box
         ),
@@ -115,7 +116,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rotate Bounding Box…",
             ["Object", "Transform"],
             None,
-            "{angle: degrees (counter-clockwise), absolute?: bool (true: turn the box to angle; default false: turn it by angle from the angle the selected objects share, 0 when theirs differ)} turn the bounding box of the selected objects to one angle without moving their art; the objects inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks) turn with them and keep their angle relative to them; a path of a compound path selected on its own turns only its own box; one undo step, none when every box is already at the angle; object.resetBoundingBox squares the boxes again; a missing or non-numeric angle is an error → {angle: the new angle of the boxes, in (-180, 180], changed: objects whose box turned, the objects inside the selected ones included}",
+            "{angle: degrees (counter-clockwise), absolute?: bool (true: turn the box to angle; default false: turn it by angle from the angle the selected objects share, 0 when theirs differ; angles on the canvas, where a blend can draw a key turned)} turn the bounding box of the selected objects to one angle without moving their art; the objects inside them (the children of groups, compound paths, clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks) turn with them and keep their angle relative to them; a path of a compound path selected on its own turns only its own box; one undo step, none when every box is already at the angle; object.resetBoundingBox squares the boxes again; a missing or non-numeric angle is an error → {angle: the new angle of the boxes, in (-180, 180], changed: objects whose box turned, the objects inside the selected ones included}",
             has_selection,
             rotate_bounding_box
         ),
@@ -238,14 +239,17 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
 /// Squares each selected object and every object inside it: the children of groups, compound paths,
 /// clip groups, blends, envelopes, repeats and intertwines, and the art of linked opacity masks. A
 /// path of a compound path selected on its own is squared alone, as the transforms move it alone.
+/// An object in a key that a blend turns, the keys of a selected blend included, is squared where
+/// the canvas draws it.
 fn reset_bounding_box(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = selected_roots_to_transform(s)?;
     let d = &s.doc()?.doc;
+    let turns: HashMap<NodeId, Affine> = drawn_transforms(d, ids.iter().copied()).into_iter().collect();
     let mut changed = 0;
     let squared: Vec<(NodeId, Node)> = ids
         .into_iter()
         .filter_map(|id| {
-            let (n, count) = squared(d.node(id)?);
+            let (n, count) = squared(d, d.node(id)?, turns.get(&id).copied());
             changed += count;
             Some((id, n?))
         })
@@ -268,7 +272,8 @@ fn reset_bounding_box(s: &mut Session, _: &Value) -> Result<Value> {
 /// Turns the bounding box of the selected objects to one angle without moving their art: by `angle`
 /// from the angle they share (0 when it differs), or to `angle` with `absolute`. Each object's box
 /// turns by what takes it there, and so do the boxes of the objects inside it (the children of
-/// groups and the art of linked opacity masks), which keep their angle relative to it.
+/// groups and the art of linked opacity masks), which keep their angle relative to it. The angles
+/// are those of the canvas, where a blend can draw a key turned.
 fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.rotateBoundingBox";
     // A JSON number is always finite.
@@ -278,24 +283,22 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
     // its own box. Layers are left out, as they have no box.
     let owners = selected_roots_to_transform(s)?;
     let d = &s.doc()?.doc;
-    let start = if absolute { 0.0 } else { d.bbox_angle(&owners) };
-    // An angle within the tolerance of 0 is stored as 0, as `Node::turn_boxes` stores it.
-    let target = match craft_geom::normalize_deg(start + angle) {
-        a if a.abs() <= BOX_EPS_DEG => 0.0,
-        a => a,
-    };
+    let turns: HashMap<NodeId, Affine> = drawn_transforms(d, owners.iter().copied()).into_iter().collect();
+    let start = if absolute { 0.0 } else { drawn_document(d, owners.iter().copied()).bbox_angle(&owners) };
+    let target = settled_angle(start + angle);
     let mut changed = 0;
     let turned: Vec<(NodeId, Node)> = owners
         .iter()
         .filter_map(|id| {
             let n = d.node(*id)?;
-            let by = craft_geom::normalize_deg(target - n.bbox_angle);
+            let to = stored_angle(target, turns.get(id));
+            let by = craft_geom::normalize_deg(to - n.bbox_angle);
             (by.abs() > BOX_EPS_DEG).then(|| {
                 let mut c = n.clone();
                 c.turn_boxes(by);
                 // The selected object's box is set to the target itself, so repeated turns add no
                 // rounding error to it.
-                c.bbox_angle = target;
+                c.bbox_angle = to;
                 changed += boxes(&c);
                 (*id, c)
             })
@@ -317,6 +320,20 @@ fn rotate_bounding_box(s: &mut Session, p: &Value) -> Result<Value> {
 /// Angles closer than this (degrees) are the same, as `vectorcraft_doc::orient` compares them.
 const BOX_EPS_DEG: f64 = 1e-6;
 
+/// `a` in (-180, 180], and 0 within the tolerance of 0, as `Node::turn_boxes` stores it.
+fn settled_angle(a: f64) -> f64 {
+    match craft_geom::normalize_deg(a) {
+        a if a.abs() <= BOX_EPS_DEG => 0.0,
+        a => a,
+    }
+}
+
+/// The stored box angle of an object that a blend draws by `turn` ([`drawn_transforms`]) for the
+/// angle `shown` on the canvas.
+fn stored_angle(shown: f64, turn: Option<&Affine>) -> f64 {
+    turn.map_or(shown, |m| settled_angle(vectorcraft_doc::orient::transformed_angle(shown, m.inverse())))
+}
+
 /// The number of objects in `n`'s subtree whose box [`Node::turn_boxes`] turns: `n`, its children
 /// and the art of a linked opacity mask, layers left out.
 fn boxes(n: &Node) -> usize {
@@ -326,19 +343,24 @@ fn boxes(n: &Node) -> usize {
     own + children + mask
 }
 
-/// A copy of `n` with the angle of every object in its subtree set to 0, or `None` when no box in
-/// it stands at an angle, and the number of objects squared. The subtree takes in children and the
-/// art of linked opacity masks (an unlinked mask's art turns on its own); layers have no box. Only
-/// the nodes on the way to a turned object are copied.
-fn squared(n: &Node) -> (Option<Node>, usize) {
-    let mut out = (!n.is_layer() && n.bbox_angle != 0.0).then(|| {
+/// A copy of `n` with the box of every object in its subtree square to the page where the canvas
+/// draws it, or `None` when every box in it is square already, and the number of objects changed.
+/// `turn` is what a blend turns `n` by ([`drawn_transforms`]); the keys of a blend in the subtree
+/// take their own turn from it. The subtree takes in children and the art of linked opacity masks
+/// (an unlinked mask's art turns on its own); layers have no box. Only the nodes on the way to a
+/// changed object are copied.
+fn squared(d: &vectorcraft_doc::Document, n: &Node, turn: Option<Affine>) -> (Option<Node>, usize) {
+    let to = stored_angle(0.0, turn.as_ref());
+    let mut out = (!n.is_layer() && n.bbox_angle != to).then(|| {
         let mut c = n.clone();
-        c.bbox_angle = 0.0;
+        c.bbox_angle = to;
         c
     });
     let mut count = usize::from(out.is_some());
+    let blend = matches!(n.kind, NodeKind::Blend { .. });
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        let (child, k) = squared(c);
+        let child_turn = if blend { Some(drawn_transform(d, c.id)).filter(|m| *m != Affine::IDENTITY) } else { turn };
+        let (child, k) = squared(d, c, child_turn);
         count += k;
         if let Some(child) = child
             && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
@@ -347,7 +369,7 @@ fn squared(n: &Node) -> (Option<Node>, usize) {
         }
     }
     if let Some(m) = n.extras().mask.as_ref().filter(|m| m.linked) {
-        let (art, k) = squared(&m.art);
+        let (art, k) = squared(d, &m.art, turn);
         count += k;
         if let Some(art) = art
             && let Some(m) = out.get_or_insert_with(|| n.clone()).extras_if_any().and_then(|e| e.mask.as_mut())
@@ -557,6 +579,11 @@ fn unselected_art(s: &mut Session, lock: bool) -> Result<Value> {
 
 // ---------- Transform Each ----------
 
+/// The maximum Move displacement in points, allowing a move across the full canvas.
+pub fn transform_each_move_limit(coord_limit: f64) -> f64 {
+    (2.0 * coord_limit).max(1.0e7)
+}
+
 /// Small deterministic PRNG (xorshift64*) for Transform Each → Random.
 struct Rng(u64);
 impl Rng {
@@ -623,15 +650,16 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     } else {
         (given("scaleH"), given("scaleV"))
     };
-    let mh = f64_or(p, "moveH", 0.0).clamp(-1.0e7, 1.0e7);
-    let mv = f64_or(p, "moveV", 0.0).clamp(-1.0e7, 1.0e7);
+    let reach = transform_each_move_limit(crate::coord_limit());
+    let mh = f64_or(p, "moveH", 0.0).clamp(-reach, reach);
+    let mv = f64_or(p, "moveV", 0.0).clamp(-reach, reach);
     let rot = f64_or(p, "rotate", 0.0);
     let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
     let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
     let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    check_switches(p, &["strokes", "corners", "objects", "patterns"], "object.transformEach")?;
+    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes"], "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
@@ -710,8 +738,11 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     })?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
-        st.last_transform = Some(crate::LastTransform::Each(p.clone()));
-        st.last_perspective = None;
+        let mut params = p.clone();
+        if sc.strokes {
+            params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
+        }
+        crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
 }
@@ -1243,7 +1274,10 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.createObjectMosaic";
     let MosaicPlan { id, im, cols, rows, xf, warp, tile: (tw, th), gap: (gx, gy), gray, delete } = mosaic_plan(s, p)?;
     let blob = s.doc()?.doc.images.get(&im.key).ok_or_else(|| bad(C, "the image has no embedded pixels"))?;
-    let raster = vectorcraft_trace::Raster::decode(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let (mut raster, profile, layout) = vectorcraft_trace::Raster::decode_with_profile(&blob.bytes).map_err(|e| bad(C, e.to_string()))?;
+    let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+    profile.convert_rgba(raster.rgba.as_chunks_mut::<4>().0, &mut Default::default());
+    let space = super::colormgmt::ImageSampleSpace::from_working(profile.uses_working_rgb());
     let colors = vectorcraft_trace::mosaic(&raster, cols, rows);
     // Each tile's corners on the page, its cell less the spacing, through `warp` or `xf`.
     let mut quads = Vec::with_capacity(colors.len());
@@ -1272,9 +1306,9 @@ fn object_mosaic(s: &mut Session, p: &Value) -> Result<Value> {
                 let quad = quads[(r * cols + c) as usize];
                 let color = if gray {
                     let l = (0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32) / 255.0;
-                    Color::rgb(l, l, l)
+                    space.color([l, l, l])
                 } else {
-                    Color::rgb(cr as f32 / 255.0, cg as f32 / 255.0, cb as f32 / 255.0)
+                    space.color([cr, cg, cb].map(|v| f32::from(v) / 255.0))
                 };
                 let mut tile = Node::path(d.alloc_id(), polygon_path(&quad), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
                 if ca < 255 {
@@ -1845,7 +1879,7 @@ pub(crate) fn detect_shape(path: &PathData) -> Option<LiveShape> {
             }
         }
     }
-    Some(LiveShape::Ellipse { w: b.width(), h: b.height(), pie: (0.0, 360.0), xf: Affine::translate(b.origin().to_vec2()) })
+    Some(LiveShape::Ellipse { w: b.width(), h: b.height(), pie: (0.0, 360.0), xf: Affine::translate(b.origin().to_vec2()), anchors: 4 })
 }
 
 fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {

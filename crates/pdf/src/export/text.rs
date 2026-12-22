@@ -9,6 +9,7 @@ use super::{
     ListMarker, Mark, Node, NormalizedF32, Paint, Path, Rect, Shape, Size, Stroke, StrokeLayer, Surface, TextLayout, TextObject, krilla, write,
 };
 use vectorcraft_doc::FillLayer;
+use vectorcraft_text::{ByRun, PositionedGlyph};
 
 impl Exporter<'_> {
     /// Paint the type path behind the characters, reporting unsupported stack effects.
@@ -25,13 +26,17 @@ impl Exporter<'_> {
         }
         let doc = self.doc;
         let (resolved, layout) = super::text_layout(doc, t);
+        if layout.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let t = &*resolved;
         let source_xf = vectorcraft_doc::placed_document::mounted_source_xf(n, t.xf, self.mounted_origin);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         // Ruby can't be real text in one run (it isn't characters of the base text): the type's
         // characters go out as outlines where ruby is present, ruby included. Warichu's stacked
-        // lines go out as outlines too.
-        let plain = (!self.outline_text && t.ruby.is_empty() && !t.stacks_warichu()).then(|| t.plain_text());
+        // lines go out as outlines too. The characters a line-break hyphen can stand for follow the
+        // plain text.
+        let plain = (!self.outline_text && t.ruby.is_empty() && !t.stacks_warichu()).then(|| t.plain_text() + BREAK_HYPHENS);
         // One solid fill under one plain solid stroke, on characters with no paint of their own,
         // is written as the characters' own text, filled then stroked (rendering mode 2), so a
         // PDF editor changes the text that shows (#9311).
@@ -76,20 +81,23 @@ impl Exporter<'_> {
         // stroke overprints.
         let text_space = xf(t.xf);
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+        let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+        let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
+        let bars = ByRun::new(&bars, t.runs.len(), |(run, _)| *run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
-            for g in layout.glyphs.iter().filter(|g| g.run == i).chain(layout.ruby.iter().filter(|g| g.run == i)) {
+            for (_, g) in glyphs.of(i).chain(ruby.of(i)) {
                 bp.extend(g.outline.iter());
             }
             // Underline and strikethrough bars are paths, with real text too (#847).
             let mut run_bars = BezPath::new();
-            for (_, bar) in bars.iter().filter(|(r, _)| *r == i) {
+            for (_, (_, bar)) in bars.of(i) {
                 run_bars.extend(bar.iter());
             }
             bp.extend(run_bars.iter());
             if let (Some((fl, st, width)), Some(text)) = (fill_stroke, plain.as_deref()) {
                 s.push_transform(&text_space);
-                let (left, _) = self.glyph_text(s, &layout, i, text, &fl.paint, Some((st, width)), true, None);
+                let (left, _) = self.glyph_text(s, &layout, &glyphs, i, text, &fl.paint, Some((st, width)), true, None);
                 s.pop();
                 fill_stroke_rest.extend(left.iter());
                 continue;
@@ -103,7 +111,7 @@ impl Exporter<'_> {
                 // The outlines left to fill as paths: all of them, or those real text leaves.
                 let outlines = match plain.as_deref().filter(|_| !fill.is_none() && !ex.area_paint(fill, true)) {
                     Some(text) => {
-                        let (mut left, unwritten) = ex.glyph_text(s, &layout, i, text, fill, None, true, Some(false));
+                        let (mut left, unwritten) = ex.glyph_text(s, &layout, &glyphs, i, text, fill, None, true, Some(false));
                         images = Some(unwritten);
                         left.extend(run_bars.iter());
                         Cow::Owned(left)
@@ -122,7 +130,7 @@ impl Exporter<'_> {
                 s.pop();
             });
             // They paint themselves, whatever the fill.
-            let images = images.unwrap_or_else(|| layout.glyphs.iter().enumerate().filter(|(_, g)| g.run == i).map(|(gi, _)| gi).collect());
+            let images = images.unwrap_or_else(|| glyphs.of(i).map(|(gi, _)| gi).collect());
             s.push_transform(&text_space);
             for g in images.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
                 self.glyph_image(s, g);
@@ -143,17 +151,17 @@ impl Exporter<'_> {
                     s.push_transform(&text_space);
                     // The paint only lets the writer write the text; the glyphs it can't write
                     // as text draw nothing, and colour bitmap glyphs are drawn already.
-                    self.glyph_text(s, &layout, i, text, &Paint::solid(Color::gray(0.0)), None, false, None);
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, None);
                     s.pop();
                 });
-            } else if let Some(text) = plain.as_deref().filter(|_| layout.glyphs.iter().any(|g| g.run == i && g.bend.is_some())) {
+            } else if let Some(text) = plain.as_deref().filter(|_| glyphs.of(i).any(|(_, g)| g.bend.is_some())) {
                 // Glyphs bent along a path were drawn as their outlines (text is set straight):
                 // they are written again as invisible text, straight where they stand, so they can
                 // still be selected, searched and copied.
                 self.invisible = true;
                 crate::forms::form(s, Mark::Invisible, |s| {
                     s.push_transform(&text_space);
-                    self.glyph_text(s, &layout, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true));
+                    self.glyph_text(s, &layout, &glyphs, i, text, &Paint::solid(Color::gray(0.0)), None, false, Some(true));
                     s.pop();
                 });
             }
@@ -250,9 +258,10 @@ impl Exporter<'_> {
         s.set_stroke(None);
     }
 
-    /// Fill the glyphs of run `run` of `layout` with `fill` as text in their fonts, embedded (in
-    /// text space; `text` is the plain text, whose characters the glyphs stand for, which makes
-    /// the text selectable and searchable) → the outlines of the glyphs left to draw as paths:
+    /// Fill the glyphs of run `run` of `layout` (`glyphs`: all of its glyphs by run) with `fill` as
+    /// text in their fonts, embedded (in text space; `text` is the plain text followed by
+    /// [`BREAK_HYPHENS`], the characters the glyphs stand for, which make the text selectable and
+    /// searchable) → the outlines of the glyphs left to draw as paths:
     /// those of fonts that can't be embedded, and missing glyphs. Glyphs sharing a font, a frame
     /// (size, scale, rotation) and a layout line are written together. Colour glyphs (bitmap emoji,
     /// COLR, SVG), with `images`, are written as text too, which draws their images or layers; the
@@ -273,6 +282,7 @@ impl Exporter<'_> {
         &mut self,
         s: &mut Surface,
         layout: &TextLayout,
+        glyphs: &ByRun<PositionedGlyph>,
         run: usize,
         text: &str,
         fill: &Paint,
@@ -282,13 +292,10 @@ impl Exporter<'_> {
     ) -> (BezPath, Vec<usize>) {
         let (mut rest, mut unwritten) = (BezPath::new(), vec![]);
         let mut line: Option<GlyphLine> = None;
-        // The characters the glyphs stand for: the plain text, then, when the run has glyphs that
-        // stand for no character of it, the characters a line-break hyphen can stand for.
-        let written: Cow<str> =
-            if layout.glyphs.iter().any(|g| g.run == run && g.len == 0) { Cow::Owned(format!("{text}{BREAK_HYPHENS}")) } else { Cow::Borrowed(text) };
-        let written_text: &str = &written;
-        // The text a line's glyphs stand for: `written`, or its list marker's characters.
-        let text_of = |l: &GlyphLine| l.marker.and_then(|m| layout.marker_of(m)).map_or(written_text, |m| m.text.as_str());
+        // Where the characters a line-break hyphen can stand for start in `text`.
+        let hyphens_at = text.len().saturating_sub(BREAK_HYPHENS.len());
+        // The text a line's glyphs stand for: `text`, or its list marker's characters.
+        let text_of = |l: &GlyphLine| l.marker.and_then(|m| layout.marker_of(m)).map_or(text, |m| m.text.as_str());
         // The characters of the list marker being written that each of its glyphs stands for.
         let mut marker: Option<(usize, Vec<Option<std::ops::Range<usize>>>)> = None;
         // The glyphs of `line`. Filled and stroked text stands in for outlines: a line it leaves
@@ -302,7 +309,7 @@ impl Exporter<'_> {
             }
             glyphs.clear();
         };
-        for (gi, g) in layout.glyphs.iter().enumerate().filter(|(_, g)| g.run == run) {
+        for (gi, g) in glyphs.of(run) {
             let coloured = g.image.is_some() || g.colour.is_some();
             if coloured && !images {
                 continue;
@@ -330,8 +337,8 @@ impl Exporter<'_> {
                     (range.unwrap_or(0..0), ch)
                 }
                 None => {
-                    let range = hyphen.clone().map_or(g.byte..g.byte + g.len, |h| text.len() + h.start..text.len() + h.end);
-                    let ch = written.get(range.clone()).and_then(|t| t.chars().next());
+                    let range = hyphen.clone().map_or(g.byte..g.byte + g.len, |h| hyphens_at + h.start..hyphens_at + h.end);
+                    let ch = text.get(range.clone()).and_then(|t| t.chars().next());
                     (range, ch)
                 }
             };
@@ -401,7 +408,7 @@ impl Exporter<'_> {
             if hyphen.is_some()
                 && let Some(l) = line.take()
             {
-                let drawn = self.draw_glyph_line(s, l, &written, fill, stroke, layout.bounds);
+                let drawn = self.draw_glyph_line(s, l, text, fill, stroke, layout.bounds);
                 left_out(&mut rest, drawn, &mut in_line);
             }
         }

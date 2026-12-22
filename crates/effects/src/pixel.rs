@@ -619,6 +619,12 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
 }
 
 impl PixelFx {
+    /// Whether the effect paints only where its input has pixels, so a transparent input stays
+    /// transparent. An SVG filter can paint without any, as one with an `feFlood` does.
+    pub(crate) fn needs_paint(&self) -> bool {
+        !matches!(self, PixelFx::Svg(_))
+    }
+
     /// How far beyond `bounds` (the content's, document units) the effect can paint.
     pub fn outset(&self, bounds: Rect) -> f64 {
         match *self {
@@ -1240,14 +1246,17 @@ pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
         return;
     }
     let mut tmp = vec![[0u16; 4]; px.len()];
-    for r in gauss_boxes(sigma) {
-        box_rows(px, &mut tmp, w, r);
-        px.copy_from_slice(&tmp);
-    }
-    for r in gauss_boxes(sigma) {
-        box_cols(px, &mut tmp, w, r);
-        px.copy_from_slice(&tmp);
-    }
+    let [a, b, c] = gauss_boxes(sigma);
+    // Three horizontal then three vertical passes, alternating the two buffers.
+    box_rows(px, &mut tmp, w, a);
+    box_rows(&tmp, px, w, b);
+    box_rows(px, &mut tmp, w, c);
+    box_cols(&tmp, px, w, a);
+    box_cols(px, &mut tmp, w, b);
+    box_cols(&tmp, px, w, c);
+    // The passes visit only whole rows. The old scratch copies zeroed any partial tail.
+    let end = px.len() - px.len() % w;
+    px[end..].fill([0; 4]);
 }
 
 /// Gaussian-blur `data`, `w` × `h` premultiplied RGBA8 pixels, in place (σ = `sigma` pixels). Does
