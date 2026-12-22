@@ -2,10 +2,11 @@
 //! defaults in `data-vectorcraft-mask`, and import restores them and the original mask art (without
 //! the backdrop rectangle and inverting filter that draw the options in SVG).
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use craft_svg::tree::draw::resvg;
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, OpacityMask};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, OpacityMask, TextKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -54,6 +55,74 @@ fn an_inverted_unclipped_mask_round_trips() {
         let mask_def = |s: &str| s.lines().skip_while(|l| !l.contains("<mask id=")).take_while(|l| !l.contains("</mask>")).count();
         assert_eq!(mask_def(&again), mask_def(&s), "{again}\n{s}");
     }
+}
+
+/// A clip group whose clipping path `clip` has a mask, whose art is a clip group like it, and so
+/// on for `levels` clipping paths. The art of the innermost mask is a white rectangle.
+fn nested_clip_masks(d: &mut Document, clip: &Node, levels: usize) -> Node {
+    let white = |d: &mut Document| {
+        let fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill)
+    };
+    let mut art = white(d);
+    for _ in 0..levels {
+        let mut masked = clip.clone().with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        masked.id = d.alloc_id();
+        let content = white(d);
+        art = Node::group(d.alloc_id(), vec![masked.into(), content.into()]);
+        art.set_clips(true);
+    }
+    art
+}
+
+/// The painted parts of a clipping path (its fill and its stroke, and the frame of area type) use
+/// one `<mask>`, so masks nested through painted clipping paths are written once each.
+#[test]
+fn masks_nested_through_painted_clipping_paths_are_written_once_each() {
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let path = Node::path(NodeId(0), square.clone(), fill_and_stroke.clone());
+    let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+    type_.kind = TextKind::Area { frame: square };
+    type_.type_path_paint = Some(Box::new(fill_and_stroke));
+    for run in &mut type_.runs {
+        run.style.fill = Paint::solid(Color::WHITE);
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(type_)));
+    for (what, clip, parts) in [("path", path, 2), ("type", type_, 3)] {
+        for levels in 1..=4 {
+            let mut d = Document::new(100.0, 100.0);
+            let art = nested_clip_masks(&mut d, &clip, levels);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, art).unwrap();
+            let s = export(&d, &ExportOptions::default());
+            assert_eq!(s.matches("<mask ").count(), levels, "{what}, {levels} levels: {s}");
+            assert_eq!(s.matches("mask=\"url(").count(), parts * levels, "{what}, {levels} levels: {s}");
+        }
+    }
+}
+
+/// The region of the mask that the parts of a clipping path use covers every part: the stroke
+/// paints 5 past the path, and the region is at least 2 larger than that on each side.
+#[test]
+fn the_mask_of_a_clipping_path_covers_its_fill_and_its_stroke() {
+    let mut d = Document::new(100.0, 100.0);
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let clip = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill_and_stroke);
+    let art = nested_clip_masks(&mut d, &clip, 1);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, art).unwrap();
+    let s = export(&d, &ExportOptions::default());
+    let xml = roxmltree::Document::parse_with_options(&s, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let regions: Vec<[f64; 4]> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("mask"))
+        .map(|n| ["x", "y", "width", "height"].map(|a| n.attribute(a).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN)))
+        .collect();
+    let [[x, y, w, h]] = regions[..] else { panic!("one mask: {s}") };
+    assert!(x <= 13.0 && y <= 13.0 && x + w >= 87.0 && y + h >= 87.0, "{:?}: {s}", [x, y, w, h]);
 }
 
 /// Mask art that reaches past the masked object comes back whole: the mask's region covers the art

@@ -38,6 +38,7 @@ pub(crate) mod placed_document;
 mod previewbounds;
 mod rasterize;
 mod setup;
+mod sharedmasks;
 mod sourceicc;
 mod stackedmasks;
 mod strokegradient;

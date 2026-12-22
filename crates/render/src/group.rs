@@ -418,7 +418,7 @@ impl Renderer {
             _ if as_shape => (Some(shape.clone()), 1.0),
             _ if opacity <= 0.0 => (None, 0.0),
             None => (Some(shape.clone()), opacity),
-            Some(m) => (self.mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
+            Some(m) => (self.object_mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
         };
         let layer = |ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
             ctx.set_transform(Affine::IDENTITY);

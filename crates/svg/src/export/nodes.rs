@@ -1,6 +1,8 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use craft_geom::kurbo::PathEl;
+use vectorcraft_doc::{MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
@@ -536,6 +538,22 @@ impl MaskLog {
     }
 }
 
+/// The opacity masks that the painted parts of a clipping path share.
+pub(super) type SharedMasks = HashMap<MaskId, SharedMask>;
+
+/// One `<mask>` for every object that uses it.
+pub(super) struct SharedMask {
+    /// The region that covers all of those objects and the mask art, measured in user space `xf`.
+    region: String,
+    xf: Affine,
+    /// [`Writer::anonymous`] and [`Writer::suppress_identity`] where the clip group is written: the
+    /// mask art is written once, so its objects keep the ids they have there.
+    anonymous: bool,
+    suppress_identity: bool,
+    /// The mask's id, once it is defined.
+    id: Option<String>,
+}
+
 struct ShapePaint {
     rule: FillRule,
     bounds: Option<Rect>,
@@ -937,7 +955,7 @@ impl Writer<'_> {
 
     /// An object with an opacity mask: `<g mask="url(#…)">` around the unmasked object. The mask
     /// art goes in `<defs>`; no-clip adds a white backdrop and invert a colour-inverting filter.
-    fn masked(&mut self, n: &Node, m: &vectorcraft_doc::OpacityMask) {
+    fn masked(&mut self, n: &Node, m: &OpacityMask) {
         if self.tiny() {
             self.warn(TINY_MASKS);
             let mut bare = n.clone();
@@ -948,9 +966,11 @@ impl Writer<'_> {
         bare.extras_mut().mask = None;
         // The region covers what the object and the mask art paint: readers draw the mask into an
         // image of the region's size.
-        let region = self.region_attrs(&[&bare, &m.art]);
+        let shared = self.shared_masks.get(&m.id()).filter(|s| s.xf == self.xf).map(|s| s.region.clone());
+        let is_shared = shared.is_some();
+        let region = shared.unwrap_or_else(|| self.region_attrs(&[&bare, &m.art]));
         let of = Masked::Opacity { art: m.art.id, clip: m.clip, invert: m.invert, region: region.clone() };
-        let masks = MaskLog::masks(self, of, |w| vec![Some(w.mask_def(m, &region))]);
+        let masks = MaskLog::masks(self, of, |w| vec![Some(if is_shared { w.shared_mask_def(m, &region) } else { w.mask_def(m, &region) })]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
         self.line(&format!("<g mask=\"url(#{mid})\">"));
         self.depth += 1;
@@ -960,12 +980,55 @@ impl Writer<'_> {
         self.line("</g>");
     }
 
+    /// Writes `part` of what a clipping path paints, whose parts share the masks in `shared`.
+    fn clip_part(&mut self, part: &Node, shared: &mut SharedMasks) {
+        std::mem::swap(&mut self.shared_masks, shared);
+        self.node(part);
+        std::mem::swap(&mut self.shared_masks, shared);
+    }
+
+    /// The masks that the painted `parts` of a clipping path share, none of them defined yet.
+    fn shared_masks_of<'n>(&mut self, parts: impl IntoIterator<Item = &'n Arc<Node>>) -> SharedMasks {
+        if self.tiny() {
+            return SharedMasks::new();
+        }
+        let mut shared = SharedMasks::new();
+        for (id, users) in OpacityMask::shared_by(parts) {
+            let art = users.first().and_then(|n| n.extras().mask.as_deref()).map(|m| m.art.clone());
+            let painted: Vec<&Node> = users.iter().copied().chain(&art).map(|n| &**n).collect();
+            let region = self.region_attrs(&painted);
+            let (xf, anonymous, suppress_identity) = (self.xf, self.anonymous, self.suppress_identity);
+            shared.insert(id, SharedMask { region, xf, anonymous, suppress_identity, id: None });
+        }
+        shared
+    }
+
+    /// [`Self::mask_def`] of a mask in [`Writer::shared_masks`], which is defined by the first
+    /// object that uses it. Returns its id.
+    fn shared_mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
+        let Some(shared) = self.shared_masks.get(&m.id()) else { return self.mask_def(m, region) };
+        if let Some(id) = &shared.id {
+            return id.clone();
+        }
+        let anonymous = std::mem::replace(&mut self.anonymous, shared.anonymous);
+        let suppressed = std::mem::replace(&mut self.suppress_identity, shared.suppress_identity);
+        let id = self.mask_def(m, region);
+        (self.anonymous, self.suppress_identity) = (anonymous, suppressed);
+        if let Some(shared) = self.shared_masks.get_mut(&m.id()) {
+            shared.id = Some(id.clone());
+        }
+        id
+    }
+
     /// The `<mask>` of opacity mask `m` over `region` ([`Self::region_attrs`]). Returns its id.
-    fn mask_def(&mut self, m: &vectorcraft_doc::OpacityMask, region: &str) -> String {
+    fn mask_def(&mut self, m: &OpacityMask, region: &str) -> String {
         let mid = self.fresh_id("mask");
-        // Mask art is a picture of its own: it takes no part in a knockout group around the object.
+        // Mask art is a picture of its own: it takes no part in a knockout group around the object,
+        // nor shares masks with the object.
         let knockout = std::mem::take(&mut self.knockout);
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         let art = self.detached_picture(2, |w| w.node(&m.art));
+        self.shared_masks = shared_masks;
         self.knockout = knockout;
         let inv = m.invert.then(|| {
             let fid = self.fresh_id("invert");
@@ -1546,21 +1609,23 @@ impl Writer<'_> {
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
-                let wrapped = paint.background.is_some() || paint.stroke.is_some();
+                let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+                let mut shared = self.shared_masks_of([&background, &fill, &stroke].into_iter().flatten());
+                let wrapped = background.is_some() || stroke.is_some();
                 if wrapped {
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
-                    if let Some(background) = &paint.background {
+                    if let Some(background) = &background {
                         // A synthetic background can wrap several pieces with the same source
                         // id. Give its identity to one wrapper when no character part owns it.
-                        let owns_identity = paint.fill.is_none() && paint.stroke.is_none();
+                        let owns_identity = fill.is_none() && stroke.is_none();
                         if owns_identity {
                             let id = self.id_attr(clip);
                             self.line(&format!("<g{id}>"));
                             self.depth += 1;
                         }
                         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
-                        self.node(background);
+                        self.clip_part(background, &mut shared);
                         self.suppress_identity = suppressed;
                         if owns_identity {
                             self.depth -= 1;
@@ -1572,17 +1637,17 @@ impl Writer<'_> {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }
                 self.depth += 1;
-                if let Some(fill) = &paint.fill {
-                    self.node(fill);
+                if let Some(fill) = &fill {
+                    self.clip_part(fill, &mut shared);
                 }
                 self.group_children(n, rest);
                 self.depth -= 1;
                 self.line("</g>");
-                if let Some(stroke) = &paint.stroke {
+                if let Some(stroke) = &stroke {
                     // One element keeps the clipping path's id.
                     let suppressed = self.suppress_identity;
-                    self.suppress_identity |= paint.fill.is_some();
-                    self.node(stroke);
+                    self.suppress_identity |= fill.is_some();
+                    self.clip_part(stroke, &mut shared);
                     self.suppress_identity = suppressed;
                 }
                 if wrapped {

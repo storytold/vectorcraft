@@ -381,6 +381,17 @@ pub struct Renderer {
     knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`Self::object_mask_values`]). Empty while mask art is drawn.
+    shared_masks: shared_masks::SharedMasks,
+    /// The opacity masks this renderer has drawn ([`Self::mask_values`]), those in the art of other
+    /// masks included.
+    masks_drawn: u64,
+    /// The depth of opacity mask art currently being drawn.
+    mask_art_depth: usize,
+    /// The work of the shared masks drawn again for one part within the current outermost mask
+    /// ([`shared_masks::MAX_RETRIED`]).
+    masks_retried: u64,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
     /// ([`Self::stroke_owner`], stroke layer address, tolerance level).
     stroke_slices: PtrMap<frame::SliceKey, SliceEntry>,
@@ -485,6 +496,7 @@ mod kept_paths;
 mod node_checks;
 mod options;
 mod renderer;
+mod shared_masks;
 mod stacked;
 mod text_geom;
 mod threads;
