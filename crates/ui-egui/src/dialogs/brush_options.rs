@@ -722,7 +722,12 @@ fn nib_preview(cx: &ContentPainterCx, r: Rect, c: &Calligraphic) {
 /// is too long, keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
     let name = string(d, "name").trim().to_string();
-    app.run("brush.options", json!({ "name": string(d, "__brush"), "newName": name, "params": params(d) })).map(|_| ())
+    let from = string(d, "__brush");
+    let out = app.run("brush.options", json!({ "name": from, "newName": name, "params": params(d) }))?;
+    if let Some(name) = out["name"].as_str() {
+        crate::panels::brushes::renamed(app, &from, name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
