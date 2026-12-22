@@ -143,8 +143,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
             ctx,
             id,
             (
-                ui.glyphs_panel.clone(),
-                ui.glyphs_font.clone(),
+                borrowed(ctx, "glyphs-panel-settings", &ui.glyphs_panel),
+                borrowed(ctx, "glyphs-panel-font", &ui.glyphs_font),
                 ui.glyphs_marked,
                 session.tool_wants_text(),
                 prefs.show_character_alternates,
@@ -237,6 +237,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.override_char_color,
                     prefs.fade_region_outside_artboard,
                     prefs.artboard_update_while_dragging,
+                    (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),

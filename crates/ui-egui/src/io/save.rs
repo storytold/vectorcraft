@@ -1293,7 +1293,7 @@ fn with_written_extension(path: &str, ext: &str, keeps: impl Fn(&Format) -> bool
 /// the name (an extension added or replaced) and a file is there, which the panel did not ask
 /// about, a question asks before replacing it and `then` runs on its OK (the reply is `{pending:
 /// "replaceFile"}`).
-fn replaces_unasked(
+pub(crate) fn replaces_unasked(
     app: &mut VectorcraftApp,
     picked: &str,
     path: &str,

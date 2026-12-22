@@ -1710,7 +1710,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let mut held_set = None;
             let reply = dialogs.with(|host| {
-                // A Color Picker refuses OK when its Recolor Artwork row or Effect Gallery layer changed while it was open.
+                // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
+                // it was open.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
                 {
@@ -1957,9 +1958,7 @@ fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Resu
         (None, None) if method != "ui.dialog.set" || action.is_some() => Vec::new(),
         (None, None) => return Err("missing `field`".into()),
     };
-    for (field, value) in fields {
-        crate::prefs_dialog::set_field(app, &field, value)?;
-    }
+    crate::prefs_dialog::set_fields(app, &fields)?;
     // A set with an `action` replies `{dialog, result}`: the window as the set left it, as `ui.inspect` shows it, and
     // the answer's result. Under a read root, the folder preferences the request may not read are left out, as
     // `ui.inspect` leaves them out.

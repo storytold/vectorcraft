@@ -8851,6 +8851,18 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
 }
 
 #[test]
+fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    on_a_small_stack(|| {
+        // A session reads placed documents' files when they are drawn.
+        let _ = vectorcraft_engine::Session::new();
+        let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
+        let mut placed = 0;
+        doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1);
+    });
+}
+
+#[test]
 fn dxf_blocks_inserting_themselves_are_left_out() {
     on_a_small_stack(|| {
         let pair = |c: i32, v: &str| (c, v.to_string());

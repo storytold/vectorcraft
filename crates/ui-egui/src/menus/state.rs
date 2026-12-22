@@ -608,7 +608,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
         "links.editOriginal" => document_shown() && crate::place::selection_can_edit_original(app),
         "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
-        "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
+        "ui.placementOptionsDialog" => document_shown() && !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => document_shown() && crate::dialogs::relink::can_ask(app) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => document_shown(),

@@ -1075,6 +1075,23 @@ fn light_list_add_select_edit_delete_and_reset_keep_each_light_independent() {
 }
 
 #[test]
+fn a_classic_light_list_uses_the_rendered_intensity_default() {
+    let mut h = drawn(SQUARE, CLASSIC_EXTRUDE);
+    h.set("__page", json!("lighting"));
+    h.set("lights", json!([{"rotation": 10}]));
+    assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(80.0));
+
+    h.set("lightRotation", json!(20.0));
+    h.ok();
+    let params = stored(&h, CLASSIC_EXTRUDE);
+    let light = &params["lights"][0];
+    assert_eq!(light["rotation"].as_f64(), Some(20.0));
+    assert_eq!(light["intensity"].as_f64(), Some(80.0));
+    assert_eq!(light["softness"].as_f64(), Some(0.0));
+    assert!(light.get("color").is_none());
+}
+
+#[test]
 fn light_list_stops_at_ten_and_cancel_restores_the_source() {
     let mut h = drawn("M150 40 L180 60 L180 140 L150 160", REVOLVE);
     let before = source(&h);
@@ -1218,6 +1235,106 @@ fn the_light_color_and_the_custom_shading_color_are_color_wells() {
     h.set("shadingCustom", json!("#336699"));
     assert_eq!(color_well(&h).as_deref(), Some("#336699"), "the custom shading color is a well that shows the color");
     h.cancel();
+}
+
+/// Presses the color well named Color, which opens the Color Picker, and returns the picker.
+fn press_light_color(h: &mut ThreeD) -> craft::ui::dialog::DialogId {
+    use craft::ui::contract::Role;
+    let well = {
+        let tree = h.fixture.tree();
+        h.fixture.by_role(Role::COLOR_WELL).into_iter().find(|t| tree.name_of(t.node) == Some("Color"))
+    };
+    h.fixture.click(&well.expect("the light has a color well"));
+    h.settle();
+    let app = h.app();
+    app.color_dialogs.pickers.last().map(|open| open.id).expect("the Color Picker opens")
+}
+
+/// Answers `picker` with `hex`.
+fn answer_light_color(h: &mut ThreeD, picker: craft::ui::dialog::DialogId, hex: &str) {
+    let (dialogs, ctx) = (h.app().dialogs().unwrap(), h.fixture.ctx().clone());
+    dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!(hex))).unwrap();
+    assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)));
+    h.settle();
+    assert!(h.app().color_dialogs.pickers.is_empty(), "OK closes the picker");
+}
+
+/// The picker colors the light it opened for even after the selected light and page change. It refuses OK when the
+/// single light's settings or the list changes. The parent dialog stores the lights in one undo step.
+#[test]
+fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
+    let mut h = drawn(SQUARE, REVOLVE);
+    h.set("__page", json!("lighting"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#ff8040"));
+    assert_eq!(color_well(&h).as_deref(), Some("#ff8040"));
+
+    h.set("lightColor", json!("#FF8040"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lightColor"), json!("#FF8040"));
+
+    let reason = "The lights changed while the Color Picker was open. Open it again to continue.";
+    let refuses = |h: &mut ThreeD, picker: craft::ui::dialog::DialogId, reason: &str| {
+        let params = json!({"dialog": picker.value().to_string()});
+        let dialogs = h.app().dialogs().unwrap();
+        let refused = dialogs.with(|host| crate::dialogs::color_picker::check_confirm(&h.app(), host, &params));
+        assert_eq!(refused, Err(reason.to_owned()));
+        answer_light_color(h, picker, "#00ff00");
+        assert_eq!(h.app().ui.status.as_str(), reason);
+    };
+    let picker = press_light_color(&mut h);
+    h.set("lightColor", json!("#abcdef"));
+    refuses(&mut h, picker, reason);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"));
+    let picker = press_light_color(&mut h);
+    h.set("lightIntensity", json!(35.0));
+    refuses(&mut h, picker, reason);
+    assert_eq!(h.json("lightColor"), json!("#abcdef"), "a change to another setting of the light refuses OK too");
+
+    h.set("lights", json!([{"color": "#112233"}, false]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    refuses(&mut h, picker, "This light can't take a color.");
+
+    let implicit_white = json!([{"color": "#112233"}, {"intensity": 35}]);
+    h.set("lights", implicit_white.clone());
+    assert_eq!(color_well(&h).as_deref(), Some("#ffffff"));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ffffff");
+    assert_eq!(h.json("lights"), implicit_white);
+
+    let uppercase = json!([{"color": "#112233"}, {"color": "#FF8040"}]);
+    h.set("lights", uppercase.clone());
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    assert_eq!(h.json("lights"), uppercase);
+
+    h.set("lights", json!([{"color": "#112233"}, {"color": "#445566"}]));
+    h.set("__light", json!(1));
+    let picker = press_light_color(&mut h);
+    h.set("__light", json!(0));
+    h.set("__page", json!("rotation"));
+    answer_light_color(&mut h, picker, "#4080ff");
+    let colors = |lights: &Value| [lights[0]["color"].clone(), lights[1]["color"].clone()];
+    assert_eq!(h.fields().text("__page"), Some("rotation"));
+    let lights = Value::Array(super::explicit_lights(&h.fields()).unwrap());
+    assert_eq!(colors(&lights), [json!("#112233"), json!("#4080ff")], "the light the picker opened for takes the color");
+
+    h.set("__page", json!("lighting"));
+    let picker = press_light_color(&mut h);
+    let changed = json!([{"color": "#4080ff"}, {"color": "#112233"}]);
+    h.set("lights", changed.clone());
+    refuses(&mut h, picker, reason);
+    assert_eq!(colors(&h.json("lights")), colors(&changed));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
+    let before = source(&h);
+    h.ok();
+    assert_eq!(colors(&stored(&h, REVOLVE)["lights"]), [json!("#ff8040"), json!("#112233")]);
+    undo(&h);
+    assert_eq!(doc(&h), before);
 }
 
 /// In Revolve and Revolve (Classic), the Axis side reset mark sits at least `space.gap.inline` to the right of the

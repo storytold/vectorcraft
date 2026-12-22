@@ -777,10 +777,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
-  managing artboards from the canvas other than locking and unlocking them from the Artboard tool's right-click
-  menu (30.0). The Blend panel's easing (30.7) is partial, see above. The Dimension tool (28.x)
-  is done ([dimensions.md](dimensions.md)).
+  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+- **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
+  Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
+  Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
+  which entries are offered and enabled. Rearrange opens its existing arrangement dialog and places the selection on
+  the next canvas click. The Dimension tool (28.x) is done ([dimensions.md](dimensions.md)).
+- **Partial:** The Blend panel's easing (30.7), see above.
 - **Evidence:** Adobe's 30.0 and 30.7 release announcements, see
   [target-app-parity.md](target-app-parity.md#how-this-was-measured-2026-10-10); snapping:
   [Snapping enhancements in Illustrator](https://community.adobe.com/announcements-651/snapping-enhancements-in-illustrator-1546614).
@@ -800,7 +803,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
-- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Web:** the Pointer Events feed carries tilt and barrel rotation, including each coalesced move. The canvas derives bearing from the tilt axes. Verify these channels with a physical pen in a supported browser.
 - **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries

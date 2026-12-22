@@ -1,3 +1,4 @@
+use super::build::answers_style;
 use super::names::norm;
 #[cfg(not(target_arch = "wasm32"))]
 use super::scan::{file_face_names_within, is_font_file};
@@ -103,18 +104,23 @@ impl WantedFonts {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn provides(w: &WantedFont, faces: &[FaceStyle]) -> bool {
     let sk = norm(&w.style);
-    // A face of `family` with the style among its style names, as `find` looks for it once the
-    // family's files are loaded.
-    let styled = |family: &str| faces.iter().any(|f| f.family.eq_ignore_ascii_case(family) && f.keys.styles.contains(&sk));
+    // A face of `family` that answers the style (Book answers Regular) or has it among its style
+    // names, as `resolve` takes it once the family's files are loaded.
+    let styled = |family: &str| {
+        faces.iter().any(|f| f.family.eq_ignore_ascii_case(family) && (answers_style(&f.style, &w.style) || f.keys.styles.contains(&sk)))
+    };
     let named_as_given = faces.iter().any(|f| f.family.eq_ignore_ascii_case(&w.family));
     if let Some(installed) = &w.installed {
         // A family cataloged by the name as given is found by it.
         if named_as_given && !w.family.eq_ignore_ascii_case(installed) {
             return styled(&w.family);
         }
-        // The installed family is loaded: a face of it is loaded from the file only when its own
-        // style is the one asked for (`is_cataloged`).
-        return faces.iter().any(|f| f.family.eq_ignore_ascii_case(installed) && norm(&f.style) == sk);
+        // The installed family is loaded: a face of it is loaded from the file when its own style
+        // answers the style asked for. By name it always is (`is_cataloged`); a face that answers
+        // as Book answers Regular is loaded when it ranks nearer than the loaded stand-in
+        // (`nearer_installed`), which the search doesn't know, so it may offer a file that leaves
+        // a nearer stand-in in place.
+        return faces.iter().any(|f| f.family.eq_ignore_ascii_case(installed) && answers_style(&f.style, &w.style));
     }
     if named_as_given {
         return styled(&w.family);
