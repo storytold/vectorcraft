@@ -10859,7 +10859,8 @@ The canvas draws the art inside the type's transparency (its opacity and blend m
 (the text after a graphic is positioned after it) and writes each graphic as a `<use>` of the symbol's `<symbol>`
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
 where the layout puts it. The type's geometry effects and its perspective plane reshape the graphics with the letters,
-on the canvas and in exports. The effects take their reference box from the letters and the type's painted frame,
+on the canvas and in exports. Warp leaves an inline graphic containing an image with a linked opacity mask
+and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
 without the graphics, or from the graphics when the type has neither letters nor a painted frame.
 
 ## Flatten Transparency
@@ -19678,7 +19679,8 @@ instances. Random Transform effects in that art, opacity masks included, are app
 own. Create Outlines and Expand refuse and leave the type editable when that art has more objects than the inline art
 limit, when the 9-slice guides of a symbol in it would cut the symbol's art into more objects than the canvas draws, when
 symbols in it nest more than 32 deep, when an object in it is nested too deep for its own geometry effects to be applied
-before the type's, when inline graphics nest deeper than the canvas draws them, when a random
+before the type's, when inline graphics nest deeper than the canvas draws them, when the canvas draws part of that art
+without an effect (such as an image with a linked opacity mask, which a Warp leaves in its own shape), when a random
 Transform on an object other than a path in it cannot be applied, or when a random Transform in it reaches a limit
 before it has made all its copies. In the clipping path of a group or layer, such
 type also goes on clipping by its glyphs alone on the plane. Type with a visible 3D effect is drawn from its flat
