@@ -833,7 +833,10 @@ fn export_selection_crops_a_brushed_path_to_its_brush_art() {
     s.execute("stroke.set", &json!({"ids": [id], "weight": 1})).unwrap();
     let v = s.execute("document.exportSelection", &json!({"format": "png"})).unwrap();
     let b: Vec<f64> = v["bounds"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
-    assert!(b.iter().zip([98.5, 98.5, 23.0, 23.0]).all(|(got, want)| (got - want).abs() < 0.1), "{v}");
+    assert_eq!(b.len(), 4, "{v}");
+    for (got, want) in b.iter().zip([98.5, 98.5, 23.0, 23.0]) {
+        assert!((got - want).abs() < 0.1, "{v}");
+    }
 }
 
 /// A selection export reports the encoder's warnings like a whole-document export, and an empty
