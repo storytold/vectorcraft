@@ -316,20 +316,23 @@ impl crate::Renderer {
         Some(b.inflate(reach, reach))
     }
 
-    /// Add to [`Around::translucent`] the box of each paint of `n`, an object that moved, that draws
-    /// translucent over what is below it: one for an object below full opacity, which draws as a
-    /// whole, else one for each of its fills and strokes below full opacity, and those of a group's
-    /// members.
-    fn translucent_in(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) {
+    /// Count translucent paints in moved art. A faded object draws as one paint.
+    /// A faded clipping path draws its fill and stroke separately.
+    fn translucent_in(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, clipping: bool, around: &mut Around) {
         if n.opacity <= 0.0 || around.translucent.stacked || crate::node_checks::left_out(around.opts, symbols.document(), n) {
             return;
         }
         let paints = if n.opacity < 1.0 {
-            1
+            if clipping {
+                let paint = n.clip_paint();
+                usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
+            } else {
+                1
+            }
         } else {
-            if let NodeKind::Group { children, .. } = &n.kind {
-                for c in children {
-                    self.translucent_in(symbols, c, around);
+            if let NodeKind::Group { children, clip } = &n.kind {
+                for (index, c) in children.iter().enumerate() {
+                    self.translucent_in(symbols, c, *clip && index == 0, around);
                 }
             }
             let paints = |i: &&AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
@@ -355,7 +358,7 @@ impl crate::Renderer {
             if around.moved.contains(&n.id) {
                 around.seen = true;
                 around.art = craft_geom::union_opt(around.art, self.drawn_box(symbols, n, around));
-                self.translucent_in(symbols, n, around);
+                self.translucent_in(symbols, n, false, around);
             } else if let Some(m) = members(n).filter(|_| around.within.contains(&n.id) || around.seen && n.extras().trace.is_none()) {
                 self.drawn_around_in(symbols, doc, opts, m, around);
             } else if around.seen
@@ -421,6 +424,9 @@ fn widened_reach(
                 return false;
             }
             known.nodes_left -= 1;
+        }
+        if has_unmeasured_effect(m) {
+            return false;
         }
         reach = reach.max(path_reach(&m.appearance, stored, symbols.document(), known));
         has_live_art |= vectorcraft_doc::live::is_drawn_live(m);
@@ -505,6 +511,18 @@ fn widened_reach(
         return (UNMEASURED_REACH, false);
     }
     (reach, depends_on_placement)
+}
+
+/// Some effects can draw strokes with a miter limit absent from the source.
+fn has_unmeasured_effect(n: &Node) -> bool {
+    if crate::effects::has_plugin_effect(n)
+        || crate::effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && e.id == "pathfinder.outline")
+    {
+        return true;
+    }
+    let NodeKind::Text(t) = &n.kind else { return false };
+    t.type_path_appearance().is_some_and(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))
+        && n.type_path_shape().is_some_and(|path| crate::effects::has_plugin_effect(&path))
 }
 
 fn skips_stroke(st: &StrokeLayer) -> bool {

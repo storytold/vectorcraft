@@ -1298,6 +1298,26 @@ fn drag_bounds_fall_back_for_a_hairline_in_a_bounding_crop() {
     assert!(around.above[0].x0 <= -1e9, "the bounding crop needs a whole frame");
 }
 
+#[test]
+fn drag_bounds_fall_back_for_a_plugin_effect_on_a_fill() {
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let mut above = rect(&mut old, Rect::new(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+    above.appearance.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+        id: vectorcraft_plugins::effect::effect_id("test.render.drag-reach"),
+        params: serde_json::json!({}),
+        visible: true,
+    });
+    old.insert(Some(layer), 1, above).unwrap();
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 100.0);
+    assert!(around.above[0].x0 <= -1e9, "the plug-in effect needs a whole frame");
+}
+
 /// Drag bounds include the miter limit of a hairline in brush art.
 #[test]
 fn drag_bounds_allow_a_hairline_brush_miter_above_500() {
@@ -1494,4 +1514,42 @@ fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
         nodes[2].opacity = 0.0;
     };
     assert!(!stacked(over, &one_clear, Some(1.0), false), "one member is transparent");
+
+    let mut d = Document::new(110.0, 80.0);
+    let layer = d.layers[0].id;
+    let bounds = Rect::new(5.0, 5.0, 25.0, 25.0);
+    let mut mask = rect(&mut d, bounds, Color::WHITE);
+    let mask_id = mask.id;
+    mask.opacity = 0.5;
+    let mut art = rect(&mut d, bounds, Color::BLACK);
+    art.opacity = 0.5;
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+    let group = d.insert(Some(layer), 0, group).unwrap();
+    let clip_stacked = |old: &Document| {
+        let new = moved_by(old, &[group], (4.0, 3.0));
+        let moved = moved_rigidly(old, &new).expect("a rigid move");
+        Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0).stacked
+    };
+    assert!(clip_stacked(&d), "the clipping fill and stroke overlap the clipped art");
+    d.node_mut(mask_id).unwrap().appearance.stroke_mut().unwrap().paint = Paint::None;
+    assert!(!clip_stacked(&d), "only the clipping fill and clipped art overlap");
+}
+
+#[test]
+fn moved_art_is_stacked_above_256_translucent_paints() {
+    for (count, stacked) in [(256, false), (257, true)] {
+        let mut old = Document::new(1040.0, 20.0);
+        let layer = old.layers[0].id;
+        let mut ids = Vec::new();
+        for index in 0..count {
+            let x = f64::from(index) * 4.0;
+            let mut node = rect(&mut old, Rect::new(x, 1.0, x + 1.0, 2.0), Color::BLACK);
+            node.opacity = 0.5;
+            ids.push(old.insert(Some(layer), usize::MAX, node).unwrap());
+        }
+        let new = moved_by(&old, &ids, (0.0, 3.0));
+        let moved = moved_rigidly(&old, &new).expect("a rigid move");
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert_eq!(around.stacked, stacked, "{count} separate translucent paints");
+    }
 }
