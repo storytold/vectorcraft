@@ -1108,6 +1108,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-toolbar-double-column.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Double Column, on a custom toolbar |
 | `assets/icons/dc-toolbar-duplicate.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Duplicate Toolbar (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-toolbar-edit.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Edit Toolbar (a Command Palette command), on a custom toolbar |
+| `assets/icons/dc-toolbar-list.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | List Toolbars (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-toolbar-manage.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › Manage Toolbars…, on a custom toolbar |
 | `assets/icons/dc-toolbar-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Toolbars › New Toolbar…, on a custom toolbar |
 | `assets/icons/dc-tools-panel.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Tools, on a custom toolbar |
@@ -1189,6 +1190,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-workspace-essentials.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Essentials, on a custom toolbar |
 | `assets/icons/dc-workspace-import.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Import Workspace… (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-workspace-layout.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Layout, on a custom toolbar |
+| `assets/icons/dc-workspace-list.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | List Workspaces (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-workspace-manage.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Manage Workspaces…, on a custom toolbar |
 | `assets/icons/dc-workspace-new.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › New Workspace…, on a custom toolbar |
 | `assets/icons/dc-workspace-options.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Workspace Options…, on a custom toolbar |
@@ -1198,6 +1200,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-workspace-touch.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Touch, on a custom toolbar |
 | `assets/icons/dc-workspace-tracing.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Tracing, on a custom toolbar |
 | `assets/icons/dc-workspace-typography.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Typography, on a custom toolbar |
+| `assets/icons/dc-workspace-units.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Set Workspace Units (a Command Palette command), on a custom toolbar |
 | `assets/icons/dc-workspace-web.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Window › Workspace › Web, on a custom toolbar |
 | `assets/icons/dc-wrinkle.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-zoom-large.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |

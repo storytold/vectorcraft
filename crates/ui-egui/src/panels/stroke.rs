@@ -1142,7 +1142,7 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     if bucket || (st.selection.objects.is_empty() && st.selection.subjects().is_empty()) {
         let s = shown?;
         let name = s.brush.as_deref()?;
-        return super::brushes::document_brushes(st).iter().any(|b| b.name == name).then_some(s.profile.is_some());
+        return super::brushes::document_brushes(st).iter().find(|b| b.name == name).filter(|b| !b.takes_width_profile).map(|_| s.profile.is_some());
     }
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.brushed

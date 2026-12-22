@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Composite Fonts…",
             ["Type"],
             None,
-            "{fonts: [{name, parts: {kanji: {font, style?: \"Regular\", size?: % 10..400 = 100, baseline?: % -100..100 = 0}, kana?, punctuation?, symbols?, roman?, numerals?: {font, style?, size?, baseline?, hScale?, vScale?: % 10..400 = 100, scaleAtCenter?: bool = false}}, custom?: [{name, characters?: string = \"\", font?, style?, size?, baseline?, hScale?, vScale?}]}]} replace the active document's composite fonts (Type › Composite Fonts…'s OK), as one undo step, none when nothing changes. A composite font sets each class of character in its part's font: kanji (the base: ideographs, full-width letters and digits and anything no other class takes), kana (hiragana and katakana, both widths), punctuation (East Asian and full-width punctuation, quotes and dashes), symbols (arrows, math, shapes and other symbols), roman (half-width letters, their punctuation and spaces) and numerals (the digits 0 to 9); a part left out is the kanji part. size and baseline are percent of the type's size, hScale and vScale scale kana, roman and numerals only, and scaleAtCenter (kana only) scales them from the em box's center instead of the baseline. custom lists custom character sets: each sets the characters it lists in its own font, style, size, baseline and scales (values left out are the kanji part's), ahead of their class; a character two sets list is set by the later one. A set's name is trimmed and unique in the font in any case; its characters are each listed once, at most 8192, none a control character or past U+FFFF; at most 64 sets. Names are trimmed, unique in any case, at most 255 characters, and may not name an installed font; a part's font may not be a composite font; at most 256. Type set in a composite font names it as its family (text.setStyle {font: name}), and the font menus list composite fonts first. A font taken out stays named by its type, which then shows as missing → {fonts}",
+            "{fonts: [{name, parts: {kanji: {font, style?: \"Regular\", size?: % 10..400 = 100, baseline?: % -100..100 = 0}, kana?, punctuation?, symbols?, roman?, numerals?: {font, style?, size?, baseline?, hScale?, vScale?: % 10..400 = 100, scaleAtCenter?: bool = false}}, custom?: [{name, characters?: string = \"\", font?, style?, size?, baseline?, hScale?, vScale?}]}]} replace the active document's composite fonts (Type › Composite Fonts…'s OK), as one undo step, none when nothing changes. A composite font sets each class of character in its part's font: kanji (the base: ideographs, full-width letters and digits and anything no other class takes), kana (hiragana and katakana, both widths), punctuation (East Asian and full-width punctuation, quotes and dashes), symbols (arrows, math, shapes and other symbols), roman (half-width letters, their punctuation and spaces) and numerals (the digits 0 to 9); a part left out is the kanji part. size and baseline are percent of the type's size, hScale and vScale scale kana, roman and numerals only, and scaleAtCenter (kana only) scales them from the em box's center instead of the baseline. custom lists custom character sets: each sets the characters it lists in its own font, style, size, baseline and scales (values left out are the kanji part's), ahead of their class; a character two sets list is set by the later one. A set's name is trimmed and unique in the font in any case; its characters are each listed once, at most 8192, none a control character or past U+FFFF; at most 64 sets. Names are trimmed, unique in any case, at most 255 characters, and may not name an installed font, except a name the document's composite fonts already have (type naming it is set in the composite font); a part's font may not be a composite font; at most 256. Type set in a composite font names it as its family (text.setStyle {font: name}), and the font menus list composite fonts first. A font taken out stays named by its type, which then shows as missing, or is set in the installed font of that name → {fonts}",
             has_doc,
             set
         ),
@@ -169,12 +169,28 @@ pub(super) fn node_families(node: &mut Node, visit: &mut impl FnMut(&mut String)
 }
 
 /// A fully checked incoming-only rename map and the destination's prospective definitions.
+#[derive(Clone, Debug, Default)]
 pub(super) struct CompositeImport {
     names: BTreeMap<String, String>,
     pub(super) combined: Vec<CompositeFont>,
 }
 
 impl CompositeImport {
+    /// Whether no incoming family is looked up.
+    pub(super) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Leave type in the families that `fonts` define in them.
+    pub(super) fn keep(&mut self, fonts: &[CompositeFont]) {
+        self.names.retain(|family, _| CompositeFont::named(fonts, family).is_none());
+    }
+
+    /// The incoming families (lowercased) that take another name, with that name.
+    pub(super) fn renamed(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.names.iter().filter(|(from, to)| **from != to.to_lowercase()).map(|(from, to)| (from.as_str(), to.as_str()))
+    }
+
     pub(super) fn rename(&self, family: &mut String) -> bool {
         if let Some(name) = self.names.get(&family.to_lowercase()) {
             let changed = family.as_str() != name.as_str();
@@ -213,10 +229,65 @@ fn composite_alias(base: &str, reserved: &BTreeSet<String>, cmd: &str) -> Result
     }
 }
 
+/// Another spelling of `family` that names the same installed font: the font database reads a
+/// font's name by its letters and digits alone, while a composite font is named by the exact name
+/// (in any case). `None` when no font is installed by the name, or when each spelling tried is
+/// another installed font's own name, a composite font of `target` or of the incoming ones
+/// (`source_names`), or longer than a dimension's options keep.
+fn installed_spelling(family: &str, source_names: &BTreeSet<String>, target: &Document) -> Option<String> {
+    let db = FontDb::global();
+    if !db.has_installed_family(family) {
+        return None;
+    }
+    let (own, style) = db.canonical(family, "Regular");
+    let same_font = |name: &str| {
+        let (named, named_style) = db.canonical(name, "Regular");
+        named.eq_ignore_ascii_case(&own) && named_style == style
+    };
+    let free = |name: &str| !source_names.contains(&name.to_lowercase()) && CompositeFont::named(&target.composite_fonts, name).is_none();
+    let joined: String = family.split_whitespace().collect();
+    let spellings = std::iter::once(joined).chain(["-", "_", "."].map(|mark| format!("{}{mark}", family.trim())));
+    spellings.into_iter().find(|name| name.len() <= ALIAS_BYTES_MAX && free(name) && same_font(name))
+}
+
+/// The name an incoming use of `family` takes when `target` defines a composite font of that name
+/// and the incoming fonts (`source_names`) do not: a spelling that still names the installed font
+/// ([`installed_spelling`]), else a name nothing has, not in `reserved`, so type in a missing font
+/// stays in one.
+fn undefined_alias(family: &str, reserved: &BTreeSet<String>, source_names: &BTreeSet<String>, target: &Document, cmd: &str) -> Result<String> {
+    installed_spelling(family, source_names, target).map_or_else(|| composite_alias(family, reserved, cmd), Ok)
+}
+
+/// Give `family`, the font of a part of an incoming composite font, its name in `names`, or
+/// another one ([`undefined_alias`]) that it joins `names` and `reserved` under, when `target`
+/// defines a composite font of that name and the incoming fonts (`source_names`) do not.
+fn alias_part(
+    family: &mut String,
+    names: &mut BTreeMap<String, String>,
+    reserved: &mut BTreeSet<String>,
+    source_names: &BTreeSet<String>,
+    target: &Document,
+    cmd: &str,
+) -> Result<()> {
+    let key = family.to_lowercase();
+    if source_names.contains(&key) || CompositeFont::named(&target.composite_fonts, &key).is_none() {
+        return Ok(());
+    }
+    if !names.contains_key(&key) {
+        let name = undefined_alias(family, reserved, source_names, target, cmd)?;
+        reserved.insert(name.to_lowercase());
+        names.insert(key.clone(), name);
+    }
+    if let Some(name) = names.get(&key) {
+        *family = name.clone();
+    }
+    Ok(())
+}
+
 /// Plan used incoming definitions before changing either document or the font database.
 /// Keep existing meanings even for an uninstalled family that destination art still names.
 pub(super) fn plan_import(
-    source: Vec<CompositeFont>,
+    mut source: Vec<CompositeFont>,
     source_families: BTreeSet<String>,
     dimension_families: BTreeSet<String>,
     target: &Document,
@@ -232,6 +303,21 @@ pub(super) fn plan_import(
             return Err(bad(cmd, format!("two incoming composite fonts are named `{}`", font.name)));
         }
     }
+    // A part set in a font that the target defines as a composite font takes another name, as type
+    // in that font does: a part can't be set in a composite font.
+    let mut names = BTreeMap::new();
+    let mut part_reserved = source_families.clone();
+    part_reserved.extend(source_names.iter().cloned());
+    part_reserved.extend(source.iter().flat_map(|font| font.part_fonts()).map(str::to_lowercase));
+    part_reserved.extend(target.composite_fonts.iter().map(|font| font.name.to_lowercase()));
+    for font in &mut source {
+        for class in CharClass::ALL {
+            alias_part(&mut font.parts.get_mut(class).font, &mut names, &mut part_reserved, &source_names, target, cmd)?;
+        }
+        for set in &mut font.custom {
+            alias_part(&mut set.part.font, &mut names, &mut part_reserved, &source_names, target, cmd)?;
+        }
+    }
     let target_families = family_names(target)?;
     let mut target_taken = target_families.clone();
     for font in target.composite_fonts.iter() {
@@ -239,10 +325,12 @@ pub(super) fn plan_import(
         target_taken.extend(font.part_fonts().map(str::to_lowercase));
     }
     // Families the source names without defining them as composite fonts, which the target does
-    // define: they stay undefined under a free name instead of taking the target's meaning.
+    // define: they take a name that is no composite font instead of the target's meaning. An
+    // installed font of the name, which the target's composite font hides, is named by another
+    // spelling.
     let undefined: Vec<String> = source_families
         .iter()
-        .filter(|family| !source_names.contains(*family) && !FontDb::global().has_installed_family(family))
+        .filter(|family| !source_names.contains(*family) && !names.contains_key(*family))
         .filter_map(|family| CompositeFont::named(&target.composite_fonts, family).map(|font| font.name.clone()))
         .collect();
     // Their alias may be a family the target's art already names without defining it, as an
@@ -259,7 +347,6 @@ pub(super) fn plan_import(
         reserved.extend(font.part_fonts().map(str::to_lowercase));
     }
     let db = FontDb::global();
-    let mut names = BTreeMap::new();
     let mut combined = target.composite_fonts.to_vec();
     for font in source {
         let dimension = dimension_families.contains(&font.name.to_lowercase());
@@ -285,7 +372,7 @@ pub(super) fn plan_import(
     }
     alias_reserved.extend(names.values().map(|name| name.to_lowercase()));
     for family in undefined {
-        let name = composite_alias(&family, &alias_reserved, cmd)?;
+        let name = undefined_alias(&family, &alias_reserved, &source_names, target, cmd)?;
         alias_reserved.insert(name.to_lowercase());
         names.insert(family.to_lowercase(), name);
     }
@@ -340,13 +427,30 @@ pub(crate) fn names_in_use(s: &Session) -> std::collections::HashSet<String> {
     defined.chain(held).chain(s.composite_names_registered.iter().cloned()).collect()
 }
 
-/// Leave out a file's unusable composite fonts before registering and measuring its type.
+/// Leave out a file's unusable composite fonts before registering and measuring its type. One named
+/// like a font installed here stays: the document's type keeps drawing in it, and a save keeps it.
 pub(crate) fn filter_loaded(doc: &mut vectorcraft_doc::Document) {
-    let db = FontDb::global();
     if let Some(kept) = CompositeFont::usable(&doc.composite_fonts) {
         *doc.composite_fonts = kept;
     }
-    doc.composite_fonts.retain(|f| !db.has_installed_family(&f.name));
+}
+
+/// What opening a file says when its composite fonts have the names of fonts installed here, before
+/// their names.
+pub(crate) const INSTALLED_NAMES_NOTE: &str =
+    "type in these composite fonts draws in the document's own, not in the installed fonts of the same names";
+
+/// The most names [`installed_names_note`] lists.
+const INSTALLED_NAMES_MAX: usize = 64;
+
+/// The note for the composite fonts of `doc` that are named like an installed font, if any is
+/// ([`INSTALLED_NAMES_NOTE`]).
+pub(crate) fn installed_names_note(doc: &Document) -> Option<String> {
+    let db = FontDb::global();
+    let usable = CompositeFont::usable(&doc.composite_fonts);
+    let fonts = usable.as_deref().unwrap_or(&doc.composite_fonts);
+    let names: Vec<&str> = fonts.iter().map(|f| f.name.as_str()).filter(|name| db.has_installed_family(name)).take(INSTALLED_NAMES_MAX).collect();
+    (!names.is_empty()).then(|| format!("{INSTALLED_NAMES_NOTE}: {}", names.join(", ")))
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -428,9 +532,10 @@ fn parse_set(v: &Value, font: &str, kanji: &CompositePart, c: &str) -> Result<Cu
     Ok(CustomCharSet { name, characters, part })
 }
 
-/// Error unless `fonts` can stand together in a document: names unique in any case, none naming
-/// an installed font, no part set in a composite font, and at most [`COMPOSITE_FONTS_MAX`].
-pub(crate) fn check_set(fonts: &[CompositeFont], c: &str) -> Result<()> {
+/// Error unless `fonts` can stand together in a document that has the composite fonts `have`: names
+/// unique in any case, none naming an installed font unless a font of `have` has that name (in any
+/// case), no part set in a composite font, and at most [`COMPOSITE_FONTS_MAX`].
+pub(crate) fn check_set(fonts: &[CompositeFont], have: &[CompositeFont], c: &str) -> Result<()> {
     if fonts.len() > COMPOSITE_FONTS_MAX {
         return Err(bad(c, format!("a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts")));
     }
@@ -440,7 +545,7 @@ pub(crate) fn check_set(fonts: &[CompositeFont], c: &str) -> Result<()> {
         if !names.insert(f.name.to_lowercase()) {
             return Err(bad(c, format!("two composite fonts are named `{}`", f.name)));
         }
-        if db.has_installed_family(&f.name) {
+        if CompositeFont::named(have, &f.name).is_none() && db.has_installed_family(&f.name) {
             return Err(bad(c, format!("`{}` is the name of an installed font", f.name)));
         }
     }
@@ -516,7 +621,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "type.compositeFonts.set";
     let list = p.get("fonts").and_then(Value::as_array).ok_or_else(|| bad(C, "give fonts: [{name, parts}…]"))?;
     let fonts = list.iter().map(|v| parse_font(v, C)).collect::<Result<Vec<_>>>()?;
-    check_set(&fonts, C)?;
+    check_set(&fonts, &s.doc()?.doc.composite_fonts, C)?;
     replace(s, "Composite Fonts", fonts.clone())?;
     Ok(json!({ "fonts": fonts }))
 }
@@ -531,7 +636,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => s.doc()?.doc.composite_fonts.to_vec(),
         Some(Value::Array(list)) => {
             let fonts = list.iter().map(|v| parse_font(v, C)).collect::<Result<Vec<_>>>()?;
-            check_set(&fonts, C)?;
+            check_set(&fonts, &s.doc()?.doc.composite_fonts, C)?;
             fonts
         }
         Some(_) => return Err(bad(C, "fonts must be a list of composite fonts")),
@@ -623,14 +728,15 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("the file holds two composite fonts named `{}`", f.name)));
     }
     if apply {
-        let mut after = s.doc()?.doc.composite_fonts.to_vec();
+        let before = s.doc()?.doc.composite_fonts.to_vec();
+        let mut after = before.clone();
         for f in &fonts {
             after = with_font(&after, f);
         }
-        check_set(&after, C)?;
+        check_set(&after, &before, C)?;
         replace(s, "Import Composite Fonts", after)?;
     } else {
-        check_set(&fonts, C)?;
+        check_set(&fonts, &s.doc()?.doc.composite_fonts, C)?;
     }
     let imported: Vec<&str> = fonts.iter().map(|f| f.name.as_str()).collect();
     Ok(json!({ "fonts": fonts, "imported": imported }))

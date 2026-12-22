@@ -24,6 +24,7 @@ mod inline;
 mod joiners;
 mod justify;
 mod kept_layouts;
+mod kern_order;
 mod kerning_before;
 mod ligature_carets;
 mod path_joins;

@@ -285,6 +285,8 @@ pub(super) struct BrushArtColors {
     /// Its colors set in each model.
     pub(super) cmyk: usize,
     pub(super) rgb: usize,
+    /// It lost inks that its colors mix ([`super::Structure::mixed_inks`]).
+    pub(super) mixed_inks: bool,
 }
 
 impl BrushArtColors {

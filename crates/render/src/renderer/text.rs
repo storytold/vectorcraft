@@ -1,7 +1,7 @@
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry,
-    PlacedKey, PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document,
-    fx, holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
+    Affine, AppearanceItem, Arc, BezPath, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry, PlacedKey,
+    PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document, fx,
+    holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
@@ -294,9 +294,10 @@ impl Renderer {
         {
             return;
         }
+        let darken = |on: bool| if on { vectorcraft_color::BlendMode::Darken } else { vectorcraft_color::BlendMode::Normal };
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
-                ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
+                ctx.set_blend_mode(blend_mode(darken(on)));
             }
         };
         // The object's own fills and strokes paint the whole outline: those below the Characters
@@ -365,14 +366,18 @@ impl Renderer {
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, self) {
-                self.fold_alpha(ctx, f.ink, fill);
-                overprint(ctx, overprint_fill);
-                ctx.fill_path(path);
+            } else {
+                let (frame, blend) = f.paint_blend(fill, darken(overprint_fill));
+                if paint::set_fill_paint(ctx, fill, g.bounds, &frame, self) {
+                    self.fold_alpha(ctx, f.ink, fill);
+                    overprint(ctx, blend == darken(true));
+                    ctx.fill_path(path);
+                }
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, overprint_stroke);
+                let (frame, blend) = f.paint_blend(&run.style.stroke, darken(overprint_stroke));
+                overprint(ctx, blend == darken(true));
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -380,7 +385,7 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
-                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                self.draw_stroke(ctx, &frame, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
             }
         }
         overprint(ctx, false);
@@ -684,10 +689,12 @@ impl Renderer {
                     if fl.opacity <= 0.0 {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
+                    let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                    let f = &*frame;
+                    let layered = fl.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                        ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
