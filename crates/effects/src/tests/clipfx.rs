@@ -25,7 +25,7 @@ fn clipping_path(id: u64, effects: Vec<Effect>) -> Node {
 }
 
 /// A clip group: `clip` clipping a red 200 pt square at the origin.
-fn clip_group(id: u64, clip: Node) -> Node {
+pub(super) fn clip_group(id: u64, clip: Node) -> Node {
     let art = Node::path(
         NodeId(id + 100),
         shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)),
@@ -337,6 +337,18 @@ fn arched_square(id: u64, appearance: Appearance) -> Node {
             editing: false,
         },
     )
+}
+
+#[test]
+fn projecting_a_linked_mask_keeps_envelope_clipping_effects() {
+    let plain = arched_square(10, Appearance::default_art());
+    let mut own = plain.clone();
+    own.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    super::assert_projected_mask_clip_region(plain.clone(), own);
+
+    let mut source = plain.clone();
+    Arc::make_mut(&mut source.children_mut().unwrap()[0]).appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    super::assert_projected_mask_clip_region(plain, source);
 }
 
 /// A grid of copies of `clip`'s clip group, and a blend of two of those groups.

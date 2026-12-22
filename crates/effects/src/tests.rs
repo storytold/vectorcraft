@@ -2623,3 +2623,77 @@ fn projecting_a_linked_mask_charges_its_repeat_copies_once() {
     let mask = art.children().and_then(|c| c.first()).and_then(|m| m.extras().mask.as_ref());
     assert!(mask.is_some_and(|m| !matches!(m.art.kind, NodeKind::Repeat(_))), "the mask's Repeat is expanded");
 }
+
+fn mask_clip_blend() -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeId};
+
+    let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(8), ..Default::default() });
+    Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec })
+}
+
+fn linked_mask_with_clip(clip: Node) -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, OpacityMask};
+
+    let mut masked = Node::path(NodeId(201), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art());
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(clipfx::clip_group(100, clip), true)));
+    Node::group(NodeId(202), vec![Arc::new(masked)])
+}
+
+fn assert_projected_mask_clip_region(plain: Node, effected: Node) {
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    let region = |art: &Node| {
+        let mask = art.children().unwrap()[0].extras().mask.as_ref().unwrap();
+        crate::clip_outline(&mask.art.children().unwrap()[0]).expect("a clipping region").0
+    };
+    let mut ordinary = linked_mask_with_clip(effected);
+    let mut reserved = ordinary.clone();
+    let mut plain = linked_mask_with_clip(plain);
+    project_leaves(&mut ordinary, &h, None);
+    project_leaves(&mut plain, &h, None);
+    assert!(project_leaves_reserving(&mut reserved, &h, None, &|_| true));
+    let (expected, actual, plain) = (region(&ordinary), region(&reserved), region(&plain));
+    let (p, q) = (expected.bounding_box(), actual.bounding_box());
+    for edge in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1] {
+        assert!(edge.abs() < 1e-3, "{p:?} and {q:?}");
+    }
+    assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+    assert!((expected.area().abs() - plain.area().abs()).abs() > 0.1, "Offset Path changes the clipping region");
+}
+
+#[test]
+fn projecting_a_linked_mask_keeps_live_clipping_effects() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{NodeId, RepeatKind, RepeatSpec};
+
+    let tile = Arc::new(Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let mut repeat = RepeatSpec::grid(vec![tile], 20.0, 20.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+    (*rows, *cols) = (2, 2);
+    for plain in [mask_clip_blend(), Node::new(NodeId(5), NodeKind::Repeat(repeat))] {
+        let mut effected = plain.clone();
+        effected.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+        assert_projected_mask_clip_region(plain, effected);
+    }
+}
+
+#[test]
+fn projecting_a_linked_mask_charges_its_blend_clipping_region_once() {
+    let mut blend = mask_clip_blend();
+    blend.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let art = linked_mask_with_clip(blend);
+    let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.001, 0.0, 1.0]]);
+    for budget in [10_usize, 11] {
+        let mut projected = art.clone();
+        let remaining = std::cell::Cell::new(budget);
+        let reserve = |nodes| {
+            let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+            remaining.set(left);
+            true
+        };
+        assert_eq!(project_leaves_reserving(&mut projected, &h, None, &reserve), budget == 11);
+        assert_eq!(remaining.get(), 0);
+    }
+}

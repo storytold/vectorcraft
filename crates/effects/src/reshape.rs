@@ -2494,6 +2494,8 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
     let before = art.count_with_masks();
     // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.
     let reserved = Cell::new(0_usize);
+    // Removed live nodes do not offset growth elsewhere in the mask.
+    let replaced = Cell::new(0_usize);
     let hook_charge = |nodes: usize| {
         let accepted = charge(nodes);
         if accepted {
@@ -2511,12 +2513,29 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
         }
         _ => {
             // As `evaluated` evaluates it: type outlined and symbol instances left in place.
-            let hooks = Hooks { outline: Some(&outline_text), symbols: doc, reserve: Some(&hook_charge), ..Default::default() };
+            let clip_appearance = |node: &Node| charge(0).then(|| crate::live::bake_clip_appearance(node)).flatten();
+            let clip_region = |node: &Node| {
+                // Intermediate region art consumes the allowance but does not enter the output.
+                let region = charge(0).then(|| crate::clip::live_clip_region_reserving(node, Some(charge))).flatten()?;
+                if !hook_charge(1) {
+                    return None;
+                }
+                replaced.set(replaced.get().saturating_add(node.count_with_masks()));
+                Some(region)
+            };
+            let hooks = Hooks {
+                outline: Some(&outline_text),
+                symbols: doc,
+                reserve: Some(&hook_charge),
+                clip_appearance: Some(&clip_appearance),
+                clip_region: Some(&clip_region),
+                ..Default::default()
+            };
             let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
             let expanded = out.count_with_masks();
             outline_nested_text(doc, &mut out, false);
             let outlined = out.count_with_masks().saturating_sub(expanded);
-            (out, expanded.saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
+            (out, expanded.saturating_add(replaced.get()).saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
         }
     };
     // Each new node is charged once: the hooks charged what they reserved.
