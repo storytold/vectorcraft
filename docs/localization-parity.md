@@ -17,7 +17,7 @@ translation never fails a test or a build: the interface shows the English text 
 `cargo xtask ci` prints the untranslated report (`cargo xtask i18n-report` alone), which lists per language the
 strings missing from each catalog with the `complete_menus` flag and the messages missing from each language in
 the `COMPLETE_MESSAGES` list. Every non-English language marked "full" has the flag, and all of them except
-Bosnian are in the list. Discover presents translated tool and command labels where the interface catalog has them. The built-in Learn tutorial titles, skill paths and steps still use English, and the docs are English.
+Bosnian are in the list. Discover presents translated tool and command labels where the interface catalog has them. The built-in Learn tutorial titles, skill paths and steps still use English on main, and the docs are English. Pending #13529 connects Home, Learn and Discover tutorials to the interface catalog and includes all 50 unique Spanish tutorial strings. Other languages keep the English fallback until their catalog rows are translated.
 
 **Native review:** every catalog was written clean-room from the English meaning, most of it by agents
 (`bflatastic`), with community contributors adding or correcting (German by `dwetscher`, Japanese and Traditional
@@ -148,7 +148,7 @@ dialog rows such as Character Style Options › Tsume) use the shared reader (st
 
 ## Not done in any language
 
-Locale-aware number and date display formats remain incomplete. Localizing Learn tutorial content and Discover tutorial results is also outstanding. The tool and command search labels already use the interface catalog. Full per-surface right-to-left layout verification and Traditional Chinese web font coverage remain open. Track CJK coverage with #2689. Native review requirements remain as recorded for each language.
+Locale-aware number and date display formats remain incomplete. Learn and Discover tutorial localization remains outstanding on main. Pending #13529 provides the localization support and Spanish catalog; remaining language translations and the current hosted checks are still outstanding. The tool and command search labels already use the interface catalog. Full per-surface right-to-left layout verification and Traditional Chinese web font coverage remain open. Track CJK coverage with #2689. Native review requirements remain as recorded for each language.
 
 ## Revision history
 
