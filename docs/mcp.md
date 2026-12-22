@@ -15668,11 +15668,11 @@ value outside that range is read as the nearer end), `previewMode` and `alignNew
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
 Default Graphic Style.
-Every new document resets [new art](#new-art) to its own starting look, as `paint.default` does with nothing
-selected: the fill, stroke and stroke options, the graphic style link, effects, opacity and blend mode set before do
-not carry into it. `file.new` (the New Document dialog, Home, scripts and MCP) and `file.newFromTemplate` both do this.
+`file.new` (the New Document dialog, Home, scripts and MCP) and `file.newFromTemplate` reset [new art](#new-art) to
+the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
+options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
 The look belongs to the app, so going back to a document that was already open keeps the current look.
-`document.open` and `document.activate` do not reset it.
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it.
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,

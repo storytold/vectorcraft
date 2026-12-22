@@ -11,8 +11,8 @@
 //!
 //! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
 //! redefined it) gives the reset that style's fills, strokes and effects instead. `file.new` and
-//! `file.newFromTemplate` reset new art too, so every new document starts with its own default
-//! look. Opening a file and switching documents keep the current look.
+//! `file.newFromTemplate` reset new art too, so the documents they make start with their own default
+//! look. Opening a file, switching documents and `edit.newDocumentFromState` keep the current look.
 //!
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
@@ -685,9 +685,10 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
-/// The defaults for new art reset (`paint.default`, and each new document as it is made): white
-/// fill and 1 pt black stroke in the document's color mode, no template, full opacity; in a document whose Default Graphic Style was redefined, that style's fills, strokes and effects
-/// at full opacity, not linked to the style.
+/// The defaults for new art reset (`paint.default`, `file.new`, `file.newFromTemplate` and Use
+/// Profile Defaults): white fill and 1 pt black stroke in the document's color mode, no template,
+/// full opacity; in a document whose Default Graphic Style was redefined, that style's fills,
+/// strokes and effects at full opacity, not linked to the style.
 pub(crate) fn reset(s: &mut Session) {
     let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
     s.paint.patterns.all_chosen();

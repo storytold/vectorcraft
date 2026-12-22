@@ -1184,7 +1184,7 @@ fn a_new_document_resets_styles_effects_transparency_and_stroke_options() {
 }
 
 /// New from Template makes a new document too, with the look its own Default Graphic Style gives.
-/// Opening a file, the template included, keeps the current look.
+/// Opening a file, the template included, and New Document from State keep the current look.
 #[test]
 fn new_from_template_resets_new_art_and_opening_a_file_keeps_it() {
     use vectorcraft_color::Paint;
@@ -1201,6 +1201,9 @@ fn new_from_template_resets_new_art_and_opening_a_file_keeps_it() {
     s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let chosen = s.paint.clone();
+    // A document made from a history state goes on with the work of that state.
+    s.execute("edit.newDocumentFromState", &json!({})).unwrap();
+    assert_eq!(s.paint, chosen, "a history state keeps the look");
 
     let file = |data: &Value| json!({"name": "look.vctemplate", "dataBase64": data});
     for data in [&shipped, &redefined] {
