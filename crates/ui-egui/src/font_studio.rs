@@ -5692,7 +5692,7 @@ mod tests {
 
     /// A point inside the canvas and clear of its scroll bars, near one of its corners, that no window layer such as the
     /// Create Font dialog covers.
-    fn canvas_point_beside_create_font(window: &crate::tests::panel_harness::Panel) -> egui::Pos2 {
+    pub(super) fn canvas_point_beside_create_font(window: &crate::tests::panel_harness::Panel) -> egui::Pos2 {
         let Some(canvas) = window.app().canvas_view().map(|view| view.rect) else { panic!("the canvas shows the document") };
         let (bar_x, bar_y) = window.app().canvas.scroll_bar_strips;
         let inner = egui::Rect::from_min_max(canvas.min, canvas.max - egui::vec2(bar_x, bar_y)).shrink(8.);

@@ -117,9 +117,10 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
         return;
     }
     let Some(state) = app.session.active() else { return };
-    // The end of the edit changes the document's revision, which starts the wait again.
-    if app.session.tool_editing() {
+    // Wait for tool edits and gestures to end before reading the drawing.
+    if app.session.tool_editing() || crate::canvas::in_gesture(app, ctx) {
         studio.live.due = None;
+        ctx.request_repaint_after_secs(DELAY as f32);
         return;
     }
     let now = ctx.input(|input| input.time);
@@ -165,7 +166,7 @@ fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<(P
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{settle_preview as draw, studio_with_a_clean_glyph};
+    use super::super::tests::{canvas_point_beside_create_font, settle_preview as draw, studio_with_a_clean_glyph};
     use crate::tests::panel_harness::Panel;
 
     const PICTURE: &str = "Font preview A";
@@ -222,6 +223,55 @@ mod tests {
         panel.advance(super::DELAY);
         panel.frame();
         assert!(panel.app().background.looking_up());
+    }
+
+    /// A changed sample waits for a canvas drag to end before it is drawn.
+    #[test]
+    fn a_change_waits_for_a_canvas_drag() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(40., 60., 200., 300.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        let mut app = crate::VectorcraftApp::new(session, Default::default());
+        let uid = app.session.active().map(|state| state.uid);
+        app.ui.font_studio = Some(super::Studio { open: true, uid, family: "Proof".into(), margin: 50, ..Default::default() });
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, |app, ui| app.ui(ui));
+        panel.exact_window(egui::vec2(1200., 640.)).frame();
+        draw(&mut panel);
+        assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.as_ref().unwrap().lines, ["A"]);
+
+        edit(&mut panel, |studio| studio.sample = "AA".into());
+        panel.frame();
+        let start = canvas_point_beside_create_font(&panel);
+        let center = panel.app().canvas_view().unwrap().rect.center();
+        let end = start + egui::vec2((center.x - start.x).signum() * 24., 0.);
+        panel.frame_with(vec![egui::Event::PointerMoved(start)]);
+        panel.press_at_next_frame(start);
+        panel.frame_with(vec![egui::Event::PointerMoved(end)]);
+        assert!(crate::canvas::in_gesture(&panel.app(), panel.ctx()));
+        for _ in 0..2 {
+            panel.advance(super::DELAY * 2.);
+            panel.frame();
+            let app = panel.app();
+            assert!(crate::canvas::in_gesture(&app, panel.ctx()));
+            assert!(!app.session.tool_editing());
+            let live = &app.ui.font_studio.as_ref().unwrap().live;
+            assert!(live.running.is_none());
+            assert_eq!(live.shown.as_ref().unwrap().lines, ["A"]);
+        }
+
+        panel.release();
+        assert!(!crate::canvas::in_gesture(&panel.app(), panel.ctx()));
+        draw(&mut panel);
+        assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().live.shown.as_ref().unwrap().lines, ["AA"]);
     }
 
     /// Switching drawings while a job runs drops its result, and the first drawing is drawn again on return.
