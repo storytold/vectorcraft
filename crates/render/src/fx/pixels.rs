@@ -444,7 +444,7 @@ impl Renderer {
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k) = (e.image.clone(), e.top_left(f.view, f.output), e.k);
-            crate::paint::add_decode_failures(e.failed);
+            e.failed.count_again();
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
@@ -492,7 +492,7 @@ impl Renderer {
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let ((mut pm, grid), lobe_fallback) = with_lobe_fallback(|| self.pixel_source(&draw, content, &chain, paint));
-        let failed = crate::paint::decode_failures() - decoded;
+        let failed = crate::paint::DecodeFailures::since(decoded);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
@@ -564,7 +564,7 @@ impl Renderer {
                 made,
                 inputs,
                 moved,
-                failed,
+                failed: failed.clone(),
                 lobe_fallback,
                 rasterize_band_fallbacks: band_fallbacks,
                 band_request,
@@ -617,7 +617,7 @@ impl Renderer {
         note_band_work_fallback(work_fallback);
         crate::pattern::note_still_in_draft(showed_still);
         self.stats.contour_fallbacks += contour_fallbacks;
-        crate::paint::add_decode_failures(failed);
+        failed.count_again();
         if lobe_fallback {
             note_lobe_fallback();
         }
@@ -707,7 +707,7 @@ impl Renderer {
             content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
         {
             note_band_work_fallback(work_fallback);
-            crate::paint::add_decode_failures(failed);
+            failed.count_again();
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -734,7 +734,7 @@ impl Renderer {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
-                crate::paint::decode_failures() - failures,
+                crate::paint::DecodeFailures::since(failures),
                 left_out,
                 showed_still,
                 lobe_fallback,
@@ -1505,7 +1505,7 @@ impl Renderer {
         let mut total_charge = (0_u128, 0_u128);
         let live = (self.twice_drawn, self.offscreen_live, self.offscreen_budget);
         let (stats, image_left_out) = (self.stats, self.image_left_out);
-        let failures = crate::paint::decode_failures();
+        let failures = crate::paint::DecodeMark::now();
         let work_fallbacks = band_work_fallbacks();
         let band_fallbacks = rasterize_band_fallbacks();
         let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
@@ -1562,7 +1562,7 @@ impl Renderer {
         self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(extra_stacks);
         if let Some(rejection) = rejection {
             (self.stats, self.image_left_out) = (stats, image_left_out);
-            crate::paint::restore_decode_failures(failures);
+            failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_tile_counts(tile_counts.0, tile_counts.1);

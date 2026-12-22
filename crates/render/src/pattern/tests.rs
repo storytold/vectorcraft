@@ -405,6 +405,38 @@ fn kept_tiles_count_the_images_they_could_not_decode() {
     assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
 }
 
+/// A pattern whose art is an image there is no room to decode: every frame that draws the pattern
+/// names it ([`crate::DecodeFailures`]), from a new tile or from the tile kept.
+#[test]
+fn kept_tiles_name_the_images_there_was_no_room_to_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(10, 10, image::Rgba([151, 22, 93, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let blob = ImageBlob::new("image/png", png);
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (named, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert("plum".into(), blob.clone());
+        let im =
+            ImageObject { key: "plum".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let start = tiles_rasterized();
+        let named = crate::with_decode_room(0, || {
+            [0, 1, 2].map(|_| {
+                let before = crate::decode_failures();
+                frame(&mut r, &d, 1.0);
+                crate::DecodeFailures::since(before).no_room_for(&blob)
+            })
+        });
+        (named, tiles_rasterized() - start)
+    });
+    assert_eq!(named, [true; 3]);
+    assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
+}
+
 /// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
 #[test]
 fn kept_tiles_report_a_stroke_lobe_fallback() {

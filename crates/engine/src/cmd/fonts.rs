@@ -539,6 +539,7 @@ pub(super) fn printed_art(
         fallbacks: walk.fallbacks.unwrap_or_default(),
         images: walk.images.unwrap_or_default().into_values().collect(),
         missing_image: walk.missing_image,
+        objects: walk.objects,
     }
 }
 
@@ -551,6 +552,8 @@ pub(super) struct PrintedArt {
     pub images: Vec<PrintedImage>,
     /// Whether the document doesn't hold the pixels of an image that prints.
     pub missing_image: bool,
+    /// The objects that print.
+    pub objects: HashSet<NodeId>,
 }
 
 /// The pixels of an image that prints.
@@ -667,6 +670,8 @@ struct Printed<'a> {
     missing_image: bool,
     /// Whether the walk is in an object with raster effects, while [`Printed::images`] are collected.
     in_effect: bool,
+    /// [`PrintedArt::objects`], while the images are collected.
+    objects: HashSet<NodeId>,
     /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
     /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
     force_pattern_roots: bool,
@@ -845,6 +850,7 @@ impl<'a> Printed<'a> {
             separations: false,
             missing_image: false,
             in_effect: false,
+            objects: HashSet::new(),
             force_pattern_roots: false,
             painting: true,
             knockout: d.page_knockout,
@@ -985,6 +991,9 @@ impl<'a> Printed<'a> {
             // Overset text paints nothing, but retain its output findings without recursing.
             self.overset_text_findings(n, a);
             return;
+        }
+        if self.images.is_some() && self.painting {
+            self.objects.insert(n.id);
         }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);

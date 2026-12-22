@@ -2492,6 +2492,59 @@ fn rasters_drawn_from_a_kept_rasterize_image_count_the_images_it_could_not_decod
     assert_eq!((r.shadows.len(), r.pixel_fx.len()), (1, 1), "the later frames draw from the rasters kept");
 }
 
+/// An image that there is no room to decode, with Rasterize, a drop shadow and a blur: every
+/// frame names it ([`crate::DecodeFailures`]), also when the shadow and the blurred content are
+/// drawn from the rasters kept, and the store doesn't note it.
+#[test]
+fn kept_rasters_name_the_images_there_was_no_room_to_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    let mut png = vec![];
+    image::RgbaImage::from_pixel(40, 40, image::Rgba([23, 147, 89, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let blob = ImageBlob::new("image/png", png);
+    let other = ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec());
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert("green".into(), blob.clone());
+    let im = ImageObject {
+        key: "green".into(),
+        width: 40,
+        height: 40,
+        xf: Affine::translate((30.0, 30.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+    n.appearance.effects = [
+        ("rasterize", json!({"background": "white"})),
+        ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 1, "color": "#0000ff"})),
+        ("blur.gaussian", json!({"radius": 4.0})),
+    ]
+    .into_iter()
+    .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+    .collect();
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let _fonts = fonts_steady();
+    let frames = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        crate::with_decode_room(0, || {
+            [0, 1, 2].map(|_| {
+                let (before, decodes) = (crate::decode_failures(), crate::image_decodes());
+                r.render(&d, 100, 100, Affine::IDENTITY, &opts);
+                (crate::DecodeFailures::since(before), crate::image_decodes() - decodes)
+            })
+        })
+    });
+    for (frame, (failed, decodes)) in frames.iter().enumerate() {
+        assert_eq!(*decodes > 0, frame == 0, "frame {frame}: the later frames draw from the rasters kept");
+        assert!(failed.any() && failed.no_room_for(&blob) && !failed.no_room_for(&other), "frame {frame}");
+        assert!(failed.no_room_outside([&other]) && !failed.no_room_outside([&other, &blob]), "frame {frame}");
+    }
+    assert_eq!(crate::image_known_decodable(&blob), None, "it may be decoded once there is room");
+}
+
 /// An export draws a Rasterize image over the pixel budget on its own grid in bands, and the
 /// raster kept from that draw counts the images the bands could not decode: later frames drawn
 /// from it count them too.

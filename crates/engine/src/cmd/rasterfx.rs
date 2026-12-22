@@ -1031,11 +1031,13 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !below && let Some(g) = split_items(out, n) {
         return Some(walk(out, &g, report).unwrap_or(g));
     }
+    let undecoded = vectorcraft_render::decode_failures();
     // An image that can't be made leaves the object as it is (the writer reports its effects).
     let mut v = n.clone();
     strip_raster(&mut v, false);
     let mut m = if below {
         let images = below_images(out, n, report.png_compression, report.shadow_cache.as_mut())?;
+        report.record_lost(n, undecoded);
         if report.svg_previews.is_some() {
             report.record_svg_previews(out, &effect_source(n), &images);
         }
@@ -1050,6 +1052,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         m
     } else {
         let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+        report.record_lost(n, undecoded);
         report.record(n, &image);
         replace_with_image(v, image)
     };
@@ -1111,13 +1114,22 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
             v.kind = NodeKind::Group { children: vec![], clip: false };
             return Some(v);
         }
+        let undecoded = vectorcraft_render::decode_failures();
         let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+        report.record_lost(n, undecoded);
         // The placements share one image: its resolution is the first one's.
         let first = match &image.kind {
             NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
             _ => &image,
         };
         report.record(n, first);
+        vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && let Some(blob) = out.image_blob(im)
+            {
+                report.staged_images.push(blob.clone());
+            }
+        });
         let mut m = replace_with_image(v, image);
         staged_mask(out, &mut m, report);
         return Some(m);
@@ -1219,9 +1231,23 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
+    flatten_raster_effects_noting(doc).0
+}
+
+/// [`flatten_raster_effects`], with the images that failed to decode in the effects of each object
+/// that lost any, and the images that staging makes for later effects. A piece the flattening
+/// makes is listed as the innermost object of `doc` around it.
+pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>, RasterImageNotes) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
-    flatten(doc, &mut FlattenReport::new(Which::All, doc))
+    let mut report = FlattenReport::new(Which::All, doc);
+    let flat = flatten(doc, &mut report);
+    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+}
+
+pub(super) struct RasterImageNotes {
+    pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
+    pub staged_images: Vec<ImageBlob>,
 }
 
 #[cfg(test)]

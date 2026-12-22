@@ -350,10 +350,9 @@ pub(crate) struct PixelEntry {
     /// rasters made before their objects moved: only a frame rendered while interacting draws
     /// it.
     pub(super) moved: bool,
-    /// How many images in the content failed to decode while the raster was made
-    /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
-    /// again ([`crate::paint::add_decode_failures`]).
-    pub(super) failed: u64,
+    /// The images in the content that failed to decode while the raster was made: each frame that
+    /// draws the raster counts them again ([`crate::paint::DecodeFailures::count_again`]).
+    pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each draw of this raster reports.

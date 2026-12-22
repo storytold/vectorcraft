@@ -503,9 +503,9 @@ pub fn image_decodable(blob: &ImageBlob) -> bool {
     if let Some(decodes) = image_known_decodable(blob) {
         return decodes;
     }
-    let failures = crate::paint::decode_failures();
+    let failures = crate::paint::DecodeMark::now();
     let _ = crate::blobs::blob_pixmap(blob, false);
-    crate::paint::restore_decode_failures(failures);
+    failures.restore();
     image_known_decodable(blob) != Some(false)
 }
 
@@ -957,6 +957,23 @@ mod tests {
         s.set_budget(400);
         assert!(s.peek(&key("b")).is_none() && s.peek(&key("c")).is_some(), "now b goes first");
         assert_eq!(s.bytes(), 400);
+    }
+
+    /// An image that [`image_decodable`] has no room to decode is taken to decode, and is neither
+    /// counted nor named as one that a draw left out.
+    #[test]
+    fn asking_whether_an_image_decodes_names_no_failure() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(7, 5, image::Rgba([64, 9, 177, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let before = crate::decode_failures();
+        assert!(crate::with_decode_room(0, || image_decodable(&blob)));
+        assert!(!crate::DecodeFailures::since(before).any());
+        crate::paint::add_decode_failures(1);
+        let failed = crate::DecodeFailures::since(before);
+        assert!(failed.any() && !failed.no_room_for(&blob));
     }
 
     /// Pixels kept for a first frame are dropped at once when the budget has no room for them,

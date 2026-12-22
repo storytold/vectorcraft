@@ -704,3 +704,117 @@ fn a_damaged_image_under_a_raster_effect_is_named_where_it_prints() {
         }
     }
 }
+
+/// How many times `file.print` notes an undecoded image in a live PDF of artboard `range`.
+fn live_print_notes(s: &mut Session, range: &str) -> usize {
+    let p = json!({"format": "pdf", "settings": {"artboards": "range", "range": range}});
+    undecoded_notes(&s.execute("file.print", &p).unwrap())
+}
+
+/// A raster effect leaves out an image that there is no memory to decode while it draws. A print
+/// of the artboard that shows it notes that once, a print of another raster effect doesn't, and
+/// neither does a print made once there is memory.
+#[test]
+fn an_image_a_raster_effect_had_no_room_to_decode_is_named_where_it_prints() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 2})).unwrap();
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let id = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    move_to(&mut s, id, boards[1].x0 + 20.0, boards[1].y0 + 20.0);
+    let other = s.execute("shape.rectangle", &json!({"x": boards[0].x0 + 30.0, "y": boards[0].y0 + 30.0, "width": 20, "height": 20})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [other["id"]], "params": {"radius": 2}})).unwrap();
+    let r = s.execute("shape.rectangle", &json!({"x": boards[1].x0 + 50.0, "y": boards[1].y0 + 20.0, "width": 20, "height": 20})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [id.0, r["id"]]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+    // An image that can be decoded and that nothing has decoded yet.
+    let mut png = vec![];
+    image::RgbImage::from_pixel(16, 8, image::Rgb([37, 118, 201])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let blob = vectorcraft_doc::ImageBlob::new("image/png", png);
+    let key = blob.content_key();
+    let state = s.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut state.doc);
+    doc.images.insert(key.clone(), blob);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("{id:?} is not an image") };
+    im.key = key;
+    state.revision += 1;
+    for (range, notes) in [("1", 0), ("2", 1)] {
+        assert_eq!(vectorcraft_render::with_decode_room(0, || live_print_notes(&mut s, range)), notes, "artboards {range} without room");
+    }
+    for range in ["1", "2"] {
+        assert_eq!(live_print_notes(&mut s, range), 0, "artboards {range} with room");
+    }
+}
+
+/// Rasterize makes an image that a Transform after it moves, and the group's blur draws that
+/// image. The document holds no image to name when there is no memory to decode it, and a print of
+/// the group still notes that one is missing, while a print of another raster effect doesn't.
+#[test]
+fn an_image_one_raster_effect_makes_for_another_is_named_when_there_is_no_room_to_decode_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 2})).unwrap();
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let other = s.execute("shape.rectangle", &json!({"x": boards[0].x0 + 30.0, "y": boards[0].y0 + 30.0, "width": 20, "height": 20})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [other["id"]], "params": {"radius": 2}})).unwrap();
+    let art = json!({"x": boards[1].x0 + 20.0, "y": boards[1].y0 + 20.0, "width": 23, "height": 17});
+    let made = s.execute("shape.rectangle", &art).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [made], "color": "#2b7f63"})).unwrap();
+    for (effect, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 9}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [made], "params": params, "item": null})).unwrap();
+    }
+    let r = s.execute("shape.rectangle", &json!({"x": boards[1].x0 + 60.0, "y": boards[1].y0 + 20.0, "width": 20, "height": 20})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [made, r["id"]]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+    for (range, notes) in [("1", 0), ("2", 1)] {
+        assert_eq!(vectorcraft_render::with_decode_room(0, || live_print_notes(&mut s, range)), notes, "artboards {range} without room");
+    }
+    assert_eq!(live_print_notes(&mut s, "2"), 0, "with room");
+}
+
+/// A Transform group's copies contain a blur that draws a staged image. If there is no room to
+/// decode the image, only a print of the Transform group's artboard notes the loss.
+#[test]
+fn a_transform_group_is_named_where_it_prints_when_there_is_no_room_to_decode_a_staged_image() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 2})).unwrap();
+    let boards: Vec<_> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect).collect();
+    let other = s.execute("shape.rectangle", &json!({"x": boards[0].x0 + 30.0, "y": boards[0].y0 + 30.0, "width": 20, "height": 20})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [other["id"]], "params": {"radius": 2}})).unwrap();
+    let art = json!({"x": boards[1].x0 + 20.0, "y": boards[1].y0 + 20.0, "width": 23, "height": 17});
+    let made = s.execute("shape.rectangle", &art).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [made], "color": "#4d8cbe"})).unwrap();
+    for (effect, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 9}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [made], "params": params, "item": null})).unwrap();
+    }
+    let group = s.execute("object.group", &json!({"ids": [made]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+    let outer = s.execute("object.group", &json!({"ids": [group]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [outer], "params": {"moveH": 5, "copies": 1}})).unwrap();
+    for (range, notes) in [("1", 0), ("2", 1)] {
+        assert_eq!(vectorcraft_render::with_decode_room(0, || live_print_notes(&mut s, range)), notes, "artboards {range} without room");
+    }
+}
+
+/// A staged image that a later effect cannot decode counts even when the document already stores
+/// the same pixels without showing them anywhere.
+#[test]
+fn a_staged_image_with_unused_matching_content_is_named_when_there_is_no_room_to_decode_it() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let made = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 24, "height": 18})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [made], "color": "#783d91"})).unwrap();
+    for (effect, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 9}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "ids": [made], "params": params, "item": null})).unwrap();
+    }
+    // Flatten just the staged effect to obtain its encoded image before the blur draws it.
+    let flat = crate::cmd::rasterfx::flatten_raster_effects(&s.doc().unwrap().doc).unwrap();
+    assert_eq!(flat.images.len(), 1);
+    let blob = flat.images.values().next().unwrap().clone();
+    let r = s.execute("shape.rectangle", &json!({"x": 60, "y": 20, "width": 20, "height": 20})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [made, r["id"]]})).unwrap()["id"].clone();
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "ids": [group], "params": {"radius": 2}})).unwrap();
+    let state = s.doc_mut().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut state.doc);
+    doc.images.insert(blob.content_key(), blob);
+    state.revision += 1;
+    assert_eq!(vectorcraft_render::with_decode_room(0, || live_print_notes(&mut s, "1")), 1);
+}

@@ -135,7 +135,7 @@ impl Renderer {
                 e.stamp = stamp;
                 self.stats.moved += usize::from(e.moved);
                 self.stats.contour_fallbacks += e.contour_fallbacks;
-                crate::paint::add_decode_failures(e.failed);
+                e.failed.count_again();
                 if e.lobe_fallback {
                     note_lobe_fallback();
                 }
@@ -228,7 +228,7 @@ impl Renderer {
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
-                let failed = crate::paint::decode_failures() - decoded;
+                let failed = crate::paint::DecodeFailures::since(decoded);
                 let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
                 self.image_left_out = outer_image_left_out.map(|outer| outer || image_left_out);
                 // A silhouette drawn over moved rasters makes a moved shadow.

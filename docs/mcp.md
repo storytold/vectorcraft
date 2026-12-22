@@ -17352,7 +17352,8 @@ that print, and the type in the symbols, patterns, scatter brushes, opacity mask
 prints. The warnings also give the ids of the area type and type on a path that print and whose text doesn't fit
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). Both commands say once when an
-image that prints can't be decoded or isn't in the document. `file.print` doesn't say it of a JPEG whose data the
+image that prints can't be decoded or isn't in the document. `file.print` also says it when a raster effect that
+prints left an image out because there was no memory to decode it. It doesn't say it of a JPEG whose data the
 PDF holds as it is, or of an overprinting colorized image that puts no ink on the PDF pages printed. `print.preview`
 doesn't either without a flattener preset; with one, and in PostScript, it names them, and the hidden images of
 pattern tiles, without working out which images the flattener draws. The warnings of `file.print` and `print.preview`

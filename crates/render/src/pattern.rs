@@ -51,11 +51,11 @@ type TileKey = (
     Option<(u8, bool)>,
 );
 
-/// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
+/// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour fallback and Rasterize band
 /// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
 /// an image was left out, whether Low-quality 3D can change the tile, whether it holds editor marks, and whether it
 /// fell back from the round lobe inside tight curves.
-type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize, u64, bool), bool, bool, bool, bool);
+type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64, bool), bool, bool, bool, bool);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -111,10 +111,9 @@ struct TileEntry {
     sx: f64,
     sy: f64,
     pixmap: Arc<Pixmap>,
-    /// How many images in the art failed to decode while the tile was drawn
-    /// ([`crate::paint::decode_failures`]): each frame that draws from the tile counts them
-    /// again ([`crate::paint::add_decode_failures`]).
-    failed: u64,
+    /// The images in the art that failed to decode while the tile was drawn: each frame that draws
+    /// from the tile counts them again ([`crate::paint::DecodeFailures::count_again`]).
+    failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
@@ -584,7 +583,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback),
+                        (e.failed.clone(), e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -612,7 +611,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             HITS.set(HITS.get() + 1);
             *contour_fallbacks += fallbacks;
             keep_marks(editor_marks);
-            crate::paint::add_decode_failures(failed);
+            failed.count_again();
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -656,7 +655,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             };
             keep_marks(editor_marks);
             *contour_fallbacks += fallbacks;
-            let failed = crate::paint::decode_failures() - before;
+            let failed = crate::paint::DecodeFailures::since(before);
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
             }

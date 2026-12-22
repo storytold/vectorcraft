@@ -1835,14 +1835,12 @@ fn opaque_tint_decode_reduction_converts_samples_before_averaging() {
             impl Drop for Restore {
                 fn drop(&mut self) {
                     crate::paint::TEST_ALLOWANCE.with(|v| v.set(None));
-                    crate::paint::TEST_ROOM.with(|v| v.set(None));
                 }
             }
             let _restore = Restore;
             crate::paint::TEST_ALLOWANCE.with(|v| v.set(Some(800 * 800)));
-            crate::paint::TEST_ROOM.with(|v| v.set(Some(0)));
-            assert_eq!(crate::paint::decode_reduced_tinted(&bytes, &tint).err(), Some(crate::paint::Undecoded::NoRoom));
-            crate::paint::TEST_ROOM.with(|v| v.set(None));
+            let refused = crate::paint::with_decode_room(0, || crate::paint::decode_reduced_tinted(&bytes, &tint));
+            assert_eq!(refused.err(), Some(crate::paint::Undecoded::NoRoom));
             let pm = crate::paint::decode_reduced_tinted(&bytes, &tint).unwrap();
             assert!(pm.width() < 800 && pm.height() < 800, "the decode allowance still reduces the image");
             let endpoint = color.to_rgb();
