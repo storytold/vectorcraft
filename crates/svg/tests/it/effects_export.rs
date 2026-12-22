@@ -1,10 +1,11 @@
 //! Live effects in SVG export: a fill or stroke's own raster effects become filters on that item's
 //! element, and geometry effects on type are baked through its outlines.
 
-use craft_geom::{Point, Rect, shapes};
+use craft_geom::{Affine, Point, Rect, shapes};
+use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, Node, NodeId, NodeKind, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ForeignAttribute, Node, NodeId, NodeKind, ObjectAttributes, RepeatSpec, TextObject};
 use vectorcraft_svg::{ExportOptions, export};
 
 fn doc_with(mut n: Node) -> Document {
@@ -251,4 +252,126 @@ fn painted_clipping_type_exports_with_group_effect() {
         painted_order(layer, false, &mut order);
     }
     assert_eq!(order, [('b', true), ('r', true), ('g', false)], "{svg}");
+}
+
+/// A URL, an SVG id, a class, data, an event and another application's attribute.
+fn attributes() -> ObjectAttributes {
+    ObjectAttributes {
+        url: "https://example.com/badge".into(),
+        svg_id: Some("badge".into()),
+        classes: vec!["mark".into()],
+        data: vec![("part".into(), "7".into())],
+        events: vec![("onclick".into(), "pick()".into())],
+        foreign: vec![ForeignAttribute { ns: "urn:plotter".into(), prefix: "plotter".into(), name: "pen".into(), value: "2".into() }],
+        ..Default::default()
+    }
+}
+
+/// Asserts that one element of `svg` has all of [`attributes`], with `id` as its id, that no id
+/// repeats, and that its URL links `links` elements, that one among them.
+fn assert_attributes_once(svg: &str, id: &str, links: usize, what: &str) {
+    let xml = roxmltree::Document::parse(svg).unwrap_or_else(|e| panic!("{what}: {e}: {svg}"));
+    let holders: Vec<_> = xml.descendants().filter(|e| e.attribute("data-part").is_some()).collect();
+    let [holder] = holders.as_slice() else { panic!("{what}: {} elements have the data: {svg}", holders.len()) };
+    assert_eq!(holder.attribute("data-part"), Some("7"), "{what}: {svg}");
+    assert_eq!(holder.attribute("id"), Some(id), "{what}: {svg}");
+    let mut ids = std::collections::HashSet::new();
+    for id in xml.descendants().filter_map(|e| e.attribute("id")) {
+        assert!(ids.insert(id), "{what}: duplicate id {id}: {svg}");
+    }
+    assert_eq!(holder.attribute("class"), Some("mark"), "{what}: {svg}");
+    assert_eq!(holder.attribute("onclick"), Some("pick()"), "{what}: {svg}");
+    assert_eq!(holder.attribute(("urn:plotter", "pen")), Some("2"), "{what}: {svg}");
+    let link = |e: &roxmltree::Node<'_, '_>| e.attribute(("http://www.w3.org/1999/xlink", "href")) == Some("https://example.com/badge");
+    assert!(holder.ancestors().any(|e| e.has_tag_name(("http://www.w3.org/2000/svg", "a")) && link(&e)), "{what}: {svg}");
+    assert_eq!(xml.descendants().filter(link).count(), links, "{what}: {svg}");
+    assert_eq!(svg.matches("onclick=").count(), 1, "{what}: {svg}");
+}
+
+/// Type, an image, symbol instances and a repeat of a named square reshaped by a geometry effect,
+/// copied with a drop shadow, copied and recolored by a color adjustment, or in a group with a
+/// geometry effect (type), keep their attributes on one element, with their SVG id or, without one,
+/// their layer name as its id.
+#[test]
+fn objects_drawn_through_their_outlines_keep_their_attributes() {
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let offset = || Effect { params: json!({"offset": 2}), ..fx("path.offsetPath") };
+    let copied = || vec![fx("stylize.dropShadow"), Effect { params: json!({"moveH": 60, "copies": 2}), ..fx("distort.transform") }];
+    let image = vectorcraft_doc::ImageObject {
+        key: "photo".into(),
+        width: 20,
+        height: 20,
+        xf: Affine::translate((20.0, 20.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut leaf = Node::path(NodeId(1001), shapes::rectangle(Rect::new(20.0, 20.0, 30.0, 30.0)), red.clone());
+    leaf.name = Some("Leaf".into());
+    let kinds = [
+        ("repeat", NodeKind::Repeat(RepeatSpec::grid(vec![std::sync::Arc::new(leaf)], 5.0, 5.0))),
+        ("type", NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Hi", CharStyle { size: 40.0, ..Default::default() })))),
+        ("image", NodeKind::Image(Box::new(image))),
+        ("symbol instance", NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY }),
+        ("instance of two squares", NodeKind::SymbolInstance { symbol: "Pair".into(), xf: Affine::IDENTITY }),
+    ];
+    for (kind, node) in kinds {
+        let levels = || Effect { params: json!({"outputBlack": 40}), ..fx("adjust.levels") };
+        let mut cases =
+            vec![("reshaped", vec![offset()]), ("copied", copied()), ("copied and recolored", copied().into_iter().chain([levels()]).collect())];
+        if matches!(node, NodeKind::SymbolInstance { .. }) {
+            cases.push(("copied without a shadow and recolored", copied().into_iter().skip(1).chain([levels()]).collect()));
+        }
+        for (case, effects) in cases {
+            let mut n = Node::new(NodeId(0), node.clone());
+            n.appearance.effects = effects;
+            n.extras_mut().attrs = Some(Box::new(attributes()));
+            let mut d = doc_with(n);
+            d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1, 2, 3]));
+            let mut square = |x| std::sync::Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0)), red.clone()));
+            let (mark, squares) = (square(20.0), vec![square(20.0), square(45.0)]);
+            let pair = std::sync::Arc::new(Node::group(d.alloc_id(), squares));
+            for (name, art) in [("Mark", mark), ("Pair", pair)] {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art });
+            }
+            assert_attributes_once(&export(&d, &ExportOptions::default()), "badge", 1, &format!("{case} {kind}"));
+            let id = d.layers[0].children().unwrap()[0].id;
+            let n = d.node_mut(id).unwrap();
+            n.name = Some("Badge mark".into());
+            n.edit_attrs(|a| a.svg_id = None);
+            assert_attributes_once(&export(&d, &ExportOptions::default()), "Badge_mark", 1, &format!("{case} named {kind}"));
+        }
+        if kind == "type" {
+            let mut n = Node::new(NodeId(1000), node);
+            n.extras_mut().attrs = Some(Box::new(attributes()));
+            let mut group = Node::group(NodeId(0), vec![std::sync::Arc::new(n)]);
+            group.appearance.effects.push(offset());
+            assert_attributes_once(&export(&doc_with(group), &ExportOptions::default()), "badge", 1, "type in a reshaped group");
+        }
+    }
+}
+
+/// Clipping type with a geometry effect, filled and stroked: its fill and its stroke link to the
+/// URL, and only the fill has the other attributes, whether the effect is the type's or its
+/// group's.
+#[test]
+fn reshaped_clipping_type_writes_its_attributes_once() {
+    for own in [true, false] {
+        let offset = Effect { params: json!({"offset": 1}), ..fx("path.offsetPath") };
+        let green = Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+        let style = CharStyle { size: 40.0, stroke: green, stroke_width: 2.0, ..Default::default() };
+        let mut text = Node::new(NodeId(1000), NodeKind::Text(Box::new(TextObject::point(Point::new(5.0, 60.0), "II", style))));
+        text.extras_mut().attrs = Some(Box::new(attributes()));
+        if own {
+            text.appearance.effects.push(offset.clone());
+        }
+        let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = Node::path(NodeId(1001), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), red);
+        let mut clip = Node::group(NodeId(0), vec![std::sync::Arc::new(text), std::sync::Arc::new(square)]);
+        clip.set_clips(true);
+        if !own {
+            clip.appearance.effects.push(offset);
+        }
+        assert_attributes_once(&export(&doc_with(clip), &ExportOptions::default()), "badge", 2, if own { "type" } else { "group" });
+    }
 }

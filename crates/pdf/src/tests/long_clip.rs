@@ -103,6 +103,67 @@ fn an_opaque_image_in_a_long_clipping_path_is_drawn_part_by_part() {
     assert_eq!(pdf.matches("/Subtype/Image").count(), 1, "the parts draw one image");
 }
 
+/// Puts the image of a document of [`squares`] in one more clip group, whose clipping path is bars
+/// across the document, one for each `pitch` of its height and half as high. `change` changes that
+/// path and the group first.
+fn in_bars(d: &mut Document, pitch: f64, change: impl FnOnce(&mut Node, &mut Node)) {
+    let bar = |i: u32| shapes::rectangle(Rect::new(0.0, f64::from(i) * pitch, 600.0, (f64::from(i) + 0.5) * pitch)).subpaths;
+    let path = PathData::new((0..(600.0 / pitch) as u32).flat_map(bar).collect());
+    let mut clip = Node::new(d.alloc_id(), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+    let outer = d.layers[0].children().unwrap()[0].id;
+    let image = d.node(outer).unwrap().children().unwrap()[1].id;
+    let image = d.remove(image).unwrap();
+    let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![], clip: true });
+    change(&mut clip, &mut group);
+    let NodeKind::Group { children, .. } = &mut group.kind else { panic!("not a group") };
+    children.extend([Arc::new(clip), image]);
+    d.insert(Some(outer), 1, group).unwrap();
+}
+
+/// An image that a flattener clips to the pixels its art paints is in two clipping paths: every part
+/// is in both, so the gaps of the inner one stay open.
+#[test]
+fn an_opaque_image_in_two_clipping_paths_is_drawn_part_by_part_in_both() {
+    // The outer path is long, and the inner one is short or long too (600 bars of over 1,200 pt).
+    for pitch in [100.0, 1.0] {
+        let mut d = squares(300, 255, |_, _| {});
+        in_bars(&mut d, pitch, |_, _| {});
+        let pdf = pdf(&d);
+        let outlines = clip_outlines(&pdf);
+        assert!(outlines.iter().all(|l| *l <= LONGEST), "{pitch}: {outlines:?}");
+        let parts = draws(&pdf);
+        assert!(parts > 1, "{pitch}");
+        assert_eq!(outlines.len(), 3 * parts, "{pitch}: each part has its rectangle and both paths");
+        assert_eq!(pdf.matches("/Subtype/Image").count(), 1, "{pitch}: the parts draw one image");
+        // No part of either path is left out.
+        let of_path = |i: usize| outlines.iter().skip(i).step_by(3).sum::<f64>();
+        assert!(of_path(1) >= 360_000.0, "{pitch}: {outlines:?}");
+        assert!(of_path(2) >= 1200.0 * 600.0 / pitch, "{pitch}: {outlines:?}");
+    }
+}
+
+/// An inner clip group that does more than clip is drawn as it is.
+#[test]
+fn an_inner_clip_group_that_paints_or_shows_through_keeps_the_long_clipping_path_whole() {
+    type Change = fn(&mut Node, &mut Node);
+    let filled: Change = |clip, _| clip.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let stroked: Change = |clip, _| clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.1).into();
+    let mask: Change = |_, group| group.extras_mut().mask = Some(Box::new(OpacityMask::new(shade(), true)));
+    let cases: [(&str, Change); 5] = [
+        ("a filled clipping path", filled),
+        ("a stroked clipping path", stroked),
+        ("an opacity mask", mask),
+        ("opacity", |_, group| group.opacity = 0.5),
+        ("a blend mode", |_, group| group.blend = BlendMode::Multiply),
+    ];
+    for (name, change) in cases {
+        let mut d = squares(300, 255, |_, _| {});
+        in_bars(&mut d, 100.0, change);
+        let outlines = clip_outlines(&pdf(&d));
+        assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), 1, "{name}: {outlines:?}");
+    }
+}
+
 #[test]
 fn a_short_clipping_path_is_written_whole() {
     let pdf = pdf(&squares(30, 255, |_, _| {}));

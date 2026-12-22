@@ -1113,42 +1113,127 @@ fn only_inherited_profile_text_keeps_its_implicit_normal_fill() {
 }
 
 #[test]
-fn a_changed_stroke_weight_keeps_its_weight_and_adopts_default_print_colors() {
+fn a_new_document_resets_a_changed_stroke_weight() {
     use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
-    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(3.0)));
+    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(1.0)));
 }
 
+/// Choosing the shipped colors by hand is a choice like any other: the new document's own color
+/// mode decides what new art starts with.
 #[test]
-fn a_new_document_keeps_even_an_explicit_choice_of_the_shipped_rgb_paints() {
+fn a_new_document_resets_an_explicit_choice_of_the_shipped_rgb_paints() {
+    use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     let rgb = vectorcraft_tools::PaintDefaults::default();
+    let (white, black) = (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
     s.execute("paint.setFill", &json!({"color": "#ffffff", "keepModel": true})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#000000", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
-    assert_eq!((&s.paint.fill, &s.paint.stroke), (&rgb.fill, &rgb.stroke));
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&white, &black));
     let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
-    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (rgb.fill, rgb.stroke, Some(1.0)));
+    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (white, black, Some(1.0)));
     s.execute("paint.default", &json!({})).unwrap();
-    let explicit = s.paint.clone();
     s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
-    assert_eq!(s.paint, explicit, "an explicit default reset is carried like the other chosen paints");
+    assert_eq!(s.paint, rgb, "Default Fill and Stroke of a CMYK document does not carry its colors into an RGB one");
 }
 
+/// The whole look of new art, chosen as a graphic style with nothing selected or inherited from the
+/// last selection, stays out of a new document.
 #[test]
-fn a_new_document_does_not_replace_the_stand_in_for_a_kept_pattern() {
+fn a_new_document_resets_styles_effects_transparency_and_stroke_options() {
+    use vectorcraft_color::{BlendMode, Color, Paint};
+    let print = (Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for (mode, (white, black)) in [("rgb", (Color::WHITE, Color::BLACK)), ("cmyk", print)] {
+        for inherited in [false, true] {
+            let mut s = new_doc(json!({}));
+            let mut run = |cmd: &str, p: Value| s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40}));
+            run("paint.setFill", json!({"color": "#ff0000"}));
+            run("paint.setStroke", json!({"color": "#0000ff"}));
+            run("stroke.set", json!({"weight": 5, "cap": "round", "dash": [4, 2]}));
+            run("effect.apply", json!({"effect": "stylize.dropShadow"}));
+            run("transparency.set", json!({"opacity": 50, "blend": "multiply"}));
+            run("graphicStyle.new", json!({"name": "Shadowed"}));
+            if inherited {
+                run("appearance.setNewArtBasic", json!({"on": false}));
+            } else {
+                run("select.none", json!({}));
+            }
+            run("graphicStyle.apply", json!({"name": "Shadowed"}));
+            let context = format!("{mode}, inherited: {inherited}");
+            assert_eq!((s.paint.style.as_deref(), s.paint.inherited), (Some("Shadowed"), inherited), "{context}");
+            assert_eq!((s.paint.opacity, s.paint.blend), (0.5, BlendMode::Multiply), "{context}");
+
+            s.execute("file.new", &json!({"colorMode": mode})).unwrap();
+            let (fill, stroke) = (Paint::solid(white), Paint::solid(black));
+            let starting = vectorcraft_tools::PaintDefaults { fill: fill.clone(), stroke: stroke.clone(), ..Default::default() };
+            assert_eq!(s.paint, starting, "{context}");
+            let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+            assert_eq!(look(&s, id), (fill, stroke, Some(1.0)), "{context}");
+            let n = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap();
+            assert!(n.appearance.effects.is_empty() && n.extras().graphic_style.is_none(), "{context}");
+            assert_eq!((n.opacity, n.blend), (1.0, BlendMode::Normal), "{context}");
+            let line = n.appearance.stroke().unwrap();
+            assert_eq!((line.cap, line.dash.is_none()), (vectorcraft_doc::LineCap::Butt, true), "{context}");
+        }
+    }
+}
+
+/// New from Template makes a new document too, with the look its own Default Graphic Style gives.
+/// Opening a file, the template included, and New Document from State keep the current look.
+#[test]
+fn new_from_template_resets_new_art_and_opening_a_file_keeps_it() {
     use vectorcraft_color::Paint;
+    let mut s = new_doc(json!({}));
+    let shipped = s.execute("document.serialize", &json!({"format": "template"})).unwrap()["dataBase64"].clone();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 0.25})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style"})).unwrap();
+    let red = s.paint.stroke.clone();
+    let redefined = s.execute("document.serialize", &json!({"format": "template"})).unwrap()["dataBase64"].clone();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    let chosen = s.paint.clone();
+    // A document made from a history state goes on with the work of that state.
+    s.execute("edit.newDocumentFromState", &json!({})).unwrap();
+    assert_eq!(s.paint, chosen, "a history state keeps the look");
+
+    let file = |data: &Value| json!({"name": "look.vctemplate", "dataBase64": data});
+    for data in [&shipped, &redefined] {
+        s.execute("document.open", &file(data)).unwrap();
+        assert_eq!(s.paint, chosen, "opening a file keeps the look");
+    }
+    s.execute("file.newFromTemplate", &file(&redefined)).unwrap();
+    assert_eq!((&s.paint.fill, &s.paint.stroke, s.paint.stroke_width), (&Paint::None, &red, 0.25));
+    s.execute("file.newFromTemplate", &file(&shipped)).unwrap();
+    assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
+    // A template that does not read makes no document, so the look stays.
+    s.paint = chosen.clone();
+    assert!(s.execute("file.newFromTemplate", &json!({"name": "look.vctemplate", "dataBase64": "AAAA"})).is_err());
+    assert_eq!(s.paint, chosen);
+}
+
+/// The look belongs to the app: going back to an older document neither brings back the look it was
+/// left with nor a pattern taken out of it.
+#[test]
+fn a_new_document_resets_a_pattern_fill_and_going_back_keeps_the_new_look() {
+    use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
-    let white = s.paint.fill.clone();
+    let white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
     s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
     assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
-    assert_eq!(s.paint.fill, white, "the pattern's previous paint is kept even when it equals the shipped default");
+    assert_eq!(s.paint.fill, white, "not the paint kept behind the pattern");
+    let starting = s.paint.clone();
     assert!(s.set_active(0));
-    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+    assert_eq!(s.paint, starting);
 }
 
 #[test]
@@ -1270,7 +1355,7 @@ fn normal_style_redefinition_and_clear_overrides_share_the_document_default_colo
 
 #[test]
 fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke() {
-    use vectorcraft_color::Paint;
+    use vectorcraft_color::{Color, Paint};
     let (mut s, _, _root) = with_profiles("default-style");
     // The Print profile's Default Graphic Style becomes no fill and a 0.25 pt red stroke.
     s.execute("file.newProfiles.edit", &json!({"name": "Print"})).unwrap();
@@ -1289,7 +1374,6 @@ fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke
     s.execute("document.save", &json!({})).unwrap();
     s.execute("select.none", &json!({})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
-    let green = s.paint.fill.clone();
 
     // A document from the Print profile starts with the style's fill, stroke and weight, and its art takes them.
     s.execute("file.new", &json!({"profile": "Print", "colorMode": "cmyk"})).unwrap();
@@ -1311,16 +1395,17 @@ fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke
     // The new art is not linked to the style.
     assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().extras().graphic_style.is_none());
 
-    // A profile with the shipped style, here converted to CMYK, leaves the fill and stroke the user chose.
+    // A profile with the shipped style, here converted to CMYK, starts with white and 1 pt black,
+    // whatever fill the user chose.
     s.execute("select.none", &json!({})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#00ff00", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({"profile": "Mobile", "colorMode": "cmyk"})).unwrap();
     assert_eq!(s.doc().unwrap().doc.color_mode, ColorMode::Cmyk);
-    assert_eq!(s.paint.fill, green);
-    // So does a document without a profile, and Default Fill and Stroke there gives white and 1 pt black.
+    let (white, black) = (Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    assert_eq!((&s.paint.fill, &s.paint.stroke, s.paint.stroke_width), (&Paint::solid(white), &Paint::solid(black), 1.0));
+    // So does a document without a profile.
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({})).unwrap();
-    assert_eq!(s.paint.fill, green);
-    s.execute("paint.default", &json!({})).unwrap();
     assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
 }
 

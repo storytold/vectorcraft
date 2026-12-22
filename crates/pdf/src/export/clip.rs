@@ -3,12 +3,15 @@
 //! Some PDF renderers rasterize a path within a fixed number of pixels along its outline (2^22),
 //! and drop the end of a path that crosses more: the art under such a clipping path then loses
 //! whole areas, at high resolutions only. An opaque image in a clipping path that long is drawn
-//! once for each part of the path instead, each part within a rectangle of its own.
+//! once for each part of the path instead, each part within a rectangle of its own. An image in two
+//! clipping paths, one inside the other, is drawn once for each part of both.
+
+use std::sync::Arc;
 
 use kurbo::{ParamCurve, PathSeg, Point};
 
-use super::exporter::{ctm, to_path};
-use super::{Affine, BezPath, BlendMode, Exporter, Node, NodeKind, Path, PathEl, Rect, Shape, Surface, krilla};
+use super::exporter::{ctm, rule, to_path};
+use super::{Affine, BezPath, BlendMode, Exporter, FillRule, Node, NodeKind, Path, PathEl, Rect, Shape, Surface, krilla};
 
 /// The longest outline of one part, in points across and down the page: 2400 dpi crosses less than
 /// 2^22 pixels along it.
@@ -52,10 +55,11 @@ impl Limits {
 /// Closed contours, each a run of joined segments that ends where it starts.
 type Contours = Vec<Vec<PathSeg>>;
 
-/// A part of a clipping path: inside `area`, `path` covers what the whole path covers.
+/// A part of clipping paths inside one another: inside `area`, each of `paths` covers what that whole
+/// path covers.
 struct Part {
     area: Rect,
-    path: BezPath,
+    paths: Vec<BezPath>,
 }
 
 /// A line across the page that parts are cut along, and the side of it to cut off.
@@ -77,53 +81,76 @@ impl Cut {
 }
 
 impl Exporter<'_> {
-    /// Draws the art `rest` of a clip group in the clipping path `clip`, filled by `rule`, part by
-    /// part. `false`, with nothing drawn, when the path is short enough around the art on `page` to
-    /// write whole, or can't be divided ([`parts`]), or the art is not one opaque image, which can be
-    /// painted over itself where parts overlap.
-    pub(super) fn clipped_in_parts(
-        &mut self,
-        s: &mut Surface,
-        (clip, rule): (&BezPath, krilla::paint::FillRule),
-        rest: &[std::sync::Arc<Node>],
-        page: Rect,
-    ) -> bool {
+    /// Draws the art `rest` of a clip group in the clipping path `clip` part by part. `false`, with
+    /// nothing drawn, when the path is short enough around the art on `page` to write whole, or can't
+    /// be divided ([`parts`]), or the art is not one opaque image, which can be painted over itself
+    /// where parts overlap. The image can be in one more clip group ([`inner_clip`]): each part is
+    /// then in both clipping paths, so the gaps the inner one leaves stay open.
+    pub(super) fn clipped_in_parts(&mut self, s: &mut Surface, clip: &(BezPath, FillRule), rest: &[Arc<Node>], page: Rect) -> bool {
         let Some(limits) = Limits::on_page(Affine::scale(self.page_unit) * ctm(s)) else { return false };
-        if !limits.may_be_passed_by(clip) {
+        if !limits.may_be_passed_by(&clip.0) {
             return false;
         }
-        let Some(image) = self.one_opaque_image(rest) else { return false };
-        let shown = clip.control_box().intersect(page.inflate(1.0, 1.0)).intersect(image);
-        let Some(parts) = parts(clip, shown, limits) else { return false };
-        let paths: Option<Vec<(Path, Path)>> = parts.iter().map(|p| Some((to_path(s, &p.area.to_path(0.1))?, to_path(s, &p.path)?))).collect();
-        let Some(paths) = paths else { return false };
-        for (area, path) in paths {
+        let inner = inner_clip(rest);
+        let art = inner.map_or(rest, |(_, art)| art);
+        let Some(image) = self.one_opaque_image(art) else { return false };
+        let inner = match inner {
+            Some((inner, _)) => match vectorcraft_effects::clip_outline(inner) {
+                // One a file can't hold draws nothing.
+                Some(outline) if to_path(s, &outline.0).is_some() => Some(outline),
+                _ => return false,
+            },
+            None => None,
+        };
+        let clips: Vec<&(BezPath, FillRule)> = std::iter::once(clip).chain(&inner).collect();
+        let outlines: Vec<&BezPath> = clips.iter().map(|c| &c.0).collect();
+        let shown = outlines.iter().fold(page.inflate(1.0, 1.0).intersect(image), |shown, path| shown.intersect(path.control_box()));
+        let Some(parts) = parts(&outlines, shown, limits) else { return false };
+        let written = |p: &Part| {
+            let paths: Option<Vec<Path>> = p.paths.iter().map(|path| to_path(s, path)).collect();
+            Some((to_path(s, &p.area.to_path(0.1))?, paths?))
+        };
+        let Some(parts) = parts.iter().map(written).collect::<Option<Vec<_>>>() else { return false };
+        for (area, paths) in parts {
             s.push_clip_path(&area, &krilla::paint::FillRule::NonZero);
-            s.push_clip_path(&path, &rule);
-            self.children(s, rest, page);
-            s.pop();
-            s.pop();
+            for (path, clip) in paths.iter().zip(&clips) {
+                s.push_clip_path(path, &rule(clip.1));
+            }
+            self.children(s, art, page);
+            for _ in 0..=paths.len() {
+                s.pop();
+            }
         }
         true
     }
 
     /// The bounds of `art` when it is one image whose every pixel is painted opaquely. `None` for
     /// other art, and for an image that can't be decoded.
-    fn one_opaque_image(&self, art: &[std::sync::Arc<Node>]) -> Option<Rect> {
+    fn one_opaque_image(&self, art: &[Arc<Node>]) -> Option<Rect> {
         let [n] = art else { return None };
         let NodeKind::Image(im) = &n.kind else { return None };
         // A piece of a distorted image may draw an image with a mask in place of its own.
-        let plain = n.visible
-            && n.opacity >= 1.0
-            && n.blend == BlendMode::Normal
-            && n.appearance.effects.is_empty()
-            && n.extras().mask.is_none()
-            && n.extras().colorize.is_none()
-            && !n.is_distorted_image()
-            && self.piece_image.is_none();
+        let plain = drawn_as_is(n) && n.extras().colorize.is_none() && !n.is_distorted_image() && self.piece_image.is_none();
         let opaque = plain && self.doc.image_blob(&self.doc.shown_image(n, im)).is_some_and(|b| b.is_opaque());
         if opaque { n.geometric_bounds() } else { None }
     }
+}
+
+/// Whether `n` is drawn, with nothing that changes how what it holds or paints is drawn.
+fn drawn_as_is(n: &Node) -> bool {
+    n.visible && n.opacity >= 1.0 && n.blend == BlendMode::Normal && n.appearance.effects.is_empty() && n.extras().mask.is_none()
+}
+
+/// The clipping object and the art of `art` when it is one clip group that only clips. The image that
+/// Flatten Transparency makes of art with gaps in it is in such a group, around the pixels the art
+/// paints, inside the clipping path of its regions.
+fn inner_clip(art: &[Arc<Node>]) -> Option<(&Node, &[Arc<Node>])> {
+    let [n] = art else { return None };
+    let NodeKind::Group { children, clip: true } = &n.kind else { return None };
+    let (clip, art) = children.split_first()?;
+    let paint = clip.clip_paint();
+    let paints = paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some();
+    (drawn_as_is(n) && !paints).then_some((&**clip, art))
 }
 
 /// How far `seg` goes across and down, along its control points: at least as far as the curve does.
@@ -175,47 +202,50 @@ fn contours(path: &BezPath) -> Contours {
     out
 }
 
-/// `path` in parts with outlines within `limits`, whose areas together hold all of it that is in
-/// `shown`. Parts that hold nothing are left out. `None` when it is short enough there to be one, and
-/// when [`split`] stops.
-fn parts(path: &BezPath, shown: Rect, limits: Limits) -> Option<Vec<Part>> {
+/// `paths`, which clip inside one another, in parts where the outline of each is within `limits`, whose
+/// areas together hold all of them that is in `shown`. Parts that hold nothing of one of them are left
+/// out. `None` when each is short enough there to be one, and when [`split`] stops.
+fn parts(paths: &[&BezPath], shown: Rect, limits: Limits) -> Option<Vec<Part>> {
     let around = shown.inflate(limits.overlap, limits.overlap);
     let sides = [(true, around.x0, false), (true, around.x1, true), (false, around.y0, false), (false, around.y1, true)];
-    let mut contours = contours(path);
+    let mut paths: Vec<Contours> = paths.iter().map(|path| contours(path)).collect();
     for (x, at, past) in sides {
-        contours = without(&contours, Cut { x, at, past }, limits);
+        paths = without(&paths, Cut { x, at, past }, limits);
     }
-    if total(&contours) <= limits.outline {
+    if paths.iter().all(|contours| total(contours) <= limits.outline) {
         return None;
     }
     let mut out = vec![];
-    split(contours, shown, limits, &mut out)?;
+    split(paths, shown, limits, &mut out)?;
     Some(out)
 }
 
-/// `contours` without what `cut` takes ([`trimmed`]).
-fn without(contours: &Contours, cut: Cut, limits: Limits) -> Contours {
-    contours.iter().filter_map(|c| trimmed(c, cut, limits.overlap)).collect()
+/// The contours of each of `paths` without what `cut` takes ([`trimmed`]).
+fn without(paths: &[Contours], cut: Cut, limits: Limits) -> Vec<Contours> {
+    paths.iter().map(|contours| contours.iter().filter_map(|c| trimmed(c, cut, limits.overlap)).collect()).collect()
 }
 
-/// Adds `contours`, which are within `area`, to `out`: as one part when their outlines are short
-/// enough, else as the parts of each half of `area`. `None`, which stops it, when an area only a few
-/// overlaps wide holds outlines that are too long, there are more than [`MAX_PARTS`], or the
-/// operation is cancelled.
-fn split(contours: Contours, area: Rect, limits: Limits, out: &mut Vec<Part>) -> Option<()> {
-    if contours.is_empty() {
+/// Adds the contours of each of `paths`, which are within `area`, to `out`: as one part when the
+/// outline of each path is short enough, else as the parts of each half of `area`. `None`, which
+/// stops it, when an area only a few overlaps wide holds an outline that is too long, there are more
+/// than [`MAX_PARTS`], or the operation is cancelled.
+fn split(paths: Vec<Contours>, area: Rect, limits: Limits, out: &mut Vec<Part>) -> Option<()> {
+    if paths.iter().any(Vec::is_empty) {
         return Some(());
     }
     if out.len() == MAX_PARTS || vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
-    if total(&contours) <= limits.outline {
-        let mut path = BezPath::new();
-        for contour in contours {
-            path.extend(BezPath::from_path_segments(contour.into_iter()));
-            path.close_path();
-        }
-        out.push(Part { area: area.inflate(limits.overlap, limits.overlap), path });
+    if paths.iter().all(|contours| total(contours) <= limits.outline) {
+        let joined = |contours: Contours| {
+            let mut path = BezPath::new();
+            for contour in contours {
+                path.extend(BezPath::from_path_segments(contour.into_iter()));
+                path.close_path();
+            }
+            path
+        };
+        out.push(Part { area: area.inflate(limits.overlap, limits.overlap), paths: paths.into_iter().map(joined).collect() });
         return Some(());
     }
     if area.width().max(area.height()) <= 4.0 * limits.overlap {
@@ -228,9 +258,9 @@ fn split(contours: Contours, area: Rect, limits: Limits, out: &mut Vec<Part>) ->
     } else {
         (Rect::new(area.x0, area.y0, area.x1, c.y), Rect::new(area.x0, c.y, area.x1, area.y1), c.y)
     };
-    let before = without(&contours, Cut { x, at: at + limits.overlap, past: true }, limits);
-    let after = without(&contours, Cut { x, at: at - limits.overlap, past: false }, limits);
-    drop(contours);
+    let before = without(&paths, Cut { x, at: at + limits.overlap, past: true }, limits);
+    let after = without(&paths, Cut { x, at: at - limits.overlap, past: false }, limits);
+    drop(paths);
     split(before, first, limits, out)?;
     split(after, second, limits, out)
 }
@@ -275,10 +305,20 @@ fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
 mod tests {
     use super::*;
 
-    /// The part-by-part winding of `path` at `p`: `None` where no part's area holds `p`, or where
-    /// two that do disagree.
+    /// The parts of one path.
+    fn parts(path: &BezPath, shown: Rect, limits: Limits) -> Option<Vec<Part>> {
+        super::parts(&[path], shown, limits)
+    }
+
+    /// The part-by-part winding of the first path at `p`: `None` where no part's area holds `p`, or
+    /// where two that do disagree.
     fn winding(parts: &[Part], p: Point) -> Option<i32> {
-        let mut seen = parts.iter().filter(|part| part.area.contains(p)).map(|part| part.path.winding(p));
+        winding_of(parts, 0, p)
+    }
+
+    /// [`winding`] of path `i`.
+    fn winding_of(parts: &[Part], i: usize, p: Point) -> Option<i32> {
+        let mut seen = parts.iter().filter(|part| part.area.contains(p)).map(|part| part.paths[i].winding(p));
         let first = seen.next()?;
         seen.all(|w| w == first).then_some(first)
     }
@@ -303,7 +343,7 @@ mod tests {
         let parts = parts(&path, path.control_box(), limits).unwrap();
         assert!(parts.len() > 4, "{} parts", parts.len());
         for part in &parts {
-            let length: f64 = part.path.segments().map(|g| outline(&g)).sum();
+            let length: f64 = part.paths[0].segments().map(|g| outline(&g)).sum();
             assert!(length <= limits.outline, "a part's outline is {length} long");
         }
         for i in 0..200 {
@@ -311,6 +351,31 @@ mod tests {
                 let p = Point::new(f64::from(i) * 0.8 - 19.63, f64::from(j) * 0.8 - 19.57);
                 assert_eq!(winding(&parts, p), Some(path.winding(p)), "at {p:?}");
             }
+        }
+    }
+
+    /// Clipping paths inside one another are divided along the same lines, whichever of them is long.
+    #[test]
+    fn paths_inside_one_another_share_their_parts() {
+        let limits = Limits { outline: 1500.0, overlap: 1.0 };
+        let long = rings(12);
+        // The left half of the rings, which leaves nothing of the right half to draw.
+        let short = Rect::new(-20.0, -20.0, 60.3, 140.0).to_path(0.1);
+        assert!(parts(&short, long.control_box(), limits).is_none());
+        for paths in [[&long, &short], [&short, &long]] {
+            let parts = super::parts(&paths, long.control_box(), limits).unwrap();
+            assert!(parts.len() > 4, "{} parts", parts.len());
+            for path in parts.iter().flat_map(|part| &part.paths) {
+                let length: f64 = path.segments().map(|g| outline(&g)).sum();
+                assert!(length <= limits.outline, "a part's outline is {length} long");
+            }
+            for i in 0..100 {
+                for j in 0..200 {
+                    let p = Point::new(f64::from(i) * 0.79 - 19.63, f64::from(j) * 0.8 - 19.57);
+                    assert_eq!([0, 1].map(|k| winding_of(&parts, k, p)), paths.map(|path| Some(path.winding(p))), "at {p:?}");
+                }
+            }
+            assert!(parts.iter().all(|part| part.area.x0 < 61.3), "a part holds nothing of the short path");
         }
     }
 
@@ -330,7 +395,7 @@ mod tests {
         let limits = Limits { outline: 2500.0, overlap: 1.0 };
         let parts = parts(&path, path.control_box(), limits).unwrap();
         assert!(parts.len() > 4, "{} parts", parts.len());
-        assert!(parts.iter().all(|p| p.path.segments().map(|g| outline(&g)).sum::<f64>() <= limits.outline));
+        assert!(parts.iter().all(|p| p.paths[0].segments().map(|g| outline(&g)).sum::<f64>() <= limits.outline));
         path.close_path();
         for i in 0..160 {
             for j in 0..50 {

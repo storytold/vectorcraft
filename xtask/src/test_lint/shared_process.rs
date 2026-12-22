@@ -16,16 +16,29 @@
 //! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
 //! the output or status of a `Command`, in an `if` that reads the variable or argument the child is
 //! given under the same name, or in its `else`) and returns in the shared one is left out, and so
-//! is an ignored one. Two tests that hold the lock of one mutex from before they name the folder,
-//! and two that never build for the same target, may share a folder; a mutex name that the file
-//! declares twice counts as two mutexes unless the path names the module (`a::TURN`). Changed-lines
-//! mode checks every line of the test, and of the function that makes its folder.
+//! is an ignored one. The branch that starts the child has to be the one the shared process takes:
+//! `if var_os(CHILD).is_none()`, or the `else` of `if var_os(CHILD).is_some()`. An `else if` can be
+//! passed over, and a condition whose value there the rule cannot work out does not count.
+//!
+//! Two tests that hold the lock of one mutex from before they name the folder, and two that never
+//! build for the same target, may share a folder. The rule follows the modules and the `use`
+//! declarations of the file, those in the blocks of a test included, from the test to the mutex that
+//! it names. If they do not lead to one, the path stands for the mutex as it is written, and a bare
+//! `TURN` in a file with two of that name counts as two, unless a `*` can bring it in. The rule does
+//! not read a `cfg` on a `use`, an item that a macro writes, what a `*` brings in from another file,
+//! or a `*` of a module that another `*` brings in. Two tests that reach one mutex by two paths, one
+//! of them through any of these, can be reported: write the same path in both. In `src/bin/NAME.rs`
+//! and `src/bin/NAME/`, a mutex in `crate` and one of the same name in `crate::bin::NAME` count as
+//! one, because a binary and a module of a library can have the same file name. Changed-lines mode
+//! checks every line of the test, and of the function that makes its folder.
 
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
-    is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_ws, split_args, statement_end, unescape, words,
+    inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end, unescape,
+    words,
 };
 
 type Span = (usize, usize);
@@ -70,18 +83,18 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         let Some(close) = matching(m, open) else { return false };
         let condition = m[..path].trim_ascii_end();
         match condition.strip_suffix(b"!").map(<[u8]>::trim_ascii_end) {
-            Some(head) => head.ends_with(b"if") && returns(open, (open, close)),
+            Some(head) => head.ends_with(b"if") && before_else(&head[..head.len() - 2]).is_none() && returns(open, (open, close)),
             None => condition.ends_with(b"if") && at < close,
         }
     };
     // The block that starts the test binary again, reads how it went and returns. It is a branch
     // of an `if` (or its `else`) that reads, and nothing else, a variable or an argument that the
-    // child is given under the same name.
+    // child is given under the same name, and it is the one a process without them takes.
     let marked = |open: usize, close: usize| {
-        let head = m[..open].trim_ascii_end();
         // The end of the `if` block: the branch itself, or the one its `else` follows.
-        let then_close = match head.strip_suffix(b"else").filter(|h| !h.last().is_some_and(|&c| is_ident(c))) {
-            Some(h) => h.trim_ascii_end().len().checked_sub(1).filter(|&c| m[c] == b'}'),
+        let otherwise = before_else(&m[..open]);
+        let then_close = match otherwise {
+            Some(h) => h.len().checked_sub(1).filter(|&c| m[c] == b'}'),
             None => Some(close),
         };
         let condition = words(m, b"if", t.open, open)
@@ -91,6 +104,9 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
             .find(|&(_, then_open)| then_close.is_some() && matching(m, then_open) == then_close);
         let Some((from, to)) = condition else { return false };
         let text = norm(&m[from..to]);
+        if before_else(&m[..from - 2]).is_some() || unmarked_value(&text) != Some(otherwise.is_none()) {
+            return false;
+        }
         // The arguments of each call of `call`: the first one, or all of them.
         let given = |call: &str, (from, to): Span, first: bool| -> BTreeSet<String> {
             words(m, call.as_bytes(), from, to)
@@ -141,6 +157,128 @@ fn if_block(m: &[u8], iff: usize) -> Option<usize> {
     }
 }
 
+/// What `head` holds before the `else` it ends with. An `if` after an `else` may not run at all.
+fn before_else(head: &[u8]) -> Option<&[u8]> {
+    let before = head.trim_ascii_end().strip_suffix(b"else")?;
+    (!before.last().is_some_and(|&c| is_ident(c))).then(|| before.trim_ascii_end())
+}
+
+/// What a condition is in a process that is not given the variable or argument it reads, which is
+/// the one that has to start the child. `condition` has no whitespace; `None` is a condition
+/// written in a way that this does not work out.
+fn unmarked_value(condition: &str) -> Option<bool> {
+    let m = condition.as_bytes();
+    if let Some(rest) = condition.strip_prefix('!') {
+        return unmarked_value(rest).map(|value| !value);
+    }
+    if m.first() == Some(&b'(') && matching(m, 0) == Some(m.len() - 1) {
+        return unmarked_value(&condition[1..m.len() - 1]);
+    }
+    // `let Some(_) = var_os(…)`, `matches!(var_os(…), Some(_))`, and a comparison of `var(…)` with
+    // a value.
+    let matched = || {
+        let list = "matches!".len();
+        let close = matching(m, list).filter(|&close| condition.starts_with("matches!") && close + 1 == m.len())?;
+        let parts = split_args(m, list + 1, close);
+        let &[(a, b), (c, d)] = parts.as_slice() else { return None };
+        Some((&condition[c..d], &condition[a..b]))
+    };
+    if let Some((pattern, value)) = condition.strip_prefix("let").and_then(|rest| rest.split_once('=')).or_else(matched) {
+        return unset_variable(value).filter(|rest| rest.is_empty()).and_then(|_| unset_is(pattern, true));
+    }
+    let mut depth = 0i32;
+    for (at, &c) in m.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' | b'!' if depth == 0 && m.get(at + 1) == Some(&b'=') => {
+                let (left, right) = (&condition[..at], &condition[at + 2..]);
+                let other =
+                    if unset_variable(left) == Some("") { right } else { unset_variable(right).filter(|rest| rest.is_empty()).map(|_| left)? };
+                return unset_is(other, false).map(|same| same == (c == b'='));
+            }
+            _ => {}
+        }
+    }
+    // The arguments of the last call, when it is the whole of `rest`.
+    let last = |rest: &str, call: &str| -> Option<String> {
+        let open = call.len();
+        let close = matching(rest.as_bytes(), open).filter(|&close| rest.starts_with(call) && close + 1 == rest.len())?;
+        Some(rest[open + 1..close].to_owned())
+    };
+    if let Some(rest) = unset_variable(condition) {
+        let tests = [
+            (".is_none", true),
+            (".is_err", true),
+            (".is_none_or", true),
+            (".is_some", false),
+            (".is_ok", false),
+            (".is_some_and", false),
+            (".is_ok_and", false),
+        ];
+        return tests.into_iter().find(|(call, _)| last(rest, call).is_some()).map(|(_, value)| value);
+    }
+    // `args().any(|a| a == NAME)`, and the same with `all` and `!=`. `args().skip(1)` passes over the
+    // path of the program.
+    let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let rest = rest.strip_prefix(".skip(1)").unwrap_or(rest);
+    let compares = |predicate: String, op: &str, value: bool| {
+        let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
+        let body = body.strip_prefix('{').and_then(|body| body.strip_suffix('}')).unwrap_or(body);
+        let (left, right) = body.split_once(op)?;
+        // The argument itself, with a name or a string: not its length, and nothing after it.
+        let plain = |side: &str| side.trim_start_matches(['&', '*']).to_owned();
+        let (left, right) = (plain(left), plain(right));
+        let argument = argument.trim_start_matches('&');
+        let is_argument = |side: &str| side.strip_suffix(".as_str()").unwrap_or(side) == argument;
+        let is_marker = |side: &str| {
+            let text = side.strip_prefix('"').and_then(|text| text.strip_suffix('"')).is_some_and(|text| !text.contains('"'));
+            text || (!side.is_empty() && side != argument && side.bytes().all(|c| is_ident(c) || c == b':'))
+        };
+        (is_argument(&left) && is_marker(&right) || is_marker(&left) && is_argument(&right)).then_some(value)
+    };
+    match last(rest, ".any") {
+        Some(predicate) => compares(predicate, "==", false),
+        None => compares(last(rest, ".all")?, "!=", true),
+    }
+}
+
+/// The arguments and the rest of an expression that starts with a call of one of `names`,
+/// whatever module its path names.
+fn call_of<'a>(text: &'a str, names: &[&str]) -> Option<(&'a str, &'a str)> {
+    let open = text.bytes().take_while(|&c| is_ident(c) || c == b':').count();
+    let close = matching(text.as_bytes(), open).filter(|_| text.as_bytes()[open] == b'(')?;
+    names.contains(&text[..open].rsplit("::").next()?).then(|| (&text[open + 1..close], &text[close + 1..]))
+}
+
+/// What follows the read of a variable, after the calls that keep `None` and `Err` as they are.
+fn unset_variable(text: &str) -> Option<&str> {
+    let (_, mut rest) = call_of(text, &["var", "var_os"])?;
+    while let Some(after) = [".as_deref()", ".as_ref()", ".ok()"].iter().find_map(|call| rest.strip_prefix(call)) {
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Whether the read of a variable that is not set gives `value`, an expression or, with `pattern`,
+/// a pattern: `None` and `Err(_)`, not `Some(…)` or `Ok(…)`.
+fn unset_is(value: &str, pattern: bool) -> Option<bool> {
+    let whole = |of: &str| {
+        let open = of.len();
+        let close = matching(value.as_bytes(), open).filter(|&close| value.starts_with(of) && close + 1 == value.len())?;
+        Some(&value[open + 1..close])
+    };
+    if value == "None" {
+        return Some(true);
+    }
+    if whole("Some").is_some() || whole("Ok").is_some() {
+        return Some(false);
+    }
+    // `Err(VarError::NotUnicode(_))` is a variable that is set. A name in a pattern takes any error.
+    let any_error = |error: &str| pattern && error.bytes().all(|c| is_ident(c) && !c.is_ascii_uppercase());
+    whole("Err").filter(|error| error.rsplit("::").next() == Some("NotPresent") || any_error(error)).map(|_| true)
+}
+
 /// The string literals, with a `"` before their text, and the constants in a span, the names it
 /// compares with `==` or `!=`, and the name that is the whole span.
 fn names(file: &File, (from, to): Span) -> BTreeSet<String> {
@@ -185,9 +323,9 @@ fn enclosing_brace(m: &[u8], mut at: usize) -> Option<usize> {
 
 /// The paths of the `static` mutexes (`GLOBAL`, `tests::TURN`) locked in `t` before `to`, which
 /// names a folder, whose guard has a name and lasts to the last mention of that folder. A mutex in
-/// a local name can be another one in each test.
-fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
-    let from = t.open;
+/// a local name can be another one in each test. `scope` keeps the [`Scope`] of the file.
+fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSet<String> {
+    let (m, from) = (&file.m[..], t.open);
     let last = bound_to(m, to).and_then(|folder| words(m, folder.as_bytes(), to, t.close).pop()).unwrap_or(to);
     let name = |at: usize| {
         bound_to(m, at).filter(|guard| {
@@ -233,28 +371,296 @@ fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase()) && (qualified(&path) || statics_named(m, name) < 2)).then_some(path)
+        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(file, scope, &path, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
 }
 
-/// Whether `path` names one module's static whatever module it is written in: `a::TURN`, not
-/// `TURN` or `super::TURN`.
-fn qualified(path: &str) -> bool {
-    path.split_once("::").is_some_and(|(head, _)| !["", "self", "super"].contains(&head))
+/// The path of the mutex that `path` names at `at`, from the crate, or `path` as it is written when
+/// the modules and imports of the file do not lead to one. A bare `TURN` is then `None` in a file
+/// that has two, unless a `*` around it can bring it in.
+fn one_static(file: &File, scope: &OnceCell<Scope>, path: &str, at: usize) -> Option<String> {
+    let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
+    let here = scope_at(&file.m, at);
+    let scope = scope.get_or_init(|| Scope::of(file));
+    let named = scope.follow(&here, &parts, true, &mut Seen::default()).unwrap_or_else(|_| {
+        let brought_in = scope.imports.iter().any(|i| i.name == "*" && here.starts_with(&i.scope));
+        let several = scope.statics.iter().filter(|path| path.ends_with(&parts) && !in_block(&path[..path.len() - 1])).count() > 1;
+        if parts.len() == 1 && several && !brought_in { vec![] } else { scope.absolute(&here, &parts) }
+    });
+    (!named.is_empty()).then(|| named.join("::"))
 }
 
-/// How many `static` items of the file are called `name`: two modules can each have a `TURN`.
-fn statics_named(m: &[u8], name: &str) -> usize {
-    let word = |at: usize, w: &[u8]| m[at..].starts_with(w) && !m.get(at + w.len()).is_some_and(|&c| is_ident(c));
-    words(m, b"static", 0, m.len())
-        .into_iter()
-        .filter(|&at| {
-            let next = skip_ws(m, at + "static".len());
-            let next = if word(next, b"mut") { skip_ws(m, next + "mut".len()) } else { next };
-            word(next, name.as_bytes())
-        })
-        .count()
+/// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
+/// block as a `{` with its offset.
+fn scope_at(m: &[u8], at: usize) -> Vec<String> {
+    let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
+    let mut scope: Vec<String> = around
+        .map(|open| inline_module_name(&m[..open]).map_or_else(|| format!("{{{open}"), |name| String::from_utf8_lossy(name).into_owned()))
+        .collect();
+    scope.reverse();
+    scope
+}
+
+/// Whether the innermost part of a scope is a block, not a module.
+fn in_block(scope: &[String]) -> bool {
+    scope.last().is_some_and(|last| last.starts_with('{'))
+}
+
+/// One name that a `use` brings in, or `*`.
+struct Import {
+    /// Where it is written, as [`scope_at`] gives it.
+    scope: Vec<String>,
+    name: String,
+    /// The path it stands for; for `*`, the path of the module.
+    path: Vec<String>,
+}
+
+/// The names of the `use` tree in `m[from..to]`, each with the path it stands for.
+fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String, Vec<String>)>) {
+    let group = m[from..to].iter().position(|&c| c == b'{').map(|p| from + p);
+    let text = norm_words(&m[from..group.unwrap_or(to)]);
+    let (path, alias) = text.split_once(" as ").map_or((text.as_str(), None), |(path, alias)| (path, Some(alias)));
+    let mut full = prefix.to_vec();
+    full.extend(path.split("::").map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned));
+    if let Some(open) = group {
+        for tree in matching(m, open).map(|close| split_args(m, open + 1, close)).unwrap_or_default() {
+            use_tree(m, tree, &full, out);
+        }
+        return;
+    }
+    // `a::{self}` is `a`, and `a::*` is every name in `a`.
+    let every = full.last().is_some_and(|last| last == "*");
+    if every || full.len() > 1 && full.last().is_some_and(|last| last == "self") {
+        full.pop();
+    }
+    let name = if every { Some("*") } else { alias.or(full.last().map(String::as_str)) };
+    if let Some(name) = name.map(str::to_owned) {
+        out.push((name, full));
+    }
+}
+
+/// Why a path leads to no static.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss {
+    /// The file does not show what it names.
+    Unknown,
+    /// It needs a path that is still being looked up, the one with that many lookups around it: two
+    /// modules can import everything from each other. It adds nothing to what that lookup finds.
+    Loop(usize),
+}
+
+type Named = Result<Vec<String>, Miss>;
+
+/// The lookups of one path.
+#[derive(Default)]
+struct Seen {
+    /// What each path names, by the arguments of [`Scope::find`].
+    paths: BTreeMap<(Vec<String>, Vec<String>, bool), Named>,
+    /// The lookups that have not ended.
+    open: usize,
+    /// All lookups so far.
+    count: usize,
+}
+
+/// The statics and imports of a file, to work out which static a path names.
+struct Scope {
+    /// The path of each `static`, from the top of the file: its scope and its name.
+    statics: BTreeSet<Vec<String>>,
+    /// The path of each `mod name;`, from the top of the file. What it holds is in another file.
+    files: BTreeSet<Vec<String>>,
+    imports: Vec<Import>,
+    /// The path of the file's own module from the crate, without `binary`.
+    file: Vec<String>,
+    /// `bin` and `NAME` for `src/bin/NAME.rs` and a file in `src/bin/NAME/`. That is a crate of its
+    /// own, or the module `crate::bin::NAME` of a library. The file alone does not tell which, so
+    /// `crate` and `crate::bin::NAME` are one path in it. Only `bin` for `src/bin/NAME/mod.rs`.
+    binary: Vec<String>,
+}
+
+impl Scope {
+    fn of(file: &File) -> Scope {
+        let m = &file.m;
+        let statics = words(m, b"static", 0, m.len())
+            .into_iter()
+            .filter(|&at| !m[..at].ends_with(b"'"))
+            .filter_map(|at| {
+                let declared = norm_words(&m[at + "static".len()..statement_end(m, at)]);
+                let name = declared.split(':').next()?.trim_start_matches("mut ").to_owned();
+                Some([scope_at(m, at), vec![name]].concat())
+            })
+            .collect();
+        let files = words(m, b"mod", 0, m.len())
+            .into_iter()
+            .filter_map(|at| {
+                let from = skip_ws(m, at + "mod".len());
+                let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+                let name = String::from_utf8_lossy(&m[from..to]).into_owned();
+                (m.get(skip_ws(m, to)) == Some(&b';')).then(|| [scope_at(m, at), vec![name]].concat())
+            })
+            .collect();
+        let mut imports = vec![];
+        for at in words(m, b"use", 0, m.len()) {
+            let from = at + "use".len();
+            // `impl Trait + use<'a>` captures a lifetime.
+            if m.get(skip_ws(m, from)) == Some(&b'<') {
+                continue;
+            }
+            let mut names = vec![];
+            use_tree(m, (from, statement_end(m, from)), &[], &mut names);
+            let scope = scope_at(m, at);
+            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path }));
+        }
+        // `tests/it/sub.rs` is the module `sub` of the crate that `tests/it/main.rs` starts.
+        let beside = || file.path.split_once("tests/").and_then(|(_, path)| path.split_once('/'));
+        let path = file.path.split_once("src/").or_else(beside).map_or("", |(_, path)| path).trim_end_matches(".rs");
+        let mut parts: Vec<String> = path.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
+        // `src/bin/NAME/mod.rs` is a module of a binary beside `NAME`, or of a library.
+        let binary = match parts.as_slice() {
+            [bin, _, last] if bin == "bin" && last == "mod" => 1,
+            [bin, name, ..] if bin == "bin" && name != "mod" => 2,
+            _ => 0,
+        };
+        let binary = parts.drain(..if file.path.contains("src/") { binary } else { 0 }).collect();
+        if parts.last().is_some_and(|last| matches!(last.as_str(), "lib" | "main" | "mod")) {
+            parts.pop();
+        }
+        Scope { statics, files, imports, file: parts, binary }
+    }
+
+    /// The path from the crate of the static that `path` names in the scope `here`: declared there or
+    /// in a module of it, or imported there or, for a block, in a scope around it. The `*` imports of
+    /// `here` count with `globs`: the path of one is not looked up through itself.
+    fn find(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Named {
+        let key = (here.to_vec(), path.to_vec(), globs);
+        if let Some(known) = seen.paths.get(&key) {
+            return known.clone();
+        }
+        // Two imports can each start with the name of the other (`use a::b; use b::a;`), which makes
+        // the path longer each time.
+        if seen.count >= 64 {
+            return Err(Miss::Unknown);
+        }
+        let around = seen.open;
+        seen.count += 1;
+        seen.open += 1;
+        seen.paths.insert(key.clone(), Err(Miss::Loop(around)));
+        let found = match self.look_up(here, path, globs, seen) {
+            // It needs only itself.
+            Err(Miss::Loop(needed)) if needed >= around => Err(Miss::Unknown),
+            found => found,
+        };
+        seen.open -= 1;
+        if matches!(found, Err(Miss::Loop(_))) {
+            // Once the path that it needs is known, it can lead to a static.
+            seen.paths.remove(&key);
+        } else {
+            seen.paths.insert(key, found.clone());
+        }
+        found
+    }
+
+    fn look_up(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Named {
+        let (first, rest) = path.split_first().ok_or(Miss::Unknown)?;
+        let child = [here, std::slice::from_ref(first)].concat();
+        if rest.is_empty() && self.statics.contains(&child) {
+            return Ok(self.crate_path(&child));
+        }
+        let declared = self.statics.iter().chain(&self.files).any(|path| path.len() > child.len() && path.starts_with(&child))
+            || self.imports.iter().any(|i| i.scope.starts_with(&child));
+        if !rest.is_empty() && declared {
+            return self.find(&child, rest, true, seen);
+        }
+        if !rest.is_empty() && self.files.contains(&child) {
+            return Ok([&self.crate_path(&child), rest].concat());
+        }
+        let imported = self.imported(here, path, globs, seen);
+        if imported.is_err() && in_block(here) { self.find(&here[..here.len() - 1], path, true, seen) } else { imported }
+    }
+
+    /// The one static that `path` names through the imports written in `here`. An import that names
+    /// it comes before a `*`, and one from outside the file stands for itself.
+    fn imported(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Named {
+        let (first, rest) = path.split_first().ok_or(Miss::Unknown)?;
+        let by_name: Vec<&Import> = self.imports.iter().filter(|i| i.scope == here && i.name == *first).collect();
+        if by_name.is_empty() {
+            return if globs { self.starred(here, path, seen) } else { Err(Miss::Unknown) };
+        }
+        let named = by_name.into_iter().map(|import| {
+            let target = [&import.path, rest].concat();
+            let inside = if import.path.first() == Some(first) {
+                // The first `a` of `use a::a` is not the name that the import brings in. It comes from
+                // a `*`, from a scope around the block, or it is a crate.
+                match if globs { self.starred(here, &target, seen) } else { Err(Miss::Unknown) } {
+                    Err(_) if in_block(here) => self.find(&here[..here.len() - 1], &target, true, seen),
+                    found => found,
+                }
+            } else {
+                self.follow(here, &target, true, seen)
+            };
+            if inside == Err(Miss::Unknown) { Ok(self.absolute(here, &target)) } else { inside }
+        });
+        the_one(named.collect())
+    }
+
+    /// The one static that `path` names through the `*` imports written in `here`.
+    fn starred(&self, here: &[String], path: &[String], seen: &mut Seen) -> Named {
+        let mut named = vec![];
+        for import in self.imports.iter().filter(|i| i.scope == here && i.name == "*") {
+            // Another file may not have the name at all. No item has an empty name, so the module
+            // leads to one only when it is not in this file.
+            let mut inside = |path: &[String]| self.follow(here, &[&import.path, path].concat(), false, seen);
+            if inside(&[String::new()]).is_err() {
+                named.push(inside(path));
+            }
+        }
+        the_one(named)
+    }
+
+    /// [`Scope::find`] for a path that can start with `crate`, `self` or `super`.
+    fn follow(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Named {
+        let full = self.absolute(here, path);
+        if full.first().is_some_and(|first| first == "crate") {
+            self.find(&[], full[1..].strip_prefix(self.file.as_slice()).ok_or(Miss::Unknown)?, globs, seen)
+        } else {
+            self.find(here, path, globs, seen)
+        }
+    }
+
+    /// `path`, written in the scope `here`, from the crate when it starts with `self` or `super`.
+    fn absolute(&self, here: &[String], path: &[String]) -> Vec<String> {
+        let ups = path.iter().take_while(|part| matches!(part.as_str(), "self" | "super")).count();
+        // The module that a scope is in: the scope without its blocks.
+        let module = |scope: &[String]| scope.iter().rposition(|part| !part.starts_with('{')).map_or(vec![], |last| scope[..=last].to_vec());
+        let mut out = if ups == 0 { vec![] } else { module(&[&["crate".to_owned()][..], &self.binary, &self.file, here].concat()) };
+        for _ in path[..ups].iter().filter(|part| *part == "super") {
+            if out.len() > 1 {
+                out = module(&out[..out.len() - 1]);
+            }
+        }
+        out.extend_from_slice(&path[ups..]);
+        if out.first().is_some_and(|first| first == "crate") && out[1..].starts_with(&self.binary) {
+            out.drain(1..=self.binary.len());
+        }
+        out
+    }
+
+    /// The path from the crate of what `path` names from the top of the file.
+    fn crate_path(&self, path: &[String]) -> Vec<String> {
+        [&["crate".to_owned()][..], &self.file, path].concat()
+    }
+}
+
+/// The one static that `named` holds. A path in a loop leads to what the rest of the loop finds, so it
+/// counts only when nothing else is found.
+fn the_one(named: Vec<Named>) -> Named {
+    let needed = named.iter().filter_map(|named| if let Err(Miss::Loop(needed)) = named { Some(*needed) } else { None }).min();
+    let mut found: BTreeSet<Vec<String>> = named.into_iter().flatten().collect();
+    match found.pop_first() {
+        Some(one) if found.is_empty() => Ok(one),
+        None => Err(needed.map_or(Miss::Unknown, Miss::Loop)),
+        Some(_) => Err(Miss::Unknown),
+    }
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
@@ -310,6 +716,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     };
     let functions: Vec<(usize, &[u8], usize, usize)> =
         words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| item_at(m, f).map(|(name, _, open, close)| (f, name, open, close))).collect();
+    let scope = OnceCell::new();
     let mut uses: Vec<Use> = vec![];
     for at in sites {
         let Some(&(f, name, open, close)) = functions.iter().filter(|&&(_, _, open, close)| open < at && at < close).max_by_key(|f| f.2) else {
@@ -322,7 +729,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let start = at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
         if let Some(test) = file.tests.iter().find(|t| t.open == open) {
             if let Some(name) = spelled(&folder.name, &[]) {
-                uses.push(Use { test, at: folder.at, name, removed, locks: locks(m, test, at), targets: runs(at), made: (f, close) });
+                uses.push(Use { test, at: folder.at, name, removed, locks: locks(file, &scope, test, at), targets: runs(at), made: (f, close) });
             }
             continue;
         }
@@ -351,7 +758,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
                     .collect();
                 let Some(name) = spelled(&folder.name, &args) else { continue };
                 let removed = removed || gives_folder && bound_to(m, call).is_some_and(|bound| removes(m, &bound, test.open, test.close));
-                let locks = locks(m, test, call);
+                let locks = locks(file, &scope, test, call);
                 let targets = runs(at).iter().zip(runs(call)).map(|(a, b)| *a && b).collect();
                 uses.push(Use { test, at: call, name, removed, locks, targets, made: (f, close) });
             }
@@ -687,6 +1094,161 @@ mod tests {
         assert!(folders(&pair("\"a\"", "\"a\"").replace("std::env::temp_dir()", "vectorcraft_testkit::temp_dir(name)")).is_empty());
     }
 
+    /// Two modules, `x` and `y`, can each have an `a` of its own with a `TURN` in it.
+    #[test]
+    fn one_path_in_two_modules_is_two_mutexes() {
+        let shared = pair(HARD, HARD);
+        let (one, two) = shared.split_once("}\n#[test]").unwrap();
+        let inner = "mod a {\n    pub static TURN: Mutex<()> = Mutex::new(());\n}\n";
+        let turn = |test: &str, lock: &str| test.replace("    let dir", &format!("    let _turn = {lock}.lock().unwrap();\n    let dir"));
+        let split =
+            |lock: &str, y: &str| folders(&format!("mod x {{\n{inner}{}}}\n}}\nmod y {{\n{y}#[test]{}}}\n", turn(one, lock), turn(two, lock))).len();
+        assert_eq!(split("a::TURN", inner), 2, "one path, two mutexes");
+        assert_eq!(split("a::TURN", "use super::x::a;\n"), 0, "the only `a` of the file");
+        assert_eq!(split("crate::x::a::TURN", inner), 0, "a path from the crate");
+        let renamed = format!(
+            "mod x {{\n{inner}{}}}\n}}\nmod z {{\n{inner}}}\nmod y {{\nuse crate::z as x;\n#[test]{}}}\n",
+            turn(one, "a::TURN"),
+            turn(two, "x::a::TURN")
+        );
+        assert_eq!(folders(&renamed).len(), 2, "another module under the name of the first");
+        let beside = |outer: &str| folders(&format!("{outer}mod x {{\n{inner}}}\n{}", turn(&shared, "a::TURN"))).len();
+        assert_eq!((beside(inner), beside("use x::a;\n")), (0, 0), "both tests name the `a` beside them, or the only one");
+        assert_eq!(beside(&format!("mod y {{\n{inner}}}\nuse x::a;\n")), 0, "both tests name the `a` their module imports");
+        let own = |test: &str, import: &str| turn(test, "a::TURN").replacen("    let _turn", &format!("    use {import};\n    let _turn"), 1);
+        let imported =
+            |a: &str, b: &str| folders(&format!("mod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{}}}\n#[test]{}", own(one, a), own(two, b))).len();
+        assert_eq!((imported("x::a", "y::a"), imported("x::*", "y::*")), (2, 2), "each test imports an `a` of its own");
+        assert_eq!(imported("std::io::Write", "std::io::Read"), 0, "imports of other names");
+        assert_eq!((imported("x::a", "x::a"), imported("x::*", "x::a")), (0, 0), "each test imports the same `a`");
+        let chosen = |module: &str| format!("crate::tests::{module} as chosen;\n    use chosen::a");
+        assert_eq!(imported(&chosen("x"), &chosen("y")), 2, "an import through another import of the test");
+        assert_eq!((imported(&chosen("x"), &chosen("x")), imported(&chosen("x"), "x::a")), (0, 0), "the same `a` through one");
+        let spelled = format!("mod x {{\n{inner}}}\n{}}}\n#[test]{}", own(one, "x::a"), turn(two, "x::a::TURN"));
+        assert_eq!(folders(&spelled).len(), 0, "the only `TURN` of the file, by two paths");
+        let local = format!("{inner}{}}}\n#[test]{}", turn(one, "a::TURN"), turn(two, "self::a::TURN"));
+        let own_module = local.replacen("    let _turn", &format!("{inner}    let _turn"), 1);
+        assert_eq!((folders(&local).len(), folders(&own_module).len()), (0, 2), "a module that a test declares in its own block");
+        let beside_main = local.replace("self::a", "crate::a");
+        assert_eq!(found("crates/x/tests/it/sub.rs", &beside_main, "shared-folder").len(), 2, "the `a` of another file of the test crate");
+        assert_eq!(found("crates/x/tests/it.rs", &beside_main, "shared-folder").len(), 0, "the `a` of the only file");
+        let child_file = format!("mod a;\n{}}}\nmod x {{\nuse super::a;\n#[test]{}}}\n", turn(one, "a::TURN"), turn(two, "a::TURN"));
+        assert_eq!(folders(&child_file).len(), 0, "a module of this file that another file holds");
+        let wrapped = child_file.replace("mod a;", "mod z {\npub mod a;\n}\nuse z::a;").replace("use super::a;", "use super::z::a;");
+        assert_eq!(folders(&wrapped).len(), 0, "a module of an inline module that another file holds");
+        let starred = |a: &str, b: &str| {
+            let both = own(one, &format!("{a}::*;\n    use far::*")) + "}\n#[test]" + &own(two, &format!("{b}::*;\n    use far::*"));
+            folders(&format!("mod far;\nmod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{both}")).len()
+        };
+        assert_eq!((starred("x", "y"), starred("x", "x")), (2, 0), "what a `*` of another file can hold does not count");
+        let two_statics = format!("mod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{}", turn(&shared, "TURN"));
+        assert_eq!(folders(&two_statics).len(), 2, "a `TURN` that nothing brings in");
+        assert_eq!(folders(&format!("use super::*;\n{two_statics}")).len(), 0, "one `TURN` that another file can declare");
+        let nested = |import: &str| {
+            let block = |from: &str| format!("    {{\n    use {from};\n    let _turn");
+            let test = own(one, "y::a").replacen("    let _turn", &block(import), 1) + "    }\n";
+            folders(&format!("mod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{test}}}\n#[test]{}", own(two, "x::a"))).len()
+        };
+        assert_eq!((nested("x::*"), nested("std::io::Read")), (0, 2), "the import of the innermost block comes first");
+    }
+
+    /// `src/bin/foo.rs` starts a binary, or is a module of a library.
+    #[test]
+    fn a_path_from_the_crate_names_the_mutex_of_a_binary() {
+        let shared = pair(HARD, HARD);
+        let (one, two) = shared.split_once("}\n#[test]").unwrap();
+        let turn = |test: &str, lock: &str| test.replace("    let dir", &format!("    let _turn = {lock}::TURN.lock().unwrap();\n    let dir"));
+        let within = |path: &str, a: &str, b: &str| {
+            let src = format!("mod a {{\n    pub static TURN: Mutex<()> = Mutex::new(());\n}}\n{}}}\n#[test]{}", turn(one, a), turn(two, b));
+            found(&format!("crates/x/{path}"), &src, "shared-folder").len()
+        };
+        for root in ["src/bin/foo.rs", "src/bin/foo/main.rs"] {
+            assert_eq!(within(root, "a", "crate::a"), 0, "{root} starts a binary");
+            assert_eq!(within(root, "a", "crate::bin::foo::a"), 0, "{root} is a module of a library");
+        }
+        assert_eq!(within("src/bin/foo.rs", "super::far::a", "crate::bin::far::a"), 0, "a file beside a module of a library");
+        let sub = |a: &str, b: &str| within("src/bin/foo/sub.rs", a, b);
+        assert_eq!((sub("a", "crate::sub::a"), sub("a", "crate::a")), (0, 2), "a module of a binary");
+        assert_eq!(sub("super::far::a", "crate::far::a"), 0, "a file beside a module of a binary");
+        let below = |b: &str| within("src/bin/foo/mod.rs", "a", b);
+        assert_eq!((below("crate::foo::a"), below("crate::bin::foo::a"), below("crate::a")), (0, 0, 2), "a module that `foo/mod.rs` holds");
+        assert_eq!(within("tests/it/bin/foo.rs", "a", "crate::a"), 2, "a module `bin` of a test crate");
+    }
+
+    /// The first `a` of `use a::a` is not the name that the import brings in.
+    #[test]
+    fn an_import_of_the_name_it_starts_with_is_looked_up_around_it() {
+        let shared = pair(HARD, HARD);
+        let (one, two) = shared.split_once("}\n#[test]").unwrap();
+        let own = |test: &str, import: &str| {
+            test.replacen("    let dir", &format!("    use {import};\n    let _turn = a::TURN.lock().unwrap();\n    let dir"), 1)
+        };
+        let nested = "pub mod a {\npub mod a {\n    pub static TURN: Mutex<()> = Mutex::new(());\n}\n}\n";
+        let imported = |a: &str, b: &str| {
+            folders(&format!("{nested}mod x {{\n{nested}}}\nmod y {{\n{nested}}}\n{}}}\n#[test]{}", own(one, a), own(two, b))).len()
+        };
+        assert_eq!((imported("a::a", "crate::tests::a::a"), imported("a::a", "x::a::a")), (0, 2), "the `a` around the block");
+        let starred = "x::*;\n    use a::a";
+        assert_eq!((imported(starred, "x::a::a"), imported(starred, "y::a::a")), (0, 2), "the `a` that a `*` brings in");
+    }
+
+    /// The modules `common` and `other` can each have an `a` with a `TURN` in it, and the modules
+    /// `x` and `y` can import the same one.
+    #[test]
+    fn an_import_names_the_mutex_it_leads_to() {
+        let shared = pair(HARD, HARD);
+        let (one, two) = shared.split_once("}\n#[test]").unwrap();
+        let inner = "mod a {\n    pub static TURN: Mutex<()> = Mutex::new(());\n}\n";
+        let turn = |test: &str, lock: &str| test.replace("    let dir", &format!("    let _turn = {lock}.lock().unwrap();\n    let dir"));
+        let found = |x: (&str, &str), y: (&str, &str)| {
+            let declared = format!("mod common {{\npub {inner}}}\nmod other {{\npub {inner}}}\nmod again {{\npub use super::common::a;\n}}\n");
+            let tests = |name: &str, import: &str, test: String| format!("mod {name} {{\n{import}\n{test}}}\n}}\n");
+            let (one, two) = (turn(one, x.1), format!("#[test]{}", turn(two, y.1).trim_end_matches("}\n")));
+            folders(&(declared + &tests("x", x.0, one) + &tests("y", y.0, two))).len()
+        };
+        let common = ("use crate::tests::common::a;", "a::TURN");
+        assert_eq!(found(common, common), 0, "both modules import one `a`");
+        assert_eq!(found(common, ("use crate::tests::other::a;", "a::TURN")), 2, "each module imports an `a` of its own");
+        for same in [
+            ("use super::common::a;", "a::TURN"),
+            ("use super::common::{self, a};", "a::TURN"),
+            ("use super::common::a::{self};", "a::TURN"),
+            ("use super::{common::{a}, other};", "a::TURN"),
+            ("use super::other as b;\nuse super::common::a;", "a::TURN"),
+            ("use super::common::*;", "a::TURN"),
+            ("use super::again::a;", "a::TURN"),
+            ("use super::common::a::TURN;", "TURN"),
+            ("", "crate::tests::common::a::TURN"),
+        ] {
+            assert_eq!(found(common, same), 0, "{same:?} is the same mutex");
+            assert_eq!(found(("use super::other::a;", "a::TURN"), same), 2, "{same:?} is another mutex");
+        }
+        let far = ("use crate::far::a;", "a::TURN");
+        assert_eq!((found(far, far), found(far, common)), (0, 2), "a module of another file");
+        let below = |import: &str| found((import, "a::TURN"), ("use crate::tests::far::a;", "a::TURN"));
+        assert_eq!((below("use super::far::a;"), below("use super::super::far::a;")), (0, 2), "a file below this one, then one beside it");
+        let renamed = ("use super::common::a as b;", "b::TURN");
+        assert_eq!((found(renamed, common), found(renamed, ("use super::other::a as b;", "b::TURN"))), (0, 2), "a name of the import's own");
+        let twice = |of: &str| {
+            format!("mod p {{\npub use crate::tests::{of}::a;\n}}\nmod q {{\npub use crate::tests::{of}::a;\n}}\nuse self::{{p::*, q::*}};")
+        };
+        assert_eq!(found((&twice("common"), "a::TURN"), (&twice("other"), "a::TURN")), 2, "two imports that lead to one `a`");
+        assert_eq!(found((&twice("common"), "a::TURN"), common), 0, "the same `a` by one import");
+        // `q` takes `a` from `p`, which takes every name from `q`.
+        let circle = |of: &str| {
+            format!("pub mod p {{\npub use super::q::*;\npub use crate::{of}::*;\n}}\nmod q {{\npub use super::p::a;\n}}\nuse self::p::a;")
+        };
+        assert_eq!(found((&circle("tests::common"), "a::TURN"), common), 0, "an import that leads back adds nothing");
+        assert_eq!(found((&circle("tests::other"), "a::TURN"), common), 2, "another `a` through such a circle");
+        assert_eq!(found((&circle("far"), "a::TURN"), ("", "crate::tests::x::p::a::TURN")), 0, "a circle that the file does not end");
+        for own in ["use a::a;", "use a::b;\nuse b::a;"] {
+            assert_eq!(found((own, "a::TURN"), (own, "a::TURN")), 0, "{own} ends");
+        }
+        let every = ("use crate::far::*;", "a::TURN");
+        assert_eq!(found(every, every), 0, "names that the file does not show");
+        assert_eq!(found(("use super::y::*;", "a::TURN"), ("use super::x::*;", "a::TURN")), 0, "two modules that import each other");
+    }
+
     #[test]
     fn folders_the_tests_do_not_share_at_once_pass() {
         let shared = pair(HARD, HARD);
@@ -827,6 +1389,70 @@ mod tests {
         assert!(colors(&assigning(&value)).is_empty(), "the value of the variable");
         assert_eq!(colors(&assigning(&value.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the same value of another variable");
         assert!(colors(&assigning(&child.replace("CHILD", "marker"))).is_empty(), "a name bound by `let`");
+    }
+
+    /// The process the tests share is the one that starts the child and returns. When only the
+    /// child does, the shared process goes on to change the settings.
+    #[test]
+    fn the_shared_process_is_the_one_that_starts_the_child() {
+        // The findings when the branch starts the child, and when its `else` does.
+        let when = |condition: &str| {
+            let then = STARTS_CHILD.replace("std::env::var_os(CHILD).is_none()", condition);
+            let otherwise = then.replacen(" {\n", " {\n        run();\n    } else {\n", 1);
+            (colors(&assigning(&then)).len(), colors(&assigning(&otherwise)).len())
+        };
+        for unmarked in [
+            "std::env::var_os(CHILD).is_none()",
+            "!std::env::var_os(CHILD).is_some()",
+            "!(env::var_os(CHILD).is_some())",
+            "std::env::var(CHILD).is_err()",
+            "std::env::var(CHILD).as_deref() != Ok(\"1\")",
+            "Some(\"1\") != std::env::var(CHILD).ok().as_deref()",
+            "std::env::var_os(CHILD) == None",
+            "std::env::var(CHILD) == Err(VarError::NotPresent)",
+            "let None = std::env::var_os(CHILD)",
+            "let Err(_) = std::env::var(CHILD)",
+            "matches!(std::env::var_os(CHILD), None)",
+            "!std::env::args().any(|a| a == NAME)",
+            "std::env::args().all(|a| a != NAME)",
+            "!std::env::args().skip(1).any(|a| a == NAME)",
+        ] {
+            assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
+        }
+        for marked in [
+            "std::env::var_os(CHILD).is_some()",
+            "!std::env::var_os(CHILD).is_none()",
+            "std::env::var(CHILD).is_ok()",
+            "std::env::var(CHILD).is_ok_and(|v| v != \"0\")",
+            "std::env::var(CHILD).as_deref() == Ok(\"1\")",
+            "std::env::var_os(CHILD) != None",
+            "let Some(_) = std::env::var_os(CHILD)",
+            "let Ok(\"1\") = std::env::var(CHILD).as_deref()",
+            "matches!(std::env::var(CHILD).as_deref(), Ok(\"1\"))",
+            "std::env::args().any(|a| a == NAME)",
+            "std::env::args().any(|a| &a == NAME)",
+            "std::env::args().skip(1).any(|a| a == NAME)",
+        ] {
+            assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
+        }
+        for unknown in [
+            "std::env::args().any(|a| a != NAME)",
+            "std::env::args().any(|a| !(a == NAME))",
+            "std::env::args().any(|a| a.len() == NAME.len())",
+            "std::env::args().any(|a| NAME == NAME)",
+            "std::env::args().any(|NAME| NAME == NAME)",
+            "std::env::var(CHILD) == Err(expected)",
+            "std::env::var(CHILD) == Err(VarError::NotUnicode(value))",
+            "matches!(std::env::var_os(CHILD), None | Some(_))",
+            "matches!(std::env::var_os(CHILD), None if skipped())",
+            "std::env::var(CHILD).err().is_none()",
+            "started(std::env::var_os(CHILD))",
+        ] {
+            assert_eq!(when(unknown), (1, 1), "either process can take the branch: {unknown}");
+        }
+        let after = |guard: &str| colors(&assigning(&format!("    if skipped() {{\n        run();\n    }} else {}", guard.trim_start()))).len();
+        assert_eq!(after(STARTS_CHILD), 1, "an `else if` that the shared process can pass over");
+        assert_eq!(after("if !in_own_process(\"tests::t\") {\n        return;\n    }\n"), 1, "the helper in such an `else if`");
     }
 
     #[test]

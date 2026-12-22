@@ -33,7 +33,7 @@ use craft::behavior::dock::{Action, DockEdge, DockPlacement, Target};
 use craft::behavior::overlay::Side;
 use craft::ui::buttons::{Arrangement, Button, IconButton};
 use craft::ui::contract::overlay::Anchor;
-use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, TooltipSpec, Trigger};
+use craft::ui::contract::{Bind, Gap, PopupKind, Props as _, Show as _, ShowContainer as _, Sizing, TooltipSpec, Trigger};
 use craft::ui::dialog::DialogResult;
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::layout_components::Row;
@@ -291,7 +291,8 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 
 /// Keep named toolbars, each name once whatever its case and at most [`MAX_NAME`] characters, of
 /// known tools, each once in its toolbar, each group's tool chosen last only when the group holds it,
-/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool, and each with an
+/// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool or a command
+/// toolbars hold no more ([`items::retired`]), and each with an
 /// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
 /// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
 /// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
@@ -315,7 +316,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         let mut commands = BTreeSet::new();
         b.commands.retain_mut(|id| {
             let now = items::saved_id(id);
-            if now.trim().is_empty() || now.starts_with("tool:") {
+            if now.trim().is_empty() || now.starts_with("tool:") || items::retired(&now) {
                 return false;
             }
             if let Some(label) = label(id) {
@@ -959,7 +960,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
     let mut response = None;
     // A menu owned by a dimmed button takes no clicks, so the row around the button owns the menu and a right
     // click on the button opens it: Rename Button… and the rest work while the command is dimmed.
-    let row = Row::new()
+    let row = if look.icon.is_none() { Row::new().fill_width() } else { Row::new() };
+    let row = row
         .show(ui, |ui, _| {
             let command = look.text.as_ref().filter(|_| !look.unbuilt()).map(|t| t.command.clone());
             // A Show or Hide command reports no checked state, so its button reads the state its label follows.
@@ -1001,6 +1003,8 @@ fn command_button(app: &VectorcraftApp, ui: &mut egui::Ui, bar: &str, look: &Com
             };
             // The face paints the label; the accessible name stays `said`.
             let button = if look.own.is_some() { button.painted(look.label().to_string()) } else { button };
+            // A text button occupies its assigned rail line, so the face elides the label within the line.
+            let button = button.sizing(Sizing::FillWidth);
             response = Some(button.tooltip(tip.clone()).show(ui).response);
         })
         .output;
