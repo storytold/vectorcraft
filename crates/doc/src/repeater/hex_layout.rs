@@ -112,7 +112,8 @@ impl RepeaterGrid {
     pub fn fit_cell(&mut self, source: Rect, wide: bool, tall: bool, scale: f64) -> bool {
         let held = |held: bool, extent: f64| if held { extent } else { f64::INFINITY };
         let fitted = fit(Vec2::new(held(wide, self.extent_w), held(tall, self.extent_h)), source.size());
-        let scale = if fitted.is_finite() { fitted } else { scale };
+        let sized = (wide && source.width() > 0.0) || (tall && source.height() > 0.0);
+        let scale = if sized { fitted } else { scale };
         let side = |length: f64, extent: f64| if length > 0.0 { length * scale } else { extent };
         let (w, h) = (side(source.width(), self.extent_w), side(source.height(), self.extent_h));
         if ![w, h].iter().all(|side| side.is_finite() && *side > 0.0) {
@@ -269,6 +270,9 @@ mod tests {
         let before = grid.clone();
         assert!(!grid.fit_cell(Rect::new(0.0, 0.0, 1e-200, 1e200), true, false, 1.0));
         assert_eq!(grid, before);
+        // The scale itself is past the largest number for a width of 1e308.
+        let mut wide = RepeaterGrid { extent_w: 1e308, ..before };
+        assert!(!wide.fit_cell(Rect::new(0.0, 0.0, 0.5, 10.0), true, false, 1.0));
         assert!(grid.fit_cell(Rect::new(0.0, 0.0, 2.0, 4.0), true, false, 1.0));
         assert_eq!((grid.extent_w, grid.extent_h), (1.0, 2.0));
     }

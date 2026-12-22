@@ -566,7 +566,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     {
                         row(ui, label, |ui, name| {
                             let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).show(ui);
-                            let keep = linked || out.submit_mods.cmd;
+                            // A hex grid sets the other extent from the shapes' own proportions.
+                            let keep = (linked || out.submit_mods.cmd) && r["hexGrid"] == "none";
                             if let Some(v) = out.events.committed().copied().flatten() {
                                 edits.push(if keep && ratio.is_finite() { json!({ key: v, other: v * ratio }) } else { json!({ key: v }) });
                             }
@@ -954,6 +955,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
 mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
+    use vectorcraft_doc::{NodeId, NodeKind};
     use vectorcraft_engine::Session;
 
     /// A panel over a non-square source and a 100 point boundary made into a Repeater.
@@ -1636,6 +1638,32 @@ mod tests {
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(4.0)));
         assert_eq!(option(&panel, "shiftY"), json!(50.0), "the rest of the spacing stays");
         assert!(!panel.shows("Gap"));
+    }
+
+    /// Artwork edited after the hex grid was set has other proportions than the cell, and the typed extent holds.
+    #[test]
+    fn a_linked_extent_in_a_hex_grid_keeps_the_typed_length() {
+        let mut panel = panel();
+        {
+            let mut app = panel.app();
+            app.session.prefs.constrain_proportions = true;
+            app.run("object.repeater.options", json!({ "hexGrid": "auto" })).unwrap();
+            let id = NodeId(selected(&mut app).unwrap()["id"].as_u64().unwrap());
+            let tall = app.run("shape.rectangle", json!({"x": 150, "y": 50, "width": 10, "height": 20})).unwrap();
+            let tall = NodeId(tall["id"].as_u64().unwrap());
+            let kind = app.session.active().unwrap().doc.node(tall).unwrap().kind.clone();
+            app.session
+                .edit("Edit Artwork", |doc, _| {
+                    let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind else { panic!("a Repeater") };
+                    std::sync::Arc::make_mut(&mut spec.source[0]).kind = kind;
+                    Ok(())
+                })
+                .unwrap();
+            app.run("select.set", json!({ "ids": [id.0] })).unwrap();
+        }
+        panel.frame();
+        panel.type_into("Extent W", "40");
+        assert_eq!((option(&panel, "extentW"), option(&panel, "extentH")), (json!(40.0), json!(80.0)));
     }
 
     #[test]
