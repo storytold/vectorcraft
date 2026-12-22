@@ -22,6 +22,43 @@ fn editing(text: &str) -> (Document, NodeId, TypeTool) {
     (d, id, tool)
 }
 
+#[test]
+fn idle_type_hover_guides_clear_when_leaving_canvas() {
+    let (doc, _) = crate::testutil::doc_with_rect();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+}
+
+#[test]
+fn type_hover_exit_preserves_the_caret_edit() {
+    let (mut doc, _) = crate::testutil::doc_with_rect();
+    let text_id = doc.alloc_id();
+    let text = TextObject::point(Point::new(300.0, 300.0), "text", CharStyle::default());
+    doc.insert(Some(doc.layers[0].id), 1, Node::new(text_id, NodeKind::Text(Box::new(text)))).unwrap();
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let mut tool = TypeTool::new("type");
+    tool.start_editing(text_id, 1);
+    let hover = PointerEvent::new(PointerKind::Move, 98.0, 102.0);
+    tool.pointer(&context, &hover);
+    assert!(!tool.snap.guides().is_empty());
+    tool.hover_ended(&context);
+    assert!(tool.snap.guides().is_empty());
+    assert_eq!(tool.editing, Some(text_id));
+    assert_eq!(tool.caret, 1);
+    assert!(tool.wants_text());
+}
+
 fn key(tool: &mut TypeTool, d: &Document, k: ToolKey, mods: Mods) -> Vec<Action> {
     let (sel, p) = (Selection::default(), paint());
     tool.key(&cx(d, &sel, &p), k, mods)

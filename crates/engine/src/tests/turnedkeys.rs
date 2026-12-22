@@ -10,6 +10,8 @@ use vectorcraft_doc::{Node, NodeKind};
 
 use crate::*;
 
+mod boxes;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();

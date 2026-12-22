@@ -345,6 +345,14 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid"),
                         c(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror"),
                         c("Repeater", "object.repeater.make"),
+                        sub(
+                            "Nest Repeat",
+                            vec![
+                                cp(if listed.repeat_options_on_make { "Radial…" } else { "Radial" }, "object.repeat.radial", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Grid…" } else { "Grid" }, "object.repeat.grid", json!({"nest": true})),
+                                cp(if listed.repeat_options_on_make { "Mirror…" } else { "Mirror" }, "object.repeat.mirror", json!({"nest": true})),
+                            ],
+                        ),
                         Sep,
                         c("Release", "object.repeat.release"),
                         c("Options…", "object.repeat.options"),
@@ -547,6 +555,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Create Font…", "type.createFont"),
                 c("Find Font…", "type.findFont"),
+                c("Add Font Files…", "type.addSessionFonts").platforms(Platforms::WEB),
                 c("Composite Fonts…", crate::dialogs::composite_fonts::COMMAND),
                 c("Kinsoku Shori Settings…", crate::dialogs::kinsoku_sets::COMMAND),
                 sub(
@@ -569,7 +578,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 Sep,
                 c("Create Outlines", "type.createOutlines"),
-                c("Retype", "type.retype"),
+                c("Retype", "ui.retype"),
+                c("Retype to Editable Text", "type.retype"),
                 c("Scale Text Attributes", "type.scaleTextAttributes"),
                 c("Optical Margin Alignment", "type.opticalMarginAlignment"),
                 Sep,
