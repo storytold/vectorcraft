@@ -845,6 +845,7 @@ fn bake_seeded_masks(d: &mut Document, n: &mut Node) -> Result<bool, effects::In
         if !masking || !seeded_here {
             return Ok(changed);
         }
+        clear_nonpainting_row_effects(n);
         let evaluated =
             effects::try_live_outlines(|| effects::try_whole_effects(|| effects::bake_art(d, n))).map_err(|_| effects::IncompleteEffect)??;
         *n = evaluated.ok_or(effects::IncompleteEffect)?;

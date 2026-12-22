@@ -391,7 +391,7 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
 
 #[test]
 fn outlining_clipping_type_keeps_the_look_of_seeded_opacity_masks() {
-    use vectorcraft_doc::{Appearance, Effect, OpacityMask};
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, OpacityMask};
 
     let _fonts = adding_fonts();
     for perspective in [false, true] {
@@ -408,6 +408,11 @@ fn outlining_clipping_type_keeps_the_look_of_seeded_opacity_masks() {
                 OpacityMask::new(shape, true)
             };
             let mut main = mask(Rect::new(395.0, 230.0, 515.0, 520.0));
+            // The available Transform still bakes when another row cannot paint.
+            let mut hidden = FillLayer::new(Paint::solid(Color::BLACK));
+            hidden.visible = false;
+            hidden.effects.push(Effect { id: "plugin.test.engine.expandabsent".into(), params: json!({}), visible: true });
+            Arc::make_mut(&mut main.art).appearance.items.push(AppearanceItem::Fill(hidden));
             let mut disabled = mask(Rect::new(400.0, 230.0, 720.0, 520.0));
             disabled.disabled = true;
             Arc::make_mut(&mut main.art).extras_mut().mask = Some(Box::new(disabled));
