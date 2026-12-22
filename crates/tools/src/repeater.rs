@@ -167,11 +167,12 @@ impl RepeaterHandles {
     /// The spacings that moving the spacing handle by `g`, measured along the grid's own axes, gives:
     /// the change is rounded to 0.01 pt, and `round` gives the spacing to use for each sum, which it
     /// may return as it is. The handle sits halfway across the gap, so each spacing changes by twice
-    /// the move.
+    /// the move. Both spacings stay when either change is past what an `f64` holds.
     fn spacing_options(&self, g: Vec2, round: fn(f64) -> f64) -> Value {
-        let spacing = |space: f64, extent: f64, delta: f64| {
+        let change = Vec2::new(hundredths(2.0 * g.x), hundredths(2.0 * g.y));
+        let change = if change.x.is_finite() && change.y.is_finite() { change } else { Vec2::ZERO };
+        let spacing = |space: f64, extent: f64, adjustment: f64| {
             // An axis the drag does not move keeps its spacing unrounded.
-            let adjustment = hundredths(2.0 * delta);
             if adjustment == 0.0 {
                 return space;
             }
@@ -180,8 +181,8 @@ impl RepeaterHandles {
             let step = extent + value;
             if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
         };
-        let x = spacing(self.space.x, self.extent.x, g.x);
-        let y = spacing(self.space.y, self.extent.y, g.y);
+        let x = spacing(self.space.x, self.extent.x, change.x);
+        let y = spacing(self.space.y, self.extent.y, change.y);
         json!({ "ids": [self.id.0], "spaceX": x, "spaceY": y })
     }
 }
