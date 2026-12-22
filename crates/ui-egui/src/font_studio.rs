@@ -6039,6 +6039,15 @@ mod tests {
         panel.frame();
         assert!(panel.shows("Master Compatibility"));
         assert!(panel.shows("Select a point to show its correspondence."));
+        assert!(panel.shows_role("Master outline comparison", craft::ui::contract::Role::GRAPHICS_OBJECT));
+        let first = panel.description("Master outline comparison").unwrap();
+        assert!(first.contains("Contour 1") && first.contains("Contour start"));
+        panel.take_said();
+        panel.click("Next point");
+        panel.frame();
+        let next = panel.description("Master outline comparison").unwrap();
+        assert_ne!(first, next);
+        assert!(panel.take_said().contains(&next), "point navigation announces the new correspondence");
         assert_eq!(panel.app().session.active().unwrap().revision, revision, "the view does not edit the drawing");
         panel.app().session.active_mut().unwrap().revision += 1;
         panel.frame();

@@ -328,13 +328,14 @@ bearing, whatever the other glyphs report. It returns `issues`, each with
 which holds a component recipe, anchor or glyph metrics error that names no
 mapped glyph. A spacing glyph whose weight master has no advance is reported on
 that glyph, and its other masters and the other glyphs are still compared.
-When `masterCharacter` names the regular glyph of a valid weight master family, the
-result also includes `masterCompatibility` with the base character, the source
+When `masterCharacter` names the regular glyph of a valid weight master family
+and `weightError` is null, the result also includes `masterCompatibility` with the base character, the source
 characters, and `regular` and `comparison` entries. Each outline entry has a
 `character`, an artboard `index` (or null), and the prepared `outline` path
 (or null if unavailable). The first source is the default; supply another
-source character of that family as `masterSource` to compare it instead. Without `masterCharacter`,
-the audit returns its usual report without the extra outlines.
+source character of that family as `masterSource` to compare it instead.
+`masterSource` requires `masterCharacter`; supplying a source alone is an error.
+When neither selection option is supplied, the audit returns its usual report without the extra outlines.
 While `weightError` is set, no master contours are compared and no base glyph
 of a weight master rule is checked at its custom bearing. The recipes a
 `componentError` affects are not compared. The command does not change the drawing.

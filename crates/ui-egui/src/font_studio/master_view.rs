@@ -1,9 +1,9 @@
 //! Read-only correspondence between a regular glyph and one of its prepared weight masters.
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Show as _};
+use craft::ui::contract::{Bind, Politeness, Show as _, announce};
 use craft::ui::text::TextField;
-use craft_geom::{BezPath, PathEl, Point, Rect, Shape as _};
+use craft_geom::{BezPath, PathEl, Point, Rect};
 use egui::Stroke;
 use vectorcraft_engine::font_export::MasterCompatibility;
 
@@ -16,6 +16,20 @@ enum PointKind {
     CubicFirst,
     CubicSecond,
     CubicEnd,
+}
+
+impl PointKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Contour start",
+            Self::LineEnd => "Line endpoint",
+            Self::QuadControl => "Quadratic control",
+            Self::QuadEnd => "Quadratic endpoint",
+            Self::CubicFirst => "First cubic control",
+            Self::CubicSecond => "Second cubic control",
+            Self::CubicEnd => "Cubic endpoint",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,7 +122,8 @@ struct PreparedView {
 impl PreparedView {
     fn new(report: MasterCompatibility) -> Self {
         let outlines = [report.regular.outline.as_ref(), report.comparison.outline.as_ref()];
-        let bounds = outlines.iter().flatten().fold(Rect::ZERO, |bounds, path| bounds.union(path.bounding_box()));
+        // The displayed handles can lie beyond the curve's tight bounds.
+        let bounds = outlines.iter().flatten().fold(Rect::ZERO, |bounds, path| bounds.union(path.control_box()));
         // Both drawings use the same approximation in font units and the same screen scale.
         let tolerance = (bounds.width().max(bounds.height()) / 500.).max(0.1);
         let drawings = outlines.map(|outline| Drawing::new(outline, tolerance));
@@ -128,12 +143,14 @@ pub(super) struct State {
     pub(super) source: Option<char>,
     view: Option<(u64, PreparedView)>,
     selected: Option<PointKey>,
+    announced: Option<PointKey>,
 }
 
 impl State {
     pub(super) fn clear(&mut self) {
         self.view = None;
         self.selected = None;
+        self.announced = None;
     }
 
     pub(super) fn invalidate(&mut self, revision: u64) {
@@ -145,6 +162,7 @@ impl State {
     pub(super) fn set(&mut self, revision: u64, report: MasterCompatibility) {
         let view = PreparedView::new(report);
         self.selected = view.keys.first().copied();
+        self.announced = None;
         self.view = Some((revision, view));
     }
 
@@ -185,7 +203,7 @@ impl State {
             });
         }
         ui.label(tr("Select a point to show its correspondence."));
-        paint_view(ui, view, &mut self.selected);
+        let surface = paint_view(ui, view, &mut self.selected);
         if !view.keys.is_empty() {
             let index = self.selected.and_then(|key| view.keys.iter().position(|candidate| *candidate == key)).unwrap_or(0);
             ui.horizontal_wrapped(|ui| {
@@ -197,8 +215,17 @@ impl State {
                 }
             });
         }
-        if self.selected.is_some_and(|key| view.drawings.iter().any(|drawing| drawing.point(key).is_none())) {
-            ui.label(tr("No matching point in the other master."));
+        let description = self.selected.map_or_else(|| tr("No points available.").to_owned(), |key| point_description(view, key, lang));
+        ui.label(&description);
+        surface.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, tr("Master outline comparison")));
+        ui.ctx().accesskit_node_builder(surface.id, |node| {
+            node.set_role(egui::accesskit::Role::GraphicsObject);
+            node.set_read_only();
+            node.set_description(description.clone());
+        });
+        if self.announced != self.selected {
+            announce(ui.ctx(), description, Politeness::Polite);
+            self.announced = self.selected;
         }
         if let Some(character) = choose {
             self.source = Some(character);
@@ -209,7 +236,17 @@ impl State {
     }
 }
 
-fn paint_view(ui: &mut egui::Ui, view: &PreparedView, selected: &mut Option<PointKey>) {
+fn point_description(view: &PreparedView, key: PointKey, lang: crate::i18n::Lang) -> String {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let correspondence = if view.drawings.iter().all(|drawing| drawing.point(key).is_some()) {
+        tr("Matching point in both masters.")
+    } else {
+        tr("No matching point in the other master.")
+    };
+    format!("{} {} · {} {} · {}. {}", tr("Contour"), key.contour + 1, tr("Element"), key.element + 1, tr(key.kind.label()), correspondence)
+}
+
+fn paint_view(ui: &mut egui::Ui, view: &PreparedView, selected: &mut Option<PointKey>) -> egui::Response {
     let width = ui.available_width().clamp(1., 420.);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 180.), egui::Sense::click());
     let half = rect.width() * 0.5;
@@ -279,11 +316,33 @@ fn paint_view(ui: &mut egui::Ui, view: &PreparedView, selected: &mut Option<Poin
             }
         }
     }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_bounds_include_control_points_beyond_the_curves() {
+        use vectorcraft_engine::font_export::MasterOutline;
+
+        let mut regular = BezPath::new();
+        regular.move_to((0., 0.));
+        regular.curve_to((0., 1000.), (100., 1000.), (100., 0.));
+        regular.close_path();
+        let report = MasterCompatibility {
+            base: 'A',
+            sources: vec!['B'],
+            regular: MasterOutline { character: 'A', index: Some(0), outline: Some(regular.clone()) },
+            comparison: MasterOutline { character: 'B', index: Some(1), outline: Some(regular) },
+        };
+        let view = PreparedView::new(report);
+        assert_eq!(view.bounds.y1, 1000.);
+        for drawing in &view.drawings {
+            assert!(drawing.points.iter().all(|point| point.position.y >= view.bounds.y0 && point.position.y <= view.bounds.y1));
+        }
+    }
 
     #[test]
     fn correspondence_preserves_contour_order_element_and_point_kind() {
