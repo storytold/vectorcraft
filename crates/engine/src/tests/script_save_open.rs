@@ -999,9 +999,10 @@ fn autocad_open_applies_the_scale_mode_and_unit_mapping() {
 
     // Fit ignores the ratio. Scale by Value checks the combined scale, so a raw
     // ratio below the lower bound can still produce a supported drawing scale.
-    for options in
-        ["o.unitScaleRatio = 0;", "o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.unitScaleRatio = 1e-7; o.globalScalePercent = 1;"]
-    {
+    for options in [
+        "o.unitScaleRatio = 0;",
+        "o.globalScaleOption = AutoCADGlobalScaleOption.ScaleByValue; o.unitScaleRatio = 1e-7; o.globalScalePercent = 0.01;",
+    ] {
         assert_eq!(
             logged(&mut s, &base, &format!("Folder.userData; var o = new OpenOptionsAutoCAD(); {options} app.open({f}, undefined, o); vc.log(1);"),),
             json!([1]),
