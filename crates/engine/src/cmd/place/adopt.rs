@@ -493,6 +493,20 @@ fn matching_name<T>(
     aliases.into_iter().find_map(|(_, definition)| same(definition).then(|| name(definition).to_string()))
 }
 
+/// Share the images that an earlier placement brought into `dst` under a free name (`photo 2`)
+/// instead of copying them again. The art that uses them can then match its earlier copy too.
+fn reuse_image_copies(dst: &Document, src: &Document, used: &[String], images: &mut Renames) {
+    for (key, entry) in images.iter_mut().filter(|(_, (_, copy))| *copy) {
+        let (Some(blob), Some(other)) = (src.images.get(key), dst.images.get_key_value(key)) else { continue };
+        let start = format!("{key} ");
+        let numbered = dst.images.range(start.clone()..).take_while(|(name, _)| name.starts_with(&start));
+        let held: Vec<_> = std::iter::once(other).chain(numbered).collect();
+        if let Some(name) = matching_name(key, key, &held, used, |(name, _)| name.as_str(), |(_, held)| *held == blob) {
+            *entry = (Some(name), false);
+        }
+    }
+}
+
 /// Compare final incoming content, not the original references or destination's resource name.
 fn reusable_name(
     key: &ResourceKey,
@@ -1119,6 +1133,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
+    reuse_image_copies(dst, src, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
 
@@ -1237,7 +1252,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
     }
 
-    if aliased || !rasters.is_empty() || symbols.values().chain(designs.values()).any(|(_, copy)| *copy) {
+    if aliased || !rasters.is_empty() || [&symbols, &patterns, &brushes, &designs].into_iter().flat_map(|map| map.values()).any(|(_, copy)| *copy) {
         reuse_remapped_resources(
             dst,
             src,
@@ -1949,6 +1964,61 @@ mod reference_tests {
             let coin = target.graph_designs.iter().find(|g| g.name == named[0]).unwrap();
             let NodeKind::SymbolInstance { symbol, .. } = &coin.art.kind else { panic!("a symbol instance") };
             assert_eq!(Some(symbol.as_str()), symbols.last().copied());
+        }
+    }
+
+    /// A graph design, a symbol, a pattern or a brush whose art shows an image, and an image on its
+    /// own, come in under free names once when the document has others of those names. Placing the
+    /// file again uses them, and an image with other pixels gets a name of its own.
+    #[test]
+    fn placing_again_shares_the_images_that_came_in_under_free_names() {
+        let picture = |id: u64| {
+            let image = vectorcraft_doc::ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            Node::new(NodeId(id), NodeKind::Image(Box::new(image)))
+        };
+        let photo = |byte: u8| ImageBlob::new("image/png", vec![byte]);
+        let with_photo = |byte: u8| {
+            let mut d = Document::new(10.0, 10.0);
+            d.images.insert("photo".into(), photo(byte));
+            d.symbols.push(Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(picture(900)) });
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(picture(901))]));
+            let kind = BrushKind::Scatter(vectorcraft_brush::Scatter { art: picture(902), ..Default::default() });
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind }]);
+            d.graph_designs.push(design("Coin", picture(903)));
+            d
+        };
+        let leaf = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: craft_geom::Affine::IDENTITY });
+        let mut tiled = square(3, Color::BLACK);
+        tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+        let mut brushed = square(4, Color::BLACK);
+        brushed.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+        let counts = |d: &Document| {
+            let brushes = vectorcraft_brush::library(d).len();
+            [d.images.len(), d.graph_designs.len(), d.symbols.len(), d.patterns.len(), brushes]
+        };
+        // Each kind of art is placed on its own, so that no other one makes it share its copy.
+        let coin = graph("Coin", "Coin");
+        for (kind, node) in [("design", coin), ("symbol", leaf), ("pattern", tiled), ("brush", brushed), ("image", picture(5))] {
+            let mut target = with_photo(2);
+            let mut placed = vec![];
+            for _ in 0..2 {
+                let mut art = node.clone();
+                adopt(&mut target, &with_photo(1), std::slice::from_mut(&mut art), "file.place").unwrap();
+                placed.push((art, counts(&target)));
+            }
+            assert_eq!(placed[0], placed[1], "{kind}: placing again adds nothing");
+            assert_eq!(target.images.get("photo 2"), Some(&photo(1)), "{kind}");
+            adopt(&mut target, &with_photo(3), &mut [node], "file.place").unwrap();
+            assert_eq!((target.images.len(), target.images.get("photo 3")), (3, Some(&photo(3))), "{kind}: other pixels stay apart");
         }
     }
 

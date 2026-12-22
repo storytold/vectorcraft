@@ -22579,9 +22579,11 @@ opacity mask and object attributes (text wrap included). `object.envelope.expand
 the group, and `object.expand` expands them, except those that Expand Appearance cannot expand, which stay live on the
 group. Both fail and change nothing when an envelope with `distortAppearance` on needs the outline of a stroke
 that is too complex to outline, or when a geometry effect that the distorted content replaces can't be applied in full.
-A placed document inside the envelope becomes its file's art. When the file cannot be read, `object.envelope.expand`
-gives its preview, and `object.expand` fails and changes nothing; a file placed inside the placed one gives its preview
-with both. The images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
+A placed document inside the envelope becomes its file's art, and so does a document placed in that file. When the
+placed document's file cannot be read, `object.envelope.expand` gives its preview, and `object.expand` fails and changes
+nothing. When only the file of a document placed in it cannot be read, both commands give that document's preview,
+except that `object.expand` fails and changes nothing when it also expands symbol instances in the selection. The
+images, symbols, patterns, swatches, brushes, graph designs and composite fonts that the art uses join the
 document. Where the document has a different one of the same name, the new one gets a free name (`Star 2`), and a color
 linked to a swatch that the document defines differently keeps its color without the link. Both commands fail and change nothing when
 these resources can't join the document, when placed documents in the envelope contain each other or are placed in one
