@@ -219,3 +219,25 @@ fn a_clip_group_in_one_cell_moves_whole_with_it() {
     let got = finest(&d);
     assert!(got.is_some_and(|px| (px - 0.125).abs() < 1e-9), "the corner's natural 0.125, got {got:?}");
 }
+
+/// A live object across the guides of a 9-slice symbol (a repeat of a fine image) draws a copy in
+/// each cell it reaches, at that cell's scale: its corner copies, at their natural size, are the
+/// finest, not its center cell's.
+#[test]
+fn a_repeat_across_the_guides_is_measured_in_every_cell() {
+    let mut d = Document::new(16.0, 16.0);
+    let fine = image(&mut d, 640, Affine::translate((10.0, 10.0)) * Affine::scale(0.125));
+    let grid = vectorcraft_doc::TileType::Grid;
+    let kind =
+        vectorcraft_doc::RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: grid, flip_rows: false, flip_cols: false };
+    let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(vectorcraft_doc::RepeatSpec { kind, source: vec![Arc::new(fine)] }));
+    let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let art = group(&mut d, vec![frame, repeat], false);
+    add_symbol(&mut d, "Outer", art);
+    d.set_symbol_nine_slice("Outer", SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    // Twice its size: the corners stay at 25 units, the center cell grows 3x.
+    let big = instance(&mut d, "Outer", Affine::scale(2.0));
+    place(&mut d, big);
+    let got = finest(&d);
+    assert!(got.is_some_and(|px| (px - 0.125).abs() < 1e-9), "the corner copies' 0.125, got {got:?}");
+}

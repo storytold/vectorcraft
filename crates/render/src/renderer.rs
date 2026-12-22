@@ -1247,9 +1247,9 @@ impl<'a> FineImages<'a> {
 
     /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`, as
     /// `NineSliceMap::place` places it: an object whose box lies in one cell moves whole with that
-    /// cell, an image across the guides is cut into a piece per cell it reaches, a group or layer
-    /// across them places each member the same way, and anything else across them (a symbol
-    /// instance, a live object) moves whole with the cell its center is in. `art_clip` bounds, in
+    /// cell, a group or layer across the guides places each member the same way, a symbol instance
+    /// across them moves whole with the cell its center is in, and anything else across them (an
+    /// image, a live object) is cut into a copy per cell it reaches. `art_clip` bounds, in
     /// symbol space, what the clipping paths around `n` in the art let show (`None`: no clipping
     /// path).
     #[allow(clippy::too_many_arguments)]
@@ -1316,7 +1316,16 @@ impl<'a> FineImages<'a> {
                     self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
                 }
             }
-            _ => self.visit(n, view, map.cell_at(b.center()), shown, depth, found),
+            // An instance across the guides moves whole with the cell its center is in.
+            NodeKind::SymbolInstance { .. } => self.visit(n, view, map.cell_at(b.center()), shown, depth, found),
+            // Anything else across them draws a copy in each cell it reaches, at that cell's
+            // scale. A live object that draws symbol art moves whole with its center cell instead;
+            // measuring it in every cell can only make the frame finer than it needs.
+            _ => {
+                for cell in cells {
+                    self.visit(n, view, cell, shown, depth, found);
+                }
+            }
         }
     }
 
