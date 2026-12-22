@@ -1035,7 +1035,8 @@ fn the_stroke_preview_follows_its_own_drawings_profile() {
     app.run("paint.setFill", json!({"color": "#2a7b9d"})).unwrap();
     app.run("paint.setStroke", json!({"none": true})).unwrap();
     let id = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
-    app.run("brush.new", json!({"name": "Wide blue", "type": "art", "ids": [id]})).unwrap();
+    // A new art brush tints its art with the stroke's color, black in the preview: None keeps the art's own color.
+    app.run("brush.new", json!({"name": "Wide blue", "type": "art", "ids": [id], "params": {"colorization": {"method": "none"}}})).unwrap();
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
     panel.room(vec2(1200.0, 1200.0));
     open(&mut panel.app(), "Wide blue");
