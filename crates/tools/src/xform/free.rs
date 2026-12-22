@@ -310,7 +310,7 @@ impl Tool for FreeTransformTool {
                 self.drag = None;
                 let Some(bx) = selection_box(cx) else { return vec![] };
                 if let Some(op) = self.classify(cx, &bx, p, ev.mods) {
-                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx));
+                    self.targets = op.handle().is_some().then(|| PointSnap::scaling_selection(cx).by_matrix());
                     let margins = if op.handle().is_some() { margins(cx, &bx) } else { [true; 2] };
                     self.drag = Some(Drag { op, bx, start: p, began: false, margins });
                 }
@@ -515,7 +515,8 @@ mod tests {
     }
 
     /// With Use Preview Bounds on, a handle drags the visual box, and Smart Guides line up the
-    /// selection's geometric edge with the other art's geometric edge.
+    /// selection's geometric edge with the other art's geometric edge. The matrix scales the
+    /// geometric box with the visual one, whether the strokes scale or not.
     #[test]
     fn handle_drag_lines_up_geometric_edges_with_use_preview_bounds_on() {
         use vectorcraft_color::{Color, Paint};
@@ -532,18 +533,21 @@ mod tests {
         add(Rect::new(300.0, 100.0, 400.0, 200.0));
         let s = Selection { objects: vec![a], ..Default::default() };
         let p = paint();
-        let c = ToolContext { preview_bounds: true, ..cx(&d, &s, &p) };
-        // The right edge of the visual box (90 to 210) after a drag of its right-middle handle.
-        let right = |to: f64| {
-            let mut t = FreeTransformTool::default();
-            t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
-            let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
-            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
-            v["matrix"][0].as_f64().unwrap() * 210.0 + v["matrix"][4].as_f64().unwrap()
-        };
-        // The geometric edge 1 pt short of x = 300 lands on it; the visual edge 1 pt past does not.
-        assert!((right(309.0) - 310.0).abs() < 1e-9, "{}", right(309.0));
-        assert!((right(301.0) - 301.0).abs() < 1e-9, "{}", right(301.0));
+        for scale_strokes in [false, true] {
+            let c = ToolContext { preview_bounds: true, scale_strokes, ..cx(&d, &s, &p) };
+            // Where `x` goes in a drag of the right-middle handle of the visual box (90 to 210).
+            let moved = |to: f64, x: f64| {
+                let mut t = FreeTransformTool::default();
+                t.pointer(&c, &ev(PointerKind::Down, 210.0, 150.0));
+                let a = t.pointer(&c, &ev(PointerKind::Drag, to, 150.0));
+                let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+                v["matrix"][0].as_f64().unwrap() * x + v["matrix"][4].as_f64().unwrap()
+            };
+            // The geometric edge (200) 1 pt short of x = 300 lands on it; the visual edge 1 pt past
+            // does not.
+            assert!((moved(318.0, 200.0) - 300.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(318.0, 200.0));
+            assert!((moved(301.0, 210.0) - 301.0).abs() < 1e-9, "strokes {scale_strokes}: {}", moved(301.0, 210.0));
+        }
     }
 
     /// A handle lands on a marked size when the scale gives the box that size, and not when strokes

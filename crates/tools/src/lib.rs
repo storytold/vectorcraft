@@ -952,6 +952,7 @@ pub(crate) mod testutil {
             raster_sample: 1,
             preview_bounds: false,
             scale_strokes: false,
+            scale_symbol_art_strokes: false,
             glyph_bounds: false,
             preview_memo: None,
             unit: Unit::Points,

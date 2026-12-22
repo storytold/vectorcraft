@@ -171,13 +171,21 @@ pub struct PointSnap {
     /// whose edges line up with the other art's geometric bounds while the handle drags the visual
     /// box ([`Self::snap_scale`]).
     edges: Option<OrientedBox>,
+    /// With `edges`, and strokes in symbols' art that keep their weight: the part of the visual
+    /// box, in the same frame, whose margins scale with the strokes ([`scaling_box`]). None when
+    /// all of them do.
+    scaling: Option<Rect>,
+    /// Whether every resize runs as `object.transform`, whose matrix scales the geometric bounds
+    /// as it scales the visual box ([`Self::by_matrix`]).
+    by_matrix: bool,
     size_reference: bool,
 }
 
 impl PointSnap {
     /// Snapping onto `targets`, which pull within their number of screen pixels.
     fn onto(op: PixelOp, targets: Option<(Targets, f64)>) -> Self {
-        Self { targets: targets.map(|(t, tol)| (ShownTargets::new(t), tol)), op, edges: None, size_reference: false }
+        let targets = targets.map(|(t, tol)| (ShownTargets::new(t), tol));
+        Self { targets, op, edges: None, scaling: None, by_matrix: false, size_reference: false }
     }
 
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
@@ -214,8 +222,15 @@ impl PointSnap {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
             let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
             snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, geometric);
+            snap.scaling = snap.edges.filter(|_| !cx.scale_symbol_art_strokes).and_then(|g| scaling_box(cx, &shown, g.angle));
         }
         snap
+    }
+
+    /// The snapping for a tool that resizes the selection with `object.transform`, also while the
+    /// drag does not flip the visual box.
+    pub(crate) fn by_matrix(self) -> Self {
+        Self { by_matrix: true, ..self }
     }
 
     /// Snapping for a transform tool's dragged reference point: a drawn point's, onto the targets
@@ -295,7 +310,7 @@ impl PointSnap {
     /// the handle snaps to the targets [`Self::scaling`] gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
     /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
     /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
-    /// size unless Scale Strokes & Effects is on.
+    /// size, or with Scale Strokes & Effects on grow as the strokes do ([`Self::snap_edges`]).
     pub fn snap_scale(
         &self,
         cx: &ToolContext,
@@ -335,12 +350,78 @@ impl PointSnap {
             }
             return (snapped, guides);
         }
+        self.snap_edges(cx, bx, Affine::IDENTITY, handle, a, proportional, from_center)
+    }
+
+    /// Snap the resize `a` of `bx`, which `hold` has scaled before it, with the edges of the
+    /// selection's geometric bounds on the targets ([`Targets::snap_scale_edges`]), or those of
+    /// `bx` without them. The geometric box goes where the command for the drag puts it: a matrix
+    /// (`object.transform`) scales it with `bx`, while `object.setBounds` sizes the visual box, whose
+    /// margins keep their size or scale with the strokes ([`stroke_scale`]).
+    #[allow(clippy::too_many_arguments)]
+    fn snap_edges(
+        &self,
+        cx: &ToolContext,
+        bx: &OrientedBox,
+        hold: Affine,
+        handle: Handle,
+        a: Affine,
+        proportional: bool,
+        from_center: bool,
+    ) -> (Affine, Vec<Overlay>) {
+        let Some((targets, tol)) = self.shown(cx) else { return (a, vec![]) };
+        let r = bx.rect;
+        let held = OrientedBox { rect: hold.transform_rect_bbox(r), ..*bx };
+        let snap = |a, edges| targets.snap_scale_edges(&held, edges, handle, a, proportional, from_center, cx.tol(tol));
         // The geometric box lines up when it turns with the box the handle drags.
-        let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));
-        match self.shown(cx) {
-            Some((t, tol)) => t.snap_scale_edges(bx, edges, handle, a, proportional, from_center, cx.tol(tol)),
-            None => (a, vec![]),
+        let Some(g) = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| g.rect) else { return snap(a, None) };
+        let scales = |a: Affine| {
+            let ([x, _, _, y, _, _], [held_x, _, _, held_y, _, _]) = (a.as_coeffs(), hold.as_coeffs());
+            [x * held_x, y * held_y]
+        };
+        let flips = !scales(a).iter().all(|s| *s > 0.0);
+        // A flipping drag runs as a matrix, and in proportion the strokes scale as much as the box.
+        if self.by_matrix || (cx.scale_strokes && (flips || (proportional && self.scaling.is_none()))) {
+            return snap(a, Some((hold.transform_rect_bbox(g), false)));
         }
+        // Margins that keep their size have no place on a flipped box.
+        if flips {
+            return snap(a, None);
+        }
+        // The part of the visual box whose margins scale with the strokes; the rest of them stay.
+        let part = self.scaling.unwrap_or(r);
+        // The held box less its margins at `k` times the strokes, which stay through the resize.
+        let with_margins = |k: f64| {
+            let n = held.rect;
+            let at = |side: f64, geometric: f64, part: f64, visual: f64| side + (geometric - part) * k + (part - visual);
+            let (x0, y0) = (at(n.x0, g.x0, part.x0, r.x0), at(n.y0, g.y0, part.y0, r.y0));
+            Some((Rect::new(x0, y0, at(n.x1, g.x1, part.x1, r.x1), at(n.y1, g.y1, part.y1, r.y1)), true))
+        };
+        if !cx.scale_strokes {
+            return snap(a, with_margins(1.0));
+        }
+        let scale_of = |a: Affine| {
+            let [x, y] = scales(a);
+            stroke_scale(part, g, [r.width() * x - (r.width() - part.width()), r.height() * y - (r.height() - part.height())])
+        };
+        // The snapped size sets the strokes' scale, and that scale moves the edge that snaps. Each
+        // round starts where the round before it snapped, so it stays on the same target.
+        let mut k = scale_of(a);
+        let mut snapped = snap(a, with_margins(k));
+        let at = handle.pos(held.rect);
+        for _ in 0..32 {
+            let next = scale_of(snapped.0);
+            if (next - k).abs() <= 1e-9 * k {
+                return snapped;
+            }
+            k = next;
+            snapped = snap(snapped.0, with_margins(k));
+            // Rounds that settle move less each time.
+            if (snapped.0 * at).distance(a * at) > 4.0 * cx.tol(tol) {
+                break;
+            }
+        }
+        (a, vec![])
     }
 
     /// `marked` with the axis a marked size leaves free snapped to the targets: a corner whose
@@ -361,28 +442,56 @@ impl PointSnap {
             (Handle::TopRight | Handle::BottomRight, [false, true]) => Handle::Right,
             _ => return (marked, vec![]),
         };
-        let Some((targets, tol)) = self.shown(cx) else { return (marked, vec![]) };
         let fixed = if from_center { bx.rect.center() } else { handle.opposite().pos(bx.rect) };
         let about = |x: f64, y: f64| Affine::translate(fixed.to_vec2()) * Affine::scale_non_uniform(x, y) * Affine::translate(-fixed.to_vec2());
         let [sx, _, _, sy, _, _] = marked.as_coeffs();
         // The box at its marked size, which the side then resizes along the free axis alone.
         let (hold, free) = if held[0] { (about(sx, 1.0), about(1.0, sy)) } else { (about(1.0, sy), about(sx, 1.0)) };
-        let r = bx.rect;
-        let at_size = OrientedBox { rect: hold.transform_rect_bbox(r), ..*bx };
-        let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).and_then(|g| {
-            if !cx.scale_strokes {
-                // Margins that keep their size have no place on a flipped box.
-                let n = at_size.rect;
-                let kept = Rect::new(n.x0 + g.rect.x0 - r.x0, n.y0 + g.rect.y0 - r.y0, n.x1 + g.rect.x1 - r.x1, n.y1 + g.rect.y1 - r.y1);
-                (sx > 0.0 && sy > 0.0).then_some((kept, true))
-            } else {
-                Some((hold.transform_rect_bbox(g.rect), false))
-            }
-        });
-        let (along, guides) = targets.snap_scale_edges(&at_size, edges, side, free, false, from_center, cx.tol(tol));
+        let (along, guides) = self.snap_edges(cx, bx, hold, side, free, false, from_center);
         let [x, _, _, y, _, _] = along.as_coeffs();
         (if held[0] { about(sx, y) } else { about(x, sy) }, guides)
     }
+}
+
+/// The visual box of the selection in `doc`, turned by `angle`, without the strokes in symbols'
+/// art: `object.setBounds` scales its margins with the strokes and keeps the rest of the margins.
+/// None when nothing keeps a stroke, or for type measured by its glyphs.
+fn scaling_box(cx: &ToolContext, doc: &vectorcraft_doc::Document, angle: f64) -> Option<Rect> {
+    let (all, symbols) = (doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes().with_exact_geometry().without_art_strokes());
+    let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let nodes = || cx.selection.objects.iter().filter_map(|id| doc.node(*id));
+    if nodes().any(|n| vectorcraft_effects::preview::by_glyphs(&all, n, cx.bounds_measure())) {
+        return None;
+    }
+    let measured = |symbols: &vectorcraft_doc::SymbolBoxes| {
+        nodes().fold(None, |acc, n| {
+            let placed = vectorcraft_doc::hit::placed_within(n);
+            craft_geom::union_opt(acc, placed.as_ref().unwrap_or(n).transform_bounds_in(symbols, to_local, true))
+        })
+    };
+    measured(&symbols).filter(|part| measured(&all) != Some(*part))
+}
+
+/// How much the strokes grow when `object.setBounds` makes the box `visual` drawn around
+/// `geometric` as large as `size` (width, height) with Scale Strokes & Effects on: the mean of the
+/// scales its geometry gets, √(x·y), where the margins, which grow as much, take up the rest of
+/// the size. An axis along which the geometry is flat does not scale.
+fn stroke_scale(visual: Rect, geometric: Rect, size: [f64; 2]) -> f64 {
+    let length = [geometric.width(), geometric.height()];
+    let margin = [visual.width() - length[0], visual.height() - length[1]];
+    // The geometry gets (size - margin·k) / length along each axis that scales.
+    let k = match length.map(|l| l > 1e-9) {
+        [true, true] => {
+            let (a, b, area) = (margin[0] * size[1], margin[1] * size[0], size[0] * size[1]);
+            2.0 * area / (a + b + ((a - b).powi(2) + 4.0 * length[0] * length[1] * area).sqrt())
+        }
+        [false, false] => 1.0,
+        [x, _] => {
+            let i = if x { 0 } else { 1 };
+            2.0 * size[i] / (margin[i] + (margin[i].powi(2) + 4.0 * length[i] * size[i]).sqrt())
+        }
+    };
+    if k.is_finite() && k > 0.0 { k } else { 1.0 }
 }
 
 /// Snap the moving handle within the tolerance, preserving flips and its fixed point, with

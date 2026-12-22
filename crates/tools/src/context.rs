@@ -314,6 +314,9 @@ pub struct ToolContext<'a> {
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
+    /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
+    /// instance scales the strokes in its art too.
+    pub scale_symbol_art_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).

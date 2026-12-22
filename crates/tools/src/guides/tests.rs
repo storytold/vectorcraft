@@ -1864,6 +1864,51 @@ fn a_flipped_visual_box_takes_no_marked_size() {
     }
 }
 
+/// With Use Preview Bounds and Scale Strokes & Effects on, the margins of the visual box grow by
+/// the mean scale of the path, so the path's own edge lands on the art when a side, a corner, or
+/// the side a marked size leaves free snaps.
+#[test]
+fn a_stroke_that_scales_leaves_the_paths_edge_on_the_art() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    // A 100 pt square with a 20 pt stroke, drawn from 90 to 210. At each size wanted, the stroke is
+    // 1.5 times as wide, which puts the path 15 pt inside the visual box.
+    for (art, marked, handle, to, want) in [
+        // The path gets 0.9 of its width and 2.5 times its height, and its bottom goes to y = 355.
+        (Rect::new(700.0, 355.0, 800.0, 455.0), None, Handle::Bottom, Point::new(150.0, 369.0), Rect::new(90.0, 90.0, 210.0, 370.0)),
+        // It gets 2.25 times its height, and its bottom right corner goes to (205, 330).
+        (Rect::new(205.0, 330.0, 305.0, 430.0), None, Handle::BottomRight, Point::new(221.0, 344.0), Rect::new(90.0, 90.0, 220.0, 345.0)),
+        // The same size from a marked width, with only y = 330 in reach.
+        (
+            Rect::new(700.0, 330.0, 800.0, 430.0),
+            Some([130.0, 0.0]),
+            Handle::BottomRight,
+            Point::new(221.0, 344.0),
+            Rect::new(90.0, 90.0, 220.0, 345.0),
+        ),
+    ] {
+        let mut d = vectorcraft_doc::Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let square = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(art);
+        let s = Selection { objects: vec![square], ..Default::default() };
+        let p = paint();
+        let c = ToolContext { preview_bounds: true, scale_strokes: true, snap_size_reference: marked, ..cx(&d, &s, &p) };
+        let bx = OrientedBox::aligned(Rect::new(90.0, 90.0, 210.0, 210.0));
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{handle:?}, marked {marked:?}: {got:?}, not {want:?}");
+    }
+}
+
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
 /// objects; hiding them stops both.
 #[test]
