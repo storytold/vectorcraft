@@ -14561,7 +14561,9 @@ click or Enter opens, with Back to return), `toolStripsInRow` (off by default:
 on, a tool group torn off a toolbar opens as one row of tools; strips already open keep their layout), `addToolMenuBeside`
 (off by default: on, the Add Tool… menu of a toolbar made with New Toolbar opens beside the toolbar, level with its +
 button, after it in reading order, or before it when it does not fit after it and there is more room before, or under or over the + button's row when it fits
-on neither side; off, the menu opens under the + button), `displayPrintSize` (on by
+on neither side; off, the menu opens under the + button), `addToolSubmenus` (off by default. When enabled, the Add Tool…
+menu lists any available Remove Tool and Remove Command entries first, followed by the Add Tool, Add Command,
+and Add Menu Item submenus), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on
 Linux X11 or the Wayland compositor reports for that display. A document under the tabs counts from the main

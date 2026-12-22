@@ -566,6 +566,29 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("view.saved.new", "dc-new-view"),
     ("view.saved.edit", "dc-edit-views"),
     // Window
+    (r#"window.arrange.tile {"layout":"vertical"}"#, "dc-tile-all-vertically"),
+    (r#"window.arrange.tile {"layout":"horizontal"}"#, "dc-tile-all-horizontally"),
+    (r#"window.arrange.tile {"layout":"2up"}"#, "dc-layout-2-up"),
+    (r#"window.arrange.tile {"layout":"3up"}"#, "dc-layout-3-up"),
+    (r#"window.arrange.tile {"layout":"4up"}"#, "dc-layout-4-up"),
+    (r#"window.arrange.tile {"layout":"6up"}"#, "dc-layout-6-up"),
+    (r#"window.workspace {"name":"Essentials"}"#, "dc-workspace-essentials"),
+    (r#"window.workspace {"name":"Essentials Classic"}"#, "dc-workspace-essentials-classic"),
+    (r#"window.workspace {"name":"Automation"}"#, "dc-workspace-automation"),
+    (r#"window.workspace {"name":"Layout"}"#, "dc-workspace-layout"),
+    (r#"window.workspace {"name":"Painting"}"#, "dc-workspace-painting"),
+    (r#"window.workspace {"name":"Printing and Proofing"}"#, "dc-workspace-printing"),
+    (r#"window.workspace {"name":"Tracing"}"#, "dc-workspace-tracing"),
+    (r#"window.workspace {"name":"Typography"}"#, "dc-workspace-typography"),
+    (r#"window.workspace {"name":"Web"}"#, "dc-workspace-web"),
+    (r#"window.workspace {"name":"Touch"}"#, "dc-workspace-touch"),
+    ("window.workspace.options", "dc-workspace-options"),
+    ("window.taskBar.pin", "dc-task-bar-pin"),
+    ("window.taskBar.reset", "dc-task-bar-reset"),
+    ("window.taskBar.resetActions", "dc-task-bar-reset-actions"),
+    ("window.quickPenToolbar.pin", "dc-quick-pen-pin"),
+    ("window.quickPenToolbar.reset", "dc-quick-pen-reset"),
+    ("window.focusSelectionProperties", "dc-focus-selection-properties"),
     ("window.newWindow", "app_window"),
     ("window.arrange.cascade", "dc-cascade-windows"),
     ("window.arrange.tile", "dc-tile-windows"),
@@ -676,6 +699,10 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("dataset.next", "dc-dataset-next"),
     ("dataset.prev", "dc-dataset-previous"),
     ("addon.cleanup.breakText", "dc-break-text"),
+    (r#"addon.cleanup.breakText {"by":"lines"}"#, "dc-break-text-lines"),
+    (r#"addon.cleanup.breakText {"by":"words"}"#, "dc-break-text-words"),
+    (r#"addon.cleanup.breakText {"by":"glyphs"}"#, "dc-break-text-glyphs"),
+    (r#"addon.cleanup.breakText {"by":"paragraphs"}"#, "dc-break-text-paragraphs"),
     ("addon.pathtools.smooth", "dc-pathtools-smooth"),
     ("addon.pathtools.corner", "dc-pathtools-corner"),
     ("addon.pathtools.equalize", "dc-pathtools-equalize"),
@@ -871,6 +898,11 @@ pub(crate) const SLOT_ICONS: &[(&str, usize, &str)] = &[
     ("select.recall", vectorcraft_engine::doc::SavedSelection::MAX, "dc-recall-selection"),
     // View
     ("view.goto", vectorcraft_engine::doc::SavedView::MAX, "dc-go-to-saved-view"),
+    // Window
+    ("window.userSwatchLibrary", 10, "dc-user-swatch-library"),
+    ("window.userGraphicStyleLibrary", 10, "dc-user-style-library"),
+    ("window.userSymbolLibrary", 10, "dc-user-symbol-library"),
+    ("window.userBrushLibrary", 10, "dc-user-brush-library"),
 ];
 
 /// The icon [`SLOT_ICONS`] gives the button for `id` and the slot number `id` ends with: the
@@ -953,6 +985,10 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-blend-vertically", include_bytes!("../../../../assets/icons/dc-blend-vertically.svg")),
     ("dc-bounding-circle", include_bytes!("../../../../assets/icons/dc-bounding-circle.svg")),
     ("dc-bounding-rectangle", include_bytes!("../../../../assets/icons/dc-bounding-rectangle.svg")),
+    ("dc-break-text-glyphs", include_bytes!("../../../../assets/icons/dc-break-text-glyphs.svg")),
+    ("dc-break-text-lines", include_bytes!("../../../../assets/icons/dc-break-text-lines.svg")),
+    ("dc-break-text-paragraphs", include_bytes!("../../../../assets/icons/dc-break-text-paragraphs.svg")),
+    ("dc-break-text-words", include_bytes!("../../../../assets/icons/dc-break-text-words.svg")),
     ("dc-break-text", include_bytes!("../../../../assets/icons/dc-break-text.svg")),
     ("dc-bring-forward", include_bytes!("../../../../assets/icons/dc-bring-forward.svg")),
     ("dc-bring-to-front", include_bytes!("../../../../assets/icons/dc-bring-to-front.svg")),
@@ -1118,6 +1154,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-float-all-in-windows", include_bytes!("../../../../assets/icons/dc-float-all-in-windows.svg")),
     ("dc-float-in-window", include_bytes!("../../../../assets/icons/dc-float-in-window.svg")),
     ("dc-flood-fill-artboards", include_bytes!("../../../../assets/icons/dc-flood-fill-artboards.svg")),
+    ("dc-focus-selection-properties", include_bytes!("../../../../assets/icons/dc-focus-selection-properties.svg")),
     ("dc-fold-angle", include_bytes!("../../../../assets/icons/dc-fold-angle.svg")),
     ("dc-fold-preview", include_bytes!("../../../../assets/icons/dc-fold-preview.svg")),
     ("dc-font-sheet", include_bytes!("../../../../assets/icons/dc-font-sheet.svg")),
@@ -1213,6 +1250,10 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-layers-show-all", include_bytes!("../../../../assets/icons/dc-layers-show-all.svg")),
     ("dc-layers-to-symbols", include_bytes!("../../../../assets/icons/dc-layers-to-symbols.svg")),
     ("dc-layers-unlock-all", include_bytes!("../../../../assets/icons/dc-layers-unlock-all.svg")),
+    ("dc-layout-2-up", include_bytes!("../../../../assets/icons/dc-layout-2-up.svg")),
+    ("dc-layout-3-up", include_bytes!("../../../../assets/icons/dc-layout-3-up.svg")),
+    ("dc-layout-4-up", include_bytes!("../../../../assets/icons/dc-layout-4-up.svg")),
+    ("dc-layout-6-up", include_bytes!("../../../../assets/icons/dc-layout-6-up.svg")),
     ("dc-learn-back", include_bytes!("../../../../assets/icons/dc-learn-back.svg")),
     ("dc-learn-list", include_bytes!("../../../../assets/icons/dc-learn-list.svg")),
     ("dc-learn-reset", include_bytes!("../../../../assets/icons/dc-learn-reset.svg")),
@@ -1371,6 +1412,8 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-quick-pen-arc-larger", include_bytes!("../../../../assets/icons/dc-quick-pen-arc-larger.svg")),
     ("dc-quick-pen-arc-smaller", include_bytes!("../../../../assets/icons/dc-quick-pen-arc-smaller.svg")),
     ("dc-quick-pen-flip-arc", include_bytes!("../../../../assets/icons/dc-quick-pen-flip-arc.svg")),
+    ("dc-quick-pen-pin", include_bytes!("../../../../assets/icons/dc-quick-pen-pin.svg")),
+    ("dc-quick-pen-reset", include_bytes!("../../../../assets/icons/dc-quick-pen-reset.svg")),
     ("dc-quick-pen-toolbar", include_bytes!("../../../../assets/icons/dc-quick-pen-toolbar.svg")),
     ("dc-random-fill-colors", include_bytes!("../../../../assets/icons/dc-random-fill-colors.svg")),
     ("dc-randomize-opacity", include_bytes!("../../../../assets/icons/dc-randomize-opacity.svg")),
@@ -1566,6 +1609,9 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-tangent-circle-between", include_bytes!("../../../../assets/icons/dc-tangent-circle-between.svg")),
     ("dc-target-contents", include_bytes!("../../../../assets/icons/dc-target-contents.svg")),
     ("dc-task-bar", include_bytes!("../../../../assets/icons/dc-task-bar.svg")),
+    ("dc-task-bar-pin", include_bytes!("../../../../assets/icons/dc-task-bar-pin.svg")),
+    ("dc-task-bar-reset", include_bytes!("../../../../assets/icons/dc-task-bar-reset.svg")),
+    ("dc-task-bar-reset-actions", include_bytes!("../../../../assets/icons/dc-task-bar-reset-actions.svg")),
     ("dc-tate-chu-yoko", include_bytes!("../../../../assets/icons/dc-tate-chu-yoko.svg")),
     ("dc-text-tweaker", include_bytes!("../../../../assets/icons/dc-text-tweaker.svg")),
     ("dc-text-wrap", include_bytes!("../../../../assets/icons/dc-text-wrap.svg")),
@@ -1573,6 +1619,8 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-thread-create", include_bytes!("../../../../assets/icons/dc-thread-create.svg")),
     ("dc-thread-release-selection", include_bytes!("../../../../assets/icons/dc-thread-release-selection.svg")),
     ("dc-thread-remove", include_bytes!("../../../../assets/icons/dc-thread-remove.svg")),
+    ("dc-tile-all-horizontally", include_bytes!("../../../../assets/icons/dc-tile-all-horizontally.svg")),
+    ("dc-tile-all-vertically", include_bytes!("../../../../assets/icons/dc-tile-all-vertically.svg")),
     ("dc-tile-edge-color", include_bytes!("../../../../assets/icons/dc-tile-edge-color.svg")),
     ("dc-tile-windows", include_bytes!("../../../../assets/icons/dc-tile-windows.svg")),
     ("dc-toggle-fill-stroke", include_bytes!("../../../../assets/icons/dc-toggle-fill-stroke.svg")),
@@ -1605,6 +1653,10 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-update-dimensions", include_bytes!("../../../../assets/icons/dc-update-dimensions.svg")),
     ("dc-update-links", include_bytes!("../../../../assets/icons/dc-update-links.svg")),
     ("dc-update-selection", include_bytes!("../../../../assets/icons/dc-update-selection.svg")),
+    ("dc-user-brush-library", include_bytes!("../../../../assets/icons/dc-user-brush-library.svg")),
+    ("dc-user-style-library", include_bytes!("../../../../assets/icons/dc-user-style-library.svg")),
+    ("dc-user-swatch-library", include_bytes!("../../../../assets/icons/dc-user-swatch-library.svg")),
+    ("dc-user-symbol-library", include_bytes!("../../../../assets/icons/dc-user-symbol-library.svg")),
     ("dc-variable-bind", include_bytes!("../../../../assets/icons/dc-variable-bind.svg")),
     ("dc-variable-delete", include_bytes!("../../../../assets/icons/dc-variable-delete.svg")),
     ("dc-variable-graph", include_bytes!("../../../../assets/icons/dc-variable-graph.svg")),
@@ -1639,10 +1691,21 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-width-profile-add", include_bytes!("../../../../assets/icons/dc-width-profile-add.svg")),
     ("dc-width-profile-delete", include_bytes!("../../../../assets/icons/dc-width-profile-delete.svg")),
     ("dc-width-profile-reset", include_bytes!("../../../../assets/icons/dc-width-profile-reset.svg")),
+    ("dc-workspace-automation", include_bytes!("../../../../assets/icons/dc-workspace-automation.svg")),
+    ("dc-workspace-essentials-classic", include_bytes!("../../../../assets/icons/dc-workspace-essentials-classic.svg")),
+    ("dc-workspace-essentials", include_bytes!("../../../../assets/icons/dc-workspace-essentials.svg")),
     ("dc-workspace-import", include_bytes!("../../../../assets/icons/dc-workspace-import.svg")),
+    ("dc-workspace-layout", include_bytes!("../../../../assets/icons/dc-workspace-layout.svg")),
     ("dc-workspace-manage", include_bytes!("../../../../assets/icons/dc-workspace-manage.svg")),
     ("dc-workspace-new", include_bytes!("../../../../assets/icons/dc-workspace-new.svg")),
+    ("dc-workspace-options", include_bytes!("../../../../assets/icons/dc-workspace-options.svg")),
+    ("dc-workspace-painting", include_bytes!("../../../../assets/icons/dc-workspace-painting.svg")),
+    ("dc-workspace-printing", include_bytes!("../../../../assets/icons/dc-workspace-printing.svg")),
     ("dc-workspace-reset", include_bytes!("../../../../assets/icons/dc-workspace-reset.svg")),
+    ("dc-workspace-touch", include_bytes!("../../../../assets/icons/dc-workspace-touch.svg")),
+    ("dc-workspace-tracing", include_bytes!("../../../../assets/icons/dc-workspace-tracing.svg")),
+    ("dc-workspace-typography", include_bytes!("../../../../assets/icons/dc-workspace-typography.svg")),
+    ("dc-workspace-web", include_bytes!("../../../../assets/icons/dc-workspace-web.svg")),
     ("dc-zoom-to-selection", include_bytes!("../../../../assets/icons/dc-zoom-to-selection.svg")),
 ];
 
@@ -1653,20 +1716,10 @@ pub(crate) static COMMAND_ICONS: AppIcons = AppIcons::new("vectorcraft-commands"
 /// Registers [`COMMAND_ICONS`] once.
 static REGISTERED: Once = Once::new();
 
-pub(super) fn button_icon(id: &str) -> Option<&'static str> {
-    let id = match id {
-        r#"addon.cleanup.breakText {"by":"lines"}"#
-        | r#"addon.cleanup.breakText {"by":"words"}"#
-        | r#"addon.cleanup.breakText {"by":"glyphs"}"#
-        | r#"addon.cleanup.breakText {"by":"paragraphs"}"# => "addon.cleanup.breakText",
-        _ => id,
-    };
-    ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id))
-}
-
 /// Whether the button for `id` shows an icon of [`COMMAND_ICONS`].
 pub(crate) fn uses_command_icon(id: &str) -> bool {
-    button_icon(id).is_some_and(|icon| COMMAND_DRAWINGS.iter().any(|(name, _)| *name == icon))
+    let icon = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id));
+    icon.is_some_and(|icon| COMMAND_DRAWINGS.iter().any(|(name, _)| *name == icon))
 }
 
 /// Registers [`COMMAND_ICONS`] when one of the button ids `ids` shows one of its icons. The set

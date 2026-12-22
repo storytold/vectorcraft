@@ -16,7 +16,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, Node, Target, layout};
 use craft::ui::menu::HelpEntry;
 use serde_json::{Value, json};
 
-use super::icons::button_icon;
+use super::icons::{ICONS, slot_icon};
 use crate::VectorcraftApp;
 use crate::i18n::{Lang, LangExt as _};
 use crate::icons::ToolIcons;
@@ -285,7 +285,7 @@ pub(crate) fn button_text(id: &str, listed: Option<ButtonText>) -> Option<Button
     }
 }
 
-/// The icon of the button for `id`: a panel's own, its entry in [`super::icons::ICONS`], its numbered family's
+/// The icon of the button for `id`: a panel's own, its entry in [`ICONS`], its numbered family's
 /// ([`super::icons::SLOT_ICONS`]), an Object › Align item's, the tool's that a menu
 /// item chooses, or the catalog's ([`crate::panels::command_icon`]). None for a command with no
 /// icon yet, whose button shows its label.
@@ -293,7 +293,7 @@ pub(crate) fn icon(id: &str, tools: ToolIcons) -> Option<&'static str> {
     if let Some(panel) = id.strip_prefix("panel:") {
         return crate::state::rail_panel(panel).map(|(_, _, icon)| icon);
     }
-    if let Some(icon) = button_icon(id) {
+    if let Some(icon) = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id)) {
         return Some(icon);
     }
     align_icon(id).or_else(|| tool_icon(id, tools)).or_else(|| crate::panels::command_icon(id, tools))
