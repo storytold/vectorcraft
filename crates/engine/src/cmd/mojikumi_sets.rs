@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mojikumi Settings…",
             ["Type"],
             None,
-            "{sets: [{name, from?: previous name, base, rules?: {previousClass: {nextClass: {minimum, desired, maximum, priority}}}}]} replace the active document's named sets in one Undo step. Spacing uses thousandths of an em. A renamed set updates its users, and a deleted set's users take its built-in base. Both names match in any case. `lineStart` is a previous class only and `lineEnd` a next class only; the rules do not apply to type on a path, nor `lineStart` to right-to-left paragraphs. → {sets}",
+            "{sets: [{name, from?: previous name, base, rules?: {previousClass: {nextClass: {minimum, desired, maximum, priority}}}}]} replace the active document's named sets in one Undo step. Spacing uses thousandths of an em. A renamed set updates its users, and a deleted set's users take its built-in base. Both names are compared in lowercase.`lineStart` is a previous class only and `lineEnd` a next class only; the rules do not apply to type on a path, nor `lineStart` to right-to-left paragraphs. → {sets}",
             has_doc,
             set
         ),

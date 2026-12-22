@@ -20098,7 +20098,8 @@ use the rules, and neither does the line start of a right-to-left paragraph use 
 without a rule takes the spacing of `base`. `from` names the set a renamed one replaces. Paragraphs and styles that use an edited set take its new rules and name, and
 those that use a set left out take its base. `type.mojikumiSets.list` returns `{sets}`.
 
-`text.setFormat {mojikumi: name}` chooses a custom set by name, in any case, and the Paragraph panel's Mojikumi Set lists
+`text.setFormat {mojikumi: name}` chooses a custom set by name. This name, `from` and the names of the sets are compared in
+lowercase: `editorial` finds `Editorial`, but `STRASSE` does not find `Straße`. The Paragraph panel's Mojikumi Set lists
 the document's sets after the built-in ones. A line that ends in a hyphen takes no `lineEnd` spacing, and a break after a
 space leaves the space out of the line's width.
 

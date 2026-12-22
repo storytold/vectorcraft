@@ -340,7 +340,8 @@ mod tests {
     fn a_line_too_wide_for_its_custom_mojikumi_gaps_keeps_its_alignment() {
         use MojikumiClass::{LineEnd, WesternDigit};
 
-        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, tracking: -100.0, ..CharStyle::default() });
+        // Area type sets no line in room narrower than the type's ascent (20 pt here): "A1" is too short.
+        let mut text = TextObject::point(Point::ZERO, "A111", CharStyle { size: 20.0, tracking: -100.0, ..CharStyle::default() });
         let original = layout(FontDb::global(), &text);
         let line = &original.lines[0];
         assert!(line.trailing < -1.5, "tracking closes the line's last character up: {}", line.trailing);
@@ -354,7 +355,8 @@ mod tests {
         text.para.mojikumi_set = Some(Arc::new(set));
         let custom = layout(FontDb::global(), &text);
         assert_eq!(custom.lines.len(), 1);
-        let last = &custom.glyphs[1];
+        assert_eq!(custom.glyphs.len(), 4);
+        let last = &custom.glyphs[3];
         let right = last.origin.x + last.advance - custom.lines[0].trailing;
         assert!((right - width).abs() < 0.01, "right edge at {right} in a {width} wide frame");
     }
