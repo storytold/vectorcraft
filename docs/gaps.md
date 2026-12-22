@@ -178,6 +178,27 @@ Individual follow-up work is tracked in the issue queue. The
 implementation in review from features already on main. A fix merged to main
 may still require current-build or platform validation.
 
+### Current performance evidence (G15)
+
+- **Current candidate evidence (2026-12-22, 0.28.0 RC20):** the packaged `vectorcraft-cli perf`
+  run at 1,000 synthetic paths meets all ten listed budgets. Across three 50,000-path runs without
+  a busy-machine warning, warm render measurements are 103.69–104.28 ms for fit page (100 ms budget),
+  102.35–106.97 ms for background pan refresh (100 ms), and 20.36–22.36 ms at 400% zoom (16 ms).
+  In-memory native-format loading takes 332.57–361.70 ms (300 ms). Two paired 0.27.0 runs measure
+  99.89–100.60, 98.72–100.14, 21.52–22.26 and 337.33–345.39 ms respectively. The lower-load pair
+  reports about four busy cores out of sixteen for each release. Both releases exceed some
+  large-document budgets. A separate reversed pair reports a busy-machine warning, so its timings
+  are excluded. The listed measurements describe synthetic CPU rendering and format loading.
+  Native input and display timing, independent idle repeats and the cause of the budget misses
+  remain open.
+
+- **Canvas architecture (2026-12-22):** the native active canvas uses a newest-pending render
+  worker and reprojects the latest completed image as the view changes. Lightweight frame updates
+  and patches can still run synchronously. The browser retains its reproject-until-still fallback.
+  Native presentation cadence and tearing on high-refresh displays, the time spent applying patches
+  and uploading textures, and the affected Intel and discrete-GPU reports need independent
+  measurements. The feature depth estimates remain historical.
+
 ## Ranked
 
 | Rank | Gap | Hours | Beta | Doc |
@@ -753,13 +774,17 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures
   when Smart Guides › Alignment Guides is on. The canvas announces changes to the snapped axes. Force Snap to Grid
   chooses between the nearest gridline and gridlines within two screen pixels.
-- **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
+- **Implemented:** limiting snapping to the active artboard or to the isolated group (#10310).
+- **Missing:** floating-panel parity is unverified
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
-  managing artboards from the canvas other than locking and unlocking them from the Artboard tool's right-click
-  menu (30.0). The Blend panel's easing (30.7) is partial, see above. The Dimension tool (28.x)
-  is done ([dimensions.md](dimensions.md)).
+  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+- **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
+  Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
+  Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
+  which entries are offered and enabled. Rearrange opens its existing arrangement dialog and places the selection on
+  the next canvas click. The Dimension tool (28.x) is done ([dimensions.md](dimensions.md)).
+- **Partial:** The Blend panel's easing (30.7), see above.
 - **Evidence:** Adobe's 30.0 and 30.7 release announcements, see
   [target-app-parity.md](target-app-parity.md#how-this-was-measured-2026-10-10); snapping:
   [Snapping enhancements in Illustrator](https://community.adobe.com/announcements-651/snapping-enhancements-in-illustrator-1546614).
@@ -779,7 +804,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
-- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Web:** the Pointer Events feed carries tilt and barrel rotation, including each coalesced move. The canvas derives bearing from the tilt axes. Verify these channels with a physical pen in a supported browser.
 - **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
@@ -842,16 +867,16 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Direct Selection of a path, compound path or type inside a dynamic instance also takes opacity and blend
   (`transparency.set`) and a gradient or pattern fill or stroke (`paint.setFill` / `paint.setStroke`,
   Eyedropper), for that instance only;
-  graphic style libraries (Window › Graphic Style Libraries; twelve original libraries generated in code, including
+  graphic style libraries (Window › Graphic Style Libraries; thirteen original libraries generated in code, including
   Game HUD with Health Fill, Mana Glow, Damage Flash, Quest Outline, Coin Shine and Boss Alert, Status Effects
   with Poison Tint, Freeze Edge, Burn Aura, Stun Pulse, Stealth Fade and Shield Buff, Neon & Glow with Cyan Neon,
-  Magenta Laser, Amber Tube, Electric Lime, Pulse Violet and Cobalt Phosphor, Painted and Sketched with
+  Magenta Laser, Amber Tube, Electric Lime, Pulse Violet and Cobalt Phosphor, Rarity Tiers with Common Fill, Rare Glow, Epic Edge, Legendary Aura, Mythic Pulse and Unique Shine, Painted and Sketched with
   Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink Contour, Wet Ink and Fine Pen, and Textures with
   Fine Grain, Canvas Weave, Burlap Sack, Cracked Glaze, Mosaic Floor, Quilted Squares, Leaded Glass and Damp Paper,
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** more built-in brush libraries beyond the twenty-one shipped (and further graphic-style libraries beyond the twelve shipped, and further symbol libraries beyond the twenty-two shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
+- **Missing:** more built-in brush libraries beyond the twenty-one shipped (and further graphic-style libraries beyond the thirteen shipped, and further symbol libraries beyond the twenty-two shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
 - **Estimate:** 3–13 h (estimated).
 
 ## G3 3D and Materials
@@ -1001,6 +1026,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
   ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
   directory and any third-party plug-ins (#710).
+- **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
   what the panel shows (headings, text, buttons, text, number and file fields, checkboxes, dropdowns, rows and groups

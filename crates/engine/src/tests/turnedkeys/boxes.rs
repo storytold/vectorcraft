@@ -150,6 +150,51 @@ fn a_transform_without_drawn_goes_by_the_stored_place() {
     assert_at(&stored_at(&s, bar), &map(Affine::translate((12.0, 0.0)), &at), "the stored anchors");
 }
 
+/// `object.setLength` with `drawn` scales an object inside a turned key about a point of the canvas,
+/// also the copy it makes there.
+#[test]
+fn set_length_scales_an_object_in_a_turned_key_as_it_is_drawn() {
+    for copy in [false, true] {
+        let mut s = session();
+        let (_, _, bar) = quarter_turned_group(&mut s);
+        select(&mut s, &[bar]);
+        let corner = Point::new(245.0, 255.0);
+        let double = Affine::translate(corner.to_vec2()) * Affine::scale(2.0) * Affine::translate(-corner.to_vec2());
+        let (before, want) = (drawn(&s, bar), map(double, &drawn(&s, bar)));
+        let params = json!({"length": 160, "origin": [corner.x, corner.y], "drawn": true, "copy": copy});
+        let reply = s.execute("object.setLength", &params).unwrap();
+        let scaled = NodeId(reply["ids"][0].as_u64().unwrap());
+        assert_eq!(scaled != bar, copy);
+        assert_at(&drawn(&s, scaled), &want, "scaled about its drawn corner");
+        if copy {
+            assert_at(&drawn(&s, bar), &before, "the original stays");
+        }
+    }
+}
+
+/// Set Length checks the corrected placement of a turned key or its copy against the canvas edge.
+#[test]
+fn set_length_holds_a_turned_key_near_the_canvas_edge() {
+    for copy in [false, true] {
+        let mut s = session();
+        let limit = s.doc().unwrap().doc.coord_limit();
+        let x = limit - 70.0;
+        let a = rect(&mut s, (x - 200.0, 50.0), (20.0, 20.0));
+        let bar = rect(&mut s, (x, 250.0), (60.0, 20.0));
+        blend_round(&mut s, (a, Point::new(x - 200.0, 50.0)), (bar, Point::new(x, 250.0)), &[Point::new(x, 50.0)]);
+        select(&mut s, &[bar]);
+        // Doubling about this pivot moves the center 100 pt down on the canvas. In the key's
+        // original frame the move is 100 pt right, which takes the uncorrected bar past the limit.
+        let params = json!({"length": 320, "origin": [x, 150], "drawn": true, "copy": copy});
+        let reply = s.execute("object.setLength", &params).unwrap();
+        let scaled = NodeId(reply["ids"][0].as_u64().unwrap());
+        assert_eq!(scaled != bar, copy);
+        assert!((reply["length"].as_f64().unwrap() - 320.0).abs() < 1e-6);
+        let bounds = stored(&s, scaled).geometric_bounds().unwrap();
+        assert_rect(bounds, Rect::new(x - 60.0, 330.0, x + 60.0, 370.0), "the corrected key");
+    }
+}
+
 /// `object.setBounds` with `drawn` gives the selection the drawn size and place it asks for.
 #[test]
 fn set_bounds_sizes_a_turned_key_as_it_is_drawn() {
@@ -344,6 +389,22 @@ fn tiles_follow_the_snap_of_a_drawn_move() {
             }
         }
     }
+}
+
+/// Mark Size Reference takes the size of the box the canvas draws around the keys of a blend, not
+/// of the keys where they are stored.
+#[test]
+fn a_size_reference_is_the_drawn_size_of_a_blend_s_keys() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let ids = [bar, plain];
+    select(&mut s, &ids);
+    let (drawn, stored) = (s.shown_box(&ids).unwrap().rect, s.transform_box(&ids).unwrap().rect);
+    assert!((drawn.width() - stored.width()).abs() > 1.0, "{drawn:?} and {stored:?}");
+    let marked = s.execute("select.markSizeReference", &json!({})).unwrap();
+    let [width, height] = ["width", "height"].map(|k| marked[k].as_f64().unwrap());
+    assert!((width - drawn.width()).abs() < 1e-6 && (height - drawn.height()).abs() < 1e-6, "{marked}, not {drawn:?}");
 }
 
 /// Reset Bounding Box squares a turned key's box where the canvas draws it, and Rotate Bounding Box

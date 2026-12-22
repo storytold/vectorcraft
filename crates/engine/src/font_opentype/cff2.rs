@@ -246,7 +246,8 @@ pub(super) fn add(font: &mut FontBuilder<'_>, letters: &Letters, axis_count: u16
         if let Some(&heavy) = plan.masters.get(&character) {
             let mut add_master = |master, weight| {
                 let (master_path, master_advance) = &letters[&master];
-                let master_outline = authored_outline(master_path, plan.bearing_offset(master))?;
+                let master_outline =
+                    authored_outline(master_path, plan.bearing_offset(master)).map_err(|error| format!("{error}\n{character}={master}"))?;
                 if !crate::font_design::matching_master_winding(path, master_path)
                     || !crate::font_design::matching_master_winding(&outline, &master_outline)
                 {

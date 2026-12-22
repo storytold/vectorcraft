@@ -157,28 +157,34 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         for (i, leaf) in leaves.iter().take(map.shapes.len()).enumerate() {
             let mut out = None;
             let pieces: Vec<usize> = map.lines.iter().enumerate().filter(|(_, (l, _))| l.key == i as u64).map(|(k, _)| k).collect();
-            if !pieces.is_empty() {
-                // An open path loses the pieces deleted and those between two merged (or deleted) regions.
-                let keep: Vec<usize> =
-                    pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
-                if keep.len() != pieces.len() {
-                    let mut kept = vec![];
-                    for k in keep {
-                        if let Some((l, _)) = map.lines.get(k) {
-                            kept.push(remnant(d, leaf, l.path.clone(), None));
+            let rest = geometry.rests.get(i).and_then(Option::as_ref);
+            let keep: Vec<usize> = pieces.iter().copied().filter(|k| !touched.lines.contains(k) && !map.line_between(*k, &touched.regions)).collect();
+            if rest.is_some() || keep.len() != pieces.len() {
+                let mut kept = Vec::new();
+                if let Some(rest) = rest {
+                    if !rest.path.is_empty() {
+                        kept.push(remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero)));
+                    }
+                    if !rest.fallback_open.is_empty() {
+                        kept.push(remnant(d, leaf, rest.fallback_open.clone(), None));
+                    }
+                } else if !pieces.is_empty() {
+                    // The regions are unchanged, but some open pieces were removed.
+                    if let Some(input) = inputs.get(i) {
+                        let outline = input.outline.as_ref().unwrap_or(&map.shapes[i].path);
+                        let retained: Vec<_> =
+                            outline.subpaths.iter().filter(|sp| sp.closed || input.fill_closes && po::encloses_area(sp)).cloned().collect();
+                        if !retained.is_empty() {
+                            kept.push(remnant(d, leaf, PathData::new(retained), None));
                         }
                     }
-                    out = Some(kept);
                 }
-            } else if let Some(Some(rest)) = geometry.rests.get(i) {
-                // A shape loses the regions deleted or merged, then the edges deleted (each one on
-                // its outline, shared edges from every shape along them). What is left of its own
-                // outline keeps its fill rule; united faces fill with non-zero.
-                out = Some(if rest.path.is_empty() {
-                    vec![]
-                } else {
-                    vec![remnant(d, leaf, rest.path.clone(), rest.united.then_some(FillRule::NonZero))]
-                });
+                for k in keep {
+                    if let Some((line, _)) = map.lines.get(k) {
+                        kept.push(remnant(d, leaf, line.path.clone(), None));
+                    }
+                }
+                out = Some(kept);
             }
             // The merged shape goes in place of the object it takes its look from, so it stays in
             // that object's group (a clip group too).

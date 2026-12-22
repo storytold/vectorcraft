@@ -744,7 +744,7 @@ impl Renderer {
 
     /// The coverage of opacity mask `m` per output pixel (row-major): its art rendered offscreen,
     /// as luminance ([`mask_value`]).
-    pub(super) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
+    pub(crate) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
         if f.reject_patch() {
             return None;
         }
@@ -933,6 +933,14 @@ impl Renderer {
             self.outline_type = true;
             self.draw_layer_node(ctx, f, n);
             self.outline_type = false;
+            return;
+        }
+        // The inline graphics among them draw hollow, as they do in live type, with the type in
+        // their art filled.
+        if self.outline_type && n.extras().inline_art {
+            self.outline_type = false;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = true;
             return;
         }
         self.draw_layer_node(ctx, f, n);
@@ -1165,7 +1173,12 @@ impl Renderer {
                         Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
                         None => {
                             let count = sym.art.count() as u64;
-                            vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count))
+                            let placed =
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                            if placed.is_some() {
+                                self.note_symbols_admitted(count);
+                            }
+                            placed
                         }
                     };
                     self.symbol_nodes = used;
@@ -1177,7 +1190,7 @@ impl Renderer {
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     } else {
-                        self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+                        self.note_symbol_left_out();
                     }
                 }
             }
@@ -1573,7 +1586,9 @@ impl Renderer {
     /// object opacity without its opacity mask, or as drawn when its opacity and mask define the
     /// knockout shape), then adds itself: it composites against the group's backdrop instead of
     /// over the elements below it (the art below the group when the group is non-isolated and
-    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]).
+    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]). An element that may
+    /// draw nested knockout groups is drawn once after [`group::MAX_KNOCKOUT_PASSES`] enclosing
+    /// elements drawn in passes ([`Self::knockout_once`]).
     pub(crate) fn draw_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
         if f.reject_patch() {
             return;
@@ -1600,11 +1615,20 @@ impl Renderer {
                 self.draw_arc(ctx, f, c);
                 return;
             }
+            // Each pass draws the element, and so every knockout group in it, again. Elements
+            // drawing only plain leaves, type and effects included, cannot multiply the work of
+            // nested groups, and a piece of a mesh-warped image is erased by its outline.
+            let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
+            if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
+                return self.knockout_once(ctx, f, c, backdrop.as_ref());
+            }
+            self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             match &backdrop {
                 Some(b) => self.knockout_over(ctx, f, c, b),
                 None => self.knockout_pass(ctx, f, c, Compose::Plus),
             }
+            self.knockout_passes -= u32::from(nests);
         });
         self.backdrop = backdrop;
     }

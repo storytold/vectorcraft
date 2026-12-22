@@ -92,7 +92,7 @@ Yes. Choose **Type → Create Font…** to author and export a font from charact
 3. Preview sample text. Check the glyph outlines and coverage for the character sets you want to support.
 4. Export the font as TTF, OTF, WOFF or WOFF2. The dialog also supports SVG fonts, UFOZ archives, family collections, web font packages and printable PDF specimens. For TTC and OTC family collections, keep the two to four drawings you intend to include open and click **Save Settings** in each. Each needs a distinct family style. The editor includes all open drawings with the active drawing’s saved family name. Close unwanted drawings of that family before exporting. An unsaved family-name change can leave a drawing out.
 
-Click **Save Settings**, then save the VectorCraft document to keep the font family, metrics and other choices. Exporting uses the current settings without saving them in the document. Create Font also supports color glyph layers and palettes, variable axes, OpenType features and metadata. Variable OpenType output with CFF2 outlines remains pending in open pull request #13020. See [Type parity](type-parity.md) for the current feature scope.
+Click **Save Settings**, then save the VectorCraft document to keep the font family, metrics and other choices. Exporting uses the current settings without saving them in the document. Create Font also supports color glyph layers and palettes, variable axes, OpenType features and metadata. Export a variable OpenType font as OTF to keep its cubic CFF2 outlines and authored variation axes. See [Type parity](type-parity.md) for the current feature scope.
 
 Character panel spacing formats the selected text in your drawing. Set font-wide glyph metrics and kerning in Create Font.
 

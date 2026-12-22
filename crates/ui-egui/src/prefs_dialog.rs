@@ -130,20 +130,29 @@ impl PrefsWindow {
     /// preference holds. Choosing another General unit after Reset Preferences makes OK set the document's units
     /// again.
     fn put(&mut self, key: &str, value: &Value) -> Result<(), String> {
+        Self::validate_put(&self.draft, key, value)?;
+        self.put_validated(key, value);
+        Ok(())
+    }
+
+    fn validate_put(draft: &SettingsDraft, key: &str, value: &Value) -> Result<(), String> {
         if !is_known(key) {
             return Err(format!("unknown preference `{key}`"));
         }
-        if let Some(old) = self.draft.get::<Value>(key)
+        if let Some(old) = draft.get::<Value>(key)
             && std::mem::discriminant(&old) != std::mem::discriminant(value)
         {
             return Err(format!("`{key}` takes a value of another kind than {value}"));
         }
+        Ok(())
+    }
+
+    fn put_validated(&mut self, key: &str, value: &Value) {
         if key == "unitsGeneral" && self.reset_units.as_ref().is_some_and(|u| value.as_str() != Some(u)) {
             self.reset_units = None;
         }
         self.set_row(key, value);
         self.sync_strings();
-        Ok(())
     }
 
     /// Whether the row `key` was changed in the window since it was last read: it was set there
@@ -345,7 +354,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state)).page_steps().remember(SaveKey::new("vectorcraft.preferences")).show(ui, &mut live)
+        PreferencesWindow::new(Bind::bound(&mut state))
+            .size(egui::vec2(800.0, 600.0))
+            .page_steps()
+            .remember(SaveKey::new("vectorcraft.preferences"))
+            .show(ui, &mut live)
     };
     w.state = state;
     if let Some(request) = out.pick_color {
@@ -435,24 +448,44 @@ pub(crate) fn fields(app: &VectorcraftApp) -> Option<Map<String, Value>> {
     Some(fields)
 }
 
-/// Sets one field as the user editing it would (`ui.dialog.set`). `Err` while the window is closed, for an unknown
-/// key or a value of the wrong kind.
+/// Sets one field as the user editing it would.
+#[cfg(test)]
 pub(crate) fn set_field(app: &mut VectorcraftApp, key: &str, value: Value) -> Result<(), String> {
-    let category = (key == "__category").then(|| value.as_str().map(|name| (name, categories(app).find(|c| c.eq_ignore_ascii_case(name)))));
-    let w = app.prefs.as_mut().ok_or("no dialog open")?;
-    match key {
-        "__category" => {
-            let (name, category) = category.flatten().ok_or("`__category` takes text")?;
-            let category = category.ok_or_else(|| format!("no category `{name}`"))?;
-            w.state.selected = category.to_string();
-            Ok(())
-        }
-        "__search" => {
-            w.state.search = value.as_str().ok_or("`__search` takes text")?.to_string();
-            Ok(())
-        }
-        _ => w.put(key, &value),
+    set_fields(app, &[(key.to_string(), value)])
+}
+
+/// Checks every field before changing the window, including its navigation state.
+pub(crate) fn set_fields(app: &mut VectorcraftApp, fields: &[(String, Value)]) -> Result<(), String> {
+    if fields.is_empty() {
+        return Ok(());
     }
+    let w = app.prefs.as_ref().ok_or("no dialog open")?;
+    let mut draft = w.draft.clone();
+    let mut navigation = Vec::with_capacity(fields.len());
+    for (key, value) in fields {
+        let text = match key.as_str() {
+            "__category" => {
+                let name = value.as_str().ok_or("`__category` takes text")?;
+                Some(categories(app).find(|c| c.eq_ignore_ascii_case(name)).ok_or_else(|| format!("no category `{name}`"))?)
+            }
+            "__search" => Some(value.as_str().ok_or("`__search` takes text")?),
+            _ => {
+                PrefsWindow::validate_put(&draft, key, value)?;
+                draft.set(key, value);
+                None
+            }
+        };
+        navigation.push(text);
+    }
+    let w = app.prefs.as_mut().ok_or("no dialog open")?;
+    for ((key, value), text) in fields.iter().zip(navigation) {
+        match (key.as_str(), text) {
+            ("__category", Some(category)) => w.state.selected = category.to_string(),
+            ("__search", Some(search)) => w.state.search = search.to_string(),
+            _ => w.put_validated(key, value),
+        }
+    }
+    Ok(())
 }
 
 /// Asks whether to reset the preferences, as the Reset Preferences button does. OK puts every default in the

@@ -136,10 +136,25 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// How the art was placed through 9-slice guides ([`Renderer::sliced_art`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
-    /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    /// function that made it.
+    pub(crate) slice: Option<PlacedSlice>,
+}
+
+/// What symbol art kept by [`Renderer::sliced_art`] was placed with.
+#[derive(Clone)]
+pub(crate) struct PlacedSlice {
+    /// The 9-slice map: the art is placed again through any other.
+    pub(crate) map: vectorcraft_doc::NineSliceMap,
+    /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
+    pub(crate) most: u64,
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
+    pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew
@@ -163,6 +178,10 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) lobe_fallback: bool,
     pub(crate) image: Arc<Pixmap>,
     pub(crate) contour_fallbacks: usize,
+    /// How many Rasterize band fallbacks each reuse of these pixels reports.
+    pub(crate) rasterize_band_fallbacks: u64,
+    /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
+    pub(crate) band_pixels: fx::BandPixels,
 }
 
 pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
