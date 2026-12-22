@@ -578,8 +578,8 @@ impl PressureProfile {
 
 /// A pen angle recorded along a stroke (the Paintbrush with a tablet that reads it): (position 0..1
 /// along the path, degrees) samples in order, positions measured as a [`PressureProfile`]'s are.
-/// Each sample is joined to the one before it the shorter way round, so the degrees can run past
-/// ±180° and the angle read between two samples turns through the smaller angle between them.
+/// Raw angles are joined the shorter way round as they are recorded. Samples store running
+/// degrees, which can pass ±180° and retain whole turns when interpolated.
 /// Calligraphic and Scatter brushes with Bearing or Rotation variation read it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AngleProfile {
@@ -621,6 +621,15 @@ impl AngleProfile {
         simplified(pts, Self::TOLERANCE).map(|points| Self { points })
     }
 
+    /// A profile from (position, running degrees) samples in stroke order. Drop non-finite
+    /// samples, clamp positions to 0..1 and simplify with a 1° tolerance and a limit of
+    /// [`PressureProfile::MAX_POINTS`], keeping whole turns between samples.
+    /// Returns `None` without a sample.
+    pub(crate) fn from_unwrapped_samples(samples: impl IntoIterator<Item = (f64, f64)>) -> Option<Self> {
+        let pts = samples.into_iter().filter(|(t, a)| t.is_finite() && a.is_finite()).map(|(t, a)| (t.clamp(0.0, 1.0), a)).collect();
+        simplified(pts, Self::TOLERANCE).map(|points| Self { points })
+    }
+
     /// The angle of a path `old_len` long (`old`; None: drawn without it, 0°) continued at its end
     /// by a stroke `added_len` long (`added`). None when neither has one. Each part keeps the turns
     /// it recorded, more than half a turn between two samples included; the added part is moved by
@@ -636,10 +645,7 @@ impl AngleProfile {
         });
         match extended_points(old.map(|p| p.points.as_slice()), old_len, added.as_ref().map(|p| p.points.as_slice()), added_len, 0.0)? {
             Cow::Borrowed(points) => Some(Self { points: points.to_vec() }),
-            Cow::Owned(points) => {
-                let pts = points.into_iter().filter(|(t, a)| t.is_finite() && a.is_finite()).map(|(t, a)| (t.clamp(0.0, 1.0), a)).collect();
-                simplified(pts, Self::TOLERANCE).map(|points| Self { points })
-            }
+            Cow::Owned(points) => Self::from_unwrapped_samples(points),
         }
     }
 
