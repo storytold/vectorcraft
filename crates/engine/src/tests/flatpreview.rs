@@ -121,3 +121,61 @@ fn overprints_and_patterns_are_reported() {
         assert_eq!(v["options"]["preserveOverprints"], false);
     }
 }
+
+/// A report on the whole document leaves out the art of its template layers, unlocked ones too: of a
+/// template sublayer in a layer without an appearance, of a template layer, and of a template
+/// sublayer in a filled layer inside that. A report on `ids`, or one `id`, takes the art it names.
+#[test]
+fn a_report_on_the_document_leaves_out_template_layers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+    let mut s = session();
+    let (kept, shown, notes, top, nested) = s
+        .edit("Art", |d, _| {
+            let art = d.layers[0].id;
+            let [kept, notes, top, filled, inner] = ["Kept", "Notes", "Top", "Filled", "Inner"].map(|name| d.add_layer(Some(name)));
+            for (layer, parent) in [(kept, art), (notes, kept), (filled, top), (inner, filled)] {
+                d.move_node(layer, Some(parent), 0)?;
+            }
+            for layer in [notes, top, inner] {
+                if let Some(NodeKind::Layer { template, .. }) = d.node_mut(layer).map(|n| &mut n.kind) {
+                    *template = true;
+                }
+            }
+            d.node_mut(filled).unwrap().appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            let mut square = |layer: NodeId, at: f64| {
+                let id = d.alloc_id();
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(at, at, at + 20.0, at + 20.0));
+                d.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0)))?;
+                Ok::<_, EngineError>(id.0)
+            };
+            Ok((kept.0, square(kept, 10.0)?, square(notes, 200.0)?, square(top, 100.0)?, square(inner, 150.0)?))
+        })
+        .unwrap();
+    let strokes = |s: &mut Session, mut p: Value| {
+        p["highlight"] = json!("outlinedStrokes");
+        p["strokesToOutlines"] = json!(true);
+        let mut found = ids(&preview(s, p));
+        found.sort_unstable();
+        found
+    };
+    assert_eq!(strokes(&mut s, json!({})), [shown]);
+    let v = preview(&mut s, json!({"highlight": "allAffected", "strokesToOutlines": true}));
+    assert_eq!((ids(&v), &v["counts"]["allAffected"]), (vec![kept], &json!(1)));
+    let bounds = &v["regions"][0]["bounds"];
+    assert!(bounds["x"].as_f64().unwrap() + bounds["width"].as_f64().unwrap() < 100.0, "the template's square is not measured: {bounds}");
+    // Named art is reported wherever it is.
+    assert_eq!(strokes(&mut s, json!({"ids": [kept]})), [shown, notes]);
+    assert_eq!(strokes(&mut s, json!({"ids": [top, nested]})), [top, nested]);
+    assert_eq!(strokes(&mut s, json!({"id": top})), [top]);
+    // A transparent sublayer counts for its own art, not when only its template sublayer has any.
+    s.edit("Opacity", |d, _| {
+        d.node_mut(NodeId(kept)).unwrap().opacity = 0.5;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(preview(&mut s, json!({}))["counts"]["transparentObjects"], 1);
+    s.edit("Remove", |d, _| Ok(d.remove(NodeId(shown))?)).unwrap();
+    assert_eq!(preview(&mut s, json!({}))["counts"]["transparentObjects"], 0);
+}

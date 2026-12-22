@@ -133,7 +133,18 @@ impl Document {
     /// art of its sublayers, so this comes before they are evaluated. The emptied layers stay in
     /// their places. Borrowed when there are none; other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
-        let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, false)).collect();
+        self.with_templates_emptied(false)
+    }
+
+    /// The document with every template layer hidden and emptied, whether or not a layer or group
+    /// that holds it has an appearance, as [`Self::without_template_sublayers`] empties them. For a
+    /// caller that measures or counts the art, where no writer skips the template layers.
+    pub fn without_template_layers(&self) -> std::borrow::Cow<'_, Document> {
+        self.with_templates_emptied(true)
+    }
+
+    fn with_templates_emptied(&self, all: bool) -> std::borrow::Cow<'_, Document> {
+        let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, all)).collect();
         if changed.iter().all(Option::is_none) {
             return std::borrow::Cow::Borrowed(self);
         }
@@ -317,7 +328,8 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
 
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
-/// or effect. The clipping path of a clipping layer or group stays as it is.
+/// or effect, or every template layer is to be emptied. The clipping path of a clipping layer or
+/// group stays as it is.
 fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
     if n.is_template() {
