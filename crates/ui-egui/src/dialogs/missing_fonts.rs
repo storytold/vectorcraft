@@ -491,7 +491,11 @@ fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
             }
             true
         }),
-        Act::Download(ask) => download::settle(app, &mut state, ask),
+        // A folder set and not searched yet waits for the next confirm.
+        Act::Download(ask) => {
+            state.search_folder = search_folder;
+            download::settle(app, &mut state, ask)
+        }
     };
     let reopen = done.unwrap_or_else(|e| {
         app.status(e);

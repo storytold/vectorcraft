@@ -167,6 +167,22 @@ fn the_last_download_action_set_is_the_one_confirmed() {
 }
 
 #[test]
+fn a_folder_that_waits_for_its_search_is_kept_through_a_download() {
+    let root = folder("download-before-search");
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&root, &store);
+    dialog_on(&mut app, &["Zz Static"]);
+
+    let search = root.to_string_lossy().into_owned();
+    set_field(&app, "searchFolder", json!(search)).unwrap();
+    set_field(&app, "download", json!(true)).unwrap();
+    assert!(answer_ok(&mut app));
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Zz Static"]);
+    assert_eq!(field(&app, "searchFolder"), search);
+}
+
+#[test]
 fn downloads_turned_off_stay_off_until_the_person_turns_them_on() {
     let store = Fake::new(Access::Off);
     let mut app = app_with(&folder("off"), &store);
