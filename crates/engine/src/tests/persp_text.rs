@@ -96,7 +96,7 @@ fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
     let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
     assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
     assert!(
-        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
         "the caret is drawn where the projected text is edited"
     );
 
@@ -189,7 +189,7 @@ fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
     let (a, b) = caret(1);
     assert_ne!((a, b), caret(2), "the interior caret is distinct from the end of the marked text");
     assert_eq!(s.tool_ime_caret(v), Some((a, b)));
-    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if *p == a && *q == b)));
+    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { a: p, b: q, .. } if *p == a && *q == b)));
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
     set_projection(&mut s, h);
     s.set_tool_option("select", &json!({"start": end, "end": end}));
     assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
-    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { color: [0, 0, 0], .. })));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::TextCaret { .. })));
     s.set_tool_option("select", &json!({"start": 0, "end": end}));
     assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
     s.tool_preedit("AB", Some(0..2), v).unwrap();
