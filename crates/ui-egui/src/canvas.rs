@@ -31,6 +31,7 @@ pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
+pub(crate) mod font_comparison;
 mod grid;
 mod guides;
 mod hide_grid;
@@ -579,15 +580,17 @@ fn show_body(
         let bar_visibility = ui.scope_id().with("task-bar-visible");
         let was_visible = ui.data(|data| data.get_temp::<bool>(bar_visibility).unwrap_or(false));
         let mut task_bar_visible = false;
-        if app.ui.screen_mode < 3 {
+        if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
-            let task_bar =
-                (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
+            let comparing = font_comparison::active(app);
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space, !was_visible)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
+            font_comparison::show(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
@@ -766,5 +769,7 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 mod tests;
 #[cfg(test)]
 mod tests_edge_scroll;
+#[cfg(test)]
+mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;
