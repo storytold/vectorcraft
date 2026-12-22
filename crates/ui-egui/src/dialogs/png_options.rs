@@ -278,7 +278,7 @@ fn color_choice(
         let shown = Row::new().show(ui, |ui, _| {
             picked = Select::new(tl!(label), Bind::given(at.max(start)), &entries).show(ui).events.committed().copied();
             if let Some(color) = color {
-                pick_color = Swatch::new(tl!(label), color).show(ui).clicked;
+                pick_color = Swatch::new(tl!(label), color).drawn(cx.drawn_color(color)).show(ui).clicked;
             }
         });
         if let Some(i) = picked {
