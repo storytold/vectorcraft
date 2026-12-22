@@ -4224,6 +4224,35 @@ fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
 }
 
 #[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
 fn tool_options_section_follows_the_active_tool_and_the_selection() {
     let mut app = new_app();
     app.select_tool("paintbrush");

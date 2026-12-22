@@ -271,7 +271,8 @@ pub(crate) fn check_cubic_topology(before: &BezPath, after: &BezPath) -> Result<
         }))
     };
     let changed = || "A variable OTF contour cannot preserve its fill or winding on the font grid.".to_owned();
-    if winding_counts(before)? != winding_counts(after)? {
+    // Normalizing orients every fill the same way, so the drawn directions are compared first.
+    if crate::font_design::contours_reverse(before, after)? || winding_counts(before)? != winding_counts(after)? {
         return Err(changed());
     }
     for (before, after) in before.subpaths().zip(after.subpaths()) {
@@ -608,6 +609,47 @@ mod tests {
         let rounded = rounded_cubic(&path)?;
         assert!(check_cubic_topology(&path, &rounded).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn cubic_topology_rejects_a_contour_that_reverses_on_the_grid() -> Result<(), String> {
+        for svg in ["M0,0 L1.49,2 L1.51,3 Z", "M0,0 L1.51,3 L1.49,2 Z"] {
+            let path = BezPath::from_svg(svg).map_err(|error| error.to_string())?;
+            let rounded = rounded_cubic(&path)?;
+            assert!(path.area() * rounded.area() < 0., "rounding reverses {svg}");
+            let error = check_cubic_topology(&path, &rounded).expect_err("the reversed contour is refused");
+            assert!(error.contains("winding"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_sliver_that_normalizing_drops_still_reverses() -> Result<(), String> {
+        let sliver = |svg| BezPath::from_svg(svg).map_err(|error| error.to_string());
+        let (regular, heavy) = (sliver("M0,0 L200,1 L199,1 Z")?, sliver("M0,0 L200,1 L201,1 Z")?);
+        assert!(crate::font_design::contours_reverse(&regular, &heavy)?);
+        assert!(!crate::font_design::contours_reverse(&regular, &regular)?);
+        // Normalizing drops one lobe before rounding and the other after it. Neither lobe changes direction.
+        let touching = sliver("M0,0 L200,0.51 L199,1.49 L0,0 L-200,1.499 L-199,1.501 Z")?;
+        let rounded = rounded_cubic(&touching)?;
+        assert!(touching.area() * rounded.area() < 0., "the signed area changes sign");
+        assert!(!crate::font_design::contours_reverse(&touching, &rounded)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cubic_topology_keeps_a_crossing_contour_whose_larger_lobe_changes() -> Result<(), String> {
+        // Each lobe keeps its own direction while rounding makes the other one larger.
+        let bow = "0.4,0 L10.6,0 L0.6,20 L11.4,20";
+        for traces in [1, 20] {
+            let svg = format!("M{} Z", vec![bow; traces].join(" L0.4,0 L"));
+            let path = BezPath::from_svg(&svg).map_err(|error| error.to_string())?;
+            let rounded = rounded_cubic(&path)?;
+            assert!(path.area() * rounded.area() < 0., "the signed area changes sign");
+            assert!(!crate::font_design::contours_reverse(&path, &rounded)?, "traced {traces} times");
+        }
+        let path = BezPath::from_svg(&format!("M{bow} Z")).map_err(|error| error.to_string())?;
+        check_cubic_topology(&path, &rounded_cubic(&path)?)
     }
 
     #[test]

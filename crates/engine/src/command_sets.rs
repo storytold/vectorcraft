@@ -60,10 +60,10 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// Artboard tool had selected for its commands and for Paste in Place, in Front and in Back; the artboards and art Cut and Copy took with that
 /// tool chosen; the matched artwork an Artboard tool drag carried; the view's center the app
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
-/// selected for Change Case; and the flag that keeps a screen
-/// export from writing a second time); an action leaves them out
+/// selected for Change Case; the open drawings a font collection export lists by index; and the flag
+/// that keeps a screen export from writing a second time); an action leaves them out
 /// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 46] = [
+const REPLAY_ONLY: [(&str, &str); 47] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -109,6 +109,7 @@ const REPLAY_ONLY: [(&str, &str); 46] = [
     ("command.batch", "artboard"),
     ("artboard.move", "matchedArt"),
     ("type.changeCase", "selectedText"),
+    ("document.exportFontCollection", "documents"),
     ("document.exportForScreens", crate::cmd::fileio::SCREEN_EXPORT_REMEMBER_ONLY),
 ];
 
@@ -126,6 +127,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
                 return;
             }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
+                m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
+            }
             if id == "select.all"
                 && let Some(editing) = m.get_mut("editing")
                 && !editing.is_null()

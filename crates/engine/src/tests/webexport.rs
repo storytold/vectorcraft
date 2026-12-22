@@ -485,6 +485,36 @@ fn explicit_artboards_and_unclipped_art_keep_their_pixels_and_dimensions() {
     assert_eq!(full.get_pixel(80, 8).0, [0, 0, 0, 0]);
 }
 
+/// An image of an artboard draws the artboard's background color behind the art, as
+/// `document.export` does; `includeArtboardFill: false` and an image of the art alone leave it out.
+#[test]
+fn an_artboard_is_drawn_with_its_background_color() {
+    let mut s = session(60.0, 40.0);
+    rect(&mut s, [10.0, 10.0, 10.0, 10.0], "#0000ff");
+    rect(&mut s, [40.0, 20.0, 10.0, 10.0], "#0000ff");
+    run(&mut s, "artboard.new", json!({"x": 100, "y": 0, "width": 32, "height": 24}));
+    run(&mut s, "artboard.setProps", json!({"index": 0, "color": "#ff0000"}));
+    for format in ["gif", "png8", "png24"] {
+        let img = pixels(&one(&mut s, json!({"format": format})));
+        assert_eq!(img.get_pixel(2, 2).0, [255, 0, 0, 255], "{format}: the color");
+        assert_eq!(img.get_pixel(15, 15).0, [0, 0, 255, 255], "{format}: the art over it");
+        let img = pixels(&one(&mut s, json!({"format": format, "includeArtboardFill": false})));
+        assert_eq!(img.get_pixel(2, 2)[3], 0, "{format}: left out");
+    }
+    let jpg = pixels(&one(&mut s, json!({"format": "jpg", "quality": 100, "optimized": false}))).get_pixel(2, 2).0;
+    assert!(jpg[0] > 240 && jpg[1] < 16 && jpg[2] < 16, "the color, not the matte: {jpg:?}");
+    let table = run(&mut s, "document.exportForWeb.preview", json!({"format": "gif"}));
+    assert!(table["colors"].as_array().unwrap().iter().any(|c| c["source"] == "#ff0000"), "{table}");
+    // The artboard without a color, and the art's own bounds.
+    let plain = pixels(&one(&mut s, json!({"format": "png24", "artboard": 1})));
+    assert_eq!(plain.get_pixel(2, 2)[3], 0);
+    let art = pixels(&one(&mut s, json!({"format": "png24", "clipToArtboard": false})));
+    assert_eq!(art.dimensions(), (40, 20));
+    assert_eq!(art.get_pixel(20, 15)[3], 0);
+    assert!(s.execute("document.exportForWeb", &json!({"includeArtboardFill": "no"})).is_err());
+    assert_eq!(s.doc().unwrap().doc.layers.len(), 1, "the document gains no layer");
+}
+
 #[test]
 fn image_size_region_and_metadata() {
     let mut s = two_colours();
