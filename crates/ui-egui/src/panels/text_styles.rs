@@ -215,10 +215,17 @@ fn current(app: &VectorcraftApp, kind: Kind) -> Option<Option<String>> {
 /// Whether any character (paragraph styles: paragraph) the panel acts on differs from the style
 /// attributes `attrs` in one of them.
 fn has_overrides(app: &VectorcraftApp, kind: Kind, attrs: &Map<String, Value>) -> bool {
-    let differs = |m: Map<String, Value>| attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+    let found = std::cell::Cell::new(false);
+    let differs = |m: Map<String, Value>| {
+        let different = attrs.iter().any(|(k, v)| m.get(k) != Some(v));
+        found.set(different);
+        different
+    };
+    // The shared readers still visit the selection. An empty definition has nothing to compare,
+    // and one differing style is enough for the override indicator.
     let same = match kind {
-        Kind::Char => shared(app, |s| differs(textstyles::char_attrs(s))),
-        Kind::Para => shared_para(app, |p| differs(textstyles::para_attrs(p))),
+        Kind::Char => shared(app, |s| found.get() || (!attrs.is_empty() && differs(textstyles::char_attrs(s)))),
+        Kind::Para => shared_para(app, |p| found.get() || (!attrs.is_empty() && differs(textstyles::para_attrs(p)))),
     };
     same != Some(false)
 }
