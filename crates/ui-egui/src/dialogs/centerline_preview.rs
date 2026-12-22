@@ -107,9 +107,11 @@ impl CenterlinePreview {
         let thread = std::thread::Builder::new().name("vectorcraft-centerline".into()).spawn(move || {
             #[cfg(test)]
             drop(gate.lock());
-            let _turn = TURN.lock();
+            let turn = TURN.lock();
+            let found = work.run(&stop);
+            drop(turn);
             // The dialog may have closed meanwhile: nothing to hand it to.
-            let _ = tx.send(work.run(&stop));
+            let _ = tx.send(found);
             // The next frame picks the result up, or starts the trace that waited for this one to end.
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
@@ -153,6 +155,8 @@ impl CenterlinePreview {
         if let Some(stopping) = self.stopping.take() {
             let _ = stopping.done.recv();
         }
+        // So has the canceled trace of a dialog closed before this one.
+        drop(TURN.lock());
     }
 
     /// Runs `work`, whose Centerline command applies the last result instead of tracing again when it is for the same

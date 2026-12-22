@@ -318,7 +318,9 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
         let value = call(&open.command, &open.fixed, open.linked, json);
         // Centerline runs only once its values are traced, off the UI thread.
         if open.command == crate::addons::pathtools::CENTERLINE {
-            if !open.preview.due(app, previewing, &open.command, &value) {
+            // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
+            // art to trace.
+            if !open.preview.due(app, previewing, &open.command, &value) || app.session.tool_editing() {
                 open.centerline.stop(app);
                 return;
             }
@@ -2727,6 +2729,34 @@ mod tests {
         assert_eq!(app.ui.status, "");
     }
 
+    /// The preview waits for an edit a tool computes on another thread, and traces the art that edit leaves.
+    #[test]
+    fn centerline_preview_traces_after_a_merge_on_another_thread() {
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+        let mut app = centerline(20.0, 20.0);
+        for k in 0..40 {
+            app.run("shape.rectangle", json!({"x": k * 10, "y": 0, "width": 20, "height": 20})).unwrap();
+        }
+        app.run("select.all", json!({})).unwrap();
+        let view = app.view_info();
+        app.session.select_tool("shapeBuilder", view).unwrap();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 15.0, 10.0), view).unwrap();
+        app.session.tool_poll(view, true).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            app.session.pointer(&PointerEvent::new(kind, 15.0, 10.0), view).unwrap();
+        }
+        assert!(app.session.tool_editing());
+        let gate = tracing(&mut app).gate.clone();
+        let _held = gate.lock().unwrap();
+        set(&mut app, "preview", json!(true));
+        assert_eq!(tracing(&mut app).started, 0);
+
+        app.session.finish_tool_edit().unwrap();
+        pump(&mut app);
+        assert_eq!(tracing(&mut app).started, 1);
+        assert!(tracing(&mut app).token().is_some());
+    }
+
     /// OK on other values than the ones being traced lets the canceled trace end and keeps the final values.
     #[test]
     fn centerline_ok_on_new_values_ends_the_canceled_trace_first() {
@@ -2752,7 +2782,7 @@ mod tests {
         assert!(token.is_cancelled());
         release.send(()).unwrap();
         answer_ok(&mut app);
-        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "the canceled trace had ended");
+        assert!(freed.load(std::sync::atomic::Ordering::SeqCst), "OK waited for the canceled trace");
         holder.join().unwrap();
         assert!(app.command_dialog.open.is_none(), "OK closes the dialog");
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
