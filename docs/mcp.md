@@ -8647,11 +8647,13 @@ already walks Image Trace. Short agent entry points:
   Asset Export.
   In `action.batch`, `overrideSave` points the Save and Save As
   steps at `destinationFolder`, and `overrideExport` points the Export and Export Selection steps there.
-  Such a Save or Save As step fails before it writes when one of its files, named with the artboard names it has
-  when it runs, is a file that such a save step wrote for another file or data set, or that any other step wrote
-  earlier in the batch, also at a path of its own (`overrideExport` off, or a step such as `document.exportPdf` that
-  the batch does not point there). Two names count as one file when the folder opens them as one, as names that
-  differ only in case do in a folder that ignores case.
+  Such a Save or Save As step, and the save or export of `destination: "folder"`, fail before they write when one of
+  their files, named with the artboard names the document has when they run, is a file that a save wrote for another
+  file or data set or from another document, or that any other step wrote earlier in the batch, also at a path of its
+  own (`overrideExport` off, or a step such as `document.exportPdf` or `file.saveCopy` that the batch does not point
+  there). A file that a Save or Save As step saved the same document to for the same file or data set is written
+  again. Two names count as one file when the folder opens them as one, as names that differ only in case do in a
+  folder that ignores case. These are VectorCraft's own rules.
   `overrideExport` also points recorded `document.exportFont` steps there, ending the name in the step's `format`
   (`ttf`, `otf`, `woff`, `woff2`, `svg`, `ufoz`, `png` or `csv`, and `.zip` for `web`), and `document.exportFontSpecimen` steps, ending it in
   `.pdf`. A later redirected export in the same pass numbers its name past an earlier `web` package's `.zip`.
@@ -14055,7 +14057,7 @@ steps and the Folder destination's final output reserve the unnumbered name for 
 order. Before each redirected export runs, Batch tries the unnumbered name, then `-2`, `-3`, and so on before the
 extension. It uses the current artboard names, numbered in the order the step exports its artboards, and compares file
 names without case. It skips names reserved for saves
-or the Folder destination and names that redirected steps wrote earlier in the batch, including per-artboard files,
+or the Folder destination and names that redirected steps or the Folder destination wrote earlier in the batch, including per-artboard files,
 linked images and image maps. An image map's name counts when the exported artboard or `rect` shows an object with a
 URL and an Image Map shape. A visible object of that kind anywhere in the document, outside the artboards too, counts
 for an export with `useArtboards: false`. It also counts when Batch estimates names up front for a document with data
