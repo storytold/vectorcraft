@@ -142,6 +142,8 @@ pub(crate) struct Exporter<'a> {
     paper: Rect,
     /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
     page_unit: f64,
+    /// The height of the page being drawn, in its units.
+    page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate

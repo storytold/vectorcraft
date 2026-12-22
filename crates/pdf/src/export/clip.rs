@@ -110,16 +110,20 @@ impl Exporter<'_> {
         }
         let on_page = page.inflate(1.0, 1.0);
         let shown = outlines.iter().fold(on_page.intersect(image), |shown, path| shown.intersect(path.control_box()));
+        // Paths are written as `f32`, which rounds an overlap away this far from the origin.
+        let farthest = [shown.x0, shown.x1, shown.y0, shown.y1].iter().fold(0.0_f64, |far, v| far.max(v.abs()));
+        if farthest * f64::from(f32::EPSILON) * 4.0 > limits.overlap {
+            return false;
+        }
         let Some(parts) = parts(&outlines, on_page, shown, limits) else { return false };
         // The lines between parts are at fractions of a point, which PDF 1.3, PDF 1.4 and PDF/A files
         // hold only so far from the origin.
         let limited = !self.sixteen_bit || !self.sweeps;
         let to_sheet = ctm(s);
-        // The file counts up from the bottom of the paper.
-        let bottom = to_sheet.transform_rect_bbox(self.paper).y1;
         let far = |b: Rect| {
             let b = to_sheet.transform_rect_bbox(b);
-            [b.x0, b.x1, b.y0, b.y1, bottom - b.y0, bottom - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
+            // A page counts up from its bottom, and a form down from its top.
+            [b.x0, b.x1, b.y0, b.y1, self.page_height - b.y0, self.page_height - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
         };
         if limited && parts.iter().any(|p| far(p.area) || p.paths.iter().any(|path| far(path.control_box()))) {
             return false;

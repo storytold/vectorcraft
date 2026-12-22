@@ -81,6 +81,7 @@ impl<'a> Exporter<'a> {
             in_layer: 0,
             paper: Rect::ZERO,
             page_unit: 1.0,
+            page_height: 0.0,
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
