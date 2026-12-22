@@ -1692,6 +1692,9 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         })
         .collect();
     if let Some(sc) = scratch {
+        if sc.effects_follow_axes {
+            return (isolated_doc(doc, art.to_vec()), true);
+        }
         // Take prepared resources once, after all roots have shared the expansion budget.
         coverage_doc.images = sc.doc.images;
         coverage_doc.patterns = sc.doc.patterns;
@@ -1701,6 +1704,9 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         // before removing opacity, including symbols and placements inside each tile.
         let mut sc = Scratch::new(coverage_doc, FlattenOptions::default());
         sc.prepare_patterns();
+        if sc.effects_follow_axes {
+            return (isolated_doc(doc, art.to_vec()), true);
+        }
         coverage_doc = sc.doc;
     }
     // Expanded placements can expose effects in art that belongs to another document.
@@ -3975,6 +3981,58 @@ mod tests {
                         got.pixels == want.pixels,
                         "clip stroke must not enlarge the clip: wrapped {wrapped}, compound {compound}, brushed {brushed}"
                     );
+                }
+            }
+        }
+    }
+
+    /// Coverage renders live placed effects in file coordinates under uneven scales and turns.
+    #[test]
+    fn coverage_preserves_placed_effect_axes() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_doc::Effect;
+
+        fn transform_effect(n: &Node) -> Option<&Effect> {
+            n.appearance
+                .effects
+                .iter()
+                .find(|e| e.id == "distort.transform" && e.visible)
+                .or_else(|| n.children()?.iter().find_map(|c| transform_effect(c)))
+        }
+
+        let dir = Folder::new("flatten-placed-transform-effect");
+        for symbol in [false, true] {
+            let path = dir.file(&format!("source-{symbol}.vectorcraft"));
+            let mut source = Document::new(100.0, 50.0);
+            let mut art = Node::path(
+                source.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            art.opacity = 0.5;
+            art.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+            if symbol {
+                source.symbols.push(vectorcraft_doc::Symbol { name: "Moved".into(), art: Arc::new(art), dynamic: false });
+                art = Node::new(source.alloc_id(), NodeKind::SymbolInstance { symbol: "Moved".into(), xf: Default::default() });
+            }
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            write(&path, &vectorcraft_format::save_file(&source));
+            for (cmd, params, fallback) in [
+                ("object.scale", json!({"sx": 100, "sy": 400}), true),
+                ("object.rotate", json!({"angle": 90}), true),
+                ("object.scale", json!({"sx": 200, "sy": 200}), false),
+            ] {
+                let mut s = session();
+                let id = place(&mut s, &path);
+                s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+                s.execute(cmd, &params).unwrap();
+                let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+                let n = d.node(id).unwrap();
+                let (coverage, normalize_while_rendering) = coverage_document(&d, std::slice::from_ref(n));
+                assert_eq!(normalize_while_rendering, fallback, "symbol {symbol}, {cmd} {params}");
+                if !fallback {
+                    let move_h = transform_effect(&coverage.layers[0]).unwrap().params["moveH"].as_f64().unwrap();
+                    assert!((move_h - 10.0).abs() < 1e-6, "symbol {symbol}: moveH {move_h}");
                 }
             }
         }

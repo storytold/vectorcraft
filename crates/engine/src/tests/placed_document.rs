@@ -2934,17 +2934,27 @@ fn changed(a: &[u8], b: &[u8]) -> f64 {
 }
 
 /// A document at `path`: a red rectangle over the 100×50 artboard with an unlinked opacity mask
-/// that shows its left half, drawn as an instance of a symbol when `symbol`.
-fn unlinked_mask_source(path: &str, symbol: bool) {
+/// that shows its left half: the rectangle itself for the `kind` "path", or an instance of a symbol
+/// holding it, which "instance effect" insets 5 pt by an Offset Path effect of its own and "group
+/// effect" moves 5 pt right by a Transform effect on a group around it.
+fn unlinked_mask_source(path: &str, kind: &str) {
     let mut d = Document::new(100.0, 50.0);
     let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
     let white = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), look([255; 3]));
     let mut mask = vectorcraft_doc::OpacityMask::new(white, true);
     mask.linked = false;
     art.extras_mut().mask = Some(Box::new(mask));
-    if symbol {
+    if kind != "path" {
         d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Masked".into(), art: Arc::new(art) });
         art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked".into(), xf: craft_geom::Affine::IDENTITY });
+    }
+    let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    if kind == "instance effect" {
+        art.appearance.effects.push(effect("path.offsetPath", json!({"offset": -5})));
+    }
+    if kind == "group effect" {
+        art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        art.appearance.effects.push(effect("distort.transform", json!({"moveH": 5})));
     }
     d.insert(Some(d.layers[0].id), 0, art).unwrap();
     write(path, &vectorcraft_format::save_file(&d));
@@ -2957,19 +2967,20 @@ fn picture_at(picture: &[u8], x: usize, y: usize) -> [u8; 3] {
 }
 
 /// Flattening draws the art of a moved and scaled placed document through its unlinked opacity
-/// masks where the canvas does, those in the art of its symbols and of a document placed in it
-/// included.
+/// masks where the canvas does, those in the art of its symbols, with geometry effects on them or
+/// not, and of a document placed in it included. The effects take the placement's scale.
 #[test]
 fn flattening_places_a_placed_documents_unlinked_opacity_masks_with_its_art() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("flatten-placed-unlinked-masks");
-    for (symbol, nested) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut src = dir.file(&format!("masked-{symbol}.vectorcraft"));
-        unlinked_mask_source(&src, symbol);
+    let kinds = ["path", "symbol", "instance effect", "group effect"];
+    for (kind, nested) in kinds.into_iter().flat_map(|kind| [(kind, false), (kind, true)]) {
+        let mut src = dir.file(&format!("masked-{kind}.vectorcraft"));
+        unlinked_mask_source(&src, kind);
         if nested {
             let mut outer = session();
             place(&mut outer, &src);
-            src = dir.file(&format!("outer-{symbol}.vectorcraft"));
+            src = dir.file(&format!("outer-{kind}.vectorcraft"));
             write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
         }
         for balance in [0, 100] {
@@ -2982,13 +2993,18 @@ fn flattening_places_a_placed_documents_unlinked_opacity_masks_with_its_art() {
             let before = picture(&s);
             // The placed art is 160 wide around x 200, so the mask shows it from x 120 to 200.
             let (shown, masked) = (picture_at(&before, 160, 150), picture_at(&before, 230, 150));
-            assert!(shown[1] < 100 && near(masked, [255; 3]), "symbol {symbol}, nested {nested}: {shown:?}, {masked:?}");
+            assert!(shown[1] < 100 && near(masked, [255; 3]), "{kind}, nested {nested}: {shown:?}, {masked:?}");
             s.execute("object.flattenTransparency", &json!({"ids": [group], "balance": balance, "preserveAlpha": false, "antiAlias": false}))
                 .unwrap();
             let after = picture(&s);
             assert!(!s.doc().unwrap().doc.has_placed());
             let share = changed(&before, &after);
-            assert!(share < 0.005, "symbol {symbol}, nested {nested}, balance {balance}: {share} of the picture changed");
+            assert!(share < 0.005, "{kind}, nested {nested}, balance {balance}: {share} of the picture changed");
+            // The 5 pt inset or move is 8 pt at 160%, so the art starts at x 128.
+            if kind.ends_with("effect") {
+                let (outside, inside) = (picture_at(&after, 126, 150), picture_at(&after, 130, 150));
+                assert!(near(outside, [255; 3]) && inside[1] < 100, "{kind}, nested {nested}, balance {balance}: {outside:?}, {inside:?}");
+            }
         }
     }
 }
@@ -2998,7 +3014,7 @@ fn flattening_places_a_placed_documents_unlinked_opacity_masks_with_its_art() {
 fn editable_copies_of_a_placed_document_keep_unlinked_opacity_masks_over_their_art() {
     let dir = Folder::new("placed-expand-unlinked-mask");
     let src = dir.file("masked.vectorcraft");
-    unlinked_mask_source(&src, false);
+    unlinked_mask_source(&src, "path");
     for command in ["object.expand", "links.embed"] {
         let mut s = session();
         let id = place(&mut s, &src);
