@@ -141,6 +141,7 @@ impl ArtboardOptionsValue {
 
 /// What the dialog shows but does not edit.
 struct Setup {
+    display_context: super::color_context::ColorContext,
     /// The owning document's profiles, retained for delayed picker answers and Custom selections.
     color_context: super::color_context::ColorContext,
     /// The lengths the fields keep and show.
@@ -211,6 +212,9 @@ impl StackDialog for ArtboardOptionsDialog {
                     cx.request_close_as(CloseReason::Activated);
                 }
                 body(ui, cx, v, setup);
+                if !std::sync::Arc::ptr_eq(&setup.display_context.profiles, &setup.color_context.profiles) {
+                    Text::new(tl!("The color settings changed. Reopen this dialog to continue.")).tone(Tone::Bad).show(ui);
+                }
                 if let Some((reason, at)) = refusal.as_ref().filter(|(_, at)| at == v) {
                     let _ = at;
                     Text::new(reason.clone()).tone(Tone::Bad).show(ui);
@@ -250,7 +254,20 @@ impl StackDialog for ArtboardOptionsDialog {
     }
 
     fn take_color_request(&mut self) -> Option<ColorRequest> {
-        self.requests.take_color()
+        let mut request = self.requests.take_color()?;
+        if request.key == BACKGROUND {
+            if !std::sync::Arc::ptr_eq(&self.setup.display_context.profiles, &self.setup.color_context.profiles) {
+                return None;
+            }
+            let profiles = &self.setup.color_context.profiles;
+            let value = &self.value;
+            request.color = value
+                .custom_background
+                .filter(|&pick| fill_index(&self.setup.fills, &value.color).is_some() || custom_background_json(pick, profiles) == value.color)
+                .or_else(|| color_value(&value.color).map(|color| swatch(&color, profiles)))
+                .or(request.color);
+        }
+        Some(request)
     }
 
     /// A custom color is RGB, and becomes the row's choice.
@@ -390,6 +407,7 @@ struct ColorList<'n> {
     named: &'n [NamedColor],
     custom: Option<Srgba>,
     drawn: Option<&'n DrawnColors>,
+    enabled: bool,
 }
 
 /// A color list row: the entries of `list`; returns the row chosen this pass. "Select Custom
@@ -405,7 +423,7 @@ fn color_row(
     let label = label.into();
     let mut picked = None;
     Field::new(label.clone()).id_salt(key).show(ui, |ui, _| {
-        let mut choice = ColorChoice::new(label.clone(), chosen).named(list.named.iter().cloned()).custom(list.custom);
+        let mut choice = ColorChoice::new(label.clone(), chosen).named(list.named.iter().cloned()).custom(list.custom).enabled(list.enabled);
         if let Some(drawn) = list.drawn {
             choice = choice.drawn(|shown| drawn(shown));
         }
@@ -530,7 +548,15 @@ fn mark_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue) {
 /// Background Color: None, White and Black (in the document's color mode), Custom and Select Custom Color….
 /// Over a CMYK document the swatches draw the nearest color it prints.
 fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsValue, s: &Setup) {
-    let profiles = &s.color_context.profiles;
+    let profiles = &s.display_context.profiles;
+    let opening_profiles = &s.color_context.profiles;
+    let show_pick = |c: Srgba| {
+        if std::sync::Arc::ptr_eq(profiles, opening_profiles) {
+            c
+        } else {
+            swatch(&crate::screen_color::sampled(opening_profiles, [c.r, c.g, c.b]), profiles)
+        }
+    };
     let named: Vec<NamedColor> = FILLS
         .iter()
         .zip(&s.fills)
@@ -539,16 +565,17 @@ fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsV
         .collect();
     // When the draft is Custom, show its own color. A named draft offers the remembered pick.
     let (chosen, custom) = match fill_index(&s.fills, &v.color) {
-        Some(k) => (ChosenColor::Named(k.to_string()), v.custom_background),
+        Some(k) => (ChosenColor::Named(k.to_string()), v.custom_background.map(show_pick)),
         None => {
             let custom = v
                 .custom_background
-                .filter(|&c| custom_background_json(c, profiles) == v.color)
+                .filter(|&c| custom_background_json(c, opening_profiles) == v.color)
+                .map(show_pick)
                 .or_else(|| color_value(&v.color).map(|c| swatch(&c, profiles)));
             (ChosenColor::Custom, custom)
         }
     };
-    let list = ColorList { named: &named, custom, drawn: s.drawn.as_ref() };
+    let list = ColorList { named: &named, custom, drawn: s.drawn.as_ref(), enabled: std::sync::Arc::ptr_eq(profiles, opening_profiles) };
     match color_row(ui, cx, tl!("Background Color:"), BACKGROUND, &chosen, list) {
         Some(ChosenColor::Named(id)) => {
             if let Some(fill) = id.parse::<usize>().ok().and_then(|k| s.fills.get(k)) {
@@ -557,7 +584,7 @@ fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsV
         }
         Some(ChosenColor::Custom) if matches!(chosen, ChosenColor::Named(_)) => {
             if let Some(c) = v.custom_background {
-                v.color = custom_background_json(c, profiles);
+                v.color = custom_background_json(c, opening_profiles);
             }
         }
         _ => {}
@@ -576,7 +603,7 @@ fn guide_label_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptions
         Some(LayerColor::Custom(rgb)) => (ChosenColor::Custom, Some(srgba(rgb))),
     };
     // Guide labels are screen colors: their swatches draw raw in every color mode.
-    let list = ColorList { named: &named, custom, drawn: None };
+    let list = ColorList { named: &named, custom, drawn: None, enabled: true };
     match color_row(ui, cx, tl!("Guide Label:"), GUIDE_LABEL, &chosen, list) {
         Some(ChosenColor::Named(id)) => v.guide_label = id.parse::<u8>().ok().map(|i| LayerColor::Preset(i).label_text()),
         Some(ChosenColor::Custom) if matches!(chosen, ChosenColor::Named(_)) => {
@@ -632,6 +659,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     value.seed_customs(&fills, &color_context.profiles);
     let setup = Setup {
         drawn: background_drawn(st.doc.color_mode == ColorMode::Cmyk, &color_context),
+        display_context: color_context.clone(),
         color_context,
         lengths: crate::canvas::rulers::general_lengths(app),
         origin: app.ruler_origin(),
@@ -698,9 +726,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if let Some(st) = app.session.documents().iter().find(|st| st.uid == d.target.document) {
             let mode = st.doc.color_mode;
             let cmyk = mode == ColorMode::Cmyk;
-            if d.setup.drawn.is_some() != cmyk {
+            if d.setup.drawn.is_some() != cmyk || d.setup.display_context.validate(&st.doc).is_err() {
                 d.setup.fills = fill_colors_for_mode(mode);
-                d.setup.drawn = background_drawn(cmyk, &d.setup.color_context);
+                d.setup.display_context = if d.setup.color_context.validate(&st.doc).is_ok() {
+                    d.setup.color_context.clone()
+                } else {
+                    super::color_context::ColorContext::new(&st.doc)
+                };
+                d.setup.drawn = background_drawn(cmyk, &d.setup.display_context);
                 ctx.request_repaint();
             }
         }
@@ -1275,6 +1308,7 @@ mod tests {
     /// Document profile assignment changes global profiles, so these dialog lifecycles run in isolation.
     #[test]
     fn changed_color_context_refuses_artboard_drafts() {
+        use crate::tests::panel_harness::Panel;
         use vectorcraft_color::cms;
         if !crate::testing::in_own_process("dialogs::artboard_options::tests::changed_color_context_refuses_artboard_drafts") {
             return;
@@ -1288,6 +1322,13 @@ mod tests {
                 open(&mut app).unwrap();
             }
             app.run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+            pump(&mut app, &crate::testing::ui_context());
+            let current = &app.session.active().unwrap().doc;
+            app.dialogs().unwrap().with(|h| {
+                let dialog = h.get::<ArtboardOptionsDialog>().unwrap();
+                assert!(dialog.setup.display_context.validate(current).is_ok());
+                assert!(dialog.setup.color_context.validate(current).is_err());
+            });
             let picked = Srgba::from_hex("#336699").unwrap();
             app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
             let before = app.session.active().unwrap().doc.clone();
@@ -1305,6 +1346,28 @@ mod tests {
             let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
             assert_eq!(rgb8(swatch(&color, &cms::active())), rgb8(picked), "reopening uses the new profile");
         }
+
+        let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1100.0, 1100.0));
+        let color = Color::rgb8(180, 81, 110);
+        let expected = |app: &VectorcraftApp| {
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&app.session.active().unwrap().doc);
+            let [r, g, b] = rgb8(swatch(&color, &profiles));
+            egui::Color32::from_rgb(r, g, b)
+        };
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        open(&mut panel.app()).unwrap();
+        set(&panel.app(), &[("color", crate::panels::color_json(&color))]).unwrap();
+        let old = expected(&panel.app());
+        let painted =
+            |panel: &mut Panel, fill| panel.paint_at(1.0).0.iter().any(|shape| matches!(shape, egui::Shape::Rect(rect) if rect.fill == fill));
+        assert!(painted(&mut panel, old));
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+        pump(&mut panel.app(), &crate::testing::ui_context());
+        let current = expected(&panel.app());
+        assert_ne!(old, current);
+        assert!(painted(&mut panel, current));
+        assert!(ok(&mut panel.app()).is_err());
     }
 
     /// A name that is no field, and a value of the wrong type, are refused and change nothing.
