@@ -131,33 +131,38 @@ fn ends(c: &CubicBez) -> (Vec2, Vec2) {
 /// its end turns the curve on the spot, between the points the fit is checked at. Such a handle is
 /// put on its end, and the curve stops just short of it.
 fn without_sharp_ends(c: &CubicBez, tol: f64) -> Option<CubicBez> {
-    /// The longest handle that counts as on its end, also as a share of the curve's size and of the
-    /// tolerance. Moving a handle moves the curve by at most 4/9 as far.
+    /// The longest handle that counts as on its end, also as a share of the curve's size. Putting it
+    /// there moves the curve by at most 4/9 as far. That can be more than a very fine tolerance, but
+    /// the outline of such a turn could miss a piece as large as the stroke is wide.
     const ON_END: f64 = 2e-3;
     const ON_END_SHARE: f64 = 1e-4;
-    const ON_END_TOL: f64 = 2.0;
+    /// The same for the other handle where it is near that end too: a share of the curve's size and
+    /// of the tolerance.
+    const OTHER_SHARE: f64 = 1e-3;
+    const OTHER_TOL: f64 = 2.0;
     /// The most and the least of the curve left out at such an end, as a share. The curve covers
     /// about the square of it there. The closer the other handle is too, the faster the curve turns
-    /// and the less is left out.
+    /// and the less is left out. On a very long curve it is less too, so that what is left out is no
+    /// longer than a tenth of the tolerance.
     const SHORT_OF: f64 = 1e-4;
     const SHORT_OF_LEAST: f64 = 1e-6;
     let size = [c.p1, c.p2, c.p3].iter().map(|p| (*p - c.p0).hypot()).fold(0.0, f64::max);
-    let near = ON_END.min(ON_END_SHARE * size).min(ON_END_TOL * tol).powi(2).max(SHORT2);
-    let on = |a: Point, b: Point| (a - b).hypot2() <= near;
-    let (start, end) = (on(c.p1, c.p0), on(c.p2, c.p3));
+    let near = ON_END.min(ON_END_SHARE * size).max(SHORT2.sqrt());
+    let near_too = (OTHER_TOL * tol).min(OTHER_SHARE * size).max(near);
+    let (start, end) = (c.p1.distance(c.p0) <= near, c.p2.distance(c.p3) <= near);
     if !(start || end) {
         return None;
     }
     let mut c = *c;
     if start {
         c.p1 = c.p0;
-        if on(c.p2, c.p0) {
+        if c.p2.distance(c.p0) <= near_too {
             c.p2 = c.p0;
         }
     }
     if end {
         c.p2 = c.p3;
-        if on(c.p1, c.p3) {
+        if c.p1.distance(c.p3) <= near_too {
             c.p1 = c.p3;
         }
     }
@@ -165,9 +170,40 @@ fn without_sharp_ends(c: &CubicBez, tol: f64) -> Option<CubicBez> {
     if is_collinear(&c) {
         return Some(c);
     }
-    let short_of = |direction: Vec2| (0.01 * direction.hypot() / size).clamp(SHORT_OF_LEAST, SHORT_OF);
+    let short_of = |direction: Vec2| {
+        let handle = direction.hypot();
+        (0.01 * handle / size).clamp(SHORT_OF_LEAST, SHORT_OF).min((tol / (30.0 * handle)).sqrt())
+    };
     let (first, last) = ends(&c);
     Some(c.subsegment(if start { short_of(first) } else { 0.0 }..if end { 1.0 - short_of(last) } else { 1.0 }))
+}
+
+/// How many straight segments stand in for a parallel curve that can't be fitted.
+const STEPS: usize = 256;
+
+/// Writes the parallel curve of `c` at `d` along its [`normal`], fitted to `tol`, to `out`. Where
+/// [`offset_cubic`] returns a point that isn't finite, which would leave the whole stroke unpainted,
+/// it is [`STEPS`] straight segments between points of the parallel curve instead, whatever `tol` is.
+fn parallel_curve(c: &CubicBez, d: f64, tol: f64, out: &mut BezPath) {
+    offset_cubic(*c, d, tol, out);
+    if out.is_finite() {
+        return;
+    }
+    let (first, last) = ends(c);
+    let speed = c.deriv();
+    let mut direction = first.normalize();
+    out.truncate(0);
+    out.move_to(c.p0 + normal(direction) * d);
+    for i in 1..STEPS {
+        let t = i as f64 / STEPS as f64;
+        let v = speed.eval(t).to_vec2();
+        // Where the curve stops it keeps the direction it had.
+        if v.hypot2() > SHORT2 {
+            direction = v.normalize();
+        }
+        out.line_to(c.eval(t) + normal(direction) * d);
+    }
+    out.line_to(c.p3 + normal(last.normalize()) * d);
 }
 
 /// Adds an arc around `c` from `c + from`, where `out` is, turning by `angle`.
@@ -272,7 +308,7 @@ impl Expander<'_> {
             self.dir = ends(&c).0.normalize();
         }
         // A nearly straight fold can still make a tight turn. Classify it on the
-        // original curve before replacing it with straight segments.
+        // curve before replacing it with straight segments.
         let parts = if is_collinear(&c) { Vec::new() } else { tight_parts(&c, self.half, cutoff, self.tol) };
         if parts.is_empty()
             && let Some(turns) = folds(&c, self.tol.min(cutoff))
@@ -289,6 +325,13 @@ impl Expander<'_> {
         if sharp.is_some() {
             self.dir = ends(&c).1.normalize();
             self.join(Join::Round, t1, f64::INFINITY);
+            // The join leaves a slight turn alone. The sides still end where the curve does.
+            let n = normal(t1.normalize()) * self.half;
+            for (side, p) in self.sides.iter_mut().zip([whole.p3 - n, whole.p3 + n]) {
+                if last_point(side).is_some_and(|last| last.distance(p) > 0.1 * self.tol) {
+                    side.line_to(p);
+                }
+            }
         }
         self.dir = t1.normalize();
     }
@@ -318,6 +361,11 @@ impl Expander<'_> {
     /// between two parts is round.
     fn part(&mut self, c: &CubicBez, tight: Option<&Tight>) {
         let (t0, t1) = ends(c);
+        // A part that rounding leaves as one point has no direction and nothing to draw: the join
+        // after it makes its turn.
+        if t0 == Vec2::ZERO || t1 == Vec2::ZERO {
+            return;
+        }
         self.at = c.p0;
         self.join(Join::Round, t0, f64::INFINITY);
         match tight {
@@ -330,7 +378,7 @@ impl Expander<'_> {
     /// Both parallel curves of `c`, which nowhere turns tighter than half the width.
     fn parallel(&mut self, c: &CubicBez) {
         for (side, d) in self.sides.iter_mut().zip([-self.half, self.half]) {
-            offset_cubic(*c, d, self.tol, &mut self.scratch);
+            parallel_curve(c, d, self.tol, &mut self.scratch);
             side.extend(self.scratch.iter().skip(1));
         }
     }
@@ -341,9 +389,9 @@ impl Expander<'_> {
     /// `tol`, staying within the main contour's painted area.
     fn tight(&mut self, c: &CubicBez, tight: &Tight) {
         let (inner, outer) = if tight.side > 0.0 { (1, 0) } else { (0, 1) };
-        offset_cubic(*c, -tight.side * self.half, self.tol, &mut self.scratch);
+        parallel_curve(c, -tight.side * self.half, self.tol, &mut self.scratch);
         self.sides[outer].extend(self.scratch.iter().skip(1));
-        offset_cubic(*c, tight.side * self.half, self.tol, &mut self.scratch);
+        parallel_curve(c, tight.side * self.half, self.tol, &mut self.scratch);
         let (Some(first), Some(last)) = (self.scratch.elements().first().and_then(PathEl::end_point), last_point(&self.scratch)) else { return };
         for (x, _) in &tight.centers {
             self.sides[inner].line_to(*x);
@@ -709,6 +757,24 @@ mod tests {
         let exact = Point::new(0.0, 0.125);
         let error = |part: &Tight| part.centers[0].0.distance(exact);
         assert!(error(&fine[0]) < error(&coarse[0]) / 4.0, "coarse error {}, fine error {}", error(&coarse[0]), error(&fine[0]));
+    }
+
+    /// kurbo 0.13.1 returns points that aren't finite for this curve, whose handle sits on its end.
+    #[test]
+    fn a_parallel_curve_is_finite_where_the_curve_stops() {
+        let c = CubicBez::new((0.5, -3.0), (-0.25, -0.5), (0.0, 0.0), (0.0, 0.0));
+        for d in [-0.6, 0.6] {
+            let mut out = BezPath::new();
+            parallel_curve(&c, d, 5e-5, &mut out);
+            assert!(out.is_finite(), "{}", out.to_svg());
+            let (start, end) = (out.elements()[0].end_point().unwrap(), last_point(&out).unwrap());
+            let (first, last) = ends(&c);
+            assert!(start.distance(c.p0 + normal(first.normalize()) * d) < 1e-9 && end.distance(c.p3 + normal(last.normalize()) * d) < 1e-9);
+            // No point is farther from the curve than the offset.
+            for p in out.elements().iter().filter_map(PathEl::end_point) {
+                assert!(c.nearest(p, 1e-9).distance_sq.sqrt() < 0.6 + 1e-3, "{p:?} at {d}");
+            }
+        }
     }
 
     /// A turn tighter than the stroke is found where the curve turns most, even when no grid
