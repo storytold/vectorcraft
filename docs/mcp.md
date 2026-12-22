@@ -7013,7 +7013,7 @@ Any other id is an error naming that value, and the key is left unchanged.
 A null `id` is an error too.
 A click with the Selection tool on a selected top-level object, while two or more objects are selected or ruler guides are selected with it, runs `select.key {id}`, and a click on the key object again runs `select.key {}`.
 On a single selected object with no ruler guide selected, or on a group selected with only its own members, `select.key` sets no key.
-The Selection tool also sets or clears the key object with Alt-click. Holding Alt during a move drag copies the selection. Starting that drag on unselected artwork selects the object before copying it. An Alt-drag that starts a resize transforms the original artwork and reflows eligible area type without scaling its text.
+The Selection tool also sets or clears the key object with Alt-click. Holding Alt during a move drag copies the selection. The drag can start on unselected artwork and select it before copying. An Alt-drag that starts a resize transforms the original artwork and reflows eligible area type without scaling its text.
 With a key object (or a key guide), `object.align` moves the other selected ruler guides too: a vertical guide goes to the key's left edge, centre or right edge, a horizontal one to its top, centre or bottom (#2143).
 Aligning to the artboard moves the selected guides to its edges or center too.
 Aligning to the selection leaves guides selected with objects where they are. With only guides selected, it aligns the vertical guides to the leftmost one, the rightmost one or the center between them, and the horizontal guides to the topmost one, the bottommost one or the center between them.
