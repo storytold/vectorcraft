@@ -22428,7 +22428,8 @@ difference of its own. When the compared colors and opacities show no difference
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
+keys without bounds make 1 step. Print separations use the counts of the composite artwork on every plate.
+A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
 gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or
