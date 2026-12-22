@@ -406,8 +406,11 @@ impl MoveSnap {
     /// it began goes back there before anything else snaps ([`Targets::snap_back`]).
     pub(crate) fn snap(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -497,8 +500,11 @@ impl MoveSnap {
         let u = d / len;
         let along = |pull: Vec2| slide_along(pull, u);
         let (targets, points) = if copy { (&self.copy_targets, &self.copy_points) } else { (&self.targets, &self.points) };
-        let (targets, points) = (targets.as_ref().map(|t| t.of(cx)), points.as_ref().map(|t| t.of(cx)));
-        let rulers = self.rulers.as_ref().filter(|_| cx.guides);
+        let smart = cx.smart_guides && !cx.snap_to_grid;
+        let point = cx.snap_to_point && !cx.smart_guides && !cx.snap_to_grid;
+        let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
+        let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -720,6 +726,7 @@ struct HoverPointKey {
     at: Point,
     reach: f64,
     pick_tol: f64,
+    point_tol: f64,
     scope: Option<NodeId>,
     outline: bool,
     path_only: bool,
@@ -1073,14 +1080,61 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
 
 fn iter_shown_centers<'a>(cx: &'a ToolContext<'_>) -> impl Iterator<Item = (NodeId, Point)> + 'a {
     let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
-    cx.selection.objects.iter().copied().filter_map(move |id| {
-        cx.doc.node(id).filter(|n| n.shows_center())?;
-        // After the center: on a locked artboard it measures the art of the layer object holding `id`.
-        if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
+    cx.selection.objects.iter().copied().filter_map(move |id| shown_center_of(cx, id, &symbols, &editable).map(|c| (id, c)))
+}
+
+/// Where object `id`'s center point is drawn, when it shows one (Attributes panel › Show Center)
+/// and a press in the current scope may move it.
+fn shown_center_of(cx: &ToolContext, id: NodeId, symbols: &vectorcraft_doc::SymbolBoxes, editable: &impl Fn(NodeId) -> bool) -> Option<Point> {
+    cx.doc.node(id).filter(|n| n.shows_center())?;
+    // After the center: on a locked artboard it measures the art of the layer object holding `id`.
+    if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
+        return None;
+    }
+    vectorcraft_doc::hit::drawn_object(cx.doc, id)?.center_point_with(symbols)
+}
+
+/// The unselected object whose center point (Attributes panel › Show Center) is within `tol` of
+/// `p`, where a press finds no painted art: the topmost of the objects whose unfilled interiors
+/// hold `p` ([`leaves_at`]) that shows its center point there, with where that point is. An
+/// interior above it whose own center point is hidden or out of reach does not hide it. `leaf`
+/// takes the path itself (Direct Selection) rather than the outermost object holding it
+/// (Selection). A press there selects the object and drags it by that point; a press elsewhere in
+/// the unfilled interior still starts a marquee (#13042). With Object Selection by Path Only or in
+/// Outline view, where unfilled interiors take no press, this finds nothing. A center point outside
+/// its object's own area (in the notch of a concave path) takes a press only once the object is
+/// selected ([`hit_center`]); the shapes that show their center by default are drawn about it.
+pub(crate) fn unselected_center_at(cx: &ToolContext, p: Point, tol: f64, leaf: bool) -> Option<(NodeId, Point)> {
+    unselected_center_with_fallback(cx, p, tol, tol, leaf)
+}
+
+/// [`unselected_center_at`] within `tol`, else the topmost such center point within the wider
+/// `reach`, from one walk of the art under `p`: Smart Guides label the point a press takes first.
+fn unselected_center_with_fallback(cx: &ToolContext, p: Point, tol: f64, reach: f64, leaf: bool) -> Option<(NodeId, Point)> {
+    let options = HitOptions { unfilled_interiors: true, ..cx.selection_hit_options() };
+    if options.path_only || options.outline {
+        return None;
+    }
+    let (symbols, editable) = (cx.doc.symbol_boxes(), cx.doc.editable());
+    let mut seen = Vec::new();
+    let mut fallback = None;
+    let pressable = leaves_at(cx.doc, p, options).into_iter().find_map(|hit| {
+        let id = if leaf { hit.leaf } else { hit.top_object(cx.isolation) };
+        if seen.contains(&id) || cx.selection.contains(id) {
             return None;
         }
-        Some((id, vectorcraft_doc::hit::drawn_object(cx.doc, id)?.center_point_with(&symbols)?))
-    })
+        seen.push(id);
+        let center = shown_center_of(cx, id, &symbols, &editable)?;
+        let distance = center.distance(p);
+        if distance <= tol {
+            return Some((id, center));
+        }
+        if fallback.is_none() && distance <= reach {
+            fallback = Some((id, center));
+        }
+        None
+    });
+    pressable.or(fallback)
 }
 
 /// The bounds of object `id`, measured as [`selection_bounds`] measures the selection.
@@ -1701,8 +1755,9 @@ impl SelectionTool {
         Self::hover_points(cx, p).0
     }
 
-    /// The point and label to show while the pointer moves. This can include a center cue that is
-    /// deliberately not a press target when Select Inside Unfilled Shapes is off.
+    /// The point and label to show while the pointer moves. With Select Inside Unfilled Shapes off,
+    /// this can include the center of an unfilled shape: a press there takes the shape only when it
+    /// shows its center point ([`unselected_center_at`]).
     fn hover_label_point(cx: &ToolContext, p: Point) -> HoverPoint {
         Self::hover_points(cx, p).1
     }
@@ -1721,6 +1776,7 @@ impl SelectionTool {
             at: p,
             reach,
             pick_tol: opt.tol,
+            point_tol: cx.point_tol(),
             scope: opt.scope,
             outline: opt.outline,
             path_only: opt.path_only,
@@ -1784,6 +1840,10 @@ impl SelectionTool {
         let kept = hit.as_ref().zip(under).and_then(|(h, u)| selected_under(cx, h, u));
         let under = kept.or(under);
         let selected = if hit.is_none() || kept.is_some() { &cx.selection.objects[..] } else { &[] };
+        // Inside unfilled art, label the center a press would select before considering centers
+        // within the wider hover reach.
+        let shown_center =
+            label_only_center.and_then(|_| unselected_center_with_fallback(cx, p, cx.point_tol(), reach, false)).map(|(_, c)| (c, "center"));
         with_object_bounds(cx, |bounds| {
             let point = under.into_iter().chain(selected.iter().copied()).find_map(|id| {
                 let n = cx.doc.node(id)?;
@@ -1796,8 +1856,13 @@ impl SelectionTool {
                     (c.distance(p) <= reach).then_some((c, "center"))
                 })
             });
-            let label = point.or_else(|| {
+            let label = point.or(shown_center).or_else(|| {
+                // Otherwise the middle of the topmost object's bounds, unless that object shows
+                // its center point elsewhere.
                 label_only_center.and_then(|id| {
+                    if shown_center_of(cx, id, &cx.doc.symbol_boxes(), &cx.doc.editable()).is_some() {
+                        return None;
+                    }
                     let center = bounds(id)?.center();
                     (center.distance(p) <= reach).then_some((center, "center"))
                 })
@@ -2556,7 +2621,7 @@ impl SelectionTool {
             && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
         {
             let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
-            let (deselect, key) = if m.shift { (Some(id), None) } else { (None, (several && !m.alt).then_some(id)) };
+            let (deselect, key) = if m.shift { (Some(id), None) } else { (None, several.then_some(id)) };
             self.state = State::Moving { start: p, press: p, hold: center, grip: Grip::Point, began: false, deselect, key, exclude: None };
             return vec![];
         }
@@ -2584,7 +2649,7 @@ impl SelectionTool {
                 if m.shift {
                     (deselect, exclude) = shift_press(cx, &h, top, &mut out);
                 } else if let Some(picked) = selected_under(cx, &h, top) {
-                    if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd && !m.alt {
+                    if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd {
                         key = Some(picked);
                     }
                 } else {
@@ -2602,6 +2667,18 @@ impl SelectionTool {
             }
             None => {
                 self.press_nothing(cx, p, grab, by_anchor, m);
+                // An unselected object's center point (Show Center) where no art is painted (an
+                // unfilled shape): the press selects that object and holds it by the point. A
+                // press elsewhere in its interior keeps the marquee.
+                if matches!(self.state, State::Marquee { .. })
+                    && !m.shift
+                    && !m.cmd
+                    && let Some((id, center)) = unselected_center_at(cx, p, cx.point_tol(), false)
+                {
+                    self.state =
+                        State::Moving { start: p, press: p, hold: center, grip: Grip::Point, began: false, deselect: None, key: None, exclude: None };
+                    return vec![Action::Exec("select.set".into(), json!({ "ids": [id.0] }))];
+                }
                 vec![]
             }
         }

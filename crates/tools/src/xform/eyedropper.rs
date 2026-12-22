@@ -90,8 +90,9 @@ fn live_points<'a>(cx: &'a ToolContext, points: &'a MeshPointSelection) -> impl 
 /// The selected, editable gradient meshes in `cx` with one of `points` picked, in range, each once.
 fn picked_meshes(cx: &ToolContext, points: &MeshPointSelection) -> Vec<NodeId> {
     let mut ids: Vec<NodeId> = vec![];
+    // The point set is ordered by mesh ID, so its live points form contiguous runs.
     for (id, _) in live_points(cx, points) {
-        if !ids.contains(&id) {
+        if ids.last() != Some(&id) {
             ids.push(id);
         }
     }
@@ -1436,6 +1437,22 @@ mod tests {
         assert_eq!(click(&mut t, &s, Mods::default()), copy);
         t.keep_mesh_points(Arc::new([(mesh, 1), (mesh, 3)].into()));
         assert_eq!(t.options()["meshPoints"], json!([{"id": mesh.0, "index": 1}, {"id": mesh.0, "index": 3}]));
+    }
+
+    #[test]
+    fn picked_meshes_follow_point_set_order_with_one_id_per_mesh() {
+        use vectorcraft_doc::{Document, GradientMesh};
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let [a, b, c] = std::array::from_fn(|_| d.alloc_id());
+        for id in [a, b, c] {
+            let grid = GradientMesh::from_surface(1, 1, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| Color::WHITE);
+            d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Mesh(grid))).unwrap();
+        }
+        let mut s = Selection::default();
+        s.set([c, b, a]);
+        let points = Arc::new([(c, 0), (a, 1), (a, 3), (b, 4), (c, 2)].into());
+        assert_eq!(picked_meshes(&cx(&d, &s, &paint()), &points), [a, c]);
     }
 
     /// On a clip group's mask edge, where the art it clips lies over it, the eyedropper copies the

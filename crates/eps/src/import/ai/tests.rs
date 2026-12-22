@@ -3897,6 +3897,28 @@ fn images_and_their_masks_are_stored_with_fast_compression() {
 }
 
 #[test]
+fn small_grayscale_bitmaps_keep_their_channel_and_optional_alpha() {
+    use craft_image_codecs::ChannelLayout;
+    for alpha in [false, true] {
+        let mut samples = vec![31, 192];
+        if alpha {
+            samples.extend([73, 211]);
+        }
+        let bytes = image("[ 1 0 0 1 0 100 ]", (2, 1), ("DeviceGray", 1, u32::from(alpha)), &samples, 6);
+        let doc = read(&bytes).unwrap().doc;
+        let a = art(&doc);
+        let NodeKind::Image(im) = &a[0].kind else { panic!("expected an image") };
+        let decoded = craft_image_codecs::decode(&doc.images[&im.key].bytes).unwrap();
+        assert_eq!(decoded.layout(), if alpha { ChannelLayout::GrayA } else { ChannelLayout::Gray });
+        let actual = pixels(&doc).0;
+        for x in 0..2 {
+            let gray = samples[x];
+            assert_eq!(actual.get_pixel(x as u32, 0).0, [gray, gray, gray, if alpha { samples[2 + x] } else { 255 }]);
+        }
+    }
+}
+
+#[test]
 fn images_with_alpha_channels() {
     // RGB samples, then the alpha channel (not counted in the data's size).
     let data = [255, 0, 0, 0, 255, 0, 255, 128];
@@ -7116,9 +7138,15 @@ fn versioned_content_that_does_not_end_is_read_with_a_note() {
 #[test]
 fn non_native_art_that_is_not_a_pdf_is_left_out_with_a_note() {
     let foreign = "/ForeignObject :\n1 /Version ,\n2 0 0 2 10 20  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n%,u@!!/MSk8%41#ocdN=10d&\n%_O%*mGn(RduU.]4`[u[.f\n%_;(]<[%\n%1H@<P2`V<S,pbuU7L]\\~>\n;\n0 0 Xd\n6 () XW\n0 Ae\n";
-    let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
-    assert_eq!(art(&s.doc).len(), 1);
-    assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "{:?}", s.warnings);
+    // GUARDS: the data's end split across two lines (`~` ending one, `%>` starting the next) wasn't
+    // found, so the rest of the layer was skipped as data.
+    for split in [false, true] {
+        let foreign = if split { foreign.replace("\\~>\n", "\\~\n%>\n") } else { foreign.to_string() };
+        assert_eq!(foreign.contains("~\n%>"), split);
+        let s = read_ok(&layer(&format!("{foreign}{}", rect_path(0.0, 0.0, 1.0, 1.0) + "f\n")));
+        assert_eq!(art(&s.doc).len(), 1, "split {split}");
+        assert!(s.warnings.iter().any(|w| w.starts_with(read::NON_NATIVE_ART_UNREAD)), "split {split}: {:?}", s.warnings);
+    }
 }
 
 /// The same data in a symbol's definition: its `%_` line with a `(` opens no string, so the
@@ -9066,29 +9094,36 @@ fn an_object_with_bas_relief_comes_in_with_its_settings() {
     ]
     .concat();
     let lines: String = crate::ps::ascii85(&settings).lines().map(|l| format!("%{l}\n")).collect();
-    let style = format!(
-        "%AI9_BeginArtStyles\n\
-        /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
-        /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
-        /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
-        /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
-        {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
-        %AI9_EndArtStyles\n",
-        settings.len()
-    );
-    let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
-    let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
-    let r = read_ok(&format!("{style}{}", layer(&art_)));
-    let a = art(&r.doc);
-    assert_eq!(a.len(), 1);
-    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "the object, not its look");
-    let [relief] = a[0].appearance.effects.as_slice() else { panic!("{:#?}", a[0].appearance) };
-    assert_eq!(
-        (relief.id.as_str(), &relief.params),
-        ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"}))
-    );
-    assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    // GUARDS: a block whose end was split across two lines (`~` ending one, `%>` starting the next)
+    // wasn't read.
+    let split = lines.replace("~>\n", "~\n%>\n");
+    assert!(split.contains("~\n%>\n"));
+    for (lines, split) in [(lines, false), (split, true)] {
+        let style = format!(
+            "%AI9_BeginArtStyles\n\
+            /KnownStyle :\n(Carved) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+            /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 0 0 1 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n\
+            /BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n;\n /Part ,\n\
+            /BasicFilter :\n(PSAdapter_plugin_BsRl) 1 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/Binary : /ASCII85Decode ,\n{lines}; (data) ,\n\
+            {} /Int (dataSize) ,\n; /Dict ;\n /Part ,\n;\n\
+            %AI9_EndArtStyles\n",
+            settings.len()
+        );
+        let hidden_rect = rect_path(0.0, 0.0, 10.0, 10.0).replace('\n', "\n%_");
+        let art_ = format!("0 Ae\nu\n{RED}{}f\nU\n%_0 0 0 1 k\n%_{hidden_rect}f\n1 (Carved) XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
+        let r = read_ok(&format!("{style}{}", layer(&art_)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "split {split}");
+        assert!(matches!(a[0].kind, NodeKind::Path { .. }), "split {split}: the object, not its look");
+        let [relief] = a[0].appearance.effects.as_slice() else { panic!("split {split}: {:#?}", a[0].appearance) };
+        assert_eq!(
+            (relief.id.as_str(), &relief.params),
+            ("sketch.basRelief", &serde_json::json!({"detail": 5.0, "smoothness": 9.0, "lightDirection": "topRight"})),
+            "split {split}"
+        );
+        assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "split {split}: {:?}", r.warnings);
+    }
 }
 
 #[test]
