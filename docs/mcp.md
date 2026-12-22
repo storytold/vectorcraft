@@ -1187,10 +1187,10 @@ the suite) keep the agent to the folders you give it:
   outside the read roots, also those the person or an earlier request put there. In `plugin.list`, the plug-in
   folder last loaded is `null` in `folder.folder`, and a failed file in `folder.failed` and in `failed` and a plug-in's
   `source` (also in `plugin.info`) are named by their file name, in the errors too. `plugin.retry {file}` takes that
-  name when no other failed file has it, and names the file and its folder by their names in its errors. On
-  Linux, Android, Apple platforms and Windows it also checks a file by its real path once open: the reply says why a
-  file was refused, and `plugin.list` lists a refused file of the plug-in store with a reason that names no path. On
-  other systems, such as FreeBSD, it checks only the file's path, before opening it. A plug-in
+  name when no other failed file has it, and names the file and its folder by their names in its errors. It
+  also checks a file by its real path once open: the reply says why a file was refused, and `plugin.list` lists a
+  refused file of the plug-in store with a reason that names no path. On FreeBSD the path is looked up again once the
+  file is open and must lead to the open file, or the file is refused. A plug-in
   turned off for the next launch (`disabled`, and `pendingItem` and `pendingItems` in `plugin.safeMode`) has a file
   outside the read roots named by its file name. `plugin.setEnabled {file}` takes that name, a plug-in's `source` name
   and a `failed` file's name, when no other listed file has it. In `file.recovery.list` and `file.recovery.restore`, a
@@ -1252,7 +1252,7 @@ The checks hold for every thread of the server process. A path is checked, then 
 that swaps a link in between can still win that race, so the roots keep an agent to the files it was
 given rather than guarding against other software on the computer. `text.findFontFiles` and
 `text.addFontFiles` open each font file once, refuse a link or named pipe put at its path, and read the
-open file. On Linux, macOS and Windows they first check that file's real path against the read roots.
+open file. They first check that file's real path against the read roots.
 
 ## Protocol
 
@@ -2629,7 +2629,7 @@ styles and brushes.
 `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
-simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
+simulate (a profile that is not loaded, or that only an open document carries, is an error), `preserveNumbers` sends the colors' numbers in the document's
 space to the device unchanged instead of converting them with `intent` (each color as it is painted, and a placed
 CMYK image's own inks; an RGB image's pixels go through their numbers in the document's space, and transparency mixes
 the proofed colors on the device's paper), and
@@ -2649,7 +2649,7 @@ there, at most 100, which View › Proof Setup shows below Customize…. The lis
 `<name>.vcproof` whose name `name` accepts, the first 100 by name; `truncated` is true when more are there or an entry
 could not be read or has a file name that is not valid Unicode, and a folder that cannot be read is an error. A name is
 at most 100 characters without path characters. These are VectorCraft's own choices: the file is VectorCraft's own JSON format (extension `.vcproof`) of
-at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded is refused
+at most 64 KiB, checked by size before it is read; a file whose device is a profile that is not loaded, or that only an open document carries, is refused
 with an error naming the profile, and nothing changes.
 Clear **Show Single Plates in Black** in the Separations Preview panel to see a solo plate in its ink color.
 `view.separationsPreview {colorSinglePlate: true}` sets the same canvas view option. Ordinary image export and PDF output keep their usual colors.
@@ -3074,7 +3074,9 @@ spot ink to another keeps both inks: each stop links to its own ink. A fill or a
 inks, including at a gradient endpoint, comes in as RGB with a warning. If the blended inks create a visible color change
 between stops that have the same color, the importer keeps that change with RGB stops and reports the mixed inks.
 If the importer cannot represent the ink changes with stops, it keeps the inks of the retained stops and reports a
-warning. CMYK images
+warning. A `.ai` file that opens from its layers has the warnings on mixed inks only when art or type of its page comes in
+with the layers, when a placed PDF or a gradient mesh in the layers loses the inks it mixes, or when a placed file
+shows only its preview, which may lack mixed inks. CMYK images
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
 (masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). An Indexed image of 1, 2, 4 or 8 bits per sample whose
 palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one
@@ -3232,8 +3234,18 @@ of `range` (default all; `{name}-{artboard}.ai` when several, listed in the resu
 or a colorize color (except a colorized image of black and white pixels, which is written as a 1-bit image mask in
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
-`outlineText: true` to write type as outlines instead of text objects. Type with rotated characters (Character
-Rotation) is always written as outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
+`outlineText: true` to write type as outlines instead of text objects. Horizontal Japanese type stays text: it is
+written in the `83pv-RKSJ-H` encoding, under the font's PostScript name with `-83pv-RKSJ-H` after it, and a character
+that only Windows-1252 has (é, €) is set in the font's plain name inside it. An installed font must have kana and the
+type's Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
+or full-width characters in that family (Greek or Cyrillic alone becomes outlines). A missing font has the PostScript
+name of the file its type was opened from when its family and style don't give that name back, else a name made of its
+family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
+encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
+path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
+names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+rotated characters (Character Rotation) is always written as
+outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
 characters)". An image that can't be decoded is left out of
 the file and does not show in art that is flattened or whose raster effects are expanded; `warnings` carries "an image
@@ -3389,7 +3401,14 @@ fills (`stroke: true` is refused):
 {"name":"run_command","arguments":{"command":"paint.editGradient","params":{"dither":true}}}
 ```
 
-Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB,
+Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB, except that
+neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
+freeform one. Vector art that SVG, CSS and metafile exports, Expand and transparency flattening write mixes the display
+colors evenly there. So does an image that SVG, PDF, EPS and metafile exports write for the gradient itself, such as an
+SVG export's image of a dithered fill. Raster exports in color show the overprint, and so does a color image a raster
+effect makes, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
+`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch library's spot color of such a name shows the overprint when it takes a numbered name in the
+document, such as `Black 2`, because another swatch or a color group has its name.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
@@ -3626,8 +3645,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. Objects
   that another Craft app copied can name a profile for each color. Paste converts such colors to the document's RGB and
   CMYK profiles (the working spaces with no document open), reads RGB without a profile as sRGB, and asks no profile
-  question. Colors that can't convert (a profile that can't be read or has no transform for the rendering intent) keep
-  their numbers, and the paste lists color profiles among what it left out. New from
+  question. A color whose profile is the one the document has keeps its numbers. When the desktop app reads the clipboard in the background, the profiles are the ones the document has when
+  the objects are inserted. Colors that can't convert (a profile that can't be read or has no transform for the
+  rendering intent) keep their numbers, and the paste lists color profiles among what it left out. New from
   Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK
   mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file embedded
   through `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode
@@ -6085,7 +6105,8 @@ While a script runs, every other command that changes anything ends with the err
 wait for it to finish`. MCP reports that error as JSON-RPC error `-32003`. `script.stop {}` stops the run and
 returns `{stopped}`. `notifications/cancelled` stops a run only while the `tools/call` that started it is waiting
 for it, as in a headless server; use `script.stop` for a run the app started. A script cannot run commands that
-change anything outside the documents: `script.*` except `script.check`, `plugin.*`, `prefs.*`, `actionSet.*`,
+change anything outside the documents: `script.*` except `script.check`, `plugin.*` except `plugin.run`
+([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
 `text.rescanFonts`, `links.findFiles`, `file.place.queue`, `color.loadProfile`, `color.removeProfile`, `file.print`,
@@ -6724,7 +6745,8 @@ VectorCraft writes files by these rules of its own:
   may, and in the files the open documents were opened from or saved to. Anything else fails with
   `Script file access denied` and the path, saving into a user library (swatches, brushes, symbols or graphic
   styles) included; reading the app's own libraries is allowed. A script given as `source` that a person allowed nothing writes only in
-  its `Folder.temp` and `Folder.userData` and to the open documents' own files.
+  its `Folder.temp` and `Folder.userData` and to the open documents' own files. A filter that `plugin.run` runs also
+  keeps the [settings and cache](plugins.md#settings-and-cache) it was granted, in the plug-in store.
   Such a command also reads the files that the documents open when the run began link to (linked images, placed
   files, the plate files of a DCS image and the images their data sets name), so an export, save, print or package
   of them includes the linked art. A link does not let the command write the file it names: it writes a linked file
@@ -11228,8 +11250,11 @@ the status bar.
 Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
 During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
 or is dimmed with "Finish the active edit first." if there is no result.
+The panel lists the same options for every setting of the chosen geometry. A dimmed option's tooltip says what turns it
+on.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
-Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
+Its Replace, Remove, Move Earlier, Move Later, Randomize Sources and Minimum Separation controls are always shown and are
+dimmed while they cannot act. Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
 Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
 a source with the symbol it already shows, or moving it to the position it already has, records none.
@@ -11687,7 +11712,8 @@ becomes art beside it, with its raster effects, the fill under the clipped art a
 that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
 that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
 effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
-shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+shape the region. A Pathfinder effect on the group or layer that is the clipping path, or on a group inside it, is baked into the region too, as the shapes the operation leaves (images, symbol instances and the painted frames of area type and type on a path take no part in it, and type takes part by its glyphs alone unless a geometry effect is on the type, on a group that holds it inside the one with the Pathfinder effect, on the clip group, or on a group around the clip group);
+Crop Marks, Vector Halftone, 3D effects and Trap leave the region as it is (VectorCraft's own rule). Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
 fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
@@ -14935,7 +14961,10 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `swatchGroupFolders` (off by
+default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
+default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu),
+`hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
+nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Snapping menu), `swatchGroupFolders` (off by
 default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
@@ -15117,6 +15146,12 @@ the dialog or after it closes.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
+**Snap Keyboard Nudges to Grid** (`snapKeyboardNudgesToGrid`, off by default) makes plain arrow keys step to
+the next gridline when Snap to Grid is on. Whole artwork uses the Transform panel's reference point,
+and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.
+When Align to Pixel Grid would put the artwork back where it was, the arrow passes that gridline and moves toward the
+first one that lets it leave, usually half a point or more away. The artwork then stops on the pixel nearest its new place, which can be off the gridline.
+Modified arrows, ruler guides, selected segments and a nonzero Constrain Angle keep their usual increment.
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 Prioritize Snap Targets Over Grid (`preferSnapTargetsOverGrid`, off by default; its category is Smart Guides) lets nearby Snap to Point and Smart Guide targets take priority.
@@ -15588,7 +15623,8 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 
 ## New art
 
-Initially (and after `paint.default`) new art has a white fill and a 1 pt black stroke.
+Initially (and after `paint.default`, `file.new` and `file.newFromTemplate`) new art has a white fill and a 1 pt black
+stroke, or the look of the document's Default Graphic Style when that style was redefined.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
 arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
@@ -15802,8 +15838,13 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
-Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
-choices carry forward unless the new document starts with a customized Default Graphic Style.
+Default Graphic Style.
+`file.new` (the New Document dialog, Home, scripts and MCP) and `file.newFromTemplate` reset [new art](#new-art) to
+the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
+options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
+The look belongs to the app, so going back to a document that was already open keeps the current look.
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. The exception is a fill or stroke
+whose pattern the document in front lacks: an earlier paint stands in for it ([Swatch libraries](#swatch-libraries)).
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -15981,8 +16022,8 @@ strokes, and effects at full opacity. The new art has no link to the style. `pai
 sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
 every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
 for new type.
-With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
-color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+With the shipped style, `file.new` starts new art with a white fill and a 1 pt black stroke in the document's
+color mode, whatever was chosen before. It also updates the older shipped style stored in a profile.
 To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
 with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 
@@ -16064,12 +16105,21 @@ too, showing the art `link: false` places (clipped to its bounding box, or its a
 with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
-composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.
+composite font of that name, the placed type names its font another way so it does not take that composite font's look.
+When an installed font has the name, the type takes another spelling of it that still names the installed font, without its
+spaces ("SampleSerif" for Sample Serif) or with a mark after it ("Sample-"), and keeps that font. SVG export lists the
+font's own name after such a spelling. With no such font or spelling, the type takes a free name such as "Name 2", which is
+listed as a missing font.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
-A composite font of the placed file that is named like an installed font, or whose own name or part values are out of
-range, does not come in: the file's type was laid out without it, and keeps that font. Two definitions of one name
-that both come in still refuse the placement.
+A composite font of the placed file that is named like an installed font comes in under a free name, and the placed type
+follows it, unless the document already has the same definition. Under that name, it is reused without a rename. Under
+another name, the placed type is renamed to it and no composite font is added, so a later edit of that composite font
+also changes the placed type. For a composite font that a live dimension's label uses, only another name of at most 256
+bytes counts, the most a dimension's options keep. One
+whose own name or part values are out of range does not come in: the file's type was laid out without it, and keeps that
+font. A part set in a font that is a composite font of the document takes another name the same way type does. Two
+definitions of one name that both come in still refuse the placement.
 A DCS file (Desktop Color Separation, version 1.0 or 2.0: an EPS file whose header names one EPS program per printing
 plate, <http://www.telegraphics.net/doc/DCS.txt>) is placed only from its `path` with link, as one linked image
 ([Import DCS files](https://helpx.adobe.com/illustrator/desktop/add-and-import-files/import-other-file-types/import-dcs-files.html)).
@@ -16205,8 +16255,20 @@ brushes, with the swatches, patterns and text styles a graph keeps for its serie
 text styles behind, those of graph labels included) brings them into the active document in the same undo step: an identical resource is reused,
 a missing one added, and one of the same name that differs is added renamed ("Mark 2"; a copy an earlier paste
 added is reused), which the pasted objects follow. Linked colours show the document's swatch at their tint (a Lab
-spot colour as its Spot Colors option says). The result reports `{ids, added, merged, renamed: [{kind, from,
-to}]}`.
+spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
+and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
+the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is
+reused, and no rename is reported. When its name is taken and the document has the same definition under another name,
+the objects use that one, `renamed` reports it, and a later edit of it also changes the pasted type (with the
+limit for dimension labels that `file.place` gives). A family that is no composite font where it was copied and is one in the document takes
+another spelling that still names the installed font, or a free name when there is no such font or spelling.
+Objects pasted back into the document they were copied from use its composite fonts as they are now. One removed since
+the copy comes back by the same rules: under its own name, or a free name while other type in the document still names
+it. A symbol, pattern, brush or text style the document still has is used as it is, so a removed composite font that
+only its type names does not come back.
+`edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
+composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,
+to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.
 
 `edit.pasteWithoutFormatting` sets the labels of a pasted graph in a new graph's label character style and
 paragraph attributes, keeping each label's alignment and where it starts. The pasted graph no longer keeps its labels' character and
@@ -16919,7 +16981,16 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`.
+the document; so does `object.expand`. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
+widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
+that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
+for that joins as a definition of its own: the file placed at two sizes can bring `Star` and `Star 2`. Art scaled by
+different amounts in width and height can bring several definitions of a symbol with 9-slice guides, and of the
+symbols that show it, for instances turned or sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
+file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
+and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
+turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
@@ -18487,10 +18558,11 @@ Without `path` the files come back as `{name, dataBase64}`. As in the raster exp
 couldn't be decoded and is missing from the image; the files are written all the same.
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
-`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no checkbox for
-the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
-the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
-`webExport.settings` and open the dialog again.
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog's
+Include Artboard Fill checkbox, under Clip to Artboard, is the same setting: it opens on the remembered value
+(`webExport.settings`), `ui.dialog.set` changes it as `includeArtboardFill`, and it is disabled while Clip to Artboard
+is off. Picking a preset sets the preset's own value, as it sets the preset's transparency dither; a preset saved
+without the key includes the fill.
 
 Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
 dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
@@ -20613,7 +20685,8 @@ type's size, VectorCraft's own ranges. `hScale` and `vScale` (10 to 400, 100 by 
 Numerals only, and `scaleAtCenter` (Kana only) scales kana from the center of the em box instead of the baseline. A
 value out of range, a scale on another class, an unknown class or key, a name that is empty, longer than 255
 characters, shared by two fonts (in any case) or the name of an installed font, and a part set in a composite font are
-each refused with an error, and nothing changes. A document keeps at most 256.
+each refused with an error, and nothing changes. A name that one of the document's composite fonts already has stays
+allowed when an installed font has it. A document keeps at most 256.
 
 `custom` lists a font's custom character sets
 ([Customize characters in a composite font](https://web.archive.org/web/20220911143322/https://helpx.adobe.com/pdf/cs6/illustrator_reference.pdf#page=348)),
@@ -20628,8 +20701,11 @@ an error, and nothing changes.
 Type set in a composite font names it as its family (`text.setStyle {font: "My Composite"}`), and the font menus list
 composite fonts first. The layout sets each character in its custom set's or its class's font, a letter and its
 combining marks together.
-A composite font taken out of the document leaves its type naming it, and the type shows as missing. Composite fonts
-are saved with the document. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
+A composite font taken out of the document leaves its type naming it, and the type shows as missing, or is set in the
+installed font of that name. Composite fonts are saved with the document. When a document opens with a composite font
+that has the name of an installed font, it keeps the composite font and its name: type naming it is set in the composite
+font in that document, the font menus list the name once, and `warnings` of `document.open` names the font. Type in the
+installed font of that name is available again once the document's composite font is taken out. SVG and legacy `.ai` write type in one of the document's composite fonts as outlines, and
 SVG, PDF, EPS and legacy `.ai` export draw it in the font's parts also when the document was read without an open app.
 `type.compositeFonts.list` returns the document's composite fonts.
 
@@ -20923,6 +20999,18 @@ metrics in either mode. A number sets a manual pair value,
 replacing that pair's automatic correction while tracking remains additive. Choosing `"optical"` or
 `"auto"` clears existing manual pair values in the text it applies to. New text and files without an Optical setting use Auto. The Character
 panel offers both automatic modes.
+
+A `tracking` below -20 or above 55 on a range drops standard ligatures from that range only, except on characters
+with an explicit `liga` or `clig` tag, and Auto kerning still applies between the range and the characters beside it,
+except where the font would form a ligature across the edge of the range (below).
+Text from an opened PDF that keeps the file's embedded font also keeps the ligatures the file drew, without such a tag,
+until an edit of its OpenType features replaces those settings.
+`featureChanges: ["liga"]` in `text.setRangeStyle` or `text.setStyle` sets that `liga` tag, and later tracking changes
+keep it. `features: ["liga"]` does not set it: that list stores only differences from the defaults, and `liga` is on
+by default. Neither parameter accepts `clig`, which an opened file can hold. No ligature forms across a change of
+tracking, whatever the values and the features. Where the font would still form one there, for example after an `f`
+with an explicit `liga` tag, the characters on the two sides of the change are set apart, without the font's kerning
+between them. The two limits are VectorCraft's own values.
 
 ## Small Caps, Superscript and Subscript
 `text.setFormat {smallCaps, position}` (the selected type, or `ids`) and `text.setRangeStyle {id, start, end, smallCaps,
@@ -21765,7 +21853,10 @@ neither, so pattern tiles follow `transformPatternTiles`, and the menu checks Tr
 Transform Object Only while it is off. With `objects` false and `patterns` true, a transform command moves the tiles
 of the pattern fills and strokes of type's characters too, and so does `pattern.transform`. Both also move the tiles
 in the art of the opacity masks that move with an object, and generated art keeps the move when
-`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects in that mask art. With
+`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects with a pattern in that
+mask art. When neither the objects, the objects inside them nor that mask art has a pattern, or with the identity
+matrix, `pattern.transform` changes nothing and records no undo step; generated art without a pattern still keeps the
+move for the art it draws next, as one undo step when that changes the transform it keeps. With
 `objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
 Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
@@ -22026,7 +22117,7 @@ the same parameters and without a dialog, and returns `plugin.run`'s result, or 
 filter that runs in the background. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A plug-in's own commands and live effects don't change what they run. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns
@@ -22233,7 +22324,8 @@ in `text.fonts`. CSS generic families such as `sans-serif`, which no font file p
 longer than 256 bytes are left out. `fontsNextToDocument` is the `Fonts` folder next to the saved document
 (File › Package writes it), when there is one and a search may start there. `text.findFontFiles {folder}` looks for
 the fonts' files in an absolute folder and its subfolders on separate threads and returns at once with
-`state: "searching"` and an `id`; `fonts: [{family, style?}]` names other fonts to look for. `text.findFontFiles {}`
+`state: "searching"` and an `id`; `fonts: [{family, style?}]` names other fonts to look for. Fonts that are available
+already are left out; a document's composite font does not count as the font of its name. `text.findFontFiles {}`
 returns the last search's state with the files found so far for each font: `searching`, `done`, `stopped` (with
 `stopped`: `stop`, `time` or `limit`) or `failed` (with `error`); before the first search it returns
 `{state: "idle", fonts: []}`, without an `id`. `{stop: true}` stops the search. A search reads the table directories
@@ -24608,7 +24700,11 @@ Swatch choice lists the document's global and spot swatches.
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
 an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
 of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
-attribute to restore full opacity. The marked element must show the object's native opacity. Restoring the draft to
+attribute to restore full opacity. The element that holds it must show the object's native opacity. By default it is the
+object's own element, marked `data-vc-source-node` with the object's node ID. When shadows, glows, blurs, feathers or an
+SVG filter applied to the object itself are written as filters, it is the outermost of those filters' groups, marked
+`data-vc-source-opacity` with the object's node ID. Effects applied to a single fill or stroke do not move the opacity.
+Restoring the draft to
 the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
 If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns

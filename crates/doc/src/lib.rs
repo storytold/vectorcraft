@@ -50,8 +50,8 @@ pub use inline::{InlineBounds, InlineMeasured, InlinePass, MAX_INLINE_DEPTH, SYM
 pub use shared::Shared;
 pub use symbol_export_type::{SYMBOL_EXPORT_TYPE, SymbolExportType};
 pub use symbol_nine_slice::{
-    EditedNineSlice, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS, SYMBOL_NINE_SLICE,
-    SymbolNineSlice, charge_symbol_art,
+    EditedNineSlice, InstancePieces, MAX_GUIDE_FRACTION, MAX_SLICE_GROWTH, MIN_CENTER_BAND, NineSliceGuide, NineSliceMap, PAINTED_EFFECTS,
+    SYMBOL_NINE_SLICE, SymbolNineSlice, charge_symbol_art,
 };
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
@@ -145,7 +145,7 @@ pub use node::Scaling;
 pub use node::changed_nodes;
 pub use node::ellipse_arc_with_anchors;
 pub use node::{
-    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, MaskId, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
 };
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -451,6 +451,12 @@ pub struct Document {
     /// kept them in `unknown`, see [`Document::migrate_color_profiles`]).
     #[serde(default, skip_serializing_if = "ColorProfiles::is_empty")]
     pub color_profiles: ColorProfiles,
+    /// The profiles in [`Document::color_profiles`] that the file the document was read from
+    /// carried ([`vectorcraft_color::cms::register_document_icc`]): their bytes stay available
+    /// while the document or a copy of it lives. Runtime state, never saved as such (a native save
+    /// embeds the bytes of the profiles the document is tagged with).
+    #[serde(skip)]
+    pub profile_owners: vectorcraft_color::cms::ProfileOwners,
     /// File → Export for Screens: the settings it last exported with (`document.exportForScreens`
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
