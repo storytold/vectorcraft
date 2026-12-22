@@ -304,11 +304,10 @@ impl InkImages<'_> {
         let stays = match &new {
             // Transparent pixels made it an RGB copy.
             Some(new) => !new.is_cmyk(),
-            // Nothing changed: a CMYK image, with or without alpha, whose inks can be read has none to
-            // change.
+            // No copy: the image prints no black already, or it can't be read or written.
             None => match extra_samples_tiff_inks(&blob.bytes) {
-                Ok(Some(_)) => false,
-                Ok(None) => blob.cmyk().is_none(),
+                Ok(Some((inks, alpha))) => inks.data.chunks_exact(4).zip(alpha).any(|(px, a)| px[3] > 0 && a > 0),
+                Ok(None) => blob.cmyk().is_none_or(|inks| inks.data.chunks_exact(4).any(|px| px[3] > 0)),
                 Err(_) => true,
             },
         };
