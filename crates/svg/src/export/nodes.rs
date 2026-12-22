@@ -946,13 +946,17 @@ impl Writer<'_> {
         }
         let mut bare = n.clone();
         bare.extras_mut().mask = None;
+        // A `<g mask>` isolates what is in it from the art below: the object's blend mode goes on it.
+        bare.blend = BlendMode::Normal;
+        let blend: Props = css::transparency(n).into_iter().filter(|(k, _)| *k == "mix-blend-mode").collect();
         // The region covers what the object and the mask art paint: readers draw the mask into an
         // image of the region's size.
         let region = self.region_attrs(&[&bare, &m.art]);
         let of = Masked::Opacity { art: m.art.id, clip: m.clip, invert: m.invert, region: region.clone() };
         let masks = MaskLog::masks(self, of, |w| vec![Some(w.mask_def(m, &region))]);
         let mid = masks.ids.first().and_then(Option::as_deref).unwrap_or_default();
-        self.line(&format!("<g mask=\"url(#{mid})\">"));
+        let blend = self.attrs(&blend);
+        self.line(&format!("<g mask=\"url(#{mid})\"{blend}>"));
         self.depth += 1;
         self.spanning_rect(&bare, &region);
         self.node_body(&bare);
@@ -1506,13 +1510,14 @@ impl Writer<'_> {
             return;
         }
         stroke::note_baked_lobe_fallback(n);
-        if has_raster(&n.appearance.effects) {
-            return self.filtered(n);
-        }
+        // As on the canvas, the mask applies to the object with its effects.
         if let Some(m) = n.extras().mask.as_deref()
             && !m.disabled
         {
             return self.masked(n, m);
+        }
+        if has_raster(&n.appearance.effects) {
+            return self.filtered(n);
         }
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
