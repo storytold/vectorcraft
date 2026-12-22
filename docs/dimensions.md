@@ -166,9 +166,9 @@ dimension in the document its style; **Set as Default** makes it the style of ne
 
 In a CMYK document, a dimension's line, extension-line and label colors retain their stored ink
 values when the option colors stay the same, even if the document's color settings change. Changing
-an option color converts it through the active settings. Explicit profile conversions convert the
-saved inks along with the art. Existing dimensions saved without ink values acquire them when
-redrawn (#13204).
+an option color converts it through the active settings, except that a new exact black uses 100% K
+only. Explicit profile conversions convert the saved inks along with the art. Existing dimensions
+saved without ink values acquire them when redrawn (#13204).
 
 Measurements follow the art they measure through moves, scaling and anchor and handle edits,
 undo and redo included. When the art is reflected, the line of a linked linear dimension goes to

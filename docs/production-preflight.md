@@ -33,9 +33,10 @@ its cached report changes (#13332).
 PDF and Screen inspect visible artwork intersecting the chosen artboards. Print reuses the saved
 Print settings with the chosen artboards, including which layers print and what fits on the
 sheet; it also shows the existing print-preview geometry/settings warnings. Visible repeated copies are included even when the first copy falls outside the printable sheet
-(#12146). Artboard background fills count as artwork for Skip Blank and Ignore Artboards (#12130).
-Locked artwork is
-still checked because locking it does not prevent output. Hidden artwork is checked only if the
+(#12146). Artboard background fills count as artwork for Skip Blank (#12130). Preflight uses its
+selected artboards in place of the saved Print artboard mode. An Ignore Artboards print job can
+therefore print artwork outside the selected artboards that Preflight has not checked. Locked
+artwork is still checked because locking it does not prevent output. Hidden artwork is checked only if the
 Print settings include hidden layers.
 
 For PDF, a CMYK document that holds RGB images or RGB colors gets the warning that Save PDF shows
