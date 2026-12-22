@@ -1595,6 +1595,8 @@ the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
+In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
+Selecting a tile uses the swatch's display RGB value.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
@@ -11696,8 +11698,9 @@ saves those CMYK values as `inks` (`line`, `extension` and `text`, each `{option
 or `edit.assignProfile`, a dimension keeps the CMYK values of colors that stay the same when you move the dimension,
 edit the art it measures, or apply a style with those same colors. If you supply `options` to `dimension.update`,
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
-CMYK values. The Properties panel draws the selected dimension's swatches from these saved inks. A changed color is
-converted through the active color settings, including an extension color changed
+CMYK values. The Properties panel draws the selected dimension's swatches from these saved inks. The Dimension
+picker's swatches preview the ink the chosen RGB values apply. A changed color is converted through the active
+color settings, including an extension color changed
 while its lines are hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
 the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
 from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.

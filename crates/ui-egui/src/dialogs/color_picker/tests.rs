@@ -2,6 +2,7 @@ use craft::color_ui::ui::{ScreenPickGesture, StillCapture};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::panels::color::printable_display;
 
 fn app() -> (VectorcraftApp, egui::Context) {
     let ctx = crate::testing::ui_context();
