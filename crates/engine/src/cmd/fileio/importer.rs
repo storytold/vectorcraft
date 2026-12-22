@@ -486,6 +486,29 @@ fn image_node(doc: &mut Document, im: import::OutImage, source: Option<&str>) ->
     Ok(n)
 }
 
+/// Gives `doc` the artboards `boards` an importer returned, in order, in place of its one.
+fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
+    let Some(template) = doc.artboards.first().cloned() else { return };
+    doc.artboards =
+        boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
+}
+
+/// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high
+/// about its center (the artboard of a single line or point). A side that would pass the edge
+/// moves inward, so art at the edge keeps an artboard the document's edits accept.
+fn artboard_rect(r: Rect) -> Rect {
+    let side = |lo: f64, hi: f64| {
+        let (lo, hi) = (lo.max(-MAX_COORD), hi.min(MAX_COORD));
+        if hi - lo >= 1.0 {
+            return (lo, hi);
+        }
+        let mid = ((lo + hi) / 2.0).clamp(-MAX_COORD + 0.5, MAX_COORD - 0.5);
+        (mid - 0.5, mid + 0.5)
+    };
+    let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1), side(r.y0, r.y1));
+    Rect::new(x0, y0, x1, y1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -520,27 +543,4 @@ mod tests {
         assert!(!doc.images[&image.key].is_proxy());
         assert_eq!(doc.node(id).unwrap().geometric_bounds(), Some(Rect::new(0.0, 0.0, 2.0, 1.0)));
     }
-}
-
-/// Gives `doc` the artboards `boards` an importer returned, in order, in place of its one.
-fn set_artboards(doc: &mut Document, boards: Vec<import::OutArtboard>) {
-    let Some(template) = doc.artboards.first().cloned() else { return };
-    doc.artboards =
-        boards.into_iter().zip(1u32..).map(|(b, id)| vectorcraft_doc::Artboard { id, name: b.name, rect: b.rect, ..template.clone() }).collect();
-}
-
-/// The artboard of art with bounds `r`: `r` within ±[`MAX_COORD`], at least 1 pt wide and high
-/// about its center (the artboard of a single line or point). A side that would pass the edge
-/// moves inward, so art at the edge keeps an artboard the document's edits accept.
-fn artboard_rect(r: Rect) -> Rect {
-    let side = |lo: f64, hi: f64| {
-        let (lo, hi) = (lo.max(-MAX_COORD), hi.min(MAX_COORD));
-        if hi - lo >= 1.0 {
-            return (lo, hi);
-        }
-        let mid = ((lo + hi) / 2.0).clamp(-MAX_COORD + 0.5, MAX_COORD - 0.5);
-        (mid - 0.5, mid + 0.5)
-    };
-    let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1), side(r.y0, r.y1));
-    Rect::new(x0, y0, x1, y1)
 }
