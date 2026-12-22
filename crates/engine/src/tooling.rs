@@ -2569,38 +2569,7 @@ impl Session {
                         && !matches!(cmd.as_str(), "guide.add" | "guide.move" | "text.editRange")
                         && !nine_slice_guide_preview(&cmd, &p)
                     {
-                        self.clear_deferred_overlay_cache();
-                        self.journal_dropped_preview_commands();
-                        let menu = self.menu.clone();
-                        let st = self.doc_mut()?;
-                        if let Some(it) = &mut st.interaction {
-                            // A deferred preview replaces the shown preview and its direct edits,
-                            // just as an eager preview does. Commit applies the queued command once,
-                            // unless a direct edit replaces it before release.
-                            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
-                            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
-                                st.revision += 1;
-                            }
-                            if undone.peek_next_id() > st.doc.peek_next_id() {
-                                st.rollbacks += 1;
-                            }
-                            st.selection.clone_from(&it.selection);
-                            let isolation = it.isolation;
-                            let isolation_changes = it.isolation_changes;
-                            it.preview = Some((cmd, p));
-                            it.preview_warn_on_snap = false;
-                            it.preview_queued = true;
-                            it.clear_preview_commands();
-                            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
-                            st.restore_isolation(isolation, &undone, isolation_changes);
-                            crate::cmd::globaledit::follow_history(st);
-                            st.take_freed_svg_source_targets(undone.peek_next_id());
-                        }
-                        let uid = st.uid;
-                        self.restore_interaction_mesh_picks(uid);
-                        self.sync_front_profiles();
-                        crate::cmd::compositefonts::sync(self);
-                        self.preview_count += 1;
+                        self.queue_tool_preview(cmd, p)?;
                         continue;
                     }
                     if holds {
@@ -2716,6 +2685,43 @@ impl Session {
             ui.push(UiRequest::Status(error.to_string()));
         }
         Ok(ui)
+    }
+
+    /// Replaces the shown preview with a command to apply when the tool commits.
+    fn queue_tool_preview(&mut self, cmd: String, p: Value) -> Result<()> {
+        self.clear_deferred_overlay_cache();
+        self.journal_dropped_preview_commands();
+        let menu = self.menu.clone();
+        let st = self.doc_mut()?;
+        if let Some(it) = &mut st.interaction {
+            // A deferred preview replaces the shown preview and its direct edits,
+            // just as an eager preview does. Commit applies the queued command once,
+            // unless a direct edit replaces it before release.
+            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
+                st.revision += 1;
+            }
+            if undone.peek_next_id() > st.doc.peek_next_id() {
+                st.rollbacks += 1;
+            }
+            st.selection.clone_from(&it.selection);
+            let isolation = it.isolation;
+            let isolation_changes = it.isolation_changes;
+            it.preview = Some((cmd, p));
+            it.preview_warn_on_snap = false;
+            it.preview_queued = true;
+            it.clear_preview_commands();
+            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
+            st.restore_isolation(isolation, &undone, isolation_changes);
+            crate::cmd::globaledit::follow_history(st);
+            st.take_freed_svg_source_targets(undone.peek_next_id());
+        }
+        let uid = st.uid;
+        self.restore_interaction_mesh_picks(uid);
+        self.sync_front_profiles();
+        crate::cmd::compositefonts::sync(self);
+        self.preview_count += 1;
+        Ok(())
     }
 
     /// What still needs to run before a tool edit is kept. Shape previews select what they draw
