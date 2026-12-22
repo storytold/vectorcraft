@@ -705,14 +705,15 @@ pub(crate) fn before_command() -> u64 {
 /// (`command.batch`, or `action.batch` on at least one file or data set) in the order they ran, is
 /// noted ([`record`]), so the last one is the filter that ran last.
 pub(crate) fn after_command(app: &mut VectorcraftApp, id: &str, params: &Value, r: &Result<Value, String>, before: u64) {
-    let Ok(reply) = r else { return };
-    // A strip torn off a group whose first tool was the plug-in's has no tools left to show.
-    if id == "plugin.remove" {
+    // A strip torn off a group whose first tool was a plug-in's has no tools left to show once the
+    // plug-in is removed or one of another kind is installed over it, also by a step of a batch.
+    if registry::revision() != before {
         let bars = app.ui.custom_toolbars.iter().map(|bar| crate::toolbar::Owner::Toolbar(bar.id));
         for owner in bars.chain([crate::toolbar::Owner::Tools]).collect::<Vec<_>>() {
             crate::toolbar::close_gone_strips(app, &owner);
         }
     }
+    let Ok(reply) = r else { return };
     // Action Batch returns success even when files or data sets fail, and runs every step on each
     // one that doesn't.
     let played = |v: &Value| v.get("count").and_then(Value::as_u64).unwrap_or(0) > v.get("failed").and_then(Value::as_u64).unwrap_or(0);

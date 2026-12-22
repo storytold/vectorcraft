@@ -84,6 +84,38 @@ fn a_removed_tool_leaves_the_results_of_help() {
     assert_eq!(hits(&app.run("help.discover", json!({})).unwrap()), 0);
 }
 
+/// Letting go of a tool that stood in for a plug-in's, removed meanwhile, chooses the Selection tool.
+#[test]
+fn a_removed_tool_does_not_come_back_after_the_one_that_stood_in_for_it() {
+    let (id, tool) = ("test.ui.tool.back", "plugin.test.ui.tool.back");
+    let mut app = app(id, "rectangle", json!({}));
+    app.select_tool("scale");
+    app.return_to_tool(tool);
+    assert_eq!(app.session.tool_id(), tool);
+    app.select_tool("scale");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+    app.return_to_tool(tool);
+    assert_eq!(app.session.tool_id(), "selection");
+}
+
+/// A strip torn off a group a plug-in's tool leads closes when a filter is installed over the plug-in.
+#[test]
+fn a_filter_installed_over_a_tool_closes_the_strip_it_led() {
+    let (id, tool) = ("test.ui.tool.strip", "plugin.test.ui.tool.strip");
+    let mut app = app(id, "pen", json!({}));
+    app.run("toolbar.addTool", json!({"tool": tool, "slot": 0})).unwrap();
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, tool);
+    app.run("window.panel.dock", json!({"panel": strip, "side": "start"})).unwrap();
+    let open = |app: &VectorcraftApp| crate::panel_docking::layout_of(&app.ui).contains(&strip);
+    install(&mut app, id, "pen", json!({}));
+    assert!(open(&app), "a new version of the tool keeps it");
+    let filter = tpl::returning(&tpl::manifest(id, "filter", "{}"), "{}");
+    let data = vectorcraft_format::base64_encode(&wat::parse_str(filter).unwrap());
+    app.run("plugin.install", json!({"dataBase64": data, "replace": true})).unwrap();
+    assert!(!open(&app));
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// An edited toolbar, and one made with New Toolbar, show the tool where the user put it once its
 /// plug-in is back, also after the preferences are saved and loaded without it.
 #[test]

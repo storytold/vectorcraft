@@ -23,8 +23,8 @@ fn err(e: vectorcraft_plugins::Error) -> EngineError {
 
 /// `plugin.toolEdit {id, objects, select?}`: adds the objects without an `id` (where new art goes in
 /// the drawing mode in force, or beside the changed objects they are listed with, and with the
-/// current fill and stroke when they give no paint of their own) and changes the ones with one, as one undo step named after the plug-in → `{plugin, ids}`.
-/// Objects that change nothing make no undo step.
+/// current fill and stroke when they give no paint of their own) and changes the ones with one, as
+/// one undo step named after the plug-in → `{plugin, ids}`. Objects that change nothing make no undo step.
 fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_param(p, "id").ok_or_else(|| bad(COMMAND, "missing `id` (see plugin.list)"))?;
     let plugin = vectorcraft_plugins::tool::named(id).map_err(|e| bad(COMMAND, e.to_string()))?;
