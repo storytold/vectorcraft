@@ -71,6 +71,7 @@ mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
 mod opacitymask;
+pub(crate) mod openfont;
 mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1018,6 +1019,8 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 #[cfg(test)]
 pub(crate) use effectcmd::effect_lists_matched;
 
+/// A centerline traced off the UI thread for the dialog's preview, and what it traced.
+pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
@@ -1092,9 +1095,12 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
 
-/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
-/// Only the command itself checks that the result stays within the canvas range.
+/// Whether Make Repeater can make a Repeater from the selection when the call gives no options, else the reason it
+/// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
+
+/// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
+pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

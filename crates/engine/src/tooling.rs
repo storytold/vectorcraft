@@ -900,6 +900,17 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_scope: vectorcraft_tools::guides::SnapScope {
+                // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
+                // lie off every artboard: the artboard limit leaves them alone.
+                artboard: (self.prefs.snap_active_artboard_only
+                    && view.artboard < st.doc.artboards.len()
+                    && st.doc.pattern_edit.is_none()
+                    && st.doc.mask_edit.is_none()
+                    && st.doc.symbol_edit.is_none())
+                .then_some(view.artboard),
+                isolated: if self.prefs.snap_isolated_group_only { vectorcraft_tools::ordinary_isolation(&st.doc, st.isolation) } else { None },
+            },
             force_snap_to_grid: self.prefs.force_snap_to_grid,
             prefer_snap_targets_over_grid: self.prefs.prefer_snap_targets_over_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
@@ -2893,6 +2904,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
             it.clear_preview_commands();
+            it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
             st.restore_isolation(isolation, &undone, isolation_changes);
             crate::cmd::globaledit::follow_history(st);
@@ -3000,6 +3012,7 @@ impl Session {
                 it.preview_warn_on_snap,
                 it.text_place,
                 it.text_place_on_baseline.clone(),
+                it.repeater_last.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3034,6 +3047,7 @@ impl Session {
                 it.preview_warn_on_snap = interaction_fields.7;
                 it.text_place = interaction_fields.8;
                 it.text_place_on_baseline = interaction_fields.9;
+                it.repeater_last = interaction_fields.10;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

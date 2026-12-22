@@ -34,6 +34,8 @@ pub use open::{
 pub(crate) use open::{RECENT_NOTES, open_file, opened_with_notes};
 pub(crate) use open::{add_session_fonts, caller_notes_recent, open_document_then};
 pub(crate) use open::{host_file_name, install_module_as, open_bytes_reporting, open_page_file_reporting, report_installed};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use open::{install_listed_archive, plugin_exts};
 #[cfg(test)]
 pub(crate) use save::FILE_TYPES;
 pub(crate) use save::save_current;
