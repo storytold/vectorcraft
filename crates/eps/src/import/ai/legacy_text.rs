@@ -583,7 +583,6 @@ impl Reader<'_> {
     /// last subpath first when `close_path` is true (`2 BB`); preserve its closure for `1 BB`. A
     /// stroke whose pattern isn't read is left out, and the text path is marked as having unread paint.
     pub(super) fn stroke_text_path(&mut self, close_path: bool) {
-        self.gs.used_by_art();
         let gs = self.gs.clone();
         let stroke = self.stroke_layer(gs.stroke.clone(), &gs);
         let unread = self.pending_unread_stroke;
@@ -594,6 +593,7 @@ impl Reader<'_> {
             && (p.paint.is_some() || p.unread_paint)
             && !p.stroked
         {
+            self.gs.used_by_art();
             p.stroked = true;
             if close_path && let Some((path, _)) = p.path.as_mut() {
                 close(path);

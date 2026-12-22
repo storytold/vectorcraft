@@ -2735,6 +2735,19 @@ fn a_color_other_art_sets_in_a_clipping_group_ends_with_it() {
 }
 
 #[test]
+fn an_empty_type_path_before_a_clipping_path_leaves_it_its_colors() {
+    // GUARDS: `1 BB` after a type path with no points strokes nothing, but it took the colors for the
+    // type's, so the ones set for the clipping path went back at `Q`.
+    let square = |x: f64| rect_path(x, 20.0, x + 50.0, 80.0);
+    let empty = "1 To\n1 0 0 1 60 80 0 Tp\n1 BB\nTP\nTO\n";
+    let clip = format!("q\n0 0 1 0 k\n0 0 0 1 K\n{empty}{}H\nW\nb\nQ\n", square(70.0));
+    let a = art(&legacy_read(&format!("0 1 0 0 k\n1 0 0 0 K\n{}b\n{clip}{}b\n", square(0.0), square(140.0))).doc);
+    let last = a.last().expect("the art");
+    let stroke = last.appearance.stroke().and_then(|s| s.paint.color());
+    assert_eq!((fill(last).color(), stroke), (Some(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+}
+
+#[test]
 fn a_clipping_path_with_no_points_keeps_no_color_after_its_group() {
     // GUARDS: `W f` with no path makes no clipping path, but its white stayed after `Q`.
     let square = rect_path(0.0, 0.0, 50.0, 50.0);
