@@ -5740,22 +5740,28 @@ mod tests {
     #[test]
     fn create_font_actions_fit_in_a_narrow_window() {
         let mut panel = studio_with_a_clean_glyph();
+        panel.ctx().global_style_mut(|style| {
+            style.animation_time = 0.;
+            style.scroll_animation = egui::style::ScrollAnimation::none();
+        });
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
 
-        panel.focus("Save Settings");
-        panel.frame();
-        assert!(panel.focused("Save Settings"));
-        assert!(focused_shows_whole(&panel), "Save Settings fits inside the narrow scroll view");
-        for _ in 0..64 {
-            panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-            if panel.focused("Validate TTF") {
-                break;
+        // The first control in the dialog's body.
+        panel.focus("Import font outlines");
+        assert!(panel.focused("Import font outlines"), "Import font outlines receives focus");
+        for action in ["Save Settings", "Validate TTF"] {
+            for _ in 0..200 {
+                panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+                if panel.focused(action) {
+                    break;
+                }
             }
+            panel.frame();
+            panel.frame();
+            assert!(panel.focused(action), "Tab reaches {action}");
+            assert!(focused_shows_whole(&panel), "{action} fits inside the narrow scroll view");
         }
-        panel.frame();
-        assert!(panel.focused("Validate TTF"), "Tab reaches Validate TTF");
-        assert!(focused_shows_whole(&panel), "Validate TTF fits inside the narrow scroll view");
         assert!(panel.rect("Validate TTF").top() > panel.rect("Save Settings").top(), "the action row wraps");
     }
 
