@@ -25,8 +25,8 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
-    HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
+    GroupDrag, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
@@ -57,6 +57,10 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
+/// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid.
+const GLYPHS_MIN_HEIGHT: f32 = 260.0;
+/// The initial Glyphs group and icon flyout height, before the user resizes it.
+const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -774,6 +778,11 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let id = panel.to_owned();
     let layout = layout_of(&app.ui);
     if layout.opens_in_flyout(&id) {
+        if !was_visible && flyout_tab(layout, panel).as_deref() != Some(panel) {
+            // The flyout binding shows the requested panel, but does not update the workspace's active tab.
+            let ctx = app.ui_ctx.clone();
+            apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
+        }
         app.ui.open_panel = if was_visible { None } else { Some(id) };
         return Ok(json!({"open": app.ui.open_panel}));
     }
@@ -1682,11 +1691,22 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let height = if LIST_PANELS.contains(&panel.as_str()) { LIST_PANEL_MIN_HEIGHT } else { 0.0 };
+        let height = if panel == "glyphs" {
+            GLYPHS_MIN_HEIGHT
+        } else if LIST_PANELS.contains(&panel.as_str()) {
+            LIST_PANEL_MIN_HEIGHT
+        } else {
+            0.0
+        };
         let width = if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
+        };
+        let spec = if panel == "glyphs" {
+            spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT))
+        } else {
+            spec
         };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {
