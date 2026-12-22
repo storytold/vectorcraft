@@ -345,6 +345,47 @@ mod tests {
         holds_its_paint(&bent(&doc, clipping(brushed), options), (false, true));
     }
 
+    /// An envelope around a clip group whose clipping path, `clip`, has an opacity mask that holds
+    /// another such clip group, `depth` clip groups in all.
+    fn nested_through_masks(clip: &Node, depth: usize) -> Node {
+        let art = square(40, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        let mask = |art| Some(Box::new(vectorcraft_doc::OpacityMask::new(art, false)));
+        let nested = (0..depth).fold(art, |art, _| clipping(clip.clone().with_mask(mask(art))));
+        enveloped(nested, EnvelopeOptions { distort_appearance: true, ..Default::default() })
+    }
+
+    /// The copies of a mask that taking apart `clip` makes count as generated objects, so masks
+    /// nested in masks are refused before all of their copies are mapped.
+    fn assert_nested_masks_are_charged(clip: &Node, expand: &dyn Fn(&Node) -> Node) {
+        let within = |limit, envelope: &Node| {
+            live::with_generation_budget(limit, || {
+                let refusals = live::generation_refusals();
+                (expand(envelope), live::generation_refusals() - refusals)
+            })
+        };
+        let one = nested_through_masks(clip, 1);
+        let (art, refusals) = within(200, &one);
+        assert_eq!((art.children().unwrap().len(), refusals), (2, 0));
+        assert_eq!(art, expand(&one), "a mask within the budget maps as without one");
+
+        // Each level at least doubles the copies of the levels inside it.
+        let deep = nested_through_masks(clip, 6);
+        assert!(deep.count_with_masks() < 30);
+        let (art, refusals) = within(200, &deep);
+        assert!(refusals > 0 && art.children().unwrap().is_empty(), "the copies do not fit: {refusals}");
+    }
+
+    #[test]
+    fn envelopes_charge_the_masks_of_separated_clipping_paths() {
+        let doc = Document::new(100.0, 100.0);
+        let clip = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+        assert_nested_masks_are_charged(&clip, &|n| expanded_live_group(Some(&doc), n));
+        // The placement budget pays for each copy once, when it is mapped.
+        let one = nested_through_masks(&clip, 1);
+        let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 200).unwrap();
+        assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
     #[test]
     fn envelopes_keep_what_clipping_type_paints() {
         let doc = Document::new(100.0, 100.0);
