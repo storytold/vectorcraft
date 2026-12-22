@@ -34,6 +34,7 @@ impl<'a> Reader<'a> {
             hidden,
             after: self.after_object,
             legacy_apart: self.legacy_apart,
+            legacy_clip: self.legacy_clip,
             mesh_ended: self.mesh_ended,
             gs: self.gs.clone(),
             pending_unread_fill: self.pending_unread_fill,
@@ -645,6 +646,7 @@ impl<'a> Reader<'a> {
             pending_unread_stroke,
             after,
             legacy_apart,
+            legacy_clip,
             mesh_ended,
             state,
             ..
@@ -663,6 +665,7 @@ impl<'a> Reader<'a> {
         }
         self.after_object = after;
         self.legacy_apart = legacy_apart;
+        self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
@@ -710,7 +713,7 @@ impl<'a> Reader<'a> {
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
                 let what = art_left_out(ty);
-                if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.shown() {
+                if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
                     self.warn(&format!("{what} was left out"));
                 }
             }

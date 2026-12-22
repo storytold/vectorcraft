@@ -1975,7 +1975,7 @@ fn strip(n: &mut Node, hidden: &HashSet<NodeId>) {
 
 /// Whether `n` holds anything that draws, apart from the children read from `%_` lines (`hidden`):
 /// a path or a compound path with a paint of its own, or a node other than a group or those.
-fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
+pub(super) fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
     if hidden.contains(&n.id) {
         return false;
     }

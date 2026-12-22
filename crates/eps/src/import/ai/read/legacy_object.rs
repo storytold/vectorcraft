@@ -3,7 +3,7 @@
 //! (`/AI11Text`) included. The art takes the object's place; `/Data` isn't read.
 
 use super::document::slot_of;
-use super::ops::section_marker;
+use super::ops::{draws, section_marker};
 use super::types::{Frame, Kind, MAX_NODES};
 use super::{Arc, BlendMode, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
 
@@ -190,7 +190,7 @@ impl Reader<'_> {
             [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. }) && n.opacity == 1.0 && n.blend == BlendMode::Normal => Some(n.id),
             _ => None,
         };
-        self.legacy_apart = art.last().filter(|_| art.len() > 1).map(|n| n.id);
+        self.legacy_apart = art.last().filter(|_| art.len() > 1).map(|n| (n.id, art.iter().any(|n| shows(n, &self.hidden_ids))));
         let Some(parent) = self.frames.last_mut() else { return Err("it has art outside its layers".into()) };
         // One left out right before takes no place of its own, so looking past those left out
         // ([`last_kept`]) stays a short step.
@@ -212,12 +212,13 @@ impl Reader<'_> {
     /// objects, none of them is the mask's, so it is left out with a note → whether it was. In art
     /// that is used only when it is whole, it is unread, as other art left out there.
     pub(super) fn legacy_mask_left_out(&mut self) -> bool {
-        let last = self.frames.last().and_then(|f| f.children.last()).filter(|n| self.legacy_apart == Some(n.id));
-        let Some(hidden) = last.map(|n| !n.visible || self.hidden_ids.contains(&n.id)) else { return false };
+        let last = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id);
+        let Some((_, shown)) = self.legacy_apart.filter(|(id, _)| last == Some(*id)) else { return false };
+        let hidden = !shown;
         if self.definition_art_left_out(LEGACY_MASK_KIND, hidden) {
             return true;
         }
-        if hidden || !self.shown() {
+        if hidden || !self.containers_show() {
             self.hidden_unread.insert(LEGACY_MASK_KIND.into());
         } else {
             self.warn(LEGACY_MASK_LEFT_OUT);
@@ -296,11 +297,18 @@ impl Reader<'_> {
         if self.definition_art_left_out(LEGACY_TEXT_KIND, hidden) {
             return;
         }
-        if hidden || self.gs.hidden || !self.shown() {
-            self.unreadable(LEGACY_TEXT_KIND, hidden);
+        if hidden || self.gs.hidden || !self.containers_show() {
+            self.hidden_unread.insert(LEGACY_TEXT_KIND.into());
         } else {
             self.warn(LEGACY_TEXT_LEFT_OUT);
         }
+    }
+
+    /// Do the layers and the groups the art being read is in show ([`Self::shown`])? Art in a hidden
+    /// group can set itself to show, and stays hidden with the group.
+    pub(super) fn containers_show(&self) -> bool {
+        let group = |f: &Frame| matches!(f.kind, Kind::Group | Kind::Wrap | Kind::Compound | Kind::Clip);
+        self.shown() && !self.frames.iter().any(|f| group(f) && f.gs.hidden)
     }
 
     /// The index of the frame of the object being read that is directly in the innermost layer; art
@@ -327,6 +335,17 @@ pub(super) fn name_legacy_slots(xml_ids: &mut HashMap<String, Option<NodeId>>, s
 /// Is `n` art: anything but a group holding none? A text object's slot is an empty group.
 pub(super) fn holds_art(n: &Node) -> bool {
     !matches!(n.kind, NodeKind::Group { .. }) || slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_art(c))
+}
+
+/// Does `n` show, or anything in it: something that [`draws`], or a text object, whose slot is an
+/// empty group? What is on `%_` lines (`hidden`) doesn't.
+fn shows(n: &Node, hidden: &HashSet<NodeId>) -> bool {
+    n.visible
+        && !hidden.contains(&n.id)
+        && match &n.kind {
+            NodeKind::Group { children, .. } => slot_of(n.name.as_deref()).is_some() || children.iter().any(|c| shows(c, hidden)),
+            _ => draws(n, hidden),
+        }
 }
 
 /// Does `n` have transparency, an explicit knockout setting or an opacity mask that the state

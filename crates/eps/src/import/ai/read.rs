@@ -773,8 +773,8 @@ struct Reader<'a> {
     /// written after the text is its.
     legacy_clip: Option<NodeId>,
     /// The last object of the legacy text read last, when its art stayed as several objects and no
-    /// other started since.
-    legacy_apart: Option<NodeId>,
+    /// other started since, and whether any of those objects draws something.
+    legacy_apart: Option<(NodeId, bool)>,
     /// The XML ids of the objects in the legacy text being read, remembered when it ends.
     legacy_xml_ids: Vec<(String, NodeId)>,
     /// [`Structure::xml_ids`].

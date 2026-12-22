@@ -5369,6 +5369,52 @@ fn an_opacity_mask_after_text_with_several_clipping_group_members_is_noted() {
     }
 }
 
+/// Such a mask is noted when any of the text's objects draws something, wherever it is among them,
+/// and not when none does.
+#[test]
+fn an_opacity_mask_after_text_with_a_hidden_clipping_group_member_is_noted_when_another_shows() {
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n", square(0.0)));
+    let clipper = |paint: &str| format!("{RED}{}h W {paint}\n", rect_path(2.0, 2.0, 28.0, 8.0));
+    let hidden = format!("1 Xw\n{}0 Xw\n", square(20.0));
+    let noted = vec![read::LEGACY_MASK_LEFT_OUT];
+    for (block, notes) in [
+        (clipper("f") + &hidden, noted.clone()),
+        (hidden.clone() + &clipper("f"), noted.clone()),
+        (format!("{}{}{hidden}", clipper("n"), slot_object(4)), noted),
+        (clipper("n") + &hidden, vec![]),
+        (format!("1 Xw\n{}{}0 Xw\n", clipper("f"), square(20.0)), vec![]),
+    ] {
+        let r = read_ok(&layer(&format!("q\n{}{}{mask}Q\n", square(0.0), never_updated(&block))));
+        assert_eq!(r.warnings, notes, "{block}");
+        let kind = "opacity masks of text of an older format version";
+        assert_eq!(r.hidden_unread.contains(kind), notes.is_empty(), "{block}: {:?}", r.hidden_unread);
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{block}: {a:#?}") };
+        let children = group.children().unwrap();
+        assert!(children.len() >= 3, "{block}: {group:#?}");
+        assert!(children.iter().all(|n| n.extras().mask.is_none()), "{block}: {group:#?}");
+    }
+}
+
+/// What is left out in a hidden group has no note, though its art is set to show there.
+#[test]
+fn what_is_left_out_in_a_hidden_group_is_not_noted() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{square}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n"));
+    let clipping = never_updated(&format!("{}h W n\n{square}", rect_path(2.0, 2.0, 8.0, 8.0)));
+    for left_out in [never_updated(""), clipping + &mask, format!("/ArtFrob :\nX=\n{square}X+\n;\n")] {
+        for (open, close) in [("u\n", "U\n"), ("q\n", "Q\n")] {
+            let r = read_ok(&layer(&format!("{open}{square}{left_out}{close}")));
+            assert_eq!(r.warnings.len(), 1, "{open}{left_out}: {:?}", r.warnings);
+            let r = read_ok(&layer(&format!("1 Xw\n{open}0 Xw\n{square}{left_out}{close}")));
+            assert!(r.warnings.is_empty(), "{open}{left_out}: {:?}", r.warnings);
+            let a = art(&r.doc);
+            assert!(a.iter().all(|n| !n.visible) && a[0].children().unwrap()[0].visible, "{open}{left_out}: {a:#?}");
+        }
+    }
+}
+
 /// The transparency after such text whose art is one clipping path is the path's, not the next object's.
 #[test]
 fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
@@ -5382,6 +5428,22 @@ fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
         let [group] = a.as_slice() else { panic!("{a:#?}") };
         let states: Vec<_> = group.children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Path { clipping: true, .. }), n.opacity)).collect();
         assert_eq!(states, [(true, opacity), (false, 1.0)], "{group:#?}");
+    }
+}
+
+/// Such text in the opacity mask between that path and its transparency isn't what the
+/// transparency is of.
+#[test]
+fn the_transparency_after_text_that_is_one_clipping_path_with_such_text_in_its_mask_is_the_paths() {
+    let clipper = format!("{RED}{}h W f\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let after = "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n";
+    for inner in [square.clone(), never_updated(&square)] {
+        let mask = on_hidden_lines(&format!("/ArtDictionary :\n/Mask :\n0 /Bool (Disabled) ,\nX=\n{inner}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n"));
+        let a = art(&read_ok(&layer(&format!("q\n{}{mask}{after}{square}Q\n", never_updated(&clipper)))).doc);
+        let [group] = a.as_slice() else { panic!("{a:#?}") };
+        let states: Vec<_> = group.children().unwrap().iter().map(|n| (n.extras().mask.is_some(), n.opacity)).collect();
+        assert_eq!(states, [(true, 0.5), (false, 1.0)], "{inner}: {group:#?}");
     }
 }
 
