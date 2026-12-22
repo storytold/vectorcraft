@@ -78,6 +78,11 @@ impl FontDb {
         self.read_documents().iter().map(|held| held.face.clone()).collect()
     }
 
+    /// The document face with [`FontFace::id`] `id`, if present.
+    pub(super) fn document_face_by_id(&self, id: u32) -> Option<Arc<FontFace>> {
+        self.read_documents().iter().find(|held| held.face.id == id).map(|held| held.face.clone())
+    }
+
     /// Is the face with [`FontFace::id`] `id` one a document uses from a file of its own?
     pub fn is_document_face(&self, id: u32) -> bool {
         self.read_documents().iter().any(|held| held.face.id == id)

@@ -470,7 +470,7 @@ impl FontDb {
     /// The face with id `id` among the loaded ones and the ones documents use from files of their own.
     fn base_face(&self, id: u32) -> Option<Arc<FontFace>> {
         let loaded = self.read_faces().iter().find(|f| f.id == id).cloned();
-        loaded.or_else(|| self.document_faces().into_iter().find(|f| f.id == id))
+        loaded.or_else(|| self.document_face_by_id(id))
     }
 
     /// The faces loaded so far (the bundled fonts and the installed ones type has used), in load
