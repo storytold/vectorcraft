@@ -69,6 +69,7 @@ impl<'a> Exporter<'a> {
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
             transparent: None,
+            blends: None,
             out: Arc::default(),
             convert: true,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -92,12 +93,6 @@ impl<'a> Exporter<'a> {
             pattern_depth: 0,
             left_out: HashSet::new(),
         }
-    }
-
-    /// Whether a layer shows transparency, which CMYK pages put in a group of its own.
-    pub(super) fn shows_transparency(&mut self) -> bool {
-        let doc = self.doc;
-        *self.transparent.get_or_insert_with(|| doc.layers.iter().any(|l| l.shows_transparency()))
     }
 }
 
