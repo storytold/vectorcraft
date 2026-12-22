@@ -22247,9 +22247,9 @@ selects every object it touches (`select.set`), a click selects the front-most o
 toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
 Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
 or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
-the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
-drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
-change nothing).
+the Ignore Fill Areas checkbox in the Control bar and, with nothing selected, in the Properties panel's Tool Options
+section set `ignoreFillAreas` (off by default, saved with the preferences): when on, drags and clicks hit
+outlines and painted strokes and ignore filled interiors (non-boolean values return an error and change nothing).
 
 ## Perspective grid
 
