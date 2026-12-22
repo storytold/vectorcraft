@@ -912,16 +912,27 @@ impl Texts {
             .zip(&self.char_style_names)
             .filter_map(|(sheet, name)| {
                 let name = name.as_ref()?;
-                let c = char_style(&self.style(Some(sheet)), scale * own_scales.get(name).copied().unwrap_or(1.0), Affine::IDENTITY);
+                let c = char_style(
+                    &self.character_style(Some(sheet), MAX_SHEETS_BASED_ON),
+                    scale * own_scales.get(name).copied().unwrap_or(1.0),
+                    Affine::IDENTITY,
+                );
                 let values = serde_json::to_value(&c).ok()?;
                 let mut attrs = serde_json::Map::new();
                 let mut at = Some(sheet);
-                for _ in 0..=MAX_SHEETS_BASED_ON {
+                for _ in 0..MAX_SHEETS_BASED_ON {
                     let Some(entry) = at else { break };
                     if let Some(features) = entry.get("6") {
                         for (keys, fields) in CHAR_STYLE_ATTRS {
                             if keys.iter().any(|key| features.get(key).is_some()) {
                                 for field in *fields {
+                                    // A run places the source pattern in its own text frame.
+                                    // A reusable style has no source frame of its own.
+                                    if matches!(*field, "fill" if matches!(c.fill, Paint::Pattern { .. }))
+                                        || matches!(*field, "stroke" if matches!(c.stroke, Paint::Pattern { .. }))
+                                    {
+                                        continue;
+                                    }
                                     let value = values
                                         .get(field)
                                         .cloned()
@@ -1309,10 +1320,14 @@ impl Texts {
     /// on, key 5): its own keys, else those of its character style and the ones that is based on,
     /// else those of `[Normal Character Style]`, else the document's.
     fn style(&self, run: Option<&Val>) -> Style {
-        // The run's attributes, then its character style's, then the styles each is based on.
+        self.character_style(run, MAX_SHEETS_BASED_ON + 1)
+    }
+
+    fn character_style(&self, entry: Option<&Val>, max_entries: usize) -> Style {
+        // The entry's attributes, then the sheets it is based on.
         let mut chain = vec![];
-        let mut at = run;
-        for _ in 0..=MAX_SHEETS_BASED_ON {
+        let mut at = entry;
+        for _ in 0..max_entries {
             let Some(style) = at else { break };
             chain.extend(style.get("6"));
             at = sheet_index(style.get("5"), &self.char_sheets).and_then(|i| self.char_sheets.get(i));
@@ -1327,7 +1342,7 @@ impl Texts {
             chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
-        let style_name = run
+        let style_name = entry
             .and_then(|r| sheet_index(r.get("5"), &self.char_sheets))
             .and_then(|i| self.char_style_names.get(i))
             .and_then(Option::as_ref)
@@ -2640,7 +2655,7 @@ pub(super) fn linked_own_scales<'a>(objects: impl IntoIterator<Item = (f64, &'a 
     let mut tally: HashMap<&'a str, Vec<(f64, usize)>> = HashMap::new();
     for (scale, t) in objects {
         let mut names: Vec<&'a str> = if character {
-            t.runs.iter().filter_map(|r| r.style.style_name.as_deref()).collect()
+            t.runs.iter().map(|r| r.style.style_name.as_deref().unwrap_or(NORMAL_CHAR_STYLE)).collect()
         } else {
             t.para_styles().filter_map(|p| p.style_name.as_deref()).collect()
         };
@@ -2671,6 +2686,12 @@ mod tests {
     /// page gives it and the face they resolve to, however many there are: 20,000 records of a font
     /// whose page gives 4,096 characters hold one copy of those widths, and resolve once. A record
     /// of another version is resolved apart.
+    #[test]
+    fn normal_character_style_uses_the_scale_of_implicitly_linked_text() {
+        let text = TextObject::point(Point::ZERO, "Body", CharStyle { size: 20.0, ..CharStyle::default() });
+        assert_eq!(linked_own_scales([(2.0, &text)], true).get(NORMAL_CHAR_STYLE), Some(&2.0));
+    }
+
     #[test]
     fn records_of_one_font_share_its_page_widths_and_answer() {
         let n = 20_000;

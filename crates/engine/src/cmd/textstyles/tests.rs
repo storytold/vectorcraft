@@ -24,6 +24,26 @@ fn a_style_can_replace_or_clear_the_fonts_optional_selectors() {
 }
 
 #[test]
+fn editing_a_character_style_preserves_its_explicit_font_selector() {
+    let (mut s, id) = session_with_text("Styled");
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom"}})).unwrap();
+    s.execute(
+        "charStyle.edit",
+        &json!({
+            "name": "Body", "to": "Body", "attrs": {"font_family": "Test", "font_postscript": "Test-Custom", "size": 24}
+        }),
+    )
+    .unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let def = doc.char_styles.iter().find(|style| style.name == "Body").unwrap();
+    assert_eq!(def.attrs["font_postscript"], json!("Test-Custom"));
+    let Some(NodeKind::Text(t)) = doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+    assert_eq!(t.runs[0].style.font_postscript.as_deref(), Some("Test-Custom"));
+    assert!(!char_attrs(&t.runs[0].style).contains_key("font_postscript"));
+}
+
+#[test]
 fn captured_character_style_excludes_a_one_character_glyph_choice() {
     let style = CharStyle {
         glyph_alternate: Some(vectorcraft_doc::GlyphChoice { ch: 'a', gid: 42, font: "Test-Regular".into(), version: "1".into() }),

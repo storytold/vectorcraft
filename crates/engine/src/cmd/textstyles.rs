@@ -701,7 +701,13 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                     if changed("features") {
                         style_features(&st.features, kept, &c)?;
                     }
-                    char_attrs(&st)
+                    let mut canonical = char_attrs(&st);
+                    // Explicit imported selectors survive definition editing and loading.
+                    // Capturing a style from selected text still omits the file's selector.
+                    if m.contains_key("font_postscript") {
+                        canonical.insert("font_postscript".into(), json!(st.font_postscript));
+                    }
+                    canonical
                 }
                 Kind::Para => {
                     let mut st = with_attrs(&ParaStyle::default(), m, &c)?;
