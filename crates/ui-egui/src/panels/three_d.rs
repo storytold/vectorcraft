@@ -927,10 +927,10 @@ pub(crate) fn expand_as_wireframes(app: &mut VectorcraftApp) -> Result<(), Strin
 
 /// Marks in `fields` (the first selected object's 3D effect) each setting that the 3D effect of
 /// another selected object has with another value, including each material property separately.
-/// An edit of a mixed setting applies to every effect. The light list (`lights`, where null
-/// is the single light) is left as it is. A light's color is mixed when the effects its Color Picker
-/// writes to ([`share_light_color`]) show it differently: `lightColor` for the single light, and the
-/// light's key in [`revolve::LIGHT_PICKS`] for one of a list.
+/// An edit of a mixed setting applies to every effect. The panel checks the color of the single light
+/// or the selected light in a list against the effects its Color Picker writes to ([`share_light_color`]).
+/// It marks a differing color under `lightColor` for the single light or the selected light's key in
+/// [`revolve::LIGHT_PICKS`].
 pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
     let Some(st) = app.session.active() else { return };
     let targets: Vec<Target> = st.selection.objects.iter().filter_map(|id| find(st.doc.node(*id)?)).collect();
@@ -970,13 +970,12 @@ pub(crate) fn mark_mixed(app: &VectorcraftApp, fields: &mut DialogFields) {
         }
     }
     let Some(first) = targets.first() else { return };
-    let single = light_list(&first.params).is_empty();
-    let keys: &[&str] = if single { &[LIGHT_COLOR] } else { &revolve::LIGHT_PICKS };
-    for (index, key) in keys.iter().enumerate() {
-        let shown = light_color(first, index);
-        if targets.iter().skip(1).any(|t| light_color(t, index) != shown && share_light_color(first, t, index)) {
-            fields.set_mixed(*key);
-        }
+    let count = light_list(&first.params).len();
+    let index = app.three_d.light.min(count.saturating_sub(1));
+    let key = if count == 0 { LIGHT_COLOR } else { revolve::LIGHT_PICKS[index] };
+    let shown = light_color(first, index);
+    if targets.iter().skip(1).any(|t| light_color(t, index) != shown && share_light_color(first, t, index)) {
+        fields.set_mixed(key);
     }
 }
 
