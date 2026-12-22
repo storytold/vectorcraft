@@ -2179,11 +2179,12 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
         anchor_targets(s)?
     };
     let paths = placed_anchors(&st.doc, &t);
-    let pts: Vec<Point> = paths.iter().flat_map(|path| path.points.iter().map(|(_, q)| *q)).collect();
-    if pts.is_empty() {
+    let points = || paths.iter().flat_map(|path| path.points.iter().map(|(_, q)| *q));
+    let Some(first) = points().next() else {
         return ok();
-    }
-    let c = Point::new(pts.iter().map(|p| p.x).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p.y).sum::<f64>() / pts.len() as f64);
+    };
+    let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
+    let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
     let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
@@ -2192,9 +2193,8 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Anchors that already agree along the axis change nothing. They are compared with each other,
     // since the sum that gives the average can round away from a shared coordinate.
-    let first = pts[0];
-    let same_x = pts.iter().all(|q| (q.x - first.x).abs() <= 1e-9);
-    let same_y = pts.iter().all(|q| (q.y - first.y).abs() <= 1e-9);
+    let same_x = points().all(|q| (q.x - first.x).abs() <= 1e-9);
+    let same_y = points().all(|q| (q.y - first.y).abs() <= 1e-9);
     let agree = match axis {
         "horizontal" => same_y,
         "vertical" => same_x,

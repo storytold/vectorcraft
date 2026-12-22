@@ -780,7 +780,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
-                let written = vectorcraft_effects::WrittenArt { masks: false, patterns: false, ..Default::default() };
+                let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                     self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }

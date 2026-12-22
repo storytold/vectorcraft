@@ -7,17 +7,22 @@ use craft_geom::corners::cut_corners;
 use craft_geom::{Affine, FillRule, PathData, Point};
 use craft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise_with_order};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
+use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
-use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
+use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
 use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
 const CONVERT: &str = "Convert to Parametric Shape";
+/// The undo step's name and the command's label.
+const REVERSE: &str = "Reverse Slice";
+/// The undo step's name and the command's label.
+const DUPLICATE_REVERSE: &str = "Duplicate and Reverse Slice";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -47,6 +52,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?: [id…] (default: the selection)} make each plain closed path that is a rectangle, an ellipse or a polygon with equal sides and corners (stretched along its own axes at most) a parametric shape of the same outline, as one undo step → {ids (converted)}",
             has_selection,
             convert
+        ),
+        cmd!(
+            "addon.pathtools.shape.reverseSlice",
+            "Reverse Slice",
+            [],
+            None,
+            "{ids?: [id…] (default: the selection)} swap the slice start and end (sliceStart, sliceEnd) of each parametric shape that is cut as a slice, so it keeps the part the slice left out, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (reversed)}",
+            has_selection,
+            reverse_slice
+        ),
+        cmd!(
+            "addon.pathtools.shape.duplicateReverseSlice",
+            "Duplicate and Reverse Slice",
+            [],
+            None,
+            "{ids?: [id…] (default: the selection)} copy each parametric shape that is cut as a slice directly above itself and swap the copy's slice start and end (as addon.pathtools.shape.reverseSlice does), so the original and its copy make up the whole shape; the copies are selected, as one undo step; other objects are skipped, and with no sliced shape among them it is refused → {ids (the copies)}",
+            has_selection,
+            duplicate_reverse_slice
         ),
     ]
 }
@@ -244,4 +267,72 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(json!({ "ids": ids }))
+}
+
+/// The editable parametric shapes cut as a slice among `ids` (else the selection), each with its
+/// slice reversed and the outline that gives; refused when there are none.
+fn reversed_slices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, ParametricShape, PathData)>> {
+    let st = s.doc()?;
+    let roots = if given(p, "ids").is_some() {
+        checked_ids_or_selection(s, p, cmd)?
+    } else {
+        refuse_symbol_part(s)?;
+        outermost(&st.doc, st.selection.objects.clone())
+    };
+    let d = &st.doc;
+    let mut seen = std::collections::HashSet::new();
+    let mut found = vec![];
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
+        let Some(shape) = d.node(id).filter(|_| d.is_editable(id)).and_then(read).filter(ParametricShape::sliced) else { continue };
+        let reversed = ParametricShape { slice_start: shape.slice_end, slice_end: shape.slice_start, ..shape };
+        found.push((id, reversed, outline(&reversed, cmd)?));
+    }
+    if found.is_empty() {
+        return Err(bad(cmd, "select parametric shapes cut as a slice"));
+    }
+    Ok(found)
+}
+
+fn reverse_slice(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.reverseSlice";
+    let found = reversed_slices(s, p, C)?;
+    let ids: Vec<u64> = found.iter().map(|(id, ..)| id.0).collect();
+    s.edit(REVERSE, |d, sel| {
+        for (id, shape, path) in found {
+            let node = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+            let old = read(node);
+            shape_node(node, &shape, path);
+            sel.renumber_key_anchor(id, |r| same_anchor(old.as_ref()?, &shape, r));
+            sel.anchors.remove(&id);
+            sel.segments.remove(&id);
+        }
+        // Shapes named by `ids` and not selected are not checked after the edit: one whose other
+        // part lies past the coordinate limit is an error here, and nothing changes.
+        let changed: Vec<NodeId> = ids.iter().map(|&i| NodeId(i)).collect();
+        if !crate::sanity::objects_in_range(d, &changed) {
+            return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "ids": ids }))
+}
+
+fn duplicate_reverse_slice(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.duplicateReverseSlice";
+    let found = reversed_slices(s, p, C)?;
+    let roots: Vec<NodeId> = found.iter().map(|(id, ..)| *id).collect();
+    let mut shapes: std::collections::HashMap<_, _> = found.into_iter().map(|(id, shape, path)| (id, (shape, path))).collect();
+    let copies = s.edit(DUPLICATE_REVERSE, |d, sel| {
+        let copies = copy_above(d, &roots, |_, n, c| {
+            if let Some((shape, path)) = shapes.remove(&n.id) {
+                shape_node(c, &shape, path);
+            }
+        })?;
+        if !crate::sanity::objects_in_range(d, &copies) {
+            return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+        }
+        sel.set(copies.iter().copied());
+        Ok(copies)
+    })?;
+    Ok(json!({ "ids": copies.iter().map(|i| i.0).collect::<Vec<_>>() }))
 }

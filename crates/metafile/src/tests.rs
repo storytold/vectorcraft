@@ -931,6 +931,42 @@ fn pattern_tiles_written_again_drop_the_warnings_of_the_discarded_pass() {
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels") || w.contains("average of their stops")), "{warnings:?}");
 }
 
+/// A distorted Repeater that stays live in a pattern's tiles is reported while the tiles are written,
+/// and not once the tiles are used up and the pattern is one color. An envelope that bends the tiles
+/// makes them part of its own art, which is written either way.
+#[test]
+fn a_distorted_repeater_in_tiles_is_reported_only_where_the_tiles_are_written() {
+    use vectorcraft_doc::{EnvelopeKind, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+    /// More tiles than the page shows.
+    const MANY: usize = 10_000;
+    let square = |side: f64, fill| path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(square(2.0, red()))], Arc::new(square(8.0, Paint::None)));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+    let mut def = PatternDef::new("Copies", vec![Arc::new(Node::new(NodeId(0), NodeKind::Repeat(spec)))]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let tiled = || Arc::new(square(20.0, pattern("Copies")));
+    let repeat = || Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![tiled()], 0.0, 0.0)));
+    let bent = || {
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let frame = Box::new(Affine::IDENTITY);
+        Node::new(NodeId(0), NodeKind::Envelope { content: vec![tiled()], kind: Box::new(kind), frame, options, fidelity: 50.0, editing: false })
+    };
+    for (what, art, tiles, warned) in [
+        ("a Grid Repeat with tiles left", repeat(), MANY, true),
+        ("a Grid Repeat with no tiles left", repeat(), 0, false),
+        ("an envelope that bends the tiles, with no tiles left", bent(), 0, true),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![art]);
+        d.patterns.push(def.clone());
+        let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tiles(tiles).run();
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), warned, "{what}: {warnings:?}");
+    }
+}
+
 /// An image in a pattern's tiles that can't be decoded still has its warning after the tiles are
 /// written a second time, when the image comes from the cache of the first pass.
 #[test]
