@@ -159,9 +159,10 @@ fn path(d: &str) -> PathData {
 
 #[test]
 fn the_mask_follows_quadratic_curves_stored_as_cubics() {
-    // The corner of E from (40, 0) to (0, 40): the parabola sqrt(x / 40) + sqrt(y / 40) = 1.
-    let (width, height) = (242, 202);
-    let mask = mask::sample(&path(E), FillRule::EvenOdd, Point::new(-0.5, -0.5), 0.5, (width, height), &mut mask::Work::default()).unwrap();
+    // A square of 40 with one corner cut by the parabola sqrt(x / 40) + sqrt(y / 40) = 1.
+    let corner = path("M40,0 Q0,0 0,40 L40,40 Z");
+    let (width, height) = (82, 82);
+    let mask = mask::sample(&corner, FillRule::EvenOdd, Point::new(-0.5, -0.5), 0.5, (width, height), &mut mask::Work::default()).unwrap();
     for y in 1..80 {
         for x in 1..80 {
             let at = |cell: usize| (cell as f64 - 0.5) * 0.5 / 40.0;
