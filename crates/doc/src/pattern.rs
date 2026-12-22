@@ -1609,8 +1609,19 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
             if children.first().is_some_and(|c| !c.extras().clip_intersect) =>
         {
             // The box of the objects in the clipping path that clip, as in [`Node::clip_box`].
-            let clip = children.first()?.clip_objects();
-            clip.into_iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
+            let mask = children.first()?;
+            if count.charge_layout.is_some() {
+                for c in mask.clip_objects().into_iter().filter(|c| c.clips_in_part()) {
+                    let work = crate::symbols::geometric_measurement_cost(c, true)
+                        .saturating_add(count.geometry().nodes(std::slice::from_ref(c)).copies as u64);
+                    if count.charge(work).is_none() {
+                        interrupted.set(true);
+                        return None;
+                    }
+                }
+            }
+            let clip = mask.clip_measured();
+            clip.iter().fold(None, |acc, c| craft_geom::union_opt(acc, measured_node_bounds(c, m, count, blank_type, interrupted)))
         }
         NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } | NodeKind::Compound { .. } => n
             .editing_children()
@@ -3642,6 +3653,35 @@ mod tests {
         }
         // Nothing clips, so nothing shows and the source has no box.
         assert_eq!(measured(&clip(Node::group(NodeId(3), vec![instance]))), None);
+    }
+
+    /// Evaluating a Repeat that clips only in part counts its copies toward the measuring allowance: a
+    /// refused charge interrupts the measurement.
+    #[test]
+    fn measuring_a_partial_live_clip_charges_for_its_copies() {
+        use craft_geom::kurbo::Shape as _;
+
+        let instance = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((300.0, 0.0)) }));
+        let mask = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(RepeatSpec::grid(vec![sq(0.0, 0.0, 20.0), instance], 5.0, 5.0))));
+        let source_work = crate::symbols::geometric_measurement_cost(&mask, true);
+        let group = Arc::new(Node::group(NodeId(4), vec![mask.clone()]));
+        let clip = Arc::new(Node::new(NodeId(5), NodeKind::Group { children: vec![group, sq(0.0, 0.0, 400.0)], clip: true }));
+        let measure = |allowance: u64| {
+            let remaining = Cell::new(allowance);
+            let charge = |work| {
+                remaining.set(remaining.get().checked_sub(work)?);
+                Some(())
+            };
+            let count = NestedCount::with_charge(None, Some(&charge));
+            let interrupted = Cell::new(false);
+            let bounds = measured_node_bounds(&clip, Affine::IDENTITY, &count, None, &interrupted);
+            (bounds, interrupted.get())
+        };
+        assert!(mask.clips_in_part());
+        assert_eq!(measure(source_work), (None, true));
+        let region = mask.clip_shapes(None).into_iter().map(|(path, _)| path.bounding_box()).reduce(|a, b| a.union(b));
+        assert!(region.is_some());
+        assert_eq!(measure(100_000), (region, false));
     }
 
     /// A Grid hidden in the clipping path of a clip group adds no reach to the group's copies.

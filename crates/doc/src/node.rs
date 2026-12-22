@@ -17,6 +17,7 @@ use crate::text::TextObject;
 mod attributes;
 mod changed;
 mod clip;
+mod clip_live;
 mod extras;
 mod ids;
 mod kind;

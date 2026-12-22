@@ -166,10 +166,11 @@ impl Warper<'_> {
     }
 }
 
-/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, transparency,
-/// opacity mask and effects.
+/// `to` (art standing in for `from`: its outlines, its art) with `from`'s name, visibility,
+/// transparency, opacity mask and effects.
 fn carry_look(from: &Node, mut to: Node) -> Node {
     to.name = from.name.clone();
+    to.visible = from.visible;
     to.opacity = from.opacity;
     to.blend = from.blend;
     to.isolate = from.isolate;
@@ -780,6 +781,18 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
     }
     *left -= reserved.max(used).min(limit);
     (used <= limit).then_some((art, used))
+}
+
+/// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
+/// `None` when that makes more than `limit` objects. An evaluation running on this thread keeps its
+/// own budgets and its count of refusals.
+pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
+    let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
+    let mut allowance = limit;
+    let art = with_placement_work(&mut allowance, || (expand_deep(n, outline), 0));
+    GENERATED_LEFT.set(left);
+    let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
+    art.filter(|_| !refused).map(|(art, _)| art)
 }
 
 /// [`expanded_group`] with [`Hooks`].

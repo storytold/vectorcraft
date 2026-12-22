@@ -32,7 +32,7 @@ fn outline(n: &Node, out: &mut PathData) {
         // A clip group wraps by the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } => {
             for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
-                outline(c, out);
+                clip_object_outline(c, out);
             }
         }
         _ => {
@@ -43,10 +43,27 @@ fn outline(n: &Node, out: &mut PathData) {
     }
 }
 
+/// [`outline`] of an object in the clipping path of a clip group. A live object that clips only in
+/// part ([`Node::clips_in_part`]) gives the box of what clips.
+fn clip_object_outline(n: &Node, out: &mut PathData) {
+    if !n.clips_in_part() {
+        outline(n, out);
+    } else if let Some(b) = n.clip_box(None) {
+        out.subpaths.extend(shapes::rectangle(b).subpaths);
+    }
+}
+
 /// Keep the contours of each group member together, so a member's holes remain holes
 /// but overlapping members can be united before measuring the text's line bands. The members
 /// of a clip group are the objects in its clipping path that clip.
 fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
+    let push = |out: &mut PathData, ends: &mut Vec<usize>, n: &Node, outline: fn(&Node, &mut PathData)| {
+        let start = out.subpaths.len();
+        outline(n, out);
+        if out.subpaths.len() > start {
+            ends.push(out.subpaths.len());
+        }
+    };
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             for child in children.iter().filter(|child| child.visible) {
@@ -55,16 +72,14 @@ fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
         }
         NodeKind::Group { children, clip: true } => {
             for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
-                member_outline(c, out, ends);
+                if matches!(c.kind, NodeKind::Group { .. }) {
+                    member_outline(c, out, ends);
+                } else {
+                    push(out, ends, c, clip_object_outline);
+                }
             }
         }
-        _ => {
-            let start = out.subpaths.len();
-            outline(n, out);
-            if out.subpaths.len() > start {
-                ends.push(out.subpaths.len());
-            }
-        }
+        _ => push(out, ends, n, outline),
     }
 }
 
@@ -132,7 +147,11 @@ fn outline_size(n: &Node) -> (usize, usize) {
             .first()
             .into_iter()
             .flat_map(|c| c.clip_objects())
-            .map(|c| outline_size(c))
+            .map(|c| match c.clips_in_part() {
+                // A rectangle of the box of what clips, as in [`clip_object_outline`].
+                true => c.clip_box(None).map_or((0, 0), |_| (4, 1)),
+                false => outline_size(c),
+            })
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         // A rectangle of the object's bounds.
         _ => {

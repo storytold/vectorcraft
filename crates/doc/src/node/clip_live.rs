@@ -1,0 +1,359 @@
+//! What a live object clips by as the clipping path of a clip group, to measure one that only partly
+//! clips.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use super::kind::NodeKind;
+use super::{Affine, Arc, Node, NodeId, Rect, shapes};
+use crate::hit::{LIVE_KEPT_SIZE, art_size};
+
+/// The shapes a live object clips by ([`Node::evaluated_clip`]).
+pub(crate) struct EvaluatedShapes {
+    /// The objects in its evaluated art that supply the shapes. None of them is live.
+    pub(crate) sources: Vec<Arc<Node>>,
+    /// The union of their geometric boxes, `None` when nothing clips.
+    pub(crate) bounds: Option<Rect>,
+}
+
+/// A live object measured by [`Node::evaluated_clip`]: the object and the inputs of its type's
+/// measure as they were, what it gave and the sizes of both.
+struct Kept {
+    node: Node,
+    inputs: Option<u64>,
+    shapes: Option<Rc<EvaluatedShapes>>,
+    size: usize,
+}
+
+/// How many objects [`Node::evaluated_clip`] keeps the shapes of on each thread.
+const SHAPES_KEPT: usize = 256;
+
+thread_local! {
+    /// The shapes [`Node::evaluated_clip`] keeps, by live object, and the sum of their sizes.
+    static KEPT: RefCell<(HashMap<NodeId, Kept>, usize)> = RefCell::new((HashMap::new(), 0));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many live objects [`Node::evaluated_clip`] evaluated on this thread.
+    static CLIPS_EVALUATED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Node {
+    /// Whether this is a blend, envelope, Repeat or Intertwine group that holds something which adds
+    /// nothing to the region it clips to ([`Self::clip_shapes`]): a symbol instance, a guide or a
+    /// hidden member. As a clipping path it is measured by the shapes it clips by
+    /// ([`Self::clip_box`]). A clipped Repeater clips to its boundary whatever it repeats.
+    pub fn clips_in_part(&self) -> bool {
+        let any = |nodes: &[Arc<Node>]| nodes.iter().any(|c| c.adds_box_without_clipping());
+        match &self.kind {
+            NodeKind::Blend { children, .. } | NodeKind::Intertwine { children } => any(children),
+            NodeKind::Envelope { content, .. } => any(content),
+            NodeKind::Repeat(r) => !matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped) && any(r.repeated()),
+            _ => false,
+        }
+    }
+
+    /// Whether an object that supplies shapes to the region this object clips to, itself or at any
+    /// depth of its groups, layers and nested clip groups, clips only in part
+    /// ([`Self::clips_in_part`]).
+    pub(crate) fn holds_clip_in_part(&self) -> bool {
+        self.clip_sources().map_or_else(|| self.clips_in_part(), |sources| sources.into_iter().any(|n| n.clips_in_part()))
+    }
+
+    /// Whether the box of this member of a live object takes in art that adds nothing to a region.
+    /// A clip group's box is already that of what clips.
+    fn adds_box_without_clipping(&self) -> bool {
+        !self.visible
+            || match &self.kind {
+                NodeKind::Path { guide: true, .. } | NodeKind::SymbolInstance { .. } => true,
+                NodeKind::Group { children, clip: false } | NodeKind::Layer { children, .. } => {
+                    children.iter().skip(usize::from(self.extras().shaper.is_some())).any(|c| c.adds_box_without_clipping())
+                }
+                _ => self.clips_in_part(),
+            }
+    }
+
+    /// The shapes this live object clips by, evaluated, when it clips only in part
+    /// ([`Self::clips_in_part`]). `None` for other objects, and for one that needs more than
+    /// [`LIVE_KEPT_SIZE`] to evaluate or keep: such objects are measured whole. The shapes are kept
+    /// until the object or the installed fonts change, because boxes are read on every pointer move.
+    pub(crate) fn evaluated_clip(&self) -> Option<Rc<EvaluatedShapes>> {
+        if !self.clips_in_part() {
+            return None;
+        }
+        let inputs = crate::live::type_ink_inputs();
+        let kept = KEPT.with_borrow(|(kept, _)| kept.get(&self.id).filter(|k| k.inputs == inputs && k.node == *self).map(|k| k.shapes.clone()));
+        if let Some(shapes) = kept {
+            return shapes;
+        }
+        let own = art_size(std::slice::from_ref(self));
+        if own > LIVE_KEPT_SIZE {
+            return None;
+        }
+        #[cfg(test)]
+        CLIPS_EVALUATED.with(|c| c.set(c.get() + 1));
+        let evaluated = self.evaluate_clip().filter(|(_, size)| own.saturating_add(*size) <= LIVE_KEPT_SIZE);
+        let (shapes, size) = match evaluated {
+            Some((shapes, size)) => (Some(Rc::new(shapes)), own.saturating_add(size)),
+            None => (None, own),
+        };
+        KEPT.with_borrow_mut(|(kept, total)| {
+            if let Some(old) = kept.remove(&self.id) {
+                *total = total.saturating_sub(old.size);
+            }
+            while kept.len() >= SHAPES_KEPT || total.saturating_add(size) > LIVE_KEPT_SIZE {
+                let Some(other) = kept.keys().next().copied() else { break };
+                if let Some(old) = kept.remove(&other) {
+                    *total = total.saturating_sub(old.size);
+                }
+            }
+            kept.insert(self.id, Kept { node: self.clone(), inputs, shapes: shapes.clone(), size });
+            *total = total.saturating_add(size);
+        });
+        shapes
+    }
+
+    /// The shapes for [`Self::evaluated_clip`] and their [`art_size`]. Type an envelope bends is
+    /// measured by the box of its glyphs, bent as they are.
+    fn evaluate_clip(&self) -> Option<(EvaluatedShapes, usize)> {
+        let mut anchors = 0;
+        self.walk(&mut |n| anchors = anchors.max(n.path_data().map_or(0, |p| p.anchor_count())));
+        let type_box = |n: &Node| {
+            matches!(n.kind, NodeKind::Text(_)).then(|| match crate::live::envelope_content_geometry(&Arc::new(n.clone()), Affine::IDENTITY, false) {
+                Some(b) => Node::path(n.id, shapes::rectangle(b), Default::default()),
+                None => Node::group(n.id, vec![]),
+            })
+        };
+        let art = crate::live::expanded_for_measuring(&region_source(self), Some(&type_box), LIVE_KEPT_SIZE / (anchors + 1))?;
+        let sources: Vec<Arc<Node>> = art.clip_sources()?.into_iter().cloned().collect();
+        let size = sources.iter().map(|n| art_size(std::slice::from_ref(&**n))).fold(0, usize::saturating_add);
+        let bounds = sources.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(None)));
+        Some((EvaluatedShapes { sources, bounds }, size))
+    }
+
+    /// The objects this object is measured by as the clipping path of a clip group:
+    /// [`Self::clip_objects`], with the shapes of the live ones that clip only in part
+    /// ([`Self::clips_in_part`]) in place of those.
+    pub(crate) fn clip_measured(self: &Arc<Self>) -> Vec<Arc<Node>> {
+        let measured = |n: &Arc<Node>| n.evaluated_clip().map_or_else(|| vec![n.clone()], |shapes| shapes.sources.clone());
+        self.clip_objects().into_iter().flat_map(measured).collect()
+    }
+}
+
+/// `n` without the opacity masks in it, which do not change a region, and with a path of its frame in
+/// place of every placed document, whose art would be read from its file.
+fn region_source(n: &Node) -> Node {
+    let mut out = n.clone();
+    if let Some(extras) = out.extras_if_any() {
+        extras.mask = None;
+    }
+    if let NodeKind::PlacedDocument(p) = &n.kind {
+        out.kind = Node::path(n.id, shapes::rectangle(p.natural()).transformed(p.xf), Default::default()).kind;
+    } else if let Some(children) = out.children_mut() {
+        children.iter_mut().for_each(|c| *c = Arc::new(region_source(c)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::Point;
+    use craft_geom::kurbo::Shape as _;
+
+    use super::*;
+    use crate::live::{BlendSpacing, BlendSpec, EnvelopeKind};
+    use crate::{Document, RepeatSpec, TextObject};
+
+    fn square(id: u64, x: f64, y: f64, side: f64) -> Arc<Node> {
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, y, x + side, y + side)), Default::default()))
+    }
+
+    fn instance(id: u64, x: f64) -> Arc<Node> {
+        Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((x, 0.0)) }))
+    }
+
+    /// Clip group 100 with art far wider than any clipping path here.
+    fn clip(mask: &Arc<Node>) -> Node {
+        Node::new(NodeId(100), NodeKind::Group { children: vec![mask.clone(), square(101, -2000.0, -2000.0, 4000.0)], clip: true })
+    }
+
+    /// The box of the region `mask` clips to, in the axes `to` takes the page to.
+    fn region(mask: &Node, to: Affine) -> Option<Rect> {
+        mask.clip_shapes(None).into_iter().map(|(path, _)| (to * path).bounding_box()).reduce(|a, b| a.union(b))
+    }
+
+    #[track_caller]
+    fn assert_close(a: Option<Rect>, b: Option<Rect>, what: &str) {
+        let (Some(a), Some(b)) = (a, b) else { panic!("{what}: {a:?} and {b:?}") };
+        let far = [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].into_iter().map(f64::abs).fold(0.0, f64::max);
+        assert!(far < 1e-6, "{what}: {a:?} and {b:?}");
+    }
+
+    fn grid(source: Vec<Arc<Node>>) -> Node {
+        Node::new(NodeId(50), NodeKind::Repeat(RepeatSpec::grid(source, 5.0, 5.0)))
+    }
+
+    fn envelope(content: Vec<Arc<Node>>) -> Node {
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 40.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let kind = NodeKind::Envelope {
+            content,
+            kind: Box::new(kind),
+            frame: Box::new(Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        };
+        Node::new(NodeId(50), kind)
+    }
+
+    /// Makes the object with an id that stands beside the square of a live object.
+    type Member<'a> = &'a dyn Fn(u64) -> Arc<Node>;
+
+    fn blend(other: Member) -> Node {
+        let key = |id: u64, y: f64| Arc::new(Node::group(NodeId(id), vec![square(id + 1, 0.0, y, 20.0), other(id + 2)]));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        Node::new(NodeId(50), NodeKind::Blend { children: vec![key(10, 0.0), key(20, 60.0)], spec: Box::new(spec) })
+    }
+
+    /// A Repeat, a blend and an envelope of a square beside a symbol instance, a guide or a hidden
+    /// path: as the clipping path of a clip group, alone, in a group or in a nested clip group, each
+    /// gives the clip group the box of the region it clips to, on the page, in turned axes and where
+    /// a transform places it.
+    #[test]
+    fn a_live_object_that_clips_in_part_is_measured_by_its_shapes() {
+        let doc = Document::new(400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        let guide = |id: u64| {
+            let mut n = square(id, 300.0, 0.0, 20.0);
+            if let NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut n).kind {
+                *guide = true;
+            }
+            n
+        };
+        let hidden = |id: u64| {
+            let mut n = square(id, 300.0, 0.0, 20.0);
+            Arc::make_mut(&mut n).visible = false;
+            n
+        };
+        let placed = |id: u64| instance(id, 300.0);
+        let turn = Affine::rotate(0.5);
+        let others: [(&str, Member); 3] = [("an instance", &placed), ("a guide", &guide), ("a hidden path", &hidden)];
+        for (what, other) in others {
+            let beside = || vec![square(1, 0.0, 0.0, 20.0), other(2)];
+            let mut masks = vec![("a Repeat", grid(beside())), ("an envelope", envelope(beside()))];
+            // The steps between guides and between hidden paths can clip.
+            if what == "an instance" {
+                masks.push(("a blend", blend(other)));
+            }
+            for (live, mask) in masks {
+                let mask = Arc::new(mask);
+                assert!(mask.clips_in_part(), "{live} with {what}");
+                let page = region(&mask, Affine::IDENTITY);
+                let whole = mask.geometric_bounds_with(&symbols).unwrap();
+                assert!(page.unwrap().width() + 10.0 < whole.width(), "{live} with {what}: {page:?} in {whole:?}");
+                let grouped = Arc::new(Node::group(NodeId(60), vec![mask.clone()]));
+                let mut nested = clip(&grouped);
+                nested.id = NodeId(70);
+                let nested = Arc::new(nested);
+                for (held, path) in [("alone", &mask), ("in a group", &grouped), ("in a nested clip group", &nested)] {
+                    let what = format!("{live} with {what}, {held}");
+                    let clip = clip(path);
+                    assert_close(clip.geometric_bounds_with(&symbols), page, &what);
+                    assert_close(clip.visual_bounds_with(&symbols), page, &what);
+                    assert_close(clip.bounds_in_frame(&symbols, turn, true), region(&mask, turn), &format!("{what}, in turned axes"));
+                    let mut turned = clip.clone();
+                    turned.transform(turn, false);
+                    assert_close(clip.bounds_in(&symbols, turn, false), turned.geometric_bounds_with(&symbols), &format!("{what}, turned"));
+                }
+            }
+        }
+    }
+
+    /// Hidden type in an envelope that clips adds nothing to the region or to its box.
+    #[test]
+    fn hidden_type_in_an_envelope_adds_nothing_to_its_region() {
+        let mut text = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(300.0, 10.0), "Hi", Default::default()))));
+        text.visible = false;
+        let mask = Arc::new(envelope(vec![square(1, 0.0, 0.0, 20.0), Arc::new(text)]));
+        let outline = |n: &Node| matches!(n.kind, NodeKind::Text(_)).then(|| (*square(n.id.0, 300.0, 0.0, 20.0)).clone());
+        assert_eq!(mask.clip_shapes(Some(&outline)).len(), 1);
+        assert_close(clip(&mask).geometric_bounds(), region(&mask, Affine::IDENTITY), "the region of the square");
+    }
+
+    /// A blend of symbol instances alone clips to nothing.
+    #[test]
+    fn a_blend_of_instances_gives_no_box() {
+        let children = vec![instance(1, 0.0), instance(2, 100.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let mask = Arc::new(Node::new(NodeId(50), NodeKind::Blend { children, spec: Box::new(spec) }));
+        assert!(mask.clip_shapes(None).is_empty());
+        assert_eq!(clip(&mask).geometric_bounds(), None);
+    }
+
+    /// The shapes are evaluated once for an unchanged object and again when it changes.
+    #[test]
+    fn the_shapes_are_kept_until_the_object_changes() {
+        let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+        let before = evaluated();
+        for (side, evaluations) in [(20.0, 1), (30.0, 2)] {
+            let mask = Arc::new(grid(vec![square(1, 0.0, 0.0, side), instance(2, 300.0)]));
+            for _ in 0..3 {
+                assert_close(clip(&mask).geometric_bounds(), region(&mask, Affine::IDENTITY), "the region");
+            }
+            assert_eq!(evaluated() - before, evaluations);
+        }
+    }
+
+    /// An object too large to evaluate for its box is measured whole, and is not tried again while
+    /// it is unchanged. The evaluation leaves no trace in the count of refusals.
+    #[test]
+    fn an_object_too_large_to_evaluate_is_measured_whole() {
+        // Room for 8 objects with this many anchors each, fewer than the Repeat makes.
+        let count = LIVE_KEPT_SIZE / 8 - 1;
+        let points: Vec<Point> = (0..count).map(|i| Point::new(i as f64 / 1000.0, (i % 2) as f64)).collect();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        let large = Arc::new(Node::path(NodeId(1), path, Default::default()));
+        let mask = Arc::new(grid(vec![large, instance(2, 300.0)]));
+        let (evaluated, refusals) = (CLIPS_EVALUATED.with(std::cell::Cell::get), crate::live::generation_refusals());
+        for _ in 0..2 {
+            assert_eq!(clip(&mask).geometric_bounds(), mask.geometric_bounds());
+        }
+        assert_eq!(CLIPS_EVALUATED.with(std::cell::Cell::get) - evaluated, 1);
+        assert_eq!(crate::live::generation_refusals(), refusals);
+    }
+
+    /// Text Wrap, an envelope's contents (with type in them or not, in the page's axes or turned) and
+    /// a Repeat of the clip group take the same box.
+    #[test]
+    fn wrap_envelopes_and_repeats_use_the_region_of_a_clip_group() {
+        let mask = Arc::new(grid(vec![square(1, 0.0, 0.0, 20.0), instance(2, 300.0)]));
+        let page = region(&mask, Affine::IDENTITY).unwrap();
+        let clip = clip(&mask);
+        let outline = crate::text::wrap_outline(&clip);
+        assert_eq!(outline.subpaths.len(), 1);
+        assert_close(outline.bounds(), Some(page), "the wrap outline");
+
+        let text = TextObject::point(Point::new(10.0, 50.0), "Hi", Default::default());
+        let text = Arc::new(Node::new(NodeId(102), NodeKind::Text(Box::new(text))));
+        let typed = Node::new(NodeId(100), NodeKind::Group { children: vec![mask.clone(), text], clip: true });
+        let frame = Affine::rotate(0.5);
+        for (what, n) in [("without type", clip.clone()), ("with type", typed)] {
+            let content = [Arc::new(n)];
+            assert_close(crate::live::envelope_content_bounds(&content), Some(page), what);
+            let (_, turned) = crate::live::envelope_content_boxes_with(&content, frame, false).unwrap();
+            assert_close(Some(turned), region(&mask, frame.inverse()), &format!("{what}, turned"));
+        }
+
+        let plain = Arc::new(Node::path(NodeId(103), shapes::rectangle(page), Default::default()));
+        let copies = |source: Arc<Node>| RepeatSpec::grid(vec![source], 5.0, 5.0).transforms(None);
+        let (copies, expected) = (copies(Arc::new(clip)), copies(plain));
+        assert_eq!((copies.len(), expected.len()), (9, 9));
+        for (a, b) in copies.iter().zip(&expected) {
+            for (a, b) in a.as_coeffs().into_iter().zip(b.as_coeffs()) {
+                assert!((a - b).abs() < 1e-6, "{copies:?} and {expected:?}");
+            }
+        }
+    }
+}
