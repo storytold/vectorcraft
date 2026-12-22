@@ -70,10 +70,8 @@ struct KnockoutShape<'a> {
 
 impl KnockoutShape<'_> {
     /// The shape with how opaque the element is inside it. The level is 0 for a piece of a
-    /// mesh-warped image, whose shape is not what it paints, and for an element whose own opacity
-    /// mask lies over opaque paint, where the shape lets nothing through but along its edges.
-    /// `None` when the opacity mask would draw a brushed stroke or holds more objects than `search`
-    /// may still visit.
+    /// mesh-warped image, whose shape is not what it paints. `None` when the opacity mask would
+    /// draw a brushed stroke or holds more objects than `search` may still visit.
     fn shown(self, search: &mut BrushSearch) -> Option<Self> {
         let node = self.node;
         let (opacity, mask) = if node.knockout_outline().is_some() {
@@ -83,7 +81,6 @@ impl KnockoutShape<'_> {
         } else {
             match node.extras().mask.as_deref().filter(|m| !m.disabled) {
                 None => (node.opacity, None),
-                Some(_) if paints_opaque(node) => (0.0, None),
                 Some(m) if search.node(&m.art, true, 0) => return None,
                 mask => (node.opacity, mask),
             }

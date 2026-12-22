@@ -446,6 +446,30 @@ fn a_masked_element_with_a_translucent_knockout_shape_keeps_the_art_below() {
     assert_drawn(&d, 15, [228, 128, 128]);
 }
 
+/// An opaque element with an opacity mask hides all of the art below inside its shape, whatever its
+/// opacity, and leaves half of it in the pixels its edge half covers, as on the canvas.
+#[test]
+fn a_masked_opaque_element_keeps_the_art_below_along_its_edge() {
+    for (opacity, inside, edge) in [(1.0, [0, 0, 200], [100, 0, 100]), (0.5, [128, 128, 228], [164, 64, 114])] {
+        let mut d = Document::new(20.0, 20.0);
+        // The edge of the blue halves the pixels at x = 10.
+        let mut blue = rect(Rect::new(0.0, 0.0, 10.5, 20.0), (0.0, 0.0, 200.0 / 255.0));
+        (blue.id, blue.opacity) = (d.alloc_id(), opacity);
+        let mut mask = vectorcraft_doc::OpacityMask::new(rect(Rect::new(0.0, 0.0, 20.0, 20.0), (1.0, 1.0, 1.0)), true);
+        mask.linked = false;
+        blue.extras_mut().mask = Some(Box::new(mask));
+        // A translucent element beside it: the group is drawn through soft masks, not as a PDF
+        // knockout group.
+        let mut side = rect(Rect::new(14.0, 0.0, 18.0, 20.0), (0.0, 1.0, 0.0));
+        side.id = d.alloc_id();
+        side.appearance.fill_mut().unwrap().opacity = 0.5;
+        let d = knockout_over_red(d, vec![blue, side]);
+        assert!(!text(&d).contains("/Ktrue"), "opacity {opacity}");
+        assert_drawn(&d, 5, inside);
+        assert_drawn(&d, 10, edge);
+    }
+}
+
 /// Under an element that blends with or overprints what is below it, the masks hide all that its
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
 /// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
