@@ -858,6 +858,18 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
 }
 
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds [0.01 ]"), (1.0, "/Bounds [0.99 ]")] {
+        let gold = GradientStop { midpoint, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+        let d = spot_gradient_doc(vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains(bounds), "midpoint {midpoint}: {page}");
+        assert!(page.contains("/C0 [1 0] /C1 [0.5 0.25]") && page.contains("/C0 [0.5 0.25] /C1 [0 0.5]"), "midpoint {midpoint}: {page}");
+    }
+}
+
 #[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.

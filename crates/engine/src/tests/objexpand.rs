@@ -2076,6 +2076,28 @@ fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
     }
 }
 
+/// A midpoint outside 0.01..=0.99, as a file can hold it, expands to a mesh column where the canvas
+/// draws the two stops mixed half and half.
+#[test]
+fn a_midpoint_out_of_range_expands_to_a_mesh_column_where_it_is_drawn() {
+    for (midpoint, x) in [(0.0, 41.2), (1.0, 158.8)] {
+        let mut s = session();
+        let stops = json!({"kind": "linear", "stops": [{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]});
+        let id = gradient_rect(&mut s, Rect::new(40.0, 70.0, 160.0, 130.0), stops, false);
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
+        g.gradient.stops[0].midpoint = midpoint;
+        n.appearance.set_fill(Paint::Gradient(g));
+        run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+        let g = selected(&s);
+        let (_, content) = clip_parts(&g);
+        let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+        let column: Vec<_> = m.points.iter().filter(|p| (p.p.x - x).abs() < 1e-3).collect();
+        assert_eq!(column.len(), 2, "midpoint {midpoint}: a column at {x}: {:?}", m.points);
+        assert!(column.iter().all(|p| (p.color.to_rgb()[0] - 0.5).abs() < 0.01), "midpoint {midpoint}: {column:?}");
+    }
+}
+
 #[test]
 fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
     let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());

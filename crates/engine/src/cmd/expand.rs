@@ -1781,7 +1781,7 @@ fn breaks(g: &Gradient, t0: f64, t1: f64, max_gap: f64) -> Vec<(f64, (Color, f32
         if let Some(n) = g.stops.get(i + 1)
             && (s.midpoint - 0.5).abs() > 1e-3
         {
-            let m = (s.offset + (n.offset - s.offset) * s.midpoint) as f64;
+            let m = f64::from(s.half_mix_offset(n));
             if m > t0 && m < t1 {
                 v.push(at(m));
             }

@@ -109,10 +109,9 @@ fn between_inks((a, ink_a): (&GradientStop, Color), (b, ink_b): (&GradientStop, 
             return Vec::new();
         }
     }
-    let a = GradientStop { midpoint: a.midpoint.clamp(0.01, 0.99), ..a.clone() };
     mixes
         .into_iter()
-        .map(|v| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(curve_offset(&a, b, v), color(v)) })
+        .map(|v| GradientStop { opacity: a.opacity + (b.opacity - a.opacity) * v, ..GradientStop::new(curve_offset(a, b, v), color(v)) })
         .collect()
 }
 

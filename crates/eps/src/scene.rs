@@ -1393,7 +1393,7 @@ impl<'a> Scene<'a> {
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
                 let half: Vec<f32> = inks[i].iter().zip(next).map(|(a, b)| (a + b) / 2.0).collect();
-                out.push((s.offset + (n.offset - s.offset) * s.midpoint, pick(&half)));
+                out.push((s.half_mix_offset(n), pick(&half)));
             }
         }
         Some((space, out))

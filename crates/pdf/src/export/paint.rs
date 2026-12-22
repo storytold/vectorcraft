@@ -177,7 +177,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 out.push((at, tint((tints[i] + tints[i + 1]) / 2.0), (s.opacity + n.opacity) / 2.0));
             }
         }
@@ -275,7 +275,7 @@ impl Exporter<'_> {
             if let Some(n) = g.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                let at = s.offset + (n.offset - s.offset) * s.midpoint;
+                let at = s.half_mix_offset(n);
                 let half = coverage(i).into_iter().zip(coverage(i + 1)).map(|(a, b)| (a + b) / 2.0).collect();
                 out.push((at, color(half)?, (s.opacity + n.opacity) / 2.0));
             }
