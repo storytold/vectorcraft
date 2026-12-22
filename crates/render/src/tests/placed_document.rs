@@ -879,9 +879,10 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
         d.with_placed_art();
         let mut r = Renderer::new();
         let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
-        // Away from the edges of the 20-point tiles, which start at (10, 10).
-        for (x, shown, [red, green]) in [(30, "image", [true, false]), (60, "pattern fill", [false, true]), (80, "symbol", [false, true])] {
-            let [r, g, b, _] = drawn.pixel(x, 22);
+        // Away from the edges of the 20-point tiles, which start at (10, 10), and from those of the
+        // triangles that the envelope cuts the image into.
+        for (x, shown, [red, green]) in [(32, "image", [true, false]), (60, "pattern fill", [false, true]), (80, "symbol", [false, true])] {
+            let [r, g, b, _] = drawn.pixel(x, 20);
             assert!((r > 200, g > 200) == (red, green) && r.min(g) < 60 && b < 60, "{name}: the {shown}: {:?}", [r, g, b]);
         }
         assert!(r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels == drawn.pixels, "{name}: the next frame");
@@ -889,8 +890,10 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
     }
 }
 
+/// In Separations Preview, the pattern fills of a placed file, those in its symbols included, show
+/// the same plates in the art that a geometry effect makes of it as in the placed document alone.
 #[test]
-fn separations_preview_proofs_the_resources_of_placed_art_made_by_an_effect() {
+fn separations_preview_proofs_the_pattern_fills_of_placed_art_made_by_an_effect() {
     let _serial = serial();
     let original = doc_with("tiles-effect-proof", b"tiles effect proof");
     original.with_placed_art();
@@ -906,12 +909,12 @@ fn separations_preview_proofs_the_resources_of_placed_art_made_by_an_effect() {
         let expected = reference.render(&original, 100, 100, Affine::IDENTITY, &opts);
         let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
         let pixels = [60, 80].map(|x| drawn.pixel(x, 22));
-        for (pixel, x, shown) in [(pixels[0], 60, "pattern fill"), (pixels[1], 80, "symbol")] {
+        for (pixel, x, shown) in [(pixels[0], 60, "pattern fill"), (pixels[1], 80, "pattern fill of a symbol")] {
             assert_eq!(pixel, expected.pixel(x, 18), "{shown} on the {plate} plate");
         }
         if let Some(previous) = previous {
             assert_ne!(pixels[0], previous[0], "the pattern follows the selected plate");
-            assert_ne!(pixels[1], previous[1], "the symbol follows the selected plate");
+            assert_ne!(pixels[1], previous[1], "the pattern in the symbol follows the selected plate");
         }
         previous = Some(pixels);
     }
