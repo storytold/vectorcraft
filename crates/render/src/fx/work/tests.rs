@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, Symbol};
+use vectorcraft_doc::color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::{Appearance, Document, Effect, MAX_SYMBOL_NODES, Node, NodeKind, Symbol, SymbolNineSlice};
 
 use crate::fx::renderer::silhouettes;
 use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
@@ -239,5 +239,45 @@ fn a_raster_moved_with_its_object_charges_its_symbols_once() {
         assert_eq!(r.symbol_nodes, still, "{effects:?}: the frame of the move charges the same symbols");
         draw(&mut r, &at(13.5), 1_000, &live);
         assert_eq!(r.symbol_nodes, still, "{effects:?}: so does one that compares the content");
+    }
+}
+
+/// A 9-slice instance whose placed art is kept from an earlier frame needs the same room as one
+/// placed for the first time, though its art holds fewer objects than placing it allows for: a
+/// frame draws the same with a renderer that kept the art as with a new one.
+#[test]
+fn a_kept_nine_slice_instance_needs_the_room_of_a_new_one() {
+    let mut base = doc();
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+    let bar = Node::path(base.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+    let art = Arc::new(Node::group(base.alloc_id(), vec![Arc::new(bar)]));
+    base.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: art.clone() });
+    base.set_symbol_nine_slice("Bar", Some(SymbolNineSlice::default()));
+    // Too narrow for both outer columns at their own width: the middle one is empty, and the
+    // gradient bar is not drawn in it.
+    let xf = Affine::translate((60.0, 10.0)) * Affine::scale_non_uniform(0.25, 1.0);
+    let map = base.symbol_slice_map("Bar", xf).unwrap();
+    let (most, count) = (map.most_placed(&art, &base), map.place(&art, &base).count_with_masks() as u64);
+    assert!(count < most, "placing makes {count} objects of at most {most}");
+    for effects in [vec![], vec![blur()]] {
+        let mut d = base.clone();
+        let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bar".into(), xf });
+        if !effects.is_empty() {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            n.appearance.effects = effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+        }
+        let layer = Some(d.layers[0].id);
+        d.insert(layer, usize::MAX, n).unwrap();
+        let mut r = Renderer::new();
+        let first = draw(&mut r, &d, most, &plain());
+        assert!(first.pixels.iter().any(|&v| v != 0), "{effects:?}: the instance fits");
+        let charged = r.symbol_nodes;
+        let again = draw(&mut r, &d, most, &plain());
+        assert!(again.pixels == first.pixels, "{effects:?}: the kept art fits the same room");
+        assert_eq!(r.symbol_nodes, charged, "{effects:?}: and charges the same objects");
+        let fresh = draw(&mut Renderer::new(), &d, most - 1, &plain());
+        assert!(fresh.pixels.iter().all(|&v| v == 0), "{effects:?}: a new renderer has no room for the instance");
+        let warm = draw(&mut r, &d, most - 1, &plain());
+        assert!(warm.pixels == fresh.pixels, "{effects:?}: nor has one that kept its art");
     }
 }
