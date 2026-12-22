@@ -39,6 +39,11 @@ impl OwnerProfiles {
             _ => f(),
         }
     }
+
+    /// The owner's profiles as of its last change, also once it has closed. `None` before they are known.
+    pub(super) fn last_known(&self) -> Option<Arc<cms::Cms>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).profiles.clone()
+    }
 }
 
 #[derive(Clone, Debug)]

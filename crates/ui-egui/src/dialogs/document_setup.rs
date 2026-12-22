@@ -969,6 +969,29 @@ mod tests {
         assert!(panel.shows("Setup blue"), "the picker lists the swatches of the drawing the dialog opened on");
     }
 
+    /// Once the drawing the dialog opened on has closed, a picker opened from a grid color reads that color's RGB
+    /// numbers through the closed drawing's profile, as the dialog's swatch does.
+    #[test]
+    fn a_grid_colors_picker_keeps_the_closed_drawings_profile() {
+        use crate::tests::panel_harness::{behind_an_srgb_drawing, shows_hex};
+
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_keeps_the_closed_drawings_profile") {
+            return;
+        }
+        let mut panel = wide_space_grid("#608090");
+        let [own, _] = behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        assert_eq!(panel.app().session.documents().len(), 1, "only the front drawing is left");
+        panel.frame();
+        panel.frame();
+        assert!(shows_hex(&panel, own), "the dialog keeps the closed drawing's color");
+
+        panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
+        panel.frame();
+        let channels = ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default());
+        assert_eq!(channels, ["96", "128", "144"], "the grid color's numbers in the closed drawing's RGB space");
+    }
+
     /// A hex code typed into a grid color's field is the color the field then shows, also where the document's RGB space
     /// gives those numbers another color.
     #[test]

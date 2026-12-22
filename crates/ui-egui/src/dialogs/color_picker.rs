@@ -907,6 +907,13 @@ pub(crate) fn follow_owners(app: &VectorcraftApp) {
     }
 }
 
+/// The profiles that dialog `id`, one [`follow_owners`] serves, last had from the drawing it opened on.
+fn kept_profiles(app: &VectorcraftApp, id: DialogId) -> Option<Arc<cms::Cms>> {
+    let effect = app.effect_dialogs.effect.as_ref().filter(|open| open.id == id).map(|open| &open.cx.profiles);
+    let bound = || app.color_dialogs.bound.iter().find(|bound| bound.id == id).map(|bound| &bound.profiles);
+    effect.or_else(bound)?.last_known()
+}
+
 /// Draws each dialog's printed color rows in the nearest printable colors of its owning document.
 /// Dialogs without a recorded owner follow the active document. Screen and web colors draw as picked.
 /// The rows keep their values, and their mappings are refreshed when the openings, ownership, owner activity,
@@ -972,7 +979,8 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
 /// Once per frame (after the shell pass): opens a picker for each dialog's colour request, previews
 /// each open picker's colour on the art, hands it the screen picks, and settles the ones that
 /// closed. For a dialog bound to a background document, the child lists that document's swatches in
-/// its display colors and uses its gamut.
+/// its display colors and uses its gamut. Once that document has closed, the child still converts through the
+/// profiles the dialog shows its colors with ([`kept_profiles`]).
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
@@ -989,7 +997,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .filter(|owner| active.is_none_or(|front| front.uid != owner.uid))
             .zip(inks.as_deref())
             .map(|(st, profiles)| (st.doc.as_ref(), profiles));
-        let picker_inks = inks.as_ref().filter(|_| background.is_some());
+        let kept = if owner.is_none() { kept_profiles(app, parent) } else { None };
+        let picker_inks = inks.as_ref().filter(|_| background.is_some()).or(kept.as_ref());
         // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
         // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
         let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
