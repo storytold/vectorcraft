@@ -1585,6 +1585,40 @@ fn snapping_character_paints_joins_only_places_within_rounding() {
     assert_eq!(snapped(mirrored.clone()).stroke, mirrored.stroke);
 }
 
+/// The extent of a gradient across its vector is compared in points: a tiny change of the aspect of a
+/// long radial, conic or diamond gradient moves it by more than rounding. Snapping leaves such a
+/// gradient as it is, and an appearance with it does not compare equal.
+#[test]
+fn snapping_character_paints_compares_gradient_extents_in_points() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let style = |kind, (start, end, aspect): (f64, f64, f64)| {
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let mut gradient = GradientPaint::new(Gradient::new(kind, stops));
+        gradient.geom = Some(GradientGeom { start: Point::new(start, 0.0), end: Point::new(end, 0.0), aspect, focal: None });
+        CharStyle { fill: Paint::Gradient(Box::new(gradient)), ..Default::default() }
+    };
+    let look = |s: &CharStyle| crate::Appearance::basic(s.fill.clone(), Paint::None, 1.0);
+    let check = |kind, was, now, same: bool| {
+        let (to, from) = (style(kind, was), style(kind, now));
+        assert_ne!(from.fill, to.fill);
+        let mut snapped = from.clone();
+        snapped.snap_placed_paints(&to);
+        let expected = if same { &to } else { &from };
+        assert_eq!(snapped.fill, expected.fill, "{kind:?} at {now:?}");
+        assert_eq!(look(&from).approx_eq(&look(&to)), same, "appearance with {kind:?} at {now:?}");
+    };
+    for kind in [GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        check(kind, (0.0, 1e6, 1.0), (0.0, 1e6, 1.0 + 5e-7), false);
+        check(kind, (0.0, 1e6, 1.0), (0.0, 1e6, 1.0 + 1e-13), true);
+        check(kind, (0.0, 1.0, 1.0), (0.0, 1.0, 1.0 + 5e-7), true);
+        // The ends are within 1e-6 pt and the extents across are half a point apart.
+        check(kind, (0.0, 1.0, 1e6), (0.0, 1.0 + 5e-7, 1e6), false);
+    }
+    // A linear gradient has no extent across its vector: only its ends count.
+    check(GradientKind::Linear, (0.0, 1.0, 1.0), (0.75e-6, 1.0 - 0.75e-6, 1.0), true);
+}
+
 /// A gradient fitted to the type gives each point of the characters the same color after an uneven
 /// scale is baked. One that fits the scaled type the same way stays fitted, as all do under an even
 /// scale.
