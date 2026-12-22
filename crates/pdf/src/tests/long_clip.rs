@@ -151,8 +151,10 @@ fn a_dense_inner_path_is_divided_where_the_outer_path_shows_it() {
     let mut d = squares(1, 255, |_, _| {});
     in_bars(&mut d, 0.03, |_, _| {});
     let pdf = pdf(&d);
-    assert!(clip_outlines(&pdf).iter().all(|l| *l <= LONGEST));
-    assert!(draws(&pdf) > 1);
+    let (outlines, parts) = (clip_outlines(&pdf), draws(&pdf));
+    assert!(parts > 1);
+    assert_eq!(outlines.len(), 3 * parts, "each part has its rectangle and both paths");
+    assert!(outlines.iter().all(|l| *l <= LONGEST), "{outlines:?}");
 }
 
 /// An inner clip group that does more than clip is drawn as it is.
