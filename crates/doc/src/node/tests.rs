@@ -1520,16 +1520,32 @@ fn clipping_marks_read_only_for_their_container_kind() {
     let plain = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
     let mut clip = plain.clone();
     clip.set_clips(true);
-    for (node, overlap, wrapper) in [(path, false, false), (plain, true, false), (clip, false, true)] {
+    let frame = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let paint = Node::group(NodeId(3), vec![Arc::new(clip.clone()), Arc::new(frame)]);
+    for (node, overlap, wrapper, paint_bounds) in
+        [(path, false, false, false), (plain, true, false, false), (clip, false, true, false), (paint, true, false, true)]
+    {
         let mut value = serde_json::to_value(&node).unwrap();
         let old: Node = serde_json::from_value(value.clone()).unwrap();
-        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper, "old files have no marks");
+        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper && old.extras().clip_paint_bounds.is_none(), "old files have no marks");
         value["clip_intersect"] = true.into();
         value["clip_wrapper"] = true.into();
+        value["clip_paint_bounds"] = serde_json::json!({"clip": NodeId(2), "paint": [NodeId(4)]});
         let back: Node = serde_json::from_value(value.clone()).unwrap();
         assert_eq!((back.extras().clip_intersect, back.extras().clip_wrapper), (overlap, wrapper));
+        assert_eq!(back.clip_paint_bounds().is_some(), paint_bounds);
         let roundtrip: Node = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
         assert_eq!(roundtrip, back);
+        if paint_bounds {
+            let copy = crate::Document::new(10.0, 10.0).reid(&back);
+            let bounds = copy.clip_paint_bounds().unwrap();
+            let children = copy.children().unwrap();
+            assert_eq!(bounds.clip, children[0].id);
+            assert_eq!(bounds.paint, vec![children[1].id]);
+            let read = || serde_json::from_value::<Node>(value.clone());
+            assert!(with_node_budget(5, read).is_ok(), "four objects and one paint reference");
+            assert!(with_node_budget(4, read).is_err(), "the paint reference counts against the budget");
+        }
         value["clip_intersect"] = "invalid".into();
         assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
     }

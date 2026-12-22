@@ -1,9 +1,9 @@
 //! Selection state (objects and, for direct selection, anchors and segments; ruler guides).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{Affine, PathData};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -318,16 +318,27 @@ impl Selection {
     /// objects around every one of them leave the selection, and the objects inside those take
     /// their place. Returns whether the selection changed.
     pub fn expand_to_each(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        if self.objects.is_empty() {
+            return false;
+        }
         // The objects around each id, outermost first.
+        let ids: Vec<_> = ids.into_iter().collect();
+        // Large part selections can cover much of a document. Look up the paths together
+        // while still following the requested order, rather than looking each id up separately.
+        // On a cold document, ancestry builds the reusable lookup cache on its first lookup.
+        let paths = (ids.len() > 1 && doc.has_lookup_cache()).then(|| doc.index_paths(ids.iter().copied()));
         let chains: Vec<(NodeId, Vec<NodeId>)> = ids
             .into_iter()
             .filter_map(|id| {
-                let mut chain = doc.ancestry(id)?;
+                let mut chain = match &paths {
+                    Some(paths) => doc.ancestry_at(paths.get(&id)?)?,
+                    None => doc.ancestry(id)?,
+                };
                 chain.pop();
                 Some((id, chain))
             })
             .collect();
-        if chains.is_empty() || self.objects.is_empty() {
+        if chains.is_empty() {
             return false;
         }
         let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
@@ -496,11 +507,23 @@ impl Selection {
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        self.anchors_box_in(doc, |_| Affine::IDENTITY)
+    }
+
+    /// The box around selected anchors where the canvas draws them.
+    pub fn drawn_anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        let frames: HashMap<_, _> = crate::hit::drawn_transforms(doc, self.anchors.keys().copied()).into_iter().collect();
+        self.anchors_box_in(doc, |id| frames.get(&id).copied().unwrap_or(Affine::IDENTITY))
+    }
+
+    fn anchors_box_in(&self, doc: &Document, frame: impl Fn(NodeId) -> Affine) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
+            let frame = frame(*id);
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
+                let p = if frame == Affine::IDENTITY { a.p } else { frame * a.p };
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(p, p)));
             }
         }
         acc

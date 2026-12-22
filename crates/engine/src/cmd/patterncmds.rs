@@ -127,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Radial",
             ["Object", "Repeat"],
             None,
-            "{ids?, instances?: n (8), radius?: pt} radial repeat of the selection (or switch the selected repeat to radial) → {id}",
+            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_radial
         ),
@@ -136,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3)} grid repeat of the selection → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -145,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror",
             ["Object", "Repeat"],
             None,
-            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10)} mirror repeat of the selection → {id}",
+            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_mirror
         ),
@@ -1001,10 +1001,12 @@ pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &st
     Ok(())
 }
 
-/// Make a repeat from the selection, or switch the selected repeat's kind.
+/// Make a repeat from the selection, or switch the selected repeat's kind unless nesting is requested.
 fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
     let existing = selected_repeats(s);
-    if ids_param(p, "ids", cmd)?.is_none()
+    let nest = switch_or(p, "nest", false, cmd)?;
+    if !nest
+        && ids_param(p, "ids", cmd)?.is_none()
         && let [r] = existing.as_slice()
     {
         let r = *r;

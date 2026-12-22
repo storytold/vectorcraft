@@ -4897,6 +4897,40 @@ mod tests {
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
     }
 
+    /// A row's Color Picker over a CMYK document draws an out-of-gamut swatch as its nearest CMYK color, and over an RGB
+    /// document as it is.
+    #[test]
+    fn a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print() {
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+
+        for mode in ["cmyk", "rgb"] {
+            let mut app = app(100);
+            app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            square(&mut app, 10.0, "#808080");
+            app.run("select.all", json!({})).unwrap();
+            let mut rc = opened(app, json!({"colors": 1}));
+            rc.settled();
+            rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", Srgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }))).unwrap();
+            rc.frame().frame();
+            let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+            rc.host(|host, ctx| host.set_json_field(ctx, id, "swatches", json!(true))).unwrap().unwrap();
+            rc.settled();
+            let vivid = Color::rgb8(3, 7, 250);
+            let printable = crate::panels::color::printable_color(true, vivid);
+            let shapes = rc.frame_shapes();
+            let drawn = |color: &Color| {
+                let ink = crate::panels::c32(color);
+                shapes.iter().any(|s| matches!(s, egui::Shape::Rect(rect) if rect.fill == ink))
+            };
+            assert_eq!((drawn(&printable), drawn(&vivid)), (mode == "cmyk", mode == "rgb"), "{mode}");
+        }
+    }
+
     /// A Color Picker reopened over a row picked from a spot swatch answers the color it opened with
     /// and no swatch after Reset: the row keeps its swatch, tint and CMYK color. Another color still
     /// drops the swatch.

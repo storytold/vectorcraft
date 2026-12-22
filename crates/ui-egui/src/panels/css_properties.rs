@@ -106,14 +106,10 @@ fn shown(app: &mut VectorcraftApp, opts: &CssOptions, all: bool) -> Option<Arc<S
     }
     let (id, scope) = if all { ("css.generate", "all") } else { ("css.selection", "selection") };
     let out = app.session.execute(id, &params(opts, scope)).unwrap_or_default();
-    let rules: Vec<&str> = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str()).collect();
-    let shown = Arc::new(Shown {
-        text: rules.iter().take(MAX_SHOWN).map(|r| (*r).to_string()).collect(),
-        rules: rules.len(),
-        more: rules.len().saturating_sub(MAX_SHOWN),
-        skipped: out["skipped"].as_u64().unwrap_or(0),
-        warnings: io::notes_of(&out),
-    });
+    let mut rules = out["rules"].as_array().into_iter().flatten().filter_map(|r| r["css"].as_str());
+    let text: Vec<String> = rules.by_ref().take(MAX_SHOWN).map(str::to_owned).collect();
+    let more = rules.count();
+    let shown = Arc::new(Shown { rules: text.len() + more, text, more, skipped: out["skipped"].as_u64().unwrap_or(0), warnings: io::notes_of(&out) });
     app.canvas.css_shown = Some((key, Arc::clone(&shown)));
     Some(shown)
 }
