@@ -1044,6 +1044,14 @@ fn fill_source(f: &crate::appearance::FillLayer) -> &Paint {
     f.plate_source.as_deref().unwrap_or(&f.paint)
 }
 
+/// The paint an appearance item was given ([`fill_source`], [`source_paint`]).
+fn item_source(i: &AppearanceItem) -> &Paint {
+    match i {
+        AppearanceItem::Fill(f) => fill_source(f),
+        AppearanceItem::Stroke(s) => source_paint(s),
+    }
+}
+
 /// The paint of `ap`'s top stroke as [`source_paint`] reads it, or no paint without a stroke.
 fn top_stroke_source(ap: &Appearance) -> Paint {
     ap.stroke().map_or(Paint::None, |s| source_paint(s).clone())
@@ -1357,7 +1365,13 @@ fn lerp_appearance_prepared(
                 }
             }
         }
-        None if !(fa.is_none() && fb.is_none()) => out.set_fill(lerp_paint_on(&fa, &fb, tf, boxes)),
+        None if !(fa.is_none() && fb.is_none()) => {
+            out.set_fill(lerp_paint_on(&fa, &fb, tf, boxes));
+            // The top fills' opacities change as in stacks that match.
+            if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
+                f.opacity = lerp_f32(x.opacity, y.opacity, tf);
+            }
+        }
         None => {}
     }
     let (sa, sb) = (a.stroke_paint(), b.stroke_paint());
@@ -3109,6 +3123,15 @@ fn group_appearance(n: &Node) -> &Appearance {
     }
 }
 
+/// The opacity of the group that holds a key's members: a group's own, and 1 for a path that
+/// stands in for a group of one ([`member_group`] wraps it in an opaque group).
+fn group_opacity(n: &Node) -> f32 {
+    match &n.kind {
+        NodeKind::Group { .. } => n.opacity,
+        _ => 1.0,
+    }
+}
+
 /// Pairs of member indexes of two keys, `None` standing for a member that has no counterpart.
 type MemberPairs = Vec<(Option<usize>, Option<usize>)>;
 
@@ -3826,8 +3849,19 @@ fn point_pair_reach_with(
 /// and for a stroke a weight above 0 (as [`Appearance::has_drawn_fill`] and
 /// [`Appearance::has_drawn_stroke`] count them).
 fn paints(i: &AppearanceItem) -> bool {
+    draws_with(i, i.paint())
+}
+
+/// [`paints`] by the paint the item was given ([`item_source`]): the items that draw in the
+/// composite, those a separation plate cleared included.
+fn paints_in_composite(i: &AppearanceItem) -> bool {
+    draws_with(i, item_source(i))
+}
+
+/// Whether appearance item `i` would draw with `paint` as its paint ([`paints`]).
+fn draws_with(i: &AppearanceItem, paint: &Paint) -> bool {
     i.visible()
-        && !i.paint().is_none()
+        && !paint.is_none()
         && i.opacity() > 0.0
         && match i {
             AppearanceItem::Stroke(s) => s.width > 0.0,
@@ -3835,12 +3869,13 @@ fn paints(i: &AppearanceItem) -> bool {
         }
 }
 
-/// Pairs of `(shape slot, point item)` indexes for painted rows, matching fills and strokes in order.
-fn point_paint_pairs(point: &Appearance, shape: &Appearance) -> impl Iterator<Item = (usize, usize)> {
-    let painted_point_items = point.items.iter().enumerate().filter(|(_, item)| paints(item));
+/// Pairs of `(shape slot, point item)` indexes for the rows `painted` accepts ([`paints`], or
+/// [`paints_in_composite`]), matching fills and strokes in order.
+fn point_paint_pairs(point: &Appearance, shape: &Appearance, painted: fn(&AppearanceItem) -> bool) -> impl Iterator<Item = (usize, usize)> {
+    let painted_point_items = point.items.iter().enumerate().filter(move |(_, item)| painted(item));
     let mut fills = painted_point_items.clone().filter(|(_, item)| item.is_fill());
     let mut strokes = painted_point_items.filter(|(_, item)| !item.is_fill());
-    shape.items.iter().enumerate().filter(|(_, item)| paints(item)).filter_map(move |(slot, item)| {
+    shape.items.iter().enumerate().filter(move |(_, item)| painted(item)).filter_map(move |(slot, item)| {
         let (index, _) = if item.is_fill() { fills.next() } else { strokes.next() }?;
         Some((slot, index))
     })
@@ -3859,7 +3894,7 @@ fn paint_like(point: &mut Appearance, shape: &Appearance, boxes: Option<(Rect, R
     if let Some((from, to)) = boxes {
         taken.refit_gradients(from, to);
     }
-    for (slot, index) in point_paint_pairs(point, shape) {
+    for (slot, index) in point_paint_pairs(point, shape, paints) {
         taken.items[slot] = point.items[index].clone();
         if let (AppearanceItem::Stroke(own), AppearanceItem::Stroke(replaced)) = (&mut taken.items[slot], &shape.items[slot]) {
             own.end_arrow_subpath = replaced.end_arrow_subpath;
@@ -4611,12 +4646,17 @@ fn paint_difference(x: &Paint, y: &Paint) -> f64 {
     }
 }
 
+/// Whether `p` is a gradient or a pattern, so Smooth Color counts steps by distance.
+fn is_gradient_or_pattern(p: &Paint) -> bool {
+    matches!(p, Paint::Gradient(_) | Paint::Pattern { .. })
+}
+
 /// Largest difference (see [`paint_difference`]) between pairs of fills and strokes, or `None`
 /// when any of them is a gradient or a pattern.
 fn paints_difference(pairs: &[(&Paint, &Paint)]) -> Option<f64> {
     let mut d = 0.0f64;
     for (x, y) in pairs {
-        if [x, y].iter().any(|p| matches!(p, Paint::Gradient(_) | Paint::Pattern { .. })) {
+        if is_gradient_or_pattern(x) || is_gradient_or_pattern(y) {
             return None;
         }
         d = d.max(paint_difference(x, y));
@@ -4624,17 +4664,51 @@ fn paints_difference(pairs: &[(&Paint, &Paint)]) -> Option<f64> {
     Some(d)
 }
 
+/// Difference between two opacities (0..1), each clamped to 0..1.
+fn opacity_difference(x: f32, y: f32) -> f64 {
+    f64::from((x.clamp(0.0, 1.0) - y.clamp(0.0, 1.0)).abs())
+}
+
+/// Largest opacity difference between the top fills and between the top strokes of two
+/// appearances. Count a pair only when both rows were given paint ([`fill_source`],
+/// [`source_paint`]) and at least one is visible, so a separation plate that clears a row counts
+/// the same opacity change as the composite. Skip stroke pairs with no weight on either key.
+/// `None` when any of the rows was given a gradient or a pattern.
+fn layers_opacity_difference(a: &Appearance, b: &Appearance) -> Option<f64> {
+    let given = [a.fill().map(fill_source), b.fill().map(fill_source), a.stroke().map(source_paint), b.stroke().map(source_paint)];
+    if given.into_iter().flatten().any(is_gradient_or_pattern) {
+        return None;
+    }
+    let counts = |x: &Paint, y: &Paint, shown: bool| shown && !x.is_none() && !y.is_none();
+    let fills = a.fill().zip(b.fill()).filter(|(x, y)| counts(fill_source(x), fill_source(y), x.visible || y.visible));
+    let strokes = a.stroke().zip(b.stroke()).filter(|(x, y)| {
+        let weight = x.width > 0.0 || y.width > 0.0;
+        weight && counts(source_paint(x), source_paint(y), x.visible || y.visible)
+    });
+    let fills = fills.map_or(0.0, |(x, y)| opacity_difference(x.opacity, y.opacity));
+    Some(fills.max(strokes.map_or(0.0, |(x, y)| opacity_difference(x.opacity, y.opacity))))
+}
+
 /// Largest channel difference (0..1, see [`paint_difference`]) between the solid colors of two
-/// keys: their top fill and stroke, the runs of two text objects paired as [`lerp_text`] pairs
-/// them, and the members of keys that blend member by member as [`member_pairing`] pairs them (a
-/// path that stands in for a group of one has no group paint of its own). When a point is paired
-/// with a shape, compare the rows the point's own fills and strokes replace via [`paint_like`].
-/// `None` when any compared paint is a gradient or pattern, so Smooth Color counts steps by distance.
+/// keys, or the largest difference between their opacities when that is larger: their top fill
+/// and stroke, the runs of two text objects paired as [`lerp_text`] pairs them, and the members of
+/// keys that blend member by member as [`member_pairing`] pairs them (a path that stands in for a
+/// group of one has no group paint of its own). When a point is paired with a shape, compare the
+/// rows the point's own fills and strokes replace in the composite via [`paint_like`], those a
+/// separation plate cleared included. The opacities compared are
+/// the keys' object opacities and those of the fills and strokes compared that have a paint on both
+/// keys and show on at least one ([`layers_opacity_difference`]), so a fade from a color to the
+/// same color at 0% opacity counts like a full color change.
+/// `None` when any compared paint is a gradient or pattern, or was before a separation plate
+/// cleared it, so Smooth Color counts steps by distance.
 fn color_distance(a: &Node, b: &Node) -> Option<f64> {
     if let Some((_, pairs)) = member_pairing(a, b) {
-        // The steps' groups take the groups' own paint, and their members pair one by one.
+        // The steps' groups take the groups' own paint and opacity (a path that stands in for a
+        // group of one is wrapped in an opaque group and keeps its opacity as the member), and
+        // their members pair one by one.
         let (ga, gb) = (group_appearance(a), group_appearance(b));
         let mut d = paints_difference(&[(&ga.fill_paint(), &gb.fill_paint()), (&ga.stroke_paint(), &gb.stroke_paint())])?;
+        d = d.max(opacity_difference(group_opacity(a), group_opacity(b))).max(layers_opacity_difference(ga, gb)?);
         for (i, j) in pairs {
             if let (Some(x), Some(y)) = (i.and_then(|i| member_node(a, i)), j.and_then(|j| member_node(b, j))) {
                 d = d.max(color_distance(x, y)?);
@@ -4648,21 +4722,109 @@ fn color_distance(a: &Node, b: &Node) -> Option<f64> {
         _ => None,
     };
     let mut d = if let Some((point, shape)) = point_pair {
-        let pairs: Vec<_> = point_paint_pairs(&point.appearance, &shape.appearance)
-            .map(|(slot, index)| (point.appearance.items[index].paint(), shape.appearance.items[slot].paint()))
-            .collect();
-        paints_difference(&pairs)?
+        let rows = |painted: fn(&AppearanceItem) -> bool| {
+            let pairs = point_paint_pairs(&point.appearance, &shape.appearance, painted);
+            pairs.map(|(slot, index)| (&point.appearance.items[index], &shape.appearance.items[slot]))
+        };
+        // Gradients and opacities pair as in the composite, rows a separation plate cleared
+        // included. Colors pair as the steps on the plate mix them.
+        let mut d = 0.0f64;
+        for (x, y) in rows(paints_in_composite) {
+            if is_gradient_or_pattern(item_source(x)) || is_gradient_or_pattern(item_source(y)) {
+                return None;
+            }
+            d = d.max(opacity_difference(x.opacity(), y.opacity()));
+        }
+        rows(paints).fold(d, |d, (x, y)| d.max(paint_difference(x.paint(), y.paint())))
     } else {
         paints_difference(&[(&a.appearance.fill_paint(), &b.appearance.fill_paint()), (&a.appearance.stroke_paint(), &b.appearance.stroke_paint())])?
+            .max(layers_opacity_difference(&a.appearance, &b.appearance)?)
     };
+    d = d.max(opacity_difference(a.opacity, b.opacity));
     if let (NodeKind::Text(x), NodeKind::Text(y)) = (&a.kind, &b.kind) {
         // The runs `lerp_text` pairs: those of `x` and of `y` at the middle of each run of either.
         for u in run_middles(&x.runs).into_iter().chain(run_middles(&y.runs)) {
             let (Some(rx), Some(ry)) = (run_at(x, u), run_at(y, u)) else { continue };
+            let sources = [&rx.style, &ry.style].into_iter().flat_map(|s| [&s.fill_plate_source, &s.stroke_plate_source]);
+            if sources.filter_map(|p| p.as_deref()).any(is_gradient_or_pattern) {
+                return None;
+            }
             d = d.max(paints_difference(&[(&rx.style.fill, &ry.style.fill), (&rx.style.stroke, &ry.style.stroke)])?);
         }
     }
     d.is_finite().then_some(d)
+}
+
+/// The visible bounds Smooth Color counts a key's steps from: [`Node::visual_bounds`] with the
+/// paints that a separation plate cleared put back, so a stroke the plate does not print takes up
+/// the same room as in the composite.
+fn counted_bounds(n: &Node) -> Option<Rect> {
+    with_cleared_paints(n).as_ref().unwrap_or(n).visual_bounds()
+}
+
+/// `n` with the paints that a separation plate cleared in its subtree put back, or `None` when
+/// the plate cleared none there. Members without a cleared paint stay shared with `n`.
+fn with_cleared_paints(n: &Node) -> Option<Node> {
+    let members = n.children().into_iter().flatten().enumerate();
+    let restored: Vec<_> = members.filter_map(|(i, c)| Some((i, Arc::new(with_cleared_paints(c)?)))).collect();
+    let own = has_cleared_paint(n);
+    if !own && restored.is_empty() {
+        return None;
+    }
+    let mut given = n.clone();
+    if own {
+        restore_cleared_paints(&mut given);
+    }
+    if let Some(slots) = given.children_mut() {
+        for (i, c) in restored {
+            if let Some(slot) = slots.get_mut(i) {
+                *slot = c;
+            }
+        }
+    }
+    Some(given)
+}
+
+/// Whether a separation plate cleared a paint of `n` itself.
+fn has_cleared_paint(n: &Node) -> bool {
+    let cleared = |ap: &Appearance| ap.items.iter().any(|i| i.paint().is_none() && !item_source(i).is_none());
+    let cleared_style = |s: &crate::CharStyle| {
+        let fill = s.fill.is_none() && s.fill_plate_source.is_some();
+        fill || (s.stroke.is_none() && s.stroke_plate_source.is_some())
+    };
+    let in_text = match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().is_some_and(cleared) || t.runs.iter().any(|r| cleared_style(&r.style)),
+        _ => false,
+    };
+    in_text || cleared(&n.appearance)
+}
+
+/// Give the rows and text runs of `n` itself back the paints a separation plate cleared.
+fn restore_cleared_paints(n: &mut Node) {
+    let restore = |paint: &mut Paint, source: Option<&Paint>| {
+        if paint.is_none()
+            && let Some(source) = source
+        {
+            *paint = source.clone();
+        }
+    };
+    let restore_rows = |ap: &mut Appearance| {
+        for item in &mut ap.items {
+            match item {
+                AppearanceItem::Fill(f) => restore(&mut f.paint, f.plate_source.as_deref()),
+                AppearanceItem::Stroke(s) => restore(&mut s.paint, s.plate_source.as_deref()),
+            }
+        }
+    };
+    restore_rows(&mut n.appearance);
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint.as_deref_mut().into_iter().for_each(restore_rows);
+        for run in &mut t.runs {
+            let style = &mut run.style;
+            restore(&mut style.fill, style.fill_plate_source.as_deref());
+            restore(&mut style.stroke, style.stroke_plate_source.as_deref());
+        }
+    }
 }
 
 /// Smooth Color's steps between two keys by distance: the largest distance between their
@@ -4689,7 +4851,7 @@ fn spatial_steps(ba: Rect, bb: Rect) -> usize {
     ((q + 0.5).floor() - 1.0).clamp(1.0, 1000.0) as usize
 }
 
-/// `255 × d` steps for a color difference `d` (see [`color_distance`]), a half step rounding down,
+/// `255 × d` steps for a color or opacity difference `d` (see [`color_distance`]), a half step rounding down,
 /// from 1 to 254.
 fn level_steps(d: f64) -> f64 {
     // The tolerance keeps a difference that lands on a half step (128 of 256 RGB values gives
@@ -4697,7 +4859,7 @@ fn level_steps(d: f64) -> f64 {
     (255.0 * d - 0.5 - 1e-4).ceil().clamp(1.0, 254.0)
 }
 
-/// Smooth Color's steps between two keys whose colors differ by `d` (see [`color_distance`]):
+/// Smooth Color's steps between two keys whose colors or opacities differ by `d` (see [`color_distance`]):
 /// [`level_steps`], and at most eight per point of the largest of the keys' widths and heights
 /// and the distance between their centers along either axis.
 fn color_steps(d: f64, ba: Rect, bb: Rect) -> usize {
@@ -4712,9 +4874,9 @@ fn color_steps(d: f64, ba: Rect, bb: Rect) -> usize {
 }
 
 /// Number of intermediate steps between two keys. Specified Distance counts along the spine, `len`
-/// long between them. Smooth Color counts from the keys' colors and visible bounds, whatever the
-/// spine: keys whose colors differ make [`color_steps`] ([`level_steps`] when either key has no
-/// bounds), and others make [`spatial_steps`] (1 when either key has no bounds).
+/// long between them. Smooth Color counts from the keys' colors, opacities, and visible bounds,
+/// whatever the spine: keys whose colors or opacities differ make [`color_steps`] ([`level_steps`]
+/// when either key has no bounds), and others make [`spatial_steps`] (1 when either key has no bounds).
 pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
@@ -4723,12 +4885,12 @@ pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> 
             ((len / d).round() as i64 - 1).clamp(0, 1000) as usize
         }
         BlendSpacing::SmoothColor => {
-            let bounds = a.visual_bounds().zip(b.visual_bounds());
+            let bounds = counted_bounds(a).zip(counted_bounds(b));
             match (color_distance(a, b), bounds) {
-                // Colors that differ by less than a thousandth of a step count as the same.
+                // Color or opacity differences below a thousandth of a step count as zero.
                 (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
                 (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
-                // Same colors, gradients and patterns: the distance between the objects.
+                // Same colors and opacities, gradients and patterns: the distance between the objects.
                 (_, Some((ba, bb))) => spatial_steps(ba, bb),
                 (_, None) => 1,
             }
@@ -5579,10 +5741,10 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
 }
 
 /// Most steps `spacing` makes between keys `a` and `b`, whatever their size and distance
-/// ([`blend_step_count`]'s clamps). A copy of a blend is moved and scaled, never recolored
-/// ([`Shape::Other`]), so Smooth Color between colors that differ makes no more than their color
-/// change asks for, whatever the copy's scale or rotation. By distance, a copy turned by Align to
-/// Path can measure its edges differently, so it counts as up to 1000.
+/// ([`blend_step_count`]'s clamps). A copy of a blend keeps its colors and opacities
+/// ([`Shape::Other`]), so when Smooth Color counts by color or opacity, it makes no more steps
+/// than that difference asks for at any scale or rotation. A copy turned by Align to Path can
+/// measure its edges differently, so it counts as up to 1000.
 fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
@@ -6063,7 +6225,7 @@ pub fn blend_steps_made(n: &Node) -> usize {
 
 /// Does each pair of `keys` blended with `spec` ask for the same number of steps
 /// ([`blend_step_count`]) when each coordinate it counts from moves by up to `length` points and,
-/// for Smooth Color, the difference between keys of different colors by up to `color` (0 to 1)?
+/// for Smooth Color, a nonzero color or opacity difference changes by up to `color` (0 to 1)?
 /// False when a count sits that close to where it changes, and for Smooth Color by distance when
 /// the keys are at most `4 × length` wide or high. Specified Steps always asks for the same number.
 pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, color: f64) -> bool {
@@ -6084,15 +6246,15 @@ pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, co
 }
 
 /// [`blend_steps_settled`] for one pair of Smooth Color keys. Each count [`blend_step_count`]
-/// takes grows with what it counts from (the color difference, the keys' reach, the distance
-/// between their edges in key sizes), so the pair is settled when the least and the most of
-/// these ask for the same count.
+/// takes grows with what it counts from (the color or opacity difference, the keys' reach,
+/// the distance between their edges in key sizes), so the pair is settled when the least and
+/// the most of these ask for the same count.
 fn smooth_color_settled(a: &Node, b: &Node, length: f64, color: f64) -> bool {
-    let bounds = a.visual_bounds().zip(b.visual_bounds());
+    let bounds = counted_bounds(a).zip(counted_bounds(b));
     let by_level = |d: f64| level_steps(d.max(0.0)) as usize;
     match (color_distance(a, b), bounds) {
-        // Colors that differ, but by too little to count, or by little more: moving them may cross
-        // where they stop counting as the same. (The same colors stay the same.)
+        // A small color or opacity difference may cross the threshold for counting by distance.
+        // Matching colors and opacities stay matched.
         (Some(d), _) if d > 0.0 && d * 255.0 <= 1e-3 + color * 255.0 => false,
         (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => {
             let (ca, cb) = (ba.center(), bb.center());
@@ -13154,6 +13316,307 @@ mod tests {
         let blue = Color::rgb8(0, 0, 255);
         for (from, to) in [(gradient(red, blue), gradient(red, blue)), (gradient(red, blue), gradient(blue, red))] {
             assert_eq!(blend_step_count(&shaded((50.0, 150.0), from), &shaded((250.0, 150.0), to), BlendSpacing::SmoothColor, 200.0), 9);
+        }
+    }
+
+    /// Smooth Color counts a change of object, fill or stroke opacity like a change of color, so a
+    /// fade from a color to the same color at 0% opacity gets as many steps as a full color change.
+    #[test]
+    fn smooth_color_counts_a_change_of_opacity_like_a_change_of_color() {
+        let red = Color::rgb8(255, 0, 0);
+        let key = |x: f64| smooth_key((x, 150.0), (20.0, 20.0), Paint::solid(red), Paint::solid(red), 1.0);
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        assert_eq!(steps(&key(50.0), &key(250.0)), 9, "the same color and opacity count by distance");
+        for (opacity, want) in [(0.0, 254), (0.5, 127)] {
+            let mut faded = key(250.0);
+            faded.opacity = opacity;
+            assert_eq!(steps(&key(50.0), &faded), want, "object opacity {opacity}");
+            assert_eq!(steps(&faded, &key(50.0)), want, "object opacity {opacity}, reversed");
+        }
+        let mut faded_fill = key(250.0);
+        faded_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert_eq!(steps(&key(50.0), &faded_fill), 254, "fill opacity");
+        let mut faded_stroke = key(250.0);
+        faded_stroke.appearance.stroke_mut().unwrap().opacity = 0.0;
+        assert_eq!(steps(&key(50.0), &faded_stroke), 254, "stroke opacity");
+        assert_eq!(most_steps(&key(50.0), &faded_stroke, BlendSpacing::SmoothColor), 254, "a copy counts the opacity change too");
+        faded_stroke.appearance.stroke_mut().unwrap().width = 0.0;
+        assert_eq!(steps(&key(50.0), &faded_stroke), 254, "stroke opacity with weight on one key");
+        let mut unpainted_stroke = smooth_key((250.0, 150.0), (20.0, 20.0), Paint::solid(red), Paint::None, 1.0);
+        unpainted_stroke.appearance.stroke_mut().unwrap().opacity = 0.0;
+        assert_eq!(steps(&key(50.0), &unpainted_stroke), 9, "a stroke with paint on one key");
+        let hidden_stroke = |x: f64, opacity: f32| {
+            let mut k = key(x);
+            let stroke = k.appearance.stroke_mut().unwrap();
+            (stroke.visible, stroke.opacity) = (false, opacity);
+            k
+        };
+        assert_eq!(steps(&hidden_stroke(50.0, 1.0), &hidden_stroke(250.0, 0.0)), 9, "a stroke hidden on both keys");
+        let weightless = |x: f64| smooth_key((x, 150.0), (20.0, 20.0), Paint::solid(red), Paint::solid(red), 0.0);
+        let mut weightless_faded = weightless(250.0);
+        weightless_faded.appearance.stroke_mut().unwrap().opacity = 0.0;
+        assert_eq!(steps(&weightless(50.0), &weightless_faded), 9, "the opacity of a stroke with no weight on either key");
+        let mut out_of_range = key(250.0);
+        out_of_range.opacity = 3.0;
+        assert_eq!(steps(&key(50.0), &out_of_range), 9, "opacities compare within 0 to 1");
+        let hidden_fill = |x: f64, opacity: f32| {
+            let mut k = key(x);
+            let fill = k.appearance.fill_mut().unwrap();
+            (fill.visible, fill.opacity) = (false, opacity);
+            k
+        };
+        assert_eq!(steps(&hidden_fill(50.0, 1.0), &hidden_fill(250.0, 0.0)), 9, "a fill hidden on both keys");
+        assert_eq!(steps(&key(50.0), &hidden_fill(250.0, 0.0)), 254, "a fill hidden on one key");
+    }
+
+    /// A separation plate clears the paint of an overprinting row it does not print and keeps the
+    /// paint the row was given as its source. A fade of that row counts as it does in the composite.
+    #[test]
+    fn smooth_color_counts_the_opacity_of_rows_a_plate_clears() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let key = |x: f64| smooth_key((x, 150.0), (20.0, 20.0), red.clone(), red.clone(), 1.0);
+        let clear_fill = |k: &mut Node| {
+            let fill = k.appearance.fill_mut().unwrap();
+            fill.plate_source = Some(Box::new(std::mem::replace(&mut fill.paint, Paint::None)));
+        };
+        let clear_stroke = |k: &mut Node| {
+            let stroke = k.appearance.stroke_mut().unwrap();
+            stroke.plate_source = Some(Box::new(std::mem::replace(&mut stroke.paint, Paint::None)));
+        };
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        for (cleared_a, cleared_b) in [(true, false), (false, true), (true, true)] {
+            let (mut a, mut b) = (key(50.0), key(250.0));
+            b.appearance.fill_mut().unwrap().opacity = 0.0;
+            assert_eq!(steps(&a, &b), 254, "the composite fill");
+            if cleared_a {
+                clear_fill(&mut a);
+            }
+            if cleared_b {
+                clear_fill(&mut b);
+            }
+            assert_eq!(steps(&a, &b), 254, "a fill cleared on the keys ({cleared_a}, {cleared_b})");
+
+            let (mut a, mut b) = (key(50.0), key(250.0));
+            b.appearance.stroke_mut().unwrap().opacity = 0.0;
+            assert_eq!(steps(&a, &b), 254, "the composite stroke");
+            if cleared_a {
+                clear_stroke(&mut a);
+            }
+            if cleared_b {
+                clear_stroke(&mut b);
+            }
+            assert_eq!(steps(&a, &b), 254, "a stroke cleared on the keys ({cleared_a}, {cleared_b})");
+        }
+    }
+
+    /// Keys with a gradient count by distance in the composite, so they do on a plate that clears
+    /// the gradient too, whatever opacity changes between them.
+    #[test]
+    fn smooth_color_counts_by_distance_when_a_plate_clears_a_gradient() {
+        let gradient = || Paint::Gradient(Box::new(red_to_blue(GradientKind::Linear)));
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        let key = |x: f64, opacity: f32| {
+            let mut k = smooth_key((x, 150.0), (20.0, 20.0), gradient(), Paint::solid(Color::BLACK), 1.0);
+            k.appearance.fill_mut().unwrap().opacity = opacity;
+            k
+        };
+        let clear = |mut k: Node| {
+            let fill = k.appearance.fill_mut().unwrap();
+            fill.plate_source = Some(Box::new(std::mem::replace(&mut fill.paint, Paint::None)));
+            k
+        };
+        let composite = steps(&key(50.0, 1.0), &key(250.0, 0.0));
+        assert!(composite < 20, "{composite} steps by distance");
+        assert_eq!(steps(&clear(key(50.0, 1.0)), &clear(key(250.0, 0.0))), composite, "a fading fill");
+
+        let text = |x: f64, opacity: f32| {
+            let style = crate::CharStyle { fill: gradient(), ..Default::default() };
+            let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 150.0), "Hi", style))));
+            n.opacity = opacity;
+            n
+        };
+        let clear_run = |mut n: Node| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("text") };
+            let style = &mut t.runs[0].style;
+            style.fill_plate_source = Some(Box::new(std::mem::replace(&mut style.fill, Paint::None)));
+            n
+        };
+        let composite = steps(&text(50.0, 1.0), &text(250.0, 0.0));
+        assert!(composite < 100, "{composite} text steps by distance");
+        assert_eq!(steps(&clear_run(text(50.0, 1.0)), &clear_run(text(250.0, 0.0))), composite, "a fading text object");
+    }
+
+    /// `n` with the fill (`fill`) or the stroke of its top row cleared as a separation plate that
+    /// does not print it clears it.
+    fn plate_cleared(mut n: Node, fill: bool) -> Node {
+        let (paint, source) = if fill {
+            let row = n.appearance.fill_mut().unwrap();
+            (&mut row.paint, &mut row.plate_source)
+        } else {
+            let row = n.appearance.stroke_mut().unwrap();
+            (&mut row.paint, &mut row.plate_source)
+        };
+        *source = Some(Box::new(std::mem::replace(paint, Paint::None)));
+        n
+    }
+
+    /// A point pairs with the rows of a shape as in the composite when a separation plate clears
+    /// one of them on either key.
+    #[test]
+    fn smooth_color_pairs_a_point_with_rows_a_plate_clears() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        let shape = |fill: &Paint, opacity: f32| {
+            let mut n = smooth_key((0.0, 0.0), (40.0, 40.0), fill.clone(), Paint::solid(Color::BLACK), 2.0);
+            n.appearance.fill_mut().unwrap().opacity = opacity;
+            n
+        };
+        let point = |fill: &Paint| {
+            let appearance = Appearance::basic(fill.clone(), Paint::solid(Color::BLACK), 2.0);
+            Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)), appearance)
+        };
+        assert_eq!(steps(&point(&red), &shape(&red, 0.5)), 127, "the composite fill");
+        for (point, shape) in [
+            (plate_cleared(point(&red), true), shape(&red, 0.5)),
+            (point(&red), plate_cleared(shape(&red, 0.5), true)),
+            (plate_cleared(point(&red), true), plate_cleared(shape(&red, 0.5), true)),
+        ] {
+            assert_eq!(steps(&point, &shape), 127, "a cleared fill");
+            assert_eq!(steps(&shape, &point), 127, "a cleared fill, reversed");
+        }
+
+        let gradient = Paint::Gradient(Box::new(red_to_blue(GradientKind::Linear)));
+        let mut faded = shape(&gradient, 1.0);
+        faded.opacity = 0.0;
+        let composite = steps(&point(&gradient), &faded);
+        assert!(composite < 20, "{composite} steps by distance");
+        assert_eq!(steps(&plate_cleared(point(&gradient), true), &faded), composite, "a gradient cleared on the point");
+        assert_eq!(steps(&plate_cleared(point(&gradient), true), &plate_cleared(faded, true)), composite, "a gradient cleared on both keys");
+
+        // With its first fill cleared, the point's second fill mixes with the shape's first.
+        let two_fills = |mut n: Node| {
+            n.appearance.items = [&red, &Paint::solid(Color::WHITE)].map(|p| AppearanceItem::Fill(crate::FillLayer::new(p.clone()))).into();
+            n
+        };
+        let mut plate = two_fills(point(&red));
+        assert!(steps(&plate, &two_fills(shape(&red, 1.0))) < 20, "the composite's fills match");
+        let AppearanceItem::Fill(first) = &mut plate.appearance.items[0] else { panic!("a fill") };
+        first.plate_source = Some(Box::new(std::mem::replace(&mut first.paint, Paint::None)));
+        assert_eq!(steps(&plate, &two_fills(shape(&red, 1.0))), 254, "the plate mixes white with red");
+    }
+
+    /// The distance between keys is measured in their composite sizes on a plate that clears
+    /// their strokes, inside groups and on text too.
+    #[test]
+    fn smooth_color_measures_keys_with_the_strokes_a_plate_clears() {
+        let gradient = || Paint::Gradient(Box::new(red_to_blue(GradientKind::Linear)));
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        let key = |x: f64| smooth_key((x, 150.0), (20.0, 20.0), Paint::solid(Color::BLACK), gradient(), 20.0);
+        let cleared = |x: f64| plate_cleared(key(x), false);
+        assert_eq!(steps(&key(50.0), &key(250.0)), 4, "the composite");
+        assert_eq!(steps(&cleared(50.0), &cleared(250.0)), 4, "cleared strokes");
+        let grouped = |n: Node| Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(n)], clip: false });
+        assert_eq!(steps(&grouped(cleared(50.0)), &grouped(cleared(250.0))), 4, "cleared strokes in groups");
+        let plain = grouped(key(50.0));
+        assert!(with_cleared_paints(&plain).is_none(), "nothing is copied without a cleared paint");
+
+        let text = |x: f64, plate: bool| {
+            let mut style = crate::CharStyle { stroke: gradient(), stroke_width: 20.0, ..Default::default() };
+            if plate {
+                style.stroke_plate_source = Some(Box::new(std::mem::replace(&mut style.stroke, Paint::None)));
+            }
+            Node::new(NodeId(4), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(x, 150.0), "Hi", style))))
+        };
+        let composite = steps(&text(50.0, false), &text(250.0, false));
+        assert_eq!(steps(&text(50.0, true), &text(250.0, true)), composite, "a cleared character stroke");
+        let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..Default::default() };
+        let settled = |a: Node, b: Node| blend_steps_settled(&[Arc::new(a), Arc::new(b)], &spec, 1.0, 0.0);
+        assert!(settled(key(50.0), key(250.0)), "the composite count is settled");
+        assert!(settled(cleared(50.0), cleared(250.0)), "the count with cleared strokes is settled");
+    }
+
+    /// When the keys' stacks differ, the steps' top fill still fades from one key's fill opacity
+    /// to the other's.
+    #[test]
+    fn a_top_fill_fades_its_opacity_when_the_stacks_differ() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let a = Appearance::basic(red.clone(), Paint::None, 0.0);
+        let mut b = Appearance::basic(red, Paint::None, 0.0);
+        b.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0)));
+        b.fill_mut().unwrap().opacity = 0.0;
+        assert!(!appearance_stacks_match(&a, &b));
+        for (t, want) in [(0.25, 0.75), (0.75, 0.25)] {
+            let step = lerp_appearance(&a, &b, t);
+            assert_eq!(step.fill().map(|f| f.opacity), Some(want), "at {t}");
+        }
+    }
+
+    #[test]
+    fn a_top_fill_with_a_plate_source_fades_its_opacity_when_the_stacks_differ() {
+        let red = Paint::solid(Color::rgb8(255, 0, 0));
+        let mut a = Appearance::basic(Paint::None, Paint::None, 0.0);
+        a.fill_mut().unwrap().plate_source = Some(Box::new(red.clone()));
+        let mut b = Appearance::basic(red, Paint::None, 0.0);
+        b.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0)));
+        b.fill_mut().unwrap().opacity = 0.0;
+        assert!(!appearance_stacks_match(&a, &b));
+        assert_eq!(painted_against_none(&top_fill_source(&a), &top_fill_source(&b), 0.25), None);
+        let step = lerp_appearance(&a, &b, 0.25);
+        assert_eq!(step.fill().map(|f| f.opacity), Some(0.75));
+    }
+
+    #[test]
+    fn a_top_pattern_fill_has_the_same_opacity_whether_or_not_the_stacks_match() {
+        let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let a = Appearance::basic(pattern.clone(), Paint::None, 0.0);
+        let mut matching_b = Appearance::basic(Paint::None, Paint::None, 0.0);
+        matching_b.fill_mut().unwrap().opacity = 0.0;
+        let mut b = matching_b.clone();
+        b.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 1.0)));
+        assert!(appearance_stacks_match(&a, &matching_b));
+        assert!(!appearance_stacks_match(&a, &b));
+        let matching_step = lerp_appearance(&a, &matching_b, 0.25);
+        let step = lerp_appearance(&a, &b, 0.25);
+        assert_eq!(step.fill_paint(), pattern);
+        let opacity = step.fill().map(|f| f.opacity);
+        assert_eq!(opacity, matching_step.fill().map(|f| f.opacity));
+        assert_eq!(opacity, Some(0.75));
+    }
+
+    /// Smooth Color reads the opacity of groups and of their members, and of a point's rows
+    /// against the rows they replace on a shape.
+    #[test]
+    fn smooth_color_reads_the_opacity_of_groups_members_and_points() {
+        let red = Color::rgb8(255, 0, 0);
+        let square = |x: f64, opacity: f32| {
+            let mut s = smooth_key((x, 150.0), (20.0, 20.0), Paint::solid(red), Paint::None, 0.0);
+            s.opacity = opacity;
+            Arc::new(s)
+        };
+        let group = |x: f64, member: f32| Node::new(NodeId(1), NodeKind::Group { children: vec![square(x, 1.0), square(x, member)], clip: false });
+        let steps = |a: &Node, b: &Node| blend_step_count(a, b, BlendSpacing::SmoothColor, 200.0);
+        assert_eq!(steps(&group(50.0, 1.0), &group(250.0, 1.0)), 9, "groups of the same opacity");
+        assert_eq!(steps(&group(50.0, 1.0), &group(250.0, 0.0)), 254, "a member that fades out");
+        let mut faded_group = group(250.0, 1.0);
+        faded_group.opacity = 0.0;
+        assert_eq!(steps(&group(50.0, 1.0), &faded_group), 254, "a group that fades out");
+        let mut filled_group = Node::new(NodeId(1), NodeKind::Group { children: vec![square(50.0, 1.0), square(250.0, 1.0)], clip: false });
+        filled_group.appearance.set_fill(Paint::solid(red));
+        let mut faded_group_fill = filled_group.clone();
+        faded_group_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert_eq!(steps(&filled_group, &faded_group_fill), 254, "a group's own fill opacity");
+        let half = |x: f64| Arc::unwrap_or_clone(square(x, 0.5));
+        let wrapped = Node::new(NodeId(1), NodeKind::Group { children: vec![square(50.0, 0.5)], clip: false });
+        assert!(member_pairing(&wrapped, &half(250.0)).is_some());
+        for (a, b) in [(&wrapped, &half(250.0)), (&half(250.0), &wrapped)] {
+            assert_eq!(steps(a, b), 9, "a path in an opaque wrapper against the same path in an opaque group");
+        }
+        let stroked = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, Paint::solid(Color::BLACK), 2.0);
+        let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        appearance.stroke_mut().unwrap().opacity = 0.5;
+        let point = Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)), appearance);
+        for (a, b) in [(&stroked, &point), (&point, &stroked)] {
+            assert_eq!(steps(a, b), 127, "a point's stroke at half the shape's stroke opacity");
         }
     }
 

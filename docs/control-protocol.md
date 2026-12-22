@@ -574,8 +574,8 @@ toolbars Tab hid are turned off. A toolbar's ••• button
 `toolbar.addTool`, `toolbar.removeTool` and `toolbar.reset` with `toolbar` edit it. The + button above the •••
 button (Add Tool…) opens a menu of every tool under the drawer's headings: a click on a tool runs `toolbar.addTool
 {tool, toolbar}`, which puts it at the end, and the tools under its Remove Tool heading run `toolbar.removeTool
-{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens under the + button,
-or beside the toolbar, when it fits there, with the preference `addToolMenuBeside` on. Turning on
+{tool, toolbar}`; the tools already in the toolbar are dimmed under their headings. The menu opens beside the
+toolbar, level with the + button, or under or over the + button's row when it fits on neither side. Turning on
 `addToolSubmenus` places the tools and their headings in the Add Tool submenu. The drawer has no Show section
 there. The same menu's Add Command submenu searches the Command Palette's results other than tools, and a pick runs
 `toolbar.addCommand {command, toolbar}`, which puts a command button at the end of the toolbar, after its tools;
@@ -1321,6 +1321,10 @@ drags its points (a press on a point focuses it, and a press on one of the focus
 handle); a Mesh tool click inside a mesh envelope adds a row and a column. While an envelope or its content is
 selected the Control bar shows its controls (Edit Envelope / Edit Contents, warp style, orientation, bend and
 distortions or mesh rows and columns, Reset, Envelope Options); each runs an `object.envelope.*` command.
+
+## Retype commands
+
+The open window supports `ui.retype` to show the Retype panel. `type.retypeFonts` lists matching fonts for supported selected outlines and readable placed images. The separate `type.retype` command converts supported lettering to editable type when its matching and placement checks succeed. See [Retype panel](mcp.md#retype-panel) for the query's results and matching scope. Opening the panel and finding matching fonts leave the selected artwork unchanged.
 
 ## OpenType feature values in text commands
 
