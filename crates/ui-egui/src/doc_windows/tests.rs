@@ -190,6 +190,7 @@ fn tab_menu_opens_by_where_the_secondary_button_was_released() {
     let shapes = frame(&mut app, &ctx, vec![]);
     let tab = tab_at(&shapes, &app.session.documents()[0].title());
     let room = pos2(strip(&ctx).right() - 20.0, tab.y);
+    let below = pos2(room.x, strip(&ctx).bottom() + 200.0);
     let mut release_then_move = |at: Pos2, to: Pos2| {
         let secondary =
             |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
@@ -201,6 +202,7 @@ fn tab_menu_opens_by_where_the_secondary_button_was_released() {
     };
 
     assert!(!release_then_move(tab, room), "a release on a tab leaves the menu closed");
+    assert!(!release_then_move(below, room), "a release below the strip leaves the menu closed");
     assert!(release_then_move(room, tab), "a release beside the tabs opens the menu");
 }
 

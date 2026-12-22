@@ -123,11 +123,18 @@ impl TabCommand {
 }
 
 /// Secondary clicks on the tabs themselves leave the strip's context menu closed. The place of the release decides,
-/// also when the pointer moves on or off a tab later in the same pass.
+/// also when the pointer moves on or off a tab, or onto the strip, later in the same pass.
 fn empty_tab_menu(app: &VectorcraftApp, ui: &mut Ui, out: &craft::ui::tabs::DocumentTabsOutput<Win>, window: Option<Win>) -> Option<TabCommand> {
+    use craft::ui::contract::overlay::Opener;
+
     let anchor = &out.response;
-    if out.empty_context_release.is_none() && craft::ui::contract::overlay::Opener::context_release_at(anchor).is_some() {
-        return None;
+    if out.empty_context_release.is_none() && Opener::context_key_at(anchor).is_none() {
+        let on_tab = Opener::context_release_at(anchor).is_some();
+        // The strip asks for its menu when the pointer ends the pass over it, wherever the button came up.
+        let moved_on = anchor.hovered() && ui.input(|i| i.pointer.button_released(egui::PointerButton::Secondary));
+        if on_tab || moved_on {
+            return None;
+        }
     }
     let can_consolidate = app.ui.tiled || !doc_windows::floating_windows(app).is_empty();
     let shown = window.or_else(|| doc_windows::tab_window(app).filter(|_| !crate::menus::home_showing(app)));
