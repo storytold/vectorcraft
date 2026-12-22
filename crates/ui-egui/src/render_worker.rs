@@ -126,6 +126,11 @@ impl Queue {
         let _replaced = lock(&waiting).replace(job);
         !matches!(self.signal.try_send(()), Err(TrySendError::Disconnected(())))
     }
+
+    /// True once the worker thread's end of the jobs has been dropped: the thread has ended.
+    fn ended(&self) -> bool {
+        self.waiting.strong_count() == 0
+    }
 }
 
 /// The worker thread's end of the jobs: the one that waits, and a signal that one was put there.
@@ -170,6 +175,7 @@ pub struct Worker {
     tx: Queue,
     rx: Receiver<Completion>,
     pub pending: Option<CacheKey>,
+    disconnected: bool,
 }
 
 impl Worker {
@@ -213,7 +219,7 @@ impl Worker {
                 }
             })
             .ok()?;
-        Some(Self { tx, rx, pending: None })
+        Some(Self { tx, rx, pending: None, disconnected: false })
     }
 
     /// A controlled worker: tests receive jobs and decide when a frame completes.
@@ -221,7 +227,7 @@ impl Worker {
     pub(crate) fn test_channel() -> (Self, Jobs, TestDoneSender) {
         let (tx, jobs) = Jobs::channel();
         let (done_tx, rx) = channel();
-        (Self { tx, rx, pending: None }, jobs, TestDoneSender(done_tx))
+        (Self { tx, rx, pending: None, disconnected: false }, jobs, TestDoneSender(done_tx))
     }
 
     /// Queue `job` in place of the one that waits, unless the job pending is the same frame.
@@ -231,8 +237,29 @@ impl Worker {
             return false;
         }
         self.pending = Some(job.key.clone());
-        // A worker that has stopped renders nothing: the canvas keeps the frame it shows.
-        self.tx.send(job)
+        let sent = self.tx.send(job);
+        if !sent {
+            self.mark_disconnected();
+        }
+        sent
+    }
+
+    fn mark_disconnected(&mut self) {
+        self.pending = None;
+        self.disconnected = true;
+    }
+
+    /// The completions' sending end has been dropped. The worker counts as disconnected only once
+    /// its thread's end of the jobs is gone too, since a controlled worker's jobs can outlive it.
+    fn completions_closed(&mut self) {
+        if self.tx.ended() {
+            self.mark_disconnected();
+        }
+    }
+
+    /// The render thread has shut down; draw subsequent frames on the caller.
+    pub(crate) fn disconnected(&self) -> bool {
+        self.disconnected
     }
 
     /// The newest finished frame, if any.
@@ -242,8 +269,14 @@ impl Worker {
 
     /// The newest finished frame, waiting up to `timeout` for one when none has finished yet.
     pub fn wait(&mut self, timeout: std::time::Duration) -> Option<Done> {
-        let first = self.rx.try_recv().ok().or_else(|| self.rx.recv_timeout(timeout).ok())?;
-        self.newest(Some(first))
+        match self.rx.recv_timeout(timeout) {
+            Ok(first) => self.newest(Some(first)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.completions_closed();
+                None
+            }
+        }
     }
 
     /// Wait for the next completion in a controlled render test.
@@ -256,8 +289,15 @@ impl Worker {
     /// The newest completion, clearing the pending job even when its pixels were discarded.
     fn newest(&mut self, first: Option<Completion>) -> Option<Done> {
         let mut last = first;
-        while let Ok(d) = self.rx.try_recv() {
-            last = Some(d);
+        loop {
+            match self.rx.try_recv() {
+                Ok(d) => last = Some(d),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.completions_closed();
+                    break;
+                }
+            }
         }
         let last = last?;
         let key = match &last {

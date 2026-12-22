@@ -12,7 +12,7 @@ fn command(s: &mut Session, id: &str, params: Value) -> Value {
     s.execute(id, &params).unwrap()
 }
 
-fn png() -> Vec<u8> {
+pub(super) fn png() -> Vec<u8> {
     let image = image::RgbaImage::from_fn(8, 4, |x, _| image::Rgba(if x < 4 { [255, 20, 20, 255] } else { [20, 20, 255, 255] }));
     let mut bytes = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(image).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
@@ -20,7 +20,7 @@ fn png() -> Vec<u8> {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
-fn texture_zip() -> Vec<u8> {
+pub(super) fn texture_zip() -> Vec<u8> {
     let mut zip = craft_zip::Writer::new();
     zip.add("Sample_BaseColor.png", &png(), craft_zip::Compression::Stored).unwrap();
     zip.finish().unwrap()

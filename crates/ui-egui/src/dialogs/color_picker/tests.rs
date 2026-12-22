@@ -1805,7 +1805,7 @@ fn a_script_picker_shows_cmyk_in_the_scripts_document_profile() {
     let (mut app, _ctx) = app();
     assert_ne!(cms::active().settings().cmyk, cms::FOGRA52_CMYK, "the front document uses another CMYK profile");
     let color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
-    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())));
+    open_for_script(&mut app, color, true, (None, Some(cms::FOGRA52_CMYK.to_string())), None);
     let open = app.color_dialogs.pickers.last().unwrap();
     let inks = script_inks(&(None, Some(cms::FOGRA52_CMYK.to_string())));
     let shown = |cms: &cms::Cms| {
@@ -2533,7 +2533,10 @@ fn a_script_pickers_swatch_view_draws_through_the_scripts_profile() {
     assert_ne!(own.to_hex(), front.to_hex(), "the two profiles print the color differently");
 
     let before = GAMUT_MAPS.get();
-    let mut panel = swatch_view_panel("rgb", |app| open_for_script(app, Color::WHITE, true, profiles.clone()));
+    let mut panel = swatch_view_panel("rgb", |app| {
+        let doc = app.session.active().map(|state| state.doc.clone());
+        open_for_script(app, Color::WHITE, true, profiles.clone(), doc.as_deref());
+    });
     let mapped = GAMUT_MAPS.get();
     assert!(mapped > before, "the first frame maps the swatches");
     let previews = [own, front, VIVID].map(|color| previews_of(&mut panel, color));
@@ -2570,6 +2573,21 @@ fn unchanged_picker_ok_keeps_link_after_large_swatch_import_undo() {
         assert!(app.ui.color_guide_spot.is_some());
         assert_eq!(undo_len(&app), before);
     }
+}
+
+#[test]
+fn a_script_picker_lists_swatches_from_its_document() {
+    let (mut app, _ctx) = app();
+    app.run("swatch.new", json!({"name": "Script document only", "color": "#112233"})).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    app.run("file.new", json!({})).unwrap();
+    app.run("swatch.new", json!({"name": "Front document only", "color": "#3366cc"})).unwrap();
+
+    open_for_script(&mut app, Color::BLACK, false, (None, None), Some(&doc));
+    let open = app.color_dialogs.pickers.last().unwrap();
+    let (_, swatches) = open.view.iter().find(|(key, _)| key == swatchlib::DOCUMENT_SWATCHES).expect("the document's swatches");
+    assert!(swatches.iter().any(|swatch| swatch.name == "Script document only"));
+    assert!(!swatches.iter().any(|swatch| swatch.name == "Front document only"));
 }
 
 /// A form dialog's color row draws an out-of-gamut color as it was picked over an RGB document and, once the document
