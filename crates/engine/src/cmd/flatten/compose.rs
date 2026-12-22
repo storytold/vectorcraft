@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use craft_geom::SubPath;
+use craft_geom::{Point, SubPath};
 use vectorcraft_color::gradient::Ramp;
 use vectorcraft_color::{GradientKind, GradientPaint};
 
-use super::analysis::{has_effects, has_outward_contour, masked, reach};
+use super::analysis::{draws_image, has_effects, has_outward_contour, masked, reach};
 use super::{
     Arc, BlendMode, Color, FillRule, Knockout, Node, NodeKind, Paint, PathData, Rect, cmyk_planes, composite, effects, node_path, po, shapes,
 };
@@ -209,9 +209,14 @@ enum Body {
 
 /// Builds the compositor's objects and the arrangement shapes they cover.
 #[derive(Default)]
-pub(super) struct Builder {
+pub(super) struct Builder<'a> {
+    /// The keys of the document's images with see-through pixels, in a file without transparency.
+    pub(super) see_through_images: Option<&'a BTreeSet<String>>,
     pub(super) shapes: Vec<po::Shape>,
     pub(super) kinds: Vec<Kind>,
+    /// Per shape, whether its art can leave parts of it open: it stands for the bounds of the art, a
+    /// pattern fill, a gradient that fades out ([`fades_out`]) or an image with see-through pixels.
+    pub(super) gapped: Vec<bool>,
     /// Per shape, false for a separate non-solid fill row without positive opacity.
     pub(super) paints: Vec<bool>,
     /// Per shape, the gradient fill of a [`Kind::Ramp`] shape, placed in the document.
@@ -229,7 +234,7 @@ pub(super) struct Builder {
     pub(super) cmyk: bool,
 }
 
-impl Builder {
+impl Builder<'_> {
     /// What colour `c` composites as ([`Fill::planes`]).
     fn planes(&self, c: &Color) -> [[f32; 3]; 2] {
         planes_of(c, self.cmyk)
@@ -244,11 +249,19 @@ impl Builder {
         self.shapes.push(po::Shape::new(path, rule, self.shapes.len() as u64));
         self.kinds.push(kind);
         self.paints.push(true);
+        self.gapped.push(false);
         self.ramps.push(ramp);
         self.gradient_art.push(kind.is_gradient());
         self.gradient_paths.push(None);
         self.clip_of.push(self.clip);
         Some(self.shapes.len() - 1)
+    }
+
+    /// The shape that stands for all of `n`: the rectangle it can paint in.
+    fn bounds_shape(&mut self, n: &Node, kind: Kind) -> Option<usize> {
+        let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, kind)?;
+        self.gapped[shape] = true;
+        Some(shape)
     }
 
     /// Whether a clip group hides shape `shape` in the region `sources` cover (ascending): the
@@ -312,13 +325,9 @@ impl Builder {
         extents
     }
 
-    /// Where `elems` (what [`Self::elem`] made of the art) paint, as one non-zero path: the outline
-    /// of each painting shape inside the clipping paths around it ([`Self::outline`]). The shapes
-    /// are not cut by each other as [`po::regions`] cuts them, so art too complex for an
-    /// arrangement has a silhouette too. Empty when nothing painted has an area. A canceled
-    /// operation leaves shapes out. Also returns the bounds of each outline that can cover more
-    /// than its shape paints ([`Outline::exact`]).
-    pub(super) fn silhouette(&self, elems: &[Elem]) -> (PathData, Vec<PathData>) {
+    /// Per shape of `elems` (what [`Self::elem`] made of the art), whether it paints: clipping paths
+    /// and shapes whose element or fills have no opacity do not.
+    pub(super) fn painting(&self, elems: &[Elem]) -> Vec<bool> {
         /// Leaves out clipping paths and shapes whose element or fills have no opacity.
         fn unpainted(elems: &[Elem], paints: &mut [bool]) {
             for e in elems {
@@ -340,6 +349,37 @@ impl Builder {
         }
         let mut paints = self.paints.clone();
         unpainted(elems, &mut paints);
+        paints
+    }
+
+    /// Whether each shape can leave parts of its area open, including when knockout art erases it.
+    pub(super) fn leaves_open(&self, elems: &[Elem]) -> Vec<bool> {
+        fn has_knockout(elems: &[Elem]) -> bool {
+            elems.iter().any(|e| match &e.body {
+                Body::Group { children, .. } => e.knockout == Knockout::On || has_knockout(children),
+                _ => false,
+            })
+        }
+        if has_knockout(elems) { vec![true; self.shapes.len()] } else { self.gapped.clone() }
+    }
+
+    /// The bounds of the painting shapes whose art can leave parts of them open ([`Self::leaves_open`]),
+    /// inside the clipping paths around them.
+    pub(super) fn gapped_bounds(&self, elems: &[Elem]) -> Vec<PathData> {
+        let paints = self.painting(elems);
+        let leaves_open = self.leaves_open(elems);
+        let open = (0..self.shapes.len()).filter(|&i| paints[i] && leaves_open[i]);
+        open.filter_map(|i| self.outline(i).path.bounds()).map(shapes::rectangle).collect()
+    }
+
+    /// Where `elems` (what [`Self::elem`] made of the art) paint, as one non-zero path: the outline
+    /// of each painting shape inside the clipping paths around it ([`Self::outline`]). The shapes
+    /// are not cut by each other as [`po::regions`] cuts them, so art too complex for an
+    /// arrangement has a silhouette too. Empty when nothing painted has an area. A canceled
+    /// operation leaves shapes out. Also returns the bounds of each outline that can cover more
+    /// than its shape paints ([`Outline::exact`]).
+    pub(super) fn silhouette(&self, elems: &[Elem]) -> (PathData, Vec<PathData>) {
+        let paints = self.painting(elems);
         let shapes = (0..self.shapes.len()).filter(|&i| paints[i]).take_while(|_| !vectorcraft_doc::cancel::is_cancelled());
         let (mut silhouette, mut loose) = (PathData::default(), vec![]);
         for outline in shapes.map(|i| self.outline(i)) {
@@ -403,7 +443,7 @@ impl Builder {
             });
         // An outward contour contributes past the original path used by the vector arrangement.
         let body = if masked(n) || has_effects(n) || painted_clip || has_outward_contour(n) {
-            let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
+            let shape = self.bounds_shape(n, Kind::Other)?;
             let paths = gradient_paths(n);
             self.gradient_art[shape] = !paths.is_empty();
             self.gradient_paths[shape] = Some(paths);
@@ -457,12 +497,21 @@ impl Builder {
                                 let kind = if matches!(p, Paint::Gradient(_)) { Kind::Gradient } else { Kind::Other };
                                 if let Some(shape) = self.shape(path.clone(), rule, kind) {
                                     self.paints[shape] = item.opacity() > 0.0;
+                                    self.gapped[shape] = !matches!(p, Paint::Gradient(g) if !fades_out(g));
                                 }
                             }
                         }
                     }
                     let kind = if ramp.is_some() { Kind::Ramp } else { Kind::Vector };
-                    if fills.is_empty() { Body::Complex } else { Body::Fills { shape: self.shape_with(path, rule, kind, ramp)?, fills } }
+                    if fills.is_empty() {
+                        Body::Complex
+                    } else {
+                        let covers = |f: &Fill| f.opacity > 0.0 && !matches!(&f.paint, Paint::Gradient(g) if fades_out(g));
+                        let gapped = !fills.iter().any(covers);
+                        let shape = self.shape_with(path, rule, kind, ramp)?;
+                        self.gapped[shape] = gapped;
+                        Body::Fills { shape, fills }
+                    }
                 }
                 NodeKind::Image(im) => {
                     // A distorted image's frame joins its corners.
@@ -470,15 +519,18 @@ impl Builder {
                         Some(bp) => PathData::from_bezpath(&bp),
                         None => shapes::rectangle(Rect::new(0.0, 0.0, im.width as f64, im.height as f64)).transformed(im.xf),
                     };
-                    self.shape(frame, FillRule::NonZero, Kind::Other)?;
+                    let shape = self.shape(frame, FillRule::NonZero, Kind::Other)?;
+                    // A color drawn in a gray image's ink leaves its white pixels clear.
+                    let colorized = n.extras().colorize.is_some() && !n.colorize_opaque();
+                    self.gapped[shape] = colorized || self.see_through_images.is_some_and(|keys| draws_image(n, keys));
                     Body::Complex
                 }
                 NodeKind::Mesh(_) => {
-                    self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Gradient)?;
+                    self.bounds_shape(n, Kind::Gradient)?;
                     Body::Complex
                 }
                 _ => {
-                    self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
+                    self.bounds_shape(n, Kind::Other)?;
                     Body::Complex
                 }
             }
@@ -620,6 +672,49 @@ pub(super) fn grown_clip(clip: PathData, by: f64) -> PathData {
         out.subpaths.extend(grown.subpaths);
     }
     if out.is_empty() { clip } else { out }
+}
+
+/// Whether `g` can paint nothing in places: it has a stop or a freeform point at 0% opacity, or none
+/// at all.
+fn fades_out(g: &GradientPaint) -> bool {
+    match &g.freeform {
+        Some(f) if g.gradient.kind == GradientKind::Freeform => f.points.is_empty() || f.points.iter().any(|p| p.opacity <= 0.0),
+        _ => g.gradient.stops.is_empty() || g.gradient.stops.iter().any(|s| s.opacity <= 0.0),
+    }
+}
+
+/// The most corners an outline of an image's painted pixels ([`painted_outline`]) can have.
+pub(super) const OUTLINE_CORNERS: usize = 1 << 19;
+
+/// The outline of the pixels set in `mask` (rows of `width`), as non-zero contours along the pixels'
+/// edges with the holes running the other way. Pixel (0, 0) starts at `origin` and pixels are
+/// `size` wide. Empty when no pixel is set, `None` when the outline has more than `limit` corners or
+/// the operation is canceled.
+pub(super) fn painted_outline(mask: &[bool], width: usize, origin: Point, size: f64, limit: usize) -> Option<PathData> {
+    let height = mask.len().checked_div(width).unwrap_or(0);
+    let set = |x: usize, y: usize| (1..=width).contains(&x) && (1..=height).contains(&y) && mask[(y - 1) * width + x - 1];
+    // Counted before tracing, so that a mask of scattered pixels does not make its contours first.
+    let mut corners = 0;
+    for y in 0..=height {
+        for x in 0..=width {
+            let (nw, ne, sw, se) = (set(x, y), set(x + 1, y), set(x, y + 1), set(x + 1, y + 1));
+            corners += match [nw, ne, sw, se].into_iter().filter(|s| *s).count() {
+                1 | 3 => 1,
+                // Two pixels that touch only at this point.
+                2 if nw == se => 2,
+                _ => 0,
+            };
+        }
+        if corners > limit || vectorcraft_doc::cancel::is_cancelled() {
+            return None;
+        }
+    }
+    let contour = |l: vectorcraft_trace::Loop| {
+        let points: Vec<Point> = l.pts.iter().map(|&(x, y)| Point::new(origin.x + f64::from(x) * size, origin.y + f64::from(y) * size)).collect();
+        SubPath::polyline(&points, true)
+    };
+    let components = vectorcraft_trace::trace_mask(mask, width, height);
+    Some(PathData::new(components.into_iter().flat_map(|c| std::iter::once(c.outer).chain(c.holes)).map(contour).collect()))
 }
 
 /// Whether `resolved`, the area contour `sp` covers, shows that `sp` does not cross itself: it is
@@ -1106,6 +1201,28 @@ mod tests {
         ] {
             assert_eq!(outline.winding(Point::new(x, y)) != 0, painted, "{what}");
         }
+    }
+
+    /// The outline of painted pixels follows their edges, holes and pixels that touch at a corner
+    /// included, and is refused past its limit of corners.
+    #[test]
+    fn a_painted_outline_follows_pixel_edges_up_to_its_corner_limit() {
+        use craft_geom::{Point, Shape};
+
+        let rows = ["###.", "#.#.", "###.", "...#"];
+        let mask: Vec<bool> = rows.iter().flat_map(|r| r.bytes()).map(|b| b == b'#').collect();
+        let at = Point::new(10.0, 20.0);
+        // Four corners around the ring, four around its hole and four around the pixel outside it.
+        assert!(painted_outline(&mask, 4, at, 2.0, 11).is_none());
+        let outline = painted_outline(&mask, 4, at, 2.0, 12).unwrap().to_bezpath();
+        for (y, row) in rows.iter().enumerate() {
+            for (x, b) in row.bytes().enumerate() {
+                let center = Point::new(11.0 + 2.0 * x as f64, 21.0 + 2.0 * y as f64);
+                assert_eq!(outline.winding(center) != 0, b == b'#', "column {x}, row {y}");
+            }
+        }
+        assert_eq!(outline.bounding_box(), Rect::new(10.0, 20.0, 18.0, 28.0));
+        assert!(painted_outline(&[false; 16], 4, at, 2.0, 0).unwrap().is_empty());
     }
 
     /// 1,100 bars across and 1,100 down in one path, half a point wide and half a point apart. The

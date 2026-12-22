@@ -1706,8 +1706,10 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
     lineage(doc, id).map_or(craft_geom::Affine::IDENTITY, |nodes| lineage_transform(&nodes))
 }
 
-/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it.
-fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
+/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it, outermost
+/// first. For an object in the art of an opacity mask they start at the art, and the transform is
+/// the one inside it.
+pub fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
     if !nodes.iter().any(|n| places_keys(n)) {
         return craft_geom::Affine::IDENTITY;
     }
