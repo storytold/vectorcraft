@@ -23156,9 +23156,9 @@ refuses the command, as does a square cap opposite an unclassified end on a unif
 placed so that the stroke ends at the source's faces at the width it uses. Corners need separated straight runs and
 enough samples to distinguish a point from rounding. Width is the mean recovered diameter. With `variableWidth` true,
 an open stroke instead keeps a width profile measured from its path to the source outline, separately on each side, so
-the stroke follows bends, corners and junctions within about the tolerance. A side with no outline within 2.5 inscribed
-radii plus two mask cells, as where another arm begins, uses the inscribed radius. A free end with no recovered square or round face then runs on to
-the outline and its profile closes there. Skeleton rings remain closed; variable-width rings are refused.
+the stroke follows bends, corners and junctions that the mask samples within about the tolerance. A side with no
+outline within 2.5 inscribed radii plus two mask cells, as where another arm begins, uses the inscribed radius. A free
+end with no recovered square or round face then runs on to the outline and its profile closes there. Skeleton rings remain closed; variable-width rings are refused.
 Source strokes and effects are ignored. Originals are replaced unless
 `keepOriginal` is true. The result is `{ids, count}` and the edit is one undo step.
 
@@ -23170,7 +23170,8 @@ max(32,768, 16 × mask cells), shared by all its branches. Widths are measured a
 Clipping boundaries and components too small to produce a center path are refused. A contour with no interior sample,
 including a tiny hole, is refused; lower tolerance to sample it more finely. When pruning removes every branch of one component, the whole
 edit is refused, even if other components have center paths; lower the minimum branch length. This sampling check
-does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour. Unsupported input,
+does not guarantee preservation of every sub-tolerance feature in a self-intersecting contour, and a notch or spike
+narrower than one mask cell (half the tolerance) can pass between the sample points and be left out. Unsupported input,
 cancellation and budget failures leave the artwork unchanged. Raise tolerance for a coarser approximation when a work
 limit is exceeded. This is an approximation; the stroked paths do not exactly reconstruct arbitrary filled outlines.
 
