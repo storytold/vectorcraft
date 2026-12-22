@@ -528,6 +528,10 @@ pub struct Document {
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,
+    /// The Template Repeaters whose sources the current edit checked
+    /// ([`Document::recheck_template_sources`]): never saved.
+    #[serde(skip)]
+    checked_templates: document::CheckedTemplates,
     /// The ruler guides as [`Document::ruler_guides`] lists them: a cache, never saved.
     #[serde(skip)]
     guide_cache: document_guides::GuideCache,

@@ -239,6 +239,32 @@ fn commands_that_take_a_templates_only_source_into_a_new_object_are_refused() {
     assert!(!spec(&s, outer).expand(Some(doc)).is_empty());
 }
 
+/// Taking the last original shape out of a Shaper Group removes the group once the edit is done, so
+/// the source goes with it.
+#[test]
+fn taking_the_last_original_of_a_shaper_source_is_refused() {
+    let mut s = session();
+    let below = rect(&mut s, 200.0, 50.0, 30.0, 30.0);
+    let [first, second] = [200.0, 210.0].map(|x| rect(&mut s, x, 0.0, 20.0, 20.0));
+    // The scribble starts in the first shape and ends in the second, so it merges them.
+    let scribble = json!({"ids": [first.0, second.0], "points": [[205, 10], [225, 10]]});
+    let shaper = id_of(&s.execute("shaper.scribble", &scribble).unwrap());
+    name(&mut s, shaper, "Tile");
+    let outer = tile_repeater(&mut s, &[shaper]);
+    let outside = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+
+    // The group keeps its other original, so it is still a source.
+    s.execute("layer.collectInNew", &json!({"ids": [first.0]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(shaper).is_some());
+    assert!(!spec(&s, outer).expand(Some(&s.doc().unwrap().doc)).is_empty());
+
+    refused_by_template(&mut s, "layer.collectInNew", &json!({"ids": [second.0]}));
+    refused_by_template(&mut s, "object.group", &json!({"ids": [second.0, outside.0]}));
+    // The original is the top object, which leaves its place to become the mask or the envelope.
+    refused_by_template(&mut s, "transparency.makeOpacityMask", &json!({"ids": [below.0, second.0]}));
+    refused_by_template(&mut s, "object.envelope.makeWithTopObject", &json!({"ids": [below.0, second.0]}));
+}
+
 #[test]
 fn grouping_checks_every_template_that_had_a_source() {
     let mut s = session();
