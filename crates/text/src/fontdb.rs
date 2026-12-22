@@ -238,6 +238,37 @@ mod alias_tests {
         assert!(!search("padded", &padded), "the same font padded to 41 MiB is skipped");
     }
 
+    /// The file search remembers what each font file covers, so a second uncovered character is
+    /// answered from that and the catalog is not read again for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_file_search_remembers_what_each_file_covers() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let info = FileFontInfo { family: "Fallback Coverage Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: '\u{E123}', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        let dir = std::env::temp_dir().join(format!("vc-fallback-coverage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Pua.ttf"), &font).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        assert!(!db.system_fallback('\u{E200}'));
+        let held = db.sys.lock().unwrap().coverage.len();
+        // Gone from disk: a character it does not cover is answered without reading it.
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!db.system_fallback('\u{E201}'));
+        assert!(held >= 1 && db.sys.lock().unwrap().coverage.len() == held, "the coverage was kept");
+    }
+
+    #[test]
+    fn code_ranges_merge_neighbours_and_find_members() {
+        let r = names::code_ranges(vec![9, 1, 2, 2, 3, 5]);
+        assert_eq!(r, vec![(1, 3), (5, 5), (9, 9)]);
+        assert!(names::ranges_hold(&r, '\u{2}') && names::ranges_hold(&r, '\u{9}'));
+        assert!(!names::ranges_hold(&r, '\u{4}') && !names::ranges_hold(&r, '\u{A}'));
+    }
+
     #[test]
     fn a_collection_lists_at_most_max_faces() {
         let mut font = name_font(&[(3, 0x0409, 1, "Fam"), (3, 0x0409, 2, "Regular")]);

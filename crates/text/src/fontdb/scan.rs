@@ -1,5 +1,7 @@
 use super::build::{style_italic, style_weight};
 #[cfg(not(target_arch = "wasm32"))]
+use super::dirs::open_font_file;
+#[cfg(not(target_arch = "wasm32"))]
 use super::dirs::sfnt_of;
 use super::face::{MAX_AXES, MAX_INSTANCES};
 use super::names::{all_names, name, norm};
@@ -138,7 +140,9 @@ pub(super) fn font_files(path: &Path) -> Vec<Vec<u8>> {
     if crate::suitcase::is_suitcase(path) {
         return crate::suitcase::read_fonts(path);
     }
-    std::fs::read(path).into_iter().collect()
+    use std::io::Read;
+    let mut data = Vec::new();
+    open_font_file(path).and_then(|mut file| file.read_to_end(&mut data)).map(|_| data).into_iter().collect()
 }
 
 /// The tables holding glyphs the font engine draws: TrueType, CFF, CFF2 and VARC outlines, and
@@ -179,7 +183,7 @@ fn file_face_names_reading(path: &Path, max_faces: u32, max_read: u64, read_cmap
             .flat_map(|font| reader_face_names_within(std::io::Cursor::new(font), max_faces, max_read, read_cmap))
             .collect();
     }
-    match std::fs::File::open(path) {
+    match open_font_file(path) {
         Ok(file) => reader_face_names_within(file, max_faces, max_read, read_cmap),
         Err(_) => vec![],
     }
