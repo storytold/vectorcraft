@@ -15067,9 +15067,10 @@ Guides change where a snapped point lands:
 - `snapToSlices` (off by default): with Smart Guides on, points, moves, resizes, artboards and ruler guides also snap to
   the edges and centers of the user slices as drawn (clipped with Clip to Artboard on; a moved or resized artboard
   snaps to the whole slice). A slice resized with the Slice Selection tool snaps to the other slices; a moved slice does
-  not snap. An object slice adds no target of its own, since its object is one already. Hidden slices
-  (`view.slices.hide`) are left out; locked ones are not. Change the setting between drags: a drag under way can keep
-  the targets it began with.
+  not snap. The reference point of the Rotate, Reflect, Scale and Shear tools snaps to slices, as to artboards, when it
+  is dragged and not when it is clicked. An object slice adds no target of its own, since its object is one already.
+  Hidden slices (`view.slices.hide`) are left out; locked ones are not. Change the setting between drags: a drag under
+  way can keep the targets it began with.
 - `smartGuideColor` (`#ff3dfc` by default): the colour of the smart guides' lines and labels.
 - `alignmentGuides` (on by default): off, no line is drawn along the edge or centre the art lines up with; the art
   still snaps into line.
