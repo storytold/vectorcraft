@@ -22419,9 +22419,12 @@ point's own fills and strokes and the ones they replace, so a gradient the point
 compared. When they differ, the count is 255 times the largest change of one
 channel as a fraction of its range, a half step rounding down, from 1 to 254. An RGB channel's range is 256 values,
 so pure red to pure blue makes 254 steps. CMYK and gray count by their percentages, two tints of the same swatch by
-their tints, and colors in different spaces (or Lab) by their RGB values over 255. The count is then at most eight
-per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
-and when a key has no bounds it is the color count alone. When the colors match, a solid paint meets no paint, or a
+their tints, and colors in different spaces (or Lab) by their RGB values over 255. A change of opacity counts the same
+way when it is larger than the color change: the keys' object opacities, and the opacities of the compared fills and
+strokes that have a paint on both keys and show on at least one, so a color fading to the same
+color at 0% opacity makes 254 steps. The count is then at most eight per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
+and when a key has no bounds it is the color count alone. A solid paint against no paint adds no color or opacity
+difference of its own. When the compared colors and opacities show no difference, or a
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
