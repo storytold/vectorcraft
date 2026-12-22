@@ -29,6 +29,7 @@ mod glyph_pen;
 mod gsub;
 mod host;
 mod installed;
+mod kern_order;
 mod lookup;
 mod names;
 mod scan;
