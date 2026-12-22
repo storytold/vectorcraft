@@ -375,6 +375,20 @@ impl Scratch {
         !transparent
     }
 
+    /// Whether the opacity mask of `n` shows art that could not be baked before the current live
+    /// object bent it. Masks are drawn whole, so [`Self::plain_in`] does not visit their art.
+    fn mask_bake_failed(&self, n: &Node) -> bool {
+        !self.failed_bakes.is_empty() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && self.holds_failed_bake(&m.art))
+    }
+
+    fn holds_failed_bake(&self, n: &Node) -> bool {
+        n.visible
+            && n.opacity > 0.0
+            && (self.failed_bakes.contains(&n.id)
+                || self.mask_bake_failed(n)
+                || n.children().into_iter().flatten().any(|c| self.holds_failed_bake(c)))
+    }
+
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
         // Keep the glyph clip separate from the frame and run artwork before outlining them. A clip
         // group in a clipping path gives only its region.
@@ -387,6 +401,9 @@ impl Scratch {
             && let Some(region) = live_clip_region(n)
         {
             return region;
+        }
+        if !self.clipping && self.mask_bake_failed(n) {
+            self.report(n, output, EngineError::Other(crate::cmd::pathops::OUTLINE_TOO_COMPLEX.into()));
         }
         let mut failed_bakes = None;
         let made = match &n.kind {
@@ -2608,6 +2625,16 @@ mod tests {
         let nested = arched(&mut sc.doc, vec![envelope], options);
         sc.plain(&nested);
         assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX));
+
+        for disabled in [false, true] {
+            let mut masked = black_square(&mut sc.doc, Rect::new(2.0, 2.0, 10.0, 10.0));
+            let mask = vectorcraft_doc::OpacityMask::new((*sc.doc.symbols[0].art).clone(), true);
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask { disabled, ..mask }));
+            let over_mask = arched(&mut sc.doc, vec![masked], options);
+            sc.plain(&over_mask);
+            let want = (!disabled).then_some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX);
+            assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), want, "a stroke in a linked mask, disabled: {disabled}");
+        }
 
         let art = Arc::make_mut(&mut sc.doc.symbols[0].art);
         art.appearance.stroke_mut().unwrap().paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
