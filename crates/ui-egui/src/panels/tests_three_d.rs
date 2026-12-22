@@ -1506,6 +1506,7 @@ fn the_lights_color_picker_matches_lists_by_value_and_leaves_out_unreadable_ones
 }
 
 /// A saved light whose color is not a color shows and opens on white, and OK replaces the stored value, also with white.
+/// Both confirmation paths refuse a saved light entry that is not an object and preserve the entry.
 #[test]
 fn the_lights_color_picker_replaces_a_stored_value_that_is_not_a_color() {
     for stored in [json!(42), json!("ff0000 ")] {
@@ -1526,6 +1527,17 @@ fn the_lights_color_picker_replaces_a_stored_value_that_is_not_a_color() {
         panel.frame();
         assert_eq!(setting(&panel, "lights"), (json!([{"color": "#ffffff"}]), history + 1), "{stored}");
     }
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null})).unwrap();
+    let st = app.session.active_mut().unwrap();
+    let id = st.selection.objects[0];
+    let node = std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    node.appearance.effects[0].params["lights"] = json!([false]);
+    let mut panel = with_dialogs(app, "lighting");
+    let picker = press_well(&mut panel, "Color");
+    refuses(&mut panel, picker, "This light can't take a color.");
+    assert_eq!(setting(&panel, "lights").0, json!([false]));
 }
 
 /// The picker writes to the objects selected when it opened, whatever is selected at its OK, and gives them all the

@@ -307,7 +307,7 @@ pub(crate) enum ColorRow {
 }
 
 impl ColorRow {
-    /// Reports an active edit, a change to the opening 3D effect target, or a change to the opening material's surface.
+    /// Reports an active edit, a change to the opening 3D effect target or material surface, or a light that cannot take a color.
     pub(crate) fn problem(&self, app: &VectorcraftApp) -> Option<&'static str> {
         if app.session.in_interaction() {
             return Some(tl!("Finish the active edit first."));
@@ -321,7 +321,15 @@ impl ColorRow {
             }
         };
         let kept = targets.iter().all(|(id, opened)| doc.node(NodeId(*id)).and_then(find).is_some_and(|now| now == *opened));
-        (!kept).then_some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."))
+        if !kept {
+            return Some(tl!("The 3D effect changed while the Color Picker was open. Open it again to continue."));
+        }
+        if let Self::Light { index, .. } = self
+            && targets.iter().any(|(_, target)| light_list(&target.params).get(*index).and_then(Value::as_object).is_none())
+        {
+            return Some(tl!("This light can't take a color."));
+        }
+        None
     }
 }
 
