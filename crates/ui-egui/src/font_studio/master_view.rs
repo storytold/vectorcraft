@@ -340,6 +340,7 @@ mod tests {
         let view = PreparedView::new(report);
         assert_eq!(view.bounds.y1, 1000.);
         for drawing in &view.drawings {
+            assert_eq!(drawing.points.len(), 4);
             assert!(drawing.points.iter().all(|point| point.position.y >= view.bounds.y0 && point.position.y <= view.bounds.y1));
         }
     }
