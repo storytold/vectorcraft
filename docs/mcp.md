@@ -15936,7 +15936,10 @@ listed as a missing font.
 A placed live dimension's label options take the same new name, so a redrawn label keeps that font; a document
 composite font with the same name and the same definition is reused, and the dimension keeps its own spelling of it.
 A composite font of the placed file that is named like an installed font comes in under a free name, and the placed type
-follows it, unless the document already has the same definition under that name, which is reused without a rename. One
+follows it, unless the document already has the same definition. Under that name, it is reused without a rename. Under
+another name, the placed type is renamed to it and no composite font is added, so a later edit of that composite font
+also changes the placed type. For a composite font that a live dimension's label uses, only another name of at most 256
+bytes counts, the most a dimension's options keep. One
 whose own name or part values are out of range does not come in: the file's type was laid out without it, and keeps that
 font. A part set in a font that is a composite font of the document takes another name the same way type does. Two
 definitions of one name that both come in still refuse the placement.
@@ -16078,7 +16081,9 @@ added is reused), which the pasted objects follow. Linked colours show the docum
 spot colour as its Spot Colors option says). The composite fonts that the objects' type, graph labels, dimension labels
 and text styles name come too, by the rules for placed art (see `file.place`): one named like an installed font, or like a different composite font of
 the document, joins under a free name such as "Name 2". One the document already has with the same name and definition is
-reused, and no rename is reported. A family that is no composite font where it was copied and is one in the document takes
+reused, and no rename is reported. When its name is taken and the document has the same definition under another name,
+the objects use that one, `renamed` reports it, and a later edit of it also changes the pasted type (with the
+limit for dimension labels that `file.place` gives). A family that is no composite font where it was copied and is one in the document takes
 another spelling that still names the installed font, or a free name when there is no such font or spelling.
 `edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
 composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,

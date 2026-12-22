@@ -1758,10 +1758,10 @@ impl Clipboard {
 
     /// Add the composite fonts the objects' type and text styles name to `d`, by the rules placed
     /// art follows ([`plan_import`]): `d`'s own of the same name and definition is used, and one
-    /// named like another font of `d` or an installed font comes in under a free name. A family
-    /// that is no composite font here and is one in `d` takes another spelling that names the same
-    /// installed font, or a free name when none is installed. An error, with `d` unchanged, when
-    /// `d` has no room for them.
+    /// named like another font of `d` or an installed font takes `d`'s font of the same definition
+    /// under another name, or comes in under a free name. A family that is no composite font here
+    /// and is one in `d` takes another spelling that names the same installed font, or a free name
+    /// when none is installed. An error, with `d` unchanged, when `d` has no room for them.
     fn import_composite_fonts(&self, d: &mut Document, used: &Used, out: &mut Imported) -> Result<()> {
         let fonts: Vec<CompositeFont> = self.composite_fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect();
         // With no fonts of its own, only a family that `d` defines needs another name.
