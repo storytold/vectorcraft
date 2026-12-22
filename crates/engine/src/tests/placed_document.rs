@@ -844,6 +844,116 @@ fn without_link_or_a_file_a_document_places_as_an_editable_copy() {
     assert!(!s.doc().unwrap().doc.has_placed());
 }
 
+/// What the sublayer in the symbol of [`dressed_symbol_source`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum Sublayer {
+    /// An ordinary layer that holds a blue square.
+    Art,
+    /// A template layer that holds the blue square.
+    Template,
+    /// A template layer that holds nothing.
+    EmptyTemplate,
+}
+
+/// A 100×80 pt document at `path` that shows symbol `Dressed`: a layer dressed by `look`, a fill or
+/// an effect of its own, that holds a green square and a sublayer.
+fn dressed_symbol_source(path: &str, look_id: &str, sublayer: Sublayer) {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Effect, LayerColor, Symbol};
+
+    let mut d = Document::new(100.0, 80.0);
+    let green = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look([0, 255, 0]));
+    let blue = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 40.0, 80.0, 60.0)), look(BLUE));
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = sublayer != Sublayer::Art;
+        if sublayer != Sublayer::EmptyTemplate {
+            children.push(Arc::new(blue));
+        }
+    }
+    let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+    *art.children_mut().unwrap() = vec![Arc::new(green), Arc::new(notes)];
+    if look_id == "fill" {
+        art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    } else {
+        // Scales about the center of all the art it reads.
+        art.appearance.effects.push(Effect { id: look_id.into(), params: json!({"scaleH": 50, "scaleV": 50}), visible: true });
+    }
+    d.symbols.push(Symbol { name: "Dressed".into(), art: Arc::new(art), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dressed".into(), xf: craft_geom::Affine::IDENTITY });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// The appearance of a layer in a placed document's symbol draws without the layer's template
+/// sublayers in the preview, in raster and vector output and once the file is found again for
+/// output. Break Link gives a copy that keeps them.
+#[test]
+fn placed_symbols_draw_without_their_template_sublayers() {
+    let dir = Folder::new("placed-template-sublayers");
+    for look_id in ["fill", "distort.transform"] {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+            let src = dir.file("card.vectorcraft");
+            let parent = dir.file("parent.vectorcraft");
+            dressed_symbol_source(&src, look_id, sublayer);
+            let bytes = std::fs::read(&src).unwrap();
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let key = placed(&s, id).key;
+            let preview = s.doc().unwrap().doc.images[&key].proxy.clone().expect("a preview");
+            let png = |s: &mut Session| {
+                let out = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+                image::load_from_memory(&decode(&out)).unwrap().into_rgba8()
+            };
+            let picture = png(&mut s);
+            let pdf = decode(&s.execute("document.serialize", &json!({"format": "pdf"})).unwrap());
+            let (page, _) = crate::cmd::fileio::page_document(&pdf, 0, &Default::default()).unwrap();
+            let page = vectorcraft_render::Renderer::new().render_region(&page, page.artboards[0].rect, 1.0, true).pixels;
+
+            save(&mut s, &parent);
+            std::fs::remove_file(&src).unwrap();
+            open(&mut s, &parent);
+            assert!(s.doc().unwrap().doc.images[&key].is_proxy());
+            write(&src, &bytes);
+            assert!(png(&mut s) == picture, "{look_id}: the file found again draws the same");
+
+            let r = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(r["embedded"], json!([id.0]), "{r}");
+            let copy = s.doc().unwrap().doc.symbols.iter().find(|sym| sym.name == "Dressed").expect("the symbol").art.clone();
+            let mut paths = 0;
+            copy.walk(&mut |n| paths += usize::from(matches!(n.kind, NodeKind::Path { .. })));
+            assert_eq!(paths, if sublayer == Sublayer::EmptyTemplate { 1 } else { 2 }, "{look_id}: the editable copy");
+            (preview, picture, page)
+        });
+        assert!(template.0 == empty.0, "{look_id}: the preview");
+        assert!(template.1 == empty.1, "{look_id}: PNG");
+        assert!(template.2 == empty.2, "{look_id}: PDF");
+        assert!(art.0 != empty.0 && art.1 != empty.1 && art.2 != empty.2, "{look_id}: an ordinary sublayer is drawn");
+    }
+}
+
+/// The art's bounds of a placed file, linked or as an editable copy, measure a symbol whose effect
+/// scales about the center of its art without the template sublayers in it.
+#[test]
+fn a_bounding_box_placement_measures_symbols_without_their_template_sublayers() {
+    let dir = Folder::new("placed-template-bounds");
+    let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+        let src = dir.file("card.vectorcraft");
+        dressed_symbol_source(&src, "distort.transform", sublayer);
+        let bytes = std::fs::read(&src).unwrap();
+        // What an editable copy is placed by.
+        let copy = crate::cmd::place::document::document_art(&src, &bytes, Some(&src), 1, true, vectorcraft_doc::PageBox::Crop, "t").unwrap();
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": src, "crop": "bounding", "at": [200, 150]})).unwrap();
+        let p = placed(&s, NodeId(r["ids"][0].as_u64().unwrap()));
+        assert_eq!((p.width, p.height), (copy.frame.width(), copy.frame.height()));
+        copy.frame
+    });
+    assert_eq!(template, empty, "a template sublayer is left out");
+    assert_ne!(art, empty, "an ordinary sublayer counts");
+}
+
 #[test]
 fn a_placed_document_is_vectors_in_every_output() {
     let dir = Folder::new("placed-outputs");
