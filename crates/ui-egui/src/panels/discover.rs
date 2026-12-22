@@ -135,6 +135,7 @@ fn tool_hits(app: &VectorcraftApp) -> Vec<(HelpEntry, Hit)> {
             let label: String = crate::i18n::tr(lang, tool.label).into();
             let entry = HelpEntry::new(CommandRef::with_params("learn.locateTool", json!({"tool": tool.id})), label.clone())
                 .with_english(tool.label)
+                .with_ids([tool.id])
                 .with_words(tool.id);
             let hit = Hit {
                 kind: "tool",
@@ -191,6 +192,7 @@ fn tutorial_hits() -> Vec<(HelpEntry, Hit)> {
             let entry = HelpEntry::new(CommandRef::with_params("learn.show", json!({"tutorial": tutorial.id})), label.clone())
                 .with_english(tutorial.title)
                 .with_path([path.clone()])
+                .with_ids([tutorial.id])
                 .with_words(format!("{} {}", skill.title, tutorial.id));
             let hit = Hit {
                 kind: "tutorial",
