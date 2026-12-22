@@ -550,6 +550,7 @@ impl From<NodeWire> for Node {
             mesh_grid: None,
             expanded_mesh_session: None,
             mask: w.mask,
+            compact_unlinked_mask: false,
             trace: w.trace,
             wrap: w.wrap,
             auto_layer_name: w.auto_layer_name,

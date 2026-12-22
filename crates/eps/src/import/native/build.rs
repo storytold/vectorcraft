@@ -114,11 +114,13 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) = build_from(structure, data, None, Page::Artboard, false, false, 1.0)?;
+    let (mut doc, notes) =
+        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
     }
+    clear_compact_masks(&mut doc);
     Ok((doc, notes))
 }
 
@@ -152,6 +154,7 @@ pub(super) fn build_without_page(
                 // The graphic styles read from the file are drawn in its units too.
                 scale_read_document(&mut doc, scale, styles, own_size);
             }
+            clear_compact_masks(&mut doc);
             (doc, notes)
         });
     Ok(built)
@@ -345,7 +348,12 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false)
+    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false).map(
+        |(mut doc, notes)| {
+            clear_compact_masks(&mut doc);
+            (doc, notes)
+        },
+    )
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.
@@ -2426,11 +2434,12 @@ fn document_scaling() -> Scaling {
 /// layers and its symbols ([`scale_symbols`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
-    if !own_size {
-        let a = Affine::scale(k);
+    if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), a, document_scaling());
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
+    }
+    if !own_size {
         scale_symbols(doc, k);
     }
     relayout_wrapped(doc);
@@ -2462,7 +2471,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
-        transform_unlinked_masks(art, a, document_scaling());
+        transform_unlinked_masks(art, a, document_scaling(), false);
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
@@ -2471,18 +2480,34 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
 /// The art of the opacity masks in `n` that don't move with their object, which
 /// [`Node::transform`] leaves where it is, transformed by `a` with `scaling` as `n` was: a change of
 /// units moves them too.
-fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
+fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool) {
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let art = Arc::make_mut(&mut mask.art);
+        let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
+        if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
         }
-        transform_unlinked_masks(art, a, scaling);
+        transform_unlinked_masks(art, a, scaling, compact_only);
     }
     if let Some(children) = n.children_mut() {
-        for c in children {
-            transform_unlinked_masks(Arc::make_mut(c), a, scaling);
+        for child in children {
+            transform_unlinked_masks(Arc::make_mut(child), a, scaling, compact_only);
+        }
+    }
+}
+
+fn compact_masks_present(doc: &Document) -> bool {
+    let mut found = false;
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |node| found |= node.extras().compact_unlinked_mask);
+    }
+    found
+}
+
+pub(super) fn clear_compact_masks(doc: &mut Document) {
+    if compact_masks_present(doc) {
+        for layer in &mut doc.layers {
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(), true);
         }
     }
 }

@@ -81,6 +81,9 @@ impl Exporter<'_> {
         // pushed for each fill and stroke of the characters, inside its form when the fill or
         // stroke overprints.
         let text_space = xf(t.xf);
+        // The page in text space, where color glyphs' art is drawn; none when the transform
+        // flattens the type.
+        let text_page = (t.xf.determinant().abs() > 0.0).then(|| t.xf.inverse().transform_rect_bbox(page));
         let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
         let glyphs = ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
@@ -135,9 +138,12 @@ impl Exporter<'_> {
             s.push_transform(&text_space);
             for g in images.iter().filter_map(|&gi| layout.glyphs.get(gi)) {
                 self.glyph_image(s, g);
-                // COLR glyphs: their layers, as art.
-                if let Some(art) = g.placed_colour(Affine::IDENTITY) {
-                    self.node(s, &art, page, true);
+                // COLR and SVG glyphs: their layers, as art.
+                if let Some(text_page) = text_page
+                    && let Some(art) = g.placed_colour(Affine::IDENTITY)
+                {
+                    let shown = self.glyph_page(s, &art, text_page);
+                    self.node(s, &art, shown, true);
                 }
             }
             s.pop();
@@ -555,6 +561,23 @@ impl Exporter<'_> {
         };
         self.fonts.insert(id, font.clone());
         font
+    }
+
+    /// The page to draw color glyph `art` on, in the space of `s`: `page`, or the part of it round
+    /// the art when a mask covering all of `page` can't be written. The page of type scaled down
+    /// very far is too large in the type's own space.
+    fn glyph_page(&self, s: &Surface, art: &Node, page: Rect) -> Rect {
+        // Masks are filled one unit past the page (`cover`).
+        let fits = |b: Rect| writable(s, Affine::IDENTITY, b.inflate(1.0, 1.0));
+        if fits(page) {
+            return page;
+        }
+        let Some(art) = art.visual_bounds_with(&self.symbols) else { return page };
+        let part = |b: Rect| if page.is_finite() { page.intersect(b) } else { b };
+        // With a little room where it fits, so that the edge of a mask does not soften the edge of
+        // the art. Without it, `cover` leaves out as much of its margin as can't be written.
+        let roomy = part(art.inflate(art.width() / 100.0, art.height() / 100.0));
+        if fits(roomy) { roomy } else { part(art) }
     }
 }
 

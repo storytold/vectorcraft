@@ -1,7 +1,7 @@
+use crate::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
 use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
 use vectorcraft_color::{Color, Gradient, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile};
 
 use super::*;
 
@@ -629,7 +629,9 @@ fn a_spread_gradient_runs_its_stops_along_the_stroke_that_many_times() {
                 }
                 let want = g.sample(g.spread_param(t) as f32).0.to_rgb();
                 let got = p.gradient.sample(geom.param_at(vectorcraft_color::GradientKind::Linear, at) as f32).0.to_rgb();
-                assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-3), "{mode:?} at {t}: {want:?} vs {got:?}");
+                for (expected, actual) in want.into_iter().zip(got) {
+                    assert!((expected - actual).abs() < 1e-3, "{mode:?} at {t}: {want:?} vs {got:?}");
+                }
             }
         }
         // Outline Stroke: the mesh comes back to white where each run starts again, and reaches
