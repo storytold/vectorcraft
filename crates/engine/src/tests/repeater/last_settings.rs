@@ -52,6 +52,38 @@ fn a_dense_grid_keeps_the_last_settings_at_the_copy_limit() {
     }
 }
 
+/// The check a frontend runs before Make Repeater reads the settings the make would start from, and
+/// the start key differs whenever those settings do.
+#[test]
+fn the_make_check_reads_the_settings_the_make_starts_from() {
+    let mut s = session();
+    other_shapes(&mut s);
+    s.execute("select.all", &json!({})).unwrap();
+    // 1 pt tiles fit the 50 pt boundary, and are over the tile limit in the 1000 pt one.
+    let last = id_of(&s.execute("object.repeater.make", &json!({"geometry": "recursion", "recursionOptions": {"minSize": 1}})).unwrap());
+    let boundary = rect(&mut s, 0.0, 0.0, 1000.0, 1000.0);
+    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[boundary, square]);
+    let defaults = cmd::repeater_start_key(&s);
+    assert_eq!(cmd::can_make_repeater(&s), Ok(()), "the default settings");
+
+    last_settings(&mut s, true);
+    let supplied = cmd::repeater_start_key(&s);
+    assert_ne!(supplied, defaults);
+    let reason = cmd::can_make_repeater(&s).unwrap_err();
+    let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains(&reason), "{err}");
+    assert_eq!(cmd::repeater_start_key(&s), supplied, "a refused make leaves the settings");
+
+    s.execute("object.repeater.options", &json!({"ids": [last.0], "geometry": "grid"})).unwrap();
+    select(&mut s, &[boundary, square]);
+    assert_ne!(cmd::repeater_start_key(&s), supplied);
+    assert_eq!(cmd::can_make_repeater(&s), Ok(()), "the last Repeater's Grid settings");
+    last_settings(&mut s, false);
+    assert_eq!(cmd::repeater_start_key(&s), defaults);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+}
+
 /// Release makes the released Repeater the one new Repeaters start from, and the Repeaters made
 /// while the preference is off count once it is turned on.
 #[test]

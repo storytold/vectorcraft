@@ -142,24 +142,55 @@ pub(super) fn start(s: &Session, p: &Value, command: &str) -> Result<Option<Repe
         }
         return Ok(Some(geometry));
     }
-    if !s.prefs.repeater_last_settings || s.replaying() || s.depth != s.note_depth {
-        return Ok(None);
+    let Some(last) = preferred(s) else { return Ok(None) };
+    Ok(live_node(s, last).and_then(|node| settings(node)).or_else(|| Some(last.geometry.as_ref().clone())))
+}
+
+/// The Repeater whose settings the preference supplies to a make, or, with no command running, to
+/// the next one. `None` when the make starts from the defaults.
+fn preferred(s: &Session) -> Option<&LastRepeater> {
+    if !s.prefs.repeater_last_settings || s.replaying() || (s.depth > 0 && s.depth != s.note_depth) {
+        return None;
     }
     let tentative = if s.previewing || s.batch_stash.is_none() {
         s.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.repeater_last.as_ref())
     } else {
         None
     };
-    let Some(last) = tentative.or(s.repeater_last.as_ref()) else { return Ok(None) };
-    Ok(last
-        .node
-        .and_then(|(uid, reverts, id)| {
-            let doc = &s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc;
-            if std::ptr::eq(last.missing_in.as_ptr(), Arc::as_ptr(doc)) {
-                return None;
-            }
-            doc.node(id)
-        })
-        .and_then(settings)
-        .or_else(|| Some(last.geometry.as_ref().clone())))
+    tentative.or(s.repeater_last.as_ref())
+}
+
+/// `last`'s node while its document still holds it as a Repeater.
+fn live_node<'a>(s: &'a Session, last: &LastRepeater) -> Option<&'a Arc<Node>> {
+    let (uid, reverts, id) = last.node?;
+    let doc = &s.docs.iter().find(|st| st.uid == uid && st.reverts == reverts)?.doc;
+    if std::ptr::eq(last.missing_in.as_ptr(), Arc::as_ptr(doc)) {
+        return None;
+    }
+    doc.node_arc(id).filter(|node| matches!(&node.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
+}
+
+/// Which settings [`crate::Prefs::repeater_last_settings`] supplies to the next make without
+/// `data`: equal keys mean the same settings, or the defaults both times. A frontend that keeps
+/// the result of [`crate::cmd::can_make_repeater`] checks again when the key changes.
+#[derive(Clone, Debug, Default)]
+pub struct RepeaterStartKey {
+    node: Weak<Node>,
+    /// The stored settings while the document no longer holds the Repeater.
+    geometry: Weak<RepeaterGrid>,
+}
+
+impl PartialEq for RepeaterStartKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.node.ptr_eq(&other.node) && self.geometry.ptr_eq(&other.geometry)
+    }
+}
+
+/// The [`RepeaterStartKey`] of the next make in `s`.
+pub fn repeater_start_key(s: &Session) -> RepeaterStartKey {
+    let Some(last) = preferred(s) else { return RepeaterStartKey::default() };
+    match live_node(s, last) {
+        Some(node) => RepeaterStartKey { node: Arc::downgrade(node), geometry: Weak::new() },
+        None => RepeaterStartKey { node: Weak::new(), geometry: Arc::downgrade(&last.geometry) },
+    }
 }

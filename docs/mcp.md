@@ -10992,8 +10992,9 @@ While the selected targets or their repeat kinds differ from those Repeat Option
 and OK keeps the dialog open and asks you to reopen it.
 
 The Repeater panel's footer shows the Make, Release, Options… and Expand buttons whether or not a Repeater is selected.
-Make is dimmed when Make Repeater would refuse the selection. A Repeater that would go past the canvas range is
-refused after the click, with the reason in the status bar.
+Make is dimmed when Make Repeater would refuse the selection with the settings it starts from, the last Repeater's with
+`repeaterLastSettings` on. A Repeater that would go past the canvas range is refused after the click, with the reason in
+the status bar.
 Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
 During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
 or is dimmed with "Finish the active edit first." if there is no result.
@@ -11026,7 +11027,7 @@ The Repeater panel menu runs these commands on the Repeater the panel shows. Sav
 Preset… ask for a name and save the geometry under it, Apply Geometry Style and Apply Geometry Preset list the saved
 names, and Copy Geometry and Paste Geometry copy and paste the geometry.
 After Undo, Redo or a canceled edit in the document the name dialog opened on, OK keeps the dialog open and asks to
-reopen it.
+reopen it. While another document is active, OK closes the dialog without saving.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
@@ -14531,8 +14532,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   made or changed when `object.repeater.make`, `object.repeater.options`, `object.repeater.geometry.paste` or
   `object.repeater.geometry.apply` makes or changes it, and as released when `object.repeat.release` takes it apart.
   A command that runs as a preview, or inside a preview or drag that is open, counts once the preview or drag is
-  committed. It does not count when the preview or drag is canceled, or when it is a step of a `command.batch` with
-  `discard: true`. While the last Repeater is still a Repeater, its current settings are used, so an Undo counts too.
+  committed. Before that, a later make in the same previewed `command.batch` already starts from its settings, and a
+  make in a preview that replaces that one does not. The command does not count when the preview or drag is canceled,
+  or when it is a step of a `command.batch` with `discard: true`. While the last Repeater is still a Repeater, its
+  current settings are used, so an Undo counts too.
   Canceling an undo group counts as undoing its steps. Once a command or a batch step deletes the Repeater, undoes
   its make, or closes or reverts its document, the settings it had before that command or step are used. When an
   open preview or drag deletes it after changing it only with commands that do not count, the settings it had
