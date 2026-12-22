@@ -1,14 +1,17 @@
 //! Commands backing transform/utility tools: free distort, eyedropper colour sampling, artboard move.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Homography, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
 use vectorcraft_tools::distort::project_node;
 
 use super::edit::{outermost, selected_roots};
+use super::oncanvas::{holding, is_drawn, measured_doc};
 use super::{
     CommandSpec, NodeId, Result, Session, always, bad, bool_or, check_numbers, check_switches, checked_ids_param, cmd, color_value, f64_or, f64_req,
     find_command, finite_numbers, has_doc, index,
@@ -22,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Free Distort",
             [],
             None,
-            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), ids?} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
+            "{corners: [[x,y]×4] (TL, TR, BR, BL), from?: [x0,y0,x1,y1] (default: selection bounds; required if exact measurement reaches its work limit), angle?: degrees (counter-clockwise; `from`, or the selection bounds, is then a box in the frame turned by it, as a rotated bounding box is; default 0), drawn?: bool (false; true: the corners and the box are on the canvas, as in object.transform), ids?} projective warp of anchors and handles; an image's four corners go exactly where the warp takes them and its pixels are drawn in perspective between them (an error, and nothing changes, when an image's corners would fold over, fall on one line, cross the warp's horizon or lie too close together for a perspective map); the corners of a type object's or symbol instance's box go exactly where the warp takes them too, and it stays type or an instance, drawn through the warp after any projection it had (the same errors, naming the object); a linked opacity mask's art is warped with its object, an unlinked one stays; each warped object's bounding box (the objects inside groups and the art of linked masks too) turns as the warp turns the art at its center (object.resetBoundingBox squares it again); corners where the box already stands change nothing and add no undo step",
             has_doc,
             distort
         ),
@@ -85,6 +88,18 @@ impl Projective {
         let d = p1.y - p0.y + g * p1.y;
         let e = p3.y - p0.y + h * p3.y;
         Self { m: [a, b, p0.x, d, e, p0.y, g, h], src, pre: bx.to_doc().inverse() }
+    }
+
+    /// The warp of what is stored that gives this warp of what is drawn, with the stored art drawn by `m`.
+    fn stored(self, m: Affine) -> Self {
+        if m == Affine::IDENTITY {
+            return self;
+        }
+        let [a, b, c, d, e, f, g, h] = self.m;
+        let [xx, yx, xy, yy, x0, y0] = m.inverse().as_coeffs();
+        let x = |u: f64, v: f64, w: f64| xx * u + xy * v + x0 * w;
+        let y = |u: f64, v: f64, w: f64| yx * u + yy * v + y0 * w;
+        Self { m: [x(a, d, g), x(b, e, h), x(c, f, 1.0), y(a, d, g), y(b, e, h), y(c, f, 1.0), g, h], src: self.src, pre: self.pre * m }
     }
 
     /// Whether `p` maps in front of the warp's horizon, on the side the box's own corners are.
@@ -416,6 +431,7 @@ fn transform_review_distort_stops_measuring_at_the_first_failed_root() {
 
 fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.distort";
+    check_switches(p, &["drawn"], C)?;
     // All four corners or nothing, each exactly [x, y]: nothing malformed is left out.
     let corners: Option<Vec<Point>> = p
         .get("corners")
@@ -429,14 +445,22 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "nothing to distort"));
     }
     let angle = p.get("angle").filter(|v| !v.is_null()).map(|_| f64_req(p, "angle", C)).transpose()?.map_or(0.0, craft_geom::normalize_deg);
-    let from = p.get("from").filter(|v| !v.is_null()).or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
+    let supplied_from = p.get("from").filter(|v| !v.is_null());
+    let from = supplied_from.or_else(|| p.get("resolvedFrom").filter(|v| s.replaying() && !v.is_null()));
     let to_local = OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    // Art that a blend turns is measured with the rounding of the turn.
+    let drawn = is_drawn(p);
+    let placements: HashMap<_, _> = if drawn { drawn_transforms(&s.doc()?.doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+    let mut turned = !placements.is_empty();
     let src = match from {
         None => {
-            let doc = &s.doc()?.doc;
+            let doc = measured_doc(s.doc()?, p, &ids);
             let symbols = doc.symbol_boxes().with_exact_geometry();
             let rect = infer_distort_bounds(ids.iter().filter_map(|id| doc.node(*id)), |n| {
-                let b = n.bounds_in_frame(&symbols, to_local, false);
+                // A blend's own keys count where it draws them, as in the selection's box.
+                let placed = placed_within(n);
+                turned |= placed.is_some();
+                let b = placed.as_ref().unwrap_or(n).bounds_in_frame(&symbols, to_local, false);
                 if symbols.geometric_work_limit_hit() {
                     Err(bad(C, "cannot infer the source box within the bounds work limit. Provide from"))
                 } else {
@@ -459,8 +483,18 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids_json = json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() });
     // Corners that stay where they are change nothing: no edit and no undo step.
-    if [tl, tr, br, bl] == src.corners() {
+    let close = |tolerance| [tl, tr, br, bl].iter().zip(src.corners()).all(|(to, at)| to.distance(at) <= tolerance);
+    if close(0.0) {
         return Ok(ids_json);
+    }
+    if supplied_from.is_none() && close(1e-7) {
+        if !turned && from.is_some() {
+            let doc = &s.doc()?.doc;
+            turned = ids.iter().filter_map(|id| doc.node(*id)).any(|n| placed_within(n).is_some());
+        }
+        if turned {
+            return Ok(ids_json);
+        }
     }
     let pr = Projective::from_box(src, [tl, tr, br, bl]);
     // The corners of an image, a type object or a symbol instance follow the handles exactly, so
@@ -481,11 +515,20 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(unwarpable_error(id, kind, Unwarpable::TooNarrow));
     }
     let symbols = doc.symbol_boxes();
-    if let Some((id, kind, why)) = ids.iter().filter_map(|id| doc.node(*id)).find_map(|n| unwarpable(n, &pr, &symbols)) {
+    // With `drawn`, the corners are on the canvas, where a blend can draw a key turned or away from
+    // where it is stored: each object's own warp.
+    let warp = |id| placements.get(&id).map_or(pr, |m| pr.stored(*m));
+    let warps: Vec<(NodeId, Projective)> = ids.iter().map(|id| (*id, warp(*id))).collect();
+    if let Some((id, kind, why)) = warps.iter().find_map(|(id, pr)| unwarpable(doc.node(*id)?, pr, &symbols)) {
         return Err(unwarpable_error(id, kind, why));
     }
     let transform_mesh = |doc: &Document, id| {
         let n = doc.node(id)?;
+        let pr = match &warps[..] {
+            [(_, one)] => *one,
+            _ if drawn => doc.ancestry(id)?.iter().find_map(|a| warps.iter().find(|(id, _)| id == a)).map_or(pr, |(_, pr)| *pr),
+            _ => pr,
+        };
         // Whole mesh-bearing groups can replay an affine warp. A projective warp acts on
         // each piece, and a warp of a single piece must not move its whole group.
         let affine_group = !pr.is_projective() && matches!(n.kind, NodeKind::Group { .. }) && doc.ancestry(id)?.iter().any(|id| ids.contains(id));
@@ -494,13 +537,15 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.geometric_bounds().map(|b| (pr.affine_near(b.center()), Scaling::default()))
     };
-    s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
-        for id in &ids {
-            if let Some(n) = d.node_mut(*id) {
-                warp_node(n, &pr, &|_| true)?;
+    holding(s, ids.iter().copied().filter(|_| drawn), |s| {
+        s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
+            for (id, pr) in &warps {
+                if let Some(n) = d.node_mut(*id) {
+                    warp_node(n, pr, &|_| true)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(ids_json)
 }
