@@ -709,9 +709,9 @@ fn encode_carrying_at(
     // The writer writes hidden layers only as PDF layers, which a page knockout group rules out.
     let hidden =
         if set.writes_layers() && !doc.page_knockout { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted };
-    // Count the pages' type, leaving out hidden type and layers that don't print unless the
+    // Count the type on the pages, leaving out hidden type and layers that don't print unless the
     // options above keep them.
-    let substituted = crate::cmd::fonts::substitution_warning(doc, &written.as_ref().unwrap_or(doc).layers, hidden);
+    let substituted = crate::cmd::fonts::substitution_warning(doc, &written.as_ref().unwrap_or(doc).layers, Some(&regions), hidden);
     let (written, band) = super::export::with_band_warning_over(
         doc,
         written.as_ref().unwrap_or(doc),

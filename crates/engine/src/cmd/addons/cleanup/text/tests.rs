@@ -735,7 +735,7 @@ fn replace_missing_fonts_with_the_default_or_a_chosen_font() {
 /// The export warning about missing fonts for the type `s`'s document writes.
 fn substitution_warning(s: &Session) -> Option<String> {
     let d = &s.doc().unwrap().doc;
-    crate::cmd::fonts::substitution_warning(d, &d.layers, crate::cmd::fileio::HiddenArtwork::Omitted)
+    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
 }
 
 #[test]

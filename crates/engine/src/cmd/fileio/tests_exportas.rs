@@ -271,8 +271,34 @@ fn a_pdf_14_leaves_out_the_type_of_hidden_layers() {
     assert!(!warns_of_missing_font(&mut s, json!({"format": "pdf", "createLayers": true, "compatibility": "1.4"})));
 }
 
+/// Type off the artboards an export writes gives no warning, on a file of one artboard or of the
+/// other; the same type warns when its artboard is written.
+#[test]
+fn the_fallback_font_warning_leaves_out_type_off_the_written_artboards() {
+    for rasterized in [false, true] {
+        let mut s = session(60.0, 40.0, 2);
+        let second = s.doc().unwrap().doc.artboards[1].rect;
+        let id = s
+            .execute("text.create", &json!({"x": second.x0 + 5.0, "y": second.y0 + 20.0, "text": "Ab", "font": "Nonexistent Sans Probe"}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 20, "height": 10})).unwrap();
+        if rasterized {
+            s.execute("effect.apply", &json!({"ids": [id], "effect": "rasterize", "item": null, "params": {}})).unwrap();
+        }
+        for format in ["svg", "pdf", "png", "psd", "eps", "emf", "hpgl", "cmx"] {
+            for board in [0, 1] {
+                let p = json!({"format": format, "artboard": board, "outlineText": true});
+                assert_eq!(warns_of_missing_font(&mut s, p), board == 1, "{format}, artboard {board}, rasterized: {rasterized}");
+            }
+        }
+    }
+}
+
 /// A PSD with Write Layers and hiddenLayers warns about type on hidden layers. Max Editability
-/// also writes hidden objects, and Preserve Text writes eligible hidden point type as type layers.
+/// also writes hidden objects. Preserve Text writes only type whose fonts are available as type
+/// layers, so a hidden object of other type stays out of the file.
 #[test]
 fn a_psd_warns_about_hidden_type_only_when_it_writes_hidden_layers() {
     let mut s = session(60.0, 40.0, 1);
@@ -288,8 +314,42 @@ fn a_psd_warns_about_hidden_type_only_when_it_writes_hidden_layers() {
     s.execute("layer.setProps", &json!({"id": layer, "visible": true})).unwrap();
     assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true})));
     assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})));
-    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "preserveText": true})));
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "preserveText": true})));
     assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "layers": false, "hiddenLayers": true, "maxEditability": true})));
+    // Beside type that becomes a type layer, it is among the pixels between type layers.
+    s.execute("text.create", &json!({"x": 5, "y": 35, "text": "Cd"})).unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "preserveText": true})));
+    set_visible(&mut s, id, true);
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "preserveText": true})));
+}
+
+/// A PSD with hidden layers leaves out a hidden object in a group, which is drawn as one pixel
+/// layer, and a hidden sublayer of a layer drawn as one.
+#[test]
+fn a_psd_leaves_out_hidden_type_inside_a_pixel_layer() {
+    let mut s = session(60.0, 40.0, 1);
+    let id = missing_font_text(&mut s);
+    let rect = s.execute("shape.rectangle", &json!({"x": 30, "y": 20, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id, rect]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    set_visible(&mut s, id, false);
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})), "in a group");
+
+    let mut s = session(60.0, 40.0, 1);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    missing_font_text(&mut s);
+    s.edit("Sublayer", |d, _| {
+        let id = d.alloc_id();
+        let layer = d.node_mut(layer).unwrap();
+        let mut sublayer = vectorcraft_doc::Node::layer(id, "Hidden", vectorcraft_doc::LayerColor::Preset(1));
+        *sublayer.children_mut().unwrap() = std::mem::take(layer.children_mut().unwrap());
+        sublayer.visible = false;
+        layer.children_mut().unwrap().push(std::sync::Arc::new(sublayer));
+        Ok(())
+    })
+    .unwrap();
+    assert!(!warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true})), "in a layer of one pixel layer");
+    assert!(warns_of_missing_font(&mut s, json!({"format": "psd", "hiddenLayers": true, "maxEditability": true})), "as a group of its own");
 }
 
 /// A generated blend step can draw type from a hidden key and warn about its missing font.
@@ -320,19 +380,67 @@ fn a_live_blend_warns_about_the_font_of_type_in_a_hidden_group_key() {
     assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
 }
 
-/// A blend step can copy hidden type from a visible group key.
+/// Between two groups, a blend step draws the type it makes from hidden type in a visible key.
+/// Between a group and type, a step copies the group, and the type stays hidden in the copy.
 #[test]
-fn a_live_blend_warns_about_the_font_of_hidden_type_in_a_visible_group_key() {
-    let mut s = session(200.0, 80.0, 1);
-    let text = s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
-    let rect = s.execute("shape.rectangle", &json!({"x": 30, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [text, rect]})).unwrap();
-    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-    let shown = s.execute("text.create", &json!({"x": 130, "y": 20, "text": "Ab"})).unwrap()["id"].as_u64().unwrap();
-    s.execute("select.set", &json!({"ids": [group, shown]})).unwrap();
-    s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
-    set_visible(&mut s, text, false);
-    assert!(warns_of_missing_font(&mut s, json!({"format": "png"})));
+fn a_live_blend_warns_about_hidden_type_in_a_visible_group_key_only_when_its_steps_show_it() {
+    for grouped in [true, false] {
+        let mut s = session(200.0, 80.0, 1);
+        let text =
+            s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+        let rect = s.execute("shape.rectangle", &json!({"x": 30, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [text, rect]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let mut shown = s.execute("text.create", &json!({"x": 130, "y": 20, "text": "Ab"})).unwrap()["id"].as_u64().unwrap();
+        if grouped {
+            let rect = s.execute("shape.rectangle", &json!({"x": 160, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+            s.execute("select.set", &json!({"ids": [shown, rect]})).unwrap();
+            shown = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [group, shown]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": 2})).unwrap();
+        set_visible(&mut s, text, false);
+        assert_eq!(warns_of_missing_font(&mut s, json!({"format": "png"})), grouped, "grouped: {grouped}");
+    }
+}
+
+/// A blend of a hidden type key and a rectangle warns about the type's font only when a step nearer
+/// the type copies it: not with one step, which copies the rectangle, and not with none.
+#[test]
+fn a_live_blend_warns_about_a_hidden_key_only_when_a_step_copies_it() {
+    for (steps, copied) in [(1, false), (2, true)] {
+        let mut s = session(200.0, 80.0, 1);
+        let hidden =
+            s.execute("text.create", &json!({"x": 5, "y": 20, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap()["id"].as_u64().unwrap();
+        let shown = s.execute("shape.rectangle", &json!({"x": 130, "y": 5, "width": 20, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [hidden, shown]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": steps})).unwrap();
+        set_visible(&mut s, hidden, false);
+        assert_eq!(warns_of_missing_font(&mut s, json!({"format": "png"})), copied, "{steps} steps");
+    }
+}
+
+/// Blend steps from a small frame of area type to a large hidden one draw the hidden key's type only
+/// where the frame is large enough, and its font warns although it doesn't fit the first such step.
+#[test]
+fn a_live_blend_warns_about_hidden_area_type_that_only_its_later_steps_fit() {
+    for (height, fits) in [(40, true), (3, false)] {
+        let mut s = session(300.0, 80.0, 1);
+        let small =
+            s.execute("text.create", &json!({"x": 5, "y": 5, "text": "Ab", "size": 20, "area": {"width": 60, "height": 2}})).unwrap()["id"].clone();
+        let large = s
+            .execute(
+                "text.create",
+                &json!({"x": 200, "y": 5, "text": "Ab", "size": 20, "font": "Nonexistent Sans Probe", "area": {"width": 60, "height": height}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        s.execute("select.set", &json!({"ids": [small, large]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": 20})).unwrap();
+        set_visible(&mut s, large, false);
+        assert_eq!(warns_of_missing_font(&mut s, json!({"format": "png"})), fits, "frame {height} pt high");
+    }
 }
 
 /// A PDF leaves out the layers that don't print, and their type, unless includeNonPrinting keeps
