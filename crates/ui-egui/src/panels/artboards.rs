@@ -12,6 +12,9 @@
 //! artboard, and a click there locks or unlocks the artboard (`artboard.setProps` with `locked`); Delete
 //! leaves locked artboards.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use craft::behavior::{EditEvent, IconId, Selection, SelectionChange};
 use craft::pages::ui::list::{PageList, PageListEvent, PageListRow};
 use craft::ui::buttons::IconButton;
@@ -161,9 +164,14 @@ pub(crate) fn move_art(app: &VectorcraftApp) -> bool {
 /// color, White and Black.
 pub(crate) const FILLS: [&str; 3] = ["None", "White", "Black"];
 
-/// The background colors [`FILLS`] stand for, White and Black in the document's color mode.
+/// The background colors [`FILLS`] stand for in the active document.
 pub(crate) fn fill_colors(app: &VectorcraftApp) -> [Option<Color>; 3] {
-    if app.session.active().is_some_and(|d| d.doc.color_mode == ColorMode::Cmyk) {
+    fill_colors_for_mode(app.session.active().map_or(ColorMode::Rgb, |d| d.doc.color_mode))
+}
+
+/// The background colors [`FILLS`] stand for, White and Black in the given color mode.
+pub(crate) fn fill_colors_for_mode(mode: ColorMode) -> [Option<Color>; 3] {
+    if mode == ColorMode::Cmyk {
         [None, Some(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0))]
     } else {
         [None, Some(Color::WHITE), Some(Color::BLACK)]
@@ -517,21 +525,37 @@ fn select_copies(app: &mut VectorcraftApp, all: &[usize], r: &Value) {
     }
 }
 
+/// The rows describe document content and label names, independent of selection and view.
+fn artboard_rows(doc: &Arc<vectorcraft_doc::Document>, revision: u64) -> Rc<Vec<PageListRow>> {
+    type RowsMemo = super::memo::Memo<vectorcraft_doc::Document, Vec<PageListRow>>;
+    thread_local! {
+        static ROWS: std::cell::RefCell<(crate::i18n::Lang, RowsMemo)> = std::cell::RefCell::new((crate::i18n::Lang::EN, RowsMemo::default()));
+    }
+    ROWS.with(|m| {
+        let mut cached = m.borrow_mut();
+        let lang = crate::i18n::current();
+        if cached.0 != lang {
+            *cached = (lang, super::memo::Memo::default());
+        }
+        cached.1.get(doc, revision, || {
+            doc.artboards
+                .iter()
+                .map(|a| {
+                    let row = PageListRow::new(a.name.clone()).locked(a.locked);
+                    if let Some(label) = a.guide_label { row.color_label(label.rgb(), crate::i18n::t(&label.label_text())) } else { row }
+                })
+                .collect()
+        })
+    })
+}
+
 /// Draw the artboard list and its commands, filling the space above a sized panel's footer.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(st) = app.session.active().filter(|st| !st.doc.artboards.is_empty()) else {
         super::empty_state(ui, "dc-artboards", tl!("No document"), tl!("Open a document to see its artboards."));
         return;
     };
-    // The rows describe document content, independent of the selection and view. Keep them for
-    // the document version, as the other library panels do.
-    thread_local! {
-        static ROWS: std::cell::RefCell<super::memo::Memo<vectorcraft_doc::Document, Vec<PageListRow>>> =
-            std::cell::RefCell::new(super::memo::Memo::default());
-    }
-    let rows = ROWS.with(|m| {
-        m.borrow_mut().get(&st.doc, st.revision, || st.doc.artboards.iter().map(|a| PageListRow::new(a.name.clone()).locked(a.locked)).collect())
-    });
+    let rows = artboard_rows(&st.doc, st.revision);
     let n = rows.len();
     let active = selected(app, n);
     let uid = st.uid;

@@ -217,7 +217,7 @@ impl Layout {
                 self.item(Widget::Mirror, HitShape::circle(centre, mirror::REACH), tool_cursor(vectorcraft_tools::Cursor::Move), 1);
             }
         }
-        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom) {
+        if let Some(g) = repeat_grid::GridHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom) {
             let half = f64::from(repeat_grid::SLIDER_HALF) / cx.zoom;
             for (part, p) in g.parts_iter() {
                 let c = at(p);
@@ -251,7 +251,7 @@ impl Layout {
                 }
             }
         }
-        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::selection_box(cx), cx.zoom)
+        if let Some(h) = repeat_radial::RadialHandles::of(cx.doc, cx.selection, select::stored_selection_box(cx), cx.zoom)
             .map(|h| h.with_center(radial_drag.map_or(cx.radial_repeat_center, repeat_radial::RadialDrag::center_handle)))
         {
             let centre = at(h.center);
