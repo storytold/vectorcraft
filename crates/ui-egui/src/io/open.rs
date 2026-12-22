@@ -372,14 +372,61 @@ fn ask_open_many_or_contents(
 
 /// Object › Plug-ins › Install Plug-in…: installs the module `p` gives (`path`, or `dataBase64`
 /// with `name`), else a picked `.wasm` (the web's file picker hands the file to [`open_bytes`],
-/// which installs it) → [`install_module`]'s result.
+/// which installs it) → [`install_module`]'s result. With the Look Inside ZIP Archives preference
+/// on, the desktop picker also offers `.zip` files ([`install_or_ask_entry`]).
 pub fn install_plugin(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let given = |k: &str| p.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
     if given("path") || given("dataBase64") {
-        return install_module(app, p.clone());
+        return install_or_ask_entry(app, p.clone());
     }
-    let request = open_request("plugin", None, [("Plug-ins", vectorcraft_engine::cmd::plugin::EXTS)]);
-    ask_open(app, request, Owner::Free, |app, path| install_module(app, json!({ "path": path })))
+    if ["entry", "archiveHash"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        return Err("`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one".into());
+    }
+    let request = open_request("plugin", None, [("Plug-ins", plugin_exts(app).as_slice())]);
+    ask_open(app, request, Owner::Free, |app, path| install_or_ask_entry(app, json!({ "path": path })))
+}
+
+/// The extensions Install Plug-in…'s picker offers: the plug-in files, and on the desktop `.zip`
+/// while the Look Inside ZIP Archives preference is on.
+pub(crate) fn plugin_exts(app: &VectorcraftApp) -> Vec<&'static str> {
+    let mut exts = vectorcraft_engine::cmd::plugin::EXTS.to_vec();
+    if cfg!(not(target_arch = "wasm32")) && app.session.prefs.plugin_zip_archives {
+        exts.push(vectorcraft_engine::cmd::plugin::ARCHIVE_EXT);
+    }
+    exts
+}
+
+/// [`install_module`], except that a `.zip` `path` without `entry` or `dataBase64`, while the Look Inside .zip
+/// Archives preference is on, that holds several plug-ins opens Install Plug-in from Archive on the desktop
+/// to ask which one → `{pending: "pluginArchive"}`. An archive with one plug-in installs it directly.
+/// When listed, the install uses the archive's SHA-256 even if it holds no plug-ins. An archive with
+/// none, or the preference off, gives `plugin.install`'s error.
+fn install_or_ask_entry(app: &mut VectorcraftApp, module: Value) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = module.get("path").and_then(Value::as_str)
+        && module.get("entry").is_none_or(Value::is_null)
+        && module.get("dataBase64").and_then(Value::as_str).is_none()
+        && app.session.prefs.plugin_zip_archives
+        && vectorcraft_engine::cmd::plugin::is_archive(path)
+    {
+        let (entries, hash) = vectorcraft_engine::cmd::plugin::archive_plugins(path)?;
+        return install_listed_archive(app, module, entries, hash);
+    }
+    install_module(app, module)
+}
+
+/// Installs from the archive with the listed SHA-256, asking which plug-in to install when there are several.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn install_listed_archive(app: &mut VectorcraftApp, mut module: Value, entries: Vec<String>, hash: String) -> Result<Value, String> {
+    if module.get("archiveHash").is_some_and(|given| !given.is_null() && given.as_str() != Some(hash.as_str())) {
+        return Err("the archive does not have the SHA-256 `archiveHash` gives: nothing was installed".into());
+    }
+    module["archiveHash"] = json!(hash);
+    if entries.len() > 1 {
+        let automated = app.automation_asked();
+        return dialogs::plugin_archive::open(app, module, entries, automated);
+    }
+    install_module(app, module)
 }
 
 /// What permission `name` lets a plug-in do, in plain words in the UI language, with the ids of
@@ -438,8 +485,9 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
     }
     let origin = if automated { dialogs::plugin::InstallOrigin::Automation } else { dialogs::plugin::InstallOrigin::Person };
     let given = |k: &str| module.get(k).map(|v| (k.to_string(), v.clone()));
-    let source = Value::Object(["path", "dataBase64", "name"].into_iter().filter_map(given).collect());
-    let mut install = Value::Object(["path", "dataBase64", "name", "replace", "hash"].into_iter().filter_map(given).collect());
+    let source = Value::Object(["path", "entry", "archiveHash", "dataBase64", "name"].into_iter().filter_map(given).collect());
+    let mut install =
+        Value::Object(["path", "entry", "archiveHash", "dataBase64", "name", "replace", "hash"].into_iter().filter_map(given).collect());
     let info = app.run("plugin.inspect", source)?;
     let (needs_grant, heavy) = (info["needsApproval"] == true, info["budget"] == "heavy");
     // `replace: false` asks for no replacing, so only a module without `replace` asks, or one whose

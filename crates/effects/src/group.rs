@@ -1216,14 +1216,17 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. Once
 /// a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members
-/// left stay as they are too. A limit on the work ([`vectorcraft_doc::live::counts_work`]) also takes
-/// the objects that each replacement adds and making it did not reserve.
+/// left stay as they are too. One left with an effect this applies ([`is_undrawn`]) in an inline
+/// graphic makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). A limit on the
+/// work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds
+/// and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
-    if refused() {
+    let frame = if refused() { None } else { DrawnFrame::enter() };
+    let Some(_frame) = frame else {
+        crate::reshape::note_inline_art_left(|| holds_undrawn(n));
         return;
-    }
-    let Some(_frame) = DrawnFrame::enter() else { return };
+    };
     let clip = usize::from(n.clips());
     let Some(ch) = n.children_mut() else { return };
     // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
@@ -1241,8 +1244,10 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     {
         *first = Arc::new(applied);
     }
-    for c in ch.iter_mut().skip(clip).filter(|c| c.visible) {
+    let mut members = ch.iter_mut().skip(clip).filter(|c| c.visible);
+    while let Some(c) = members.next() {
         if refused() || !DrawnFrame::take_member() {
+            crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
@@ -1265,6 +1270,23 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             None => {}
         }
     }
+}
+
+/// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
+fn is_undrawn(n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if !is_container(n) {
+        return crate::reshape::has_own_effects_art(n);
+    }
+    !crate::has_solid(n) && !crate::has_revolve(n) && (has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() || holds_undrawn(n))
+}
+
+/// Does `n` have a member that [`members_as_drawn`] replaces, at any depth of its groups and layers?
+fn holds_undrawn(n: &Node) -> bool {
+    let mut members = n.children().into_iter().flatten();
+    members.by_ref().take(usize::from(n.clips())).any(|c| crate::clip::clip_takes_geometry(c, true)) || members.any(|c| is_undrawn(c))
 }
 
 thread_local! {
@@ -1306,6 +1328,15 @@ impl Drop for DrawnFrame {
             d.set((frames.saturating_sub(1), members));
         });
     }
+}
+
+/// Run `f` as if the [`members_as_drawn`] call running had visited all the members it may.
+#[cfg(test)]
+pub(crate) fn with_members_spent<T>(f: impl FnOnce() -> T) -> T {
+    let before = DRAWN.replace((1, crate::SYMBOL_ART_MAX_NODES));
+    let out = f();
+    DRAWN.set(before);
+    out
 }
 
 #[cfg(test)]

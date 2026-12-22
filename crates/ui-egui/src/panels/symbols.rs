@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -939,7 +939,19 @@ fn marked(app: &VectorcraftApp) -> Vec<String> {
     if *of != st.uid {
         return vec![];
     }
-    picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect()
+    // A few names are often found near the start of the list, without allocating an index.
+    if picks.len() <= 8 {
+        return picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect();
+    }
+    // Index the picks rather than the document, and stop as soon as every picked name is found.
+    let mut missing: HashSet<&str> = picks.iter().map(String::as_str).collect();
+    for symbol in &st.doc.symbols {
+        missing.remove(symbol.name.as_str());
+        if missing.is_empty() {
+            return picks.clone();
+        }
+    }
+    picks.iter().filter(|name| !missing.contains(name.as_str())).cloned().collect()
 }
 
 /// Picks the symbols `names` of the active document, as Select All Unused does; none clears the
