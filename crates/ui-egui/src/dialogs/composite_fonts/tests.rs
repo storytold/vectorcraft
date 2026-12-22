@@ -717,6 +717,74 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     assert!(tall.ascender.unwrap() > plain.ascender.unwrap() * 1.5, "{plain:?} {tall:?}");
 }
 
+/// The menu of a font in the open Composite Font list renames and deletes that font. The font picked stays picked, a
+/// name another font has is refused with its reason, and OK sets the fonts left as one undo step.
+#[test]
+fn the_open_font_list_renames_and_deletes_fonts() {
+    const LIST: &str = "Composite Font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        dialog(&mut p.app(), |d| d.new_font(name.into()));
+    }
+    let undo = steps(&p.app());
+    let fonts = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| (d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "), d.font().unwrap().name.clone()))
+    };
+    p.rename_preset_row(LIST, "Alpha", "Proofs");
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()));
+    p.rename_preset_row(LIST, "Proofs", "beta");
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()), "Beta has the name");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    assert!(p.shows_assertive_alert(PresetWords::default().name_taken.as_str()), "screen readers hear why the name stays");
+    // Another case of a font's own name is no clash, and a name the document would refuse is refused here.
+    p.rename_preset_row(LIST, "Proofs", &"n".repeat(300));
+    assert_eq!(fonts(&p), ("Proofs, Beta, Gamma".into(), "Gamma".into()), "the name is too long");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_invalid.as_str()));
+    p.rename_preset_row(LIST, "Beta", "BETA");
+    assert_eq!(fonts(&p), ("Proofs, BETA, Gamma".into(), "Gamma".into()));
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()), None);
+    p.delete_preset_row(LIST, "Proofs");
+    assert_eq!(fonts(&p), ("BETA, Gamma".into(), "Gamma".into()));
+    p.delete_preset_row(LIST, "Gamma");
+    assert_eq!(fonts(&p), ("BETA".into(), "BETA".into()), "the font picked gives way to the one left");
+    assert!(names(&p.app()).is_empty(), "the document waits for OK");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["BETA"]);
+    assert_eq!(steps(&p.app()), undo + 1);
+}
+
+/// The menu of a set in the open Character Set list renames and deletes that custom set. The set picked stays picked,
+/// and a name another set of the font has is refused with its reason.
+#[test]
+fn the_open_character_set_list_renames_and_deletes_sets() {
+    const LIST: &str = "Character Set";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    new_font(&mut p.app());
+    dialog(&mut p.app(), |d| d.custom = true);
+    for name in ["Alpha", "Beta", "Gamma"] {
+        edit(&mut p.app(), SetAction::New(name.into())).unwrap();
+    }
+    let shown = |p: &crate::tests::panel_harness::Panel| {
+        dialog(&mut p.app(), |d| {
+            let sets = &d.font().unwrap().custom;
+            (sets.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", "), sets[d.set_index()].name.clone())
+        })
+    };
+    p.rename_preset_row(LIST, "Alpha", "Kana Marks");
+    assert_eq!(shown(&p), ("Kana Marks, Beta, Gamma".into(), "Gamma".into()));
+    p.rename_preset_row(LIST, "Kana Marks", "beta");
+    assert_eq!(shown(&p), ("Kana Marks, Beta, Gamma".into(), "Gamma".into()), "Beta has the name");
+    assert_eq!(dialog(&mut p.app(), |d| d.refusal.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    p.delete_preset_row(LIST, "Kana Marks");
+    assert_eq!(shown(&p), ("Beta, Gamma".into(), "Gamma".into()));
+    p.delete_preset_row(LIST, "Gamma");
+    assert_eq!(shown(&p), ("Beta".into(), "Beta".into()), "the set picked gives way to the one left");
+}
+
 /// With Custom on, the dialog draws the set's characters and its buttons.
 #[test]
 fn custom_character_sets_draw_their_characters_and_the_buttons() {

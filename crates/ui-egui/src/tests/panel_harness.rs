@@ -566,6 +566,32 @@ impl Panel {
         self.fixture.by_role(role).into_iter().nth(index).unwrap_or_else(|| panic!("no {role:?} at {index} in {:?}", self.names()))
     }
 
+    /// Opens the menu of the row named `row` in the list of the preset picker `field`, and the list first when it is
+    /// closed.
+    pub(crate) fn open_preset_menu(&mut self, field: &str, row: &str) {
+        if !self.shows_role(row, Role::TREE_ITEM) {
+            self.click_role(field, Role::COMBO_BOX);
+        }
+        self.secondary_click_role(row, Role::TREE_ITEM);
+    }
+
+    /// Renames the row named `row` in the list of the preset picker `field` to `name` through the row's menu.
+    pub(crate) fn rename_preset_row(&mut self, field: &str, row: &str, name: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Rename…");
+        self.key(Key::A, Modifiers::COMMAND);
+        self.type_text(name);
+        self.key(Key::Enter, Modifiers::NONE);
+        self.frame();
+    }
+
+    /// Deletes the row named `row` in the list of the preset picker `field` through the row's menu.
+    pub(crate) fn delete_preset_row(&mut self, field: &str, row: &str) {
+        self.open_preset_menu(field, row);
+        self.click_menu_item("Delete");
+        self.frame();
+    }
+
     fn secondary_click_at(&mut self, at: Pos2) {
         let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
         self.frame_with(vec![Event::PointerMoved(at)]);

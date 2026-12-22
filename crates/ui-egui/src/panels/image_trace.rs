@@ -19,7 +19,8 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, SplitButton, SplitMenu, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, Props as _, Role, Scroll, Show as _, ShowContainer as _, Sizing,
+    Bind, BindMut, Common, Component, Container, ContainerProps, Cx, Entry, MemoProps, Props as _, Role, Scroll, Show as _, ShowContainer as _,
+    Sizing,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, SliderField, SliderFieldLayout};
@@ -27,7 +28,8 @@ use craft::ui::layout::BodyLayout;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::presets::{
-    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetPicker, PresetRow, PresetSource, PresetState,
+    NameCheck, NamedPresetEvent, NamedPresetRow, NamedPresetStyle, PickerField, PresetError, PresetEvent, PresetFns, PresetPicker, PresetRow,
+    PresetSource, PresetState,
 };
 use craft::ui::pickers::Select;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
@@ -140,15 +142,33 @@ pub(crate) struct PresetList {
     pub(crate) presets: Vec<Preset>,
     pub(crate) rows: Vec<PresetRow<String>>,
     pub(crate) entries: Vec<Entry<String>>,
+    /// The names of the presets the user saved.
+    saved: Vec<String>,
+}
+
+/// What the Preset row lists, and the saved presets among them, which alone can be renamed or deleted.
+#[derive(MemoProps)]
+struct ListedPresets<'a> {
+    rows: &'a [PresetRow<String>],
+    saved: &'a [String],
 }
 
 impl PresetList {
+    /// The Preset row's presets.
+    fn source(&self) -> PresetSource<'_, String> {
+        let fns = PresetFns::new(|listed: &ListedPresets<'_>, _| listed.rows.to_vec())
+            .can_rename(|listed, name| listed.saved.contains(name))
+            .can_delete(|listed, name| listed.saved.contains(name));
+        PresetSource::new(ListedPresets { rows: &self.rows, saved: &self.saved }, fns)
+    }
+
     fn new(presets: Vec<Preset>) -> Self {
         // A saved preset's name is the user's, shown as it is.
         let label = |p: &Preset| if p.3 { preset_label(&p.0).to_string() } else { p.0.clone() };
         let rows = presets.iter().map(|p| PresetRow::item(p.0.clone(), label(p), 0)).collect();
         let entries = presets.iter().map(|p| Entry::new(p.0.clone(), label(p))).collect();
-        PresetList { presets, rows, entries }
+        let saved = presets.iter().filter(|p| !p.3).map(|p| p.0.clone()).collect();
+        PresetList { presets, rows, entries, saved }
     }
 }
 
@@ -979,6 +999,16 @@ fn show_actions(ui: &mut Ui, preview: bool, target: &Target) -> (bool, bool, boo
     (value != preview, trace_clicked, expand_clicked)
 }
 
+/// Renames the saved preset `name`; a refused name goes to the status bar.
+fn rename_preset(app: &mut VectorcraftApp, name: &str, to: &str) {
+    run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "newName": to }));
+}
+
+/// Deletes the saved preset `name`.
+fn delete_preset(app: &mut VectorcraftApp, name: &str) {
+    run_reporting(app, "imageTrace.presets.delete", json!({ "name": name }));
+}
+
 fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: &PresetList, t: &Target) -> (bool, bool) {
     let mut retrace = false;
 
@@ -996,7 +1026,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     });
     let mut value = list.presets.iter().any(|p| p.0 == st.preset).then(|| st.preset.clone());
     let session = &app.session;
-    let source = PresetSource::listed(&list.rows);
+    let source = list.source();
     let taken = |name: &str| session.trace_preset_taken(name, None).then_some(PresetError::NameTaken);
     let preset_row = NamedPresetRow::new(
         tl!("Preset"),
@@ -1012,8 +1042,16 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
         match event {
             NamedPresetEvent::Apply(name) => retrace |= choose_preset(st, &list.presets, &name),
             NamedPresetEvent::Create { name, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": name, "params": st.params })),
-            NamedPresetEvent::Rename { key, text, .. } => run_reporting(app, "imageTrace.presets.save", json!({ "name": key, "newName": text })),
-            NamedPresetEvent::Delete(name) => run_reporting(app, "imageTrace.presets.delete", json!({ "name": name })),
+            NamedPresetEvent::Rename { key, text, .. } => rename_preset(app, &key, &text),
+            NamedPresetEvent::Delete(name) => delete_preset(app, &name),
+            _ => {}
+        }
+    }
+    // Rename and Delete on a row of the open list.
+    for event in preset_row.picker {
+        match event {
+            PresetEvent::Rename { key, text, .. } => rename_preset(app, &key, &text),
+            PresetEvent::Delete(name) => delete_preset(app, &name),
             _ => {}
         }
     }

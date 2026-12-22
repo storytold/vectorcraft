@@ -114,6 +114,43 @@ fn canceled_keyboard_choices_do_not_change_unicode_add_or_the_next_new_set() {
     }
 }
 
+/// The menu of a set in the open Kinsoku Set list renames and deletes that set. The set picked stays picked, a name
+/// another set has is refused with its reason, and OK sets the sets left as one undo step.
+#[test]
+fn the_open_set_list_renames_and_deletes_sets() {
+    use crate::tests::panel_harness::Panel;
+
+    const LIST: &str = "Kinsoku Set";
+    let mut app = app();
+    let sets: Vec<Value> = ["Alpha", "Beta", "Gamma"].iter().map(|name| json!({"name": name, "cannotStart": "", "cannotEnd": ""})).collect();
+    app.run(COMMAND, json!({"sets": sets})).unwrap();
+    let undo = steps(&app);
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 1000.0));
+    open(&mut panel.app()).unwrap();
+    dialog(&panel.app(), |d| d.pick_named("Gamma"));
+    let listed = |panel: &Panel| dialog(&panel.app(), |d| listed_sets(&d.sets).map(|s| name_of(s).to_owned()).collect::<Vec<_>>());
+
+    panel.rename_preset_row(LIST, "Alpha", "Proofs");
+    assert_eq!((listed(&panel).join(", "), picked(&panel.app())), ("Proofs, Beta, Gamma".into(), "Gamma".into()));
+    panel.rename_preset_row(LIST, "Proofs", "beta");
+    assert_eq!(listed(&panel), ["Proofs", "Beta", "Gamma"], "Beta has the name");
+    assert_eq!(dialog(&panel.app(), |d| d.problem.clone()).as_deref(), Some(PresetWords::default().name_taken.as_str()));
+    // Another case of a set's own name is no clash.
+    panel.rename_preset_row(LIST, "Beta", "BETA");
+    assert_eq!(listed(&panel), ["Proofs", "BETA", "Gamma"]);
+    assert_eq!(dialog(&panel.app(), |d| d.problem.clone()), None);
+    panel.delete_preset_row(LIST, "Proofs");
+    assert_eq!((listed(&panel).join(", "), picked(&panel.app())), ("BETA, Gamma".into(), "Gamma".into()));
+    assert_eq!(doc_sets(&panel.app()).len(), 3, "the document waits for OK");
+    // OK files its answer, which the next frame's pump runs.
+    let ctx = panel.app().ui_ctx.clone().unwrap();
+    panel.app().dialogs().unwrap().with(|h| h.confirm::<KinsokuDialog>(&ctx));
+    panel.frame();
+    assert_eq!(doc_sets(&panel.app()).iter().map(|s| s.name.clone()).collect::<Vec<_>>(), ["BETA", "Gamma"]);
+    assert_eq!(steps(&panel.app()), undo + 1);
+}
+
 #[test]
 fn empty_kinsoku_list_shows_none_in_the_preset_picker() {
     let mut fixture = craft::ui::testing::Fixture::new(|ui| crate::dialogs::host::window_dialogs(ui.ctx()).with(|host| host.run(ui)));

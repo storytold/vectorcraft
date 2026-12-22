@@ -1023,6 +1023,35 @@ fn manage_presets_saves_renames_and_deletes_a_preset_of_the_panel_settings() {
     assert_eq!(shown_preset(&panel), "Custom");
 }
 
+/// The menu of a saved preset in the open Preset list renames and deletes it; a built-in preset's menu offers neither.
+#[test]
+fn the_open_preset_list_renames_and_deletes_saved_presets_only() {
+    let mut app = traced_app_with_ink(100);
+    for name in ["Ink", "Wash"] {
+        app.session.execute("imageTrace.presets.save", &json!({ "name": name, "preset": "Sketched Art" })).unwrap();
+    }
+    trace_and_open(&mut app, "Sketched Art");
+    let mut panel = panel_over(app);
+    let saved = |panel: &Panel| panel.app().session.prefs.trace_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+
+    panel.open_preset_menu("Preset", preset_label("16 Colors"));
+    for command in ["Rename…", "Delete"] {
+        assert!(!panel.menu_item_enabled(command), "{command} on a built-in preset");
+    }
+    panel.open_preset_menu("Preset", "Ink");
+    for command in ["Rename…", "Delete"] {
+        assert!(panel.menu_item_enabled(command), "{command} on a saved preset");
+    }
+    panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+    panel.rename_preset_row("Preset", "Ink", "Dark Ink");
+    assert_eq!(saved(&panel), ["Dark Ink", "Wash"]);
+    panel.rename_preset_row("Preset", "Dark Ink", "Wash");
+    assert_eq!(saved(&panel), ["Dark Ink", "Wash"], "Wash has the name");
+    panel.delete_preset_row("Preset", "Dark Ink");
+    assert_eq!(saved(&panel), ["Wash"]);
+    assert_eq!(shown_preset(&panel), "Sketched Art", "the panel's preset stays");
+}
+
 #[test]
 fn renaming_another_saved_preset_with_the_same_settings_keeps_the_panel_preset() {
     let mut app = traced_app_with_ink(100);
