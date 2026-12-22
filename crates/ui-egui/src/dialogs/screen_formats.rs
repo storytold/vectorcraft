@@ -553,9 +553,10 @@ pub(crate) fn settings(
 ) -> Option<(&'static str, ColorRequest)> {
     let id = shown_format(fields);
     let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
-    // The export takes a color in other forms too, such as an RGB array; the color rows read `"#rrggbb"` text.
-    for key in ["background", "matte"] {
-        if let Some(value) = mine.get_mut(key).filter(|value| !value.is_string())
+    // The color rows read their named choices and `"#rrggbb"` text. The export takes a color in other forms too.
+    for (key, choices) in [("background", png_options::BACKGROUNDS), ("matte", png_options::MATTES)] {
+        if let Some(value) = mine.get_mut(key)
+            && !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
             && let Some(color) = color_value(value)
         {
             *value = json!(color.to_hex());
@@ -760,17 +761,18 @@ mod tests {
     }
 
     #[test]
-    fn png_background_saved_as_rgb_opens_the_picker_at_that_color() {
-        let mut panel = export_panel();
-        let background = json!([1, 0, 0]);
-        set(&panel, "settings", json!({"png": {"background": background}}));
-        show_settings(&mut panel, "png", &[]);
+    fn png_background_in_other_color_forms_opens_the_picker_at_that_color() {
+        for background in [json!([1, 0, 0]), json!("#f00")] {
+            let mut panel = export_panel();
+            set(&panel, "settings", json!({"png": {"background": background}}));
+            show_settings(&mut panel, "png", &[]);
 
-        let picker = press_swatch(&mut panel, "Background Color:");
-        assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
-        assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background);
-        answer_picker(&mut panel, picker.id, None, true);
-        assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#ff0000");
+            let picker = press_swatch(&mut panel, "Background Color:");
+            assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background);
+            answer_picker(&mut panel, picker.id, None, true);
+            assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#ff0000");
+        }
     }
 
     /// The fields of Export for Screens, under a color picker too.
