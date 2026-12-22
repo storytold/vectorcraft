@@ -190,6 +190,63 @@ fn only_two_spot_inks_side_by_side_in_a_classic_gradient_are_mixed() {
     }
 }
 
+/// A stop between two others is in two segments, and stops share swatches: each name is looked up
+/// once, since a lookup can search the whole document.
+#[test]
+fn spot_mixes_look_each_swatch_up_once() {
+    let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let ends = g.stops.clone();
+    g.stops = (0..8).map(|i| GradientStop { offset: i as f32 / 8.0, ..ends[i % 2].clone() }).collect();
+    g.stops.push(GradientStop { offset: 1.0, swatch: Some("Process".into()), ..ends[0].clone() });
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ink = |name: &str| {
+        asked.borrow_mut().push(name.to_string());
+        (name != "Process").then_some(Color::BLACK)
+    };
+    let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+    assert!(mixed.stops.len() >= 9 + 7, "every segment between the two inks is mixed: {} stops", mixed.stops.len());
+    assert_eq!(asked.into_inner(), ["First", "Second", "Process"]);
+}
+
+/// Between two stops a few float steps apart, an added stop whose offset rounds to one of theirs is
+/// left out, so each of the two stops keeps its color at its own offset.
+#[test]
+fn added_stops_leave_close_stops_their_offsets() {
+    let (orange, black) = (Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let steps = |n: u32| f32::from_bits(0.5f32.to_bits() + n);
+    let close = |mut g: Gradient, n| {
+        (g.stops[0].offset, g.stops[1].offset) = (0.5, steps(n));
+        g
+    };
+    // Whether `offsets` are the two stops' own and others strictly between them.
+    let clear = |offsets: &[f32], n| {
+        let between = &offsets[1..offsets.len() - 1];
+        assert!(offsets[0] == 0.5 && offsets[offsets.len() - 1] == steps(n), "{n} steps: {offsets:?}");
+        assert!(between.iter().all(|t| 0.5 < *t && *t < steps(n)), "{n} steps: {offsets:?}");
+        assert_eq!(between.is_empty(), n == 1, "{n} steps: {offsets:?}");
+    };
+
+    let spots = |n| close(two_swatches(orange, black), n);
+    assert_eq!(spots(1).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "no offset between the stops");
+    for n in [2, 8] {
+        let mixed = spots(n).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        clear(&mixed.stops.iter().map(|s| s.offset).collect::<Vec<_>>(), n);
+        assert!(apart(mixed.sample(steps(n)).0.to_rgb(), [0.0; 3]) < 1e-6, "{n} steps: black at its own stop");
+    }
+
+    for method in [GradientMethod::Perceptual, GradientMethod::HueClockwise] {
+        for n in [1, 2, 8] {
+            let g = close(two_stops(orange, Color::rgb(0.0, 0.0, 1.0), method), n);
+            clear(&g.expanded().map(|s| s.0).collect::<Vec<_>>(), n);
+            let Some(mixes) = g.ink_mixes() else {
+                assert_eq!(method, GradientMethod::HueClockwise);
+                continue;
+            };
+            clear(&mixes.iter().map(|m| m.0).collect::<Vec<_>>(), n);
+        }
+    }
+}
+
 /// Stops that already mix as inks stay as they are; others become their curve's stops, separated
 /// into inks, mixed linearly in them, with the opacities kept.
 #[test]
