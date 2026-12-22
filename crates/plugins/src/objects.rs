@@ -1499,11 +1499,10 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                 // Type, images and symbol instances change only through the fields a filter that
                 // may write them returns: writing one as a path would make it a path.
                 let kept = o.kept;
-                if o.delete.is_some() {
+                let deleted = o.delete.is_some();
+                if deleted {
                     plan.delete.insert(id);
-                    continue;
-                }
-                if input_kind(&n).is_some() && !kept {
+                } else if input_kind(&n).is_some() && !kept {
                     let Some(edit) = &o.edit else { return Err(out_err(&at, format!("{} is read-only", id.0))) };
                     writes::apply(doc, &mut n, edit, &format!("{at} (id {})", id.0))?;
                 } else if o.edit.is_some() {
@@ -1518,11 +1517,13 @@ pub fn apply_output(doc: &mut Document, inputs: &[NodeId], out: Vec<OutObject>, 
                         None => plan.before.insert(id, nodes),
                     };
                 }
-                if !kept {
-                    plan.replace.insert(id, n);
+                if !deleted {
+                    if !kept {
+                        plan.replace.insert(id, n);
+                    }
+                    result.push(id);
                 }
                 prev = Some(id);
-                result.push(id);
             }
             None => {
                 if o.path.is_none() {

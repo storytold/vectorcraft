@@ -1226,6 +1226,32 @@ fn typed_filter_deletion_requires_an_explicit_scoped_input_and_declared_kind() {
     }
 }
 
+#[test]
+fn explicitly_deleted_inputs_keep_their_position_for_new_output_objects() {
+    let (mut doc, ids, base_layer, [text, ..]) = mixed();
+    let layer = doc.add_layer(Some("Other"));
+    let mut anchor = doc.node(text).unwrap().clone();
+    anchor.id = doc.alloc_id();
+    let text = doc.insert(Some(layer), usize::MAX, anchor).unwrap();
+    let source = ids[0];
+    let targets = [source, text];
+    let (bytes, spans) = encode_input_with(&doc, &targets, &[InputKind::Type], usize::MAX).unwrap();
+
+    let out = json!({"objects": [
+        {"id": source.0},
+        {"id": text.0, "delete": true},
+        {"name": "Replacement", "path": square(0.0)}
+    ]});
+    let out = decode_output_with_typed_edits(out.to_string().as_bytes(), &bytes, &spans, &[], &[InputKind::Type]).unwrap();
+    let selected = apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0], source);
+    assert!(doc.node(text).is_none());
+    assert_eq!(doc.layer_of(source), Some(base_layer));
+    assert_eq!(doc.layer_of(selected[1]), Some(layer));
+    assert_eq!(names(&doc, layer), ["Replacement"]);
+}
+
 /// Decodes `out` for [`writable`]'s input with `writes` and applies it to `d`.
 fn write_out(
     d: &mut Document,
