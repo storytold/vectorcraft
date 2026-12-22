@@ -139,6 +139,12 @@
 //!   It also checks closure execution sites, including async polling sites and the closures
 //!   around them. It checks imports that resolve thread runners, the conditional attributes that
 //!   cover those imports and every line of the function that rewrites the file.
+//! - `clock-step`: test code that moves a `SystemTime` by a duration that is not a whole number of
+//!   100 ns steps, which Windows rounds down ([`clock_step`]).
+//! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
+//!   when one of them removes it ([`shared_process`]).
+//! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
+//!   the process it shares with the crate's other tests ([`shared_process`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -167,7 +173,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod clock_step;
 mod os_paths;
+mod shared_process;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -236,10 +244,13 @@ pub enum Rule {
     PathFormat,
     VerbatimPath,
     StampRace,
+    ClockStep,
+    SharedFolder,
+    SharedColor,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 21] = [
+    pub const ALL: [Rule; 24] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -261,6 +272,9 @@ impl Rule {
         Rule::PathFormat,
         Rule::VerbatimPath,
         Rule::StampRace,
+        Rule::ClockStep,
+        Rule::SharedFolder,
+        Rule::SharedColor,
     ];
 
     pub fn id(self) -> &'static str {
@@ -286,6 +300,9 @@ impl Rule {
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
             Rule::StampRace => "stamp-race",
+            Rule::ClockStep => "clock-step",
+            Rule::SharedFolder => "shared-folder",
+            Rule::SharedColor => "shared-color",
         }
     }
 
@@ -317,6 +334,15 @@ impl Rule {
             }
             Rule::StampRace => {
                 "give the rewritten file a later modification time (`set_modified` or `set_times`) and assert that its stamp changed: Windows can give a quick rewrite the same times"
+            }
+            Rule::ClockStep => {
+                "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
+            }
+            Rule::SharedFolder => {
+                "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"
+            }
+            Rule::SharedColor => {
+                "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`: the color settings are the whole process's, and `cargo test` runs the tests of a crate in one"
             }
         }
     }
@@ -2639,6 +2665,8 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     let inherited_cfgs = ctx.module_cfgs.get(path).map(Vec::as_slice).unwrap_or_default();
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
+    hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(shared_process::hits(&file, inherited_cfgs));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
