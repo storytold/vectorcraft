@@ -352,7 +352,7 @@ impl Renderer {
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
+            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, self) {
                 self.fold_alpha(ctx, f.ink, fill);
                 overprint(ctx, overprint_fill);
                 ctx.fill_path(path);
@@ -484,25 +484,30 @@ impl Renderer {
             let (iw, ih) = (f64::from(e.image.width()), f64::from(e.image.height()));
             let holds = ox <= x0 && oy <= y0 && ox + iw >= x0 + f64::from(w) && oy + ih >= y0 + f64::from(h);
             let fits = e.linear == linear && e.settings == settings && whole(d.x) && whole(d.y) && holds && e.inputs == *inputs && e.node == *n;
-            fits.then(|| {
+            (fits && self.band_pixels.admits(&e.band_pixels)).then(|| {
                 if e.lobe_fallback {
                     crate::effects::stroke::note_lobe_fallback();
                 }
-                (e.image.clone(), ox, oy, e.contour_fallbacks)
+                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks)) => {
+            Some((image, x, y, fallbacks, band_pixels)) => {
                 self.stats.contour_fallbacks += fallbacks;
+                self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
                 let before = self.stats.contour_fallbacks;
-                let (pm, lobe_fallback) =
-                    crate::effects::stroke::with_lobe_fallback(|| self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold));
+                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
+                    crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                if let Some(inputs) = inputs {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
                     let e = TypeEdgeEntry {
@@ -515,6 +520,8 @@ impl Renderer {
                         lobe_fallback,
                         image: image.clone(),
                         contour_fallbacks,
+                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
                 }
@@ -674,7 +681,7 @@ impl Renderer {
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, &mut self.stats.contour_fallbacks) {
+                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, self) {
                         ctx.set_fill_rule(peniko::Fill::NonZero);
                         ctx.fill_path(all);
                     }

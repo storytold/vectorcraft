@@ -16339,7 +16339,10 @@ to 64 million pixels and is at most 32,768 pixels wide. Each row of the export r
 pixels; a very low export resolution, such as 1 ppi for a wide 2400 ppi image, can exceed this limit. Each band is at
 most 32,768 pixels on a side. Up to 32 bands draw at most 128 million pixels in total. A transparent `bitmap` image then
 makes a 40% black pixel clear there, as Object › Rasterize does. Each drawing of the export has its own allowances for
-symbol art and image stacks, as does each pattern tile. On the canvas, past a limit, or when a band meets an incomplete
+symbol art and image stacks, as does each pattern tile. Each drawing, or each of its ink planes in a CMYK document, has
+an allowance of 256 million image pixels for bands. Its pattern tiles count toward it, and a tile kept for several objects
+counts once. Both ink passes of a transparent Bitmap count too, but each starts with the same pixels left so that both draw
+the same images, and the last such Bitmap can go past the allowance. On the canvas, past a limit, or when a band meets an incomplete
 opacity mask or is denied work, a larger image uses the drawing's resolution and the allowances it had before its bands.
 A completed banded image charges the drawing for one draw, using the highest charge of each kind across its bands.
 Repeated and discarded band work, including the extra ink pass for a transparent Bitmap within a band, can spend

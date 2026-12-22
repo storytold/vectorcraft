@@ -1,4 +1,4 @@
-use super::raster::{BandRasterRequest, ViewCrop};
+use super::raster::{BandPixels, BandRasterRequest, ViewCrop};
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, Cms, DefaultHasher, FillRule, Hash, Hasher, Node, NodeId, NodeKind, PathEl, Point, RasterFx,
     Rect, Size, Weak, effects,
@@ -81,14 +81,15 @@ pub(super) enum KeptImage {
     /// in the content failed to decode while it was made ([`crate::paint::decode_failures`]):
     /// each draw of the image from here counts them again ([`crate::paint::add_decode_failures`]).
     /// The remaining values record omitted images, draft fallback pixels, a stroke lobe fallback,
-    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance.
-    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool),
+    /// contour fallbacks and band fallbacks, including whether they depend on the frame's allowance,
+    /// and the shared band pixel charges.
+    Grid(std::rc::Rc<(Vec<u8>, usize, usize)>, u64, bool, bool, bool, usize, u64, bool, BandPixels),
     /// An image over [`Renderer::rasterize_image`]'s limits: the content's raster with the
     /// Rasterize applied, as the first draw made it, and the transform from its pixels to
     /// document space. The remaining values record decode failures, omitted images, draft fallback
     /// pixels, a stroke lobe fallback, contour fallbacks and band fallbacks, including whether they
-    /// depend on the frame's allowance.
-    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool),
+    /// depend on the frame's allowance, and the shared band pixel charges.
+    Raster(Arc<vello_cpu::Pixmap>, Affine, u64, bool, bool, bool, usize, u64, bool, BandPixels),
 }
 
 /// A cached shadow / glow raster: premultiplied, already tinted and faded, positioned relative to
@@ -122,7 +123,7 @@ pub(crate) struct ShadowEntry {
     /// The banded request, the reach of effects above the shadow, and their crop.
     pub(super) band_request: Option<(BandRasterRequest, f64, Option<Rect>)>,
     /// Source pixels the request plans for Rasterize bands in the silhouette.
-    pub(super) banded_pixels: u64,
+    pub(super) band_pixels: BandPixels,
     /// Whether an image in the silhouette failed to draw while the raster was made, as
     /// [`PixelEntry::image_left_out`].
     pub(super) image_left_out: bool,

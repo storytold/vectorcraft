@@ -99,7 +99,7 @@ impl Renderer {
                 }) && crate::node_checks::device_bounds(f.view.transform_rect_bbox(clipped.control_box()))
                 {
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, self) {
                         self.fold_alpha(ctx, f.ink, &fill.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(&clipped);
@@ -168,7 +168,7 @@ impl Renderer {
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, bp, rule, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, &mut self.stats.contour_fallbacks) {
+                    } else if paint::set_fill_paint(ctx, &fl.paint, bounds, f, self) {
                         self.fold_alpha(ctx, f.ink, &fl.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(p.fill());
@@ -364,7 +364,7 @@ impl Renderer {
                     .map(|o| o.bounding_box())
                     .fold(paint_bounds, |r, b| r.union(b))
             };
-            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, &mut self.stats.contour_fallbacks) {
+            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, self) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
                 ctx.set_fill_rule(peniko::Fill::NonZero);
                 ctx.fill_path(&self.banded(&line));
@@ -566,10 +566,10 @@ impl Renderer {
                     continue;
                 }
                 if by == kurbo::Vec2::ZERO {
-                    if paint::set_paint(ctx, paint, b, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_paint(ctx, paint, b, f, self) {
                         ctx.fill_path(&self.banded(shape));
                     }
-                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, &mut self.stats.contour_fallbacks) {
+                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, self) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
                     ctx.fill_path(&self.banded(&shape));

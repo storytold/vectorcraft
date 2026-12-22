@@ -6,8 +6,8 @@ use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, effect_paint, effect_rgb, frame_banded_pixel_budget, image_size, linear_key, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette, transparent_bitmap,
+    doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter,
+    shadow_filter, silhouette, transparent_bitmap,
 };
 use super::{
     Affine, Arc, BezPath, FillRule, Frame, GeomContext, Node, NodeKind, RasterFx, Rect, RenderContext, Renderer, Shape, SymbolBoxes, Vec2,
@@ -116,13 +116,13 @@ impl Renderer {
         let reads = self.shadows.get(&key).filter(|e| e.node.is(n)).map_or_else(|| Reads::of(n), |e| e.inputs.reads);
         let inputs = self.raster_inputs(f, n, reads);
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none()).map(|request| (request, around, over));
-        let band_pixels_left = frame_banded_pixel_budget().saturating_sub(self.banded_pixels);
+        let charged = self.band_pixels.clone();
         let exact = |e: &ShadowEntry| {
             e.linear == linear
                 && e.node.is(n)
                 && e.inputs == inputs
                 && e.band_request == band_request
-                && e.banded_pixels <= band_pixels_left
+                && charged.admits(&e.band_pixels)
                 && (interacting || !e.moved)
                 && e.view.is_none_or(|v| v.serves(f.view, screen, f.exact_pans))
         };
@@ -140,12 +140,14 @@ impl Renderer {
                     note_lobe_fallback();
                 }
                 add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
-                self.banded_pixels += e.banded_pixels;
                 if e.image_left_out {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, e.view.map(|v| v.served(f.view)), false, false)
+                let at = ((p.x + e.rel.0).round(), (p.y + e.rel.1).round());
+                let (image, scale, moved, view, band_pixels) = (e.image.clone(), e.scale, e.moved, e.view, e.band_pixels.clone());
+                self.replay_band_pixels(&band_pixels);
+                (image, at.0, at.1, scale, moved, view.map(|v| v.served(f.view)), false, false)
             }
             None => {
                 // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
@@ -222,9 +224,8 @@ impl Renderer {
                 let work_fallbacks = band_work_fallbacks();
                 #[cfg(test)]
                 note_silhouette();
-                let banded_pixels_before = self.banded_pixels;
-                let ((), lobe_fallback) = with_lobe_fallback(|| self.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy))));
-                let banded_pixels = self.banded_pixels - banded_pixels_before;
+                let (((), lobe_fallback), band_pixels) =
+                    self.record_band_pixels(|r| with_lobe_fallback(|| r.inside_layer(|r| paint(r, &mut off, &shifted(&crop, dx, dy)))));
                 // A draft silhouette around a pattern tile kept at stored quality, or grey, is not
                 // what later drafts draw: its shadow is not kept for later frames.
                 let showed_still = crate::pattern::stills_in_draft() != stills;
@@ -293,7 +294,7 @@ impl Renderer {
                     lobe_fallback,
                     rasterize_band_fallbacks: rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_request,
-                    banded_pixels,
+                    band_pixels,
                     image_left_out,
                     contour_fallbacks,
                     stamp,

@@ -147,6 +147,255 @@ fn pattern_tiles_inside_a_rasterize_band_draw_large_images_on_their_own_grid() {
     assert_eq!(pixel, [0; 4], "the tile applies the Bitmap cutoff on its own grid");
 }
 
+/// Both planes of a transparent Bitmap in a Rasterize band have the same pixels left for the bands
+/// of the pattern tiles they paint.
+#[test]
+fn transparent_bitmap_planes_in_a_rasterize_band_give_pattern_tiles_the_same_allowance() {
+    let mut d = doc_with_rasterized_pattern();
+    d.color_mode = ColorMode::Cmyk;
+    let layer = Some(d.layers[0].id);
+    let filled = d.children_mut(layer).unwrap().remove(0);
+    let rasterize = |params| vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true };
+    let mut bitmap = Node::group(d.alloc_id(), vec![filled]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+    bitmap.appearance.effects.push(rasterize(params));
+    let mut outer = Node::group(d.alloc_id(), vec![Arc::new(bitmap)]);
+    outer.appearance.effects.push(rasterize(serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144})));
+    d.insert(layer, 0, outer).unwrap();
+
+    // The outer image plans about 160,000 pixels and each plane's tile about 111,000.
+    let (_, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 340_000);
+    assert_eq!(fallbacks, 0, "the tiles of both planes complete in bands");
+}
+
+/// Render `d` in bands of at most 40,000 pixels with `frame_budget` band pixels for the frame, and
+/// count the Rasterize images drawn without their bands.
+fn render_with_band_budgets(r: &mut Renderer, d: &Document, frame_budget: u64) -> (Rendered, u64) {
+    use crate::fx::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
+    let before = crate::rasterize_band_fallbacks();
+    let image = r.render(d, 200, 200, Affine::IDENTITY, &opts);
+    let fallbacks = crate::rasterize_band_fallbacks() - before;
+    FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+    RASTERIZE_BUDGET.set(budget);
+    (image, fallbacks)
+}
+
+/// Rectangles over the boxes in `fills`, bottom first, each filled with the pattern named beside it.
+/// The patterns "Checks" and "Other" each hold a Bitmap image of about 111,000 pixels.
+fn doc_with_two_rasterized_patterns(fills: &[(&str, Rect)]) -> Document {
+    let mut d = doc_with_rasterized_pattern();
+    let mut other = d.patterns[0].clone();
+    other.name = "Other".into();
+    d.patterns.push(other);
+    let layer = Some(d.layers[0].id);
+    d.children_mut(layer).unwrap().clear();
+    for (i, (pattern, rect)) in fills.iter().enumerate() {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(*rect), Appearance::basic(pattern_paint(pattern), Paint::None, 0.0));
+        d.insert(layer, i, n).unwrap();
+    }
+    d
+}
+
+/// The pattern tiles of a frame share its allowance of band pixels: a tile past it draws its
+/// Rasterize image at the tile's own resolution, in a first render and in one that reuses the
+/// earlier tile.
+#[test]
+fn pattern_tiles_share_the_frame_banded_pixel_allowance() {
+    let d = doc_with_two_rasterized_patterns(&[("Checks", Rect::new(0.0, 0.0, 100.0, 200.0)), ("Other", Rect::new(100.0, 0.0, 200.0, 200.0))]);
+    let mut r = Renderer::new();
+    let (cold, cold_fallbacks) = render_with_band_budgets(&mut r, &d, 150_000);
+    let (warm, warm_fallbacks) = render_with_band_budgets(&mut r, &d, 150_000);
+    assert_eq!(cold_fallbacks, 1, "the second tile's bands go past the frame's allowance");
+    assert_eq!(cold.pixel(5, 5), [0; 4], "the first tile applies the Bitmap cutoff on its own grid");
+    assert!(cold.pixel(105, 5)[3] > 0, "the second tile draws at its own resolution");
+    assert_eq!(warm_fallbacks, cold_fallbacks, "a reused tile charges the frame again");
+    assert!(warm.pixels == cold.pixels, "both renders draw the same tiles");
+
+    let (_, fallbacks) = render_with_band_budgets(&mut r, &d, 250_000);
+    assert_eq!(fallbacks, 0, "both tiles fit in a larger allowance");
+}
+
+/// Adds a pattern whose tile is filled with "Checks".
+fn add_outer_pattern(d: &mut Document) {
+    let inner =
+        Node::path(NodeId(910), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0));
+    let mut outer = d.patterns[0].clone();
+    outer.name = "Outer".into();
+    outer.art = vec![Arc::new(inner)];
+    d.patterns.push(outer);
+}
+
+/// The bands of a tile inside another pattern's tile are charged to the frame too.
+#[test]
+fn nested_pattern_tiles_share_the_frame_banded_pixel_allowance() {
+    let mut d = doc_with_two_rasterized_patterns(&[("Outer", Rect::new(0.0, 0.0, 100.0, 200.0)), ("Other", Rect::new(100.0, 0.0, 200.0, 200.0))]);
+    add_outer_pattern(&mut d);
+    let mut r = Renderer::new();
+    for turn in ["cold", "warm"] {
+        let (_, fallbacks) = render_with_band_budgets(&mut r, &d, 150_000);
+        assert_eq!(fallbacks, 1, "{turn}: the nested tile leaves too little for the second pattern");
+    }
+}
+
+/// A tile painted by several objects is charged once a frame, also when one of them draws from a
+/// cached effect raster that holds the tile.
+#[test]
+fn a_pattern_tile_painted_by_several_objects_is_charged_once_a_frame() {
+    let mut d = doc_with_two_rasterized_patterns(&[
+        ("Checks", Rect::new(0.0, 0.0, 100.0, 60.0)),
+        ("Checks", Rect::new(0.0, 70.0, 100.0, 130.0)),
+        ("Checks", Rect::new(0.0, 140.0, 100.0, 200.0)),
+        ("Other", Rect::new(100.0, 0.0, 200.0, 200.0)),
+    ]);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    d.node_mut(id).unwrap().appearance.effects.push(blur);
+    let mut r = Renderer::new();
+    for turn in ["cold", "warm"] {
+        let drawn = DRAWN.get();
+        let (_, fallbacks) = render_with_band_budgets(&mut r, &d, 250_000);
+        assert_eq!(fallbacks, 0, "{turn}: both tiles fit in the frame's allowance");
+        assert_eq!(DRAWN.get() - drawn, if turn == "cold" { 2 } else { 0 }, "{turn}: each tile is drawn once");
+    }
+}
+
+/// Add a second Bitmap image to the given pattern, with the appearance of the first image in "Checks".
+fn add_second_bitmap(d: &mut Document, pattern: usize, rect: Rect) {
+    let mut black = Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    black.opacity = 0.4;
+    let mut second = Node::group(d.alloc_id(), vec![Arc::new(black)]);
+    second.appearance = d.patterns[0].art[0].appearance.clone();
+    d.patterns[pattern].art.push(Arc::new(second));
+}
+
+/// An effect raster that holds a tile with all its bands is drawn again in a frame that has drawn
+/// the tile with only some of them.
+#[test]
+fn a_cached_raster_of_a_whole_tile_is_not_reused_after_a_partly_banded_one() {
+    let left = Rect::new(0.0, 0.0, 100.0, 200.0);
+    let mut d = doc_with_two_rasterized_patterns(&[("Checks", Rect::new(100.0, 0.0, 200.0, 200.0))]);
+    let blurred = d.layers[0].children().unwrap()[0].id;
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    d.node_mut(blurred).unwrap().appearance.effects.push(blur);
+    // "Checks" gets a second Bitmap image, of about 71,000 pixels.
+    add_second_bitmap(&mut d, 0, Rect::new(11.0, 11.0, 19.0, 19.0));
+
+    let mut r = Renderer::new();
+    let (_, fallbacks) = render_with_band_budgets(&mut r, &d, 250_000);
+    assert_eq!(fallbacks, 0, "the blurred object's tile draws both images in bands");
+
+    // Below it, "Other" leaves room for only the first image of the "Checks" tile.
+    let layer = Some(d.layers[0].id);
+    for (i, pattern) in ["Other", "Checks"].into_iter().enumerate() {
+        let n = Node::path(d.alloc_id(), shapes::rectangle(left), Appearance::basic(pattern_paint(pattern), Paint::None, 0.0));
+        d.insert(layer, i, n).unwrap();
+    }
+    let (warm, warm_fallbacks) = render_with_band_budgets(&mut r, &d, 250_000);
+    let (fresh, fresh_fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 250_000);
+    assert_eq!(fresh_fallbacks, 2, "both objects draw the tile whose second image has no bands");
+    assert_eq!(warm_fallbacks, fresh_fallbacks, "the cached raster does not fit in what is left");
+    assert!(warm.pixels == fresh.pixels, "both renderers draw the same tile");
+}
+
+/// A new page ink pass redraws a fallback tile, whether the Bitmap uses "Checks" directly or
+/// inside "Outer". A charge for "Checks" also leaves room for an additional image in "Outer"
+/// when the overall allowance is the same.
+#[test]
+fn a_fallback_tile_is_redrawn_in_an_ink_pass_with_more_band_pixels() {
+    for (pattern, outer, second_bitmap, budget) in
+        [("Checks", false, false, 260_000), ("Outer", true, false, 260_000), ("Outer", true, true, 370_000)]
+    {
+        let mut d = doc_with_two_rasterized_patterns(&[
+            ("Checks", Rect::new(0.0, 0.0, 100.0, 100.0)),
+            ("Other", Rect::new(0.0, 100.0, 100.0, 200.0)),
+            (pattern, Rect::new(100.0, 100.0, 200.0, 200.0)),
+        ]);
+        if outer {
+            add_outer_pattern(&mut d);
+        }
+        if second_bitmap {
+            add_second_bitmap(&mut d, 2, Rect::new(11.0, 11.0, 19.0, 19.0));
+        }
+        d.color_mode = ColorMode::Cmyk;
+        let layer = Some(d.layers[0].id);
+        let filled = d.children_mut(layer).unwrap().remove(2);
+        let mut bitmap = Node::group(d.alloc_id(), vec![filled]);
+        let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        bitmap.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+        d.insert(layer, 2, bitmap).unwrap();
+
+        // The K pass reuses the charged "Checks" K tile directly or inside "Outer". With the second
+        // image, both passes have about 146,000 pixels left at the Bitmap. In the CMY pass the K
+        // tile spends about 112,000 on "Checks" and cannot fit its own image of about 71,000 pixels.
+        // In the K pass "Checks" is already charged, so the second image fits.
+        let (image, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, budget);
+        assert_eq!(fallbacks, 2, "{pattern} at {budget}: only the Bitmap's other plane falls back in each pass");
+        assert_eq!(image.pixel(5, 5), [0; 4], "{pattern} at {budget}: the first rectangle's K tile applies the Bitmap cutoff on its own grid");
+    }
+}
+
+/// A partly banded tile keeps its pixels when an unrelated pattern spends more of the allowance.
+#[test]
+fn a_partly_banded_tile_is_reused_after_another_pattern_spends_band_pixels() {
+    let mut d = doc_with_two_rasterized_patterns(&[
+        ("Other", Rect::new(0.0, 0.0, 100.0, 100.0)),
+        ("Checks", Rect::new(100.0, 0.0, 200.0, 100.0)),
+        ("Third", Rect::new(0.0, 100.0, 100.0, 200.0)),
+        ("Checks", Rect::new(100.0, 100.0, 200.0, 200.0)),
+    ]);
+    d.color_mode = ColorMode::Rgb;
+    add_second_bitmap(&mut d, 0, Rect::new(11.0, 11.0, 17.5, 17.5));
+    let mut third = d.patterns[0].clone();
+    third.name = "Third".into();
+    third.art.remove(0);
+    d.patterns.push(third);
+
+    // At 0.03 pt per pixel, the first image plans about 112,000 pixels (334² plus band overlap)
+    // and the second about 48,000 (up to 218² plus overlap). After "Other", 214,000 leaves about
+    // 102,000, too little for the first "Checks" image but enough for both smaller images.
+    let drawn = DRAWN.get();
+    let (image, fallbacks) = render_with_band_budgets(&mut Renderer::new(), &d, 214_000);
+    assert_eq!(DRAWN.get() - drawn, 3, "the second Checks object reuses the partly banded tile");
+    assert_eq!(fallbacks, 2, "only the first image in each Checks object falls back");
+    assert_eq!(image.pixel(105, 5), image.pixel(105, 105));
+    assert_eq!(image.pixel(115, 15), image.pixel(115, 115));
+}
+
+/// An effect raster or type pixels reused from a cache charge the tiles they were drawn from.
+#[test]
+fn cached_rasters_charge_the_bands_of_their_pattern_tiles() {
+    use vectorcraft_doc::text::{CharStyle, TextObject, TypeAntiAlias};
+
+    let mut blurred =
+        doc_with_two_rasterized_patterns(&[("Checks", Rect::new(0.0, 0.0, 100.0, 200.0)), ("Other", Rect::new(100.0, 0.0, 200.0, 200.0))]);
+    let mut typed = doc_with_two_rasterized_patterns(&[("Other", Rect::new(100.0, 0.0, 200.0, 200.0))]);
+    let id = blurred.layers[0].children().unwrap()[0].id;
+    let blur = vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true };
+    blurred.node_mut(id).unwrap().appearance.effects.push(blur);
+    let style = CharStyle { size: 40.0, fill: pattern_paint("Checks"), ..Default::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(5.0, 60.0), "HHH", style);
+    text.anti_alias = TypeAntiAlias::Crisp;
+    let n = Node::new(typed.alloc_id(), NodeKind::Text(Box::new(text)));
+    typed.insert(Some(typed.layers[0].id), 0, n).unwrap();
+
+    for (what, d) in [("effect raster", blurred), ("type pixels", typed)] {
+        let mut r = Renderer::new();
+        let (cold, cold_fallbacks) = render_with_band_budgets(&mut r, &d, 150_000);
+        let (warm, warm_fallbacks) = render_with_band_budgets(&mut r, &d, 150_000);
+        assert_eq!(cold_fallbacks, 1, "{what}: the tile leaves too little for the second pattern");
+        assert_eq!(warm_fallbacks, cold_fallbacks, "{what}: the cached pixels leave the same allowance");
+        assert!(warm.pixels == cold.pixels, "{what}: both renders draw the same tiles");
+        let (_, smaller) = render_with_band_budgets(&mut r, &d, 100_000);
+        assert_eq!(smaller, 2, "{what}: pixels whose charge does not fit are drawn again");
+        let (_, larger) = render_with_band_budgets(&mut r, &d, 250_000);
+        assert_eq!(larger, 0, "{what}: pixels drawn without their bands are not kept");
+    }
+}
+
 /// A pattern tile whose Rasterize image follows the document resolution is drawn again when that
 /// resolution changes.
 #[test]

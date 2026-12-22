@@ -1,5 +1,7 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Renderer, Vec2, effects, peniko};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -115,12 +117,14 @@ pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
 /// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
 pub(super) const BANDED_PIXELS: f64 = 64.0e6;
 
-/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+/// Allowance of source pixels planned for Rasterize bands in a frame or ink pass, pattern tiles
+/// included. The passes of a transparent Bitmap start with the same pixels left and are all charged,
+/// so the last such Bitmap can go past it.
 const FRAME_BANDED_PIXELS: u64 = 256_000_000;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+    pub(crate) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
 }
 
 pub(super) fn frame_banded_pixel_budget() -> u64 {
@@ -131,6 +135,94 @@ pub(super) fn frame_banded_pixel_budget() -> u64 {
     #[cfg(not(test))]
     {
         FRAME_BANDED_PIXELS
+    }
+}
+
+/// Source pixels planned for Rasterize bands by a frame, ink pass, raster or pattern tile.
+/// Each shared draw has a unique charge that cache reuses carry.
+#[derive(Clone, Default)]
+pub(crate) struct BandPixels {
+    /// The frame or page ink pass these charges belong to.
+    pub(crate) pass: u64,
+    /// Pixels planned outside the shared draw charges in `shared`.
+    own: u64,
+    /// Pixels planned by each shared draw (a pattern tile or Rasterize image), keyed by its
+    /// unique draw number. Each reuse carries the same charges. Draws that plan no pixels of
+    /// their own have no entry of their own.
+    shared: BTreeMap<u64, u64>,
+}
+
+impl BandPixels {
+    /// Give this page pass a unique number across renderers that share the tile cache.
+    pub(crate) fn begin_pass(&mut self) {
+        static NEXT_PASS: AtomicU64 = AtomicU64::new(1);
+        self.pass = NEXT_PASS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Pixels a frame or ink pass with these charges has left for more bands.
+    pub(super) fn left(&self) -> u64 {
+        let charged = self.shared.values().fold(self.own, |sum, pixels| sum.saturating_add(*pixels));
+        frame_banded_pixel_budget().saturating_sub(charged)
+    }
+
+    /// Whether a pass with these charges has room for `charge`.
+    pub(crate) fn admits(&self, charge: &Self) -> bool {
+        let pixels =
+            charge.shared.iter().filter(|(id, _)| !self.shared.contains_key(*id)).fold(charge.own, |sum, (_, pixels)| sum.saturating_add(*pixels));
+        pixels == 0 || pixels <= self.left()
+    }
+
+    /// Charge `pixels` planned outside shared draws.
+    pub(super) fn reserve(&mut self, pixels: u64) {
+        self.own = self.own.saturating_add(pixels);
+    }
+
+    /// Add `charge`, counting each shared draw once.
+    fn add(&mut self, charge: &Self) {
+        self.reserve(charge.own);
+        self.shared.extend(&charge.shared);
+    }
+
+    /// Add the charges of another pass that started from `start`, as this one did.
+    pub(super) fn add_pass(&mut self, start: &Self, pass: Self) {
+        self.add(&Self { pass: pass.pass, own: pass.own.saturating_sub(start.own), shared: pass.shared });
+    }
+}
+
+impl Renderer {
+    /// Run `draw` and return the band pixels it charges, including shared draws already charged
+    /// to this pass.
+    pub(crate) fn record_band_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        let before = self.band_pixels.own;
+        let outer = std::mem::take(&mut self.band_shared);
+        let out = draw(self);
+        let shared = std::mem::replace(&mut self.band_shared, outer);
+        self.band_shared.extend(&shared);
+        (out, BandPixels { pass: self.band_pixels.pass, own: self.band_pixels.own.saturating_sub(before), shared })
+    }
+
+    /// Charge the band pixels of a reused raster, shared Rasterize image or pattern tile.
+    pub(crate) fn replay_band_pixels(&mut self, charge: &BandPixels) {
+        self.band_pixels.add(charge);
+        self.band_shared.extend(&charge.shared);
+    }
+
+    /// Charge a shared draw's band pixels and return the charge for reuse.
+    /// Each draw gets a new number for its own pixels and carries the charges of nested shared draws.
+    pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels) -> BandPixels {
+        let mut charge = BandPixels { pass: drawn.pass, own: 0, shared: drawn.shared };
+        if drawn.own > 0 {
+            static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
+            charge.shared.insert(NEXT_DRAW.fetch_add(1, Ordering::Relaxed), drawn.own);
+        }
+        self.replay_band_pixels(&charge);
+        charge
+    }
+
+    /// Convert a recorded draw's own pixels into a shared charge without charging them twice.
+    pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels) -> BandPixels {
+        self.band_pixels.own = self.band_pixels.own.saturating_sub(drawn.own);
+        self.charge_shared_draw(drawn)
     }
 }
 
@@ -361,7 +453,7 @@ pub(crate) struct PixelEntry {
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
     /// Source pixels the request plans for Rasterize bands.
-    pub(super) banded_pixels: u64,
+    pub(super) band_pixels: BandPixels,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,

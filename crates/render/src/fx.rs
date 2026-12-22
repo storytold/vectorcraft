@@ -85,14 +85,14 @@ pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::paint_names;
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
-#[cfg(test)]
-use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 pub(crate) use raster::{
-    PIXEL_BUDGET, PixelEntry, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key, note_band_work_fallback,
+    BandPixels, PIXEL_BUDGET, PixelEntry, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key, note_band_work_fallback,
     restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
-pub(crate) use raster::{RASTERIZE_BUDGET, RASTERIZED};
+use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
+#[cfg(test)]
+pub(crate) use raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET, RASTERIZED};
 pub use raster::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
 pub(crate) use renderer::outline_type_art;
 #[cfg(test)]
