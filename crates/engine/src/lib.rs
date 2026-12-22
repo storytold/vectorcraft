@@ -463,6 +463,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
+    /// ([`cmd::CenterlineFound::hand_in`]).
+    pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
