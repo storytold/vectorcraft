@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 
+use crate::tags::Tagging;
+
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -462,29 +464,45 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
-        let Some(stroke) = self.open_clip(s, clip, page) else { return };
+        let Some((stroke, stroke_tagging)) = self.open_clip(s, clip, page) else { return };
         self.children(s, rest, page);
         s.pop();
         if let Some(stroke) = stroke {
-            self.node(s, &stroke, page, false);
+            if let Some(stroke_tagging) = stroke_tagging {
+                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
+                self.node(s, &stroke, page, false);
+                self.tagging = tagging;
+            } else {
+                self.node(s, &stroke, page, false);
+            }
         }
     }
 
     /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns the strokes to paint over the artwork, or `None`, with nothing clipped, when the
-    /// object has no outline.
+    /// it. Returns the strokes and their optional tagging override, or `None` when the object has
+    /// no outline, with nothing clipped.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, page: Rect) -> Option<Option<Box<Node>>> {
+    fn open_clip(&mut self, s: &mut Surface, clip: &Node, page: Rect) -> Option<(Option<Box<Node>>, Option<Tagging>)> {
         let paint = clip.clip_paint();
         if let Some(background) = &paint.background {
             self.node(s, background, page, false);
         }
         let (p, r) = vectorcraft_effects::clip_outline(clip).and_then(|(bp, r)| to_path(s, &bp).map(|p| (p, r)))?;
         s.push_clip_path(&p, &rule(r));
+        let mut stroke_tagging = None;
         if let Some(fill) = &paint.fill {
+            let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
+            let before = (self.tags.len(), nested(&self.tagging));
             self.node(s, fill, page, false);
+            if matches!(clip.kind, NodeKind::Text(_)) {
+                if nested(&self.tagging) > before.1 {
+                    stroke_tagging = Some(Tagging::Off);
+                } else if self.tags.len() > before.0 {
+                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
+                }
+            }
         }
-        Some(paint.stroke.map(Box::new))
+        Some((paint.stroke.map(Box::new), stroke_tagging))
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.

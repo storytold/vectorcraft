@@ -1446,6 +1446,40 @@ fn tagged_takes_only_true_or_false_and_a_file_that_can_have_tags() {
 }
 
 #[test]
+fn document_check_validates_tagged_without_a_document() {
+    let s = Session::new();
+    for (params, message) in
+        [(json!({"tagged": null}), "`tagged` must be true or false"), (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later")]
+    {
+        let error = pdf::document_check(&s, "document.pdfSettings", &params).err().expect("invalid tagging options");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    assert!(pdf::document_check(&s, "document.pdfSettings", &json!({"tagged": true})).is_ok());
+}
+
+#[test]
+fn pdf_settings_reports_tagged_when_true() {
+    let mut s = Session::new();
+    for params in [json!({}), json!({"tagged": false})] {
+        let result = s.execute("document.pdfSettings", &params).unwrap();
+        assert!(result.get("tagged").is_none());
+        assert_eq!(result["changed"], json!([]));
+    }
+    let result = s.execute("document.pdfSettings", &json!({"tagged": true})).unwrap();
+    assert_eq!(result["tagged"], true);
+    assert_eq!(result["changed"], json!([{"option": "tagged", "value": true}]));
+}
+
+#[test]
+fn saving_tagged_pdf13_without_artboards_writes_nothing() {
+    let mut s = session(1);
+    let params = json!({"path": "/x/y.pdf", "useArtboards": false, "tagged": true, "compatibility": "1.3"});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let error = save_with(&mut s, plan, |_, _| panic!("nothing should be written")).unwrap_err();
+    assert!(error.to_string().contains("PDF 1.4 or later"), "{error}");
+}
+
+#[test]
 fn a_pdf_preset_refuses_tagged() {
     let mut s = session(1);
     let e = s.execute("pdf.preset.save", &json!({"name": "Mine", "tagged": true})).unwrap_err().to_string();

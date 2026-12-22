@@ -51,10 +51,11 @@ fn tagged(d: &Document, mut v: Value) -> Vec<u8> {
 #[derive(Debug)]
 struct Paragraph {
     page: u32,
-    /// Its content is a form XObject's, not the page's own.
+    /// At least one of its kids is in a form XObject.
     in_form: bool,
     actual: Option<String>,
-    /// The content of its marked-content sequence.
+    places: usize,
+    /// The combined content of its marked-content sequences.
     content: String,
 }
 
@@ -97,21 +98,31 @@ impl<'a> File<'a> {
             let p = &self.objects[number].dict;
             assert_eq!((p.name(b"S"), self.refer(p, b"P")), (Some(&b"P"[..]), document));
             let Some(Obj::Array(places)) = p.get(b"K") else { panic!("no content") };
-            let [place] = places.as_slice() else { panic!("one place: {places:?}") };
-            let (page, id) = (self.refer(place, b"Pg"), place.int(b"MCID").unwrap());
-            let in_form = place.get(b"Stm").is_some();
-            let (holder, stream) = if in_form {
-                let form = self.refer(place, b"Stm");
-                (form, form)
-            } else {
-                (page, self.refer(&self.objects[&page].dict, b"Contents"))
-            };
-            let key = self.objects[&holder].dict.int(b"StructParents").unwrap();
-            let Obj::Array(parents) = &nums[2 * usize::try_from(key).unwrap() + 1] else { panic!("{nums:?}") };
-            assert!(matches!(parents[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == *number));
-            let all = self.content(stream);
-            let start = format!("/P <</MCID {id}>> BDC\n");
-            let content = all.split_once(&start).unwrap().1.split_once("\nEMC\n").unwrap().0.to_string();
+            assert!(!places.is_empty());
+            let page = self.refer(p, b"Pg");
+            assert_eq!(self.objects[&page].dict.name(b"Type"), Some(&b"Page"[..]));
+            let mut in_form = false;
+            let mut content = String::new();
+            for place in places {
+                assert_eq!(place.name(b"Type"), Some(&b"MCR"[..]));
+                assert_eq!(self.refer(place, b"Pg"), page);
+                let id = place.int(b"MCID").unwrap();
+                let (holder, stream) = if place.get(b"Stm").is_some() {
+                    in_form = true;
+                    let form = self.refer(place, b"Stm");
+                    assert_eq!(self.objects[&form].dict.name(b"Subtype"), Some(&b"Form"[..]));
+                    (form, form)
+                } else {
+                    (page, self.refer(&self.objects[&page].dict, b"Contents"))
+                };
+                let key = self.objects[&holder].dict.int(b"StructParents").unwrap();
+                let Obj::Array(parents) = &nums[2 * usize::try_from(key).unwrap() + 1] else { panic!("{nums:?}") };
+                assert!(matches!(parents[usize::try_from(id).unwrap()], Obj::Ref(n, _) if n == *number));
+                let all = self.content(stream);
+                let start = format!("/P <</MCID {id}>> BDC\n");
+                content.push_str(all.split_once(&start).unwrap().1.split_once("\nEMC\n").unwrap().0);
+                content.push('\n');
+            }
             let actual = p.get(b"ActualText").map(|t| {
                 let Obj::Str { bytes, .. } = t else { panic!("{t:?}") };
                 match bytes.strip_prefix(b"\xFE\xFF") {
@@ -119,7 +130,7 @@ impl<'a> File<'a> {
                     None => String::from_utf8(bytes.clone()).unwrap(),
                 }
             });
-            Paragraph { page, in_form, actual, content }
+            Paragraph { page, in_form, actual, places: places.len(), content }
         };
         kids.iter().map(paragraph).collect()
     }
@@ -206,7 +217,8 @@ fn a_file_is_tagged_only_when_asked() {
 
 #[test]
 fn type_is_a_paragraph_in_stacking_order_and_the_rest_is_an_artifact() {
-    let pdf = tagged(&doc(vec![type_at(200.0, "Lower"), rect(10.0), type_at(60.0, "Upper"), rect(50.0)]), json!({}));
+    let d = doc(vec![type_at(200.0, "Lower"), rect(10.0), type_at(60.0, "Upper"), rect(50.0)]);
+    let pdf = tagged(&d, json!({}));
     let paragraphs = read(&pdf);
     assert_eq!(paragraphs.len(), 2);
     for p in &paragraphs {
@@ -216,6 +228,8 @@ fn type_is_a_paragraph_in_stacking_order_and_the_rest_is_an_artifact() {
     let contents = file.refer(&file.objects[&paragraphs[0].page].dict, b"Contents");
     assert_eq!(file.content(contents).matches("/Artifact BMC").count(), 2, "one for each rectangle");
     assert_eq!(imported(&pdf), ["Lower", "Upper"]);
+    let paragraphs = read(&tagged(&d, json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Lower"), Some("Upper")]);
 }
 
 #[test]
@@ -312,6 +326,51 @@ fn a_cmyk_page_group_holds_its_tags() {
     let mut d = doc(vec![rect(10.0), half]);
     d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     assert_eq!(read(&tagged(&d, json!({}))).len(), 1);
+}
+
+#[test]
+fn a_filled_and_stroked_type_clip_has_one_paragraph() {
+    let mut clip = type_at(30.0, "Clip");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    t.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    t.runs[0].style.stroke_width = 1.0;
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Clip")]);
+    assert_eq!(paragraphs[0].places, 2);
+}
+
+#[test]
+fn a_type_clip_whose_passes_both_write_text_is_read_once() {
+    let mut clip = type_at(30.0, "Clip");
+    clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Clip")]);
+}
+
+#[test]
+fn a_stroked_type_clip_with_an_empty_fill_has_one_paragraph() {
+    let mut clip = type_at(30.0, "  ");
+    let NodeKind::Text(t) = &mut clip.kind else { panic!("type") };
+    t.runs.push(TextRun::new("Clip", CharStyle { fill: Paint::None, stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..style() }));
+    let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(rect(10.0))], clip: true });
+    let paragraphs = read(&tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("  Clip")]);
+    assert_eq!(paragraphs[0].places, 1);
+}
+
+#[test]
+fn type_in_knockout_masks_does_not_add_paragraphs() {
+    let mut upper = type_at(60.0, "Upper");
+    upper.opacity = 0.5;
+    upper.knockout_shape = true;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(type_at(60.0, "Lower")), Arc::new(upper)]);
+    group.knockout = vectorcraft_doc::Knockout::On;
+    let pdf = tagged(&doc(vec![group]), json!({"advanced": {"outlineText": true}}));
+    assert!(String::from_utf8_lossy(&pdf).contains("/SMask"));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("Lower"), Some("Upper")]);
 }
 
 #[test]
@@ -489,9 +548,16 @@ fn each_page_has_its_own_paragraphs() {
     n.transform(Affine::translate((500.0, 0.0)), true);
     n.id = d.alloc_id();
     d.insert(d.default_layer(), 0, n).unwrap();
-    let paragraphs = read(&tagged(&d, json!({})));
-    assert_eq!(paragraphs.len(), 2);
-    assert_ne!(paragraphs[0].page, paragraphs[1].page);
+    let pdf = tagged(&d, json!({"advanced": {"outlineText": true}}));
+    let paragraphs = read(&pdf);
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("First"), Some("Second")]);
+    let file = File::new(&pdf);
+    let pages = &file.objects[&file.refer(file.catalog(), b"Pages")].dict;
+    let Some(Obj::Array(kids)) = pages.get(b"Kids") else { panic!("no pages") };
+    assert_eq!(kids.len(), 2);
+    for (paragraph, kid) in paragraphs.iter().zip(kids) {
+        assert!(matches!(kid, Obj::Ref(n, _) if *n == paragraph.page));
+    }
 }
 
 #[test]

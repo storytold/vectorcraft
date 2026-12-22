@@ -241,6 +241,12 @@ impl Exporter<'_> {
                 }
                 self.tags.push(Tag { node: n.id, actual: None });
             }
+            Tagging::Again(index) => {
+                if !crate::tags::mark(s, false, index) {
+                    self.warn("some text couldn't be tagged and is left out of the structure tree");
+                    return None;
+                }
+            }
             Tagging::Inside(_) => {}
         }
         // Characters with a stroke alone are drawn as their stroked outlines.
@@ -269,12 +275,19 @@ impl Exporter<'_> {
         let Tagging::Inside(shown) = std::mem::replace(&mut self.tagging, outer) else { return };
         match &mut self.tagging {
             Tagging::Off => {}
-            // The last one marked: type inside it isn't.
-            Tagging::On => {
-                if let Some(tag) = self.tags.last_mut() {
-                    tag.actual = (!shown.written).then(|| shown_text(&t.plain_text(), layout, shown.inline));
-                }
-                if let Some(index) = self.tags.len().checked_sub(1).and_then(|i| u32::try_from(i).ok()) {
+            Tagging::On | Tagging::Again(_) => {
+                let index = match self.tagging {
+                    Tagging::Again(index) => Some(index),
+                    _ => self.tags.len().checked_sub(1).and_then(|i| u32::try_from(i).ok()),
+                };
+                if let Some(index) = index {
+                    // A second pass can write the same characters again.
+                    if (!shown.written || matches!(self.tagging, Tagging::Again(_)))
+                        && let Some(tag) = self.tags.get_mut(index as usize)
+                    {
+                        tag.actual = Some(shown_text(&t.plain_text(), layout, shown.inline));
+                    }
+                    // A missing end mark makes tags::finish reject the unpaired mark.
                     crate::tags::mark(s, true, index);
                 }
             }

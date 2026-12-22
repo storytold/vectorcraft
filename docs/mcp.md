@@ -2836,17 +2836,18 @@ show), non-printing ones have `/PrintState /OFF` and locked ones are locked. It 
 warns), and the file reopens with those layers and sublayers. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.
 `tagged: true` (off by default) writes a tagged PDF: `/MarkInfo << /Marked true >>` and a structure tree with one
-paragraph (`/P`) for each type object, everything else being marked as an artifact, printer's marks included. The
-reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of the stack
-to the top, and the frames of threaded text on one page together, in thread order, where the first of them painted
-stands. Type in an inline graphic belongs to the paragraph around it. When
-some of a type object's characters are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu
-in it, characters with only a stroke), are written out of character order or in separate passes along a curved path, or
-stand in an inline graphic, its paragraph spells them out in `/ActualText`, without ruby readings and overset text.
-Type in an opacity mask, a pattern tile or brush art isn't in the tree, nor are links, and type that a geometry effect turned
-into paths is an artifact. There are no heading levels, and a type object is one paragraph however many it holds. PDF
-1.3, `pdfX1a` and `pdfX3` files can't be tagged and refuse it, and PDF presets don't keep it. A tagged file isn't checked
-against an accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
+paragraph (`/P`) for each type object that draws content. Everything else is marked as an artifact, including printer's
+marks. The reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of
+the stack to the top, and the frames of threaded text on one page together, in thread order, where the first of them
+painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
+are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
+stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
+its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
+pattern tile or brush art isn't in the tree, nor are links, and type that a geometry effect turned into paths is an
+artifact. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
+There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
+files refuse tagging. PDF presets do not keep it, and `tagged` refuses `null`. A tagged file isn't checked against an
+accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
 (https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf).
 Images follow the `compression` settings of their kind (`color`, `gray`, or `mono` for black-and-white images): above
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
@@ -2867,6 +2868,7 @@ selected rendering intent leaves the values unchanged and produces a warning. If
 source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
 cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
+When `tagged` is true, the result includes `tagged: true` alongside `settings` and in the `changed` list.
 The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
 visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
 desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another

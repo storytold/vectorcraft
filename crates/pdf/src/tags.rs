@@ -41,6 +41,8 @@ pub(crate) enum Tagging {
     Off,
     /// Each one is marked.
     On,
+    /// Another pass of a type object uses its existing tag.
+    Again(u32),
     /// They stand in an inline graphic of the type object being drawn, and belong to it.
     Inside(Shown),
 }
