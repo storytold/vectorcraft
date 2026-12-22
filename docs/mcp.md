@@ -14830,6 +14830,10 @@ the dialog or after it closes.
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
+Prioritize Snap Targets Over Grid (`preferSnapTargetsOverGrid`, off by default; its category is Smart Guides) lets nearby Snap to Point and Smart Guide targets take priority.
+The grid still applies when those targets are out of reach, and to a segment near only a construction guide through the point it leaves,
+which gives a direction and is no target. The Artboard tool, Snap to Glyph and `drawingSpacingGuides` do not use this preference: with
+Snap to Grid on, the Artboard tool snaps to the grid, and the other two are off.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
 (`restored: true`), which keep the grid they were saved with.
@@ -14922,7 +14926,9 @@ Guides change where a snapped point lands:
   lie within 0.2% of the radius of the ellipse fitted to them and go once round its center.
 - `spacingGuides` (on by default): a moved selection (Selection tool / `pointer_gesture` with `selection`) snaps so
   the gap to a neighbour matches the equal spacing among other objects nearby; off, only alignment and construction
-  guides pull.
+  guides pull. A resize by a bounding box handle, not from the center, snaps the dragged edge the same way when the box
+  is square to the page or turned by quarter turns. A proportional resize has one scale, set by the first axis that
+  lines up or is spaced evenly.
 - `drawingSpacingGuides` (off by default): with Smart Guides and `spacingGuides` on, a `pointer_gesture` with
   the Rectangle or Ellipse tool snaps the moving corner of a new page-aligned shape to match nearby gaps, marking
   the equal gaps. The press stays fixed during sizing, and point, path, alignment, pixel and grid snaps keep
