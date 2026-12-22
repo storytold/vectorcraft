@@ -136,6 +136,116 @@ fn effective_range_query_leaves_raw_runs_available_for_clipboard() {
     assert_eq!(raw["h_scale"], 100.0);
 }
 
+/// `text.getRange {effective: true}` gives the strokes, dashes, paint placement and inline raise of
+/// scaled type at the size they are drawn at, as it gives the size, and `text.setRangeStyle` takes
+/// the stroke back unchanged.
+#[test]
+fn effective_range_query_reports_strokes_and_paints_as_drawn() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{Color, ContourDirection, ContourGradient, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{Dash, InlineArt, TextRun};
+
+    let gradient = |kind| GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let tile = Affine::translate((3.0, 5.0)) * Affine::rotate(0.4);
+    let dash = Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false };
+    for (sx, sy) in [(200.0, 200.0), (300.0, 100.0)] {
+        let mut s = session();
+        let id = create(&mut s, 12.0);
+        s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy})).unwrap();
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        let mut placed = gradient(GradientKind::Linear);
+        placed.geom = Some(GradientGeom { start: Point::new(2.0, -8.0), end: Point::new(30.0, -8.0), aspect: 1.0, focal: None });
+        (style.fill, style.stroke) = (Paint::Pattern { pattern: "Dots".into(), xf: tile }, Paint::Gradient(Box::new(placed)));
+        (style.stroke_width, style.stroke_dash) = (2.0, Some(dash.clone()));
+        let mut inline_style = style.clone();
+        let mut contour = gradient(GradientKind::Contour);
+        contour.contour = Some(ContourGradient { distance: 5.0, direction: ContourDirection::Outward });
+        inline_style.fill = Paint::Gradient(Box::new(contour));
+        t.runs.push(TextRun::inline(InlineArt { baseline_shift: 1.5, ..InlineArt::new("Star") }, inline_style));
+        let stored = text(&s, id).runs;
+        let query = |s: &mut Session, params: Value| -> Vec<TextRun> {
+            serde_json::from_value(s.execute("text.getRange", &params).unwrap()["runs"].clone()).unwrap()
+        };
+
+        let (across, down) = (sx / 100.0, sy / 100.0);
+        let mean = f64::sqrt(across * down);
+        for params in [json!({"id": id.0, "effective": true}), json!({"id": id.0, "effective": true, "story": true})] {
+            let runs = query(&mut s, params);
+            assert_eq!(runs.len(), 2);
+            for run in &runs {
+                near(run.style.size, 12.0 * down);
+                near(run.style.stroke_width, 2.0 * mean);
+                let shown = run.style.stroke_dash.as_ref().unwrap();
+                near(shown.pattern[0], 4.0 * mean);
+                near(shown.pattern[1], 2.0 * mean);
+                near(shown.offset, mean);
+                let Paint::Gradient(g) = &run.style.stroke else { panic!("expected a gradient") };
+                let geom = g.geom.as_ref().unwrap();
+                near(geom.start.distance(Point::new(2.0 * across, -8.0 * down)), 0.0);
+                near(geom.end.distance(Point::new(30.0 * across, -8.0 * down)), 0.0);
+            }
+            let Paint::Pattern { xf, .. } = &runs[0].style.fill else { panic!("expected a pattern") };
+            for (a, b) in xf.as_coeffs().into_iter().zip((Affine::scale_non_uniform(across, down) * tile).as_coeffs()) {
+                near(a, b);
+            }
+            let Paint::Gradient(g) = &runs[1].style.fill else { panic!("expected a gradient") };
+            near(g.contour().unwrap().distance, 5.0 * mean);
+            near(runs[1].inline.as_ref().unwrap().baseline_shift, 1.5 * down);
+        }
+        assert_eq!(query(&mut s, json!({"id": id.0})), stored, "without `effective` the runs are as stored");
+
+        let shown = query(&mut s, json!({"id": id.0, "effective": true})).remove(0).style;
+        let shown_dash = shown.stroke_dash.unwrap();
+        let options = json!({"weight": shown.stroke_width, "dash": shown_dash.pattern, "dashOffset": shown_dash.offset});
+        s.execute("text.setRangeStyle", &json!({"id": id.0, "strokeOptions": options})).unwrap();
+        for run in &text(&s, id).runs {
+            near(run.style.stroke_width, 2.0);
+            let kept = run.style.stroke_dash.as_ref().unwrap();
+            near(kept.pattern[0], 4.0);
+            near(kept.pattern[1], 2.0);
+            near(kept.offset, 1.0);
+        }
+    }
+}
+
+/// With `story`, each frame's runs take that frame's own scale, and one frame with a collapsed
+/// transform makes the query an error.
+#[test]
+fn effective_story_query_uses_the_scale_of_each_frame() {
+    use craft_geom::Affine;
+
+    let mut s = session();
+    let words = "The quick brown fox jumps over the lazy dog. ".repeat(6);
+    let p = json!({"x": 10, "y": 10, "text": words, "size": 12, "area": {"width": 150, "height": 60}});
+    let a = NodeId(s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap());
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 300})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    let b = NodeId(b);
+    let set = |s: &mut Session, id: NodeId, scale: f64| {
+        let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+        t.xf = Affine::scale(scale);
+        for run in &mut t.runs {
+            run.style.stroke_width = 2.0;
+        }
+        t.runs.len()
+    };
+    let (first, second) = (set(&mut s, a, 1.0), set(&mut s, b, 3.0));
+    assert!(!text(&s, a).plain_text().is_empty() && !text(&s, b).plain_text().is_empty(), "the story runs through both frames");
+    let query = json!({"id": a.0, "effective": true, "story": true});
+    let runs = s.execute("text.getRange", &query).unwrap()["runs"].clone();
+    let shown: Vec<_> =
+        runs.as_array().unwrap().iter().map(|r| (r["style"]["size"].as_f64().unwrap(), r["style"]["stroke_width"].as_f64().unwrap())).collect();
+    assert_eq!(shown, [vec![(12.0, 2.0); first], vec![(36.0, 6.0); second]].concat());
+
+    set(&mut s, b, 0.0);
+    assert!(s.execute("text.getRange", &query).is_err());
+    assert!(s.execute("text.getRange", &json!({"id": b.0, "effective": true})).is_err());
+}
+
 #[test]
 fn scaled_point_units_and_small_sizes_are_converted_before_local_storage() {
     let mut s = session();

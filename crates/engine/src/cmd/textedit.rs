@@ -4,7 +4,7 @@
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::edit;
 
 use super::fonts::font_unavailable;
@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Get Text Range",
             [],
             None,
-            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style}], length}; effective uses document-point size/leading/baseline shift and transformed horizontal scale; default returns stored local styles for rich-text copying",
+            "{id, start?, end?, effective?: bool = false, story?: bool = false (the whole text of the threaded story `id` is a frame of, its frames in thread order; no `start` or `end`)} → {text, runs: [{text, style, inline?}], length}; effective takes the type's scale into the runs: size, leading, baseline shift, stroke weight, dashes, contour gradient distance and the raise of an inline graphic are in document points, pattern tiles and placed gradients have the size they are drawn at, and the horizontal scale is the transformed one (under an uneven scale strokes and contour distances take the mean scale, as text.setRangeStyle takes them), and characters with a collapsed transform are an error; default returns stored local styles for rich-text copying",
             has_doc,
             get_range
         ),
@@ -413,12 +413,19 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
     let (a, b) = range_of(p, len, "text.getRange")?;
     let mut runs = edit::slice_runs(&t.runs, a, b);
     if switch_or(p, "effective", false, "text.getRange")? {
-        for run in &mut runs {
-            run.style = t.effective_char_style(&run.style).ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
-        }
+        runs = effective_runs(&t, runs)?;
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     Ok(json!({"text": text, "runs": runs, "length": len}))
+}
+
+/// `runs` of `t` as `text.getRange {effective: true}` reports them: sizes, strokes, paint placement
+/// and the raise of inline graphics at the size `t`'s transform draws them.
+fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
+    if runs.iter().any(|r| t.effective_char_style(&r.style).is_none()) {
+        return Err(bad("text.getRange", "text transform is collapsed or unrepresentable"));
+    }
+    Ok(t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs)
 }
 
 /// `text.getRange {id, story: true}`: the whole text of the story `id` is a frame of, its thread's
@@ -434,12 +441,8 @@ fn get_story(s: &mut Session, p: &Value, id: NodeId) -> Result<Value> {
     let mut runs = vec![];
     for f in frames {
         let t = text_ref(s, f)?;
-        for mut run in edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs)) {
-            if effective {
-                run.style = t.effective_char_style(&run.style).ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?;
-            }
-            runs.push(run);
-        }
+        let frame_runs = edit::slice_runs(&t.runs, 0, edit::runs_len(&t.runs));
+        runs.extend(if effective { effective_runs(&t, frame_runs)? } else { frame_runs });
     }
     let text: String = runs.iter().map(|r| r.text.as_str()).collect();
     let len = text.len();
