@@ -388,7 +388,7 @@ The rectangle, ellipse and polyline fixtures in `crates/doc/src/blend.rs`, `crat
 | `assets/icons/dc-line-cut.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-line.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-list-view.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
-| `assets/icons/dc-live-action.svg` | Auriga | Drawn for the Live Action panel, supplied with the feature request (storytold/vectorcraft#13031) | MIT OR Apache-2.0 | The Live Action panel's icon |
+| `assets/icons/dc-action-studio.svg` | Auriga | Drawn for the Action Studio panel, supplied with the feature request (storytold/vectorcraft#13031) | MIT OR Apache-2.0 | The Action Studio panel's icon |
 | `assets/icons/dc-live-bucket.svg` | VectorCraft contributors, revised by Auriga | Original work, drawn for VectorCraft | MIT OR Apache-2.0 |  |
 | `assets/icons/dc-live-bucket-classic.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | The Live Paint Bucket tool's 0.24 icon, shown by Tool Icons › Classic |
 | `assets/icons/dc-live-paint-expand.svg` | VectorCraft contributors | Original work, drawn for VectorCraft | MIT OR Apache-2.0 | Object › Live Paint › Expand, on a custom toolbar |

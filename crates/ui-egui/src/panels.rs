@@ -3,6 +3,7 @@
 //!
 //! Every icon panel has a body (`show_icon_panel`); its panel (≡) menu rows come from `panel_rows`.
 
+pub mod action_studio;
 pub mod actions;
 pub mod align;
 pub mod appearance;
@@ -32,7 +33,6 @@ pub mod learn;
 pub mod libraries;
 pub mod library_panel;
 pub mod links;
-pub mod live_action;
 pub mod magic_wand;
 pub(crate) mod memo;
 pub mod navigator;
@@ -603,7 +603,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "transform" => transform::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
-        live_action::ID => live_action::show(app, ui),
+        action_studio::ID => action_studio::show(app, ui),
         "info" => info::show(app, ui),
         "separations" => separations::show(app, ui),
         "artboards" => artboards::show(app, ui),
@@ -718,7 +718,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("pathfinder", pathfinder),
     menu!("transform", transform),
     menu!("history", history),
-    menu!(live_action::ID, live_action),
+    menu!(action_studio::ID, action_studio),
     menu!("info", info),
     menu!("separations", separations),
     menu!("artboards", artboards),

@@ -15,7 +15,7 @@ use serde_json::Value;
 /// [`crate::Session::note_journal`]).
 pub type JournalEntry = (String, Value);
 
-/// Live Action take-back target for one journal entry: the exact document version and
+/// Action Studio take-back target for one journal entry: the exact document version and
 /// recorded-entry state to undo if that provisional journal entry is popped.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LiveTakeBack {
@@ -29,7 +29,7 @@ pub struct Journal {
     /// How many entries were let go from the front; the first kept one has this number.
     dropped: usize,
     entries: Vec<JournalEntry>,
-    /// Per-entry Live Action take-back info, aligned with `entries` (only kept for the
+    /// Per-entry Action Studio take-back info, aligned with `entries` (only kept for the
     /// most recent [`Journal::MIN_ENTRIES`] slots so `pre_image` snapshots stay bounded).
     live: Vec<Option<LiveTakeBack>>,
     /// Each kept entry's estimated size, and their sum.
@@ -107,13 +107,13 @@ impl Journal {
         self.trim();
         self.trim_live();
     }
-    /// Attach Live Action take-back info to entry number `i`, if kept.
+    /// Attach Action Studio take-back info to entry number `i`, if kept.
     pub(crate) fn set_live(&mut self, i: usize, rec: Option<LiveTakeBack>) {
         if let Some(slot) = i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)) {
             *slot = rec;
         }
     }
-    /// Take Live Action take-back info from entry number `i`, leaving `None` in its slot.
+    /// Take Action Studio take-back info from entry number `i`, leaving `None` in its slot.
     pub(crate) fn take_live(&mut self, i: usize) -> Option<LiveTakeBack> {
         i.checked_sub(self.dropped).and_then(|k| self.live.get_mut(k)).and_then(Option::take)
     }
@@ -220,7 +220,7 @@ impl Journal {
         }
     }
 
-    /// Clear Live Action take-back snapshots older than the tail window so `pre_image`
+    /// Clear Action Studio take-back snapshots older than the tail window so `pre_image`
     /// clones never accumulate over a long session.
     fn trim_live(&mut self) {
         let drop_before = self.live.len().saturating_sub(Self::MIN_ENTRIES);

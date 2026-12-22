@@ -661,9 +661,9 @@ impl Session {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
-                // The Live Action list records what the journal records, into the document
+                // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_live_action(id, &p);
+                let live = self.record_action_studio(id, &p);
                 if let Some(slot) = self.journal.len().checked_sub(1) {
                     self.journal.set_live(slot, live);
                 }
@@ -740,15 +740,21 @@ impl Session {
         r
     }
 
-    /// Record a journaled command in the active document's Live Action list, named by its
+    /// Commands the Action Studio list never records: selection changes, new documents,
+    /// undo and redo, and printing. They journal (and so undo and replay) as usual; they
+    /// just leave no entry behind.
+    const ACTION_STUDIO_SILENT: [&str; 8] =
+        ["select.all", "select.none", "select.set", "file.new", "edit.undo", "edit.redo", "print.setup", "file.print"];
+
+    /// Record a journaled command in the active document's Action Studio list, named by its
     /// command's label: what the journal block above and the preview commit both do.
-    /// Nothing is recorded while saved steps play, or for the Live Action commands, which
+    /// Nothing is recorded while saved steps play, or for the Action Studio commands, which
     /// are not journaled anyway. Returns the take-back target bound to the journal slot.
-    pub(crate) fn record_live_action(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        if self.replaying || id.starts_with("liveAction.") {
+    pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        if self.replaying || id.starts_with("actionStudio.") || Self::ACTION_STUDIO_SILENT.contains(&id) {
             return None;
         }
-        // A PDF password is never recorded: a padlocked entry is saved with the
+        // A PDF password is never recorded: a locked entry is saved with the
         // document, and an action does not keep PDF passwords either.
         if Self::has_pdf_password(params) {
             return None;
@@ -756,7 +762,7 @@ impl Session {
         let label = crate::cmd::find_command(id).map(|spec| spec.label)?;
         let st = self.active_mut()?;
         let (doc_uid, reverts) = (st.uid, st.reverts);
-        let recorded = st.live_action.record_tracked(label.to_string(), id.to_string(), params.clone())?;
+        let recorded = st.action_studio.record_tracked(label.to_string(), id.to_string(), params.clone())?;
         Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
     }
 
@@ -867,8 +873,8 @@ impl Session {
         let (doc, from, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         self.journal.push((id.to_string(), params.clone()));
         self.journal_in_undo_groups(doc, &grouped, from);
-        // The final accepted command (with its file) is what Live Action records.
-        let live = self.record_live_action(id, params);
+        // The final accepted command (with its file) is what Action Studio records.
+        let live = self.record_action_studio(id, params);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);
         }
@@ -884,12 +890,12 @@ impl Session {
         let last = self.journal.len().checked_sub(1).filter(|&last| last >= at)?;
         self.journal.get(last).filter(|(entry, _)| entry == id)?;
         let ((_, params), live) = self.journal.pop_provisional()?;
-        // Undo only the Live Action entry bound to this exact journal slot and document
+        // Undo only the Action Studio entry bound to this exact journal slot and document
         // version; never search other documents or touch a reverted document.
         if let Some(take_back) = live
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
         {
-            st.live_action.undo_tracked(&take_back.recorded);
+            st.action_studio.undo_tracked(&take_back.recorded);
         }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {

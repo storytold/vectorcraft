@@ -62,8 +62,10 @@ pub const DRAWS_NEW_ART: [&str; 12] = [
 /// passes to Edit Symbol; the source box inferred by Free Distort; the characters the Type tool had
 /// selected for Change Case; and the flag that keeps a screen
 /// export from writing a second time); an action leaves them out
-/// ([`Session::journal_for_action`]).
-const REPLAY_ONLY: [(&str, &str); 46] = [
+/// ([`Session::journal_for_action`]). A played rotation also leaves out its `origin`, so the
+/// replay turns the new targets about their own pivot (a single live shape about the center it
+/// was drawn about, several targets about their shared box center) instead of the old point.
+const REPLAY_ONLY: [(&str, &str); 47] = [
     ("action.batch", "resolvedBatchSteps"),
     ("edit.copy", "artboard"),
     ("edit.cut", "artboard"),
@@ -81,6 +83,7 @@ const REPLAY_ONLY: [(&str, &str); 46] = [
     ("object.align", "artboard"),
     ("object.distribute", "artboard"),
     ("object.distributeSpacing", "artboard"),
+    ("object.rotate", "origin"),
     ("object.distort", "resolvedFrom"),
     ("artboard.fitToArt", "index"),
     ("artboard.fitToArt", "indices"),
@@ -162,7 +165,7 @@ const WAIT_FOR_TOOL_EDIT: &[&str] = &[
     "document.exportFontCollection",
     "script.run",
     "command.batch",
-    "liveAction.play",
+    "actionStudio.play",
     "document.find",
     "symbol.selectInstances",
     "view.guides.lock",

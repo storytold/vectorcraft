@@ -2151,9 +2151,9 @@ impl Session {
                 && entry.1["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "select.none")));
         self.note_shape_drawn(&entry.0, &entry.1);
         self.journal.push(entry.clone());
-        // The Live Action list records the committed edit too: the journal block in
+        // The Action Studio list records the committed edit too: the journal block in
         // `execute` was skipped while the preview's interaction was open.
-        let live = self.record_live_action(&entry.0, &entry.1);
+        let live = self.record_action_studio(&entry.0, &entry.1);
         if let Some(slot) = self.journal.len().checked_sub(1) {
             self.journal.set_live(slot, live);
         }

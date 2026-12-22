@@ -1,34 +1,35 @@
-//! Live Action: the list of commands a document's Live Action panel records as they run,
-//! with groups, padlocks and a history limit. The working list lives with the session
-//! ([`Document::live_action`] holds only its saved form); everything here is plain data and
+//! Action Studio: the list of commands a document's Action Studio panel records as they run,
+//! with groups, locks and a history limit. The working list lives with the session
+//! ([`Document::action_studio`] holds only its saved form); everything here is plain data and
 //! list operations, so the rules are testable without a session.
 
 use serde::{Deserialize, Serialize};
 
-/// A padlock on an entry or a group: how far it is protected from deletion, rearrangement
+/// A lock on an entry or a group: how far it is protected from deletion, rearrangement
 /// and the history limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Lock {
-    /// No padlock: the item can be deleted, rearranged and removed by the history limit.
+    /// No lock: the item can be deleted, rearranged and removed by the history limit.
     #[default]
     None,
-    /// History padlock: the history limit cannot remove the item. It can still be
-    /// deleted manually, rearranged and grouped.
+    /// History lock: the list keeps the item when it is full, and it cannot be
+    /// deleted, rearranged or grouped manually.
     History,
-    /// Full padlock: also protected when the list is cleared, and its entries are saved
-    /// with the document when the persist setting allows.
+    /// Lock: everything a history lock does, plus protection when the list
+    /// is cleared; its entries are saved with the document when the persist setting
+    /// allows.
     Full,
 }
 
 impl Lock {
-    /// Whether an item with this lock survives the history limit: either padlock
-    /// protects it from automatic eviction (and keeps it in the saved form).
+    /// Whether an item with this lock survives the history limit and manual changes
+    /// (deletion, rearrangement, grouping): either lock protects it from automatic
+    /// eviction (and keeps it in the saved form) and from manual changes.
     pub fn survives_limit(self) -> bool {
         self != Lock::None
     }
-    /// Whether an item with this lock survives manual changes (deletion,
-    /// rearrangement, grouping) and clearing the list: only the full padlock.
+    /// Whether an item with this lock survives clearing the list: only the lock.
     pub fn survives_clear(self) -> bool {
         self == Lock::Full
     }
@@ -93,7 +94,7 @@ impl LiveNode {
     }
 }
 
-/// What a [`LiveAction::record_tracked`] call changed, stored with its journal entry so
+/// What a [`ActionStudio::record_tracked`] call changed, stored with its journal entry so
 /// taking that entry back removes exactly what that call recorded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedEntry {
@@ -103,11 +104,11 @@ pub struct RecordedEntry {
     pub pre_image: Option<Vec<LiveNode>>,
 }
 
-/// A document's Live Action list and its settings. (Playback Options are the Actions
-/// panel's, shared: the Live Action panel's settings menu opens that same dialog.)
+/// A document's Action Studio list and its settings. (Playback Options are the Actions
+/// panel's, shared: the Action Studio panel's settings menu opens that same dialog.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LiveAction {
+pub struct ActionStudio {
     #[serde(default)]
     pub nodes: Vec<LiveNode>,
     #[serde(default = "default_next_id")]
@@ -119,7 +120,7 @@ pub struct LiveAction {
     /// Recording is paused: new commands are not recorded.
     #[serde(default)]
     pub recording_paused: bool,
-    /// Whether padlocked entries are saved with the document and appear when it is
+    /// Whether locked entries are saved with the document and appear when it is
     /// reopened, rather than being cleared when the file is closed.
     #[serde(default)]
     pub persist_locked: bool,
@@ -133,13 +134,15 @@ fn default_limit() -> usize {
     100
 }
 
-impl Default for LiveAction {
+impl Default for ActionStudio {
     fn default() -> Self {
-        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: false, persist_locked: false }
+        // Recording starts paused: the user resumes it from the panel when they want a
+        // list. (`is_empty` treats this as the default, so a fresh document saves nothing.)
+        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: true, persist_locked: false }
     }
 }
 
-impl LiveAction {
+impl ActionStudio {
     /// Maximum history limit allowed by commands, dialogs, and loaded documents.
     pub const MAX_LIMIT: usize = 100_000;
 
@@ -222,9 +225,10 @@ impl LiveAction {
     }
     /// Whether nothing would be saved for this list: no entries, and no setting that
     /// differs from the defaults (a changed limit or persist choice is saved even when
-    /// every entry went, so a reopened document keeps it).
+    /// every entry went, so a reopened document keeps it). Paused recording is the
+    /// default, so a fresh document saves nothing.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.limit == default_limit() && !self.persist_locked && !self.recording_paused
+        self.nodes.is_empty() && self.limit == default_limit() && !self.persist_locked && self.recording_paused
     }
 
     /// Whether recording a command of this type is paused by any entry's ticked field.
@@ -265,12 +269,12 @@ impl LiveAction {
         let id = self.alloc_id()?;
         self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
         self.enforce_limit();
-        // The new entry itself can go again when everything older is padlocked.
+        // The new entry itself can go again when everything older is locked.
         let entry = self.find_entry(id).is_some().then_some(id);
         Some(RecordedEntry { id: entry, pre_image })
     }
 
-    /// Undo a [`LiveAction::record_tracked`] call: remove the entry it recorded and
+    /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
     /// restore the list before it when limit enforcement evicted accepted entries.
     pub fn undo_tracked(&mut self, recorded: &RecordedEntry) -> bool {
         if let Some(pre_image) = &recorded.pre_image {
@@ -299,7 +303,7 @@ impl LiveAction {
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
-    /// groups with either padlock stay; an emptied unlocked group goes with its children.
+    /// groups with either lock stay; an emptied unlocked group goes with its children.
     fn enforce_limit(&mut self) {
         while self.entry_count() > self.limit {
             if !self.remove_oldest_removable() {
@@ -396,7 +400,7 @@ impl LiveAction {
         }
     }
 
-    /// Set an entry's or a group's padlock.
+    /// Set an entry's or a group's lock.
     pub fn set_lock(&mut self, id: u64, lock: Lock) -> bool {
         if let Some(entry) = self.find_entry_mut(id) {
             entry.lock = lock;
@@ -499,14 +503,13 @@ impl LiveAction {
         }
     }
 
-    /// Delete an entry or a group. A fully padlocked item stays, and so does a group
-    /// that holds a fully padlocked entry. A history padlock does not stop manual
-    /// deletion: it only protects against the history limit.
+    /// Delete an entry or a group. A locked item stays, and so does a group that
+    /// holds a locked entry.
     pub fn delete(&mut self, id: u64) -> bool {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             match &self.nodes[index] {
-                LiveNode::Entry(e) if e.lock.survives_clear() => return false,
-                LiveNode::Group(g) if g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()) => return false,
+                LiveNode::Entry(e) if e.lock.survives_limit() => return false,
+                LiveNode::Group(g) if g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()) => return false,
                 _ => {}
             }
             self.nodes.remove(index);
@@ -515,8 +518,8 @@ impl LiveAction {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        // A fully padlocked entry stays, and so does an entry in a fully padlocked group.
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        // A locked entry stays, and so does an entry in a locked group.
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -531,7 +534,7 @@ impl LiveAction {
         true
     }
 
-    /// Clear the list, keeping only fully padlocked entries and groups.
+    /// Clear the list, keeping only locked entries and groups.
     pub fn clear(&mut self) {
         self.nodes.retain(|node| match node {
             LiveNode::Entry(e) => e.lock.survives_clear(),
@@ -547,14 +550,13 @@ impl LiveAction {
         // A kept group can drop under two children here; that is fine, it stays a group.
     }
 
-    /// Take a node or an entry out of the list, returning it. Fully padlocked items stay
-    /// put, and so does a group holding a fully padlocked entry or an entry in a fully
-    /// padlocked group.
+    /// Take a node or an entry out of the list, returning it. Locked items stay put,
+    /// and so does a group holding a locked entry or an entry in a locked group.
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             let protected = match &self.nodes[index] {
-                LiveNode::Entry(e) => e.lock.survives_clear(),
-                LiveNode::Group(g) => g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()),
+                LiveNode::Entry(e) => e.lock.survives_limit(),
+                LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
             };
             if protected {
                 return None;
@@ -562,7 +564,7 @@ impl LiveAction {
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -580,8 +582,8 @@ impl LiveAction {
 
     /// Move an entry or a group to a new place: into the named group (or the top level with
     /// no group), at the given index among that level's children. A group with fewer than
-    /// two children left disbands. Fully padlocked items do not move, and nothing moves
-    /// into a fully padlocked group; a refused move leaves the list unchanged.
+    /// two children left disbands. Locked items do not move, and nothing moves into a
+    /// locked group; a refused move leaves the list unchanged.
     pub fn move_to(&mut self, id: u64, parent: Option<u64>, index: usize) -> bool {
         if parent == Some(id) {
             return false;
@@ -591,7 +593,7 @@ impl LiveAction {
             && let Some(group) = self.find_group(group_id)
             && let Some(child) = group.children.iter().position(|e| e.id == id)
         {
-            if group.lock.survives_clear() || self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
+            if group.lock.survives_limit() || self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
                 return false;
             }
             let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
@@ -609,9 +611,9 @@ impl LiveAction {
             return true;
         }
         // Refuse before taking anything out: the destination group must exist and not be
-        // fully padlocked, and a group cannot go inside a group.
+        // locked, and a group cannot go inside a group.
         if let Some(group_id) = parent
-            && (self.find_group(group_id).is_none_or(|g| g.lock.survives_clear()) || self.find_group(id).is_some())
+            && (self.find_group(group_id).is_none_or(|g| g.lock.survives_limit()) || self.find_group(id).is_some())
         {
             return false;
         }
@@ -647,13 +649,13 @@ impl LiveAction {
     }
 
     /// Drop an entry onto another entry, grouping the pair (or joining the target's group).
-    /// Returns the group's id. Fully padlocked entries neither move nor are grouped onto.
+    /// Returns the group's id. Locked entries neither move nor are grouped onto.
     pub fn group_onto(&mut self, moving_id: u64, target_id: u64) -> Option<u64> {
         if moving_id == target_id || self.find_entry(moving_id).is_none() || self.find_entry(target_id).is_none() {
             return None;
         }
-        // A fully padlocked target cannot be wrapped in a new group.
-        if self.find_entry(target_id).is_some_and(|e| e.lock.survives_clear()) {
+        // A locked target cannot be wrapped in a new group.
+        if self.find_entry(target_id).is_some_and(|e| e.lock.survives_limit()) {
             return None;
         }
         let in_group = self.nodes.iter().any(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id)));
@@ -703,9 +705,9 @@ impl LiveAction {
         }
     }
 
-    /// The form saved with the document: only padlocked entries (and the groups holding
+    /// The form saved with the document: only locked entries (and the groups holding
     /// them) when the persist setting allows, otherwise an empty list. Settings carry over.
-    pub fn saved_form(&self) -> LiveAction {
+    pub fn saved_form(&self) -> ActionStudio {
         let mut saved = self.clone();
         if !self.persist_locked {
             saved.nodes.clear();
@@ -730,15 +732,16 @@ impl LiveAction {
 mod tests {
     use super::*;
 
-    fn recorded(commands: &[&str]) -> LiveAction {
-        let mut live = LiveAction::default();
+    fn recorded(commands: &[&str]) -> ActionStudio {
+        // Recording starts paused; the helper resumes it, as the panel does.
+        let mut live = ActionStudio { recording_paused: false, ..ActionStudio::default() };
         for command in commands {
             live.record((*command).into(), (*command).into(), serde_json::json!({}));
         }
         live
     }
 
-    fn commands(live: &LiveAction) -> Vec<String> {
+    fn commands(live: &ActionStudio) -> Vec<String> {
         let mut out = Vec::new();
         for node in &live.nodes {
             match node {
@@ -777,7 +780,7 @@ mod tests {
 
     #[test]
     fn the_limit_removes_the_oldest_removable_entries_first() {
-        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 3, recording_paused: false, ..ActionStudio::default() };
         for command in ["a", "b", "c", "d"] {
             live.record(command.into(), command.into(), serde_json::json!({}));
         }
@@ -785,8 +788,8 @@ mod tests {
     }
 
     #[test]
-    fn the_limit_spares_padlocked_entries() {
-        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+    fn the_limit_spares_locked_entries() {
+        let mut live = ActionStudio { limit: 2, recording_paused: false, ..ActionStudio::default() };
         live.record("a".into(), "a".into(), serde_json::json!({}));
         let first = live.nodes[0].id();
         live.set_lock(first, Lock::History);
@@ -797,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn padlocked_entries_cannot_be_deleted_or_moved() {
+    fn locked_entries_cannot_be_deleted_or_moved() {
         let mut live = recorded(&["a", "b"]);
         let first = live.nodes[0].id();
         live.set_lock(first, Lock::Full);
@@ -807,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_keeps_only_fully_padlocked_items() {
+    fn clearing_keeps_only_fully_locked_items() {
         let mut live = recorded(&["a", "b", "c"]);
         let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
         live.set_lock(a, Lock::History);
@@ -841,7 +844,7 @@ mod tests {
 
     #[test]
     fn a_locked_group_keeps_its_children_under_the_limit_and_from_deletion() {
-        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 3, recording_paused: false, ..ActionStudio::default() };
         for command in ["a", "b", "c"] {
             live.record(command.into(), command.into(), serde_json::json!({}));
         }
@@ -865,40 +868,40 @@ mod tests {
     }
 
     #[test]
-    fn history_locked_items_can_be_deleted_moved_and_grouped_manually() {
-        let mut live = recorded(&["a", "b", "c"]);
-        let (a, b, c) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id());
+    fn history_locked_items_cannot_be_deleted_moved_or_grouped_manually() {
+        let mut live = recorded(&["a", "b", "c", "d"]);
+        let (a, b, c, d) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id(), live.nodes[3].id());
         live.set_lock(a, Lock::History);
-        // Rearranged and grouped manually; only the history limit is refused it.
-        assert!(live.move_to(a, None, 2));
-        assert_eq!(commands(&live), ["b", "c", "a"]);
-        let group = live.group_onto(c, b).expect("a history-locked target groups");
-        assert_eq!(live.steps(group).len(), 2);
-        // Deleted manually, alone and as a group holding a history-locked entry.
-        assert!(live.delete(a));
-        assert!(live.delete(group));
-        assert_eq!(commands(&live), Vec::<String>::new());
+        let before = live.clone();
+        // Neither rearranged, grouped nor deleted: a refused change leaves the list.
+        assert!(!live.move_to(a, None, 2));
+        assert_eq!(live.group_onto(b, a), None);
+        assert!(!live.delete(a));
+        assert_eq!(live, before);
+        let group = live.group_onto(d, c).expect("unlocked entries still group");
+        live.set_lock(group, Lock::History);
+        assert!(!live.move_to(b, Some(group), 0), "nothing moves into a history-locked group");
     }
 
     #[test]
-    fn fully_locked_destinations_refuse_grouping_and_moves_without_changing_the_list() {
+    fn locked_destinations_refuse_grouping_and_moves_without_changing_the_list() {
         let mut live = recorded(&["a", "b", "c", "d"]);
         let (a, b, c, d) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id(), live.nodes[3].id());
         live.set_lock(a, Lock::Full);
         let before = live.clone();
-        assert_eq!(live.group_onto(b, a), None, "a fully locked entry cannot be grouped onto");
+        assert_eq!(live.group_onto(b, a), None, "a locked entry cannot be grouped onto");
         assert_eq!(live, before);
         let group = live.group_onto(d, c).expect("grouped");
         live.set_lock(group, Lock::Full);
         let before = live.clone();
-        assert!(!live.move_to(b, Some(group), 0), "nothing moves into a fully locked group");
-        assert_eq!(live.group_onto(b, c), None, "nothing joins a fully locked group");
+        assert!(!live.move_to(b, Some(group), 0), "nothing moves into a locked group");
+        assert_eq!(live.group_onto(b, c), None, "nothing joins a locked group");
         assert_eq!(live, before);
     }
 
     #[test]
     fn eviction_follows_recording_age_not_list_order() {
-        let mut live = LiveAction { limit: 3, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 3, recording_paused: false, ..ActionStudio::default() };
         live.record("a".into(), "a".into(), serde_json::json!({}));
         live.record("b".into(), "b".into(), serde_json::json!({}));
         live.record("c".into(), "c".into(), serde_json::json!({}));
@@ -919,7 +922,7 @@ mod tests {
 
     #[test]
     fn undo_tracked_restores_evicted_entries_and_handles_multiple_records() {
-        let mut live = LiveAction { limit: 2, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 2, recording_paused: false, ..ActionStudio::default() };
         let _r1 = live.record_tracked("a".into(), "a".into(), serde_json::json!({})).unwrap();
         let r2 = live.record_tracked("b".into(), "b".into(), serde_json::json!({})).unwrap();
         let r3 = live.record_tracked("c".into(), "c".into(), serde_json::json!({})).unwrap();
@@ -932,7 +935,7 @@ mod tests {
 
     #[test]
     fn undo_tracked_keeps_a_list_whose_provisional_evicted_itself() {
-        let mut live = LiveAction { limit: 1, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 1, recording_paused: false, ..ActionStudio::default() };
         live.record("a".into(), "a".into(), serde_json::json!({}));
         live.set_lock(1, Lock::Full);
         let r = live.record_tracked("b".into(), "b".into(), serde_json::json!({})).unwrap();
@@ -943,7 +946,7 @@ mod tests {
 
     #[test]
     fn normalize_repairs_ids_limits_and_duplicate_hotkeys() {
-        let mut live = LiveAction {
+        let mut live = ActionStudio {
             nodes: vec![
                 LiveNode::Entry(LiveEntry {
                     id: 0,
@@ -974,12 +977,12 @@ mod tests {
                 }),
             ],
             next_id: 1,
-            limit: LiveAction::MAX_LIMIT + 50,
+            limit: ActionStudio::MAX_LIMIT + 50,
             recording_paused: false,
             persist_locked: false,
         };
         live.normalize();
-        assert_eq!(live.limit, LiveAction::MAX_LIMIT);
+        assert_eq!(live.limit, ActionStudio::MAX_LIMIT);
         let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
         assert!(ids.iter().all(|&id| id > 0));
         let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
@@ -1010,7 +1013,7 @@ mod tests {
 
     #[test]
     fn overflow_next_id_does_not_panic() {
-        let mut live = LiveAction { next_id: u64::MAX, ..LiveAction::default() };
+        let mut live = ActionStudio { next_id: u64::MAX, recording_paused: false, ..ActionStudio::default() };
         assert_eq!(live.record("a".into(), "a".into(), serde_json::json!({})), None);
         assert!(live.nodes.is_empty());
     }
@@ -1038,7 +1041,7 @@ mod tests {
 
     #[test]
     fn recording_reports_no_id_when_the_new_entry_is_evicted_at_once() {
-        let mut live = LiveAction { limit: 1, ..LiveAction::default() };
+        let mut live = ActionStudio { limit: 1, recording_paused: false, ..ActionStudio::default() };
         let kept = live.record("a".into(), "a".into(), serde_json::json!({})).expect("recorded");
         live.set_lock(kept, Lock::Full);
         assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None);
@@ -1046,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_form_keeps_only_padlocked_entries_when_persisting() {
+    fn saved_form_keeps_only_locked_entries_when_persisting() {
         let mut live = recorded(&["a", "b"]);
         let a = live.nodes[0].id();
         live.set_lock(a, Lock::History);

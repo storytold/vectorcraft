@@ -5,6 +5,7 @@ use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 mod actionset;
+mod actionstudio;
 pub(super) mod adjust;
 mod ai_open_path;
 mod anchor_edit_work;
@@ -125,7 +126,6 @@ pub(super) mod linkspanel;
 mod linkwatch;
 mod liquify;
 mod live;
-mod liveaction;
 mod livecorners;
 mod maskview;
 pub(super) mod menucmds;

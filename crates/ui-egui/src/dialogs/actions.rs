@@ -381,7 +381,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &Context) {
     answered |= settle::<InsertMenuItemDialog>(app);
     answered |= settle::<SelectObjectDialog>(app);
     answered |= settle::<super::action_playback::PlaybackDialog>(app);
-    answered |= settle::<super::live_action_limit::LiveLimitDialog>(app);
+    answered |= settle::<super::action_studio_limit::LiveLimitDialog>(app);
     answered |= settle::<BatchDialog>(app);
     if let Some(dialogs) = app.dialogs() {
         let proceed =

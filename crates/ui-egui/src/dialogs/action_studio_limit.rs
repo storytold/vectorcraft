@@ -1,6 +1,6 @@
-//! Live Action panel menu › History Limit…: how many entries the list keeps
-//! (`liveAction.setLimit`). The oldest removable entries go first when the limit is
-//! reached; padlocked entries stay. 0 keeps none.
+//! Action Studio panel menu › History Limit…: how many entries the list keeps
+//! (`actionStudio.setLimit`). The oldest removable entries go first when the limit is
+//! reached; locked entries stay. 0 keeps none.
 
 use craft::behavior::NumberCodec;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
@@ -11,13 +11,13 @@ use craft::ui::text::NumberField;
 use egui::{Context, Ui};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use vectorcraft_doc::LiveAction;
+use vectorcraft_doc::ActionStudio;
 
 use super::actions::{ActionDialog, Form, label, open as open_dialog};
 use crate::VectorcraftApp;
 
 /// The key the dialog answers for.
-const KEY: &str = "liveActionLimit";
+const KEY: &str = "actionStudioLimit";
 
 /// The values the dialog edits.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -40,7 +40,7 @@ pub struct LiveLimitDialog {
 
 /// Open History Limit with the active document's limit now.
 pub fn open(app: &mut VectorcraftApp) -> Result<(), String> {
-    let limit = app.session.active().map_or(0, |st| u32::try_from(st.live_action.limit).unwrap_or(LiveAction::MAX_LIMIT as u32));
+    let limit = app.session.active().map_or(0, |st| u32::try_from(st.action_studio.limit).unwrap_or(ActionStudio::MAX_LIMIT as u32));
     let dialog = LiveLimitDialog { id: dialog_id(KEY), form: Form::new(LimitFields { limit }, check) };
     open_dialog(app, dialog)
 }
@@ -57,7 +57,7 @@ impl ActionDialog for LiveLimitDialog {
     }
 
     fn run(app: &mut VectorcraftApp, fields: LimitFields) -> Result<(), String> {
-        app.run("liveAction.setLimit", serde_json::json!({ "limit": fields.limit })).map(|_| ())
+        app.run("actionStudio.setLimit", serde_json::json!({ "limit": fields.limit })).map(|_| ())
     }
 }
 
@@ -78,7 +78,7 @@ impl StackDialog for LiveLimitDialog {
             FieldGroup::new(label("History Limit")).show(ui, |ui, _| {
                 let limit = NumberField::new(label("Entries Kept"), Bind::given(Some(f64::from(fields.limit))))
                     .codec(NumberCodec::new(units.reader(None), 0))
-                    .range(0.0..=LiveAction::MAX_LIMIT as f64)
+                    .range(0.0..=ActionStudio::MAX_LIMIT as f64)
                     .id_salt("limit")
                     .show(ui)
                     .edit
@@ -86,7 +86,7 @@ impl StackDialog for LiveLimitDialog {
                     .copied()
                     .flatten();
                 if let Some(limit) = limit.filter(|limit| limit.is_finite()) {
-                    fields.limit = limit.round().clamp(0.0, LiveAction::MAX_LIMIT as f64) as u32;
+                    fields.limit = limit.round().clamp(0.0, ActionStudio::MAX_LIMIT as f64) as u32;
                 }
             });
         })

@@ -55,10 +55,10 @@ pub use symbol_nine_slice::{
 pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
+pub mod action_studio;
 pub mod links;
 pub mod live;
-pub mod live_action;
-pub use live_action::{LiveAction, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
+pub use action_studio::{ActionStudio, LiveEntry, LiveGroup, LiveNode, Lock, RecordedEntry};
 pub mod live_paint;
 pub mod marks;
 mod mem;
@@ -317,10 +317,11 @@ pub struct Document {
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
-    /// The document's saved Live Action list (padlocked entries only, and only when the
+    /// The document's saved Action Studio list (locked entries only, and only when the
     /// persist setting allows). The working list lives with the session, not in this form.
-    #[serde(default, skip_serializing_if = "LiveAction::is_empty")]
-    pub live_action: LiveAction,
+    /// Older files name it `live_action`.
+    #[serde(default, alias = "live_action", skip_serializing_if = "ActionStudio::is_empty")]
+    pub action_studio: ActionStudio,
     // The document-wide resources below are [`Shared`]: an edit copies the document (copy-on-write)
     // and the undo history keeps every version, so what an edit doesn't change stays one copy.
     // Reads, writes and the saved form are those of the value itself.
