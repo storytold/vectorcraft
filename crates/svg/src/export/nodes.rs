@@ -757,8 +757,8 @@ impl Writer<'_> {
         let (mut editable_geometry, native_fill) = self.editable_geometry(n, tag, &items, bounds);
         for ((local, original), plan) in items.into_iter().zip(plans) {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
-            // The item's own raster effects filter that item alone.
-            let (filters, _) = self.open_filters(n, it.effects());
+            // The item's own raster effects filter that item alone, with its opacity.
+            let (filters, _) = self.open_filters(n, it.effects(), &mut None);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
