@@ -2144,9 +2144,9 @@ fn sanitize_folder_failures(rows: &mut [Value]) {
 
 fn sanitize_folder_failure(row: &mut Value) {
     let Some(why) = row.get("error").and_then(Value::as_str) else { return };
-    // The opened-file check can prefix a denial with its path when that file cannot be named.
+    // Ordinary I/O errors may begin with the file path. Only classify the diagnostic itself.
     let wrapped = row.get("file").and_then(Value::as_str).and_then(|file| why.strip_prefix(file)?.strip_prefix(": "));
-    let matches = |prefix: &str| why.starts_with(prefix) || wrapped.is_some_and(|reason| reason.starts_with(prefix));
+    let matches = |prefix: &str| wrapped.unwrap_or(why).starts_with(prefix);
     if matches("automation path rejected:") || matches("automation filesystem access is not granted:") {
         row["error"] = json!("Automation file access denied.");
     } else if matches("Script file access denied:") {
