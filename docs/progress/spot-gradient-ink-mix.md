@@ -6,6 +6,6 @@ In each channel, the light the two inks let through is multiplied. An RGB docume
 
 The mix shows on the canvas and in raster exports for linear, radial, conic, diamond, contour and dithered gradients, gradients along and across strokes, pattern tiles, Separations Preview, the Eyedropper, and the gradient previews in the panels and in Swatch Options. A stop added between the two inks takes the color shown there. Gradients with a process color, an unlinked stop or one ink at both ends, and Freeform, Perceptual and hue gradients, draw as before. So do gradients between two spot swatches when one is named `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate. The gradients written to PDF and EPS files do not change. An image that a raster effect makes for such a file shows the mix, unless it keeps each spot ink on a plate of its own.
 
-Not yet: SVG, CSS and metafile exports, Expand, transparency flattening, and mesh points with different spot inks mix the display colors evenly.
+Not yet: SVG, CSS and metafile exports, Expand, transparency flattening, and mesh points with different spot inks mix the display colors evenly. So do the gradients that SVG, PDF and EPS files hold as images: a contour gradient, or a dithered fill in SVG and PDF, for example.
 
 Tests cover the ink formula, the midpoint, opacity and process plates, the gradients that stay as they were, each gradient kind, CMYK ink planes, Separations Preview, kept art after a swatch's spot flag changes, the Eyedropper, added stops and the panel previews.
