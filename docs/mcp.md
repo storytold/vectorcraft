@@ -22069,7 +22069,8 @@ their tints, and colors in different spaces (or Lab) by their RGB values over 25
 way when it is larger than the color change: the keys' object opacities, and the opacities of the compared fills and
 strokes that have a paint on both keys and show on at least one, so a color fading to the same
 color at 0% opacity makes 254 steps. The count is then at most eight per point of the largest of the keys' widths and heights and the distance between their centers along either axis,
-and when a key has no bounds it is the color count alone. When the colors and opacities match, a solid paint meets no paint, or a
+and when a key has no bounds it is the color count alone. A solid paint against no paint adds no color or opacity
+difference of its own. When the compared colors and opacities show no difference, or a
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
