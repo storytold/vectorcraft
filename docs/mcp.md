@@ -1187,10 +1187,10 @@ the suite) keep the agent to the folders you give it:
   outside the read roots, also those the person or an earlier request put there. In `plugin.list`, the plug-in
   folder last loaded is `null` in `folder.folder`, and a failed file in `folder.failed` and in `failed` and a plug-in's
   `source` (also in `plugin.info`) are named by their file name, in the errors too. `plugin.retry {file}` takes that
-  name when no other failed file has it, and names the file and its folder by their names in its errors. On
-  Linux, Android, Apple platforms and Windows it also checks a file by its real path once open: the reply says why a
-  file was refused, and `plugin.list` lists a refused file of the plug-in store with a reason that names no path. On
-  other systems, such as FreeBSD, it checks only the file's path, before opening it. A plug-in
+  name when no other failed file has it, and names the file and its folder by their names in its errors. It
+  also checks a file by its real path once open: the reply says why a file was refused, and `plugin.list` lists a
+  refused file of the plug-in store with a reason that names no path. On FreeBSD the path is looked up again once the
+  file is open and must lead to the open file, or the file is refused. A plug-in
   turned off for the next launch (`disabled`, and `pendingItem` and `pendingItems` in `plugin.safeMode`) has a file
   outside the read roots named by its file name. `plugin.setEnabled {file}` takes that name, a plug-in's `source` name
   and a `failed` file's name, when no other listed file has it. In `file.recovery.list` and `file.recovery.restore`, a
@@ -1252,7 +1252,7 @@ The checks hold for every thread of the server process. A path is checked, then 
 that swaps a link in between can still win that race, so the roots keep an agent to the files it was
 given rather than guarding against other software on the computer. `text.findFontFiles` and
 `text.addFontFiles` open each font file once, refuse a link or named pipe put at its path, and read the
-open file. On Linux, macOS and Windows they first check that file's real path against the read roots.
+open file. They first check that file's real path against the read roots.
 
 ## Protocol
 
@@ -11701,7 +11701,8 @@ becomes art beside it, with its raster effects, the fill under the clipped art a
 that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
 that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
 effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
-shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+shape the region. A Pathfinder effect on the group or layer that is the clipping path, or on a group inside it, is baked into the region too, as the shapes the operation leaves (images, symbol instances and the painted frames of area type and type on a path take no part in it, and type takes part by its glyphs alone unless a geometry effect is on the type, on a group that holds it inside the one with the Pathfinder effect, on the clip group, or on a group around the clip group);
+Crop Marks, Vector Halftone, 3D effects and Trap leave the region as it is (VectorCraft's own rule). Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
 fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
@@ -18549,10 +18550,11 @@ Without `path` the files come back as `{name, dataBase64}`. As in the raster exp
 couldn't be decoded and is missing from the image; the files are written all the same.
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
-`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no checkbox for
-the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
-the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
-`webExport.settings` and open the dialog again.
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog's
+Include Artboard Fill checkbox, under Clip to Artboard, is the same setting: it opens on the remembered value
+(`webExport.settings`), `ui.dialog.set` changes it as `includeArtboardFill`, and it is disabled while Clip to Artboard
+is off. Picking a preset sets the preset's own value, as it sets the preset's transparency dither; a preset saved
+without the key includes the fill.
 
 Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
 dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
@@ -21843,7 +21845,10 @@ neither, so pattern tiles follow `transformPatternTiles`, and the menu checks Tr
 Transform Object Only while it is off. With `objects` false and `patterns` true, a transform command moves the tiles
 of the pattern fills and strokes of type's characters too, and so does `pattern.transform`. Both also move the tiles
 in the art of the opacity masks that move with an object, and generated art keeps the move when
-`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects in that mask art. With
+`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects with a pattern in that
+mask art. When neither the objects, the objects inside them nor that mask art has a pattern, or with the identity
+matrix, `pattern.transform` changes nothing and records no undo step; generated art without a pattern still keeps the
+move for the art it draws next, as one undo step when that changes the transform it keeps. With
 `objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
 Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it

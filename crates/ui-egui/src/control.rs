@@ -1718,12 +1718,6 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 {
                     return Some(err(reason));
                 }
-                // Save for Web lists a remembered setting it has no control for.
-                if method == "ui.dialog.set"
-                    && let Err(reason) = crate::dialogs::save_for_web::check_set(host, &params)
-                {
-                    return Some(wrap(Err(reason)));
-                }
                 // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
                 if method == "ui.dialog.confirm"
                     && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &params)

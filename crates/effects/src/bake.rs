@@ -905,6 +905,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         if let Some(m) = clip_group_with_type_clip(d, n) {
             return Some(m);
         }
+        if let Some(m) = region_and_paint(n) {
+            return Some(bake_pieces(d, m));
+        }
         let mut m = n.clone();
         // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
         // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
@@ -998,12 +1001,25 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
+/// Clip group or clipping layer `n` whose clipping path draws art that is not part of the region it
+/// clips to ([`crate::clip::clip_draws_art`]), with a clipping path of that region alone and what
+/// the clipping path paints as art, its effects still live ([`crate::reshape::separate_clip`]).
+/// `None` for any other object.
+fn region_and_paint(n: &Node) -> Option<Node> {
+    let first = n.children().filter(|_| n.clips())?.first()?;
+    if crate::clip::clip_draws_art(first) { crate::reshape::separate_clip(n) } else { None }
+}
+
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
 /// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`crate::clip::with_clip_effects_applied`]).
+/// canvas clips by it ([`crate::clip::with_clip_effects_applied`]), and one that draws art outside
+/// its region is separated from that art ([`region_and_paint`]).
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
+    if let Some(separated) = region_and_paint(&m) {
+        m = separated;
+    }
     let mut seen = std::collections::HashSet::from([m.id]);
     let clip = usize::from(m.clips() && !m.children().and_then(|ch| ch.first()).is_some_and(|c| matches!(c.kind, NodeKind::Text(_))));
     let children = m.children().cloned().unwrap_or_default();

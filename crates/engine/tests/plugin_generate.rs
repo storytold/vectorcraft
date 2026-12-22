@@ -222,6 +222,23 @@ fn drawing_again_keeps_the_place_pattern_transform_gave_the_tiles() {
     assert_eq!(tiles(&s), [2.0, 0.0, 0.0, 2.0, 11.0, 15.0]);
 }
 
+/// `pattern.transform` of generated art without a pattern keeps the transform for the art drawn next,
+/// as one undo step, and the identity matrix records none.
+#[test]
+fn a_pattern_transform_of_generated_art_without_a_pattern_is_one_undo_step() {
+    let mut s = Session::new();
+    install(&mut s, &tpl::returning(&tpl::generator("test.gen.untiled", PARAMS), STROKED), false);
+    let id = generated(&mut s, "test.gen.untiled");
+    let kept = |s: &Session| node(s, id).extras().generated.as_ref().unwrap().pattern_transform.as_coeffs();
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let start = steps(&s);
+    for (matrix, added) in [([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0), ([2.0, 0.0, 0.0, 2.0, 5.0, 7.0], 1)] {
+        let r = s.execute("pattern.transform", &json!({"ids": [id], "matrix": matrix})).unwrap();
+        assert_eq!(r["count"], json!(0));
+        assert_eq!((kept(&s), steps(&s)), (matrix, start + added));
+    }
+}
+
 #[test]
 fn a_plug_in_of_another_kind_in_place_of_the_generator_is_named_on_open() {
     let mut s = Session::new();

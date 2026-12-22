@@ -99,8 +99,16 @@
 //!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
 //!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
 //!   samples the ink's tints (255 at 100 %, scaled by the paint's tint) and 3 for the `Xh` flag
-//!   and the number after the encoding, as in the files users sent whose samples are tints. One
-//!   colorized with another color, or linked, is written in its own gray, with a warning.
+//!   and the number after the encoding, as in the files users sent whose samples are tints; when
+//!   its white pixels knock out, an `/ArtDictionary` after it holds `VectorCraftOpaqueInk` (`/Int`,
+//!   1, or 2 when they are clear on the canvas), an entry of the format's own that others leave out. A
+//!   black-and-white one (each pixel shows all of the color or none of it, clear pixels included)
+//!   colorized with another color is an image mask (§8.1): that color as the
+//!   fill and `0 O` or `1 O` before it, 1 bit a pixel (0 where the color paints, each row padded to
+//!   a whole byte), 1 for the number after the encoding, and `F` in place of the last `N`. One that
+//!   shows part of the color anywhere is written in the color, how much of it each pixel shows as the alpha channel, and one
+//!   whose white pixels knock out in opaque tints of the color, each with a warning. A linked
+//!   one's preview keeps its file's colors, with a warning.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
@@ -237,7 +245,7 @@ use crate::ps;
 
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
 

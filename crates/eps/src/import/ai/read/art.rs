@@ -1058,6 +1058,9 @@ impl<'a> Reader<'a> {
         node.opacity = gs.opacity;
         node.blend = gs.blend;
         node.knockout_shape = gs.knockout_shape;
+        if mask.is_some() {
+            self.alpha_masked.insert(node.id);
+        }
         node.extras_mut().mask = mask.map(Box::new);
         node.extras_mut().colorize_overprint = colorize.is_some() && gs.overprint_fill;
         node.extras_mut().colorize = colorize.map(Box::new);
