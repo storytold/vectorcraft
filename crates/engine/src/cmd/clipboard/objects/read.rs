@@ -21,8 +21,17 @@ use super::write::ARROWHEAD_WIDTHS;
 pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
-    let mut r =
-        Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new(), destination, profiles: HashMap::new() };
+    let mut r = Reader {
+        doc: Document::new(100.0, 100.0),
+        payload,
+        report,
+        next_id: 0,
+        texts: HashMap::new(),
+        frame_ids: HashMap::new(),
+        threads: Vec::new(),
+        destination,
+        profiles: HashMap::new(),
+    };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
@@ -38,6 +47,13 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let roots = std::mem::take(&mut r.payload.nodes);
     text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
+    for thread in &r.threads {
+        if let Some(frames) = thread.iter().map(|id| r.frame_ids.get(id).copied()).collect::<Option<Vec<_>>>() {
+            r.doc.text_threads.push(frames);
+        } else {
+            r.report.drop_feature(Feature::ThreadedText);
+        }
+    }
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = nodes;
@@ -79,6 +95,8 @@ pub(super) struct Reader<'a> {
     next_id: u64,
     /// The type each text node pastes as, in its own space ([`text::prepare`]).
     pub(super) texts: HashMap<co::NodeId, TextObject>,
+    pub(super) frame_ids: HashMap<co::NodeId, NodeId>,
+    pub(super) threads: Vec<Vec<co::NodeId>>,
     destination: &'a Cms,
     profiles: HashMap<co::ProfileId, Option<Arc<IccProfile>>>,
 }
@@ -366,7 +384,7 @@ impl Reader<'_> {
         match (c.space, profile.kind) {
             (ColourSpace::Rgb, ProfileKind::Rgb) => {
                 let rgb = [component(0), component(1), component(2)];
-                let [r, g, b] = if self.destination.uses_rgb_icc(profile) { rgb } else { self.destination.tagged_to_rgb(profile, &rgb)? };
+                let [r, g, b] = self.destination.tagged_to_rgb(profile, &rgb)?;
                 Some(Color::rgb(r, g, b))
             }
             (ColourSpace::Cmyk, ProfileKind::Cmyk) => {

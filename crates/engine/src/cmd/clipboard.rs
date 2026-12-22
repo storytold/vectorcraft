@@ -101,6 +101,8 @@ fn process_tag() -> u64 {
 pub struct Clipboard {
     /// The copied objects in paint order (document coordinates).
     pub nodes: Vec<Node>,
+    /// Complete ordered text threads whose frames are all in the copied nodes.
+    pub text_threads: Vec<Vec<NodeId>>,
     /// Blobs of the images the objects show, by key.
     pub images: BTreeMap<String, ImageBlob>,
     /// Symbols the objects place (also inside other symbols and patterns).
@@ -122,6 +124,8 @@ pub struct Clipboard {
     /// Graph designs the copied graphs draw their columns, bars or markers with. Pasting adds the
     /// ones the document lacks; a design the document has under the same name stays as it is.
     pub graph_designs: Vec<GraphDesign>,
+    /// The composite fonts the objects' type, graph labels, dimensions and text styles name.
+    pub composite_fonts: Vec<vectorcraft_doc::CompositeFont>,
     /// The artboard the objects were copied from (none when they lie on no artboard; the first of
     /// [`Self::artboards`] when there are any): Paste on All Artboards keeps their offset to it.
     pub source_artboard: Option<Rect>,
@@ -150,6 +154,10 @@ pub struct Clipboard {
     /// source document its resources of the same names are compared with them, as another
     /// document's are, while its layers are still found by id.
     pub colors_converted: bool,
+    /// The objects' type was reset to the default character style for this paste (Paste without
+    /// Formatting): its family is that of the document it is pasted into, not one of
+    /// [`Self::composite_fonts`].
+    pub unformatted: bool,
     /// The units of the document the objects came from. The clipboard's SVG writes its size in
     /// them, as Save As SVG writes that document's.
     pub units: vectorcraft_doc::Unit,
@@ -466,6 +474,7 @@ impl Clipboard {
         d.char_styles = self.char_styles.clone().into();
         d.para_styles = self.para_styles.clone().into();
         d.graph_designs = self.graph_designs.clone();
+        d.composite_fonts = self.composite_fonts.clone().into();
         if !self.brushes.is_empty() {
             let mut lib = vectorcraft_brush::library(&d);
             // Each brush's place in the library by name: finding it by scanning the growing list
@@ -496,6 +505,7 @@ impl Clipboard {
             *ch = self.nodes.iter().cloned().map(Arc::new).collect();
         }
         d.layers = vec![Arc::new(layer)];
+        d.text_threads = self.text_threads.clone();
         d.fix_next_id();
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
@@ -529,6 +539,7 @@ impl Clipboard {
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self {
             nodes,
+            text_threads: d.text_threads.clone(),
             symbols: d.symbols.clone(),
             patterns: d.patterns.clone(),
             swatches: d.swatches.to_vec(),
@@ -537,6 +548,7 @@ impl Clipboard {
             para_styles: d.para_styles.to_vec(),
             brushes: vectorcraft_brush::library(d),
             graph_designs: d.graph_designs.clone(),
+            composite_fonts: d.composite_fonts.to_vec(),
             images: self.images.clone(),
             symbol_options: self.symbol_options.clone(),
             source_artboard: self.source_artboard,
@@ -547,6 +559,7 @@ impl Clipboard {
             set_densities: self.set_densities.clone(),
             source_profiles: self.source_profiles.clone(),
             colors_converted: self.colors_converted,
+            unformatted: self.unformatted,
             units: self.units,
             type_range: self.type_range.clone(),
         }
@@ -587,10 +600,11 @@ impl Clipboard {
         // which every other reader takes as CSS pixels (75% of the size). Say `pt`. Pixel
         // documents keep bare numbers: they are pixels to web consumers too.
         d.svg_size_in_points = self.units == vectorcraft_doc::Unit::Points;
+        let d = &*d.without_template_sublayers();
         // SVG has no filters for the Photoshop-style effects: their objects go in as images.
-        let flat = super::rasterfx::flatten_pixel_effects(&d);
+        let flat = super::rasterfx::flatten_pixel_effects(d);
         Some(vectorcraft_svg::export(
-            flat.as_ref().unwrap_or(&d),
+            flat.as_ref().unwrap_or(d),
             &vectorcraft_svg::ExportOptions { artboard: None, object_ids: vectorcraft_svg::ObjectIds::Minimal, ..Default::default() },
         ))
     }

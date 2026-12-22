@@ -992,3 +992,346 @@ fn a_clip_groups_placed_gradient_follows_free_distort_by_the_clip_when_its_clipp
         "the gradient {stroked:?} follows the clip as {plain:?} does"
     );
 }
+
+/// The box and the area of the region `clip` clips to.
+fn extent(clip: &Node) -> (Rect, f64) {
+    let (bp, _) = clip_outline(clip).expect("a region");
+    (bp.bounding_box(), bp.area().abs())
+}
+
+fn assert_extent(got: (Rect, f64), want: (Rect, f64), what: &str) {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.05;
+    let ((g, area), (w, want_area)) = (got, want);
+    assert!(near(g.x0, w.x0) && near(g.y0, w.y0) && near(g.x1, w.x1) && near(g.y1, w.y1), "{what}: {g:?}, want {w:?}");
+    assert!((area - want_area).abs() < 5.0, "{what}: an area of {area}, want {want_area}");
+}
+
+/// A clip group of `clip` in a document, and the clipping path an export of it writes.
+fn exported_clip(clip: &Node) -> (Document, Arc<Node>) {
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, clip_group(1, clip.clone())).unwrap();
+    let baked = bake_document(&d).expect("the clipping path bakes");
+    (baked, baked_clip(&d))
+}
+
+/// Two overlapping squares, (50, 50) to (150, 150) and (100, 50) to (200, 150), as a group.
+fn overlapping_squares() -> Node {
+    let square = |id: u64, x: f64, color: Color| {
+        Arc::new(Node::path(
+            NodeId(id),
+            shapes::rectangle(Rect::new(x, 50.0, x + 100.0, 150.0)),
+            Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+        ))
+    };
+    Node::group(NodeId(2), vec![square(3, 50.0, Color::BLACK), square(4, 100.0, Color::rgb(1.0, 1.0, 0.0))])
+}
+
+/// A clipping path that is a group with a Pathfinder effect, or a compound shape, clips by the shapes
+/// the operation leaves, on the canvas and in an export, whatever the group clips by without it.
+#[test]
+fn a_pathfinder_result_is_the_region_a_clipping_path_clips_to() {
+    let left = (Rect::new(50.0, 50.0, 100.0, 150.0), 5000.0);
+    let mut effect = overlapping_squares();
+    effect.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+    let mut overlap = effect.clone();
+    overlap.extras_mut().clip_intersect = true;
+    let mut compound = overlapping_squares();
+    compound.extras_mut().compound_shape = true;
+    if let Some(ch) = compound.children_mut() {
+        Arc::make_mut(&mut ch[1]).extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    }
+    let nested = Node::group(NodeId(5), vec![Arc::new(effect.clone())]);
+    // The geometry effect of the group reshapes the result.
+    let mut moved = effect.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveV": 10})));
+    let down = (Rect::new(50.0, 60.0, 100.0, 160.0), 5000.0);
+    // A member's own geometry effect applies before the operation.
+    let mut member = effect.clone();
+    if let Some(ch) = member.children_mut() {
+        Arc::make_mut(&mut ch[1]).appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+    }
+    let wider = (Rect::new(50.0, 50.0, 120.0, 150.0), 7000.0);
+    // A Shaper group's first member holds its original shapes, which take no part.
+    let mut shaper = effect.clone();
+    if let Some(ch) = shaper.children_mut() {
+        ch.insert(0, Arc::new(Node::path(NodeId(6), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), Appearance::default())));
+    }
+    shaper.extras_mut().shaper = Some(Box::default());
+    for (what, clip, want) in [
+        ("effect on a Shaper group", shaper, left),
+        ("effect", effect, left),
+        ("effect on a group that clips by its overlap", overlap, left),
+        ("compound shape", compound, left),
+        ("effect on a nested group", nested, left),
+        ("effect before a Transform effect", moved, down),
+        ("effect after a member's Transform effect", member, wider),
+    ] {
+        assert_extent(extent(&clip), want, &format!("{what}, on the canvas"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("{what}, exported"));
+        let expanded = expanded_clip(&clip).unwrap_or_else(|| clip.clone());
+        assert_extent(extent(&expanded), want, &format!("{what}, expanded"));
+    }
+    // A hidden effect leaves the members' union.
+    let mut hidden = overlapping_squares();
+    hidden.appearance.effects.push(Effect { visible: false, ..fx("pathfinder.subtract", json!({})) });
+    assert_extent(extent(&hidden), (Rect::new(50.0, 50.0, 200.0, 150.0), 15000.0), "a hidden effect");
+}
+
+/// A symbol instance in a clipping path adds nothing to the region, so it takes no part in a
+/// Pathfinder effect there: the square stays whole on the canvas and in an export.
+#[test]
+fn a_symbol_instance_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
+    let [square, front] = <[Arc<Node>; 2]>::try_from(overlapping_squares().children().unwrap().clone()).unwrap();
+    let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Front".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut clip = Node::group(NodeId(2), vec![square, Arc::new(instance)]);
+    clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Front".into(), art: front });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, clip_group(1, clip.clone())).unwrap();
+    let whole = (Rect::new(50.0, 50.0, 150.0, 150.0), 10000.0);
+    assert_extent(extent(&clip), whole, "on the canvas");
+    assert_extent(extent(&baked_clip(&d)), whole, "exported");
+}
+
+/// A Pathfinder effect on a clipping group takes only the glyphs of area type, even with a geometry effect.
+#[test]
+fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
+    let (frame, around) = (Rect::new(0.0, 0.0, 300.0, 100.0), Rect::new(-20.0, -20.0, 320.0, 120.0));
+    for offset in [false, true] {
+        let mut area = painted_type(4, true, false);
+        if let NodeKind::Text(t) = &mut area.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(blue(), Paint::None, 0.0)));
+        }
+        if offset {
+            area.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        }
+        let glyph_area = extent(&area).1;
+        assert!(glyph_area > 0.0 && glyph_area < 15000.0, "the glyphs cover {glyph_area}");
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(area)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, 47600.0 - glyph_area);
+        assert_extent(extent(&clip), want, "on the canvas");
+        assert_extent(extent(&exported_clip(&clip).1), want, "exported");
+    }
+}
+
+/// The character strokes of stretched type, which are outlined as filled paths beside the glyphs, take
+/// no part in a Pathfinder effect on a clipping group, even with a geometry effect on the type and
+/// with the type in a group inside.
+#[test]
+fn the_strokes_of_stretched_type_take_no_part_in_a_clipping_groups_pathfinder_effect() {
+    for (offset, nested) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut stretched = painted_type(4, true, true);
+        if let NodeKind::Text(t) = &mut stretched.kind {
+            t.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0) * t.xf;
+        }
+        if offset {
+            stretched.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1})));
+        }
+        let (glyphs, glyph_area) = extent(&stretched);
+        assert!(glyph_area > 0.0, "the glyphs cover {glyph_area}");
+        let around = glyphs.inflate(20.0, 20.0);
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let front = if nested { Node::group(NodeId(5), vec![Arc::new(stretched)]) } else { stretched };
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(front)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, around.area() - glyph_area);
+        let case = format!("offset {offset}, nested {nested}");
+        assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
+    }
+}
+
+/// Type without geometry effects takes part in a Pathfinder effect on a clipping group as the shapes
+/// it clips by alone: without its underline and its color glyphs, and projected onto its plane.
+#[test]
+fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips_by() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let with_runs = |change: &dyn Fn(&mut vectorcraft_doc::TextRun)| {
+        let mut n = painted_type(4, true, true);
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs.iter_mut().for_each(change);
+        }
+        n
+    };
+    let underlined = with_runs(&|r| r.style.underline = true);
+    let color = with_runs(&|r| {
+        r.text = format!("{COLOUR_CHAR}I");
+        (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+    });
+    let mut projected = painted_type(4, true, true);
+    let mut attachment = vectorcraft_doc::PerspectiveAttachment::new("left", 0.0);
+    attachment.projection = Some([1.0, 0.2, 40.0, 0.1, 1.0, 12.0, 0.002, 0.001, 1.0]);
+    projected.extras_mut().perspective = Some(Box::new(attachment));
+    for (case, front) in [("underlined", underlined), ("a color glyph", color), ("projected", projected)] {
+        let (glyphs, glyph_area) = extent(&front);
+        assert!(glyph_area > 0.0, "{case}: the glyphs cover {glyph_area}");
+        let around = glyphs.inflate(20.0, 20.0);
+        let back = Node::path(NodeId(3), shapes::rectangle(around), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut clip = Node::group(NodeId(2), vec![Arc::new(back), Arc::new(front)]);
+        clip.appearance.effects.push(fx("pathfinder.subtract", json!({})));
+        let want = (around, around.area() - glyph_area);
+        assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
+        assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
+    }
+}
+
+/// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still
+/// clips by its members' overlap.
+#[test]
+fn a_pathfinder_effect_past_its_limit_leaves_the_clipping_group_as_it_is() {
+    // Squares one inside another: every two of the 200 overlap, more pairs than the limit.
+    let count = 200;
+    assert!(count * (count - 1) / 2 > crate::group::PATHFINDER_MAX_OVERLAPS);
+    let squares = (0..count)
+        .map(|i| {
+            let inset = 0.1 * i as f64;
+            let square = shapes::rectangle(Rect::new(50.0 + inset, 50.0 + inset, 150.0 - inset, 150.0 - inset));
+            Arc::new(Node::path(NodeId(1000 + i as u64), square, Appearance::default()))
+        })
+        .collect();
+    let mut clip = Node::group(NodeId(2), squares);
+    clip.extras_mut().clip_intersect = true;
+    clip.appearance.effects.push(fx("pathfinder.add", json!({})));
+    let innermost = (Rect::new(69.9, 69.9, 130.1, 130.1), 60.2 * 60.2);
+    assert_extent(extent(&clip), innermost, "on the canvas");
+    assert_extent(extent(&exported_clip(&clip).1), innermost, "exported");
+}
+
+/// A Pathfinder operation that leaves nothing leaves nothing to clip by.
+#[test]
+fn an_empty_pathfinder_result_clips_everything_away() {
+    let mut clip = overlapping_squares();
+    if let Some(ch) = clip.children_mut() {
+        Arc::make_mut(&mut ch[1]).appearance.effects.push(fx("distort.transform", json!({"moveH": 100})));
+    }
+    clip.appearance.effects.push(fx("pathfinder.intersect", json!({})));
+    let nothing = |clip: &Node| clip_outline(clip).is_none_or(|(bp, _)| bp.elements().is_empty());
+    assert!(nothing(&clip), "on the canvas");
+    assert!(nothing(&exported_clip(&clip).1), "exported");
+}
+
+/// Crop Marks and 3D effects draw art in place of a clipping path or beside it: an export clips by
+/// the clipping path's own region, as the canvas does, and still draws what the clipping path
+/// paints, its fill inside the clip and its stroke outside.
+#[test]
+fn effects_that_draw_other_art_leave_the_exported_region_as_it_is() {
+    let square = (Rect::new(50.0, 50.0, 150.0, 150.0), 10000.0);
+    let (blue, green) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(0.0, 1.0, 0.0));
+    let marks = || fx("cropMarks", json!({"style": "japanese"}));
+    for (what, effect) in [
+        ("Crop Marks", marks()),
+        ("Extrude & Bevel", fx("threeD.extrude", json!({"depth": 60, "position": "isometricTop"}))),
+        ("Revolve", fx("threeD.revolve", json!({}))),
+    ] {
+        for painted in [false, true] {
+            let mut clip = clipping_path(2, vec![effect.clone()]);
+            if painted {
+                let items = Appearance::basic(Paint::solid(blue), Paint::solid(green), 4.0).items;
+                clip.appearance.items = items;
+            }
+            for nested in [false, true] {
+                // In a group, the clipping path paints nothing.
+                let clip = if nested { Node::group(NodeId(5), vec![Arc::new(clip.clone())]) } else { clip.clone() };
+                let what = format!("{what}, painted {painted}, nested {nested}");
+                assert_extent(extent(&clip), square, &format!("{what}, on the canvas"));
+                assert_extent(extent(&exported_clip(&clip).1), square, &format!("{what}, exported"));
+            }
+        }
+    }
+    // What a clipping path with Crop Marks paints.
+    let mut clip = clipping_path(2, vec![marks()]);
+    clip.appearance.items = Appearance::basic(Paint::solid(blue), Paint::solid(green), 4.0).items;
+    fn painted(n: &Node, inside: bool, out: &mut Vec<(Option<Color>, Option<Color>, bool)>) {
+        out.push((n.appearance.fill_paint().color(), n.appearance.stroke_paint().color(), inside));
+        for c in n.children().into_iter().flatten() {
+            painted(c, inside || n.clips(), out);
+        }
+    }
+    let (baked, _) = exported_clip(&clip);
+    let mut out = vec![];
+    for l in &baked.layers {
+        painted(l, false, &mut out);
+    }
+    assert!(out.iter().any(|(fill, _, inside)| *fill == Some(blue) && *inside), "the fill paints inside the clip: {out:?}");
+    assert!(out.iter().any(|(_, stroke, inside)| *stroke == Some(green) && !*inside), "the stroke paints over it: {out:?}");
+}
+
+/// Art that the members of a clipping group, or the objects a live object holds, draw beside their
+/// own shapes is not part of the exported region: the shape an image's fill paints, the outlines a
+/// fill of type paints with a geometry effect, the frame of area type with one, and the solids of a
+/// blend's key objects.
+#[test]
+fn art_that_members_draw_beside_their_shapes_leaves_the_exported_region_as_it_is() {
+    let offset = || fx("path.offsetPath", json!({"offset": 10}));
+    let filled = |effect: Effect| {
+        let mut appearance = Appearance::basic(blue(), Paint::None, 0.0);
+        appearance.items[0].effects_mut().push(effect);
+        appearance
+    };
+
+    let frame = vectorcraft_doc::ImageObject {
+        key: "k".into(),
+        width: 10,
+        height: 10,
+        xf: craft_geom::Affine::IDENTITY,
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let mut image = Node::new(NodeId(3), NodeKind::Image(Box::new(frame)));
+    image.appearance = filled(fx("convertToShape.rectangle", json!({"relative": true, "extraW": 20, "extraH": 20}))).into();
+    assert_extent(extent(&image), (Rect::new(0.0, 0.0, 10.0, 10.0), 100.0), "the image's own frame");
+
+    let mut text = painted_type(3, true, false);
+    text.appearance = filled(offset()).into();
+
+    let mut area = painted_type(3, true, false);
+    if let NodeKind::Text(t) = &mut area.kind {
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+        let mut paint = Appearance::basic(blue(), Paint::None, 0.0);
+        paint.effects.push(offset());
+        t.type_path_paint = Some(Box::new(paint));
+    }
+
+    let mut keys = overlapping_squares().children().unwrap().clone();
+    for key in &mut keys {
+        let key = Arc::make_mut(key);
+        key.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+        key.appearance.effects.push(fx("threeD.extrude", json!({"depth": 60, "position": "isometricTop"})));
+    }
+    let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: Default::default() });
+    assert_extent(extent(&blend), (Rect::new(50.0, 50.0, 200.0, 150.0), 15000.0), "the blend's own shapes");
+
+    for (what, member) in [("an image", image), ("type", text), ("area type", area), ("a blend", blend)] {
+        let clip = Node::group(NodeId(2), vec![Arc::new(member)]);
+        assert_extent(extent(&exported_clip(&clip).1), extent(&clip), what);
+    }
+}
+
+/// The art a group used as a clipping path would draw for a fill of its own with a geometry effect,
+/// or for a Trap effect, is not part of the region.
+#[test]
+fn a_clipping_groups_own_fill_and_traps_leave_the_exported_region_as_it_is() {
+    let mut filled = overlapping_squares();
+    filled.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    filled.appearance.items[0].effects_mut().push(fx("path.offsetPath", json!({"offset": 10})));
+    let mut trapped = overlapping_squares();
+    trapped.appearance.effects.push(fx("pathfinder.trap", json!({"thickness": 5})));
+    let union = (Rect::new(50.0, 50.0, 200.0, 150.0), 15000.0);
+    for (what, clip) in [("a fill with Offset Path", filled), ("Trap", trapped)] {
+        assert_extent(extent(&clip), union, &format!("{what}, on the canvas"));
+        assert_extent(extent(&exported_clip(&clip).1), union, &format!("{what}, exported"));
+        // Clipping by the members' overlap.
+        let mut overlap = clip;
+        overlap.extras_mut().clip_intersect = true;
+        let both = (Rect::new(100.0, 50.0, 150.0, 150.0), 5000.0);
+        assert_extent(extent(&overlap), both, &format!("{what}, the overlap on the canvas"));
+        assert_extent(extent(&exported_clip(&overlap).1), both, &format!("{what}, the overlap exported"));
+    }
+}

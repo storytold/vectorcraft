@@ -683,6 +683,11 @@ fn light_index(fields: &DialogFields, count: usize) -> usize {
     fields.int("__light").and_then(|v| usize::try_from(v).ok()).unwrap_or(0).min(count.saturating_sub(1))
 }
 
+/// The Intensity, in percent, that every 3D effect draws a light of an explicit list with when the light gives none.
+fn list_light_intensity() -> f64 {
+    vectorcraft_three_d::Light::default().intensity * 100.0
+}
+
 /// Overlays the selected light's settings. For omitted settings the effect supports, use the light-list defaults,
 /// which match modern Revolve's defaults. Selecting another light creates no document history.
 pub(super) fn selected_light(fields: &DialogFields) -> DialogFields {
@@ -828,10 +833,14 @@ fn light_color_row() -> Param {
 pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
     let settings = [
         light_color_row(),
-        Param::new("lightIntensity", tl!("Intensity"), ParamKind::range(0.0, 100.0, 100.0, SliderScale::Linear))
-            .decimals(1)
-            .unit(UnitKind::Percent)
-            .resettable(),
+        Param::new(
+            "lightIntensity",
+            tl!("Intensity"),
+            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { list_light_intensity() }, SliderScale::Linear),
+        )
+        .decimals(1)
+        .unit(UnitKind::Percent)
+        .resettable(),
         Param::new("lightRotation", tl!("Rotation"), ParamKind::range(-180.0, 180.0, 0.0, SliderScale::Linear))
             .decimals(1)
             .unit(UnitKind::Degrees)
@@ -862,7 +871,18 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
                 let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
-                let mut rows = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders);
+                // Explicit lights share the rendered Light defaults, including for Classic effects.
+                // The legacy single-light Classic fields retain their own intensity default of 100.
+                let list_settings = (classic && explicit_lights(fields).is_some()).then(|| {
+                    let mut rows = settings.clone();
+                    if let Some(intensity) = rows.iter_mut().find(|row| row.key == "lightIntensity") {
+                        intensity.kind = ParamKind::range(0.0, 100.0, list_light_intensity(), SliderScale::Linear);
+                    }
+                    rows
+                });
+                let mut rows = ParamRows::new(tl!("Light Settings"), list_settings.as_deref().unwrap_or(&settings), Bind::bound(&mut selected))
+                    .joined(true)
+                    .sliders(sliders);
                 if let Some(drawn) = cx.drawn_colors() {
                     rows = rows.drawn_colors(drawn);
                 }
@@ -907,6 +927,8 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
                 set_value(&mut added, key, value);
             }
         }
+        // A light in a list starts at the intensity its reset gives, in the classic effects too.
+        set_value(&mut added, "lightIntensity", &json!(list_light_intensity()));
         set_value(&mut added, "lightRotation", &json!(0.0));
         set_value(&mut added, "lightHeight", &json!(90.0));
         list.push(light_record(&added));
