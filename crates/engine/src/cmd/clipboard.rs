@@ -141,8 +141,9 @@ pub struct Clipboard {
     /// [`Self::nodes`]: a pasted set packs from it.
     pub set_densities: BTreeMap<NodeId, Value>,
     /// The RGB and CMYK profiles the objects' colors showed through in the document they were
-    /// copied from (its assigned profiles, else the working spaces then), by name; none for objects
-    /// from outside an open document. Paste compares them with the destination's
+    /// copied from (its assigned profiles, else the working spaces then), by name. Shared copies
+    /// that have already been converted carry the profiles their colors were decoded into.
+    /// Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
