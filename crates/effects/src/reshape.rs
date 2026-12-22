@@ -1096,11 +1096,7 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         _ => outline_text(m),
     };
     let nodes = SymbolNodes::default();
-    let refusals = vectorcraft_doc::live::generation_refusals();
-    let mut graphic = evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes);
-    if vectorcraft_doc::live::generation_refusals() != refusals {
-        INLINES_DROPPED.set(true);
-    }
+    let mut graphic = noting_refusals(true, || evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes));
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
     if nodes.spent() {
@@ -1108,8 +1104,10 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         INLINES_DROPPED.set(true);
         return None;
     }
-    outline_nested_text(doc, &mut graphic, false);
-    crate::group::members_as_drawn(doc, &mut graphic);
+    noting_refusals(true, || {
+        outline_nested_text(doc, &mut graphic, false);
+        crate::group::members_as_drawn(doc, &mut graphic);
+    });
     // Nested graphics have already charged this frame for their art.
     let nested = INLINES.get().1.saturating_sub(before_nested);
     let growth = graphic.count_with_masks().saturating_sub(source) as u64;
@@ -1121,12 +1119,25 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
     Some(graphic)
 }
 
+/// Run `f`, which evaluates art that is in an inline graphic when `inline` is set, and record a
+/// dropped graphic ([`INLINES_DROPPED`]) when live evaluation left some of that art out
+/// ([`vectorcraft_doc::live::generation_refusals`]).
+fn noting_refusals<T>(inline: bool, f: impl FnOnce() -> T) -> T {
+    let before = vectorcraft_doc::live::generation_refusals();
+    let out = f();
+    if inline && vectorcraft_doc::live::generation_refusals() != before {
+        INLINES_DROPPED.set(true);
+    }
+    out
+}
+
 thread_local! {
     /// How many [`InlineFrame`]s are held, one inside another, and how many objects of inline
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
-    /// Whether a limit left the art of an inline graphic, or of a symbol instance in one, out
-    /// ([`placed_inline`]) since [`with_complete_inlines`] last cleared it.
+    /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
+    /// mask in one, out ([`placed_inline`], [`noting_refusals`]) since [`with_complete_inlines`]
+    /// last cleared it.
     static INLINES_DROPPED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -2337,12 +2348,13 @@ fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document
 /// The art of the linked opacity masks of the images under `art` (`art` itself, and in groups and
 /// layers, as [`project_images`] reaches them) projected through `h` as [`project_leaves`]
 /// projects art, the linked mask of that art's own root included, so that each mask stays on the
-/// object it masks. Unlinked masks stay where they are.
+/// object it masks. Unlinked masks stay where they are. A mask in an inline graphic that live
+/// evaluation leaves out counts as a dropped graphic ([`noting_refusals`]).
 fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
     if reserve.is_some_and(|charge| !charge(0)) {
         return;
     }
-    match &mut art.kind {
+    noting_refusals(art.extras().inline_art, || match &mut art.kind {
         NodeKind::Image(_) => project_placed_mask(art, h, doc, reserve),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
@@ -2350,7 +2362,7 @@ fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&
             }
         }
         _ => {}
-    }
+    });
 }
 
 fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
@@ -3125,26 +3137,29 @@ fn each_linked_mask(n: &Node, own: bool, depth: usize, f: &mut dyn FnMut(NodeId,
 }
 
 /// [`each_linked_mask`] that changes the art of each mask: `f` runs on a mask's art before the
-/// masks inside it are reached.
+/// masks inside it are reached. A mask in an inline graphic that live evaluation leaves out counts
+/// as a dropped graphic ([`noting_refusals`]).
 fn each_linked_mask_mut(n: &mut Node, own: bool, depth: usize, f: &mut dyn FnMut(&mut Node)) {
     if depth >= vectorcraft_doc::depth::MAX_DEPTH || !has_linked_mask(n, own) {
         return;
     }
-    if own
-        && reshapes_mask_of(n)
-        && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
-    {
-        let art = Arc::make_mut(&mut m.art);
-        f(art);
-        each_linked_mask_mut(art, true, depth + 1, f);
-    }
-    if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
-        for c in children.iter_mut() {
-            if has_linked_mask(c, true) {
-                each_linked_mask_mut(Arc::make_mut(c), true, depth, f);
+    noting_refusals(n.extras().inline_art, || {
+        if own
+            && reshapes_mask_of(n)
+            && let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()).filter(|m| m.linked)
+        {
+            let art = Arc::make_mut(&mut m.art);
+            f(art);
+            each_linked_mask_mut(art, true, depth + 1, f);
+        }
+        if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } = &mut n.kind {
+            for c in children.iter_mut() {
+                if has_linked_mask(c, true) {
+                    each_linked_mask_mut(Arc::make_mut(c), true, depth, f);
+                }
             }
         }
-    }
+    });
 }
 
 /// Does [`Step::reshape_masks`] reshape the linked opacity mask of `n` itself?
@@ -5540,15 +5555,56 @@ mod inline_frame_tests {
     /// out, so the art is not complete.
     #[test]
     fn inline_live_art_past_the_generation_limit_is_incomplete() {
-        let (doc, mut n) = type_with_envelope(|doc| {
-            Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())
-        });
+        let (doc, mut n) =
+            type_with_envelope(|doc| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
         n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+        complete_within_the_generation_limit(&doc, &n, "envelope");
+    }
+
+    /// The art of type `n` is made whatever the generation limit, and is complete only when the limit
+    /// takes its live art.
+    fn complete_within_the_generation_limit(doc: &Document, n: &Node, case: &str) {
         for (limit, complete) in [(1, false), (1000, true)] {
             let within = |build: &dyn Fn() -> Option<Node>| vectorcraft_doc::live::with_generation_budget(limit, build).is_some();
-            assert!(within(&|| reshape(Some(&doc), &n, None)), "limit {limit}");
-            assert_eq!(within(&|| reshape_with_complete_inlines(Some(&doc), &n, None)), complete, "limit {limit}");
-            assert_eq!(within(&|| expand_outlined(Some(&doc), &n, None)), complete, "limit {limit}");
+            assert!(within(&|| reshape(Some(doc), n, None)), "{case}, limit {limit}");
+            assert_eq!(within(&|| reshape_with_complete_inlines(Some(doc), n, None)), complete, "{case}, limit {limit}");
+            // Type in perspective without effects or paint of its own does not expand.
+            let expands = complete && !geometry_effects(n).is_empty();
+            assert_eq!(within(&|| expand_outlined(Some(doc), n, None)), expands, "{case}, limit {limit}");
+        }
+    }
+
+    /// A live object in the linked opacity mask of a path or image in an inline graphic that makes
+    /// more objects than live evaluation takes is left out when the type's effect or perspective
+    /// reshapes the mask, so the art is not complete.
+    #[test]
+    fn inline_live_mask_past_the_generation_limit_is_incomplete() {
+        for (case, image, projected) in [("path, effect", false, false), ("path, perspective", false, true), ("image, perspective", true, true)] {
+            let square =
+                |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let (mut doc, mut n) = type_with_envelope(square);
+            let mut masked = square(&mut doc);
+            if image {
+                masked.kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                    key: "k".into(),
+                    width: 10,
+                    height: 10,
+                    xf: Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                }));
+            }
+            let symbol = doc.symbols.iter_mut().find(|s| s.name == "Envelope").unwrap();
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new((*symbol.art).clone(), true)));
+            symbol.art = Arc::new(masked);
+            if projected {
+                let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.001, 0.002, 1.0];
+                n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection), ..Default::default() }));
+            } else {
+                n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            }
+            complete_within_the_generation_limit(&doc, &n, case);
         }
     }
 }
