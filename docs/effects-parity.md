@@ -27,7 +27,7 @@ The catalogue counts above describe named menu entries. Several filters still us
 
 ### Pending changes and remaining work
 
-- Round Corners retains its existing outline geometry. The curve-to-line corner fix is merged (#2281), and the circular-arc proposal (#2266) was closed to preserve existing artwork. Live Corners supplies true arcs. The clipping-effect bounds fix for grouped separated type paint is merged (#13325). Flattening symbols painted by pattern tiles remains in open PR #13244.
+- Round Corners retains its existing outline geometry. The curve-to-line corner fix is merged (#2281), and the circular-arc proposal (#2266) was closed to preserve existing artwork. Live Corners supplies true arcs. The clipping-effect bounds fix for grouped separated type paint is merged (#13325). Flatten Transparency inspects symbols painted by pattern tiles, including painted clipping paths (#13244).
 - The 3D and Materials catalogue has all named object types. Material library and rendered-mode depth are described in [3D and Materials](three-d.md). The desktop Materials panel supports optional AmbientCG catalogue access (#13072). Named rotation presets through CLI and MCP remain in open PR #11910. Ray tracing remains a separate gap.
 
 ## Illustrator effects
