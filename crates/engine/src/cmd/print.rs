@@ -688,11 +688,43 @@ fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
     });
 }
 
+/// `doc` with the layers that print as `which` says, without template layers. Symbol art and the other
+/// art of the document leave out the template sublayers that an appearance would read.
 fn select_print_layers(doc: &Document, which: PrintLayers) -> Document {
     let mut selected = doc.clone();
     vectorcraft_pdf::keep_layers(&mut selected.layers, which);
     omit_templates(&mut selected.layers);
-    selected
+    match selected.without_template_sublayers() {
+        Cow::Borrowed(_) => selected,
+        Cow::Owned(filtered) => filtered,
+    }
+}
+
+/// The document a job prints empties the template sublayers of a symbol's filled layer, whose shapes
+/// the fill would paint.
+#[cfg(test)]
+#[test]
+fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LayerColor, NodeKind, Symbol};
+
+    for template in [true, false] {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+        let mut sublayer = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { template: is_template, .. } = &mut sublayer.kind {
+            *is_template = template;
+        }
+        sublayer.children_mut().unwrap().push(Arc::new(square));
+        let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+        art.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+        art.children_mut().unwrap().push(Arc::new(sublayer));
+        doc.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+
+        let selected = select_print_layers(&doc, PrintLayers::VisiblePrintable);
+        let held = &selected.symbols[0].art.children().unwrap()[0];
+        assert_eq!(held.children().unwrap().is_empty(), template, "template sublayer: {template}");
+    }
 }
 
 fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
