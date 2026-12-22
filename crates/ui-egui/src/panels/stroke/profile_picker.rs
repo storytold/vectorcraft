@@ -1,5 +1,5 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
-//! profile list with built-in labels and captionless user-added thumbnails, rows that drag to a new
+//! profile list with labelled thumbnails, rows that drag to a new
 //! place below Uniform, a right-click Rename… (in place) and Delete Profile on saved rows, and a
 //! footer bar with Add to Profiles…, Delete Profile, and Reset Profiles.
 
@@ -40,10 +40,6 @@ const DROPDOWN_MIN_WIDTH: f32 = 132.0;
 const CLOSED_MAX_WIDTH: f32 = 145.0;
 /// The rows Page Up and Page Down step the closed control by.
 const PAGE_ROWS: isize = 12;
-/// The size of a saved profile's thumbnail in the open list, in points.
-const SAVED_THUMB: Vec2 = Vec2::new(80.0, 20.0);
-/// The space left above and below a saved profile's thumbnail inside its row, in points.
-const SAVED_THUMB_INSET: f32 = 2.0;
 const FACE: PartKey = PartKey::new("face");
 const POPUP: &str = "list";
 const LIST_SALT: &str = "items";
@@ -81,74 +77,16 @@ fn profile_thumb_aspect() -> ThumbAspect {
     ThumbAspect::new(14, 5)
 }
 
-#[derive(Clone, Debug, PartialEq, ComponentStyle)]
-struct ProfileGraphicStyle {
-    #[style(metrics)]
-    metrics: Metrics,
-}
-
-/// Passive width-profile graphic for captionless user-added rows (`Sense::empty()` lets clicks and
-/// reorder drags go straight through to the list row).
-#[derive(Component, Props)]
-#[component(content_painter, sample = ProfileGraphic::sample)]
-struct ProfileGraphic {
-    #[common]
-    common: Common,
-    points: Option<Vec<ProfileSample>>,
-    paint: ProfilePaint,
-    size: Vec2,
-}
-
-impl ProfileGraphic {
-    fn new(paint: ProfilePaint, points: Option<Vec<ProfileSample>>, size: Vec2) -> Self {
-        Self { common: Common::new(), points, paint, size }
-    }
-
-    fn sample() -> Self {
-        Self::new(|_, _, _| {}, None, SAVED_THUMB)
-    }
-}
-
-impl Component for ProfileGraphic {
-    const ROLE: Role = Role::None;
-    const PARTS: bool = false;
-    const STOPS: bool = false;
-    const OVERLAYS: bool = false;
-    type Style = ProfileGraphicStyle;
-    type Output = Response;
-
-    fn style(_: &StyleCx<'_>, _: ProfileGraphicStyleKey) -> ProfileGraphicStyle {
-        ProfileGraphicStyle { metrics: Metrics::new() }
-    }
-
-    fn sense(&self) -> Sense {
-        Sense::empty()
-    }
-
-    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
-        self.size
-    }
-
-    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        let painter = ui.content_painter(cx);
-        (self.paint)(&painter, cx.rect.shrink2(Vec2::new(0.0, SAVED_THUMB_INSET)), self.points.as_deref());
-    }
-
-    fn finish(self, cx: Cx<'_, Self>) -> Response {
-        cx.response.clone()
-    }
-}
-
 /// One entry in the Variable Width Profile dropdown.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProfileOption {
     /// Engine preset id (`"uniform"`, `"lens"`, …) or saved profile name.
     pub id: String,
-    /// Display label shown in the closed face, and in the dropdown row for built-in profiles.
+    /// Display label shown in the closed face and in the dropdown row.
     pub label: String,
     /// Profile silhouette samples (`None` for Uniform).
     pub points: Option<Vec<ProfileSample>>,
-    /// Built-in profiles keep their text captions in the dropdown and cannot be renamed or deleted.
+    /// Built-in profiles cannot be renamed or deleted.
     pub built_in: bool,
 }
 
@@ -625,7 +563,7 @@ fn show_popup_body(
     let rows = ProfileRows { entries: &picker.entries, separator: picker.has_separator() };
     let paint = picker.paint;
     let actions = picker.actions;
-    let builtin_aspect = profile_thumb_aspect();
+    let aspect = profile_thumb_aspect();
 
     Stack::new()
         .fill_width()
@@ -662,19 +600,11 @@ fn show_popup_body(
                     return ListRow::spacer();
                 };
                 let points = entry.points.clone();
-                if entry.built_in {
-                    ListRow::new(entry.label.clone()).option().cells(icx.cells()).thumb_aspect(
-                        ThumbSize::Small,
-                        builtin_aspect,
-                        move |painter, rect| paint(painter, rect, points.as_deref()),
-                    )
-                } else {
-                    ListRow::new("").accessible_name(entry.label.clone()).option().cells(icx.cells()).cell_field(
-                        PROFILE_COL,
-                        ProfileGraphic::new(paint, points, SAVED_THUMB),
-                        |_| {},
-                    )
-                }
+                ListRow::new(entry.label.clone()).option().cells(icx.cells()).thumb_aspect(
+                    ThumbSize::Small,
+                    aspect,
+                    move |painter, rect| paint(painter, rect, points.as_deref()),
+                )
             });
             events = out.events;
             list_resp = Some(out.response);

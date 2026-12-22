@@ -354,8 +354,8 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     panel.click_role("Profile", Role::COMBO_BOX);
     assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
 
-    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and user-added rows hide
-    // their text captions in the dropdown.
+    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and the dropdown shows
+    // the saved name beside its thumbnail.
     panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
     panel.frame();
     assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
@@ -376,7 +376,11 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     assert!(panel.enabled("Delete Profile"), "the saved profile the stroke uses can be deleted");
     let face_rect = panel.rect("Profile");
     let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
-    assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
+    let saved_row = panel.rect(&saved_label);
+    assert!(
+        popup_captions.iter().any(|caption| saved_row.contains_rect(*caption)),
+        "the saved profile paints its name inside its dropdown row: {popup_captions:?}"
+    );
     assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
 
     // No three-dot menu buttons appear next to any profile row.
