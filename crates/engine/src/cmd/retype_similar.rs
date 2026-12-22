@@ -37,8 +37,9 @@ const MAX_COUNT: usize = 50;
 const MAX_PARTS: usize = 512;
 /// The most parts grouped with their marks, before plain shapes are left out.
 const MAX_SCAN_PARTS: usize = 4096;
-/// The work spent finding contours that cross, for the whole selection: flattening, edge scans and
-/// edge comparisons. Measuring a letter has limits of its own.
+/// The budget one search has to find contours that cross: estimated flattening work, edge scans and edge comparisons.
+/// The work done for a skipped path stays counted. Measuring a letter has limits of its own
+/// ([`LetterShape::of_with_limit`]).
 const MAX_EDGE_COMPARISONS: usize = 4_000_000;
 /// A part at most this much of another one's height can be its dot or accent.
 const MARK_HEIGHT: f64 = 0.4;
@@ -139,9 +140,9 @@ fn edges_cross(a: Line, b: Line) -> bool {
     det != 0.0 && (0.0..=1.0).contains(&(offset.cross(s) / det)) && (0.0..=1.0).contains(&(offset.cross(r) / det))
 }
 
-/// Rejoin contours whose outlines cross and which overlap by at least half the narrower one's width.
-/// Letters of a joined script cross in a narrower strip and stay apart. If the edge budget stops the search, discard the compound
-/// path's groups and report the limit.
+/// Rejoin contours whose outlines cross and whose bounds overlap by at least half the narrower one's width. The letters
+/// of a joined script cross in a narrower strip where they connect, so they stay apart. If the edge
+/// budget stops the search, discard the compound path's groups and report the limit.
 fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) -> Result<(Vec<BezPath>, bool)> {
     groups.retain(BezPath::is_finite);
     let bounds: Vec<_> = groups.iter().map(|path| path.bounding_box()).collect();

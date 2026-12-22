@@ -301,7 +301,8 @@ fn clearing_the_list_keeps_a_download_that_was_asked_for() {
     let mut app = listed(&store, &[("Zz Static", "Bold")]);
     ask(&mut app, "Zz Static", "Bold").unwrap();
     assert!(installed(&store).is_empty(), "it starts in a later frame");
-    assert_eq!(app.run("retype.reset", json!({})).unwrap()["similar"]["downloading"], true);
+    let list = app.run("retype.reset", json!({})).unwrap()["similar"].clone();
+    assert_eq!((&list["downloading"], &list["downloadAccess"]), (&json!(true), &json!("")), "no search says that downloads are on");
     step(&mut app);
     assert_eq!(installed(&store), [("Zz Static".to_string(), Caller::Agent)]);
 }
@@ -407,5 +408,7 @@ fn a_search_whose_font_matches_every_shape_clears_the_list() {
     app.ui.retype.fonts = vec![Found { family: "Source Sans 3".into(), style: "Regular".into(), matched: 6 }];
     app.ui.retype.shapes = 6;
     look(&mut app);
-    assert!(families(&similar(&mut app)).is_empty(), "a font matches every shape now");
+    let list = similar(&mut app);
+    assert!(families(&list).is_empty(), "a font matches every shape now");
+    assert_eq!(list["downloadAccess"], "", "nothing is offered, though downloads are on");
 }
