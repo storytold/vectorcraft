@@ -2,6 +2,7 @@ use craft::color_ui::ui::{ScreenPickGesture, StillCapture};
 use vectorcraft_engine::Session;
 
 use super::*;
+use crate::panels::color::printable_display;
 
 fn app() -> (VectorcraftApp, egui::Context) {
     let ctx = crate::testing::ui_context();
@@ -2581,7 +2582,7 @@ fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
     use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 
     let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
-    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false)] {
+    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false), ("jpgOptions", false)] {
         let (app, _) = app();
         let mut panel = Panel::new(app, |app, ui| {
             if let Some(dialogs) = app.dialogs() {
@@ -2591,9 +2592,10 @@ fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
         });
         panel.room(egui::vec2(900.0, 700.0));
         let ctx = panel.ctx().clone();
-        let fields = DialogFields::from_pairs([("tint", FieldValue::Color(picked))]);
+        let fields = DialogFields::from_pairs([("tint", FieldValue::Color(picked)), ("colorModel", FieldValue::Text("rgb".into()))]);
         let dialog = HostedParamDialog::new(&ctx, key, fields, move |fields| {
-            ParamDialog::new(key, "Tint", vec![Param::new("tint", "Tint", ParamKind::color(None))]).values(Bind::bound(fields))
+            let rows = vec![Param::new("tint", "Tint", ParamKind::color(None)), Param::new("colorModel", "Output", ParamKind::text("rgb"))];
+            ParamDialog::new(key, "Tint", rows).values(Bind::bound(fields))
         });
         let dialogs = panel.app().dialogs().unwrap();
         dialogs.with(|h| h.open(dialog));
@@ -2608,6 +2610,18 @@ fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
             assert_shown_printable(&mut panel, VIVID, 1);
         } else {
             assert_eq!(previews_of(&mut panel, VIVID), 1, "a screen color draws as picked over a CMYK document");
+        }
+        if key == "jpgOptions" {
+            dialogs.with(|h| h.set_json_field(&ctx, dialog_id(key), "colorModel", json!("cmyk"))).unwrap();
+            panel.frame();
+            panel.frame();
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+            let ink = profiles.lab_to_cmyk(cms::lab::srgb_to_lab(picked), profiles.settings().intent);
+            let samples = ink.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [c, m, y, k] = samples.map(|sample| f32::from(sample) / 255.0);
+            let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+            let expected = Color::from_hex(&Srgba::rgb(r, g, b).to_hex()).unwrap();
+            assert_eq!(previews_of(&mut panel, expected), 1, "the row switches to the selected CMYK output profile");
         }
         let kept = dialogs.with(|h| h.get::<HostedParamDialog>().and_then(|d| d.fields().color("tint")));
         assert_eq!(kept, Some(picked), "the row keeps the picked value for {key}");

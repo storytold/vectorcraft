@@ -333,12 +333,25 @@ pub(crate) fn printed_rows(rows: ParamRows<'_>, cmyk: bool) -> ParamRows<'_> {
     if cmyk { rows.drawn_colors(&PRINTED_ROWS) } else { rows }
 }
 
-/// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
-fn map_to_gamut(c: Color) -> Color {
+/// The printable preview of a stored color in the supplied profiles.
+pub(crate) fn printable_native_display(profiles: &cms::Cms, color: &Color, shown: Srgba) -> Srgba {
     #[cfg(test)]
     GAMUT_MAPS.set(GAMUT_MAPS.get() + 1);
+    if !matches!(color, Color::Rgb { .. } | Color::Lab { .. }) || !profiles.out_of_gamut(color) {
+        return shown;
+    }
+    let ink = profiles.convert(color, cms::Model::Cmyk, profiles.settings().intent);
+    let [r, g, b] = profiles.display_rgb(&ink);
+    Srgba::new(r, g, b, shown.a)
+}
+
+/// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
+fn map_to_gamut(c: Color) -> Color {
     let display = srgba(&c);
-    let Some(mapped) = active_gamut().nearest(display) else { return c };
+    let mapped = printable_native_display(&cms::active(), &c, display);
+    if mapped == display {
+        return c;
+    }
     // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
     // profile narrower than sRGB would clamp it before it reaches the indicator.
     let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);

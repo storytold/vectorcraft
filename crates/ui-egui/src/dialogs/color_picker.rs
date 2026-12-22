@@ -25,7 +25,7 @@ use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
 use craft::theme::{ModelValues, Srgba};
-use craft::ui::dialog::{DialogId, DialogResult, DrawnColors};
+use craft::ui::dialog::{DialogId, DialogResult, DrawnColors, dialog_id};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
 use vectorcraft_color::cms;
@@ -39,7 +39,7 @@ use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
 use super::preview::LivePreview;
-use crate::panels::color::{DocumentRgb, PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color, printable_display};
+use crate::panels::color::{DocumentRgb, PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
 use crate::panels::{color_json, color_key, srgba, swatch_paint_params};
 use crate::{VectorcraftApp, screen_color};
@@ -273,6 +273,7 @@ struct DrawnRowsKey {
     owner: Option<u64>,
     owner_is_active: bool,
     cmyk: bool,
+    export_cmyk: Option<bool>,
     assigned_profiles: Option<ColorProfiles>,
     color_key: u64,
     working_color_key: u64,
@@ -380,7 +381,15 @@ fn swatch_view_of(app: &VectorcraftApp, background: Option<(&Document, &cms::Cms
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
 pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     let (swatches, listed) = swatch_view_of(app, None, false);
-    drawn_in_print(dialog, &swatches, &listed, cmyk, inks).swatch_view(swatches)
+    let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
+    drawn_in_print(dialog, &swatches, &listed, cmyk, inks.or(profiles.as_ref()), SwatchPreview::Picker).swatch_view(swatches)
+}
+
+#[derive(Clone, Copy)]
+enum SwatchPreview {
+    Picker,
+    Recolor,
+    Raster,
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
@@ -394,6 +403,7 @@ fn drawn_in_print(
     view: &ViewSwatches,
     cmyk: bool,
     inks: Option<&Arc<cms::Cms>>,
+    preview: SwatchPreview,
 ) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
@@ -409,22 +419,26 @@ fn drawn_in_print(
                 .iter()
                 .zip(swatches)
                 .map(|((_, shown), swatch)| {
-                    matches!(swatch.paint.color(), Some(Color::Rgb { .. } | Color::Lab { .. })).then(|| (*shown, OnceLock::<Srgba>::new()))
+                    let color = swatch.paint.color()?;
+                    (matches!(preview, SwatchPreview::Raster) || matches!(color, Color::Rgb { .. } | Color::Lab { .. }))
+                        .then(|| (color, *shown, recolor_keeps_swatch(swatch), OnceLock::<Srgba>::new()))
                 })
                 .collect()
         })
         .collect();
-    let gamut = inks.map(|inks| gamut_of(inks.clone()));
+    let profiles = inks.cloned().unwrap_or_else(cms::active);
+    let gamut = gamut_of(profiles.clone());
     dialog.swatches_drawn(move |at| {
-        let (shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
-        Some(match &gamut {
-            Some(gamut) => *mapped.get_or_init(|| {
+        let (color, shown, keeps_native, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
+        Some(*mapped.get_or_init(|| match preview {
+            SwatchPreview::Recolor if *keeps_native => crate::panels::color::printable_native_display(&profiles, color, *shown),
+            SwatchPreview::Raster => raster_background_preview(&profiles, *shown),
+            SwatchPreview::Picker | SwatchPreview::Recolor => {
                 #[cfg(test)]
                 crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
                 gamut.nearest(*shown).unwrap_or(*shown)
-            }),
-            None => printable_display(true, *shown),
-        })
+            }
+        }))
     })
 }
 
@@ -458,6 +472,10 @@ fn view_libraries(app: &VectorcraftApp, background: Option<&Document>, before_pr
     libraries
 }
 
+fn recolor_keeps_swatch(swatch: &vectorcraft_color::Swatch) -> bool {
+    (swatch.global || swatch.spot) && matches!(swatch.paint, Paint::Solid { swatch: None, .. })
+}
+
 /// The swatch a Color Picker over Recolor Artwork answered with: `Some((swatch, color))` for a
 /// global or spot swatch that is not a tint of another one (`{name, library}` and its colour, in its
 /// own model), `None` for another swatch; outer `None` when the view has no such swatch. `view` is
@@ -465,7 +483,7 @@ fn view_libraries(app: &VectorcraftApp, background: Option<&Document>, before_pr
 fn picked_row_swatch(app: &mut VectorcraftApp, view: &ViewSwatches, picked: PickedSwatch) -> Option<Option<(Value, Color)>> {
     let (key, swatches) = view.get(picked.library)?;
     let s = swatches.get(picked.index)?;
-    let keeps = (s.global || s.spot) && matches!(s.paint, Paint::Solid { swatch: None, .. });
+    let keeps = recolor_keeps_swatch(s);
     let color = s.paint.color()?;
     if keeps
         && swatches[..picked.index].iter().any(|w| {
@@ -765,16 +783,26 @@ pub(super) fn rows_changed() -> String {
     tl!("The Recolor Artwork rows changed while the Color Picker was open").to_string()
 }
 
-/// Whether the parent asks for a screen or web color.
-fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, key: &str) -> bool {
-    dialogs.with(|h| {
-        let open = h.open_dialogs();
-        let Some(dialog) = open.iter().find(|d| d.id == parent) else { return false };
-        match dialog_kind(h, dialog) {
-            Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
-            kind => screen_dialog(kind),
-        }
-    })
+/// Whether the parent previews swatches for CMYK artwork or CMYK export output.
+fn draws_printable_colors(h: &craft::ui::dialog::DialogHost, dialog: &craft::ui::dialog::OpenDialog, cmyk_document: bool) -> bool {
+    export_cmyk(h, dialog.id).unwrap_or_else(|| cmyk_document && !screen_dialog(dialog_kind(h, dialog)))
+}
+
+fn export_cmyk(h: &craft::ui::dialog::DialogHost, id: DialogId) -> Option<bool> {
+    let dialog = h.get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(id)?;
+    ["jpgOptions", "tiffOptions", "psdOptions", "bmpOptions", "tgaOptions"]
+        .into_iter()
+        .any(|kind| id == dialog_id(kind))
+        .then(|| dialog.fields().text("colorModel").is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+}
+
+fn raster_background_preview(profiles: &cms::Cms, shown: Srgba) -> Srgba {
+    let as_sample = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    let srgb = [shown.r, shown.g, shown.b].map(as_sample);
+    let lab = cms::lab::srgb_to_lab(srgb);
+    let [c, m, y, k] = profiles.lab_to_cmyk(lab, profiles.settings().intent).map(as_sample);
+    let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+    Srgba::new(r, g, b, shown.a)
 }
 
 /// The kind `dialog` is known by: its key, or the kind of a shared dialog that uses a framework key of its own or has
@@ -795,6 +823,10 @@ fn screen_dialog(kind: Option<&str>) -> bool {
         kind,
         Some(
             super::save_for_web::KIND
+                | "pngOptions"
+                | "gifOptions"
+                | "png8Options"
+                | "webpOptions"
                 | super::slices::OPTIONS
                 | super::navigator_panel_options::KEY
                 | super::layer_options::KEY
@@ -821,6 +853,7 @@ fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs
     ]
     .into_iter()
     .flatten()
+    .chain(app.export_dialogs.raster_owners())
     .collect()
 }
 
@@ -851,7 +884,8 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
                 };
                 let cmyk = deciding.is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
                 let assigned_profiles = deciding.map(|st| st.doc.color_profiles.clone());
-                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, assigned_profiles, color_key, working_color_key }
+                let export_cmyk = export_cmyk(h, opening.id);
+                DrawnRowsKey { serial: opening.serial, owner, owner_is_active, cmyk, export_cmyk, assigned_profiles, color_key, working_color_key }
             })
             .collect();
         if app.color_dialogs.drawn_rows == keys {
@@ -863,8 +897,14 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             {
                 effect.cx.refresh_profiles(&state.doc);
             }
-            let drawn = if !key.cmyk || screen_dialog(dialog_kind(h, &dialog)) {
+            let printed = key.export_cmyk.unwrap_or_else(|| key.cmyk && !screen_dialog(dialog_kind(h, &dialog)));
+            let drawn = if !printed {
                 None
+            } else if key.export_cmyk == Some(true) {
+                key.owner.and_then(find_owner).or(active).map(|st| -> DrawnColors {
+                    let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc);
+                    Arc::new(move |shown| raster_background_preview(&profiles, shown))
+                })
             } else if let Some(uid) = key.owner.filter(|_| !key.owner_is_active) {
                 find_owner(uid).map(|st| -> DrawnColors {
                     let gamut = gamut_of(super::color_context::ColorContext::new(&st.doc).profiles);
@@ -912,7 +952,14 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .zip(inks.as_deref())
             .map(|(st, profiles)| (st.doc.as_ref(), profiles));
         let (swatches, listed) = swatch_view_of(app, background, over_recolor);
-        let printed = cmyk && !is_screen_color(&dialogs, parent, &key);
+        let (printed, export) = dialogs.with(|h| {
+            let open = h.open_dialogs();
+            let printed = open.iter().find(|dialog| dialog.id == parent).map_or(cmyk, |dialog| {
+                draws_printable_colors(h, dialog, cmyk)
+                    && (dialog_kind(h, dialog) != Some(super::artboard_options::KIND) || key != super::artboard_options::GUIDE_LABEL)
+            });
+            (printed, export_cmyk(h, parent).is_some())
+        });
         let picker_inks = inks.as_ref().filter(|_| background.is_some());
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
@@ -922,7 +969,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if let Some(profiles) = picker_inks {
             child = child.working_rgb(DocumentRgb(profiles.clone()));
         }
-        child = drawn_in_print(child, &swatches, &listed, printed, inks.as_ref()).swatch_view(swatches);
+        let profiles = owner.or(active).map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
+        let preview = match (over_recolor, export) {
+            (true, _) => SwatchPreview::Recolor,
+            (_, true) => SwatchPreview::Raster,
+            _ => SwatchPreview::Picker,
+        };
+        child = drawn_in_print(child, &swatches, &listed, printed, profiles.as_ref(), preview).swatch_view(swatches);
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
