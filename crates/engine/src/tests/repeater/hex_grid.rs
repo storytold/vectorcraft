@@ -205,6 +205,41 @@ fn pasted_hex_geometry_fits_the_shapes_it_lands_on() {
     assert_numbers(&i, &[("extentW", 20.0), ("extentH", 10.0), ("spaceY", 2.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
 }
 
+/// A symbol whose art was edited no longer has the size its instances were placed at. A hex grid fits its cell to the
+/// art and draws the copies at the cell's size, while a grid without one keeps fitting the size of the instance.
+#[test]
+fn a_hex_grid_fits_the_art_of_symbol_instances() {
+    let mut s = session();
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 20.0);
+    let source = id_of(&s.execute("symbol.new", &json!({"name": "Edited", "ids": [art.0]})).unwrap());
+    // The art becomes half as wide and one and a half times as tall: 5 by 30 where it is placed.
+    s.edit("Edit the symbol", |doc, _| {
+        let symbol = doc.symbols.iter_mut().find(|symbol| symbol.name == "Edited").unwrap();
+        std::sync::Arc::make_mut(&mut symbol.art).transform(craft_geom::Affine::scale_non_uniform(0.5, 1.5), false);
+        Ok(())
+    })
+    .unwrap();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    select(&mut s, &[boundary, source]);
+    let id = id_of(&s.execute("object.repeater.make", &json!({"clipped": false, "extentW": 10, "extentH": 10})).unwrap());
+    // How much a copy is scaled.
+    let scale = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(doc))[0].as_coeffs()[0]
+    };
+    assert!((scale(&s) - 0.5).abs() < 1e-9, "10 by 20 fits a 10 point cell at half its size: {}", scale(&s));
+
+    // Turned on, the hex grid keeps the size of the copies.
+    s.execute("object.repeater.options", &json!({"hexGrid": "auto"})).unwrap();
+    assert_numbers(&info(&mut s), &[("extentW", 2.5), ("extentH", 15.0), ("shiftX", 50.0), ("shiftY", 0.0)]);
+    assert!((scale(&s) - 0.5).abs() < 1e-9, "{}", scale(&s));
+    // Turned a quarter, the frame measures the art on its side.
+    s.execute("object.repeater.options", &json!({"extentW": 5, "angle": 90})).unwrap();
+    assert_numbers(&info(&mut s), &[("extentW", 5.0), ("extentH", 5.0 / 6.0), ("shiftX", 0.0), ("shiftY", 50.0)]);
+    assert!((scale(&s) - 1.0 / 6.0).abs() < 1e-9, "{}", scale(&s));
+}
+
 #[test]
 fn replacing_a_hex_grid_source_refits_the_cell_and_spacing() {
     let mut s = session();

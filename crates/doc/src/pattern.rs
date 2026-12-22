@@ -1635,7 +1635,14 @@ fn measured_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, blank_typ
     }
 }
 
-/// The bounds of named Template source art in a Repeater's source frame. Plain art is measured
+/// The bounds of source art in `m`: with `symbol_art`, symbol instances are measured by the art of
+/// their symbols, otherwise by the square that stands for a symbol.
+fn source_node_bounds(n: &Arc<Node>, m: Affine, symbol_art: bool, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
+    if symbol_art { template_node_bounds(n, m, count, interrupted) } else { measured_node_bounds(n, m, count, None, interrupted) }
+}
+
+/// The bounds of source art that a Repeater fits by its symbols' art, in the Repeater's source
+/// frame: named Template sources, and the shapes of a hex grid. Plain art is measured
 /// with the symbol art the walk carries; Repeats and other live art use [`measured_node_bounds`].
 fn template_node_bounds(n: &Arc<Node>, m: Affine, count: &NestedCount, interrupted: &Cell<bool>) -> Option<Rect> {
     match &n.kind {
@@ -1816,16 +1823,21 @@ impl RepeatSpec {
         self.source_in_frame(grid, bounds, &NestedCount::new(None)).ok().flatten()
     }
     /// The bounds of a Repeater's shapes measured in the source frame of `grid`
-    /// ([`RepeaterGrid::source_frame`]), as the Grid layout measures them. None when the shapes have
-    /// no geometry, or when nested layouts take more work to measure than the layout limits allow.
+    /// ([`RepeaterGrid::source_frame`]), as the Grid layout measures them: with a hex grid on, by the
+    /// art of the symbols that instances show. None when the shapes have no geometry, or when nested
+    /// layouts take more work to measure than the layout limits allow.
     pub fn repeater_source_bounds(&self, grid: &RepeaterGrid, doc: &Document) -> Option<Rect> {
         let symbols = doc.symbol_boxes();
         let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
-        let (bounds, interrupted) = self.budget_source_bounds(&count);
-        if interrupted {
-            return None;
-        }
-        self.source_in_frame(grid, bounds, &count).ok().flatten()
+        let interrupted = Cell::new(false);
+        let measure = |n| source_node_bounds(n, grid.source_frame(), grid.hex.is_some(), &count, &interrupted);
+        let bounds = self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)));
+        bounds.filter(|_| !interrupted.get())
+    }
+    /// Whether the layout measures symbol instances in the source by their symbols' art. A hex grid
+    /// spaces the drawn shapes evenly; the other layouts keep the square that stands for a symbol.
+    fn fits_symbol_art(&self) -> bool {
+        matches!(&self.kind, RepeatKind::Repeater(grid) if grid.hex.is_some() && grid.geometry == RepeaterGeometry::Grid)
     }
     /// An interrupted walk returns an error even if some source art contributed bounds.
     fn source_in_frame(&self, grid: &RepeaterGrid, bounds: Option<Rect>, count: &NestedCount) -> Result<Option<Rect>, ()> {
@@ -1835,7 +1847,7 @@ impl RepeatSpec {
         }
         let interrupted = Cell::new(false);
         self.repeated().iter().try_fold(None, |acc, n| {
-            let bounds = measured_node_bounds(n, m, count, None, &interrupted);
+            let bounds = source_node_bounds(n, m, self.fits_symbol_art(), count, &interrupted);
             if interrupted.get() { Err(()) } else { Ok(craft_geom::union_opt(acc, bounds)) }
         })
     }
@@ -1843,10 +1855,8 @@ impl RepeatSpec {
     /// Carry any interruption alongside the bounds, even when other source art contributes a box.
     fn budget_source_bounds(&self, count: &NestedCount) -> (Option<Rect>, bool) {
         let interrupted = Cell::new(false);
-        let bounds = self
-            .repeated()
-            .iter()
-            .fold(None, |acc, n| craft_geom::union_opt(acc, measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)));
+        let measure = |n| source_node_bounds(n, Affine::IDENTITY, self.fits_symbol_art(), count, &interrupted);
+        let bounds = self.repeated().iter().fold(None, |acc, n| craft_geom::union_opt(acc, measure(n)));
         (bounds, interrupted.get())
     }
     pub(crate) fn template_layout(&self) -> bool {
@@ -2069,7 +2079,7 @@ impl RepeatSpec {
         let frame = grid.source_frame();
         let measure = |node: &Arc<Node>, to: Affine| match symbols {
             Some(symbols) => node.bounds_in_frame(symbols, to, false),
-            None => measured_node_bounds(node, to, count, None, &Cell::new(false)),
+            None => source_node_bounds(node, to, self.fits_symbol_art(), count, &Cell::new(false)),
         };
         self.repeated()
             .iter()
@@ -2660,9 +2670,7 @@ impl RepeatSpec {
             _ => (None, grid.path_options.scaling),
         };
         let backdrop = &grid.backdrop;
-        let interrupted = Cell::new(false);
-        let source =
-            self.repeated().iter().filter_map(|n| measured_node_bounds(n, Affine::IDENTITY, count, None, &interrupted)).reduce(|a, b| a.union(b));
+        let (source, _) = self.budget_source_bounds(count);
         let diagonal = source.map(|b| b.width().hypot(b.height())).filter(|d| *d > 0.0)?;
         let tone_scale = if backdrop.scaling == BackdropMode::BackdropContent { backdrop.scale_min.max(backdrop.scale_max) / 100.0 } else { 1.0 };
         let tone_stretch = if tone_turns(grid) { backdrop.tone_aspect.max(backdrop.tone_aspect.recip()) } else { 1.0 };

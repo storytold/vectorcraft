@@ -10988,7 +10988,8 @@ default 0).
 with a corner at the top, `hexByColumn` staggers every other column, for hexagons with an edge at the top, and `auto`
 picks by row for a cell at least as tall as it is wide, otherwise by column. `none` is the default. `hexGap` (points,
 default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
-cell takes the size of a copy at 100 percent `content`, measured without strokes. With one of `extentW` and `extentH`
+cell takes the size of a copy at 100 percent `content`, measured without strokes and with symbol instances measured by
+their artwork. With one of `extentW` and `extentH`
 given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
 and circles pack at their diameter plus the gap. A shape longer than a regular hexagon along its corners keeps a step of
 three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by
@@ -11168,7 +11169,8 @@ Pass the Repeater's `id` to target it explicitly. Each edit that changes the lis
 a source with the symbol it already shows, or moving it to the position it already has, records none.
 With a hex grid on, a source list change fits the new artwork inside the current cell and updates the spaces and shifts,
 while editing artwork inside the Repeater leaves the cell as it is until the hex grid, gap, an extent, angle or geometry
-is set again.
+is set again, or a path or radial option turns the frame the shapes are measured in (such as `pathOptions.rotateByPath`
+with an angle other than 0).
 
 `sourceSelection` accepts `together`, `cycle`, `random`, or `backdrop`. The default places all sources at each
 position. Random uses `sourceSeed`. Backdrop maps dark samples to the first source and light samples to the last.

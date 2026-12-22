@@ -51,7 +51,7 @@ pub(super) fn open(app: &mut VectorcraftApp, drawing: (u64, u64), node: NodeId, 
         if !app.session.active().is_some_and(|doc| (doc.uid, doc.reverts) == drawing) {
             return Err(tl!("Return to the original drawing to apply the adjustment.").to_owned());
         }
-        let params = apply.params(node, &result.fields);
+        let params = apply.params(node, &result.fields, has_hex(app, node));
         let live = std::mem::take(&mut *apply.live.lock().unwrap_or_else(PoisonError::into_inner));
         live.commit(app, COMMAND, params).map(|_| ())
     };
@@ -135,6 +135,9 @@ fn opening(fields: &[Param], values: &Map<String, Value>) -> DialogFields {
 /// The options of the Extent rows.
 const EXTENTS: [&str; 2] = ["extentW", "extentH"];
 
+/// The options of the Hex Grid and Gap rows.
+const HEX: [&str; 2] = ["hexGrid", "hexGap"];
+
 /// The values the Extent rows showed at the last pass, and the ones that were typed into them. The rows show the
 /// previewed cell, which a hex grid fits inside the typed values, and the typed values with Preview off. An edit made with a hex grid on sets the cell's size
 /// alone, so it drops a typed value of the other row that did not change in the same pass.
@@ -155,12 +158,20 @@ fn hex_on(values: &Map<String, Value>) -> bool {
     values.get("hexGrid").is_some_and(|hex| hex != "none")
 }
 
+/// Whether the Repeater `node` has a hex grid in the document the preview starts from.
+fn has_hex(app: &VectorcraftApp, node: NodeId) -> bool {
+    let doc = app.session.active().map(|state| state.interaction.as_ref().map_or(&state.doc, |interaction| &interaction.doc));
+    let Some(NodeKind::Repeat(spec)) = doc.and_then(|doc| doc.node(node)).map(|node| &node.kind) else { return false };
+    matches!(&spec.kind, RepeatKind::Repeater(grid) if grid.hex.is_some())
+}
+
 impl Preview {
     /// The params that give the Repeater `node` the dialog's values that differ from the opening ones. An option at its
     /// opening value stays out, so an edit a command makes to it while the dialog is open is kept. The values of the
     /// rows that the Hex Grid choice hides stay out too. An extent goes in as it was typed, and with a hex grid on also
-    /// at its opening value, since the preview can change the cell's size.
-    fn params(&self, node: NodeId, fields: &DialogFields) -> Value {
+    /// at its opening value, since the preview can change the cell's size. An edit to the Hex Grid choice or the Gap
+    /// sends both when the Repeater has no hex grid without the preview (`hex_kept` is false).
+    fn params(&self, node: NodeId, fields: &DialogFields, hex_kept: bool) -> Value {
         let mut params = json_of(&[], fields);
         let hex = hex_on(&params);
         let hidden: &[&str] = if hex { &["spaceX", "spaceY", "shiftX", "shiftY", "fixedTileCount"] } else { &["hexGap"] };
@@ -179,8 +190,11 @@ impl Preview {
             params.remove(*key);
             params.extend(typed.clone().map(|typed| ((*key).to_owned(), typed)));
         }
+        let starts_hex = hex && !hex_kept && HEX.into_iter().any(|key| params.get(key) != self.opened.get(key));
         params.retain(|key, value| {
-            !hidden.contains(&key.as_str()) && (self.opened.get(key) != Some(value) || (hex && EXTENTS.contains(&key.as_str())))
+            let key = key.as_str();
+            let sent = self.opened.get(key) != Some(value) || (hex && EXTENTS.contains(&key)) || (starts_hex && HEX.contains(&key));
+            sent && !hidden.contains(&key)
         });
         params.insert("ids".to_owned(), json!([node.0]));
         Value::Object(params)
@@ -224,9 +238,11 @@ impl Preview {
 }
 
 pub(super) fn pump(app: &mut VectorcraftApp, node: NodeId, preview: Preview) {
+    let hex_kept = has_hex(app, node);
     let settings = app.dialogs().and_then(|host| {
         host.with(|host| {
-            host.get_by_id::<HostedParamDialog>(dialog_id(KEY)).map(|dialog| (dialog.is_previewing(), preview.params(node, dialog.fields())))
+            host.get_by_id::<HostedParamDialog>(dialog_id(KEY))
+                .map(|dialog| (dialog.is_previewing(), preview.params(node, dialog.fields(), hex_kept)))
         })
     });
     if let Some((on, params)) = settings {
@@ -394,6 +410,47 @@ mod tests {
         ok(&mut panel);
         assert_eq!((option(&panel, "hexGrid"), option(&panel, "spaceX")), (json!("none"), json!(3.0)));
         assert_eq!(option(&panel, "hexGap"), Value::Null);
+    }
+
+    /// A command that sets a space turns the hex grid off while the dialog still shows it. An edit to the Gap or to the
+    /// Hex Grid choice then turns it on again with the values shown.
+    #[test]
+    fn a_hex_edit_after_a_command_turned_the_hex_grid_off_sends_the_choice_and_the_gap() {
+        for preview in [false, true] {
+            for (key, value, shown) in
+                [("hexGap", json!(3.0), (json!("auto"), json!(3.0))), ("hexGrid", json!("hexByRow"), (json!("hexByRow"), json!(2.0)))]
+            {
+                let mut panel = adjusting(json!({ "hexGrid": "auto", "hexGap": 2.0 }));
+                if !preview {
+                    panel.click("Preview");
+                    panel.frame();
+                }
+                panel.app().run("object.repeater.options", json!({ "spaceX": 12.0 })).unwrap();
+                panel.frame();
+                assert_eq!(option(&panel, "hexGrid"), json!("none"), "{key}, preview {preview}");
+                set(&mut panel, key, value);
+                ok(&mut panel);
+                assert!(!is_open(&panel), "{key}, preview {preview}: OK is not refused");
+                assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), shown, "{key}, preview {preview}");
+            }
+        }
+    }
+
+    /// With the hex grid still on, a gap that a command set while the dialog was open stays when only the choice is edited.
+    #[test]
+    fn a_hex_choice_keeps_the_gap_a_command_set() {
+        for preview in [false, true] {
+            let mut panel = adjusting(json!({ "hexGrid": "auto", "hexGap": 2.0 }));
+            if !preview {
+                panel.click("Preview");
+                panel.frame();
+            }
+            panel.app().run("object.repeater.options", json!({ "hexGap": 4.0 })).unwrap();
+            panel.frame();
+            set(&mut panel, "hexGrid", json!("hexByRow"));
+            ok(&mut panel);
+            assert_eq!((option(&panel, "hexGrid"), option(&panel, "hexGap")), (json!("hexByRow"), json!(4.0)), "preview {preview}");
+        }
     }
 
     /// Two extents edited before the hex grid was chosen hold the cell inside them, and the rows show the cell.
