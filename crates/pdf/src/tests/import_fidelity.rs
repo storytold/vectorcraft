@@ -678,7 +678,7 @@ fn hyphenated_font_names_resolve_to_the_longest_available_family() {
 fn repeated_pdf_style_keeps_the_same_family_and_face() {
     let missing = crate::import_text::Families::of(&[]);
     let available = crate::import_text::Families::of(&["Vctest Sans"]);
-    for name in ["HPDFAB+VctestSans-Bold,Bold", "VctestSans-Bold"] {
+    for name in ["HPDFAB+VctestSans-Bold,Bold", "VctestSans-Bold,bold", "VctestSans-Bold"] {
         assert_eq!(missing.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), false), "{name}");
         assert_eq!(available.resolve(name, None, false), ("Vctest Sans".to_string(), "Bold".to_string(), true), "{name}");
     }

@@ -1574,7 +1574,9 @@ impl Families {
         // LibHaru can repeat the style (DejaVuSans-Bold,Bold). Look up the face without
         // the repetition, but keep the comma style if the face itself names a family.
         let (name, family_style) = match name.rsplit_once(',') {
-            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix == style) && is_style(style) => (face, style),
+            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(style)) && is_style(style) => {
+                (face, style)
+            }
             _ => (name, ""),
         };
         // An installed face of that exact PostScript name: its own family and style.
