@@ -1451,6 +1451,15 @@ fn reserve_competing_words<'a>(
             let several_demands = demands.split_off(demands.len() - owners.len());
             let (mut assigned, joined) = assign_with_join_needs(&mut demands, direct_count, &capacities, budget)?;
             settle_single_words(&demands[..direct_count], &assigned, ambiguous_words.contains(word), &mut result);
+            // Joined words whose demands couldn't all be assigned hold no occurrences here: the
+            // multiword objects that need this word could take one a joined word needs, so they
+            // take none and stay unchecked.
+            let several_demands = if joined || join_needs.get(word).is_none_or(Vec::is_empty) {
+                several_demands
+            } else {
+                short.extend(owners.drain(..));
+                vec![]
+            };
             let first = assign_several(&mut demands, several_demands, &mut assigned, joined.then_some(direct_count), &capacities, budget)?;
             short.extend(assigned[first..].iter().zip(&owners).filter(|(slot, _)| slot.is_none()).map(|(_, object)| *object));
             let owners: Vec<_> = std::iter::repeat_n(None, first).chain(owners.into_iter().map(Some)).collect();
@@ -4282,6 +4291,24 @@ mod tests {
         assert!(matches!(result.as_slice(), [ThreadReservation::Matched]));
         assert!(usage.iter().any(|u| u.word == "w" && u.slot == 1), "the piece took its word from the other holder");
         assert!(!usage.iter().any(|u| u.word == "w" && u.slot == 0), "the joined word's occurrence was spent");
+    }
+
+    /// Joined words that need more occurrences of a word than its holders have hold none of them:
+    /// a piece of several words then takes no occurrence a joined word might need, and stays
+    /// unchecked.
+    #[test]
+    fn a_piece_of_several_words_takes_nothing_joined_words_compete_for() {
+        let at = At { piece: 0, byte: 0, len: 1, start: None, look: None, glyph_positions: vec![] };
+        let placed = [("w".to_owned(), at.clone()), ("x".to_owned(), at)];
+        let words = [placed.iter().collect::<Vec<_>>()];
+        let spelled = ["w".to_owned(), "wx".to_owned()];
+        let join_needs: JoinNeeds = [("w", vec![vec![0], vec![0]])].into_iter().collect();
+        let initial = std::collections::HashMap::new();
+        let mut budget = 1000;
+        let (result, usage) = reserve_competing_words(&words, &[vec![0, 1]], &spelled, &mut budget, Some(&initial), None, &join_needs);
+        assert!(matches!(result.as_slice(), [ThreadReservation::Unchecked]));
+        assert!(!usage.iter().any(|u| u.word == "w" && u.slot == 0), "the joined words' occurrence was spent");
+        assert!(usage.is_empty(), "an unchecked piece spent an occurrence");
     }
 
     #[test]
