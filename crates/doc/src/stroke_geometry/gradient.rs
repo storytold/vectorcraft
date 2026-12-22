@@ -17,11 +17,11 @@
 
 use std::collections::VecDeque;
 
+use crate::color::{Gradient, GradientGeom, GradientPaint, Paint};
+use crate::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
+use crate::{GradientMesh, LineCap, LineJoin, MeshPoint, StepClusters, StrokeAlign, StrokeGradientMode, StrokeLayer};
 use craft_geom::FillRule;
 use kurbo::{BezPath, Point, Shape, Vec2};
-use vectorcraft_doc::color::{Gradient, GradientGeom, GradientPaint, Paint};
-use vectorcraft_doc::live::{H_DOWN, H_LEFT, H_RIGHT, H_UP};
-use vectorcraft_doc::{GradientMesh, LineCap, LineJoin, MeshPoint, StepClusters, StrokeAlign, StrokeGradientMode, StrokeLayer};
 
 use super::width::{VertexMark, flatten, left, length, split_at_marked};
 use super::{aligned_width, arrow, cap_extent, is_closed, segments, subpaths, unit};
@@ -753,7 +753,7 @@ pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradi
     gradient_meshes_reserving(bp, rule, st, g, || true)
 }
 
-pub(crate) fn gradient_meshes_reserving(
+pub fn gradient_meshes_reserving(
     bp: &BezPath,
     rule: FillRule,
     st: &StrokeLayer,
