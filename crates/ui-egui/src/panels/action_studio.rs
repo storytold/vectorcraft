@@ -914,8 +914,7 @@ mod tests {
 
     #[test]
     fn dropping_into_a_collapsed_group_appends_to_its_children() {
-        let mut live = ActionStudio::default();
-        live.recording_paused = false;
+        let mut live = ActionStudio { recording_paused: false, ..ActionStudio::default() };
         let a = live.record("a".into(), "a".into(), json!({})).unwrap();
         let b = live.record("b".into(), "b".into(), json!({})).unwrap();
         let c = live.record("c".into(), "c".into(), json!({})).unwrap();
