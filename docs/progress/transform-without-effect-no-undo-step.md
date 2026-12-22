@@ -1,0 +1,1 @@
+With Transform Objects off and no copy, the transform commands (`object.move`, `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`, `object.setBounds` and `object.transformEach`) record no undo step when there are no pattern tiles to move. `object.nudge` now also moves the tiles that generated art keeps for the art it draws next.

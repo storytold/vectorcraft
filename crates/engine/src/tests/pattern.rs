@@ -1268,6 +1268,90 @@ fn transforms_without_transform_objects_move_only_the_pattern() {
     }
 }
 
+/// With Transform Objects off, a transform that has no pattern tiles to move leaves the document,
+/// its undo and redo steps, its saved state and what Transform Again repeats as they are, also as a
+/// preview. A copy, and tiles in one of the objects, still record one step.
+#[test]
+fn transforms_without_transform_objects_record_no_step_when_no_tiles_move() {
+    let commands = [
+        ("object.move", json!({"dx": 5, "dy": 0})),
+        ("object.nudge", json!({"dx": 1, "dy": 0})),
+        ("object.rotate", json!({"angle": 30})),
+        ("object.scale", json!({"sx": 200})),
+        ("object.reflect", json!({"axis": "vertical"})),
+        ("object.shear", json!({"angle": 20})),
+        ("object.transform", json!({"matrix": [2, 0, 0, 2, 5, 7]})),
+        ("object.setBounds", json!({"width": 90})),
+        ("object.transformEach", json!({"moveH": 10, "rotate": 30})),
+    ];
+    let with = |p: &Value, patterns: bool, copy: bool| {
+        let mut p = p.clone();
+        (p["objects"], p["patterns"]) = (json!(false), json!(patterns));
+        if copy {
+            p["copy"] = json!(true);
+        }
+        p
+    };
+    let mut s = session();
+    make_dots(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    // A step to redo, and a document that counts as saved.
+    rect(&mut s, 300.0, 300.0, 10.0, 10.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.doc_mut().unwrap().mark_saved();
+    let start = crate::tests::history(&s);
+    assert_eq!((start.1, start.2), (1, false));
+    let before = s.doc().unwrap().doc.clone();
+    for (ids, patterns) in [(vec![plain], true), (vec![plain], false), (vec![tiled, plain], false)] {
+        sel(&mut s, &ids);
+        for (cmd, p) in &commands {
+            let p = with(p, patterns, false);
+            s.execute(cmd, &p).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before), "{cmd} {p}: the document");
+            assert_eq!(crate::tests::history(&s), start, "{cmd} {p}");
+        }
+        for cmd in ["object.transform", "object.transformEach"] {
+            let (_, p) = commands.iter().find(|(c, _)| *c == cmd).unwrap();
+            s.begin_interaction("Preview").unwrap();
+            s.preview(cmd, &with(p, patterns, false)).unwrap();
+            s.commit_interaction().unwrap();
+            assert_eq!(crate::tests::history(&s), start, "a preview of {cmd}");
+        }
+    }
+
+    // Transform Again has nothing to repeat, and then keeps the transform before one that changed
+    // nothing.
+    let e = s.execute("object.transformAgain", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no previous transform"), "{e}");
+    sel(&mut s, &[tiled]);
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let left = |s: &Session| node(s, tiled).geometric_bounds().unwrap().x0;
+    for (cmd, p) in &commands {
+        sel(&mut s, &[plain]);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        sel(&mut s, &[tiled]);
+        let x = left(&s);
+        s.execute("object.transformAgain", &json!({})).unwrap();
+        assert!((left(&s) - x - 3.0).abs() < 1e-9, "{cmd}: the move of the art repeats");
+    }
+
+    for (cmd, p) in &commands {
+        sel(&mut s, &[tiled, plain]);
+        let (was, steps) = (node(&s, tiled), crate::tests::history(&s).0);
+        s.execute(cmd, &with(p, true, false)).unwrap();
+        assert_ne!(node(&s, tiled).appearance.fill_paint(), was.appearance.fill_paint(), "{cmd}: the tiles");
+        assert_eq!(crate::tests::history(&s).0, steps + 1, "{cmd}: tiles in one object");
+        if *cmd != "object.setBounds" {
+            sel(&mut s, &[plain]);
+            s.execute(cmd, &with(p, false, true)).unwrap();
+            assert_eq!(crate::tests::history(&s).0, steps + 2, "{cmd}: a copy");
+        }
+    }
+}
+
 #[test]
 fn selection_backquote_drag_changes_pattern_fill_and_stroke_without_moving_mixed_art() {
     let mut s = session();

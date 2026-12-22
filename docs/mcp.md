@@ -14775,7 +14775,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
   past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
-  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Without `copy`, a
+  transform with `objects: false` that moves no pattern tiles (`patterns` is off, or the art has no pattern) records
+  none either, and Transform Again keeps the one before it; generated art keeps such a transform with `patterns` on for
+  the art it draws next, which is an undo step. Run Script's step
   keeps the one before the run. On or off, `edit.undoGroup.end {cancel: true}`, when the journal drops the group's
   entries, puts back what Transform Again repeated before the group, as a played-back journal has it; a canceled drag
   of a panel field does the same. An Undo or Redo in the group

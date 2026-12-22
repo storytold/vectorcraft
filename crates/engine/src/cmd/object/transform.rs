@@ -146,22 +146,32 @@ pub(super) fn scaling_options(s: &Session, p: &Value) -> Scaling {
 }
 
 /// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
-/// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of
-/// their linked opacity masks use a pattern, so a replay moves their tiles alike whatever the preference is then.
+/// param, else General › Transform Pattern Tiles)? Noted in the journal when they have tiles to move
+/// ([`has_pattern_tiles`]), so a replay moves their tiles alike whatever the preference is then.
 pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
-    transform_patterns_at(s, p, ids, &paths)
+    transform_patterns_at(s, p, &paths)
 }
 
-/// [`transform_patterns`] with `paths`, the places of `ids` in the document's tree, found already.
-fn transform_patterns_at(s: &mut Session, p: &Value, ids: &[NodeId], paths: &std::collections::HashMap<NodeId, Vec<usize>>) -> Result<bool> {
+/// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
+fn transform_patterns_at(s: &mut Session, p: &Value, paths: &HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
-    let d = &s.doc()?.doc;
-    let uses = ids.iter().filter_map(|id| paths.get(id)).filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-    if uses {
+    if has_pattern_tiles_at(&s.doc()?.doc, paths) {
         s.note_journal("patterns", json!(on));
     }
     Ok(on)
+}
+
+/// Whether Transform Patterns has something to move in the objects `ids`: the tiles of a pattern,
+/// those in the art of their linked opacity masks included, or generated art, which keeps the
+/// transform for the tiles of the art it draws next.
+pub(crate) fn has_pattern_tiles(d: &Document, ids: &[NodeId]) -> bool {
+    has_pattern_tiles_at(d, &d.index_paths(ids.iter().copied()))
+}
+
+/// [`has_pattern_tiles`] of the objects at `paths`.
+fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
+    paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::keeps_pattern_transform)
 }
 
 /// Transform Objects (`objects` param, on unless it is false): off, a transform leaves the art
@@ -324,7 +334,7 @@ fn apply_transform_moving_guides(
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
-    sc.patterns = transform_patterns_at(s, p, &ids, &paths)?;
+    sc.patterns = transform_patterns_at(s, p, &paths)?;
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     let delta = guides.unwrap_or(Vec2::new(c[4], c[5]));
@@ -343,6 +353,10 @@ fn apply_transform_moving_guides(
     // A transform of ids that name no object, or an identity transform without a copy, moves
     // nothing: the document and its undo history stay as they are, and Transform Again repeats it.
     // With a copy, the reply lists the copies, and there are none.
+    // With Transform Objects off and no copy, one that has no pattern tiles to move changes nothing
+    // either, and Transform Again keeps the transform before it, as after a preview that changed
+    // nothing.
+    let no_tiles = !objects && !copy && !(sc.patterns && has_pattern_tiles_at(&s.doc()?.doc, &paths));
     // An edit normally preserves the tree positions already found here. Settling an active
     // typing session can change the document before the edit closure runs, so look up again then.
     let reindex = copy || (!s.previewing && crate::cmd::typing_in_progress(s));
@@ -363,7 +377,7 @@ fn apply_transform_moving_guides(
             snapped = aligned;
         }
         ids
-    } else if none || (!copy && xf == Affine::IDENTITY) {
+    } else if none || no_tiles || (!copy && xf == Affine::IDENTITY) {
         edited = false;
         let targets = if copy { vec![] } else { ids };
         if let Some(check) = check {
@@ -486,7 +500,7 @@ fn apply_transform_moving_guides(
         s.note_journal("guideLines", json!(guide_lines));
     }
     let st = s.doc_mut()?;
-    if st.interaction.is_none() {
+    if st.interaction.is_none() && !no_tiles {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
@@ -732,23 +746,6 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::cmd::docmenu::guide_move(s, &json!({ "dx": gx, "dy": gy, "copy": copy }));
     }
     let ids = selected_roots_to_transform(s)?;
-    if !objects && !bool_or(p, "copy", false) {
-        // Pattern-only nudges of art without a pattern change nothing, including undo history.
-        if !bool_or(p, "patterns", s.prefs.transform_pattern_tiles) {
-            return ok();
-        }
-        let st = s.doc()?;
-        let paths = st.doc.index_paths(ids.iter().copied());
-        // The tiles of a linked opacity mask's art move with the art it masks.
-        let uses_patterns = ids
-            .iter()
-            .filter_map(|id| paths.get(id))
-            .filter_map(|path| st.doc.node_at(path))
-            .any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
-        if !uses_patterns {
-            return ok();
-        }
-    }
     apply_transform_moving_guides(
         s,
         "Move",

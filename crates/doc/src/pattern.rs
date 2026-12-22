@@ -641,6 +641,21 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     })
 }
 
+/// Whether [`transform_patterns_only`] has something to change in `n`: a pattern paint, or generated
+/// art, which keeps the transform for the art it draws next. Its descendants and the art of the
+/// opacity masks that move with them ([`MaskScope`]) count too.
+pub fn keeps_pattern_transform(n: &Node) -> bool {
+    fn keeps(n: &Node, outer: MaskScope) -> bool {
+        let scope = outer.at(n);
+        let e = n.extras();
+        uses_pattern(n, None)
+            || e.generated.is_some()
+            || e.mask.as_deref().is_some_and(|m| scope.moves(m) && keeps(&m.art, scope.mask_art()))
+            || n.children().into_iter().flatten().any(|c| keeps(c, scope))
+    }
+    keeps(n, MaskScope::default())
+}
+
 /// Whether the node, its descendants or the art of the opacity masks that move with them
 /// ([`MaskScope`]) uses a pattern fill or stroke that follows a transform of the node.
 pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
