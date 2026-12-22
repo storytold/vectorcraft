@@ -74,7 +74,7 @@
 	30° Angles	30°-vinkler
 	32 bits/pixel	32 bit/piksel
 	3D Box	3D-boks
-	3D Box Tool	3D-boks-verktøy
+	3D Box Tool	3D-boksverktøy
 	3D Lighting Preset	Forhåndsvalg for 3D-lys
 	3D Ribbon	3D-bånd
 	3D and Materials	3D og materialer
@@ -237,7 +237,7 @@
 	Anchor Eraser Brush	Ankerslettingspensel
 	Anchor Inspector	Ankerinspektør
 	Anchor Point	Ankerpunkt
-	Anchor Point Tool	Ankerpunkt-verktøy
+	Anchor Point Tool	Ankerpunktverktøy
 	Anchor Points	Ankerpunkter
 	Anchor Points, Handle, and Bounding Box Display	Visning av ankerpunkter, håndtak og markeringsramme
 	Anchor/Path Labels	Anker-/banemerker
@@ -307,7 +307,7 @@
 	Area Type	Områdetekst
 	Area Type Options	Valg for områdetekst
 	Area Type Options…	Valg for områdetekst…
-	Area Type Tool	Områdetekst-verktøy
+	Area Type Tool	Områdetekstverktøy
 	Around Object	Rundt objekt
 	Arrange	Ordne
 	Arrange Intertwine Area	Ordne flettingsområde
@@ -334,9 +334,9 @@
 	ArtCraft website	ArtCraft-nettstedet
 	Artboard	Monteringsflate
 	Artboard Options	Valg for monteringsflate
-	Artboard Options: edit with the Artboard tool	Valg for monteringsflate: rediger med monteringsflate-verktøyet
+	Artboard Options: edit with the Artboard tool	Valg for monteringsflate: rediger med monteringsflateverktøyet
 	Artboard Options…	Valg for monteringsflate…
-	Artboard Tool	Monteringsflate-verktøy
+	Artboard Tool	Monteringsflateverktøy
 	Artboard or Item Name	Navn på monteringsflate eller element
 	Artboard {number}	Monteringsflate {number}
 	Artboard {n} of {total}	Monteringsflate {n} av {total}
@@ -423,7 +423,7 @@
 	Bearing	Retning
 	Before Last:	Før siste:
 	Begin Recording	Start opptak
-	Begin Undo Group	Start angre-gruppe
+	Begin Undo Group	Start angregruppe
 	Bend:	Bøy:
 	Between Line and Object	Mellom linje og objekt
 	Bevel	Skråkant
@@ -447,7 +447,7 @@
 	Bleed:	Beskjæringstillegg:
 	Bleeds	Beskjæringstillegg
 	Blend	Bland
-	Blend Front to Back	Bland forfra til bak
+	Blend Front to Back	Bland forfra og bakover
 	Blend Horizontally	Bland horisontalt
 	Blend Info	Blandingsinfo
 	Blend Options	Blandingsvalg
@@ -459,7 +459,7 @@
 	Bloat	Oppblåsing
 	Bloat Tool	Oppblåsingsverktøy
 	Blob Brush	Klattpensel
-	Blob Brush Tool	Klattpensel-verktøy
+	Blob Brush Tool	Klattpenselverktøy
 	Blocks	Blokker
 	Blue	Blå
 	Blur	Uskarphet
@@ -667,7 +667,7 @@
 	Click an anchor point	Klikk på et ankerpunkt
 	Click or drag	Klikk eller dra
 	Click the art with the Gradient tool to add or select points.	Klikk på grafikken med gradientverktøyet for å legge til eller velge punkter.
-	Click the first point	Klikk det første punktet
+	Click the first point	Klikk på det første punktet
 	Click the ramp or a type button to apply a gradient.	Klikk på gradientfeltet eller en typeknapp for å bruke en gradient.
 	Click to add a tab stop, drag to move it, drag it off the ruler to delete it	Klikk for å legge til et tabulatorstopp, dra for å flytte det, dra det av linjalen for å slette det
 	Click to apply to the selected type	Klikk for å bruke på den valgte teksten
@@ -793,7 +793,7 @@
 	Company	Firma
 	Compatibility:	Kompatibilitet:
 	Compatible Gradient and Gradient Mesh Printing	Kompatibel utskrift av gradient og gradientnett
-	Compiled or not text	Kompilert eller ikke-tekst
+	Compiled or not text	Kompilert eller ikke i tekstformat
 	Compiled script: ask its author for the .jsx file	Kompilert skript: spør forfatteren om .jsx-filen
 	Complement	Komplement
 	Complementary	Komplementær
@@ -970,7 +970,7 @@
 	Current Colors (0)	Gjeldende farger (0)
 	Current Colors ({total})	Gjeldende farger ({total})
 	Current Symbol	Gjeldende symbol
-	Cursor Swatch Preview	Forhåndsvisning av markørfargeprøve
+	Cursor Swatch Preview	Forhåndsvisning av fargeprøve ved markøren
 	Curvature	Krumning
 	Curvature Tool	Krumningsverktøy
 	Curve	Kurve
@@ -995,7 +995,7 @@
 	Dark	Mørk
 	Dark Gray	Mørk grå
 	Dark Intensity	Intensitet i mørke områder
-	Dark Rough	Mørk ru
+	Dark Rough	Mørk og ru
 	Dark Strokes	Mørke strøk
 	Dark Strokes…	Mørke strøk…
 	Darken	Formørk
@@ -1137,7 +1137,7 @@
 	Differences from VectorCraft Default:	Forskjeller fra VectorCraft-standard:
 	Differences from [Default]:	Forskjeller fra [standard]:
 	Differences from {preset}:	Forskjeller fra {preset}:
-	Diffuse	Spred
+	Diffuse	Spre
 	Diffuse Glow	Spredt glød
 	Diffuse Glow…	Spredt glød…
 	Diffusion	Diffusjon
@@ -1151,7 +1151,7 @@
 	Dimension Tool Options	Valg for målverktøy
 	Dimensions	Mål
 	Direct Selection	Direktevalg
-	Direct Selection Tool	Direktevalg-verktøy
+	Direct Selection Tool	Direktevalgverktøy
 	Direct-select anchor points to edit them.	Direktevelg ankerpunkter for å redigere dem.
 	Direction Balance	Retningsbalanse
 	Direction Handles	Retningshåndtak
@@ -1166,7 +1166,7 @@
 	Discretionary Hyphen	Valgfri bindestrek
 	Discretionary Ligatures	Valgfrie ligaturer
 	Display	Vis
-	Display All Blacks Accurately	Vis alle svarte nøyaktig
+	Display All Blacks Accurately	Vis alle svarttoner nøyaktig
 	Display All Blacks as Rich Black	Vis alle svarttoner som dyp svart
 	Display Bitmaps as Anti-aliased Images in Pixel Preview	Vis punktgrafikk som kantutjevnede bilder i pikselforhåndsvisning
 	Display Options	Visningsvalg
@@ -1207,7 +1207,7 @@
 	Document Library	Dokumentbibliotek
 	Document Name	Dokumentnavn
 	Document Raster Effects Settings	Innstillinger for dokumentets rastereffekter
-	Document Raster Effects Settings Dialog	Dialog for dokumentets rastereffekter
+	Document Raster Effects Settings Dialog	Dialog for innstillinger for dokumentets rastereffekter
 	Document Raster Effects Settings…	Innstillinger for dokumentets rastereffekter…
 	Document Setup	Dokumentoppsett
 	Document Setup…	Dokumentoppsett…
@@ -1227,10 +1227,10 @@
 	Dot	Prikk
 	Dot Color from Art	Punktfarge fra grafikk
 	Dot Gain 15%	Punktøkning 15 %
-	Dot on Bar	Punkt på søyle
+	Dot on Bar	Punkt på tverrstrek
 	Dots	Prikker
 	Double Arrow	Dobbel pil
-	Double Bar	Dobbel søyle
+	Double Bar	Dobbel tverrstrek
 	Double Click To Isolate	Dobbeltklikk for å isolere
 	Double Column	Dobbel kolonne
 	Double Left Quotation Marks	Doble venstre anførselstegn
@@ -1259,9 +1259,9 @@
 	Drag out from a circle or arc for its radius, inwards for its diameter.	Dra ut fra en sirkel eller bue for radiusen, innover for diameteren.
 	Drag out from a corner, or click two straight lines, then click to place.	Dra ut fra et hjørne, eller klikk to rette linjer, og klikk deretter for å plassere.
 	Drag out from a segment, or click two points, then click to place.	Dra ut fra et segment, eller klikk to punkter, og klikk deretter for å plassere.
-	Drag rings to rotate. Shift snaps to 15°.	Dra ringene for å rotere. Shift fester til 15°.
+	Drag rings to rotate. Shift snaps to 15°.	Dra ringene for å rotere. Hold Skift for rotasjon i trinn på 15°.
 	Drag the art to move it on the paper	Dra grafikken for å flytte den på papiret
-	Drag the light, or its rings. Shift snaps to 15°.	Dra lyset, eller ringene. Shift fester til 15°.
+	Drag the light, or its rings. Shift snaps to 15°.	Dra lyset eller ringene. Hold Skift for rotasjon i trinn på 15°.
 	Drag to float as a toolbar	Dra for å gjøre panelet til en flytende verktøylinje
 	Drag to float the toolbar	Dra for å gjøre verktøylinjen flytende
 	Drag to move	Dra for å flytte
@@ -1317,7 +1317,7 @@
 	Each Design Represents:	Hvert design representerer:
 	Each entry of the file is matched to a VectorCraft tool, command or panel. Check the matches and answer what is left.	Hver oppføring i filen kobles til et VectorCraft-verktøy, en kommando eller et panel. Kontroller koblingene og svar på det som gjenstår.
 	Each page prints as one image, at the document's raster effects resolution.	Hver side skrives ut som ett bilde, med dokumentets oppløsning for rastereffekter.
-	Each run may take up to {minutes} minutes and do {times} times the work other plug-ins may. It runs in the background, and you can cancel it.	Hver kjøring kan ta opptil {minutes} minutter og gjøre {times} ganger arbeidet andre programtillegg kan. Den kjører i bakgrunnen, og du kan avbryte den.
+	Each run may take up to {minutes} minutes and do {times} times the work other plug-ins may. It runs in the background, and you can cancel it.	Hver kjøring kan ta opptil {minutes} minutter og gjøre {times} ganger så mye arbeid som andre programtillegg kan. Den kjører i bakgrunnen, og du kan avbryte den.
 	Earth Tones	Jordtoner
 	Ease In	Myk start
 	Ease In Out	Myk start og slutt
@@ -1422,7 +1422,7 @@
 	Encoding	Koding
 	Encoding and writing the file…	Koder og skriver filen…
 	Encoding:	Koding:
-	Encryption: {name} (set by Compatibility)	Kryptering: {name} (satt av kompatibilitet)
+	Encryption: {name} (set by Compatibility)	Kryptering: {name} (angitt av «Kompatibilitet»)
 	End Length	Sluttlengde
 	End Percent	Sluttprosent
 	End Shape	Sluttform
@@ -1446,7 +1446,7 @@
 	Envelope Options…	Konvoluttvalg…
 	Equalize Handles	Utjevn håndtak
 	Eraser	Viskelær
-	Eraser Tool	Viskelær-verktøy
+	Eraser Tool	Viskelærverktøy
 	Error	Feil
 	Essentials	Grunnleggende
 	Essentials Classic	Grunnleggende klassisk
@@ -1557,7 +1557,7 @@
 	Eyedropper Applies:	Fargepipetten bruker:
 	Eyedropper Options	Fargepipette-valg
 	Eyedropper Picks Up:	Fargepipetten plukker opp:
-	Eyedropper Tool	Fargepipette-verktøy
+	Eyedropper Tool	Fargepipetteverktøy
 	Eyedropper: click the art to sample the key color	Fargepipette: klikk på grafikken for å hente nøkkelfargen
 	Eyedropper: click the art to sample the stop's colour	Fargepipette: klikk på grafikken for å hente stoppets farge
 	Favorites	Favoritter
@@ -1592,8 +1592,8 @@
 	Fill Arc	Fyll bue
 	Fill Color	Fyllfarge
 	Fill Gradient	Fyllgradient
-	Fill Grid	Fyllrutenett
-	Fill Line	Fyllinje
+	Fill Grid	Fyll rutenett
+	Fill Line	Fyll linje
 	Fill New Type Objects With Placeholder Text	Fyll nye tekstobjekter med plassholdertekst
 	Fill Pattern	Fyllmønster
 	Fill Rule	Fyllregel
@@ -1795,8 +1795,8 @@
 	Good	God
 	Grab bag	Blandet utvalg
 	Gradient (. or Shift+.)	Gradient (. eller skift+.)
-	Gradient Fill: click to apply, drag onto art	Gradientfyll: klikk for å bruke, dra over grafikk
-	Gradient Finishes	Gradientfinisher
+	Gradient Fill: click to apply, drag onto art	Gradientfyll: klikk for å bruke, dra til grafikken
+	Gradient Finishes	Overflater med gradient
 	Gradient Mesh	Gradientnett
 	Gradient Presets	Gradientforhåndsvalg
 	Gradient Tool	Gradientverktøy
@@ -1813,7 +1813,7 @@
 	Grainy Dots	Kornete prikker
 	Grain…	Korn…
 	Graph	Diagram
-	Graph Column	Diagramkolonne
+	Graph Column	Diagramstolpe
 	Graph Data	Diagramdata
 	Graph Design	Diagramdesign
 	Graph Marker	Diagrammarkør
@@ -1837,7 +1837,7 @@
 	Gray	Grå
 	Gray Gamma 2.2	Grå gamma 2,2
 	Grays	Gråtoner
-	Grays and Neutrals	Gråtoner og nøytrale
+	Grays and Neutrals	Gråtoner og nøytrale farger
 	Grayscale	Gråtoner
 	Grayscale Images	Gråtonebilder
 	Grayscale images	Gråtonebilder
@@ -2075,8 +2075,8 @@
 	Inner Corner Tile	Indre hjørneflis
 	Inner Glow…	Indre glød…
 	Inner Radius:	Indre radius:
-	Input Black	Inndata svart
-	Input White	Inndata hvit
+	Input Black	Svart inndatanivå
+	Input White	Hvitt inndatanivå
 	Insert	Sett inn
 	Insert Break Character	Sett inn bruddtegn
 	Insert Character	Sett inn tegn
@@ -2278,18 +2278,18 @@
 	Line Breaks	Linjeskift
 	Line Color	Linjefarge
 	Line Cut	Linjekutt
-	Line Cut Tool	Linjekutt-verktøy
+	Line Cut Tool	Linjekuttverktøy
 	Line Endings:	Linjeavslutninger:
 	Line Graph Tool	Linjediagramverktøy
 	Line Segment	Linjesegment
-	Line Segment Tool	Linjesegment-verktøy
-	Line Segment Tool Options	Valg for linjesegment-verktøy
+	Line Segment Tool	Linjesegmentverktøy
+	Line Segment Tool Options	Valg for linjesegmentverktøy
 	Line Type:	Linjetype:
 	Line Weight:	Linjetykkelse:
 	Line delta	Linjedelta
 	Line {line}	Linje {line}
 	Line {line}: {name}: {status}	Linje {line}: {name}: {status}
-	Line-end Punctuation Half Width	Halv bredde på linjeavsluttende tegnsetting
+	Line-end Punctuation Half Width	Halv bredde på skilletegn ved linjeslutt
 	Linear	Lineær
 	Linear Gradient	Lineær gradient
 	Lines	Linjer
@@ -2338,7 +2338,7 @@
 	Load Image into Clipboard	Last bilde inn i utklippstavlen
 	Load Metafile into Clipboard	Last metafil inn i utklippstavlen
 	Load PDF into Clipboard	Last PDF inn i utklippstavlen
-	Load Place Cursor	Last plasseringsmarkør
+	Load Place Cursor	Last inn plasseringsmarkør
 	Load Profile…	Last inn profil…
 	Load SVG into Clipboard	Last SVG inn i utklippstavlen
 	Load Text into Clipboard	Last tekst inn i utklippstavlen
@@ -2380,7 +2380,7 @@
 	Magic Wand	Tryllestav
 	Magic Wand Options	Tryllestav-valg
 	Magic Wand Settings	Innstillinger for tryllestav
-	Magic Wand Tool	Tryllestav-verktøy
+	Magic Wand Tool	Tryllestavverktøy
 	Maintain Envelope Shape	Behold konvoluttform
 	Make	Lag
 	Make Blend	Lag blanding
@@ -2442,22 +2442,22 @@
 	Maximum:	Maksimum:
 	Measure	Mål opp
 	Measure & Inspect	Mål og inspiser
-	Measure & Inspect Tool	Mål- og inspiser-verktøy
+	Measure & Inspect Tool	Måle- og inspeksjonsverktøy
 	Measure Tool	Måleverktøy
 	Measurement Labels	Målingsetiketter
 	Media	Medier
 	Medium	Middels
 	Medium (150 ppi)	Middels (150 ppi)
 	Medium Dark	Middels mørk
-	Medium Dots	Middels prikker
-	Medium Gaps	Middels mellomrom
+	Medium Dots	Middels store prikker
+	Medium Gaps	Middels store mellomrom
 	Medium Gray	Middels grå
 	Medium Light	Middels lys
 	Medium Lines	Middels linjer
 	Medium Resolution	Middels oppløsning
 	Medium Strokes	Middels strøk
 	Medium Thumbnail View	Visning med middels store miniatyrer
-	Medium Thumbnails	Middels miniatyrer
+	Medium Thumbnails	Middels store miniatyrer
 	Menu Commands	Menykommandoer
 	Menu Dialog	Menydialog
 	Menu commands	Menykommandoer
@@ -2694,7 +2694,7 @@
 	No assets yet. Collect art with Object › Collect for Export, or drag it into the Asset Export panel.	Ingen ressurser ennå. Samle grafikk med Objekt › Samle for eksport, eller dra den inn i ressurseksportpanelet.
 	No brushes	Ingen pensler
 	No colors to recolor (preserved colors are left out).	Ingen farger å endre (beholdte farger er utelatt).
-	No contributor data was built into this copy.	Ingen bidragsytedata ble bygget inn i denne kopien.
+	No contributor data was built into this copy.	Ingen bidragsyterdata ble bygget inn i denne kopien.
 	No conversion	Ingen konvertering
 	No document	Ikke noe dokument
 	No document open	Ingen dokumenter er åpne
@@ -2774,12 +2774,12 @@
 	Odd-Numbered Anchors	Oddetallsnummererte ankre
 	Off	Av
 	Off-Artboard Art	Grafikk utenfor monteringsflaten
-	Off-Axis Back	Utenfor akse bak
-	Off-Axis Bottom	Utenfor akse bunn
-	Off-Axis Front	Utenfor akse front
-	Off-Axis Left	Utenfor akse venstre
-	Off-Axis Right	Utenfor akse høyre
-	Off-Axis Top	Utenfor akse topp
+	Off-Axis Back	Utenfor aksen – bakfra
+	Off-Axis Bottom	Utenfor aksen – nedenfra
+	Off-Axis Front	Utenfor aksen – forfra
+	Off-Axis Left	Utenfor aksen – fra venstre
+	Off-Axis Right	Utenfor aksen – fra høyre
+	Off-Axis Top	Utenfor aksen – ovenfra
 	Off: an editable copy of its art, embedded in this document.	Av: en redigerbar kopi av grafikken, innebygd i dette dokumentet.
 	Offset	Forskyvning
 	Offset Path	Forskyv bane
@@ -2977,7 +2977,7 @@
 	Paint Stops At:	Malingen stopper ved:
 	Paint Strokes	Mal streker
 	Paintbrush	Malepensel
-	Paintbrush Tool	Malepensel-verktøy
+	Paintbrush Tool	Malepenselverktøy
 	Painting	Maling
 	Palette Knife	Palettkniv
 	Palette Knife…	Palettkniv…
@@ -3014,7 +3014,7 @@
 	Path	Bane
 	Path Effects	Baneeffekter
 	Path Eraser	Banesletter
-	Path Eraser Tool	Banesletter-verktøy
+	Path Eraser Tool	Banesletterverktøy
 	Path Length	Banelengde
 	Path Only	Bare bane
 	Path Precision Tools	Presisjonsverktøy for baner
@@ -3055,7 +3055,7 @@
 	Perspective Grid Presets	Forhåndsvalg for perspektivrutenett
 	Perspective Grid Presets…	Forhåndsvalg for perspektivrutenett…
 	Perspective Grid Settings	Innstillinger for perspektivrutenett
-	Perspective Grid Tool	Perspektivrutenett-verktøy
+	Perspective Grid Tool	Perspektivrutenettverktøy
 	Perspective Plane Options…	Valg for perspektivplan…
 	Perspective Selection Tool	Verktøy for perspektivutvalg
 	Perspective grid presets	Forhåndsvalg for perspektivrutenett
@@ -3120,13 +3120,13 @@
 	Points:	Punkter:
 	Points: clicks add free points	Punkter: klikk legger til frie punkter
 	Polar Grid	Polarrutenett
-	Polar Grid Tool	Polarrutenett-verktøy
-	Polar Grid Tool Options	Valg for polarrutenett-verktøy
+	Polar Grid Tool	Polarrutenettverktøy
+	Polar Grid Tool Options	Valg for polarrutenettverktøy
 	Polish	Polsk
 	Polygon Properties:	Egenskaper for polygon:
 	Polygon Tool	Polygonverktøy
 	Portrait	Stående
-	Portrait (flipped)	Stående (speilvendt)
+	Portrait (flipped)	Stående (opp ned)
 	Portuguese	Portugisisk
 	Position	Posisjon
 	Position Panel Above Text	Plasser panel over teksten
@@ -3170,7 +3170,7 @@
 	Preset {}	Forhåndsvalg {}
 	Preset:	Forhåndsvalg:
 	Presets	Forhåndsvalg
-	Presets you save with the Save Preset button appear here.	Forhåndsvalg du lagrer med Lagre forhåndsvalg-knappen, vises her.
+	Presets you save with the Save Preset button appear here.	Forhåndsvalg du lagrer med knappen «Lagre forhåndsvalg», vises her.
 	Presets:	Forhåndsvalg:
 	Press Quality	Trykkvalitet
 	Press a key…	Trykk en tast…
@@ -3281,7 +3281,7 @@
 	Rasterize Unsupported Art	Rasteriser grafikk som ikke støttes
 	Rasterized Complex Regions	Rasteriserte komplekse områder
 	Rasterize…	Rasteriser…
-	Rasters	Rastere
+	Rasters	Raster
 	Rating:	Vurdering:
 	Ratio	Forhold
 	Rays	Stråler
@@ -3315,7 +3315,7 @@
 	Recovery Data	Gjenopprettingsdata
 	Rectangle	Rektangel
 	Rectangle Cut	Rektangelkutt
-	Rectangle Cut Tool	Rektangelkutt-verktøy
+	Rectangle Cut Tool	Rektangelkuttverktøy
 	Rectangle Properties:	Egenskaper for rektangel:
 	Rectangle Tool	Rektangelverktøy
 	Rectangle: Sunshine	Rektangel: solskinn
@@ -3494,7 +3494,7 @@
 	Reset Web	Tilbakestill web
 	Reset all	Tilbakestill alle
 	Reset all 3D settings to their defaults.	Tilbakestill alle 3D-innstillinger til standard.
-	Reset all Revolve settings to their defaults.	Tilbakestill alle roteringsinnstillinger til standard.
+	Reset all Revolve settings to their defaults.	Tilbakestill alle innstillinger for rotasjon rundt akse til standard.
 	Reset the rows to the artwork's colors	Tilbakestill radene til grafikkens farger
 	Reset to Default	Tilbakestill til standard
 	Reset to Defaults	Tilbakestill til standard
@@ -3566,8 +3566,8 @@
 	Ripple Size	Bølgestørrelse
 	Rise…	Stigning…
 	Roman	Antikva
-	Roman Baseline	Grunnlinje for antikva
-	Roman Hanging Punctuation	Hengende tegnsetting for antikva
+	Roman Baseline	Grunnlinje for latinsk skrift
+	Roman Hanging Punctuation	Hengende tegnsetting for latinsk skrift
 	Rotate	Roter
 	Rotate 90° CW	Roter 90° med klokken
 	Rotate Tool	Roteringsverktøy
@@ -3607,7 +3607,7 @@
 	Rulers & Grids	Linjaler og rutenett
 	Run Length	Løpslengde
 	Run Plug-in	Kjør programtillegg
-	Runs code the checker can't read	Kjører kode kontrolløren ikke kan lese
+	Runs code the checker can't read	Kjører kode kontrollprogrammet ikke kan lese
 	Russian	Russisk
 	SAVED	LAGRET
 	SVG Filters	SVG-filtre
@@ -3622,7 +3622,7 @@
 	Sample Color	Hent farge
 	Sample Color from Screen	Hent farge fra skjermen
 	Sandstone	Sandstein
-	Sans Serif / Gothic	Sans serif / gotisk
+	Sans Serif / Gothic	Sans serif / grotesk
 	Saturate	Øk metning
 	Saturate…	Øk metning…
 	Saturation	Metning
@@ -3900,7 +3900,7 @@
 	Shape Builder	Formbygger
 	Shape Builder Delete	Slett med formbygger
 	Shape Builder Regions	Formbygger-områder
-	Shape Builder Tool	Formbygger-verktøy
+	Shape Builder Tool	Formbyggerverktøy
 	Shape Effects	Formeffekter
 	Shape Mode	Formmodus
 	Shape Mode Buttons Make Compound Shapes	Formmodus-knapper lager sammensatte former
@@ -3909,7 +3909,7 @@
 	Shape Properties:	Formegenskaper:
 	Shape:	Form:
 	Shaper	Formgiver
-	Shaper Tool	Formgiver-verktøy
+	Shaper Tool	Formgiververktøy
 	Shapes	Former
 	Shared Edge Merge Tool	Verktøy for sammenslåing av delt kant
 	Shared Edges	Delte kanter
@@ -4092,7 +4092,7 @@
 	Smart Guides (⌘U)	Smarte hjelpelinjer (⌘U)
 	Smart Pen	Smart penn
 	Smart Pen Panel	Smart penn-panel
-	Smart Pen Tool	Smart penn-verktøy
+	Smart Pen Tool	Smart pennverktøy
 	Smart Punctuation…	Smart tegnsetting…
 	Smooth	Jevn
 	Smooth Anchors	Jevn ut ankre
@@ -4189,8 +4189,8 @@
 	Square Size	Kvadratstørrelse
 	Squeeze…	Klem…
 	Stacked	Stablet
-	Stacked Bar Graph Tool	Stablet liggende stolpediagramverktøy
-	Stacked Column Graph Tool	Stablet stolpediagramverktøy
+	Stacked Bar Graph Tool	Verktøy for stablede liggende stolpediagrammer
+	Stacked Column Graph Tool	Verktøy for stablede stolpediagrammer
 	Stained Glass	Blyglass
 	Stamp	Stempel
 	Standard Ligatures	Standardligaturer
@@ -4302,7 +4302,7 @@
 	Yes	Ja
 	Zoom In	Zoom inn
 	Zoom Out	Zoom ut
-	Zoom Tool	Zoom-verktøy
+	Zoom Tool	Zoomverktøy
 	estimated memory {memory}	anslått minne {memory}
 	memory unavailable	minne ikke tilgjengelig
 	resolution unavailable	oppløsning ikke tilgjengelig
@@ -4622,7 +4622,7 @@ theme	Appearance	Utseende
 	Two Point Perspective Preset 3	Forhåndsvalg 3 for topunktsperspektiv
 	Two Point Perspective Preset 4	Forhåndsvalg 4 for topunktsperspektiv
 	Two Point Perspective Preset 5	Forhåndsvalg 5 for topunktsperspektiv
-	Type Object Selection by Path Only	Marker tekstobjekter bare etter bane
+	Type Object Selection by Path Only	Velg tekstobjekter bare ved å klikke på banen
 	Type Optimized	Optimalisert for tekst
 	Type Orientation	Tekstretning
 	Type Tool	Tekstverktøy
@@ -4743,7 +4743,7 @@ theme	Appearance	Utseende
 	Disabled plug-ins	Avslåtte programtillegg
 	Dock to Bottom	Fest nederst
 	Dock to Top	Fest øverst
-	Each data set saves over the same file, which keeps only the last data set.	Hvert datasett lagres over samme fil, og bare det siste datasettet beholdes.
+	Each data set saves over the same file, which keeps only the last data set.	Hvert datasett overskriver den samme filen, slik at bare det siste datasettet beholdes.
 	Extrude	Ekstruder
 	File SHA-256: {hash}	Fil-SHA-256: {hash}
 	Find In	Søk i
@@ -4783,7 +4783,7 @@ theme	Appearance	Utseende
 	Stroke (X), double-click for the Color Picker	Strek (X), dobbeltklikk for fargevelgeren
 	Stroke When Editable	Strek når den kan redigeres
 	Stroke options	Strekalternativer
-	Stroke: click for swatches, Shift-click for the color mixer	Strek: klikk for fargeprøver, Shift-klikk for fargeblanderen
+	Stroke: click for swatches, Shift-click for the color mixer	Strek: klikk for fargeprøver, Skift-klikk for fargeblanderen
 	Strokes use one or more of these brushes. Take the brushes off those strokes and delete the brushes?	Strekene bruker én eller flere av disse penslene. Fjern penslene fra strekene og slett penslene?
 	Style Name:	Stilnavn:
 	Style:	Stil:
@@ -4793,7 +4793,7 @@ theme	Appearance	Utseende
 	Subscript:	Senket:
 	Subset fonts below:	Lag delmengde av skrifter under:
 	Superscript:	Hevet:
-	Swap Fill and Stroke (Shift+X)	Bytt fyll og strek (Shift+X)
+	Swap Fill and Stroke (Shift+X)	Bytt fyll og strek (Skift+X)
 	Swap start and end arrowheads	Bytt start- og sluttpilspisser
 	Swatch Conflict	Fargeprøvekonflikt
 	Swatch Name:	Navn på fargeprøve:
@@ -4858,7 +4858,7 @@ theme	Appearance	Utseende
 	Tone 3	Tone 3
 	Tone 4	Tone 4
 	Too large to check	For stor til å kontrolleres
-	Tools take a single key (optionally with Shift)	Verktøy tar én enkelt tast (eventuelt med Shift)
+	Tools take a single key (optionally with Shift)	Verktøy tar én enkelt tast (eventuelt med Skift)
 	Top Left:	Øverst til venstre:
 	Top Right:	Øverst til høyre:
 	Top to Bottom	Ovenfra og ned
@@ -4904,7 +4904,7 @@ theme	Appearance	Utseende
 	Use Black Point Compensation	Bruk svartpunktkompensasjon
 	Use Document Raster Effects Resolution	Bruk oppløsningen for rastereffekter i dokumentet
 	Use Even-Odd Fill Rule	Bruk fylleregelen partall/oddetall
-	Use Non-Zero Winding Fill Rule	Bruk fylleregelen for ikke-null vikling
+	Use Non-Zero Winding Fill Rule	Bruk fylleregelen for omløpstall ulik null
 	Use Outside Rectangle As Frame	Bruk det ytre rektangelet som ramme
 	Use Pressure Pen	Bruk trykkfølsom penn
 	Use Square for Previews	Bruk kvadrat i forhåndsvisningene
@@ -4954,7 +4954,7 @@ theme	Appearance	Utseende
 	Write Layers	Skriv lag
 	Write the document as a file in its own format	Skriv dokumentet som en fil i eget format
 	Writes, moves or deletes files	Skriver, flytter eller sletter filer
-	XML literal not closed	XML-literalen er ikke avsluttet
+	XML literal not closed	XML-litteralen er ikke avsluttet
 	Your browser downloads the files (several as one .zip).	Nettleseren din laster ned filene (flere samlet i én .zip).
 	Your changes will be lost if you don't save them.	Endringene dine går tapt hvis du ikke lagrer dem.
 	[Default] is protected: New… starts an editable copy.	[Standard] er beskyttet: Ny… starter en redigerbar kopi.
@@ -5062,7 +5062,7 @@ swatch	[Registration]	[Passmerke]
 @msg	Export for Screens writes png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai or vectorcraft	Eksport for skjermer skriver png, png8, jpg, webp, gif, tiff, bmp, tga, psd, svg, svgz, pdf, eps, ai eller vectorcraft
 @msg	Flare click coordinates must be finite numbers	Klikk-koordinatene for lysglimt må være endelige tall
 @msg	HTML Text applies to object slices of type only	HTML-tekst gjelder bare objektoppdelinger av tekst
-@msg	Identify Objects By is XML ID: the name must be a valid XML ID (start with a letter, underscore or colon; no spaces)	Identifiser objekter etter er XML-id: navnet må være en gyldig XML-id (starte med bokstav, understrek eller kolon; ingen mellomrom)
+@msg	Identify Objects By is XML ID: the name must be a valid XML ID (start with a letter, underscore or colon; no spaces)	«Identifiser objekter etter» er satt til XML-id: navnet må være en gyldig XML-id (starte med bokstav, understrek eller kolon; ingen mellomrom)
 @msg	Image Trace failed: internal error: its thread stopped (please report this bug)	Bildesporing mislyktes: intern feil: tråden stoppet (rapporter gjerne denne feilen)
 @msg	Image Trace failed: {e}	Bildesporing mislyktes: {e}
 @msg	Image Trace finished, but its document was closed	Bildesporingen er ferdig, men dokumentet ble lukket
@@ -5114,7 +5114,7 @@ swatch	[Registration]	[Passmerke]
 @msg	`dataBase64` is not valid base64	`dataBase64` er ikke gyldig base64
 @msg	`defaultsOnly` cannot be combined with `ids`, `reverse` or `append`	`defaultsOnly` kan ikke kombineres med `ids`, `reverse` eller `append`
 @msg	`depth` and `childLimit` slice the summary: pass `summary: true`	`depth` og `childLimit` begrenser sammendraget: oppgi `summary: true`
-@msg	`design` is a design name, or null for plain columns	`design` er et designnavn, eller null for vanlige kolonner
+@msg	`design` is a design name, or null for plain columns	`design` er et designnavn, eller null for vanlige stolper
 @msg	`design` is a design name, or null for the default marker	`design` er et designnavn, eller null for standardmarkøren
 @msg	`destinationFolder` is required when destination is `folder`	`destinationFolder` kreves når destination er `folder`
 @msg	`destination` must be `none`, `saveAndClose` or `folder`	`destination` må være `none`, `saveAndClose` eller `folder`
@@ -5296,7 +5296,7 @@ swatch	[Registration]	[Passmerke]
 @msg	`{name}` is a tint of `{base}`: edit `{base}` (a tint swatch only takes a new name)	`{name}` er en tone av `{base}`: rediger `{base}` (en tonefargeprøve kan bare få nytt navn)
 @msg	`{name}` is a working space: choose another with edit.colorSettings first	`{name}` er et arbeidsfargerom: velg et annet med edit.colorSettings først
 @msg	`{name}` is built in and stays	`{name}` er innebygd og blir værende
-@msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` krever et fyll av samme type (farge, gradient eller mønster)
+@msg	`{name}` takes a paint of its own kind (colour, gradient or pattern)	`{name}` krever en verdi av samme type (farge, gradient eller mønster)
 @msg	`{name}`: Minimum must not exceed Desired, nor Desired Maximum	`{name}`: Minimum kan ikke være større enn Ønsket, og Ønsket kan ikke være større enn Maksimum
 @msg	`{n}` can't be deleted	`{n}` kan ikke slettes
 @msg	`{n}` can't be merged	`{n}` kan ikke slås sammen
@@ -5327,7 +5327,7 @@ swatch	[Registration]	[Passmerke]
 @msg	a feConvolveMatrix filter's order is {x}×{y}, which overflows the kernel-size multiply usvg makes	ordenen til et feConvolveMatrix-filter er {x}×{y}, noe som fører til talloverløp når usvg multipliserer kjernedimensjonene
 @msg	a gradient preset is already called {n}	det finnes allerede et gradientforhåndsvalg med navnet {n}
 @msg	a graph has at most {_1} series, so it transposes with at most that many categories	et diagram har høyst {_1} serier, så det kan bare transponeres med høyst like mange kategorier
-@msg	a layer can't be merged into its own sublayer	et lag kan ikke slås sammen med sitt eget underordnede lag
+@msg	a layer can't be merged into its own sublayer	et lag kan ikke slås sammen inn i sitt eget underordnede lag
 @msg	a layer's form box isn't an array	avgrensningsboksen til et lags formobjekt er ikke en array
 @msg	a layer's form can't be read	et lags formobjekt kan ikke leses
 @msg	a layer's form has no box	et lags formobjekt mangler avgrensningsboks
@@ -5435,7 +5435,7 @@ swatch	[Registration]	[Passmerke]
 @msg	bad reference	ugyldig referanse
 @msg	bad trailer size	ugyldig trailerstørrelse
 @msg	bad {k} colour	ugyldig {k}-farge
-@msg	batches cannot nest	partier kan ikke nøstes
+@msg	batches cannot nest	batchoperasjoner kan ikke nøstes
 @msg	bind something to a variable first	bind noe til en variabel først
 @msg	bleed must be 0–{MAX_BLEED} pt: a number, [top, bottom, left, right] or {{top, bottom, left, right}}	bleed må være 0–{MAX_BLEED} pt: et tall, [top, bottom, left, right] eller {{top, bottom, left, right}}
 @msg	brush must be a name or null	brush må være et navn eller null
@@ -5639,7 +5639,7 @@ swatch	[Registration]	[Passmerke]
 @msg	highlight two or more rows to merge	velg to eller flere rader å slå sammen
 @msg	icon docks a panel in the icon column: use window.panel.dock	icon dokker et panel i ikonkolonnen: bruk window.panel.dock
 @msg	id must be a dimension id	id må være en mål-ID
-@msg	image has no bounds	bildet har ingen grenser
+@msg	image has no bounds	bildet har ingen avgrensningsboks
 @msg	image {_1} is linked already	bildet {_1} er allerede koblet
 @msg	imageMap `{m}`: none, client or server	imageMap `{m}`: none, client eller server
 @msg	index out of range	indeks utenfor intervallet
@@ -5681,7 +5681,7 @@ swatch	[Registration]	[Passmerke]
 @msg	left/right must be non-negative widths	left/right må være ikke-negative bredder
 @msg	level `{t}`: 2 or 3	nivå `{t}`: 2 eller 3
 @msg	line {line}: more than {MAX_CSV_COLS} columns	linje {line}: flere enn {MAX_CSV_COLS} kolonner
-@msg	line {line}: unclosed quote	linje {line}: usluttet anførselstegn
+@msg	line {line}: unclosed quote	linje {line}: uavsluttet anførselstegn
 @msg	line {line}: value for `{var}` must match its variable kind	linje {line}: verdien for `{var}` må samsvare med variabeltypen
 @msg	lineEndings `{other}`: lf or crlf	lineEndings `{other}`: lf eller crlf
 @msg	loading profiles from disk isn't available in the browser	innlasting av profiler fra disk er ikke tilgjengelig i nettleseren
@@ -5807,9 +5807,9 @@ swatch	[Registration]	[Passmerke]
 @msg	no guide selected (or give an index)	ingen hjelpelinje valgt (eller oppgi en indeks)
 @msg	no guide {i}	ingen hjelpelinje {i}
 @msg	no images in the folder	ingen bilder i mappen
-@msg	no item at index {_1}	intet objekt ved posisjon {_1}
-@msg	no item at index {from}	intet objekt ved posisjon {from}
-@msg	no item at one of the indices {idx}	intet objekt ved noen av posisjonene {idx}
+@msg	no item at index {_1}	intet element ved indeks {_1}
+@msg	no item at index {from}	intet element ved indeks {from}
+@msg	no item at one of the indices {idx}	det mangler et element ved minst én av indeksene {idx}
 @msg	no layer	intet lag
 @msg	no layer {id} (see layer.list)	intet lag {id} (se layer.list)
 @msg	no layers to export	ingen lag å eksportere
@@ -5885,7 +5885,7 @@ swatch	[Registration]	[Passmerke]
 @msg	not a perspective grid presets file: {e}	ikke en fil med forhåndsvalg for perspektivrutenett: {e}
 @msg	not a print presets file (format `{_1}`)	ikke en fil med utskriftsforhåndsvalg (format `{_1}`)
 @msg	not a print presets file: {e}	ikke en fil med utskriftsforhåndsvalg: {e}
-@msg	not a stored or deflated central record	ikke en lagret eller pakket sentral oppføring
+@msg	not a stored or deflated central record	ikke en ukomprimert eller DEFLATE-komprimert oppføring i sentralkatalogen
 @msg	not a valid SVGZ file: {e}	ikke en gyldig SVGZ-fil: {e}
 @msg	not an RTF file: it doesn't start with {{\\rtf	ikke en RTF-fil: den begynner ikke med {{\\rtf
 @msg	not an image VectorCraft reads (see document.formats)	ikke et bilde VectorCraft kan lese (se document.formats)
@@ -6137,7 +6137,7 @@ swatch	[Registration]	[Passmerke]
 @msg	the data isn't an EPS or PostScript picture	dataene er ikke et EPS- eller PostScript-bilde
 @msg	the deferred paste is no longer available	den utsatte innlimingen er ikke lenger tilgjengelig
 @msg	the design is too big to draw at every data point of this graph	designet er for stort til å tegnes ved hvert datapunkt i dette diagrammet
-@msg	the design is too big to draw in every column of this graph	designet er for stort til å tegnes i hver kolonne i dette diagrammet
+@msg	the design is too big to draw in every column of this graph	designet er for stort til å tegnes i hver stolpe i dette diagrammet
 @msg	the dialog it was opened over is no longer open	dialogen den ble åpnet over, er ikke lenger åpen
 @msg	the dictionary stack overflowed	ordlistestabelen fløt over
 @msg	the editing data's hash has no place	redigeringsdataenes hash har ingen plass
