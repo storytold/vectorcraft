@@ -235,6 +235,8 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     session.tool_wants_text(),
                     prefs.show_contour_gradient,
                     prefs.override_char_color,
+                    prefs.fade_region_outside_artboard,
+                    prefs.artboard_update_while_dragging,
                 ),
                 (character(app, ctx), stroke_profiles(app), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),

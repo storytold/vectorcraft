@@ -720,16 +720,8 @@ impl Renderer {
         rect: Rect,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<RasterImage>> {
-        if let Some(KeptImage::Grid(
-            image,
-            failed,
-            image_left_out,
-            showed_still,
-            lobe_fallback,
-            contour_fallbacks,
-            band_fallbacks,
-            work_fallback,
-        )) = content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
+        if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
+            content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
         {
             if let Some(kept) = content.kept {
                 self.charge_kept_image(kept, f.opts.coverage_opacity);

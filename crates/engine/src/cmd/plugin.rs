@@ -2003,22 +2003,26 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
     let pending =
         |load| FolderPending { folder: folder.to_string(), store: s.plugin_dir.clone(), record, reload: false, load: Some(load), canceled: false };
     if let Err(e) = crate::file_access::check_read(folder) {
-        return pending(Err(json!({"folder": folder, "error": e})));
+        return pending(Err(json!({"folder": folder, "error": mark_folder_denial(e)})));
     }
     // A file in it may be a link to one elsewhere. Each file is checked again on its worker
     // thread, in the scope in force here (the automation roots and the script gate), as the
     // folder itself was.
     let scope = crate::file_access::ScopeHandle::capture_now();
-    let opened = opened_check(scope.clone());
+    let check_opened = opened_check(scope.clone());
+    let opened = move |path: Option<&std::path::Path>| check_opened(path).map_err(mark_folder_denial);
     let allow = move |f: &std::path::Path| {
-        scope.clone().run(|| match f.to_str() {
-            Some(f) => crate::file_access::check_read(f),
-            // A lossy name would check another file than the one loaded, so such a file loads only
-            // where no read is checked: without roots and outside a script's command.
-            None if crate::file_access::current().is_some() => Err(format!("automation path rejected: {} isn't valid text", f.display())),
-            None if crate::file_access::in_script_command() => Err(format!("Script file access denied: {} isn't valid text", f.display())),
-            None => Ok(()),
-        })
+        scope
+            .clone()
+            .run(|| match f.to_str() {
+                Some(f) => crate::file_access::check_read(f),
+                // A lossy name would check another file than the one loaded, so such a file loads only
+                // where no read is checked: without roots and outside a script's command.
+                None if crate::file_access::current().is_some() => Err(format!("automation path rejected: {} isn't valid text", f.display())),
+                None if crate::file_access::in_script_command() => Err(format!("Script file access denied: {} isn't valid text", f.display())),
+                None => Ok(()),
+            })
+            .map_err(mark_folder_denial)
     };
     // The modules start loading once the loads queued before them are done.
     let listed = match only {
@@ -2093,7 +2097,7 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
     // Only native builds load modules, so only they save the disabled list.
     #[cfg(target_arch = "wasm32")]
     let _ = (s, turn);
-    let (report, retry) = match load.load.take() {
+    let (mut report, retry) = match load.load.take() {
         #[cfg(not(target_arch = "wasm32"))]
         Some(Ok(modules)) => {
             let r = modules.finish();
@@ -2120,10 +2124,53 @@ pub(crate) fn end_folder(s: &mut Session, mut load: FolderPending, turn: &StoreT
             last.as_ref().is_some_and(|(_, _, _, t, _)| *t == token)
         };
         if current {
-            *last = if load.canceled { None } else { Some((load.folder.clone(), load.store.clone(), report.clone(), token, retry)) };
+            *last = if load.canceled {
+                None
+            } else {
+                let mut recorded = report.clone();
+                sanitize_folder_failure(&mut recorded);
+                if let Some(rows) = recorded.get_mut("failed").and_then(Value::as_array_mut) {
+                    sanitize_folder_failures(rows);
+                }
+                Some((load.folder.clone(), load.store.clone(), recorded, token, retry))
+            };
+        }
+    }
+    // A file retry sanitizes its rows before updating the shared report.
+    if load.record.is_some() {
+        unmark_folder_failure(&mut report);
+        if let Some(rows) = report.get_mut("failed").and_then(Value::as_array_mut) {
+            rows.iter_mut().for_each(unmark_folder_failure);
         }
     }
     report
+}
+
+/// A folder failure can be shown to another control session. Keep the denial without the
+/// details of the automation or script scope that performed the load.
+fn sanitize_folder_failures(rows: &mut [Value]) {
+    for row in rows {
+        sanitize_folder_failure(row);
+    }
+}
+
+const FOLDER_DENIAL_MARK: &str = "\0craft-folder-access-denial:";
+
+#[cfg(not(target_arch = "wasm32"))]
+fn mark_folder_denial(reason: String) -> String {
+    format!("{FOLDER_DENIAL_MARK}{reason}")
+}
+
+fn sanitize_folder_failure(row: &mut Value) {
+    let Some(why) = row.get("error").and_then(Value::as_str).and_then(|why| why.strip_prefix(FOLDER_DENIAL_MARK)) else { return };
+    row["error"] =
+        if why.starts_with("Script file access denied:") { json!("Script file access denied.") } else { json!("Automation file access denied.") };
+}
+
+fn unmark_folder_failure(row: &mut Value) {
+    if let Some(reason) = row.get("error").and_then(Value::as_str).and_then(|why| why.strip_prefix(FOLDER_DENIAL_MARK)) {
+        row["error"] = json!(reason);
+    }
 }
 
 /// Loads the plug-ins in `folder` and installs them, waiting for every module → the report, which is
@@ -2395,7 +2442,9 @@ fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String,
     {
         if let Some(rows) = r.get_mut("failed").and_then(Value::as_array_mut) {
             rows.retain(|row| row.get("file").and_then(Value::as_str) != Some(file));
+            let added = rows.len();
             rows.extend(failed.iter().cloned());
+            sanitize_folder_failures(&mut rows[added..]);
         }
         if let Some(ids) = r.get_mut("loaded").and_then(Value::as_array_mut) {
             for id in &loaded {
@@ -2409,7 +2458,8 @@ fn retry_folder_file(s: &mut Session, file: &str) -> std::result::Result<String,
         return Ok(id.to_string());
     }
     let why = failed.first().and_then(|row| row.get("error")).and_then(Value::as_str).or_else(|| report.get("error").and_then(Value::as_str));
-    Err(why.unwrap_or("it didn't install").to_string())
+    let reason = why.unwrap_or("it didn't install");
+    Err(reason.strip_prefix(FOLDER_DENIAL_MARK).unwrap_or(reason).to_string())
 }
 
 /// `plugin.safeMode`: whether Safe Mode is on and why, the plug-ins disabled for the next launch,
