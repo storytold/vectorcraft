@@ -1215,9 +1215,11 @@ the suite) keep the agent to the folders you give it:
   is written. Under roots, the saved folder is looked up only inside them; while the two folders can't be compared, a
   loaded folder's links are not followed out of it. Nothing is read either when the saved record names a different folder,
   as after another window or an earlier version saved one, so that the preferences don't show who set it. A folder without
-  a record, as earlier versions saved it, is read as before. To lift this, clear the field in Preferences, choose OK, and
-  then set the folder again; typing the same path again before choosing OK changes nothing. The app's own folders
-  (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts folder) are not
+  a record, as earlier versions saved it, is read as before. To lift this, the person clears the
+  field in Preferences, chooses OK, and then sets the folder again; typing the same path before choosing OK changes
+  nothing. A client without roots can lift it too, with `prefs.set` to an empty value and then to the folder. A client
+  under roots can't: the folder it sets is confined again, also when it sets it in the Preferences dialog. The app's own
+  folders (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts folder) are not
   confined. These commands that act on a file there are confined: `stroke.arrowheads.edit` and
   `stroke.arrowheads.reload` refuse an arrowheads file outside the read roots, and `stroke.arrowheads.list` gives its
   `file` as `null` there (see [Arrowheads](#arrowheads)); `file.newProfiles.edit` needs read and write access to the

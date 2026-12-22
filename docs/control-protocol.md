@@ -110,9 +110,11 @@ folders the app reads or writes on its own (Additional Fonts Folder, Additional 
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. An Additional
 Fonts Folder or Additional Plug-ins Folder that automation chose under roots stays confined after a restart: the app
 reads only what is inside it, not what links lead to outside it, until the person clears the field in Preferences,
-chooses OK and sets the folder again. When the record saved with such a folder names a different folder, for example
-after two open windows or an earlier version saved different folders, the app does not read it until it is set again
-in the same way. A folder saved without a record, as earlier versions saved it, is read as before. The app's own folders
+chooses OK and sets the folder again. A client without roots can lift the limit with the same steps; when a
+client under roots takes them, the folder it sets is confined again. When the record saved with such a folder names a
+different folder, for example after two open windows or an earlier version saved different folders, the app does not
+read it until it is cleared and set again. A folder saved without a record, as earlier versions saved it, is read as
+before. The app's own folders
 (preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
 the two can still win that race.
