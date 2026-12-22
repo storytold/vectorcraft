@@ -1300,9 +1300,11 @@ fn the_light_color_swatch_opens_the_color_picker_for_the_selected_light() {
     h.set("lights", changed.clone());
     refuses(&mut h, picker, reason);
     assert_eq!(colors(&h.json("lights")), colors(&changed));
+    let picker = press_light_color(&mut h);
+    answer_light_color(&mut h, picker, "#ff8040");
     let before = source(&h);
     h.ok();
-    assert_eq!(colors(&stored(&h, REVOLVE)["lights"]), colors(&changed));
+    assert_eq!(colors(&stored(&h, REVOLVE)["lights"]), [json!("#ff8040"), json!("#112233")]);
     undo(&h);
     assert_eq!(doc(&h), before);
 }
