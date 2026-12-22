@@ -1274,13 +1274,11 @@ impl Session {
             }
         }
         let edits_range = matches!(id, "paint.setFill" | "paint.setStroke")
+            && params.get("item").is_none()
             && !["id", "ids"].iter().any(|key| params.get(*key).is_some_and(|value| !value.is_null()))
             && params.get("defaultsOnly") != Some(&Value::Bool(true));
-        let r = if unmapped_text_range && edits_range {
-            Err(EngineError::Other(crate::tooling::TEXT_EDIT_OUTSIDE_ONE_FRAME.into()))
-        } else {
-            f(self)
-        };
+        let r =
+            if unmapped_text_range && edits_range { Err(EngineError::Other(crate::tooling::TEXT_EDIT_OUTSIDE_ONE_FRAME.into())) } else { f(self) };
         if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
             held.refused = true;
         }
