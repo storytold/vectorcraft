@@ -2221,12 +2221,129 @@ fn custom_mojikumi_signed_boundary_spacing_changes_breaks() {
     assert_eq!(lines[0].0, 1);
 }
 
+/// A break after a space is measured without the space, which is not drawn at the end of its line,
+/// and with the spacing the last character drawn has there. A break which that spacing makes too
+/// wide is not taken.
+#[test]
+fn a_break_after_a_space_is_measured_without_the_space() {
+    use KinsokuShoriType::PushOutOnly;
+    let end = |text: &str, glyphs: &[SGlyph], width: f64, credits: &[f64]| {
+        break_line(text, glyphs, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::None, PushOutOnly, false, false, credits, None).0
+    };
+    let words = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 10.0, 'B'), (3, 1, 5.0, ' '), (4, 1, 10.0, 'C')]);
+    assert_eq!(end("A B C", &words, 25.0, &[]), 4);
+    assert_eq!(end("A B C", &words, 24.0, &[]), 2);
+    let mut marked = words;
+    marked[2].no_break = true;
+    marked[3].no_break = true;
+    assert_eq!(end("A B C", &marked, 25.0, &[]), 4, "a No Break run that ends in a space");
+
+    let text = "一二 三";
+    let mut glyphs = full_width(text);
+    glyphs[2].adv = 5.0;
+    let credits = [-10.0, -10.0, 0.0, -10.0];
+    assert_eq!(end(text, &glyphs, 30.0, &credits), 3);
+    assert_eq!(end(text, &glyphs, 25.0, &credits), 1);
+    assert_eq!(end(text, &glyphs, 15.0, &credits), 1);
+    // 一 with its own spacing is too wide, so the line ends inside the word after it, which fits.
+    assert_eq!(end("一ABC", &full_width("一ABC"), 25.0, &[-20.0, 0.0, 0.0, 0.0]), 2);
+    // 」 starts no line, so the only break after A is inside the run of spaces, where A has its spacing.
+    let text = "一A  」";
+    let (glyphs, credits, none) = (full_width(text), [0.0, -10.0], Burasagari::None);
+    let ended = break_line(text, &glyphs, 0, 25.0, &[], 36.0, 0.0, None, none, Kinsoku::Hard, PushOutOnly, false, false, &credits, None);
+    assert_eq!(ended.0, 1);
+}
+
+/// A word is still hyphenated when the break before it is too wide with the spacing there.
+#[test]
+fn a_word_after_a_break_that_does_not_fit_is_still_hyphenated() {
+    use super::breaking::{CustomGap, break_line_with_mojikumi};
+
+    let opts = HyphenationOptions::default();
+    let mut glyphs = full_width("A happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    let credits = [-100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let hyphenate = Some((&opts, 0.0));
+    let push_out = KinsokuShoriType::PushOutOnly;
+    let ended =
+        break_line("A happen", &glyphs, 0, 60.0, &[], 36.0, 0.0, hyphenate, Burasagari::None, Kinsoku::None, push_out, false, false, &credits, None);
+    assert_eq!(ended, (5, true));
+
+    // The hyphen takes the place of the whole gap after the first p, past its 2 pt advance.
+    let mut glyphs = full_width("happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    glyphs[2].adv = 2.0;
+    let width = 17.5 + crate::shape::hyphen_glyph(&glyphs[2]).adv;
+    let mut gaps = [None; 6];
+    gaps[2] = Some(CustomGap { change: 5.0, shrink: 0.0 });
+    let hanging = Burasagari::None;
+    let ended = break_line_with_mojikumi(
+        "happen",
+        &glyphs,
+        0,
+        width,
+        &[],
+        36.0,
+        0.0,
+        hyphenate,
+        hanging,
+        Kinsoku::None,
+        push_out,
+        false,
+        false,
+        &[],
+        None,
+        &gaps,
+    );
+    assert_eq!(ended, (3, true));
+}
+
+/// The single-line composer reads a run of spaces once, not again from each of them, with and
+/// without spacing at the line's end.
+#[test]
+fn a_run_of_spaces_is_read_in_proportion_to_its_length() {
+    let work = |spaces: usize, credit: f64| {
+        let text = format!("A{}B", " ".repeat(spaces));
+        let glyphs = full_width(&text);
+        let credits = vec![credit; glyphs.len()];
+        let before = crate::layout::layout_work();
+        let (end, _) = break_line(
+            &text,
+            &glyphs,
+            0,
+            25.0,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::None,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            &credits,
+            None,
+        );
+        assert_eq!(end, spaces + 1);
+        crate::layout::layout_work() - before
+    };
+    for credit in [0.0, -1.0, 1.0] {
+        let (short, long) = (work(100, credit), work(1000, credit));
+        assert!(long <= short * 11, "{credit}: {short} steps, then {long} for ten times the spaces");
+    }
+}
+
 #[test]
 fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
-    use super::breaking::break_line_with_mojikumi;
+    use super::breaking::{CustomGap, break_line_with_mojikumi};
     let text = "あい、う";
     let glyphs = full_width(text);
     let end = |shrink: &[Option<f64>]| {
+        let gaps: Vec<_> = shrink.iter().map(|gap| gap.map(|shrink| CustomGap { change: 0.0, shrink })).collect();
         break_line_with_mojikumi(
             text,
             &glyphs,
@@ -2243,7 +2360,7 @@ fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
             false,
             &[],
             None,
-            shrink,
+            &gaps,
         )
         .0
     };

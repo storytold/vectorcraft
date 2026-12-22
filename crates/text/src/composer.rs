@@ -168,6 +168,8 @@ pub(crate) struct CustomSpacing {
     pub pair: Option<(f64, f64)>,
     pub start: (f64, f64),
     pub end: (f64, f64),
+    /// What a line ending in a hyphen after the glyph takes off its advance.
+    pub hyphen: f64,
 }
 
 /// Compose the paragraph `g` into lines. `width(k)` is the available width of line `k`;
@@ -291,8 +293,13 @@ pub(crate) fn compose_with<M: Measure>(
             let Some(a) = nodes.get(ai) else { continue };
             let t = trim(bp.end, a.pos);
             let credit = start_credit(a.pos);
-            // A hyphen ends the line in place of the boundary spacing after its last character.
-            let end = if hyphen || t <= a.pos { 0.0 } else { line_end_credit(t) };
+            // A hyphen ends the line in place of the boundary spacing after its last character. The
+            // change a custom set made to the gap the hyphen splits is still taken off.
+            let end = match t.checked_sub(1).filter(|&k| k >= a.pos) {
+                None => 0.0,
+                Some(k) if hyphen => custom.get(k).map_or(0.0, |gap| gap.hyphen),
+                Some(_) => line_end_credit(t),
+            };
             let natural = w[t] - w[a.pos] - credit - end + bp.hyphen;
             // A line that can't be set (no room left in the frame) ends this node's reach, unless a
             // longer line may be placed elsewhere (a taller line steps down the frame by its own

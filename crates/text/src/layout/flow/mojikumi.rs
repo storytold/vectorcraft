@@ -166,7 +166,7 @@ mod tests {
 
     use craft_geom::{PathData, Point, Rect};
     use kurbo::Shape;
-    use vectorcraft_doc::{CharStyle, Justify, Mojikumi, MojikumiSpacing, SingleWordJustify, TextKind, TextObject};
+    use vectorcraft_doc::{CharStyle, Composer, Justify, Mojikumi, MojikumiSpacing, SingleWordJustify, TextKind, TextObject};
 
     use super::{MojikumiClass, MojikumiSet, PairSpacing, fit_pairs};
     use crate::{FontDb, layout};
@@ -249,6 +249,107 @@ mod tests {
         assert_eq!(custom.glyphs.len(), 2);
         assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 2.0).abs() < 0.01);
         assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 3.0).abs() < 0.01);
+    }
+
+    /// The last line of Justify Left type and a word set with Single Word Justification's Align Left
+    /// are not spread, but the every-line composer closes their gaps to fit them on one line.
+    #[test]
+    fn an_aligned_line_closes_custom_mojikumi_gaps_to_fit() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let width = original.lines[0].x1 - original.lines[0].x0 + 5.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        let mut set = MojikumiSet::new("Line end".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        for (justify, single_word) in [(Justify::JustifyLeft, SingleWordJustify::FullJustify), (Justify::JustifyAll, SingleWordJustify::AlignLeft)] {
+            text.para.justify = justify;
+            text.para.justification.single_word = single_word;
+            let custom = layout(FontDb::global(), &text);
+            assert_eq!(custom.lines.len(), 1);
+            let line = &custom.lines[0];
+            assert!((line.x1 - line.x0 - width).abs() < 0.01, "{justify:?}: {} in {width}", line.x1 - line.x0);
+        }
+    }
+
+    /// An aligned line whose characters fit keeps its gaps when only the tracking after its last
+    /// character passes the frame's edge.
+    #[test]
+    fn tracking_after_an_aligned_line_closes_no_custom_mojikumi_gap() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, tracking: 100.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        assert!(line.trailing > 1.5, "tracking follows the line's last character: {}", line.trailing);
+        let width = line.x1 - line.x0 - line.trailing + 11.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let mut set = MojikumiSet::new("Line end".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 500, 500, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 10.0).abs() < 0.01);
+    }
+
+    /// A right-aligned line whose gaps cannot close far enough keeps its right edge at the frame's.
+    #[test]
+    fn a_line_too_wide_for_its_custom_mojikumi_gaps_keeps_its_alignment() {
+        use MojikumiClass::{LineEnd, WesternDigit};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, tracking: -100.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let line = &original.lines[0];
+        assert!(line.trailing < -1.5, "tracking closes the line's last character up: {}", line.trailing);
+        // The line fits with its last tracking and is a point too wide as it is drawn, without it.
+        let width = line.x1 - line.x0 - line.trailing - 1.0;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.composer = Composer::EveryLine;
+        text.para.justify = Justify::JustifyRight;
+        let mut set = MojikumiSet::new("Fixed".into(), Mojikumi::None);
+        set.set_spacing(WesternDigit, LineEnd, MojikumiSpacing::new(0, 0, 0, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.lines.len(), 1);
+        let last = &custom.glyphs[1];
+        let right = last.origin.x + last.advance - custom.lines[0].trailing;
+        assert!((right - width).abs() < 0.01, "right edge at {right} in a {width} wide frame");
+    }
+
+    /// A hyphenated line takes neither the set's line-end spacing after its last letter nor the
+    /// change to the gap the hyphen splits: it is as wide as the same letters and a hyphen typed.
+    #[test]
+    fn a_hyphen_takes_the_place_of_custom_mojikumi_line_end_spacing() {
+        use MojikumiClass::{LineEnd, WesternLetter};
+
+        let mut set = MojikumiSet::new("Hyphen".into(), Mojikumi::None);
+        // The gap is wider than a hyphen: the last letter fits only with the hyphen in its place.
+        set.set_spacing(WesternLetter, WesternLetter, MojikumiSpacing::new(500, 500, 500, 0).unwrap());
+        set.set_spacing(WesternLetter, LineEnd, MojikumiSpacing::new(500, 500, 500, 0).unwrap());
+        let mut text = TextObject::point(Point::ZERO, "hyphen-", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para.mojikumi_set = Some(Arc::new(set));
+        let typed = layout(FontDb::global(), &text);
+        let typed = typed.lines[0].x1 - typed.lines[0].x0;
+
+        let para = text.para.clone();
+        text = TextObject::point(Point::ZERO, "hyphenation", CharStyle { size: 20.0, ..CharStyle::default() });
+        text.para = para;
+        text.para.hyphenate = true;
+        text.para.justify = Justify::Left;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, typed + 2.0, 100.0).to_path(0.1)) };
+        crate::hyphen::with_hyphenation_exceptions_for_test("hyphen-ation", || {
+            for composer in [Composer::SingleLine, Composer::EveryLine] {
+                text.para.composer = composer;
+                let custom = layout(FontDb::global(), &text);
+                let line = &custom.lines[0];
+                assert_eq!(line.end, "hyphen".len(), "{composer:?}");
+                assert!((line.x1 - line.x0 - typed).abs() < 1.0, "{composer:?}: {} for {typed}", line.x1 - line.x0);
+            }
+        });
     }
 
     #[test]
