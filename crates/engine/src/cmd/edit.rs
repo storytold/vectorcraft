@@ -59,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Compare with Image",
             [],
             None,
-            "{path: an image file (PNG, JPEG, WebP, TIFF or BMP), artboard?: index=0, background?: \"#rrggbb\"=\"#ffffff\" (the render and the image are both flattened on it), threshold?: 0.08 (0–1), diffPath?: a PNG to write (each pixel's absolute R, G and B differences)} render the artboard at the image's size (the image's width in pixels over the artboard's width in points), drawn as document.export draws a PNG (linked images and placed documents from their files), and compare it with the image; an image whose height differs by more than a pixel from the artboard's height at that scale is refused (not in the browser) → {width, height, rmse: the root mean square of the R, G and B differences, 0–1 (6 decimals), over: the pixels with a channel that differs by more than threshold, total: the pixels, threshold, diffPath?, warnings?: as a PNG export's (type that doesn't fit its frame, an image that couldn't be decoded, type in a font or style that isn't available, previews drawn because a linked file can't be read)}",
+            "{path: an image file (PNG, JPEG, WebP, TIFF or BMP), artboard?: index=0, background?: \"#rrggbb\"=\"#ffffff\" (the render and the image are both flattened on it), threshold?: 0.08 (0–1), diffPath?: a PNG to write (each pixel's absolute R, G and B differences)} render the artboard at the image's size (the image's width in pixels over the artboard's width in points), drawn as document.export draws a PNG (linked images and placed documents from their files, the artboard's background color behind its art, without the temporary layer of symbol or opacity mask editing, pure CMYK black as the blackOutput preference sets it), and compare it with the image; an image whose height differs by more than a pixel from the artboard's height at that scale is refused (not in the browser) → {width, height, rmse: the root mean square of the R, G and B differences, 0–1 (6 decimals), over: the pixels with a channel that differs by more than threshold, total: the pixels, threshold, diffPath?, warnings?: as a PNG export's (type that doesn't fit its frame, an image that couldn't be decoded, type in a font or style that isn't available, previews drawn because a linked file can't be read)}",
             has_doc,
             doc_compare
         ),
@@ -452,12 +452,13 @@ fn select_found(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<Value> {
 }
 
 /// Render an artboard at an image's size, drawn as a PNG export draws it (linked images and placed
-/// documents from their files, with the export's warnings), and measure how far the
-/// two are apart: both flattened on `background`, the root mean square of the R, G and B
+/// documents from their files, the artboard's background color behind its art, without the layer of
+/// symbol or opacity mask editing, with the export's warnings), and measure how far the two are
+/// apart: both flattened on `background`, the root mean square of the R, G and B
 /// differences (0–1), and the pixels with a channel that differs by more than `threshold`.
 #[cfg(not(target_arch = "wasm32"))]
 fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
-    use vectorcraft_render::encode::{RasterExportOptions, RasterFormat, png};
+    use vectorcraft_render::encode::png;
     const C: &str = "document.compare";
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
     let diff_path = match p.get("diffPath") {
@@ -482,10 +483,9 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
     let count = doc.artboards.len();
     let i = opt_u64(p, C, "artboard")?.unwrap_or(0);
-    let region = usize::try_from(i)
+    let (artboard, region) = usize::try_from(i)
         .ok()
-        .and_then(|i| doc.artboards.get(i))
-        .map(|a| a.rect)
+        .and_then(|i| Some((i, doc.artboards.get(i)?.rect)))
         .ok_or_else(|| bad(C, format!("no artboard {i} (0-based; the document has {count})")))?;
     if let Some(d) = diff_path {
         crate::file_access::check_write(d).map_err(EngineError::Other)?;
@@ -506,11 +506,12 @@ fn doc_compare(s: &mut Session, p: &Value) -> Result<Value> {
     vectorcraft_render::raster_size(region, scale).map_err(|e| bad(C, e))?;
     vectorcraft_render::raster_size(craft_geom::Rect::new(0.0, 0.0, f64::from(iw), f64::from(ih)), 1.0).map_err(|e| bad(C, e))?;
     let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
-    let opts = RasterExportOptions { background: Some(background), ..Default::default() }.render_options(RasterFormat::Png);
+    let opts = super::rasterfx::png_export_render_options(s, background);
     // As a PNG export draws it (linked images and placed documents from their files, not the
-    // previews saved for them), with the notes it gives.
+    // previews saved for them, the artboard's color behind the art and no editing layer), with the
+    // notes it gives.
     let (rendered, warnings) =
-        super::rasterfx::with_png_export_warnings(doc, region, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
+        super::rasterfx::with_png_export_warnings(doc, artboard, |full| vectorcraft_render::Renderer::new().render(full, iw, ih, view, &opts));
     // A canceled render stops drawing: the picture is not whole.
     vectorcraft_doc::cancel::check()?;
     let rendered = rendered.to_straight();
@@ -1296,6 +1297,13 @@ pub(crate) fn selected_roots_inside(s: &Session, root: NodeId, members: bool) ->
 /// compound, and ids whose ancestor is also listed, and layers, are dropped.
 pub(crate) fn roots_of(doc: &Document, ids: Vec<NodeId>) -> Vec<NodeId> {
     roots_within(doc, ids, |_, _| false)
+}
+
+/// [`roots_of`] the objects of `ids` that are in `doc`, in paint order whatever the order they are
+/// listed in.
+pub(crate) fn roots_in_paint_order(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let (ids, paths) = placed_in_paint_order(doc, ids);
+    roots_placed(doc, ids, &paths, |_, _| false)
 }
 
 /// [`roots_of`]; a compound path's member listed stays itself when `keep_member` holds for the
