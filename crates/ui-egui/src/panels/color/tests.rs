@@ -297,6 +297,12 @@ fn printable_colors_are_mapped_once_for_each_color_settings() {
     cms::with_active(first, || assert_eq!(printable_color(true, rgb), shown, "the first settings show it as before"));
 }
 
+#[test]
+fn printable_display_preserves_alpha() {
+    let shown = Srgba { a: 0.375, ..Srgba::rgb(0.0, 0.0, 1.0) };
+    assert_eq!(printable_display(true, shown).a, shown.a);
+}
+
 /// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
 #[test]
 fn a_gray_recent_chip_keeps_the_rgb_sliders() {
