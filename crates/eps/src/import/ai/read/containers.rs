@@ -950,6 +950,7 @@ impl<'a> Reader<'a> {
         }
         self.hidden_ids.remove(&id);
         self.after_object = false;
+        self.group_ended = false;
         true
     }
 
