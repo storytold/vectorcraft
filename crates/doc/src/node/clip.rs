@@ -9,6 +9,22 @@ pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 /// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
 pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
+/// What the region of a clipping path takes from the crates above this one
+/// ([`Node::clip_outline_with`]).
+#[derive(Clone, Copy, Default)]
+pub struct ClipHooks<'a> {
+    /// Type as its glyph outlines.
+    pub text: Outliner<'a>,
+    /// The art of a live object, or a path or compound path in it, with its geometry effects
+    /// applied, innermost first (`None` when it has none). An envelope with Distort Appearance
+    /// takes its paths and compound paths from here before it bends them; the effects left on the
+    /// evaluated art apply after that. Without this hook, those effects do not reshape the region.
+    pub live_effects: Outliner<'a>,
+    /// The object is in the art of a live object, where a placed document clips by its art instead
+    /// of its frame.
+    pub in_live: bool,
+}
+
 impl Node {
     /// The filled regions this object clips to as the clipping path of a clip group, in document
     /// space, each with its fill rule: a path, a compound path (with its holes), an image's frame,
@@ -19,9 +35,33 @@ impl Node {
     /// that clips by its members' overlap ([`crate::NodeExtras::clip_intersect`]) is clipped to by
     /// [`Self::clip_parts`], not by these shapes alone.
     pub fn clip_shapes(&self, text: Outliner) -> Vec<(BezPath, FillRule)> {
+        self.clip_shapes_with(ClipHooks { text, ..Default::default() })
+    }
+
+    fn clip_shapes_with(&self, hooks: ClipHooks) -> Vec<(BezPath, FillRule)> {
         let mut out = vec![];
-        self.push_clip_shapes(text, false, &mut out);
+        self.push_clip_shapes(hooks, &mut out);
         out
+    }
+
+    /// Does `found` hold for an object in the source of live object `self` whose art can add to the
+    /// region that `self` clips to? Hidden objects count, as the steps of a blend can show them. The
+    /// art that a nested clip group clips does not.
+    pub fn live_clip_source_has(&self, found: &dyn Fn(&Node) -> bool) -> bool {
+        let members: &[std::sync::Arc<Node>] = match &self.kind {
+            NodeKind::Group { children, clip: true } => children.get(..1).unwrap_or_default(),
+            _ => self.children().map_or(&[], Vec::as_slice),
+        };
+        members.iter().any(|c| found(c) || c.live_clip_source_has(found))
+    }
+
+    /// Can effects in the art of live object `self` reshape the region it clips to: does `found`
+    /// hold for an object in its source ([`Self::live_clip_source_has`]), is it or an object in it a
+    /// distorted Repeater, whose copies take the effects of its boundary, or does it hold a placed
+    /// document, whose art is not looked through?
+    pub fn live_clip_has_effects(&self, found: &dyn Fn(&Node) -> bool) -> bool {
+        let distorted = |n: &Node| matches!(&n.kind, NodeKind::Repeat(r) if r.distorted());
+        distorted(self) || self.live_clip_source_has(&|c| distorted(c) || matches!(c.kind, NodeKind::PlacedDocument(_)) || found(c))
     }
 
     /// Whether this object, as a clipping path, clips to where its members overlap: a plain group
@@ -41,18 +81,23 @@ impl Node {
     /// ([`Self::clips_by_overlap`]) has one part for each visible member, and none when no member
     /// is visible (it then clips to nothing). Anything else has one part, its shapes.
     pub fn clip_parts(&self, text: Outliner) -> Vec<Vec<(BezPath, FillRule)>> {
+        self.clip_parts_with(ClipHooks { text, ..Default::default() })
+    }
+
+    fn clip_parts_with(&self, hooks: ClipHooks) -> Vec<Vec<(BezPath, FillRule)>> {
         match &self.kind {
-            NodeKind::Group { children, clip: true } if self.clips_by_overlap() => children.first().map(|c| c.clip_parts(text)).unwrap_or_default(),
-            NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
-                children.iter().filter(|c| c.visible).map(|c| c.clip_shapes(text)).collect()
+            NodeKind::Group { children, clip: true } if self.clips_by_overlap() => {
+                children.first().map(|c| c.clip_parts_with(hooks)).unwrap_or_default()
             }
-            _ => vec![self.clip_shapes(text)],
+            NodeKind::Group { children, clip: false } if self.clips_by_overlap() => {
+                children.iter().filter(|c| c.visible).map(|c| c.clip_shapes_with(hooks)).collect()
+            }
+            _ => vec![self.clip_shapes_with(hooks)],
         }
     }
 
-    /// [`Self::clip_shapes`]. In the art of a live object (`in_live`), a placed document clips by
-    /// its art instead of its frame.
-    fn push_clip_shapes(&self, text: Outliner, in_live: bool, out: &mut Vec<(BezPath, FillRule)>) {
+    /// [`Self::clip_shapes`] with everything `hooks` supplies.
+    fn push_clip_shapes(&self, hooks: ClipHooks, out: &mut Vec<(BezPath, FillRule)>) {
         match &self.kind {
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. } => {}
             NodeKind::Path { path, rule, .. } => out.push((path.to_bezpath(), *rule)),
@@ -65,17 +110,17 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } => {
                 if let Some(c) = children.first() {
-                    c.push_clip_shapes(text, in_live, out);
+                    c.push_clip_shapes(hooks, out);
                 }
             }
             NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
                 for c in children.iter().skip(usize::from(self.extras().shaper.is_some())).filter(|c| c.visible) {
-                    c.push_clip_shapes(text, in_live, out);
+                    c.push_clip_shapes(hooks, out);
                 }
             }
             NodeKind::Text(_) => {
-                if let Some(o) = text.and_then(|f| f(self)) {
-                    o.push_clip_shapes(None, in_live, out);
+                if let Some(o) = hooks.text.and_then(|f| f(self)) {
+                    o.push_clip_shapes(ClipHooks { text: None, ..hooks }, out);
                 }
             }
             NodeKind::Image(im) => {
@@ -86,7 +131,7 @@ impl Node {
                 };
                 out.push((frame, FillRule::NonZero));
             }
-            NodeKind::PlacedDocument(p) if !in_live => {
+            NodeKind::PlacedDocument(p) if !hooks.in_live => {
                 let frame = shapes::rectangle(p.natural()).transformed(p.xf);
                 out.push((frame.to_bezpath(), FillRule::NonZero));
             }
@@ -95,7 +140,7 @@ impl Node {
             | NodeKind::Mesh(_)
             | NodeKind::Repeat(_)
             | NodeKind::Intertwine { .. }
-            | NodeKind::PlacedDocument(_) => self.push_live_clip_shapes(text, out),
+            | NodeKind::PlacedDocument(_) => self.push_live_clip_shapes(hooks, out),
         }
     }
 
@@ -103,13 +148,33 @@ impl Node {
     /// its art are evaluated only where they add to the region. All of them count against one
     /// [`crate::live::MAX_GENERATED`]; one past it adds nothing
     /// ([`crate::live::generation_refusals`]).
-    fn push_live_clip_shapes(&self, text: Outliner, out: &mut Vec<(BezPath, FillRule)>) {
+    fn push_live_clip_shapes(&self, hooks: ClipHooks, out: &mut Vec<(BezPath, FillRule)>) {
         use crate::live::{Hooks, MAX_GENERATED, expanded_clip_group, with_generation_budget};
 
-        let hooks = Hooks { outline: text, clipping: true, visible_appearance_only: true, without_masks: true, ..Default::default() };
+        let bake = |n: &Node| {
+            let shape = matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+            hooks.live_effects.filter(|_| shape).and_then(|f| f(n))
+        };
+        let bake: Outliner = Some(&bake);
+        // The effects of type apply to its bent glyphs, as they do where it paints: they go on a
+        // group of them, which `bake` leaves alone.
+        let text = |n: &Node| {
+            let glyphs = hooks.text.and_then(|f| f(n))?;
+            Some(if n.appearance.effects.is_empty() { glyphs } else { Node::group(n.id, vec![std::sync::Arc::new(glyphs)]) })
+        };
+        let live = Hooks {
+            outline: Some(&text),
+            clipping: true,
+            appearance: bake,
+            clip_appearance: bake,
+            visible_appearance_only: true,
+            without_masks: true,
+            ..Default::default()
+        };
         with_generation_budget(MAX_GENERATED, || {
-            if let Some(art) = expanded_clip_group(self, hooks) {
-                art.push_clip_shapes(text, true, out);
+            if let Some(art) = expanded_clip_group(self, live) {
+                let applied = hooks.live_effects.and_then(|f| f(&art));
+                applied.as_ref().unwrap_or(&art).push_clip_shapes(ClipHooks { in_live: true, ..hooks }, out);
             }
         });
     }
@@ -121,12 +186,18 @@ impl Node {
     /// members' regions intersected by `intersect` (filled non-zero). `None` when there is nothing
     /// to clip by, members that do not overlap included: the clipped art is then hidden.
     pub fn clip_outline(&self, text: Outliner, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
+        self.clip_outline_with(ClipHooks { text, ..Default::default() }, unite, intersect)
+    }
+
+    /// [`Self::clip_outline`] with everything `hooks` supplies: the geometry effects in the live
+    /// objects it clips by can reshape the region too.
+    pub fn clip_outline_with(&self, hooks: ClipHooks, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
         let one = |mut shapes: Vec<(BezPath, FillRule)>| match shapes.len() {
             0 => None,
             1 => shapes.pop(),
             _ => Some((unite(&shapes), FillRule::NonZero)),
         };
-        let mut parts = self.clip_parts(text);
+        let mut parts = self.clip_parts_with(hooks);
         if parts.len() == 1 {
             return parts.pop().and_then(one);
         }

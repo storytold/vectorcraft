@@ -188,7 +188,7 @@ impl Drop for InRepeater {
 }
 
 /// Whether `n` is a Repeater that applies its boundary's effects to its copies.
-fn is_distorted_repeater(n: &Node) -> bool {
+pub(crate) fn is_distorted_repeater(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
 }
 
@@ -520,10 +520,15 @@ fn bake_distorted_repeater(d: &mut Document, n: &Node) -> Option<Node> {
     Some(bake_node(d, &m).unwrap_or(m))
 }
 
+/// Whether the export charges a new expansion to the shared Repeater allowance.
+pub(crate) fn can_charge_repeaters() -> bool {
+    !IN_REPEATER.with(std::cell::Cell::get) && !UNWRITTEN.with(std::cell::Cell::get)
+}
+
 /// `bake` run for a distorted Repeater, with the objects it generates, the live objects in the
 /// copies included, charged to [`REPEATER_LEFT`]. `None` when they do not fit there; the Repeater
 /// then stays as it is.
-fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
+pub(crate) fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let _inside = InRepeater::enter();
@@ -756,7 +761,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         return None;
     }
     // A distorted Repeater is charged once, whichever of its effects is baked first below.
-    if is_distorted_repeater(n) && !IN_REPEATER.with(|c| c.get()) && !UNWRITTEN.with(|c| c.get()) {
+    if is_distorted_repeater(n) && can_charge_repeaters() {
         return charged_to_repeaters(|| bake_object(d, n));
     }
     if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
@@ -899,7 +904,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         let mut m = n.clone();
         // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
-        // compound path's paths before the compound path's own ([`crate::clip::with_clip_effects_applied`]);
+        // compound path's paths before the compound path's own ([`crate::clip::clip_for_bake`]);
         // the pieces it is made of then get ids of their own.
         let clip = usize::from(n.clips());
         let baked: Vec<Arc<Node>> = ch
@@ -908,7 +913,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             .map(|(i, c)| {
                 let baked = if i < clip {
                     baked_with_lobes(|| {
-                        let a = crate::clip::with_clip_effects_applied(c)?;
+                        let a = crate::clip::clip_for_bake(c)?;
                         let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
                         fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
                         Some(a)
@@ -916,7 +921,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
                 } else {
                     None
                 };
-                baked.or_else(|| one_deeper(|| bake_node(d, c))).map_or_else(|| c.clone(), Arc::new)
+                baked.or_else(|| one_deeper(|| bake_clip_fallback(d, c, i < clip))).map_or_else(|| c.clone(), Arc::new)
             })
             .collect();
         if let Some(ch) = m.children_mut() {
@@ -989,11 +994,21 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
+/// Bake an original clipping path within the shared allowance when its container or live source
+/// can evaluate a distorted Repeater before the Repeater reaches `bake_object`.
+fn bake_clip_fallback(d: &mut Document, n: &Node, clipping: bool) -> Option<Node> {
+    if clipping && !is_distorted_repeater(n) && can_charge_repeaters() && crate::clip::clips_by_distorted_repeater(n) {
+        charged_to_repeaters(|| bake_node(d, n))
+    } else {
+        bake_node(d, n)
+    }
+}
+
 /// `m`, art evaluated from an object, with its children baked and then given ids of their own (the
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
 /// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`crate::clip::with_clip_effects_applied`]).
+/// canvas clips by it ([`crate::clip::clip_for_bake`]).
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
     let mut seen = std::collections::HashSet::from([m.id]);
     let clip = usize::from(m.clips() && !m.children().and_then(|ch| ch.first()).is_some_and(|c| matches!(c.kind, NodeKind::Text(_))));
@@ -1002,8 +1017,10 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let c = (i < clip).then(|| crate::clip::with_clip_effects_applied(&c)).flatten().unwrap_or_else(|| Arc::unwrap_or_clone(c));
-            let mut c = one_deeper(|| bake_node(d, &c)).unwrap_or(c);
+            let applied = (i < clip).then(|| crate::clip::clip_for_bake(&c)).flatten();
+            let fallback = applied.is_none() && i < clip;
+            let c = applied.unwrap_or_else(|| Arc::unwrap_or_clone(c));
+            let mut c = one_deeper(|| bake_clip_fallback(d, &c, fallback)).unwrap_or(c);
             fresh_ids(d, &mut c, &mut seen);
             Arc::new(c)
         })
@@ -1277,7 +1294,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     if !text {
         return None;
     }
-    let mut m = crate::reshape::evaluated(Some(d), n);
+    let preserved = crate::clip::preserve_live_clips(n);
+    let mut m = crate::reshape::evaluated(Some(d), preserved.as_ref().unwrap_or(n));
     let mut kept = false;
     keep(d, &mut m, &moves, false, &mut kept);
     if !kept {

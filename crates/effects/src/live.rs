@@ -58,7 +58,7 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
 
 /// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
 /// its paints and clipping geometry.
-pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
+pub fn bake_clip_appearance(n: &Node) -> Option<Node> {
     match n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
         _ => None,

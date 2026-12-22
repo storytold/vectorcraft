@@ -2447,7 +2447,7 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
         }),
         Some(ClipPlace::Inside) => {
             let items = !d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, items, seen, keep)
+            clip_member_expandable(n, &|id| keep.contains(id)) && clip_region_holds_plugin_effect(d, n, items, false, seen, keep)
         }
         None => holds_plugin_effect(d, n, false, seen, keep),
     })
@@ -2455,24 +2455,39 @@ fn target_holds_plugin_effect(d: &Document, id: NodeId, seen: &mut HashSet<Strin
 
 /// Check the clipping region and any paint expanded as ordinary art.
 fn clip_holds_plugin_effect(d: &Document, clip: &Node, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
-    clip_region_holds_plugin_effect(d, clip, true, seen, keep) || (effects::clip_paints(clip) && holds_plugin_effect(d, clip, true, seen, keep))
+    clip_region_holds_plugin_effect(d, clip, true, false, seen, keep)
+        || (effects::clip_paints(clip) && holds_plugin_effect(d, clip, true, seen, keep))
 }
 
 /// Does a clipping region hold a plug-in effect? Everything in a group or layer with a geometry
 /// effect counts, the art that a clip group in it clips included, as that effect is baked into each
 /// member. A group that clips by the overlap of its members has the overlap reshaped instead. The
 /// effects of a path's or compound path's fills and strokes shape the region, shown or hidden; with
-/// `items` unset (the paths of a compound path) they do not, nor do those of type.
-fn clip_region_holds_plugin_effect(d: &Document, clip: &Node, items: bool, seen: &mut HashSet<String>, keep: &HashSet<NodeId>) -> bool {
+/// `items` unset (the paths of a compound path) they do not, nor do those of type. The effects in a
+/// live object's contributing sources count when its own or an enclosing geometry effect bakes
+/// its region (`bakes_region` records an enclosing effect).
+fn clip_region_holds_plugin_effect(
+    d: &Document,
+    clip: &Node,
+    items: bool,
+    bakes_region: bool,
+    seen: &mut HashSet<String>,
+    keep: &HashSet<NodeId>,
+) -> bool {
     let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::plugin_id(&e.id).is_some();
     let compound = matches!(clip.kind, NodeKind::Compound { .. });
-    clip.appearance.effects.iter().any(plugin)
-        || (items && (compound || matches!(clip.kind, NodeKind::Path { .. })) && clip.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
-        || (is_container(clip)
-            && effects::has_geometry(&clip.appearance.effects)
-            && !clip.clips_by_overlap()
-            && holds_plugin_effect(d, clip, true, seen, keep))
-        || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, seen, keep))
+    let own = |n: &Node, items: bool| {
+        n.appearance.effects.iter().any(plugin)
+            || (items
+                && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+                && n.appearance.items.iter().any(|i| i.effects().iter().any(plugin)))
+    };
+    let geometry = effects::has_geometry(&clip.appearance.effects);
+    let bakes_region = bakes_region || geometry;
+    own(clip, items)
+        || (vectorcraft_doc::live::is_live(clip) && bakes_region && clip.live_clip_source_has(&|c| own(c, true)))
+        || (is_container(clip) && geometry && !clip.clips_by_overlap() && holds_plugin_effect(d, clip, true, seen, keep))
+        || effects::clip_members(clip).any(|(_, c)| clip_region_holds_plugin_effect(d, c, items && !compound, bakes_region, seen, keep))
 }
 
 /// Does `n` or its drawable type path have a visible plug-in effect of its own, or on a visible fill or stroke?

@@ -2251,7 +2251,8 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 }
 
 /// Does contributing clipping geometry have a visible effect of its own or on a fill or stroke?
-/// Hidden group members and the artwork of nested clip groups do not contribute.
+/// Hidden group members and the artwork of nested clip groups do not contribute. A live object
+/// counts when the art it evaluates to can hold one ([`Node::live_clip_has_effects`]).
 fn has_effects(clip: &Node) -> bool {
     let mut nodes = vec![clip];
     while let Some(n) = nodes.pop() {
@@ -2264,6 +2265,7 @@ fn has_effects(clip: &Node) -> bool {
                 nodes.extend(children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible).map(|c| c.as_ref()));
             }
             NodeKind::Compound { children, .. } => nodes.extend(children.iter().map(|c| c.as_ref())),
+            _ if crate::live::is_live(n) && n.live_clip_has_effects(&has_own_effects) => return true,
             _ => {}
         }
     }

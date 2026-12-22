@@ -1681,6 +1681,47 @@ fn safe_mode_preflight_checks_the_paths_of_a_clipping_group() {
     assert!(!target_holds(pieces));
 }
 
+/// An enclosing geometry effect bakes the contributing sources of a live clipping object.
+#[test]
+fn safe_mode_preflight_checks_live_sources_in_an_overlap_mask() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    let shape = || craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+    let mut source = Node::path(NodeId(101), shape(), Appearance::default_art());
+    source.appearance.effects.push(Effect { id: "plugin.test.clip".into(), params: json!({}), visible: true });
+    let other = Arc::new(Node::path(NodeId(102), shape(), Appearance::default_art()));
+    let mut blend = Node::new(NodeId(103), NodeKind::Blend { children: vec![Arc::new(source), other], spec: Box::default() });
+    let geometry = Effect { id: "path.offsetPath".into(), params: json!({}), visible: true };
+    let d = Document::new(100.0, 100.0);
+    let holds = |n: &Node| super::clip_holds_plugin_effect(&d, n, &mut Default::default(), &Default::default());
+    let overlap = |blend: &Node| {
+        let nested = Node::group(NodeId(104), vec![Arc::new(blend.clone())]);
+        let member = Arc::new(Node::path(NodeId(107), shape(), Appearance::default_art()));
+        let mut mask = Node::group(NodeId(105), vec![Arc::new(nested), member]);
+        mask.extras_mut().clip_intersect = true;
+        mask
+    };
+
+    let mut mask = overlap(&blend);
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true });
+    assert!(!holds(&mask));
+    mask.appearance.effects.push(geometry.clone());
+    assert!(holds(&mask));
+    mask.appearance.effects[1].visible = false;
+    assert!(!holds(&mask));
+
+    // The effect can also be on a clip group whose clipping path is the overlap.
+    let art = Arc::new(Node::path(NodeId(108), shape(), Appearance::default_art()));
+    let mut outer = Node::new(NodeId(106), NodeKind::Group { children: vec![Arc::new(overlap(&blend)), art], clip: true });
+    outer.appearance.effects.push(geometry.clone());
+    assert!(holds(&outer));
+
+    // A live object's own geometry effect also bakes its source region.
+    blend.appearance.effects.push(geometry);
+    assert!(holds(&blend));
+}
+
 /// A partial expansion must not change a random frame effect's seed when its image is over budget.
 #[test]
 fn type_path_review_expansion_budget_preserves_seeded_frame() {

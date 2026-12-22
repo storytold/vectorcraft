@@ -3,6 +3,7 @@
 
 use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
+use vectorcraft_doc::node::ClipHooks;
 use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
@@ -10,7 +11,9 @@ use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
 /// reshape the region, as they reshape what it paints, and so do the geometry effects of a path's
 /// fills and strokes: the region is then the union of the paths they give, as an export bakes them.
-/// A group made a clipping path by Make Clipping Mask clips by where its visible members overlap
+/// So do the geometry effects in a live object: an envelope with Distort Appearance bends its paths
+/// with their effects applied, and the other effects apply to the evaluated art. A group made a
+/// clipping path by Make Clipping Mask clips by where its visible members overlap
 /// ([`Node::clip_parts`]). `None` when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     reshaped_clip_outline(clip).unwrap_or_else(|| geometric_clip_outline(clip))
@@ -50,15 +53,69 @@ pub fn clip_outline_for_output(clip: &Node) -> Option<(BezPath, FillRule)> {
 
 /// [`clip_outline`] of a clipping path that a live geometry effect reshapes, or that clips by its
 /// members' overlap ([`Node::clips_by_overlap`]), which needs booleans to measure; `None` when
-/// neither: nothing `clip` clips by has a geometry effect of its own or on a fill or stroke, and it
-/// does not clip by an overlap. A hidden member of a group or layer does not clip, so its effects
-/// are not counted.
+/// neither: nothing `clip` clips by has a geometry effect of its own or on a fill or stroke, no
+/// live object it clips by can hold one ([`Node::live_clip_has_effects`]), and it does not clip by
+/// an overlap. A hidden member of a group or layer does not clip, so its effects are not counted.
 pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>> {
-    let outline = |m: &Node| m.clip_outline(Some(&outline_text), &unite, &intersect);
-    match clip_effects_applied(clip, true, || true) {
-        Some(m) => Some(outline(&m)),
-        None => clip.clips_by_overlap().then(|| outline(clip)),
+    let applied = clip_effects_applied(clip, true, || true, false, false);
+    if applied.is_none() && !clip.clips_by_overlap() && !live_member_has(clip, &|n| n.live_clip_has_effects(&has_clip_geometry)) {
+        return None;
     }
+    let hooks = ClipHooks { text: Some(&outline_text), live_effects: Some(&live_effects_applied), in_live: false };
+    Some(applied.as_ref().unwrap_or(clip).clip_outline_with(hooks, &unite, &intersect))
+}
+
+/// `n`, in the art of a live object, with its geometry effects applied
+/// ([`ClipHooks::live_effects`]).
+fn live_effects_applied(n: &Node) -> Option<Node> {
+    clip_effects_applied(n, true, || true, true, false)
+}
+
+/// Does `found` hold for a live object that `clip` clips by, itself or a member of its groups at
+/// any depth ([`clip_members`])?
+fn live_member_has(clip: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
+    if vectorcraft_doc::live::is_live(clip) { found(clip) } else { clip_members(clip).any(|(_, c)| live_member_has(c, found)) }
+}
+
+/// Has `n` a visible geometry effect that reshapes the region it clips to: its own, or one on a
+/// fill or stroke of a path or compound path?
+fn has_clip_geometry(n: &Node) -> bool {
+    crate::has_geometry(&n.appearance.effects)
+        || (matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && n.appearance.items.iter().any(|i| crate::has_geometry(crate::bake::item_effects(i))))
+}
+
+/// Does `clip` clip by a live object whose source has geometry effects, or a distorted Repeater?
+/// Baked in the source, they would change what the live object evaluates: the box an envelope bends,
+/// the steps of a blend between keys with different effects or the spacing of a repeat's copies.
+fn clips_by_live_source_with_effects(clip: &Node) -> bool {
+    live_member_has(clip, &|n| n.live_clip_source_has(&|c| matches!(&c.kind, NodeKind::Repeat(r) if r.distorted()) || has_clip_geometry(c)))
+}
+
+/// Whether the clipping region depends on a distorted Repeater, directly or through a live source.
+pub(crate) fn clips_by_distorted_repeater(clip: &Node) -> bool {
+    use crate::bake::is_distorted_repeater;
+    live_member_has(clip, &|c| is_distorted_repeater(c) || c.live_clip_source_has(&is_distorted_repeater))
+}
+
+/// Clipping path `clip` of a clip group for an export to bake: [`with_clip_effects_applied`], or a
+/// path of the region the canvas clips to when it clips by a live object whose source has geometry
+/// effects. All evaluation of a clip that depends on a distorted Repeater shares the export's
+/// Repeater allowance. `None` when nothing changes it or the allowance refuses the evaluation.
+pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
+    use crate::bake::{can_charge_repeaters, charged_to_repeaters};
+    use vectorcraft_doc::live::generation_refusals;
+
+    let bake = || {
+        let applied = with_clip_effects_applied(clip);
+        let n = applied.as_ref().unwrap_or(clip);
+        if !clips_by_live_source_with_effects(n) {
+            return applied;
+        }
+        let before = generation_refusals();
+        crate::reshape::clip_region_path(n).filter(|_| generation_refusals() == before).or(applied)
+    };
+    if clips_by_distorted_repeater(clip) && can_charge_repeaters() { charged_to_repeaters(bake) } else { bake() }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by
@@ -86,7 +143,7 @@ pub(crate) fn with_clip_effects_applied(n: &Node) -> Option<Node> {
 /// effects still becomes a group of one path per fill and stroke. In both cases the paths in it
 /// that are not visited go into that geometry as they are, and their own effects are not applied.
 pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> Option<Node> {
-    let mut m = clip_effects_applied(n, true, take)?;
+    let mut m = clip_effects_applied(n, true, take, false, false)?;
     if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && matches!(m.kind, NodeKind::Group { clip: false, .. }) {
         m.extras_mut().clip_pieces = true;
     }
@@ -217,12 +274,51 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
         || clip_members(n).any(|(_, c)| clip_takes_geometry(c, items && !compound))
 }
 
+/// A live clipping member with source effects as a path of its region, unless evaluation refuses
+/// to generate some of its art. The path keeps its id, name and visibility, with effects in its geometry.
+fn live_clip_region(n: &Node) -> Option<Node> {
+    let before = vectorcraft_doc::live::generation_refusals();
+    crate::reshape::clip_region_path(n).filter(|_| vectorcraft_doc::live::generation_refusals() == before)
+}
+
+/// Preserve the regions of live clipping members before outlining the art of a container.
+/// Only groups and layers are traversed, and only containers with replacements are cloned.
+pub(crate) fn preserve_live_clips(n: &Node) -> Option<Node> {
+    fn visit(n: &Node, in_clip: bool) -> Option<Node> {
+        if in_clip && vectorcraft_doc::live::is_live(n) && n.live_clip_has_effects(&has_clip_geometry) {
+            return live_clip_region(n);
+        }
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &n.kind else { return None };
+        let mut members = clip_members(n).map(|(i, _)| i).peekable();
+        let mut m: Option<Node> = None;
+        for (i, child) in children.iter().enumerate() {
+            let clips_by_child = members.next_if_eq(&i).is_some();
+            let in_clip = (n.clips() && i == 0) || (in_clip && clips_by_child);
+            if let Some(replacement) = visit(child, in_clip)
+                && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+            {
+                *slot = std::sync::Arc::new(replacement);
+            }
+        }
+        m
+    }
+    visit(n, false)
+}
+
 /// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
 /// visited in an inline graphic makes that graphic incomplete
-/// ([`crate::reshape::note_inline_art_left`]).
-fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
+/// ([`crate::reshape::note_inline_art_left`]). In the art of a live object (`in_live`), a placed
+/// document clips by its art instead of its frame ([`ClipHooks::in_live`]). Under a group's or
+/// layer's geometry effect, live clipping members with source effects become paths of their regions
+/// before the container evaluates their art without the clipping hooks.
+fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool, in_live: bool, under_group_effect: bool) -> Option<Node> {
+    if under_group_effect && vectorcraft_doc::live::is_live(n) && n.live_clip_has_effects(&has_clip_geometry) {
+        return live_clip_region(n);
+    }
+    let under_group_effect = under_group_effect
+        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects));
     let mut m: Option<Node> = None;
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
@@ -233,7 +329,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
             crate::reshape::note_inline_art_left(|| takes(c) || members.any(|(_, c)| takes(c)));
             break;
         }
-        if let Some(r) = clip_effects_applied(c, items && !compound, take)
+        if let Some(r) = clip_effects_applied(c, items && !compound, take, in_live, under_group_effect)
             && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
         {
             *slot = std::sync::Arc::new(r);
@@ -314,7 +410,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     let outline = |m: &Node| {
         if matches!(cur.kind, NodeKind::Text(_)) { flat_clip_glyphs(m, None) } else { outline_text(m) }
     };
-    let (bp, rule) = cur.clip_outline(Some(&outline), &unite, &intersect)?;
+    let hooks = ClipHooks { text: Some(&outline), live_effects: Some(&live_effects_applied), in_live };
+    let (bp, rule) = cur.clip_outline_with(hooks, &unite, &intersect)?;
     let (g, _) = crate::bake::apply(&n.appearance.effects, &PathData::from_bezpath(&bp), &crate::GeomContext::of(n));
     let mut p = Node::path(n.id, g, Appearance::default());
     if let NodeKind::Path { rule: r, .. } = &mut p.kind {

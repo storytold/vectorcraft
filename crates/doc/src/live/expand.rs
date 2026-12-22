@@ -281,7 +281,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             if let Some(d) = deeper {
                 // Type outlined while expanding this artwork stays type under the outer warp.
                 let d = Warper { type_outlines: true, ..d };
-                return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
+                return d.map_generated(&expanded_member(n, w.hooks), before);
             }
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
@@ -293,10 +293,21 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_member(n, w.hooks), before),
         _ => {}
     }
     map_plain_node(n, w)
+}
+
+/// Live object or placed document `n` in an envelope, evaluated into a group for the envelope to
+/// bend. In a clipping path the group takes the effects of `n`, after the ones a distorted Repeater
+/// gives its copies, as they reshape the region it clips to.
+fn expanded_member(n: &Node, hooks: Hooks) -> Node {
+    let mut group = expanded_group_hooks(n, hooks);
+    if hooks.clipping && !n.appearance.effects.is_empty() {
+        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    }
+    group
 }
 
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {

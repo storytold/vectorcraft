@@ -449,6 +449,33 @@ fn blend_anchor_clipping_follows_live_regions_and_scoped_layer_preview() {
     assert!(!allowed(&d, plain, scoped), "an effect returning no region exposes no anchors");
 }
 
+/// A clipping path that is a blend, itself or in a group, takes its region from the registered
+/// [`ClipRegion`] when a key of the blend has an effect.
+#[test]
+fn effects_in_a_live_clipping_path_reshape_the_region_hits_use() {
+    set_clip_region(moved_clip_region);
+    for (in_group, effect) in [(false, true), (true, true), (false, false)] {
+        let mut d = Document::new(300.0, 200.0);
+        let layer = d.layers[0].id;
+        let (mut mask, art) = half_clipped(&mut d);
+        let art_id = art.id;
+        if effect {
+            mask.appearance.effects.push(test_move());
+        }
+        let other = Node { id: d.alloc_id(), ..mask.clone() };
+        let blend = NodeKind::Blend { children: vec![Arc::new(mask), Arc::new(other)], spec: Default::default() };
+        let mut clip = Node::new(d.alloc_id(), blend);
+        if in_group {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        d.insert(Some(layer), 0, group).unwrap();
+        let allowed = |x| ancestor_clips_contain(&d, art_id, Point::new(x, 50.0), HitOptions::default());
+        assert_eq!((allowed(50.0), allowed(150.0)), (!effect, effect), "in a group: {in_group}, effect: {effect}");
+    }
+}
+
 #[test]
 fn blend_live_masks_evaluate_after_key_placement() {
     use craft_geom::{Affine, SubPath};

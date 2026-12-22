@@ -1780,6 +1780,61 @@ fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
     }
 }
 
+/// Clipping paths with distorted Repeaters share the export allowance, including under a group's geometry effects.
+#[test]
+fn distorted_repeater_clips_share_the_allowance() {
+    let repeater = |id| {
+        let mut n = distorted_repeater(id);
+        let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+        Arc::make_mut(&mut spec.source[0]).appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+        n
+    };
+    for grouped in [false, true] {
+        let clipping_path = |id| {
+            let repeat = repeater(id + 1);
+            if grouped {
+                let mut group = Node::group(NodeId(id + 5), vec![Arc::new(repeat)]);
+                group.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+                group
+            } else {
+                repeat
+            }
+        };
+        let clip = |id| {
+            let art = Node::path(NodeId(id + 4), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+            Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clipping_path(id)), Arc::new(art)], clip: true })
+        };
+        let mut d = doc_with(clip(900));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, clip(910)).unwrap();
+        let budget = RepeaterBudget::enter();
+        let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(crate::clip::clip_for_bake(&clipping_path(900)).is_some());
+        let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(cost > 0);
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, None).unwrap();
+        assert!(matches!(out.node(NodeId(901)).unwrap().kind, NodeKind::Path { .. }));
+        assert!(matches!(out.node(NodeId(911)).unwrap().kind, NodeKind::Repeat(_)));
+        assert!(found(&out, &out.layers[0]));
+        assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), Some(0));
+
+        assert!(crate::clip::clip_for_bake(&clipping_path(910)).is_none());
+        let pieces = bake_pieces(&mut d, clip(910));
+        assert!(found(&d, &pieces), "a clipping path in evaluated art also stays live");
+
+        let mut plain = repeater(901);
+        let NodeKind::Repeat(spec) = &mut plain.kind else { panic!("a Repeater") };
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = false;
+        assert!(crate::clip::clip_for_bake(&plain).is_some(), "a repeat without distortion needs no shared allowance");
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        assert!(charged_to_repeaters(|| crate::clip::clip_for_bake(&clipping_path(900))).is_some(), "an enclosing charge pays once");
+        assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), Some(0));
+        drop(budget);
+    }
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

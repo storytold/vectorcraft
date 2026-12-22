@@ -418,6 +418,208 @@ fn an_envelope_clipping_in_a_repeat_or_blend_exports_the_region_the_canvas_clips
     }
 }
 
+/// The clipping path of a clip group with clipping path `clip`, as a direct export writes it.
+fn exported_clip(clip: &Node) -> Arc<Node> {
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, clip_group(200, clip.clone())).unwrap();
+    baked_clip(&d)
+}
+
+/// Asserts that `a` and `b` clip to the same region, by its bounds and area.
+fn assert_same_region(a: &Node, b: &Node, what: &str) {
+    let [(a, _), (b, _)] = [a, b].map(|n| clip_outline(n).expect("a region"));
+    let (p, q) = (a.bounding_box(), b.bounding_box());
+    let edges = [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1];
+    assert!(edges.iter().all(|d| d.abs() < 1e-3), "{what}: {p:?} and {q:?}");
+    assert!((a.area().abs() - b.area().abs()).abs() < 0.1, "{what}: areas {} and {}", a.area(), b.area());
+}
+
+/// `envelope` with Distort Appearance set to `on`.
+fn distorting_appearance(mut envelope: Node, on: bool) -> Node {
+    let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("not an envelope") };
+    options.distort_appearance = on;
+    envelope
+}
+
+#[test]
+fn geometry_effects_in_an_envelope_reshape_the_region_it_clips_to() {
+    let offset = || fx("path.offsetPath", json!({"offset": 10}));
+    let unpainted = || Appearance::basic(Paint::None, Paint::None, 0.0);
+    let plain = arched_square(10, unpainted());
+    let region = |n: &Node| clip_outline(n).expect("a region");
+    // Offset Path on the path, on its fill and on a group around it.
+    let mut own = unpainted();
+    own.effects.push(offset());
+    let own = arched_square(10, own);
+    let mut on_fill = unpainted();
+    for item in &mut on_fill.items {
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = item {
+            f.effects.push(offset());
+        }
+    }
+    let on_fill = arched_square(10, on_fill);
+    let mut on_group = plain.clone();
+    let content = on_group.children_mut().unwrap();
+    let mut group = Node::group(NodeId(13), std::mem::take(content));
+    group.appearance.effects.push(offset());
+    content.push(Arc::new(group));
+    // Offset Path on a blend of two copies of the path.
+    let mut on_blend = plain.clone();
+    let content = on_blend.children_mut().unwrap();
+    let spec = Box::new(vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() });
+    let mut blend = Node::new(NodeId(14), NodeKind::Blend { children: vec![content[0].clone(), content[0].clone()], spec });
+    blend.appearance.effects.push(offset());
+    *content = vec![Arc::new(blend)];
+
+    for (what, envelope) in [("path", own), ("fill", on_fill), ("group", on_group), ("blend", on_blend)] {
+        let [on, off] = [true, false].map(|on| distorting_appearance(envelope.clone(), on));
+        for clip in [&on, &off] {
+            assert_ne!(region(clip), region(&plain), "{what}: Offset Path reshapes the region");
+            // The canvas, a direct export and an exported repeat or blend clip alike.
+            assert_same_region(clip, &exported_clip(clip), what);
+            let held = Node::group(NodeId(20), vec![Arc::new(clip.clone())]);
+            assert_same_region(&held, clip, what);
+            assert_same_region(&held, &exported_clip(&held), what);
+            // The enclosing group's effect moves the region after the envelope reshapes it.
+            let moved = fx("distort.transform", json!({"moveH": 30}));
+            let mut expected = crate::reshape::clip_region_path(clip).unwrap();
+            expected.appearance.effects.push(moved.clone());
+            for member in [clip.clone(), held, clip_group(21, clip.clone())] {
+                let mut outer = Node::group(NodeId(22), vec![Arc::new(member)]);
+                outer.appearance.effects.push(moved.clone());
+                assert_same_region(&outer, &expected, what);
+                assert_same_region(&exported_clip(&outer), &expected, what);
+            }
+            // The clip group itself or a plain group around it moves the existing clip region.
+            let clipped = clip_group(21, clip.clone());
+            for mut outer in [clipped.clone(), Node::group(NodeId(22), vec![Arc::new(clipped)])] {
+                outer.appearance.effects.push(moved.clone());
+                let canvas = crate::evaluate_container(None, &outer).unwrap();
+                let canvas_clips = clips_in([&canvas]);
+                assert_same_region(&canvas_clips[0], &expected, what);
+                let mut d = Document::new(400.0, 400.0);
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, outer).unwrap();
+                assert_same_region(&baked_clip(&d), &expected, what);
+            }
+            for live in repeat_and_blend(clip) {
+                let canvas = clips_in(&crate::expand_live(None, &live));
+                let exported = clips_in([&crate::expand_live_deep(None, &live)]);
+                assert!(canvas.len() > 1);
+                assert_eq!(canvas.len(), exported.len());
+                for (live, written) in canvas.iter().zip(&exported) {
+                    assert_same_region(live, written, what);
+                }
+            }
+        }
+        // Without Distort Appearance the effect applies to the shape the envelope has bent.
+        let mut late = crate::reshape::clip_region_path(&plain).unwrap();
+        late.appearance.effects.push(offset());
+        assert_same_region(&off, &late, what);
+        // With it, the envelope bends the paths with their effects applied.
+        assert_eq!(region(&on) == region(&off), matches!(what, "group" | "blend"), "{what}");
+    }
+}
+
+#[test]
+fn an_envelope_clip_in_a_repeat_keeps_its_region_under_a_group_effect() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+    let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let envelope = arched_square(10, appearance);
+    let moved = fx("distort.transform", json!({"moveH": 30}));
+    let mut expected = crate::reshape::clip_region_path(&envelope).unwrap();
+    expected.appearance.effects.push(moved.clone());
+
+    let mut spec = RepeatSpec::grid(vec![Arc::new(clip_group(20, envelope))], 20.0, 20.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    *rows = 1;
+    *cols = 1;
+    let repeat = Node::new(NodeId(21), NodeKind::Repeat(spec));
+    let mut outer = Node::group(NodeId(22), vec![Arc::new(repeat)]);
+    outer.appearance.effects.push(moved);
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, outer).unwrap();
+    assert_same_region(&baked_clip(&d), &expected, "the envelope's region moves with the enclosing group");
+}
+
+#[test]
+fn an_envelope_clip_keeps_its_region_where_other_type_stays_type() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    if vectorcraft_text::CRAFT_FONTS.is_empty() {
+        eprintln!("skipped: built without craft-fonts (set CRAFT_FONTS_DIR to a craft-fonts checkout to run it)");
+        return;
+    }
+    let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+    appearance.effects.push(fx("path.offsetPath", json!({"offset": 10})));
+    let envelope = arched_square(10, appearance);
+    let moved = fx("distort.transform", json!({"moveH": 30}));
+    let mut expected = crate::reshape::clip_region_path(&envelope).unwrap();
+    expected.appearance.effects.push(moved.clone());
+    let style = CharStyle { size: 40.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(5), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(5.0, 60.0), "IIII", style))));
+    let mut outer = Node::group(NodeId(1), vec![Arc::new(clip_group(2, envelope)), Arc::new(text)]);
+    outer.appearance.effects.push(moved);
+    let mut d = Document::new(400.0, 400.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, outer).unwrap();
+    let baked = bake_document(&d).unwrap();
+    let mut kept = false;
+    for layer in &baked.layers {
+        layer.walk(&mut |n| kept |= matches!(n.kind, NodeKind::Text(_)));
+    }
+    assert!(kept, "the other type stays type");
+    let clips = clips_in(baked.layers.iter().map(Arc::as_ref));
+    assert_eq!(clips.len(), 1);
+    assert_same_region(&clips[0], &expected, "the envelope's region moves with the group");
+}
+
+#[test]
+fn geometry_effects_in_a_blend_or_a_distorted_repeater_reshape_the_region_it_clips_to() {
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+    let moved = |h: f64| fx("distort.transform", json!({"moveH": h}));
+
+    // Keys with the same effect, and keys whose effects differ: the canvas applies them to the steps.
+    for (first, last) in [(60.0, 60.0), (60.0, 200.0)] {
+        let key = |id, h| Arc::new(clipping_path(id, vec![moved(h)]));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(NodeId(1), NodeKind::Blend { children: vec![key(2, first), key(3, last)], spec });
+        let b = bounds(&blend);
+        assert!((b.x1 - last - 150.0).abs() < 1e-6 && (b.y0 - 50.0).abs() < 1e-6 && (b.y1 - 150.0).abs() < 1e-6, "{b:?}");
+        assert_same_region(&blend, &exported_clip(&blend), "blend");
+    }
+
+    let repeater = |distorted: bool| {
+        let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(square(2, 10.0))], Arc::new(square(3, 100.0)));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.distorted = distorted;
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved(20.0)] }));
+        Node::new(NodeId(1), NodeKind::Repeat(spec))
+    };
+    let (plain, b) = (bounds(&repeater(false)), bounds(&repeater(true)));
+    assert!((b.x0 - plain.x0 - 20.0).abs() < 1e-6 && (b.x1 - plain.x1 - 20.0).abs() < 1e-6, "{b:?} from {plain:?}");
+    assert_same_region(&repeater(true), &exported_clip(&repeater(true)), "distorted Repeater");
+}
+
+#[test]
+fn only_visible_geometry_effects_in_an_envelope_reshape_its_region() {
+    let with = |effect: Option<Effect>| {
+        let mut appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        appearance.effects.extend(effect);
+        arched_square(10, appearance)
+    };
+    let offset = fx("path.offsetPath", json!({"offset": 10}));
+    let off = Effect { visible: false, ..offset.clone() };
+    for effect in [None, Some(off), Some(fx("blur.gaussian", json!({"radius": 5})))] {
+        assert!(crate::reshaped_clip_outline(&with(effect)).is_none());
+    }
+    assert!(crate::reshaped_clip_outline(&with(Some(offset))).is_some());
+}
+
 #[test]
 fn an_envelope_clipping_in_a_repeat_or_blend_applies_effects_and_keeps_its_pattern_fill() {
     use vectorcraft_doc::{PatternDef, pattern::pattern_paint};

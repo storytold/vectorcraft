@@ -1109,7 +1109,11 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         _ => outline_text(m),
     };
     let nodes = SymbolNodes::default();
-    let mut graphic = noting_refusals(true, || evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes));
+    let mut graphic = noting_refusals(true, || {
+        let group = Node::group(id, vec![Arc::new(placed)]);
+        let preserved = crate::clip::preserve_live_clips(&group);
+        evaluated_with(doc, preserved.as_ref().unwrap_or(&group), &instance, &nodes)
+    });
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
     if nodes.spent() {
@@ -1512,7 +1516,13 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
         _ => art_of(doc, m, outline, nodes, shown),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
+    let hooks = Hooks {
+        outline_at_depth: Some(DepthOutliner::new(&inner)),
+        symbols: doc,
+        placed_art: Some(&placed),
+        clip_appearance: Some(&crate::live::bake_clip_appearance),
+        ..Default::default()
+    };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     instances_as_art(doc, &mut art, outline, nodes, shown);
     art
@@ -5275,7 +5285,8 @@ pub(crate) fn outlined_members_with(
     outline: OutlineHook,
     nodes: &SymbolNodes,
 ) -> Node {
-    let mut art = evaluated_with(symbols, n, outline, nodes);
+    let preserved = crate::clip::preserve_live_clips(n);
+    let mut art = evaluated_with(symbols, preserved.as_ref().unwrap_or(n), outline, nodes);
     outline_nested_text(paint_doc, &mut art, false);
     art
 }
