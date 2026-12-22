@@ -60,7 +60,8 @@ pub(super) struct Fold {
 
 impl Fold {
     /// One period of `def`, a pattern of `doc`; `None` when the tile has no area, nothing reaches
-    /// into the period, the copies hold more than [`MAX_FOLDED`] objects, or a clipping group
+    /// into the period, finding what does takes more than [`MAX_COPIES`] copies, the copies hold
+    /// more than [`MAX_FOLDED`] objects, or a clipping group
     /// around them would nest deeper than a document may.
     pub(super) fn of(def: &PatternDef, doc: &Document) -> Option<Self> {
         let t = def.tile;

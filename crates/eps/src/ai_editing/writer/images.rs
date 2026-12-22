@@ -22,7 +22,7 @@ pub(in crate::ai_editing) const COLORIZED: &str =
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
 
-pub(in crate::ai_editing) const IMAGE_DATA: &str = "copies of images past 512 MB of image data in all are left out of the editing data for other apps, with the opacity masks and pattern tiles they are in";
+pub(in crate::ai_editing) const IMAGE_DATA: &str = "copies of images past 512 MB of image data in all are left out of the editing data for other apps, with the opacity masks they are in, and fills of patterns that hold them are written mid gray";
 
 /// The most bytes of image data (samples and placed files' previews) the copies of images may bring
 /// the data to: half of what the reader decompresses. The first copy of each image is written past
