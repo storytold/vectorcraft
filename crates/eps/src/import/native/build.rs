@@ -460,6 +460,7 @@ pub(super) fn build_weighing(
         symbols_own_size,
         xml_ids,
         text_looks,
+        type_left_plain,
         bindings,
         bindings_skipped,
         warped_type,
@@ -793,6 +794,9 @@ pub(super) fn build_weighing(
     if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
         notes.push(ai::LINKED_PREVIEWS.to_string());
     }
+    if came_in_plain(&doc, &type_left_plain, &filled, &retyped_ids) {
+        notes.push(ai::TYPE_STYLE_UNREAD.to_string());
+    }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -821,6 +825,20 @@ pub(super) fn build_weighing(
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
     Ok((doc, notes))
+}
+
+/// Does `doc` hold type of `left`, which lost the drawing of its art style, with none of the type its
+/// look showed beside it? `filled` has what each text slot of the layers became, and `retyped` the
+/// type a live envelope holds in place of a text object.
+fn came_in_plain(
+    doc: &Document,
+    left: &[ai::TypeLeftPlain],
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    retyped: &std::collections::HashMap<NodeId, NodeId>,
+) -> bool {
+    let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(came_in))
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its

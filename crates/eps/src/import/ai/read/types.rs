@@ -363,6 +363,18 @@ pub(super) struct PlacedTail {
     pub(super) depth: usize,
 }
 
+/// Type whose art style wasn't taken as its appearance and whose drawn look was copies of the type,
+/// which are gone. The importer notes it ([`TYPE_STYLE_UNREAD`]) when the type comes in, unless
+/// other type its look showed does too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeLeftPlain {
+    /// The type's text slot.
+    pub slot: NodeId,
+    /// The text slots its look showed beside a single copy: with one of them filled, that copy was
+    /// the characters themselves, not the style's drawing.
+    pub beside: Vec<NodeId>,
+}
+
 /// A placed file the dictionary after it says is a page of a PDF or `.ai` file. Its linked image
 /// becomes a placed document once the layers have been compared with the page.
 #[derive(Clone, Copy, Debug, PartialEq)]
