@@ -15,7 +15,7 @@ pub struct Step {
 impl Step {
     /// The text before the tool's name, the name, and the text after it; none for a step that
     /// names no tool or has no bracketed name.
-    pub fn tool_name(&self) -> Option<(&str, &str, &str)> {
+    pub fn tool_name(&self) -> Option<(&'static str, &'static str, &'static str)> {
         self.tool?;
         Self::link_parts(self.text)
     }
@@ -28,13 +28,13 @@ impl Step {
     }
 
     /// Display the sentence in the active language. An incomplete translation must keep the tool link available.
-    pub fn shown(&self) -> &str {
+    pub fn shown(&self) -> &'static str {
         let text = tl!(self.text);
         if self.tool.is_some() && Self::link_parts(text).is_none() { self.text } else { text }
     }
 
     /// The tool link in the displayed sentence.
-    pub fn shown_tool_name(&self) -> Option<(&str, &str, &str)> {
+    pub fn shown_tool_name(&self) -> Option<(&'static str, &'static str, &'static str)> {
         self.tool?;
         Self::link_parts(self.shown()).or_else(|| self.tool_name())
     }
