@@ -1006,4 +1006,59 @@ fn black_that_is_not_a_number_is_not_a_measurement() {
     let (inks, skipped) = source.to_cmyk_of_with_status(&press, &color, Intent::Saturation, true).unwrap();
     assert!(skipped);
     assert_eq!(Some(inks), source.to_cmyk_of(&press, &color, Intent::Saturation, false));
+    // Into RGB as well, still with the intent asked for.
+    let rgb = |bpc| press.to_rgb_of(&source, &[0.1, 0.2, 0.3, 0.4], Intent::Saturation, bpc);
+    assert!(rgb(true).is_some());
+    assert_eq!(rgb(true), rgb(false));
+}
+
+/// A press table whose matrix, for three channels, comes before the table of its four inks is
+/// refused: run as it is, it would drop the black ink.
+#[test]
+fn a_table_whose_parts_do_not_fit_is_refused() {
+    // Unchanged ink curves, then the matrix with its curves, then a 2⁴ table: white, or black
+    // where there is black ink.
+    let read = |matrix: bool| {
+        let line = b"curv\0\0\0\0\0\0\0\0";
+        let at = |v: u32| v.to_be_bytes();
+        let (matrix_at, curves_at) = if matrix { (80, 128) } else { (0, 0) };
+        let mut lut = [b"mBA \0\0\0\0\x04\x03\0\0".as_slice(), &at(32), &at(matrix_at), &at(curves_at), &at(176), &at(244)].concat();
+        lut.extend(line.repeat(4));
+        for v in [1i32, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] {
+            lut.extend((v << 16).to_be_bytes());
+        }
+        lut.extend(line.repeat(4));
+        lut.extend([2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        lut.extend([[255, 128, 128], [0, 128, 128]].concat().repeat(8));
+        lut.extend(line.repeat(3));
+        let mut icc = icc_bytes(SRGB).unwrap().to_vec();
+        icc[12..24].copy_from_slice(b"prtrCMYKLab ");
+        IccProfile::from_bytes(None, &with_tag(&icc, b"A2B1", &lut))
+    };
+    let black = read(false).unwrap().to_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::RelativeColorimetric).unwrap();
+    assert_eq!(black.map(|v| v < 0.01), [true; 3], "{black:?}");
+    let error = read(true).unwrap_err();
+    assert!(error.to_string().contains("don't fit together"), "{error}");
+}
+
+/// A tone curve with a negative gamma makes black infinite: its profile is refused.
+#[test]
+fn a_tone_curve_without_a_positive_gamma_is_refused() {
+    let read = |kind: u8, gamma: i32| {
+        let mut icc = icc_bytes(SRGB).unwrap().to_vec();
+        let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+        let entry = (0..tags).map(|i| 132 + i * 12).find(|at| icc[*at..].starts_with(b"rTRC")).unwrap();
+        let curve = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize;
+        assert!(icc[curve..].starts_with(b"para\0\0\0\0\0\x03"));
+        icc[curve + 9] = kind;
+        icc[curve + 12..curve + 16].copy_from_slice(&(gamma << 16).to_be_bytes());
+        IccProfile::from_bytes(None, &icc)
+    };
+    for kind in [0, 3] {
+        read(kind, 2).unwrap();
+        for gamma in [0, -1] {
+            let error = read(kind, gamma).unwrap_err();
+            assert!(error.to_string().contains("gamma isn't positive"), "{error}");
+        }
+    }
 }

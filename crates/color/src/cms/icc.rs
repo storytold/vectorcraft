@@ -172,6 +172,31 @@ const MAX_PROFILE: usize = 10 << 20;
 /// profile copies the tables it uses.
 const MAX_TABLE_VALUES: usize = 16 << 20;
 
+/// Whether each stage of `lut` takes as many channels as the one before gives. craft-cms runs one
+/// that doesn't, and reads 0 for a channel it lacks: a press would lose its black.
+fn stages_fit(lut: &Lut) -> bool {
+    let end = lut.stages.iter().try_fold(lut.inputs, |channels, stage| {
+        let takes = match stage {
+            Stage::Curves(curves) | Stage::InvCurves(curves) if curves.iter().all(rises) => curves.len(),
+            Stage::Curves(_) | Stage::InvCurves(_) => return None,
+            Stage::Matrix { cols, .. } => *cols,
+            Stage::Clut(table) => table.inputs(),
+            _ => channels,
+        };
+        (takes == channels).then(|| stage.outputs(channels))
+    });
+    end == Some(lut.outputs)
+}
+
+/// Whether the gamma of `curve` is positive, as craft-cms has it for curves made in code. Of
+/// another, black is infinite.
+fn rises(curve: &Curve) -> bool {
+    match curve {
+        Curve::Gamma(gamma) | Curve::Parametric { p: [gamma, ..], .. } => *gamma > 0.0,
+        Curve::Identity | Curve::Table(_) => true,
+    }
+}
+
 /// Refuse a file whose header says it is something this module can't convert with: craft-cms reads
 /// an unknown connection space as XYZ, and keeps unknown classes and versions.
 fn check_header(bytes: &[u8]) -> Result<(), CmsError> {
@@ -310,6 +335,12 @@ impl IccProfile {
         let values: usize = stages.map(|s| if let Stage::Clut(table) = s { table.data().len() } else { 0 }).sum();
         if values > MAX_TABLE_VALUES {
             return Err(CmsError::BadProfile("its lookup tables are too large".into()));
+        }
+        if !p.a2b.iter().chain(&p.b2a).flatten().all(stages_fit) {
+            return Err(CmsError::BadProfile("a lookup table's parts don't fit together".into()));
+        }
+        if p.trc.iter().flatten().chain(&p.gray_trc).any(|curve| !rises(curve)) {
+            return Err(CmsError::BadProfile("a tone curve's gamma isn't positive".into()));
         }
         // The file, which the changes below leave as it is.
         let source = p.to_bytes();
@@ -523,10 +554,10 @@ impl IccProfile {
         let to_linear = transform(&self.profile, &linear, intent)?;
         let to_dest = transform(&linear, d, Intent::RelativeColorimetric)?;
         // The source black: the darkest colour the profile reproduces, found as lcms does for an
-        // output profile (black sent into the profile and read back), made neutral.
+        // output profile (black sent into the profile and read back), made neutral. Without a
+        // measurement, colors convert with `intent` all the same, uncompensated.
         let black = if bpc && self.kind == ProfileKind::Cmyk {
-            let inks = self.black_device()?;
-            black_luminance(&inks, &linear, &to_linear)?
+            self.black_device().and_then(|inks| black_luminance(&inks, &linear, &to_linear)).unwrap_or(0.0)
         } else {
             0.0
         };
