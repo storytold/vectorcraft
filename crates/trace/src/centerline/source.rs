@@ -13,6 +13,7 @@ pub(super) struct Sample {
     pub diameter: f64,
 }
 
+#[derive(Clone)]
 pub(super) struct Geometry {
     pub samples: Vec<Sample>,
     /// Each marked edge is an exact line and pins both endpoints through fitting.
@@ -21,6 +22,8 @@ pub(super) struct Geometry {
     pub sharp_corner: bool,
     /// Ends placed one local radius inside a probed source face.
     pub faced: [bool; 2],
+    /// Ends carried on to the outline, whose profile closes there.
+    pub open_ends: [bool; 2],
     pub seam: Option<usize>,
 }
 
@@ -36,7 +39,18 @@ impl<'a, F: FnMut() -> bool> Ink<'a, F> {
         Self { mask, width, budget: (16 * mask.len()).clamp(32_768, 8_000_000), cancelled }
     }
 
-    fn on(&mut self, p: Point) -> Option<bool> {
+    /// [`Self::new`] for measuring every branch of a shape to its outline, which takes a few
+    /// probes for each cell of the shape.
+    pub fn for_outline(mask: &'a [bool], width: usize, cancelled: &'a mut F) -> Self {
+        Self { budget: (16 * mask.len()).max(32_768), ..Self::new(mask, width, cancelled) }
+    }
+
+    /// The longest way across the mask, in pixels.
+    pub fn diagonal(&self) -> f64 {
+        (self.width as f64).hypot((self.mask.len() / self.width) as f64)
+    }
+
+    pub fn on(&mut self, p: Point) -> Option<bool> {
         self.budget = self.budget.checked_sub(1)?;
         if self.budget.is_multiple_of(256) && (self.cancelled)() {
             return None;
@@ -49,7 +63,7 @@ impl<'a, F: FnMut() -> bool> Ink<'a, F> {
     }
 
     // Locate the first ink-to-paper crossing. The subpixel refinement is in mask space.
-    fn reach(&mut self, p: Point, direction: Vec2, limit: f64) -> Option<f64> {
+    pub fn reach(&mut self, p: Point, direction: Vec2, limit: f64) -> Option<f64> {
         if !self.on(p)? {
             return None;
         }
@@ -103,11 +117,11 @@ impl Axis {
     }
 }
 
-fn normal(v: Vec2) -> Vec2 {
+pub(super) fn normal(v: Vec2) -> Vec2 {
     Vec2::new(-v.y, v.x)
 }
 
-fn direction(a: Point, b: Point) -> Option<Vec2> {
+pub(super) fn direction(a: Point, b: Point) -> Option<Vec2> {
     let v = b - a;
     let length = v.hypot();
     (length > 1e-6).then(|| v / length)
@@ -156,7 +170,7 @@ impl Patch {
     }
 }
 
-fn index_at(lengths: &[f64], s: f64) -> usize {
+pub(super) fn index_at(lengths: &[f64], s: f64) -> usize {
     lengths.partition_point(|&x| x < s).min(lengths.len() - 1)
 }
 
@@ -431,6 +445,7 @@ pub(super) fn recover(
     branch: &Branch,
     free: [bool; 2],
     uniform: f64,
+    to_outline: bool,
 ) -> Result<Geometry, crate::TraceError> {
     let mut samples = Vec::with_capacity(branch.pts.len());
     let mut lengths = Vec::with_capacity(branch.pts.len());
@@ -445,7 +460,8 @@ pub(super) fn recover(
         lengths.push(s);
         samples.push(Sample { p, diameter: (2.0 * d - 1.0).max(1.0) });
     }
-    let mut geometry = Geometry { samples, straight: vec![], square_ends: [false; 2], sharp_corner: false, faced: [false; 2], seam: None };
+    let mut geometry =
+        Geometry { samples, straight: vec![], square_ends: [false; 2], sharp_corner: false, faced: [false; 2], open_ends: [false; 2], seam: None };
     if branch.closed {
         return ring::recover(ink, geometry);
     }
@@ -458,7 +474,8 @@ pub(super) fn recover(
     if left.as_ref().zip(right.as_ref()).is_some_and(|(a, b)| a.last + 1 >= b.first) {
         (left, right) = (None, None);
     }
-    if free == [true; 2] {
+    // A variable-width stroke follows a tapered end to the outline.
+    if free == [true; 2] && !to_outline {
         if left.is_none() {
             left = tapered_terminal(ink, run, &lengths, false)?.filter(|a| right.as_ref().is_none_or(|b| a.last + 1 < b.first));
         }
@@ -473,7 +490,7 @@ pub(super) fn recover(
     let caps = [cap(&left), cap(&right)];
     geometry.faced = caps.map(|cap| cap.is_some());
     ink.checkpoint()?;
-    if free == [true; 2] && matches!(caps, [Some(true), None] | [None, Some(true)]) {
+    if free == [true; 2] && !to_outline && matches!(caps, [Some(true), None] | [None, Some(true)]) {
         return Err(crate::TraceError::Decode(
             "a square centerline end has an unclassified opposite end; lower tolerance or simplify the source".into(),
         ));
@@ -481,6 +498,8 @@ pub(super) fn recover(
     geometry.square_ends = match (caps, free) {
         ([Some(a), Some(b)], _) => [a, b],
         ([Some(a), None], [true, false]) | ([None, Some(a)], [false, true]) => [a, a],
+        // The end that runs on to the outline closes there, so either cap suits it.
+        ([Some(a), None] | [None, Some(a)], [true, true]) if to_outline => [a, a],
         _ => [false; 2],
     };
 
@@ -536,7 +555,7 @@ pub(super) fn recover(
 /// piece so the corner and seam knots land at the corresponding anchors of the editable path.
 pub(super) fn fit(
     ink: &mut Ink<'_, impl FnMut() -> bool>,
-    mut geometry: Geometry,
+    geometry: &mut Geometry,
     closed: bool,
     mut width: f64,
     style: &crate::logo::Style,
@@ -630,9 +649,11 @@ pub(super) fn fit(
         path: craft_geom::PathData::single(sub),
         width,
         widths,
+        sides: vec![],
         square_ends: geometry.square_ends,
         sharp_corner: geometry.sharp_corner,
         faced: geometry.faced,
+        open_ends: geometry.open_ends,
         seam,
     })
 }
