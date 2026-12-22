@@ -233,7 +233,10 @@ fn drawn_distort_applies_a_small_move_to_unturned_art() {
     let d = 5e-8;
     let params = json!({"from": [0, 0, 100, 100], "corners": [[d, 0], [100.0 + d, 0], [100.0 + d, 100], [d, 100]], "drawn": true});
     s.execute("object.distort", &params).unwrap();
-    assert!(stored_at(&s, plain).iter().zip(before).all(|(after, before)| (after.x - before.x - d).abs() < 1e-10));
+    let after = stored_at(&s, plain);
+    assert_eq!(before.len(), 4);
+    assert_eq!(after.len(), 4);
+    assert!(after.iter().zip(before).all(|(after, before)| (after.x - before.x - d).abs() < 1e-10));
     assert_eq!(undo_steps(&s), steps + 1);
 }
 
