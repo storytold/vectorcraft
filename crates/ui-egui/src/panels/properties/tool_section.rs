@@ -115,6 +115,9 @@ pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         } else if SYMBOLISM.contains(&tool) {
             symbolism_fields(app, ui, tool);
         }
+        if tool == "eyedropper" {
+            crate::dialogs::eyedropper::inline(ui, app);
+        }
         Button::command(CommandRef::with_params("tool.options", json!({ "tool": tool })))
             .label(tl!("Tool Options…"))
             .sizing(Sizing::FillWidth)
