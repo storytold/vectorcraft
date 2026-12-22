@@ -345,7 +345,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut w.state);
     let out = {
         let mut live = Live { app: &mut *app, w: &mut w };
-        PreferencesWindow::new(Bind::bound(&mut state)).page_steps().remember(SaveKey::new("vectorcraft.preferences")).show(ui, &mut live)
+        PreferencesWindow::new(Bind::bound(&mut state))
+            .size(egui::vec2(800.0, 600.0))
+            .page_steps()
+            .remember(SaveKey::new("vectorcraft.preferences"))
+            .show(ui, &mut live)
     };
     w.state = state;
     if let Some(request) = out.pick_color {

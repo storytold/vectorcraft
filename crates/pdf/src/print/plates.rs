@@ -1764,6 +1764,34 @@ mod mask_tests {
         }
     }
 
+    /// The first pair of keys changes more in cyan than in opacity and the second only in opacity,
+    /// so every plate needs both the composite's color change and its opacity change.
+    #[test]
+    fn smooth_color_plate_counts_the_larger_of_the_composite_color_and_opacity_changes() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::blend::blend_steps;
+        use vectorcraft_doc::{Appearance, BlendSpec};
+
+        let mut doc = Document::new(300.0, 100.0);
+        let mut key = |x, cyan, opacity| {
+            let path = shapes::rectangle(Rect::new(x, 20.0, x + 20.0, 40.0));
+            let mut appearance = Appearance::basic(Paint::solid(Color::cmyk(cyan, 0.0, 0.0, 0.0)), Paint::None, 0.0);
+            appearance.fill_mut().unwrap().opacity = opacity;
+            Arc::new(Node::path(doc.alloc_id(), path, appearance))
+        };
+        let children = vec![key(20.0, 1.0, 1.0), key(120.0, 0.0, 0.75), key(240.0, 0.0, 0.25)];
+        let spec = Box::new(BlendSpec { no_spine: true, ..Default::default() });
+        assert_eq!(blend_steps(&children, &spec), vec![254, 127], "composite");
+        let id = doc.alloc_id();
+        doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec })).unwrap();
+
+        for ink in ["Cyan", "Magenta", "Black"] {
+            let plate = crate::print::plate_document(&doc, &process_plate(ink), ink);
+            let NodeKind::Blend { children, spec } = &plate.node(id).unwrap().kind else { panic!("live blend keys") };
+            assert_eq!(blend_steps(children, spec), vec![254, 127], "{ink} plate");
+        }
+    }
+
     #[test]
     fn smooth_color_plate_measures_composite_overprint_strokes_after_scaling() {
         use craft_geom::{Affine, Rect, shapes};
