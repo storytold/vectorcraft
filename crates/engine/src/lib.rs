@@ -131,6 +131,9 @@ pub struct Session {
     pub clipboard: Clipboard,
     /// The geometry that Copy Repeater Geometry copied last, for Paste Repeater Geometry.
     pub(crate) repeater_geometry_clipboard: Option<Box<vectorcraft_doc::repeater::RepeaterGrid>>,
+    /// The Repeater made, changed or released last, whose settings a new Repeater starts from
+    /// with [`Prefs::repeater_last_settings`] on; not saved.
+    pub(crate) repeater_last: Option<cmd::repeater::last::LastRepeater>,
     /// How many times Copy or Cut has put art, guides or artboards on [`Self::clipboard`].
     pub(crate) copies: u64,
     /// [`Self::clipboard`] holds what the last Copy or Cut put there, not what an import put there.
@@ -460,6 +463,9 @@ pub struct Session {
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
+    /// What a [`cmd::CenterlineRun`] traced, until the next `addon.pathtools.centerline` takes it
+    /// ([`cmd::CenterlineFound::hand_in`]).
+    pub(crate) centerline_hand_off: Option<std::sync::Arc<cmd::CenterlineFound>>,
     /// The Concept to Vector providers and the jobs made with them ([`cmd::conceptvector`]); not
     /// saved.
     pub(crate) concept: cmd::conceptvector::ConceptState,
@@ -724,7 +730,7 @@ pub use history::{
 };
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
+pub use prefs::{ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;

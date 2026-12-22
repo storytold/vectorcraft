@@ -11,6 +11,7 @@ use vectorcraft_doc::{Node, NodeKind};
 use crate::*;
 
 mod boxes;
+mod keys;
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -468,6 +469,114 @@ fn the_pattern_of_an_object_inside_a_turned_key_moves_with_it() {
     assert_at(&[xf * Point::ZERO], &[Point::new(3.0, 5.0)], "its tiles");
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_at(&drawn(&s, small), &with_moved(&at, &[0, 1, 2, 3], (6.0, 10.0)), "moved again");
+}
+
+/// The tiles on the characters of type inside a turned key are drawn turned with it. A move of the
+/// patterns alone still moves them by its offset on the canvas, and the type stays.
+#[test]
+fn a_move_of_patterns_alone_moves_the_tiles_on_type_in_a_turned_key_on_the_canvas() {
+    use craft_geom::Affine;
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let large = rect(&mut s, (250.0, 250.0), (200.0, 200.0));
+    let text = id_of(&s.execute("text.create", &json!({"x": 250, "y": 250, "text": "A", "size": 20})).unwrap());
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, text.0]})).unwrap());
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    let st = s.doc_mut().unwrap();
+    let NodeKind::Text(t) = &mut std::sync::Arc::make_mut(&mut st.doc).node_mut(text).unwrap().kind else { panic!("not type") };
+    t.runs[0].style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    let turn = |s: &Session| vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, text);
+    let tiles = |s: &Session| {
+        let NodeKind::Text(t) = stored(s, text).kind else { panic!("not type") };
+        let Paint::Pattern { xf, .. } = t.runs[0].style.fill else { panic!("not a pattern") };
+        (t.xf, turn(s) * t.xf * xf)
+    };
+    let quarter = turn(&s).as_coeffs();
+    assert!(quarter[0].abs() < 1e-6 && quarter[1].abs() > 0.5, "the key is turned: {quarter:?}");
+    // Transform Each turns the tiles about the center of the type where the blend draws it.
+    let center = turn(&s) * stored(&s, text).geometric_bounds().unwrap().center();
+    let half = Affine::translate(center.to_vec2()) * Affine::scale(-1.0) * Affine::translate(-center.to_vec2());
+    let by = Affine::translate((3.0, 5.0));
+    for (command, params, m) in [
+        ("object.move", json!({"dx": 3, "dy": 5, "objects": false, "patterns": true, "drawn": true}), by),
+        ("object.transformEach", json!({"moveH": 3, "moveV": 5, "objects": false, "patterns": true}), by),
+        ("object.transformEach", json!({"rotate": 180, "objects": false, "patterns": true}), half),
+        ("pattern.transform", json!({"matrix": [1, 0, 0, 1, 3, 5]}), by),
+    ] {
+        let (place, was) = tiles(&s);
+        s.execute(command, &params).unwrap();
+        let (now_place, now) = tiles(&s);
+        assert_eq!(now_place, place, "{command}: the type stays");
+        let corners = |m: Affine| [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)].map(|p| m * p);
+        assert_at(&corners(now), &corners(m * was), command);
+    }
+}
+
+/// Transform Each turns the pattern tiles of a path about its center where the blend draws it.
+#[test]
+fn a_rotation_of_patterns_alone_turns_the_tiles_of_a_path_in_a_turned_key_on_the_canvas() {
+    use craft_geom::Affine;
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let large = rect(&mut s, (250.0, 250.0), (100.0, 100.0));
+    let small = rect(&mut s, (270.0, 250.0), (10.0, 10.0));
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, small.0]})).unwrap());
+    blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    let st = s.doc_mut().unwrap();
+    let tiles = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(small).unwrap().appearance.set_fill(tiles);
+    s.execute("select.set", &json!({"ids": [small.0]})).unwrap();
+    let turn = vectorcraft_doc::hit::drawn_transform(&s.doc().unwrap().doc, small);
+    let stored_center = stored(&s, small).geometric_bounds().unwrap().center();
+    let center = turn * stored_center;
+    assert!(center.distance(stored_center) > 1.0, "the blend draws the rectangle away from its stored center");
+    let half = Affine::translate(center.to_vec2()) * Affine::scale(-1.0) * Affine::translate(-center.to_vec2());
+    let at = drawn(&s, small);
+    s.execute("object.transformEach", &json!({"rotate": 180, "objects": false, "patterns": true})).unwrap();
+    assert_at(&drawn(&s, small), &at, "the rectangle stays");
+    let n = stored(&s, small);
+    let Paint::Pattern { xf, .. } = n.appearance.fill_paint() else { panic!("not a pattern") };
+    let corners = |m: Affine| [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)].map(|p| m * p);
+    assert_at(&corners(xf), &corners(half), "the tiles turn about the drawn center");
+}
+
+/// The same holds for type in a turned key of a blend that is the art of a linked opacity mask.
+#[test]
+fn a_move_of_patterns_alone_moves_the_tiles_on_type_in_a_turned_key_of_a_mask() {
+    use craft_geom::Affine;
+    let mut s = session();
+    let a = rect(&mut s, (50.0, 50.0), (20.0, 20.0));
+    let large = rect(&mut s, (250.0, 250.0), (200.0, 200.0));
+    let text = id_of(&s.execute("text.create", &json!({"x": 250, "y": 250, "text": "A", "size": 20})).unwrap());
+    let key = id_of(&s.execute("object.group", &json!({"ids": [large.0, text.0]})).unwrap());
+    let blend = blend_round(&mut s, (a, Point::new(50.0, 50.0)), (key, Point::new(250.0, 250.0)), &[Point::new(250.0, 50.0)]);
+    let masked = rect(&mut s, (500.0, 400.0), (40.0, 40.0));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(text).unwrap().kind else { panic!("not type") };
+    t.runs[0].style.fill = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+    // The blend in the document stands where its copy in the mask does, so it gives the key's turn.
+    let turn = vectorcraft_doc::hit::drawn_transform(doc, text);
+    assert!(turn.as_coeffs()[1].abs() > 0.1, "the key is turned: {turn:?}");
+    let art = doc.node(blend).unwrap().clone();
+    doc.node_mut(masked).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+    let tiles = |s: &Session| {
+        let art = stored(s, masked).extras().mask.clone().unwrap().art;
+        let mut placed = None;
+        art.walk(&mut |c| {
+            if let NodeKind::Text(t) = &c.kind
+                && let Paint::Pattern { xf, .. } = &t.runs[0].style.fill
+            {
+                placed = Some(turn * t.xf * *xf);
+            }
+        });
+        let m = placed.expect("patterned type in the mask");
+        [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)].map(|p| m * p)
+    };
+    let was = tiles(&s);
+    s.execute("select.set", &json!({"ids": [masked.0]})).unwrap();
+    s.execute("object.move", &json!({"dx": 3, "dy": 5, "objects": false, "patterns": true})).unwrap();
+    assert_at(&tiles(&s), &with_moved(&was, &[0, 1, 2], (3.0, 5.0)), "the tiles in the mask");
 }
 
 /// Taking an anchor out of a turned key leaves its other anchors where they are drawn, with every

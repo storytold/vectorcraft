@@ -10,9 +10,9 @@
 //! `appearance.setNewArt` sets its fill, stroke and stroke options whatever is selected.
 //!
 //! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
-//! redefined it) gives the reset that style's fills, strokes and effects instead, and `file.new`
-//! resets new art when it opens such a document. A pristine shipped template follows the new
-//! document's color mode; user-chosen paints carry over.
+//! redefined it) gives the reset that style's fills, strokes and effects instead. `file.new` and
+//! `file.newFromTemplate` reset new art too, so the documents they make start with their own default
+//! look. Opening a file, switching documents and `edit.newDocumentFromState` keep the current look.
 //!
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
@@ -685,9 +685,10 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
-/// The defaults for new art reset (`paint.default`): white fill, 1 pt black stroke, no template;
-/// in a document whose Default Graphic Style was redefined, that style's fills, strokes and effects
-/// at full opacity, not linked to the style.
+/// The defaults for new art reset (`paint.default`, `file.new`, `file.newFromTemplate` and Use
+/// Profile Defaults): white fill and 1 pt black stroke in the document's color mode, no template,
+/// full opacity; in a document whose Default Graphic Style was redefined, that style's fills,
+/// strokes and effects at full opacity, not linked to the style.
 pub(crate) fn reset(s: &mut Session) {
     let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
     s.paint.patterns.all_chosen();
@@ -710,29 +711,6 @@ pub(crate) fn default_black(mode: ColorMode) -> Color {
 pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
     let appearance = Appearance::default_art_for_mode(mode);
     PaintDefaults { fill: appearance.fill_paint(), stroke: appearance.stroke_paint(), ..Default::default() }
-}
-
-/// Initialize the shipped template for a newly created document, while preserving any user choice.
-pub(crate) fn initialize_for_new_document(s: &mut Session) {
-    let Some(st) = s.active() else { return };
-    let mode = st.doc.color_mode;
-    if redefined_default_style(&st.doc).is_some() {
-        reset(s);
-    } else if !s.paint.patterns.has_choices()
-        && !s.paint.inherited
-        && s.paint.style.is_none()
-        && s.paint.opacity == 1.0
-        && s.paint.blend == BlendMode::Normal
-        && s.paint.appearance.as_ref().is_none_or(Appearance::is_basic)
-        && [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| {
-            let defaults = default_paints(mode);
-            s.paint.fill == defaults.fill && s.paint.stroke == defaults.stroke
-        })
-    {
-        let defaults = default_paints(mode);
-        s.paint.fill = defaults.fill;
-        s.paint.stroke = defaults.stroke;
-    }
 }
 
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the
