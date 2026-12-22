@@ -480,13 +480,20 @@ fn the_length_is_measured_once_for_each_document_and_selection() {
     s.execute("object.scale", &json!({"sx": 50})).unwrap();
     assert_length(&s, 40.0, "after an edit");
     assert_eq!(lengths_measured() - before, 1);
+    // A segment stays picked only while its path has picked anchors, so every anchor is picked first.
+    s.select(|_, sel| {
+        sel.anchors.insert(b, (0..4).map(|anchor| (0, anchor)).collect());
+    })
+    .unwrap();
+    assert_length(&s, 40.0, "every anchor picked");
+    assert_eq!(lengths_measured() - before, 2);
     s.select(|_, sel| {
         sel.segments.insert(b, [(0, 0)].into_iter().collect());
     })
     .unwrap();
     let refused = s.selection_path_length();
-    assert!(refused.as_ref().is_err_and(|why| why.contains("only some points")));
-    assert_eq!(lengths_measured() - before, 2);
+    assert!(refused.as_ref().is_err_and(|why| why.contains("only some points")), "{refused:?}");
+    assert_eq!(lengths_measured() - before, 3, "a picked segment alone is a new selection");
     assert_eq!(s.selection_path_length(), refused);
-    assert_eq!(lengths_measured() - before, 2, "the refusal is kept");
+    assert_eq!(lengths_measured() - before, 3, "the refusal is kept");
 }

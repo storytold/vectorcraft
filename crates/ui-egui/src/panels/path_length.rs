@@ -241,12 +241,13 @@ mod tests {
     fn a_real_canvas_press_commits_the_draft_and_ignores_its_late_commit() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let other = NodeId(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+        // The press on this one is outside the rotate zone around the corners of the other's scaled box, at (55, 70).
+        let other = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
         let id = NodeId(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap()["id"].as_u64().unwrap());
         app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
         app.select_tool("selection");
         let mut panel = Panel::new(app, crate::canvas::show);
-        let press = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(50.0, 50.0));
+        let press = panel.app().canvas_view().unwrap().to_screen(craft_geom::Point::new(20.0, 20.0));
         let (steps, small) = (undo_steps(&panel), bounds(&panel, other));
         let gesture = GestureId::new(1);
         {
@@ -268,10 +269,19 @@ mod tests {
         assert_eq!(undo_steps(&panel), steps + 1);
     }
 
+    /// Every anchor is picked while the length is typed, so the segment is all that changes in the selection.
     #[test]
     fn a_segment_pick_drops_the_typed_length() {
         let (mut panel, id) = panel();
         panel.app().run("window.panel", json!({"panel": "Path Length"})).unwrap();
+        panel
+            .app()
+            .session
+            .select(|_, sel| {
+                sel.anchors.insert(id, (0..4).map(|anchor| (0, anchor)).collect());
+            })
+            .unwrap();
+        panel.frame();
         let before = bounds(&panel, id);
         panel.focus("Length");
         panel.key(Key::A, Modifiers::COMMAND);
@@ -322,8 +332,9 @@ mod tests {
         panel.frame();
         assert!(!field(&panel).1);
         assert!(panel.texts().iter().any(|(text, _)| text.contains("only some points of a path")), "{:?}", panel.texts());
-        let said = panel.take_said();
-        assert!(said.iter().any(|text| text.contains("only some points of a path")), "the reason is announced: {said:?}");
+        // The notice is a status region of its own, not one of the app's one-time announcements.
+        let why = panel.app().session.selection_path_length().unwrap_err();
+        assert!(panel.announces(&why), "the reason is announced: {:?}", panel.read_out());
         panel.app().run("select.none", json!({})).unwrap();
         panel.frame();
         panel.frame();
