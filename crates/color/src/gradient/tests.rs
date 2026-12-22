@@ -488,6 +488,48 @@ fn a_radial_scaled_from_a_huge_length_keeps_its_aspect() {
     }
 }
 
+/// A vector whose squared length, or whose length itself, is past the largest `f64`, and an aspect
+/// near the smallest one.
+#[test]
+fn a_radial_near_the_limits_of_a_number_keeps_its_aspect() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    let mut diagonal = GradientGeom { start: Point::ZERO, end: Point::new(1.3e308, 1.3e308), aspect: 0.5, focal: None };
+    diagonal.transform(Affine::scale(1e-308), GradientKind::Radial);
+    assert!(close(diagonal.end, Point::new(1.3, 1.3)) && same(diagonal.aspect, 0.5), "{diagonal:?}");
+    for length in [1e50, 1e78, 1e100, 1e300] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(length, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, GradientKind::Radial);
+        assert!(same(g.end.x, length) && same(g.aspect, 0.5), "{length}: {g:?}");
+    }
+    let mut thin = GradientGeom { start: Point::ZERO, end: Point::new(1e-8, 0.0), aspect: 1e-310, focal: None };
+    thin.transform(Affine::IDENTITY, GradientKind::Radial);
+    assert!(same(thin.end.x, 1e-8) && same(thin.aspect, 1e-310), "{thin:?}");
+    // The mapped radii are 1 and 1e-10.
+    thin.transform(Affine::scale_non_uniform(1e8, 1e308), GradientKind::Radial);
+    assert!(close(thin.end, Point::new(1.0, 0.0)) && same(thin.aspect, 1e-10), "{thin:?}");
+}
+
+/// The other kinds keep a vector whose squared length is past the largest `f64` too.
+#[test]
+fn huge_vectors_keep_their_placement_in_every_kind() {
+    for kind in [GradientKind::Linear, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e160, 0.0), aspect: 0.5, focal: None };
+        g.transform(Affine::IDENTITY, kind);
+        assert!((g.end.x / 1e160 - 1.0).abs() < 1e-9 && g.end.y == 0.0, "{kind:?}: {g:?}");
+        assert_eq!(g.aspect, 0.5, "{kind:?}: {g:?}");
+    }
+    // A shear so strong that the extent across the vector leans 1e308 along it, by a mirrored map.
+    for (kind, want) in [(GradientKind::Conic, -2.0), (GradientKind::Diamond, 2.0)] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 0.0), aspect: 1.0, focal: None };
+        g.transform(Affine::new([0.25, 0.0, 1e308, -0.5, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(0.25, 0.0), want), "{kind:?}");
+    }
+    // The determinant of this mirror is -1e-340, which an `f64` rounds to 0.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e170, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(-1e-170, 1e-170), GradientKind::Conic);
+    assert!(flat.is_mirrored() && close(flat.end, Point::new(-1.0, 0.0)), "{flat:?}");
+}
+
 #[test]
 fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
     let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
