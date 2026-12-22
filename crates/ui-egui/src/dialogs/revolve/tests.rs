@@ -1087,8 +1087,8 @@ fn a_classic_light_list_uses_the_rendered_intensity_default() {
     let light = &params["lights"][0];
     assert_eq!(light["rotation"].as_f64(), Some(20.0));
     assert_eq!(light["intensity"].as_f64(), Some(80.0));
+    assert_eq!(light["softness"].as_f64(), Some(0.0));
     assert!(light.get("color").is_none());
-    assert!(light.get("softness").is_none());
 }
 
 #[test]
