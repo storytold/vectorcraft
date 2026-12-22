@@ -40,6 +40,15 @@ pub fn specs() -> Vec<CommandSpec> {
             set
         ),
         cmd!(
+            "addon.pathtools.shape.basicShape",
+            "Basic Shape",
+            ["Object", "Plug-ins", "Path Precision Tools"],
+            None,
+            "{ids?: [id…] (default: the selection)} restore the defaults of each editable parametric shape's current kind, clearing its corners and slice while keeping its center, overall size and rotation, as one undo step → {ids (changed)}",
+            has_selection,
+            basic_shape
+        ),
+        cmd!(
             "addon.pathtools.shape.convert",
             "Convert to Parametric Shape",
             ["Object", "Plug-ins", "Path Precision Tools"],
@@ -212,6 +221,42 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": id.0, "shape": committed.map_or(Value::Null, |c| to_json(&c)) }));
     }
     Ok(json!({ "id": id.0, "shape": to_json(&shape) }))
+}
+
+fn basic_shape(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "addon.pathtools.shape.basicShape";
+    let st = s.doc()?;
+    let roots = if super::super::super::given(p, "ids").is_some() {
+        checked_ids_or_selection(s, p, C)?
+    } else {
+        super::super::super::edit::refuse_symbol_part(s)?;
+        super::super::super::edit::outermost(&st.doc, st.selection.objects.clone())
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut found = vec![];
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
+        let Some(old) = st.doc.node(id).filter(|_| st.doc.is_editable(id)).and_then(read) else { continue };
+        let shape = ParametricShape { rotation: old.rotation, ..ParametricShape::new(old.kind, old.center, old.width, old.height) };
+        if old != shape {
+            found.push((id, old, shape, outline(&shape, C)?));
+        }
+    }
+    let ids: Vec<NodeId> = found.iter().map(|(id, ..)| *id).collect();
+    if !ids.is_empty() {
+        s.edit("Basic Shape", |d, sel| {
+            for (id, old, shape, path) in found {
+                shape_node(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, path);
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
+            }
+            if !crate::sanity::objects_in_range(d, &ids) {
+                return Err(bad(C, format!("coordinate out of range (limit ±{} pt)", d.coord_limit())));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
