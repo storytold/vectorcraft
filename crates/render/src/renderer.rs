@@ -1236,7 +1236,7 @@ impl<'a> FineImages<'a> {
             {
                 return;
             }
-            self.visit_sliced(&sym.art, &map, view, clip, depth, found);
+            self.visit_sliced(&sym.art, &map, view, clip, None, depth, found);
         } else if self.shows_sliced(name, &sym.art) {
             // The 9-slice symbols in the art are cut by where this instance places them.
             self.visit(&sym.art, view, xf, clip, depth, found);
@@ -1245,33 +1245,78 @@ impl<'a> FineImages<'a> {
         }
     }
 
-    /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`: each image
-    /// and each instance through every cell its box reaches.
-    fn visit_sliced(&mut self, n: &'a Node, map: &vectorcraft_doc::NineSliceMap, view: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
+    /// [`Self::visit`] for the art of a symbol with 9-slice guides placed by `map`, as
+    /// `NineSliceMap::place` places it: an object whose box lies in one cell moves whole with that
+    /// cell, an image across the guides is cut into a piece per cell it reaches, a group or layer
+    /// across them places each member the same way, and anything else across them (a symbol
+    /// instance, a live object) moves whole with the cell its center is in. `art_clip` bounds, in
+    /// symbol space, what the clipping paths around `n` in the art let show (`None`: no clipping
+    /// path).
+    #[allow(clippy::too_many_arguments)]
+    fn visit_sliced(
+        &mut self,
+        n: &'a Node,
+        map: &vectorcraft_doc::NineSliceMap,
+        view: Affine,
+        clip: Rect,
+        art_clip: Option<Rect>,
+        depth: usize,
+        found: &mut Option<Fine>,
+    ) {
         if !self.charge() || depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !n.visible {
             return;
+        }
+        // The clipping paths around `n` are placed piece by piece, so what they let show in the
+        // output is bounded by their box's corners through the map (it keeps each axis in order).
+        let shown = match art_clip {
+            Some(c) => {
+                let corners = [(c.x0, c.y0), (c.x1, c.y0), (c.x0, c.y1), (c.x1, c.y1)].map(|p| view * map.map_point(p.into()));
+                let b = corners.iter().fold(Rect::from_points(corners[0], corners[0]), |b, p| b.union_pt(*p));
+                if !rects_overlap(b, clip) {
+                    return;
+                }
+                b.intersect(clip)
+            }
+            None => clip,
+        };
+        let Some(b) = n.geometric_bounds_with(&self.boxes) else {
+            return self.visit(n, view, map.cell_at(craft_geom::Point::ZERO), shown, depth, found);
+        };
+        let cells = map.cells_reached(b);
+        if let [one] = cells[..] {
+            return self.visit(n, view, one, shown, depth, found);
         }
         match &n.kind {
             NodeKind::Image(im) => {
                 let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
-                for cell in map.cells_reached(im.xf.transform_rect_bbox(pixels)) {
-                    Self::add(view * cell * im.xf, pixels, 1.0, clip, found);
-                }
-            }
-            NodeKind::SymbolInstance { .. } => {
-                let cells = match n.geometric_bounds_with(&self.boxes) {
-                    Some(b) => map.cells_reached(b),
-                    None => vec![map.cell_at(craft_geom::Point::ZERO)],
+                let reach = im.xf.transform_rect_bbox(pixels);
+                let reach = match art_clip {
+                    Some(c) if !rects_overlap(reach, c) => return,
+                    Some(c) => reach.intersect(c),
+                    None => reach,
                 };
                 for cell in cells {
-                    self.visit(n, view, cell, clip, depth, found);
+                    Self::add_width(width(view * cell * im.xf), (view * cell).transform_rect_bbox(reach), clip, found);
                 }
             }
-            _ => {
-                for c in n.children().into_iter().flatten() {
-                    self.visit_sliced(c, map, view, clip, depth + 1, found);
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                let (art_clip, children) = match children.split_first() {
+                    // As in `visit`: only what lies inside the clipping path shows.
+                    Some((path, rest)) if n.clips() => match path.geometric_bounds_with(&self.boxes).filter(|_| !reshapes(path)) {
+                        Some(p) => match art_clip {
+                            Some(c) if !rects_overlap(p, c) => return,
+                            Some(c) => (Some(p.intersect(c)), rest),
+                            None => (Some(p), rest),
+                        },
+                        None => (art_clip, rest),
+                    },
+                    _ => (art_clip, &children[..]),
+                };
+                for c in children {
+                    self.visit_sliced(c, map, view, clip, art_clip, depth + 1, found);
                 }
             }
+            _ => self.visit(n, view, map.cell_at(b.center()), shown, depth, found),
         }
     }
 
@@ -1299,20 +1344,27 @@ impl<'a> FineImages<'a> {
     /// `to`, to `found` where it shows within `clip`. Through `to` the pixel is at least `px` times
     /// `to`'s smaller singular value wide: the narrowest it can come out.
     fn add(to: Affine, reach: Rect, px: f64, clip: Rect, found: &mut Option<Fine>) {
-        let bounds = to.transform_rect_bbox(reach);
-        if !rects_overlap(bounds, clip) {
-            return;
-        }
-        let [a, b, c, d, _, _] = to.as_coeffs();
-        let sum = a * a + b * b + c * c + d * d;
-        let det = a * d - b * c;
-        let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
-        let narrowest = det.abs() / widest * px;
+        Self::add_width(width(to) * px, to.transform_rect_bbox(reach), clip, found);
+    }
+
+    /// Adds art whose narrowest pixel is `px` wide and that reaches `bounds` to `found` where it
+    /// shows within `clip`.
+    fn add_width(px: f64, bounds: Rect, clip: Rect, found: &mut Option<Fine>) {
         // Flat art (no area) draws no pixels and says nothing of their size.
-        if narrowest.is_finite() && narrowest > 0.0 {
-            Fine::add(found, Fine { px: narrowest, reach: bounds.intersect(clip) });
+        if rects_overlap(bounds, clip) && px.is_finite() && px > 0.0 {
+            Fine::add(found, Fine { px, reach: bounds.intersect(clip) });
         }
     }
+}
+
+/// The smaller singular value of `to`'s linear part: how wide `to` makes a unit across its
+/// narrowest direction.
+fn width(to: Affine) -> f64 {
+    let [a, b, c, d, _, _] = to.as_coeffs();
+    let sum = a * a + b * b + c * c + d * d;
+    let det = a * d - b * c;
+    let widest = ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+    det.abs() / widest
 }
 
 /// Whether live effects on clipping path `path`, or on what it clips by, may reshape the region it

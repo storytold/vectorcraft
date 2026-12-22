@@ -156,3 +156,66 @@ fn instances_of_a_9_slice_symbol_measure_its_art_once() {
     assert!(got.is_some(), "the corners' images are found");
     assert!(measured <= 4, "the symbol's art measured {measured} times for 200 instances");
 }
+
+/// A clip group in the art of a 9-slice symbol hides what lies outside its clipping path there
+/// too: a fine image it hides doesn't make the frame finer.
+#[test]
+fn a_clip_group_in_a_9_slice_symbol_hides_its_images() {
+    for (path, shows) in [(Rect::new(0.0, 0.0, 1.0, 1.0), false), (Rect::new(2.5, 2.5, 4.0, 4.0), true)] {
+        let mut d = Document::new(16.0, 16.0);
+        let frame = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0));
+        let clip = rect(&mut d, path);
+        // In the bottom-right corner cell.
+        let fine = image(&mut d, 4, Affine::translate((3.0, 3.0)) * Affine::scale(0.25));
+        let clipped = group(&mut d, vec![clip, fine], true);
+        let art = group(&mut d, vec![frame, clipped], false);
+        add_symbol(&mut d, "Frame", art);
+        d.set_symbol_nine_slice("Frame", SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+        let big = instance(&mut d, "Frame", Affine::scale(4.0));
+        place(&mut d, big);
+        assert_eq!(finest(&d).is_some(), shows, "clipping path {path:?}: {:?}", finest(&d));
+    }
+}
+
+/// An instance in a 9-slice symbol's art that crosses the guides is placed once, by the cell its
+/// center is in: its images are measured at that cell's scale, not at the corners'.
+#[test]
+fn an_instance_across_the_guides_is_measured_in_its_center_cell() {
+    let mut d = Document::new(16.0, 16.0);
+    // An 80 × 80 unit image of 640 pixels, 0.125 units each.
+    let fine = image(&mut d, 640, Affine::scale(0.125));
+    let inner = group(&mut d, vec![fine], false);
+    add_symbol(&mut d, "Inner", inner);
+    let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let across = instance(&mut d, "Inner", Affine::translate((10.0, 10.0)));
+    let art = group(&mut d, vec![frame, across], false);
+    add_symbol(&mut d, "Outer", art);
+    d.set_symbol_nine_slice("Outer", SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    // Twice its size: the corners stay at 25 units, the center cell grows from 50 to 150 (3x).
+    let big = instance(&mut d, "Outer", Affine::scale(2.0));
+    place(&mut d, big);
+    let got = finest(&d);
+    assert!(got.is_some_and(|px| (px - 0.375).abs() < 1e-9), "0.125 units at the center cell's 3x, got {got:?}");
+}
+
+/// A clip group whose clipping path lies in one corner cell of a 9-slice symbol moves whole with
+/// that cell, members reaching past it included: an instance in it is measured at the corner's
+/// natural size, not at the center cell's.
+#[test]
+fn a_clip_group_in_one_cell_moves_whole_with_it() {
+    let mut d = Document::new(16.0, 16.0);
+    let fine = image(&mut d, 640, Affine::scale(0.125));
+    let inner = group(&mut d, vec![fine], false);
+    add_symbol(&mut d, "Inner", inner);
+    let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+    let path = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0));
+    let across = instance(&mut d, "Inner", Affine::translate((10.0, 10.0)));
+    let clipped = group(&mut d, vec![path, across], true);
+    let art = group(&mut d, vec![frame, clipped], false);
+    add_symbol(&mut d, "Outer", art);
+    d.set_symbol_nine_slice("Outer", SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    let big = instance(&mut d, "Outer", Affine::scale(2.0));
+    place(&mut d, big);
+    let got = finest(&d);
+    assert!(got.is_some_and(|px| (px - 0.125).abs() < 1e-9), "the corner's natural 0.125, got {got:?}");
+}
