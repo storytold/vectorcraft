@@ -873,7 +873,7 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
 /// Sample the composited coverage of one ink where the preview would draw it. The grayscale
 /// plate uses white for no ink, including empty paper, and does not include editor marks.
 pub fn sample_plate(renderer: &mut crate::Renderer, doc: &Document, setup: &ProofSetup, plate: &str, at: craft_geom::Point) -> Option<f64> {
-    if !at.is_finite() || at.x.abs().max(at.y.abs()) > vectorcraft_doc::MAX_COORD {
+    if !doc.within_limit(at) {
         return None;
     }
     let region = craft_geom::Rect::new(at.x - 0.5, at.y - 0.5, at.x + 0.5, at.y + 0.5);

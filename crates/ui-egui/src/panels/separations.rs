@@ -175,6 +175,7 @@ struct InkPoint {
     setup: proof::ProofSetup,
     color_generation: u64,
     color_settings: u64,
+    plugin_revision: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -202,6 +203,7 @@ fn ink_point(app: &VectorcraftApp, view: &proof::ProofView) -> Option<InkPoint> 
         setup: view.setup.clone(),
         color_generation: cms::profiles_generation(),
         color_settings: crate::panels::color_key(),
+        plugin_revision: vectorcraft_render::effects::plugin_revision(),
     })
 }
 

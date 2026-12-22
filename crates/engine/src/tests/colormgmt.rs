@@ -935,6 +935,20 @@ fn sample_plate_reads_ink_coverage_at_the_document_point() {
 }
 
 #[test]
+fn sample_plate_uses_the_documents_canvas_limits() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let x = vectorcraft_doc::MAX_COORD + 100.0;
+    let point = json!({"x": x, "y": 20, "plate": "Cyan"});
+    assert!(s.execute("color.samplePlate", &point).is_err());
+
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    rect(&mut s, x - 10.0, 0.0, 30.0, 40.0, json!({"c": 60, "m": 0, "y": 0, "k": 0}));
+    let percent = s.execute("color.samplePlate", &point).unwrap()["percent"].as_f64().unwrap();
+    assert!((percent - 60.0).abs() < 1.0, "{percent}");
+}
+
+#[test]
 fn rgb_art_separates_with_gcr() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = session();
