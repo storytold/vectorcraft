@@ -127,14 +127,15 @@ fn an_undecodable_image_beside_a_part_leaves_the_part_shown() {
             assert_eq!(got.pixel(50, 50), [255, 0, 0, 255], "the fill");
             assert_eq!(got.pixel(14, 50), [255, 255, 255, 255], "no stroke");
         } else {
-            // For each of the two parts, each of at most 128 masks drawn again draws at most 3
-            // masks a level in its art.
-            assert!(r.masks_drawn < 2 * 129 * 3 * levels as u64, "{} masks drawn", r.masks_drawn);
+            // Within the limit on masks drawn again this draws about 130 masks. Without the limit it
+            // is about 680, and a mask for each part at every level is over 32,000.
+            assert!(r.masks_drawn < 300, "{} masks drawn", r.masks_drawn);
         }
     }
 }
 
-/// A deeply nested mask does not consume the retry budget of a later clipping group.
+/// A deeply nested mask does not consume the retry budget of a later clipping group. The earlier
+/// group's retries leave less of one budget than a retry of the later group's outermost mask takes.
 #[test]
 fn an_earlier_clip_group_does_not_hide_the_fill_of_a_later_one() {
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
@@ -144,7 +145,7 @@ fn an_earlier_clip_group_does_not_hide_the_fill_of_a_later_one() {
             if earlier {
                 nodes.push(beside_an_undecodable_image(d, 14, 87.0));
             }
-            let mut later = beside_an_undecodable_image(d, 2, 87.0);
+            let mut later = beside_an_undecodable_image(d, 5, 87.0);
             later.transform(Affine::translate((100.0, 0.0)), false);
             nodes.push(later);
             nodes
