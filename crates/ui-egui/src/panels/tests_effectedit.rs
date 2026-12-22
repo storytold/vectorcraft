@@ -36,6 +36,56 @@ fn an_effect_name_opens_its_dialog_prefilled_and_ok_edits_it_in_place() {
     assert_eq!(effects(&app, None)[0].params["size"], json!(9));
 }
 
+/// #11285: a Feather left at the dialog's default radius and one set to another radius and back in
+/// its dialog are the same Feather. The two objects list as alike, with the Feather row and no "Mixed
+/// Appearances" note, and each effect keeps the number it stored: the default's float and the typed
+/// whole number.
+#[test]
+fn a_feather_typed_back_to_the_default_radius_is_the_same_feather() {
+    fn feather_dialog(app: &mut VectorcraftApp, radius: Option<f64>) {
+        assert_eq!(app.run("effect.dialog", json!({"effect": "stylize.feather", "item": null})).unwrap(), Value::Null);
+        app_frame(app);
+        if let Some(radius) = radius {
+            set_dialog(app, "radius", json!(radius));
+        }
+        confirm_dialog(app);
+    }
+    let mut app = app_with_rect();
+    let a = first_selected(&app).unwrap().id;
+    feather_dialog(&mut app, None);
+    let b = run(&mut app, "shape.rectangle", json!({"x": 120, "y": 10, "width": 60, "height": 60}))["id"].clone();
+    run(&mut app, "select.set", json!({ "ids": [b] }));
+    feather_dialog(&mut app, Some(10.0));
+    // Back to 5 pt from the effect's row, as the user edits an applied effect.
+    let mut panel = Panel::new(app, appearance::show);
+    panel.click_role("Feather", craft::ui::contract::Role::LINK);
+    {
+        let mut app = panel.app();
+        app_frame(&mut app);
+        set_dialog(&mut app, "radius", json!(5));
+        confirm_dialog(&mut app);
+        let default = dialog_default_radius();
+        let stored = effects(&app, None)[0].params["radius"].clone();
+        assert!(stored.is_u64() && default.is_f64() && stored.as_f64() == default.as_f64(), "{stored} typed, {default} by default");
+        run(&mut app, "select.set", json!({ "ids": [a.0, b] }));
+    }
+    panel.frame();
+    assert!(panel.shows_role("Feather", craft::ui::contract::Role::LINK), "the Feather both objects have");
+    assert!(!panel.shows("Mixed Appearances") && panel.shows("Fill:"), "alike objects list their whole stack");
+    let app = panel.app();
+    let radius = |k: usize| {
+        app.session.active().unwrap().selection.objects.get(k).and_then(|id| app.session.active()?.doc.node(*id)).unwrap().appearance.effects[0]
+            .params["radius"]
+            .clone()
+    };
+    assert!(radius(0).is_f64() && radius(1).is_u64(), "each effect keeps the number it stored");
+}
+
+/// The radius a Feather applied without one stores.
+fn dialog_default_radius() -> Value {
+    vectorcraft_effects::default_params("stylize.feather").unwrap()["radius"].clone()
+}
+
 /// The inline editor shows Glass's loaded texture by its size, not as its stored text.
 #[test]
 fn the_inline_editor_shows_a_loaded_texture_by_its_size() {
