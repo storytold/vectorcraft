@@ -256,7 +256,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "draw_shape",
             "Draw shape",
-            "Create a live shape and apply optional paint. rectangle/ellipse: x, y, width, height (rectangle: radius = corner radius; ellipse: anchors, default 4, where any other count from 2 to 1000 draws a plain path rather than a live shape). polygon: cx, cy, radius, sides. star: cx, cy, radius1, radius2, points. line: x1, y1, x2, y2. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke); lines start with no fill and a visible stroke. For a filled shape without an outline, pass an explicit fill and stroke:\"none\". Stroke dash/cap/join, opacity, name and live effects apply to the new shape as in draw_path. Returns the new object id.",
+            "Create a live shape and apply optional paint. rectangle/ellipse: x, y, width, height (rectangle: radius = corner radius; ellipse: anchors, default 4, where any other count from 2 to 1000 draws a plain path unless live is true or, with live left out, the keepEllipseAnchorsLive preference is on). polygon: cx, cy, radius, sides. star: cx, cy, radius1, radius2, points. line: x1, y1, x2, y2. Omitted paint fields inherit the current new-art appearance (initially white fill and 1 pt black stroke); lines start with no fill and a visible stroke. For a filled shape without an outline, pass an explicit fill and stroke:\"none\". Stroke dash/cap/join, opacity, name and live effects apply to the new shape as in draw_path. Returns the new object id.",
             obj(
                 with_draw_options(json!({
                     "shape": {"type": "string", "enum": ["rectangle", "ellipse", "polygon", "star", "line"]},
@@ -265,7 +265,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "width": num("Width (rectangle/ellipse)"),
                     "height": num("Height (rectangle/ellipse)"),
                     "radius": num("Corner radius (rectangle) or radius (polygon)"),
-                    "anchors": {"type": "integer", "minimum": 2, "maximum": 1000, "description": "Ellipse anchors, spaced evenly by angle (default 4, a live ellipse; any other count draws a plain path)"},
+                    "anchors": {"type": "integer", "minimum": 2, "maximum": 1000, "description": "Ellipse anchors, spaced evenly by angle (default 4)"},
+                    "live": {"type": "boolean", "description": "Ellipse: true draws a live ellipse, false a plain path (default: true with 4 anchors, else the keepEllipseAnchorsLive preference, off by default)"},
                     "cx": num("Centre x (polygon/star)"),
                     "cy": num("Centre y (polygon/star)"),
                     "sides": {"type": "integer", "minimum": 3, "description": "Polygon sides (default 6)"},
@@ -395,7 +396,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 json!({
                     "path": string("Destination; its extension picks the format (default: the document's own file)"),
                     "compress": {"type": "boolean", "description": "Native files: gzip the file (default: the useCompression preference)"},
-                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: the current one; 1 and 2 are never compressed)"},
+                    "version": {"type": "integer", "minimum": 1, "maximum": vectorcraft_format::VERSION, "description": "Native files: the format version to write (default: in a save in the document's current format that gives no option the format reads, the version of the document's last save since it was opened or created, when its canvas still goes with it; otherwise 6 for a document on an infinite canvas and 5 for one on a standard canvas; 1 and 2 are never compressed)"},
                     "preview": {"type": "boolean", "description": "Native files: embed a PNG of the first artboard, at most 1024 px (default: as last saved, else true; false leaves it out)"},
                     "precision": {"type": "integer", "minimum": 0, "maximum": vectorcraft_format::MAX_PRECISION, "description": "Native files: round path anchors and handles to this many decimal places, a smaller file; colors, transforms and type stay exact (default: exact)"},
                     "options": {"type": "object", "description": "The format's save options, passed through (see run_command document.formats); default: as last saved"},

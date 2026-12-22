@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Refresh Font List",
             [],
             None,
-            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web) → {families, faces} (families listed, installed faces found)",
+            "{} scan the system font folders again, for fonts installed, removed or saved again under the same file name since the app started; text in a font that became available redraws in it, text in a font whose file was saved again (another size or modification time) redraws in its new version unless the text names no version and an unchanged loaded file holds another version of the same family and style, and text in a family that was removed redraws in the fallback font (no fonts are installed on the web). The Type tool's caret or selected range follows the same characters in a threaded story. A partial range that can no longer be edited within one frame ends the selection, with a warning asking for a new selection → {families, faces, warning?} (families listed, installed faces found)",
             always,
             rescan
         ),
@@ -1420,7 +1420,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         st.font_family.eq_ignore_ascii_case(&ff) && fs.as_ref().is_none_or(|x| st.font_style.eq_ignore_ascii_case(x))
     };
     // The style a matching run is set in after the change, or `None` when the run doesn't match or
-    // is already set in that family and style with no version or Variable Font settings.
+    // is already set in that family and style with no kept PostScript name, version, or Variable
+    // Font settings.
     let new_style = |st: &vectorcraft_doc::CharStyle| {
         if !matches(st) {
             return None;
@@ -1429,7 +1430,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         // parts name their own styles: the run keeps its style).
         let closest = || if composite { None } else { db.face(&tf, &st.font_style).map(|f| f.style.clone()) };
         let style = ts.clone().or_else(closest).unwrap_or_else(|| st.font_style.clone());
-        (st.font_family != tf || st.font_style != style || st.font_version.is_some() || !st.font_axes.is_empty()).then_some(style)
+        (st.font_family != tf || st.font_style != style || st.font_postscript.is_some() || st.font_version.is_some() || !st.font_axes.is_empty())
+            .then_some(style)
     };
     // Only text the Selection tool can reach changes: not hidden or locked, in a hidden or locked
     // group or layer, or on a locked artboard. The text left in the font is counted. The type in
@@ -1462,8 +1464,9 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(style) = new_style(&r.style) {
                         r.style.font_family = tf.clone();
                         r.style.font_style = style;
-                        // Another font: none of the old one's versions or Variable Font settings.
+                        // Clear the old font's version, PostScript name, and Variable Font settings.
                         r.style.font_version = None;
+                        r.style.font_postscript = None;
                         r.style.font_axes.clear();
                         set.extend(run_fonts(r));
                         changed = true;
@@ -1774,6 +1777,7 @@ fn fonts_changed() {
 }
 
 pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
+    let before = super::font_reflow_selection(s);
     let db = vectorcraft_text::FontDb::global();
     #[cfg(not(target_arch = "wasm32"))]
     let faces = db.load_system_fonts();
@@ -1785,10 +1789,17 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
     // back later (Undo, Redo, a canceled preview) once it is current.
     fonts_changed();
     // The Type tool takes the text that flowed as it is now, as no edit of its own or a command's.
-    if s.measure_type_in_fonts_now(false).0 {
+    let selection_lost = if s.measure_type_in_fonts_now(false).0 {
         s.notify_text_tool("text.relayout");
+        super::restore_font_reflow_selection(s, before)
+    } else {
+        false
+    };
+    let mut report = json!({ "families": db.menu_family_list().len(), "faces": faces });
+    if selection_lost {
+        report["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
     }
-    Ok(json!({ "families": db.menu_family_list().len(), "faces": faces }))
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2107,6 +2118,29 @@ mod tests {
         assert_eq!(r, json!({"runs": 1}));
         assert_eq!(steps(&s), before + 1);
         assert_eq!(text_family(&s, sans), "Inter");
+    }
+
+    /// Replace Font into the family and style type already shows in takes away the PostScript name
+    /// an opened file gave its font, as one undo step; done again, it changes nothing.
+    #[test]
+    fn replace_font_clears_kept_postscript_name_in_same_family_and_style() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let made = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Sans", "font": "Source Sans 3"})).unwrap();
+        let id = NodeId(made["id"].as_u64().unwrap());
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+        let style = &mut t.runs[0].style;
+        style.font_postscript = Some("MissingFont-Regular".to_string());
+        let p = json!({"from": {"family": style.font_family}, "to": {"family": style.font_family, "style": style.font_style}});
+
+        let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+        let before = steps(&s);
+        assert_eq!(s.execute("text.replaceFont", &p).unwrap(), json!({"runs": 1}));
+        assert_eq!(text(&s.doc().unwrap().doc, id).unwrap().runs[0].style.font_postscript, None);
+        assert_eq!(steps(&s), before + 1);
+        assert_eq!(s.execute("text.replaceFont", &p).unwrap(), json!({"runs": 0}));
+        assert_eq!(steps(&s), before + 1);
     }
 
     /// Change and Change All add no undo step when the type in a symbol's art already has the new

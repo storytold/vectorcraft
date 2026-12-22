@@ -426,7 +426,15 @@ fn ruler_origin_round_trips_without_moving_art() {
 
 /// A window on the document of [`doc`] that shows 300 × 200 pt around (200, 150) at 200%.
 fn window() -> WindowView {
-    WindowView { center: craft_geom::Point::new(200.0, 150.0), zoom: 2.0, zoom_baseline: 1.0, rotation: 0.0, size: [600.0, 400.0], screen_mode: 0 }
+    WindowView {
+        center: craft_geom::Point::new(200.0, 150.0),
+        zoom: 2.0,
+        zoom_baseline: 1.0,
+        rotation: 0.0,
+        size: [600.0, 400.0],
+        screen_mode: 0,
+        canvas: Default::default(),
+    }
 }
 
 /// Shows the active document in the window `v`.
@@ -4021,6 +4029,38 @@ fn scoped_remove_all_deletes_a_clipping_path_beside_ruler_guides() {
     s.execute("edit.redo", &json!({})).unwrap();
     rect(&mut s, 200.0, 20.0, 30.0, 40.0);
     assert!(!s.active().unwrap().doc.node(layer).unwrap().clips());
+}
+
+#[test]
+fn scoped_remove_all_counts_art_in_sublayers_when_deleting_a_clipping_path() {
+    for with_art in [false, true] {
+        let (mut s, a, b) = doc();
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("object.compoundPath.make", &json!({})).unwrap();
+        let cid = s.active().unwrap().doc.parent_of(a).unwrap();
+        let layer = s.active().unwrap().doc.parent_of(cid).unwrap();
+        s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+        let result = s.execute("layer.newSublayer", &json!({"parent": layer.0})).unwrap();
+        let sublayer = NodeId(result["id"].as_u64().unwrap());
+        s.execute("guide.add", &json!({"layer": sublayer.0, "pos": 120})).unwrap();
+        if with_art {
+            s.execute("layer.setCurrent", &json!({"id": sublayer.0})).unwrap();
+            let art = rect(&mut s, 200.0, 20.0, 30.0, 40.0);
+            assert_eq!(s.active().unwrap().doc.parent_of(art), Some(sublayer));
+        }
+        let error = failure(&mut s, "app.activeDocument.layers[0].compoundPathItems[0].pathItems.removeAll();");
+        assert!(error.contains("release the clipping mask first"));
+        let result = run(&mut s, "app.activeDocument.layers[0].compoundPathItems.removeAll();");
+        if with_art {
+            assert!(result.unwrap_err().to_string().contains("release the clipping mask first"));
+        } else {
+            result.unwrap();
+        }
+        let d = &s.active().unwrap().doc;
+        assert!(d.node(sublayer).is_some());
+        assert_eq!(d.node(cid).is_some(), with_art);
+        assert_eq!(d.node(layer).unwrap().clips(), with_art);
+    }
 }
 
 #[test]

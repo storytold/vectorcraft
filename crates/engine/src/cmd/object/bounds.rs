@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+use vectorcraft_doc::hit::placed_within;
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -11,6 +14,7 @@ use super::{
     Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
     effects, f64_or, json, point_param, selected_roots_to_transform, snaps_after_edit,
 };
+use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
 
 pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
@@ -112,6 +116,10 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let st = s.doc()?;
+    // The pixel grid holds objects where they are stored, which says nothing of a size on the canvas.
+    if matches!(measured_doc(st, p, &first.ids), Cow::Owned(_)) {
+        return Ok(first);
+    }
     let paths = st.doc.index_paths(first.ids.iter().copied());
     let (aligned, aligned_members) = pixel_aligned_art(st, &paths);
     if !aligned && aligned_members.is_empty() {
@@ -280,7 +288,7 @@ fn snapped_box(
 fn transform_and_snap<'a>(d: &mut Document, at: impl Iterator<Item = &'a [usize]> + Clone, xf: Affine, sc: Scaling, areas: bool) {
     for q in at.clone() {
         if let Some(n) = d.node_mut_at(q)
-            && !(areas && resize_type_area(n, xf, sc.patterns))
+            && !(areas && resize_type_area(n, xf, sc.patterns.then_some(xf)))
         {
             transform_node(n, xf, sc, true);
         }
@@ -305,27 +313,35 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     }
     let how = s.bounds_measure();
     let sizing = given(p, "width") || given(p, "height");
-    let d = &st.doc;
-    let anchor_bounds = || {
-        if sizing && origin.is_none() {
-            effects::preview::checked_anchor_bounds_with(&st.selection, d, how).map_err(|_| symbol_geometry_limit())
-        } else {
-            Ok(effects::preview::anchor_page_readout_with(&st.selection, d, how).map(|readout| readout.rect))
+    let shown = measured_doc(st, p, &ids);
+    let d = &*shown;
+    let anchor_bounds = || -> Result<_> {
+        if st.selection.anchors.is_empty() {
+            return Ok(None);
         }
+        let drawn = is_drawn(p);
+        let whole = st.selection.whole();
+        let whole = if drawn { crate::cmd::outermost(&st.doc, whole) } else { whole };
+        let objects = if sizing && origin.is_none() {
+            effects::preview::checked_bounds_of_with(d, &whole, how).map_err(|_| symbol_geometry_limit())?
+        } else {
+            effects::preview::page_bounds_readout_with(d, &whole, how).map(|readout| readout.rect)
+        };
+        let anchors = if drawn { st.selection.drawn_anchors_box(&st.doc) } else { st.selection.anchors_box(d) };
+        Ok(craft_geom::union_opt(objects, anchors).map(|bounds| (bounds, anchors, whole)))
     };
     if anchors
         && transforms_objects(p)
         && !bool_or(p, "copy", false)
-        && let Some(bounds) = anchor_bounds()?
+        && let Some((bounds, anchors, whole)) = anchor_bounds()?
     {
         if origin.is_some() {
             return Err(bad("object.setBounds", "origin cannot be given with anchor points selected"));
         }
-        let whole = st.selection.whole();
         let (xf, fit) = if page
             && sizing
             && !whole.is_empty()
-            && let Some(anchors) = st.selection.anchors_box(d)
+            && let Some(anchors) = anchors
         {
             fitted_size(s, p, &whole, 0.0, page, size, Some(anchors))?
         } else {
@@ -362,7 +378,8 @@ fn fitted_size(
     size: Option<[f64; 2]>,
     anchors: Option<Rect>,
 ) -> Result<(Affine, BoundsSize)> {
-    let d = &s.doc()?.doc;
+    let shown = measured_doc(s.doc()?, p, ids);
+    let d = &*shown;
     let how = s.bounds_measure();
     let refi = reference_index(p)?;
     let origin = point_param(p, "origin");
@@ -422,6 +439,8 @@ fn fitted_size(
     let reflows_area = resize_areas && areas().next().is_some();
     let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
     let recuts_corners = |keep| keep && roots().any(has_live_corners) || roots().any(|n| symbols.has_legacy_corners(n));
+    // A blend places its keys along its path again after a scale, which can turn them further.
+    let places_keys = roots().any(|n| placed_within(n).is_some());
     let rebuilds_uniformly = |k| roots().any(|n| symbols.rebuilds_at_uniform_scale(n, k));
     let rebuilds_geometry = |sx: f64, sy: f64| {
         if sx == sy { rebuilds_uniformly(sx) } else { roots().any(|n| symbols.rebuilds_when_scaled(n)) }
@@ -476,7 +495,7 @@ fn fitted_size(
         let mut bounds = anchors.map(|b| xf.transform_rect_bbox(b));
         for root in roots() {
             let mut n = root.clone();
-            if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns)) {
+            if !(resize_areas && resize_type_area(&mut n, xf, sc.patterns.then_some(xf))) {
                 if origin.is_some() && resize_areas && area_text(root).is_some() {
                     return None;
                 }
@@ -582,6 +601,7 @@ fn fitted_size(
             let closed = closed_fit(sx, sy);
             let preview = s.prefs.use_preview_bounds;
             measure_art = reflows_area
+                || places_keys
                 || k < 0.0
                 || recuts_corners(options.keep_corners)
                 || rebuilds_geometry(sx, sy)
@@ -639,7 +659,8 @@ fn fitted_size(
             };
             // Reflection exchanges the two edges on an axis. Live layout and corners can
             // also rebuild after an unlinked resize, including inside placed symbols.
-            let rebuild_fit = rebuilds_geometry(sx, sy) || recuts_corners(page || options.keep_corners) || page && (w < 0.0 || h < 0.0);
+            let rebuild_fit =
+                places_keys || rebuilds_geometry(sx, sy) || recuts_corners(page || options.keep_corners) || page && (w < 0.0 || h < 0.0);
             // The drawn fit can change the stroke on a zero-width or zero-height path by
             // scaling that axis. The geometric span solver leaves such an axis fixed.
             let stroke_only = stroke_axes.into_iter().any(|scales| scales);
@@ -705,7 +726,7 @@ fn fitted_size(
     let xf = finite_bounds_transform(keep_origin(xf))?;
     if origin.is_some()
         && resize_areas
-        && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns))
+        && roots().filter(|root| area_text(root).is_some()).any(|root| !resize_type_area(&mut root.clone(), xf, options.patterns.then_some(xf)))
     {
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
@@ -1078,7 +1099,8 @@ fn scaling_box(d: &Document, ids: &[NodeId], frame: &OrientedBox, art_strokes: b
     let symbols = if art_strokes { symbols } else { symbols.without_art_strokes() };
     let to_local = frame.to_doc().inverse();
     ids.iter().filter_map(|id| d.node(*id)).try_fold(None, |acc, n| {
-        let b = n.transform_bounds_in(&symbols, to_local, true);
+        let placed = placed_within(n);
+        let b = placed.as_ref().unwrap_or(n).transform_bounds_in(&symbols, to_local, true);
         if symbols.bounds_work_limit_hit() { Err(symbol_geometry_limit()) } else { Ok(craft_geom::union_opt(acc, b)) }
     })
 }

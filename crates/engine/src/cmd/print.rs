@@ -16,7 +16,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallba
 
 use super::fileio::pdf::{merge, pdf_error};
 use super::fileio::{extension, write_or_return};
-use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency};
+use super::flatten::{FlattenOptions, has_transparent_tile_images, placed_art_shows_transparency, symbol_art_shows_transparency};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, u64_req};
 
 const SETUP: &str = "print.setup";
@@ -754,7 +754,8 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
         let selected = select_print_layers(doc, set.print_layers);
         let transparent = tile_images
             || selected.layers.iter().any(|l| l.shows_transparency())
-            || placed_art_shows_transparency(&selected, &FlattenOptions::default());
+            || placed_art_shows_transparency(&selected, &FlattenOptions::default())
+            || symbol_art_shows_transparency(&selected, &FlattenOptions::default());
         transparent.then(|| "transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string())
     } else {
         None
@@ -823,6 +824,11 @@ fn print_job(s: &mut Session, p: &Value, preview: Option<&PreviewArtwork>) -> Re
 /// printed `areas`, extended by 1 pt on each side for vector printing only, reports one too.
 /// Later fallbacks come from drawing what prints.
 fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: u64, bitmap: bool) -> Option<String> {
+    // The export helper interprets no regions as the whole document. An empty print layout
+    // instead means that no artwork was printed.
+    if areas.is_empty() {
+        return None;
+    }
     // Vector pages write objects within 1 pt of their area.
     let shown: Cow<'_, [Rect]> = if bitmap { Cow::Borrowed(areas) } else { Cow::Owned(areas.iter().map(|r| r.inflate(1.0, 1.0)).collect()) };
     let printed = vectorcraft_render::rasterize_band_fallbacks() != flattened

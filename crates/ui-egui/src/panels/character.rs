@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
-use craft::font_manager::axes::{FontAxis, NamedInstance};
+use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
@@ -207,7 +207,7 @@ impl PartialEq for Metric {
 /// `f` of each character style in the selection, with its text object, the paragraph the
 /// characters are in (a run that spans paragraphs counts once for each) and whether the run is an
 /// inline graphic.
-fn shared_styles<T: PartialEq>(
+pub(super) fn shared_styles<T: PartialEq>(
     app: &VectorcraftApp,
     f: impl Fn(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool) -> Option<T>,
 ) -> Option<T> {
@@ -217,7 +217,8 @@ fn shared_styles<T: PartialEq>(
 }
 
 /// Whether `f` holds for any of the character styles [`shared`] reads.
-pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
+#[cfg(test)]
+fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
     let mut any = false;
     each_style(app, |_, _, style, _| any = any || f(style));
     any
@@ -226,7 +227,7 @@ pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) ->
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
 /// covers, else of every run of every frame of the selected stories.
-fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
+pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
     };
@@ -1060,14 +1061,16 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) -> Result<(), &'static str> {
         app.session.poll_fonts();
         return Ok(());
     };
-    let o = app.session.tool_options();
-    let backward = o.get("anchor").and_then(Value::as_u64) > o.get("caret").and_then(Value::as_u64);
     app.session.poll_fonts();
     let Some(now) = app.session.active().map(|st| st.doc.clone()).filter(|now| !Arc::ptr_eq(now, &before)) else { return Ok(()) };
     let at_story = crate::menus::story_start(&before, text) + start;
-    crate::menus::select_in_story(app, text, at_story, end - start, backward);
     let selected = text_editing(app).is_some_and(|(frame, a, b)| crate::menus::story_start(&now, frame) + a == at_story && b - a == end - start);
-    if selected { Ok(()) } else { Err("The selected characters moved to another frame when the fonts changed. Select them again.") }
+    if selected {
+        Ok(())
+    } else {
+        let (_, warning) = app.session.poll_fonts_with_warning();
+        Err(warning.unwrap_or("The selected characters moved to another frame when the fonts changed. Select them again."))
+    }
 }
 
 /// The Font Family wheel or Tabs X gesture that owns the last write to the open interaction.
@@ -1722,6 +1725,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .axes_optical_size(OpticalSize::Slider)
         .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);
@@ -2208,6 +2212,13 @@ pub(crate) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     size_field(app, ui, tl!("Font Size"));
 }
 
+/// What [`size_field`] shows and edits, besides the language and Font Preview: the size, the type unit, whether numbers
+/// without units are points, and the edit target.
+pub(crate) fn size_inputs(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + 'static + use<> {
+    let bare_points = app.session.prefs.numbers_without_units_are_points;
+    (shared_effective(app, |s| s.size), app.session.type_unit(), bare_points, character_target(app, false))
+}
+
 /// The position kind (`normal`, `superscript` or `subscript`) that every character a Superscript
 /// or Subscript toggle changes has, else `""`: at a Type tool caret with no characters selected
 /// every character of the text (of each frame of a threaded story), as the toggle changes all of
@@ -2478,7 +2489,9 @@ fn run_action(app: &mut VectorcraftApp, action: &str, params: &Value) -> Result<
         #[cfg(not(target_arch = "wasm32"))]
         "refreshFonts" => {
             let r = app.run("text.rescanFonts", json!({}))?;
-            app.status(format!("{} font families available", r["families"]));
+            if r["warning"].is_null() {
+                app.status(format!("{} font families available", r["families"]));
+            }
             Ok(r)
         }
         other => Err(format!("unknown command ui.character.{other}")),

@@ -16,6 +16,7 @@ pub use art_bounds::visual_boxes_measured;
 pub mod assets;
 pub mod blend;
 pub mod cancel;
+pub mod canvas;
 pub mod clipnest;
 pub mod cmyk;
 pub mod color_mask;
@@ -141,7 +142,10 @@ pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
 pub use node::changed_nodes;
-pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
+pub use node::ellipse_arc_with_anchors;
+pub use node::{
+    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
@@ -192,6 +196,7 @@ mod units;
 #[doc(hidden)]
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
+pub use canvas::{CanvasKind, MAX_COORD_INFINITE};
 pub use canvas_range::BeyondCanvas;
 #[cfg(test)]
 use document_ext::free_id;
@@ -306,6 +311,14 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// The implicit Normal character fill. An absent value is the original RGB black.
+    /// Keep the actual color across non-converting color-mode changes and convert it with the art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_char_default_color: Option<vectorcraft_color::Color>,
+    /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
+    /// as before.
+    #[serde(default, skip_serializing_if = "skip::is_default")]
+    pub canvas: CanvasKind,
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,

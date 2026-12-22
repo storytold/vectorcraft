@@ -162,7 +162,7 @@ impl SectionInputs {
 }
 
 /// Whether a control other than the current window's canvas has the keyboard focus.
-fn focus_off_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
+pub(crate) fn focus_off_canvas(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     ctx.memory(|m| m.focused()).is_some_and(|focused| Some(focused) != canvas)
 }

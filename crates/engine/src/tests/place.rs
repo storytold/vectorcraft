@@ -550,6 +550,19 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_only_in_their_
     assert!(snapshot(&s) == before, "the document left open keeps its tool");
 }
 
+#[test]
+fn a_queue_read_for_an_old_canvas_limit_must_be_prepared_again() {
+    let p = json!({"files": [file("a.png", &png(40, 20, [9, 9, 9, 255], None))], "link": false});
+    let mut s = session();
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let before = snapshot(&s);
+    assert!(s.place_queue_read(read).unwrap_err().to_string().contains("destination canvas changed"));
+    assert!(snapshot(&s) == before && s.tool_id() == "selection");
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    assert_eq!(s.place_queue_read(read).unwrap()["count"], 1);
+}
+
 /// A linked image keeps the preview its file was read with ([`cmd::place::PlaceJob::read`] makes
 /// it), so placing the read file does not decode the image again; an embedded image has none.
 #[test]

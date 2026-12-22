@@ -4615,6 +4615,15 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// Checks the stored path used by Edit Original within the caller's file access scope.
+    pub fn edit_original_file_exists(&self, path: &str) -> bool {
+        let Some(st) = self.active() else { return false };
+        let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
+        crate::file_access::confine(roots.as_ref(), || {
+            fileio::document_path(path, LinkBase::of(st).doc).is_ok() && fileio::read_file_head(path, 1).is_ok()
+        })
+    }
+
     /// List links for a desktop view using the worker’s DCS content checks.
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;

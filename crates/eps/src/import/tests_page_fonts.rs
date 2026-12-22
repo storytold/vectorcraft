@@ -332,7 +332,7 @@ fn type_from_the_editing_data_keeps_the_fallback_when_the_page_font_merges_two_n
         let mut page = page(postscript, "Hi");
         let info = FileFontInfo { postscript: postscript.into(), family: "Page Family".into(), style: "Page Style".into(), ..Default::default() };
         let glyphs = ['H', 'i'].map(|ch| FileGlyph { ch, outline: Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1), advance: 500.0 });
-        let blob = ImageBlob::new(FILE_FONT_MIME, build_merged_file_font(&info, &others, &glyphs).unwrap());
+        let blob = ImageBlob::new(FILE_FONT_MIME, build_merged_file_font(&info, &others, &glyphs, &[]).unwrap());
         *page.images.values_mut().next().unwrap() = blob;
         let (mut doc, _) = crate::ai_alone(&editing_copy(postscript)).unwrap();
 
