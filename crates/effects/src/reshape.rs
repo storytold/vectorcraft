@@ -2098,6 +2098,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.knockout = vectorcraft_doc::Knockout::Off;
     art.knockout_shape = n.knockout_shape;
     art.extras_mut().mask = n.extras().mask.clone();
+    art.extras_mut().design_mask_link = n.extras().design_mask_link;
     if n.extras().graph_design_art {
         art.extras_mut().graph_design_art = true;
     }
@@ -2629,13 +2630,16 @@ fn reshape_leaves_checked(
 
 /// Run `f` on `art` with the unlinked opacity masks of the graphs' copies of designs in it linked,
 /// so that they follow what `f` does to the art as linked masks do, then unlink them again. `art`
-/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by their
-/// [`MaskIds`], which the copies that effects make share. In generated art, whose objects can share
-/// an id, a design's object whose mask has the ids of another mask gets an id of its own while `f`
-/// runs. Masks that `f` makes, such as those of the pieces of a warped image, stay linked.
+/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by a mark on
+/// their objects ([`vectorcraft_doc::NodeExtras::design_mask_link`]), which copies keep, also those
+/// of a Repeat, whose ids are 0, and by their [`MaskIds`], which the copies that effects make share.
+/// In generated art, whose objects can share an id, a design's object whose mask has the ids of
+/// another mask gets an id of its own while `f` runs. Masks that `f` makes, such as those of the
+/// pieces of a warped image, stay linked.
 fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T {
+    static RUNS: AtomicUsize = AtomicUsize::new(1);
     let scope = MaskScope::default().at(art);
-    let mut masks = DesignMasks::default();
+    let mut masks = DesignMasks { run: std::num::NonZeroUsize::new(RUNS.fetch_add(1, Ordering::Relaxed)), ..Default::default() };
     for c in art.children().into_iter().flatten() {
         masks.find(c, scope);
     }
@@ -2664,7 +2668,10 @@ type MaskIds = (NodeId, NodeId);
 /// The masks [`linking_design_masks`] links.
 #[derive(Default)]
 struct DesignMasks {
-    /// Their ids.
+    /// The mark on the objects whose masks this run links: a run inside another leaves its masks
+    /// linked.
+    run: Option<std::num::NonZeroUsize>,
+    /// The ids of the masks.
     design: HashSet<MaskIds>,
     /// The ids of the other masks.
     others: HashSet<MaskIds>,
@@ -2692,13 +2699,16 @@ impl DesignMasks {
     /// Link the masks of designs that [`Self::find`] lists.
     fn link(&mut self, n: &mut Node, outer: MaskScope) {
         let scope = outer.at(n);
-        let mut shared = false;
+        let (mut linked, mut shared) = (false, false);
         let owner = n.id;
         if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
-            let linked = !m.linked && scope.moves(m);
+            linked = !m.linked && scope.moves(m);
             m.linked |= linked;
             shared = linked && self.others.contains(&(owner, m.art.id));
             self.link(Arc::make_mut(&mut m.art), scope.mask_art());
+        }
+        if linked {
+            n.extras_mut().design_mask_link = self.run;
         }
         if shared {
             let mut id = u64::MAX - self.given.len() as u64;
@@ -2714,8 +2724,13 @@ impl DesignMasks {
     }
 
     /// Undo [`Self::link`] in `n`, and in every copy of what it linked there. A mask made for a
-    /// piece of an object has the object's id on its art too: it stays linked.
+    /// piece of an object has the object's id on its art too: it stays linked. Objects with id 0,
+    /// which copies of different objects share, are told by their mark alone.
     fn unlink(&self, n: &mut Node) {
+        let marked = n.extras().design_mask_link.is_some() && n.extras().design_mask_link == self.run;
+        if marked {
+            n.extras_mut().design_mask_link = None;
+        }
         let owner = n.id;
         let given = self.given.get(&owner).copied();
         n.id = given.unwrap_or(owner);
@@ -2723,7 +2738,8 @@ impl DesignMasks {
         if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
             let ids = (id, self.given.get(&m.art.id).copied().unwrap_or(m.art.id));
             let made = piece && m.art.id == owner;
-            m.linked &= made || !self.design.contains(&ids) || (given.is_none() && self.others.contains(&ids));
+            let told = id != NodeId(0) && self.design.contains(&ids) && (given.is_some() || !self.others.contains(&ids));
+            m.linked &= !marked && (made || !told);
             self.unlink(Arc::make_mut(&mut m.art));
         }
         for c in n.children_mut().into_iter().flatten() {
