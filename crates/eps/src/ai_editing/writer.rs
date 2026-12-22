@@ -888,7 +888,7 @@ impl<'a> Writer<'a> {
         let start = self.body.len();
         // An image's copy written as the part that its opacity mask, among other regions, shows.
         let mut mask_window = None;
-        let charged = self.charges();
+        let (charged, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         match &n.kind {
             NodeKind::Layer { .. } => {}
             NodeKind::Mesh(_) if mesh.is_some() => {
@@ -1026,9 +1026,15 @@ impl<'a> Writer<'a> {
             if let Some(b) = block {
                 self.body.push_str(&b);
             }
-            // Without its opacity mask, the image shows whole.
-            if let Some(w) = mask_window.filter(|_| !mask_written) {
-                self.write_whole(w);
+            // Without its opacity mask, the image shows whole; without room for that, it is left out.
+            if let Some(w) = mask_window.filter(|_| !mask_written)
+                && !self.write_whole(w)
+            {
+                let lines = self.body.split_off(start);
+                self.give_back(charged, &lines);
+                self.bound.truncate(bound);
+                self.assets_back(assets);
+                self.gs = None;
             }
         }
         // An envelope's plugin `XP` follows its distorted art, after the art's state block.

@@ -597,12 +597,12 @@ impl Writer<'_> {
     }
 
     /// The copy `w`, written as a window, written whole in its place, with fresh samples; its
-    /// window's samples are emptied. Where the whole copy would go past the limit on image data
-    /// ([`Self::image_data_fits`]), the window stays.
-    pub(super) fn write_whole(&mut self, w: Windowed) {
+    /// window's samples are emptied. False, changing nothing, where the whole copy would go past the
+    /// limit on image data ([`Self::image_data_fits`]).
+    pub(super) fn write_whole(&mut self, w: Windowed) -> bool {
         let window = self.payloads.get(w.payload).map_or(0, Vec::len);
         if !self.image_data_fits((RASTER_LEAD.len() + w.samples.0.bytes()).saturating_sub(window)) {
-            return;
+            return false;
         }
         let tail = self.body.split_off(w.at.end);
         self.body.truncate(w.at.start);
@@ -611,6 +611,7 @@ impl Writer<'_> {
         }
         self.raster(&w.samples.0, w.xf);
         self.body.push_str(&tail);
+        true
     }
 
     /// Keep `bytes` to go in the program where the mark this returns is.

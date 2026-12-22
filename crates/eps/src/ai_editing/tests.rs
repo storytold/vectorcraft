@@ -10949,6 +10949,14 @@ fn a_masked_copy_nested_too_deep_for_its_mask_keeps_all_of_its_pixels() {
     let masks = String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count();
     assert_eq!(sizes.len() - whole, masks, "{sizes:?}");
     assert!(whole >= 2, "the first copy and a copy whose mask is left out: {sizes:?}");
+    // With room for half a copy more, a copy whose mask is left out is left out too, not cut.
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(3 * SPECKLED_WHOLE / 2));
+    let (out, sizes) = (export_ai_editing(&doc, &opts()), sample_sizes(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let out = out.unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
+    assert_eq!(sizes.iter().filter(|s| **s == SPECKLED_WHOLE).count(), 1, "{sizes:?}");
+    assert_eq!(sizes.len() - 1, String::from_utf8_lossy(&out.program).matches("(AI9_Mask)").count(), "{sizes:?}");
 }
 
 /// A distorted image in the art of an opacity mask written at the deepest level a mask takes is
