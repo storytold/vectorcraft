@@ -2388,7 +2388,8 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
 /// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]).
+/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
+/// file name ([`super::fileio::naming_refused`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
@@ -2396,7 +2397,9 @@ pub(crate) fn opened_check(
     move |real: Option<&std::path::Path>| {
         #[cfg(any(unix, windows))]
         return scope.clone().run(|| match real {
-            Some(real) => crate::file_access::check_read_real(real),
+            Some(real) => {
+                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
+            }
             None => crate::file_access::check_read_unnamed(),
         });
         #[cfg(not(any(unix, windows)))]
@@ -2750,9 +2753,13 @@ fn retry(s: &mut Session, p: &Value) -> Result<Value> {
 /// Loads the stored plug-in `file` again → the id it installed with, or why it didn't.
 fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = std::path::Path::new(file);
-    // Under automation read roots, a file outside them is not read again, as a folder file isn't.
+    // Under automation read roots, a file outside them is not read again, as a folder file isn't:
+    // its path is checked here, and the file is checked again once open, by its real path where the
+    // system names open files ([`stored_file_check`], [`registry::opened_path`]).
     crate::file_access::check_read(file)?;
-    let installed = s.retry_stored_plugin(path);
+    // The reply gives the check's refusal of the open file as the check gave it; the store keeps
+    // [`RETRY_READ_REFUSED`].
+    let installed = s.retry_stored_plugin(path, stored_file_check())?;
     if let Some(why) = crate::store::stored_failure(path) {
         return Err(why);
     }
@@ -2765,6 +2772,29 @@ fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, Stri
         // Disabled, or replaced by another install of its id while it loaded.
         None => Err("it didn't install".into()),
     }
+}
+
+/// Why the plug-in store lists a stored file as failed when the read check of a `plugin.retry`
+/// refused the file it opened ([`stored_file_check`]). It names no path and no read root.
+#[cfg(not(target_arch = "wasm32"))]
+const RETRY_READ_REFUSED: &str = "a retry's read check refused the file it opened";
+
+/// [`opened_check`] in the scope in force now, as the check of a stored plug-in file that
+/// `plugin.retry` loads on a worker thread ([`crate::store::StoredFileCheck`]), given the open file
+/// and the path it was opened by ([`registry::check_opened`]). The store lists a refused file with
+/// [`RETRY_READ_REFUSED`], and the reply gives the check's own reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_file_check() -> crate::store::StoredFileCheck {
+    let opened = opened_check(crate::file_access::ScopeHandle::capture_now());
+    Arc::new(move |f: &std::fs::File, path: &std::path::Path| {
+        registry::check_opened(&opened, f, path).map_err(|why| (RETRY_READ_REFUSED.to_string(), why))
+    })
+}
+
+/// The web build opens no stored plug-in files.
+#[cfg(target_arch = "wasm32")]
+fn stored_file_check() -> crate::store::StoredFileCheck {
+    Arc::new(|_: &std::fs::File, _: &std::path::Path| Ok::<(), crate::store::StoredRefusal>(()))
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in
@@ -3114,7 +3144,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retry Plug-in",
             [],
             None,
-            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them is not read and reports why; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
+            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or, on Linux, Android, Apple platforms and Windows, by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
             always,
             retry
         ),
