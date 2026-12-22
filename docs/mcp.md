@@ -89,6 +89,7 @@ Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser se
 ## Create a font from artboards
 
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
+Dragging an edge narrows the dialog to 400 points at the least.
 Use `document.exportFont` to export without opening the editor. For example,
 `{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
 returns the font in `dataBase64` for a two-artboard document. Include `path`
