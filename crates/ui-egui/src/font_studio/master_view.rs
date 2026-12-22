@@ -223,7 +223,8 @@ impl State {
             node.set_read_only();
             node.set_description(description.clone());
         });
-        if self.announced != self.selected {
+        // A measuring pass drops announcements, so the pass that shows the view makes this one.
+        if self.announced != self.selected && !craft::ui::runtime::measure::active(ui.ctx()) {
             announce(ui.ctx(), description, Politeness::Polite);
             self.announced = self.selected;
         }

@@ -6085,12 +6085,13 @@ mod tests {
         panel.scroll_at(wheel_at, -2000.);
         panel.advance(1.);
         panel.frame();
-        assert!(panel.shows("Master Compatibility"));
-        assert!(panel.shows("Select a point to show its correspondence."));
+        // Static labels report their text as an accessibility value, not a name.
+        assert!(panel.shows_value("Master Compatibility"), "{:?}", panel.values());
+        assert!(panel.shows_value("Select a point to show its correspondence."), "{:?}", panel.values());
         assert!(panel.shows_role("Master outline comparison", craft::ui::contract::Role::GRAPHICS_OBJECT));
         let first = panel.description("Master outline comparison").unwrap();
         assert!(first.contains("Contour 1") && first.contains("Contour start"));
-        panel.take_said();
+        assert!(panel.take_said().contains(&first), "opening the comparison announces its first point");
         panel.click("Next point");
         panel.frame();
         let next = panel.description("Master outline comparison").unwrap();
@@ -6099,7 +6100,7 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().revision, revision, "the view does not edit the drawing");
         panel.app().session.active_mut().unwrap().revision += 1;
         panel.frame();
-        assert!(!panel.shows("Select a point to show its correspondence."), "the old comparison is no longer displayed");
+        assert!(!panel.shows_value("Select a point to show its correspondence."), "the old comparison is no longer displayed");
     }
 
     /// The Create Font dialog on a document with one glyph that has no outline issues.
