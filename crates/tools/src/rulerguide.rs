@@ -134,7 +134,7 @@ impl GuideSnap {
 
     /// The targets a guide goes to as `cx` snaps, if it goes to any.
     fn gather(cx: &ToolContext) -> Option<(ShownTargets, f64)> {
-        let targets = || Targets::collect(cx.doc, &[], None);
+        let targets = || Targets::collect(cx.snap_art(), &[], None);
         if cx.snaps_to_pixel(PixelOp::Moving) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {

@@ -90,6 +90,8 @@ pub struct Node {
 thread_local! {
     /// How many nodes `==` read the fields of on this thread.
     pub(crate) static NODES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many nodes [`Node::transform`] transformed on this thread, descendants included.
+    pub(crate) static NODES_TRANSFORMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A node equals itself without its fields being read, so comparing two copies of a container
