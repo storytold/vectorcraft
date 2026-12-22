@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use craft::automation::agents::{AgentSettings, AgentSwitch, CONNECTION_FILE, read_connection};
+use craft::automation::agents::{AgentLinkStatus, AgentSettings, AgentSwitch, CONNECTION_FILE, LinkProblem, read_connection};
 use craft::automation::client::ControlClient;
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
@@ -53,6 +53,29 @@ fn app_with_agents(base: &Path, switch: AgentSwitch) -> (VectorcraftApp, Arc<Mut
     (app, saved)
 }
 
+/// Starts the link as the window's pass does and returns the port it listens on. On Windows the link
+/// creates its token file with PowerShell and gives up when PowerShell takes longer than 10 s, which
+/// happens on a busy computer. The link's own retry comes a minute later; turning Allow Agent Control
+/// off and on again tries at once. Any other problem fails the test here, with the link's words.
+fn start_link(app: &mut VectorcraftApp, ctx: &egui::Context) -> u16 {
+    const RETRIES: usize = 4;
+    let allow = |app: &mut VectorcraftApp, on: bool| {
+        app.agents.as_mut().expect("the app has its agents link").settings.allow_agent_control = on;
+        super::sync(app, ctx);
+    };
+    let status = |app: &VectorcraftApp| app.agents.as_ref().map(|a| a.status().clone()).unwrap_or_default();
+    super::sync(app, ctx);
+    for _ in 0..RETRIES {
+        if !matches!(status(app).problem, Some(LinkProblem::TokenFileTimeout(_))) {
+            break;
+        }
+        allow(app, false);
+        allow(app, true);
+    }
+    let AgentLinkStatus { port, problem, .. } = status(app);
+    port.unwrap_or_else(|| panic!("the link does not listen: {problem:?}"))
+}
+
 /// One request from an agent's client through the link's server, answered by the app's frames: the client
 /// thread hands its reply back over a channel, and the app runs passes until that reply arrives. The
 /// client's own call timeout ends a call the app never answers with an error, so the reply always comes.
@@ -87,8 +110,7 @@ fn agents_reach_the_window_only_inside_the_agent_folders() {
     let base = folders("on");
     let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
     let ctx = app.ui_ctx.clone().unwrap_or_default();
-    super::sync(&mut app, &ctx);
-    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("the link listens while the switch allows it");
+    let port = start_link(&mut app, &ctx);
     let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
     assert_eq!(connection.port, port);
     let token = std::fs::read_to_string(&connection.token_file).unwrap();
@@ -132,8 +154,7 @@ fn without_the_flag_connect_agents_lets_agents_into_the_window() {
     let r = app.run("prefs.agents", json!({"connectAgents": true})).unwrap();
     assert_eq!(r["settings"]["connectAgents"], true);
     assert_eq!(saved.lock().unwrap().len(), 1);
-    super::sync(&mut app, &ctx);
-    let port = app.agents.as_ref().and_then(|a| a.status().port).expect("Let AI agents use this window starts the link");
+    let port = start_link(&mut app, &ctx);
     assert!(app.channel.is_some());
     let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
     assert_eq!(connection.port, port);
@@ -153,8 +174,7 @@ fn a_revoke_saved_by_another_window_stops_the_link() {
     let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(false, true));
     let ctx = app.ui_ctx.clone().unwrap_or_default();
     app.run("prefs.agents", json!({"connectAgents": true})).unwrap();
-    super::sync(&mut app, &ctx);
-    assert!(app.agents.as_ref().and_then(|a| a.status().port).is_some(), "the link starts");
+    start_link(&mut app, &ctx);
     let Some(agents) = app.agents.as_mut() else { panic!("the app has its agents link") };
     let saved_elsewhere = std::cell::Cell::new(Some((agents.settings().clone(), false)));
     agents.reload = Some(Box::new(move || saved_elsewhere.take()));
@@ -173,7 +193,7 @@ fn an_agent_cannot_set_its_own_consent() {
     let base = folders("own-consent");
     let (mut app, saved) = app_with_agents(&base, AgentSwitch::fixed(true, true));
     let ctx = app.ui_ctx.clone().unwrap_or_default();
-    super::sync(&mut app, &ctx);
+    start_link(&mut app, &ctx);
     let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
     let token = std::fs::read_to_string(&connection.token_file).unwrap();
     let mut client = Some(ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap());
@@ -197,7 +217,7 @@ fn agent_folders_reaches_the_window_with_unusable_saved_roots() {
     let (mut app, _) = app_with_agents(&base, AgentSwitch::fixed(true, true));
     app.run("prefs.agents", json!({"readRoot": s(base.join("in/a.svg"))})).unwrap();
     let ctx = app.ui_ctx.clone().unwrap_or_default();
-    super::sync(&mut app, &ctx);
+    start_link(&mut app, &ctx);
     let connection = read_connection(&base.join("settings")).unwrap().expect("the connection file is published");
     let token = std::fs::read_to_string(&connection.token_file).unwrap();
     let mut client = Some(ControlClient::connect(([127, 0, 0, 1], connection.port).into(), token.trim()).unwrap());
