@@ -374,6 +374,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
+    /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
+    pub snap_keyboard_nudges_to_grid: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -420,6 +422,12 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Hide Snapping Controls in the Status Bar (off by default): the status bar
+    /// leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu.
+    pub hide_status_bar_snapping: bool,
+    /// User Interface › Panels and Tools › Hide Snap Options in the Properties Panel (off by default): the Properties
+    /// panel leaves out the Snap Options section it shows with nothing selected.
+    pub hide_properties_snap_options: bool,
     /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
     /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
     /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
@@ -982,6 +990,7 @@ impl Default for Prefs {
             snap_to_last_location: false,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
+            snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
             snap_to_size_reference: false,
             force_snap_to_grid: true,
@@ -1008,6 +1017,8 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            hide_status_bar_snapping: false,
+            hide_properties_snap_options: false,
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,

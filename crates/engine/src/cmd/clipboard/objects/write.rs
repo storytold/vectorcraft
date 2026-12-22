@@ -373,7 +373,11 @@ impl<'a> Writer<'a> {
             NodeKind::SymbolInstance { .. } => {
                 // Other apps have no symbols: the instance is the art it shows, on its perspective
                 // plane when it has one.
-                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let projected = on_plane(&self.doc, n);
+                if projected.is_none() && n.projection().is_some() {
+                    own.push(needs::PERSPECTIVE);
+                }
+                let shown = projected.or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
                 let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
                 // The outer node carries the instance's name, visibility, transparency, mask and
                 // effects.

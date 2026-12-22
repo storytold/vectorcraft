@@ -269,6 +269,40 @@ fn options_change_the_layout_as_one_step_and_nothing_changed_is_no_step() {
 }
 
 #[test]
+fn copy_rotation_turns_the_copies_as_one_step_and_refuses_more_than_a_turn() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(0.0), "off by default");
+    let copies = info(&mut s)["copies"].clone();
+    let before = undo_steps(&s);
+    let doc = s.doc().unwrap().doc.clone();
+    for bad in [json!(361), json!(-360.5), json!("30")] {
+        assert!(s.execute("object.repeater.options", &json!({"copyRotation": bad})).unwrap_err().to_string().contains("copyRotation"), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().doc, doc, "a refused value changes nothing");
+    assert_eq!(undo_steps(&s), before, "a refused value records no step");
+    let v = s.execute("object.repeater.options", &json!({"copyRotation": 45})).unwrap();
+    assert_eq!(v["changed"], 1);
+    assert_eq!(undo_steps(&s), before + 1);
+    let i = info(&mut s);
+    assert_eq!((i["copyRotation"].clone(), i["copies"].clone()), (json!(45.0), copies), "the option is set and the copy count stays the same");
+    assert_eq!(s.execute("object.repeater.options", &json!({"copyRotation": 45})).unwrap()["changed"], 0);
+    assert_eq!(undo_steps(&s), before + 1, "no change, no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(0.0));
+    let (b, sq) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 0.0, 0.0, 10.0, 10.0));
+    select(&mut s, &[b, sq]);
+    let doc = s.doc().unwrap().doc.clone();
+    let before = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &json!({"copyRotation": 400})).unwrap_err().to_string().contains("copyRotation"));
+    assert_eq!(s.doc().unwrap().doc, doc, "a refused make changes nothing");
+    assert_eq!(undo_steps(&s), before, "a refused make records no step");
+    s.execute("object.repeater.make", &json!({"copyRotation": 15})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(15.0));
+}
+
+#[test]
 fn options_name_only_repeaters() {
     let mut s = session();
     let (boundary, _) = shapes(&mut s);
@@ -1810,6 +1844,41 @@ fn resizing_a_grid_repeater_changes_its_copy_count_with_the_preference_on() {
     for (command, params) in [("object.reflect", json!({"axis": "vertical"})), ("object.shear", json!({"angle": 20, "axis": "horizontal"}))] {
         s.execute(command, &params).unwrap();
         assert!(s.journal.last().unwrap().1.get("repeaterExtent").is_none(), "{:?}", s.journal.last());
+    }
+}
+
+/// A Repeater listed twice in `ids` resizes its boundary once, or with `copy` once in each of two copies, and
+/// its Copy Rotation keeps turning every copy as far as before.
+#[test]
+fn a_repeater_listed_twice_resizes_its_boundary_once_and_keeps_its_copy_rotation() {
+    for copy in [false, true] {
+        let mut s = session();
+        shapes(&mut s);
+        let repeater = id_of(&s.execute("object.repeater.make", &json!({"copyRotation": 30})).unwrap());
+        let (w, h, copies) = cells_and_copies(&mut s);
+        // The width of the boundary, and what each copy does to the shape apart from moving it.
+        let layout = |s: &Session, id: NodeId| {
+            let doc = &s.doc().unwrap().doc;
+            let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("a Repeat") };
+            let turns: Vec<_> = spec.transforms(Some(doc)).iter().map(|m| m.as_coeffs()[..4].to_vec()).collect();
+            (spec.boundary().unwrap().geometric_bounds().unwrap().width(), turns)
+        };
+        let (width, turns) = layout(&s, repeater);
+        assert!((turns[0][1] - 0.5).abs() < 1e-9, "each copy turns 30 degrees clockwise: {:?}", turns[0]);
+
+        let params = json!({"ids": [repeater.0, repeater.0], "matrix": [2, 0, 0, 1, 0, 0], "copy": copy, "repeaterExtent": true});
+        let ids = s.execute("object.transform", &params).unwrap()["ids"].as_array().unwrap().clone();
+        assert_eq!(ids.len(), if copy { 2 } else { 1 });
+        for id in ids {
+            let id = NodeId(id.as_u64().unwrap());
+            let (wider, resized) = layout(&s, id);
+            assert!((wider - 2.0 * width).abs() < 1e-9, "copy {copy}: {wider} from {width}");
+            assert!(resized.iter().flat_map(|m| m.iter().zip(&turns[0])).all(|(a, b)| (a - b).abs() < 1e-9), "copy {copy}: {resized:?}");
+            select(&mut s, &[id]);
+            assert_eq!(info(&mut s)["copyRotation"], json!(30.0));
+            let (resized_w, resized_h, count) = cells_and_copies(&mut s);
+            assert!((resized_w, resized_h) == (w, h) && count > copies, "copy {copy}: {count} copies from {copies}");
+        }
     }
 }
 

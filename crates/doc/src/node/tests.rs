@@ -1602,6 +1602,45 @@ fn marks_of_other_kinds_drop_and_reading_drops_the_same() {
     assert_eq!(plain, path);
 }
 
+/// The parts a clipping path paints share its mask, and pieces of its fills and strokes share
+/// those of their group. A mask with other options, a disabled one, one that a single object uses
+/// and those in the art of another mask are not shared.
+#[test]
+fn the_parts_of_a_clipping_path_share_its_masks() {
+    let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art());
+    let mask = OpacityMask::new(square(1), true);
+    let mut path = square(2);
+    path.extras_mut().mask = Some(Box::new(mask.clone()));
+    let paint = path.clip_paint();
+    let (fill, stroke) = (Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap()));
+    let shared = OpacityMask::shared_by([&fill, &stroke]);
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[&mask.id()].len(), 2);
+    assert!(OpacityMask::shared_by([&fill]).is_empty(), "one part draws its mask once");
+
+    let mut pieces = Node::group(NodeId(3), vec![Arc::new(Node::group(NodeId(4), vec![Arc::new(path.clone())]))]);
+    pieces.extras_mut().clip_pieces = true;
+    let paint = pieces.clip_paint();
+    let parts = [Arc::new(paint.fill.unwrap()), Arc::new(paint.stroke.unwrap())];
+    assert_eq!(OpacityMask::shared_by(&parts)[&mask.id()].len(), 2, "the piece in each part");
+
+    let changed = [
+        ("clip", OpacityMask { clip: false, ..mask.clone() }),
+        ("invert", OpacityMask { invert: true, ..mask.clone() }),
+        ("disabled", OpacityMask { disabled: true, ..mask.clone() }),
+    ];
+    for (what, m) in changed {
+        let other = (*stroke).clone().with_mask(Some(Box::new(m)));
+        assert!(OpacityMask::shared_by([&fill, &Arc::new(other)]).is_empty(), "{what}");
+    }
+
+    let mut outer = [square(5), square(6)];
+    for n in &mut outer {
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(path.clone(), true)));
+    }
+    assert!(OpacityMask::shared_by(&outer.map(Arc::new)).is_empty(), "the masks in the art of two masks");
+}
+
 /// Changing clipping kind normalizes marks just as saving and reopening would.
 #[test]
 fn clipping_kind_transitions_normalize_marks() {
