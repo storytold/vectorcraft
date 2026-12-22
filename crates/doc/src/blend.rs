@@ -4095,14 +4095,20 @@ impl Lerp {
     /// The object whose shape is at `t` and whose colours (fills, strokes, opacity, mesh and text
     /// colours) are at `tc`: a blend with its colours eased apart from its spacing.
     pub fn at_eased(&self, t: f64, tc: f64) -> Node {
+        self.step(t, tc, false)
+    }
+
+    /// The object of [`Self::at_eased`], with its ids 0 or, with `keep_ids`, with the ids of the
+    /// objects of the keys it is made from: of the nearer one where two are paired.
+    fn step(&self, t: f64, tc: f64, keep_ids: bool) -> Node {
         let (a, b) = (&self.a, &self.b);
         let base = if t < 0.5 { a } else { b };
         // Made before the step's contours, whose order it decides, or else from the step.
         let mut made = None;
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
-                let mut g =
-                    Node::new(NodeId(0), NodeKind::Group { children: children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect(), clip: *clip });
+                let children = children.iter().map(|c| Arc::new(c.step(t, tc, keep_ids))).collect();
+                let mut g = Node::new(NodeId(0), NodeKind::Group { children, clip: *clip });
                 g.isolate = base.isolate;
                 g.knockout = base.knockout;
                 g
@@ -4238,11 +4244,13 @@ impl Lerp {
                     *live = None;
                 }
                 // A copy's members are new objects too.
-                zero_ids(&mut n);
+                if !keep_ids {
+                    zero_ids(&mut n);
+                }
                 n
             }
         };
-        n.id = NodeId(0);
+        n.id = if keep_ids { base.id } else { NodeId(0) };
         let mut appearance = made.unwrap_or_else(|| self.appearance_on(t, tc, || n.flat_geometric_bounds()));
         // The rows of a step with no contents row (a path) stay in order.
         if n.contents_label().is_some() {
@@ -6297,7 +6305,8 @@ fn step_position(spec: &BlendSpec, railed: bool, j: usize, n: usize) -> (f64, f6
 /// fonts, symbols, patterns, a copied key) switches halfway, so the steps between those two draw the
 /// same. A pair with area type or type on a path gives every step: which of its runs fit depends on
 /// each step's own frame or path.
-/// The steps are not placed on the spine. A pair without hidden objects gives none: its steps draw
+/// The steps are not placed on the spine, and their objects keep the ids of the objects of the keys
+/// they are made from ([`Lerp::step`]). A pair without hidden objects gives none: its steps draw
 /// only what its keys show.
 pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: impl FnMut(Node)) {
     // Whether each key holds a hidden object, and type that can overflow.
@@ -6339,7 +6348,7 @@ pub fn blend_steps_from_hidden(keys: &[Arc<Node>], spec: &BlendSpec, mut each: i
             if every || sides(j) != sides(j - 1) || sides(j) != sides(j + 1) {
                 let (t, tc) = step_position(spec, rail.is_some(), j, n);
                 let lerp = lerp.get_or_insert_with(|| matched_pair(a, b, (spec.start(i), spec.start(i + 1)), stored(i)).0);
-                each(lerp.at_eased(t, tc));
+                each(lerp.step(t, tc, true));
             }
         }
     }
@@ -6385,6 +6394,10 @@ mod tests {
             assert_eq!(names(&shown), names(&every), "{n} steps");
             // The first and the last step nearer each key.
             assert_eq!(shown.len(), n.min(4) as usize, "{n} steps");
+            // Each keeps the ids of the key it copies; a step halfway copies the second one.
+            let mut ids: Vec<_> = shown.iter().map(|s| (s.id.0, s.children().unwrap()[0].id.0)).collect();
+            ids.dedup();
+            assert_eq!(ids, if n == 1 { vec![(3, 4)] } else { vec![(1, 2), (3, 4)] }, "{n} steps");
         }
     }
 
@@ -6400,12 +6413,12 @@ mod tests {
         let keys = [key(1, 60.0, 2.0, true), key(2, 2.0, 60.0, false)];
         let spec = BlendSpec { spacing: BlendSpacing::Steps(9), ..Default::default() };
         let frames = |steps: Vec<Node>| -> Vec<Rect> {
-            let text = steps.into_iter().filter(|s| s.id == NodeId(0));
-            text.map(|s| if let NodeKind::Text(t) = &s.kind { t.area_frame().unwrap().bounds().unwrap() } else { panic!("a type step") }).collect()
+            let frame = |s: Node| if let NodeKind::Text(t) = &s.kind { t.area_frame().unwrap().bounds().unwrap() } else { panic!("a type step") };
+            steps.into_iter().map(frame).collect()
         };
         let shown = frames(steps_from_hidden(&keys, &spec));
         assert_eq!(shown.len(), 9);
-        assert_eq!(shown, frames(blend_expand(&keys, &spec)));
+        assert_eq!(shown, frames(blend_expand(&keys, &spec).into_iter().filter(|s| s.id == NodeId(0)).collect()));
     }
 
     #[test]

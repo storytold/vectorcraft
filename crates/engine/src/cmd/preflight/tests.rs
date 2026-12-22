@@ -183,6 +183,37 @@ fn a_blend_step_reports_the_missing_link_of_a_hidden_key() {
     }
 }
 
+/// Between two copies of a linked image, a blend step reports the missing file of the copy it is
+/// made from: the hidden one has a finding only when a step nearer it draws it.
+#[test]
+fn a_blend_step_reports_the_missing_link_of_the_copy_it_draws() {
+    for (steps, hidden_drawn) in [(1, false), (2, true)] {
+        let dir = vectorcraft_testkit::TempDir::new("preflight-blend-copies");
+        let path = dir.join("photo.png");
+        std::fs::write(&path, png([200, 50, 10])).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("file.place", &json!({"path": path, "link": true, "x": 5, "y": 5})).unwrap();
+        s.execute("edit.duplicate", &json!({"dx": 100})).unwrap();
+        let ids: Vec<_> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+        let [hidden, shown] = ids[..] else { panic!("two images: {ids:?}") };
+        s.execute("select.set", &json!({"ids": [hidden.0, shown.0]})).unwrap();
+        s.execute("object.blend.make", &json!({"steps": steps})).unwrap();
+        s.edit("Hide", |d, _| {
+            d.node_mut(hidden).unwrap().visible = false;
+            Ok(())
+        })
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.execute("links.check", &json!({})).unwrap();
+        let report = s.execute("document.preflight", &json!({})).unwrap();
+        let sources: std::collections::BTreeSet<_> =
+            report["findings"].as_array().unwrap().iter().filter(|f| f["code"] == "missingLink").filter_map(|f| f["sourceId"].as_u64()).collect();
+        let drawn = if hidden_drawn { vec![hidden.0, shown.0] } else { vec![shown.0] };
+        assert_eq!(sources, drawn.into_iter().collect(), "{steps} steps: {report}");
+    }
+}
+
 #[test]
 fn modified_preview_links_refresh_warnings_for_later_file_contents() {
     let exports = || CMYK_EXPORTS.with(std::cell::Cell::get);

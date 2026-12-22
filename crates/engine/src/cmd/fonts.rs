@@ -1004,16 +1004,10 @@ impl<'a> Printed<'a> {
                 // The steps can draw type of hidden keys and of hidden objects in the keys.
                 if self.hidden != HiddenArtwork::Included {
                     let own = std::mem::replace(&mut self.own, false);
-                    let unnamed = |walk: &Self| walk.preflight.as_ref().is_some_and(|p| p.images.contains_key(&NodeId(0)));
-                    let before = unnamed(self);
                     vectorcraft_doc::blend::blend_steps_from_hidden(children, spec, |step| {
-                        self.step_images(&step, children);
+                        self.step_images(&step);
                         self.node_contents(&step, None, false);
                     });
-                    // The walk of a step also lists its images under the id 0 of its own objects.
-                    if !before && let Some(p) = &mut self.preflight {
-                        p.images.remove(&NodeId(0));
-                    }
                     self.own = own;
                 }
                 self.children(children, None);
@@ -1098,32 +1092,19 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Records for the preflight the images and placed documents that `step` of a blend of `keys`
-    /// shows, under the ids of the objects it copies them from: a step's own objects have none.
-    fn step_images(&mut self, step: &Node, keys: &[Arc<Node>]) {
-        // Images linked to different files share a key when their bytes match.
-        fn file(n: &Node) -> Option<(&str, Option<&vectorcraft_doc::LinkInfo>)> {
-            match &n.kind {
-                NodeKind::Image(im) => Some((&im.key, im.link.as_ref())),
-                NodeKind::PlacedDocument(p) => Some((&p.key, Some(&p.link))),
-                _ => None,
-            }
-        }
-        fn shown<'n>(n: &'n Node, out: &mut Vec<(&'n str, Option<&'n vectorcraft_doc::LinkInfo>)>) {
-            if n.visible {
-                out.extend(file(n));
-                n.children().into_iter().flatten().for_each(|c| shown(c, out));
-            }
-        }
+    /// Records for the preflight the images and placed documents that `step` of a blend shows, under
+    /// the ids of the ones in the keys that it copies. A clipping path hides none of them: one that
+    /// it hides in this step can show in the steps between.
+    fn step_images(&mut self, step: &Node) {
         let (Some(report), Some(owner)) = (&mut self.preflight, self.owner) else { return };
-        let mut files = vec![];
-        shown(step, &mut files);
-        for key in keys.iter().filter(|_| !files.is_empty()) {
-            key.walk(&mut |n| {
-                if file(n).is_some_and(|f| files.contains(&f)) {
-                    report.images.entry(n.id).or_insert(owner);
-                }
-            });
+        if !step.visible {
+            return;
+        }
+        if matches!(step.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) {
+            report.images.entry(step.id).or_insert(owner);
+        }
+        for c in step.children().into_iter().flatten() {
+            self.step_images(c);
         }
     }
 
