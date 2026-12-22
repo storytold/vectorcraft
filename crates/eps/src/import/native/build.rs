@@ -115,7 +115,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let (mut doc, notes) =
-        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)?;
+        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
@@ -148,15 +148,16 @@ pub(super) fn build_without_page(
         return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built =
-        build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false).map(|(mut doc, notes)| {
+    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
+        |(mut doc, notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
                 scale_read_document(&mut doc, scale, styles, own_size);
             }
             clear_compact_masks(&mut doc);
             (doc, notes)
-        });
+        },
+    );
     Ok(built)
 }
 
@@ -348,7 +349,7 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false).map(
+    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false, &mut false).map(
         |(mut doc, notes)| {
             clear_compact_masks(&mut doc);
             (doc, notes)
@@ -430,7 +431,10 @@ impl<'a> SlotFonts<'a> {
 /// them ([`held_back`]), whether or not the layers are then used, and however. The text of `data`
 /// is taken from `text`, and read into it when it doesn't have it yet. Its type in fonts that
 /// aren't available is set in the fonts `fonts` keeps for them, or else in those the page
-/// `visible` carries (see [`SlotFonts::make`]).
+/// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
+/// inks can hold for the document: some of it is the page's type or art, the layers' own art
+/// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
+/// preview, which may lack mixed inks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
@@ -443,6 +447,7 @@ pub(super) fn build_weighing(
     unit: f64,
     free: &mut Option<Vec<usize>>,
     text: &mut ReadText,
+    page_inks: &mut bool,
     visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
     let Structure {
@@ -473,8 +478,10 @@ pub(super) fn build_weighing(
         bindings,
         bindings_skipped,
         warped_type,
+        mixed_inks,
         mut warnings,
     } = *structure;
+    *page_inks |= mixed_inks;
     let mut restyled = left_out_of_comparisons(page, restyled, placeholders);
     // Editing data in the units of the page's user space ([`in_units`]), or at its declared large
     // canvas scale ([`page_scale`]), is compared with the page scaled down to those units, and the
@@ -648,6 +655,7 @@ pub(super) fn build_weighing(
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (mut content, reflow, flowed_paths) =
         slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+    *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows).
     let reflow = reflow || !symbol_shown.is_empty();
@@ -686,6 +694,7 @@ pub(super) fn build_weighing(
         if !unread_type.iter().all(all_copied) || shown.iter().chain(&symbol_shown).any(all_copied) {
             return Err("the page's type in an unread object's box isn't in its page art".into());
         }
+        *page_inks = true;
         notes.push(format!("{}: they came in as the page's art", kinds.join(", ")));
     }
     // The frames still threaded: a blank story's frame an unread object left alone isn't.
@@ -790,6 +799,8 @@ pub(super) fn build_weighing(
                                 return Err(why);
                             };
                             doc = *kept;
+                            // A placement that only had envelopes' drawn art put back holds no page art.
+                            *page_inks |= kept_notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY));
                             let typed = typed.then(|| ai::ENVELOPE_TYPE_DRAWN.to_string()).filter(|n| !notes.contains(n));
                             notes.extend(typed.into_iter().chain(unseen_note(unseen)).chain(kept_notes));
                         }
@@ -801,8 +812,11 @@ pub(super) fn build_weighing(
     }
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
-    if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-        notes.push(ai::LINKED_PREVIEWS.to_string());
+    if placed_documents(&mut doc, &placed_pages, &placed_eps) {
+        *page_inks = true;
+        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
+            notes.push(ai::LINKED_PREVIEWS.to_string());
+        }
     }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);

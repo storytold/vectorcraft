@@ -113,7 +113,8 @@ pub use native::{
     layered_ai, layered_ai_from, layered_ai_with_mismatch,
 };
 pub(crate) use native::{MAX_TEXT, MAX_WRAP_WORK, scale_document, scale_symbols};
-pub(crate) use text::{document_font, document_font_kept, postscript_face};
+pub(crate) use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
+pub(crate) use text::{document_font, document_font_kept, postscript_face, postscript_form, postscript_word};
 pub use text::{family_style, page_widths_note};
 
 /// The page of a PostScript file without a bounding box (US Letter).
