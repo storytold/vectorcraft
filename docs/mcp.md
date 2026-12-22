@@ -6826,7 +6826,8 @@ is no such object, the selection stays as it is.
 ordinary group. Both commands move one level, leave the isolation scope in place and keep the selection when no
 target is available. They pass over hidden and locked art and guides, and do not navigate inside clipping groups,
 compound paths or live containers. They also do nothing on a locked artboard, even in isolation, because the
-session deselects art on a locked artboard. These selection changes do not make undo steps. The Select menu exposes both
+session deselects art on a locked artboard, except on new art there that is still selected, such as a group just
+pasted. These selection changes do not make undo steps. The Select menu exposes both
 commands, and Keyboard Shortcuts can assign a key to either.
 
 `select.magicWand` compares fill and stroke colors by the active document's color mode. In an RGB document
