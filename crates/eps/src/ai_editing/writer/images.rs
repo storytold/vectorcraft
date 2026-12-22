@@ -3,14 +3,14 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Shape};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node};
+use vectorcraft_doc::{FillLayer, ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
 
 use super::{Writer, Xy};
 use crate::{ai_ops, ps};
@@ -22,6 +22,14 @@ pub(in crate::ai_editing) const COLORIZED: &str =
 pub(in crate::ai_editing) const LINKS_EMBEDDED: &str =
     "linked images in opacity masks, pattern tiles and symbols are written as embedded images in the editing data for other apps";
 
+pub(in crate::ai_editing) const IMAGE_DATA: &str = "copies of images past 512 MB of image data in all are left out of the editing data for other apps, with the opacity masks and pattern tiles they are in";
+
+/// The most bytes of image data (samples and placed files' previews) the copies of images may bring
+/// the data to: half of what the reader decompresses. The first copy of each image is written past
+/// it too.
+const MAX_IMAGE_DATA: usize = 512 << 20;
+/// What ends the `XI` line before an image's samples.
+const RASTER_LEAD: &[u8] = b"\r\n";
 /// The most pixels an image is written with: as many as the reader reads.
 pub(super) const MAX_PIXELS: u64 = 1 << 25;
 /// The longer side of a placed file's preview at most (a smaller image's preview is its own
@@ -54,6 +62,19 @@ thread_local! {
     /// The most bytes of samples and images a [`SampleCache`] kept on this thread, and whether one
     /// held an image beside them.
     pub(in crate::ai_editing) static SAMPLES_KEPT: Cell<(usize, usize, bool)> = const { Cell::new((0, 0, false)) };
+    /// The bytes of image data copies of images may bring the data to on this thread.
+    pub(in crate::ai_editing) static IMAGE_DATA_LIMIT: Cell<usize> = const { Cell::new(MAX_IMAGE_DATA) };
+}
+
+/// The bytes of image data copies of images may bring the data to.
+#[cfg(not(test))]
+const fn max_image_data() -> usize {
+    MAX_IMAGE_DATA
+}
+
+#[cfg(test)]
+fn max_image_data() -> usize {
+    IMAGE_DATA_LIMIT.with(Cell::get)
 }
 
 /// The bytes of samples and the images [`SampleCache`] keeps at most.
@@ -99,7 +120,7 @@ impl SampleCache {
     /// Keep `read`, the pixels of `blob`: with the others while both limits allow, else beside them
     /// in place of the image read last.
     fn keep(&mut self, blob: &ImageBlob, read: Option<Read>) {
-        let size = read.as_deref().map_or(0, |(s, _)| s.color.len().saturating_add(s.alpha.as_ref().map_or(0, Vec::len)));
+        let size = read.as_deref().map_or(0, |(s, _)| s.bytes());
         let (most_bytes, most_images) = sample_limits();
         match self.bytes.checked_add(size).filter(|b| *b <= most_bytes) {
             Some(bytes) if self.images < most_images => {
@@ -213,6 +234,21 @@ impl Samples {
         Some(Samples { space: "/DeviceGray", kind: 1, width: self.width, height: self.height, color, alpha: self.alpha.clone(), ink: Some(ink) })
     }
 
+    /// The bytes of these samples, color and alpha together.
+    fn bytes(&self) -> usize {
+        self.color.len().saturating_add(self.alpha.as_ref().map_or(0, Vec::len))
+    }
+
+    /// The bytes that `pixels` pixels of these samples take.
+    fn bytes_of(&self, pixels: usize) -> usize {
+        pixels.saturating_mul(usize::from(self.kind) + usize::from(self.alpha.is_some()))
+    }
+
+    /// Whether every pixel is opaque.
+    pub(super) fn opaque(&self) -> bool {
+        self.alpha.is_none()
+    }
+
     /// The pixels of `window` (`[x0, y0, x1, y1]`, within the image) alone.
     fn window(&self, window: [u32; 4]) -> Samples {
         let [x0, y0, x1, y1] = window;
@@ -254,8 +290,16 @@ impl Writer<'_> {
     /// written whole already is then the part of them that the path shows ([`ai_ops::image_window`]).
     /// An embedded image colorized with a spot ink or Registration is written in that ink's
     /// Separation space ([`Self::inked`]), with the overprint of its color.
+    /// A copy of an image written already is left out where its pixels would go past the limit on
+    /// image data ([`Self::image_data_fits`]).
     /// True when the image is written as an image.
     pub(super) fn image(&mut self, n: &Node, im: &ImageObject, xy: Xy) -> bool {
+        self.image_copy(n, im, xy, true)
+    }
+
+    /// [`Self::image`], where `limited` is off for the copy of a styled image on `%_` lines: its
+    /// object was started already, and [`Self::styled_image_fits`] checked the limit for it.
+    pub(super) fn image_copy(&mut self, n: &Node, im: &ImageObject, xy: Xy, limited: bool) -> bool {
         let doc = self.doc;
         let blob = doc.image_blob(im);
         let read = blob.and_then(|b| self.samples(b));
@@ -273,6 +317,28 @@ impl Writer<'_> {
         };
         // A region that has nothing left hides the image.
         if self.clip.as_ref().is_some_and(|c| c.subpaths.iter().all(|sp| sp.anchors.is_empty())) {
+            return false;
+        }
+        // The object places the image's own pixel grid (its width × height) wherever the file's is.
+        let fit =
+            Affine::scale_non_uniform(f64::from(im.width.max(1)) / f64::from(samples.width), f64::from(im.height.max(1)) / f64::from(samples.height));
+        let data = blob.map(|b| &b.bytes);
+        let copied = self.image_written(data, placed);
+        // An image written whole already: the part its region shows, placed where it is in the image
+        // (the pieces of a warped image each show a small part of the same one). An object's
+        // editable original (on `%_` lines) and an image in an opacity mask's art are written whole.
+        let window = (copied && !placed && self.hidden == 0)
+            .then(|| {
+                let clips: Vec<_> = self.shown.iter().cloned().chain(self.clip.iter().map(PathData::to_bezpath)).collect();
+                ai_ops::image_window(&clips, im.xf * fit, (samples.width, samples.height))
+            })
+            .flatten();
+        let bytes = match window {
+            _ if placed => preview_bytes(samples),
+            Some([x0, y0, x1, y1]) => RASTER_LEAD.len() + samples.bytes_of((x1 - x0) as usize * (y1 - y0) as usize),
+            None => RASTER_LEAD.len() + samples.bytes(),
+        };
+        if limited && copied && !self.image_data_fits(bytes) {
             return false;
         }
         // The image, and where it is cut, the clipping group and its clipping path.
@@ -293,31 +359,21 @@ impl Writer<'_> {
         if samples.ink.is_some() {
             self.line(if n.colorize_overprints() { "1 O" } else { "0 O" });
         }
-        // The object places the image's own pixel grid (its width × height) wherever the file's is.
-        let fit =
-            Affine::scale_non_uniform(f64::from(im.width.max(1)) / f64::from(samples.width), f64::from(im.height.max(1)) / f64::from(samples.height));
         match &im.link {
             Some(link) if placed => {
                 // Cut to a region, the placed file is in a clipping group.
                 self.placed = cut.is_none();
+                if let Some(d) = data {
+                    // `placed_file` adds the preview as the next payload.
+                    let next = self.payloads.len();
+                    self.placed_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), next));
+                }
                 self.placed_file(link, samples, (im.width.max(1), im.height.max(1)), im.xf);
             }
             other => {
                 if other.is_some() {
                     self.warn(LINKS_EMBEDDED);
                 }
-                // An image written whole already: the part its region shows, placed where it is in
-                // the image (the pieces of a warped image each show a small part of the same one).
-                // An object's editable original (on `%_` lines) and an image in an opacity mask's art
-                // are written whole.
-                let data = blob.map(|b| &b.bytes);
-                let written = self.hidden == 0 && data.is_some_and(|d| self.whole_images.contains_key(&(Arc::as_ptr(d) as usize)));
-                let window = written
-                    .then(|| {
-                        let clips: Vec<_> = self.shown.iter().cloned().chain(cut.iter().map(PathData::to_bezpath)).collect();
-                        ai_ops::image_window(&clips, im.xf * fit, (samples.width, samples.height))
-                    })
-                    .flatten();
                 match (window, &read) {
                     (Some(window), Some(read)) => {
                         let at = self.body.len();
@@ -385,7 +441,7 @@ impl Writer<'_> {
         let (w, h) = (s.width, s.height);
         let alpha = u8::from(s.alpha.is_some());
         let mut payload = Vec::with_capacity(2 + s.color.len() + s.alpha.as_ref().map_or(0, Vec::len));
-        payload.extend_from_slice(b"\r\n");
+        payload.extend_from_slice(RASTER_LEAD);
         payload.extend_from_slice(&s.color);
         if let Some(a) = &s.alpha {
             payload.extend_from_slice(a);
@@ -505,7 +561,7 @@ impl Writer<'_> {
 
     /// The pixels of `blob` ([`Samples::of`]), read once in a save for each image the
     /// [`SampleCache`] has room for.
-    fn samples(&mut self, blob: &ImageBlob) -> Option<Read> {
+    pub(super) fn samples(&mut self, blob: &ImageBlob) -> Option<Read> {
         #[cfg(test)]
         if LAST_SAMPLES_ONLY.with(Cell::get) {
             if let Some((last, read)) = &self.read_samples.last
@@ -526,13 +582,71 @@ impl Writer<'_> {
         read
     }
 
+    /// Whether the image whose data is `data` is written already: whole ([`Writer::whole_images`]),
+    /// or when `placed`, as a placed file ([`Writer::placed_images`]).
+    fn image_written(&self, data: Option<&Arc<Vec<u8>>>, placed: bool) -> bool {
+        let written = if placed { &self.placed_images } else { &self.whole_images };
+        data.is_some_and(|d| written.contains_key(&(Arc::as_ptr(d) as usize)))
+    }
+
+    /// Whether one more copy of an image, of `bytes`, stays within [`MAX_IMAGE_DATA`] with the image
+    /// data written so far. Past it the copy is left out, with a warning: the art it is in is not
+    /// whole ([`Writer::left_out_since`]).
+    fn image_data_fits(&mut self, bytes: usize) -> bool {
+        if self.payload_bytes.saturating_add(bytes) <= max_image_data() {
+            return true;
+        }
+        self.warn(IMAGE_DATA);
+        self.left_out += 1;
+        false
+    }
+
+    /// Whether image `im`, about to be written with its art style, may be written with the images of
+    /// its drawn `look` and the copy of its own pixels on `%_` lines ([`Self::image_data_fits`]).
+    /// The look's pieces of one image, each written as the part it shows, count as one whole copy.
+    pub(super) fn styled_image_fits(&mut self, im: &ImageObject, look: &Node) -> bool {
+        let doc = self.doc;
+        let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;
+        if !self.image_written(doc.image_blob(im).map(|b| &b.bytes), placed) {
+            return true;
+        }
+        let mut images = vec![];
+        look.walk(&mut |n| {
+            if let NodeKind::Image(shown) = &n.kind {
+                images.push(doc.shown_image(n, shown));
+            }
+        });
+        let mut counted = HashSet::new();
+        let mut bytes = self.image_bytes(im);
+        for shown in &images {
+            if doc.image_blob(shown).is_some_and(|b| counted.insert(Arc::as_ptr(&b.bytes) as usize)) {
+                bytes = bytes.saturating_add(self.image_bytes(shown));
+            }
+        }
+        self.image_data_fits(bytes)
+    }
+
+    /// The bytes image `im` adds to the image data, written whole here: as a placed file's preview
+    /// for a linked image on the layers, else its samples.
+    fn image_bytes(&mut self, im: &ImageObject) -> usize {
+        let placed = im.link.is_some() && self.hidden == 0 && !self.in_symbol;
+        let doc = self.doc;
+        let Some(read) = doc.image_blob(im).and_then(|b| self.samples(b)) else { return 0 };
+        if placed { preview_bytes(&read.0) } else { RASTER_LEAD.len() + read.0.bytes() }
+    }
+
     /// The copy `w`, written as a window, written whole in its place, with fresh samples; its
-    /// window's samples are emptied.
+    /// window's samples are emptied. Where the whole copy would go past the limit on image data
+    /// ([`Self::image_data_fits`]), the window stays.
     pub(super) fn write_whole(&mut self, w: Windowed) {
+        let window = self.payloads.get(w.payload).map_or(0, Vec::len);
+        if !self.image_data_fits((RASTER_LEAD.len() + w.samples.0.bytes()).saturating_sub(window)) {
+            return;
+        }
         let tail = self.body.split_off(w.at.end);
         self.body.truncate(w.at.start);
         if let Some(p) = self.payloads.get_mut(w.payload) {
-            *p = Vec::new();
+            self.payload_bytes -= std::mem::take(p).len();
         }
         self.raster(&w.samples.0, w.xf);
         self.body.push_str(&tail);
@@ -540,6 +654,7 @@ impl Writer<'_> {
 
     /// Keep `bytes` to go in the program where the mark this returns is.
     fn payload(&mut self, bytes: Vec<u8>) -> String {
+        self.payload_bytes += bytes.len();
         self.payloads.push(bytes);
         format!("{PAYLOAD}{}{PAYLOAD}", self.payloads.len() - 1)
     }
@@ -575,19 +690,29 @@ fn same_file_name(a: &str, b: &str) -> bool {
     a == b || (cfg!(any(windows, target_os = "macos")) && a.to_lowercase() == b.to_lowercase())
 }
 
+/// The width and height of a placed file's preview of `s` ([`preview`]).
+fn preview_size(s: &Samples) -> (u32, u32) {
+    let longer = s.width.max(s.height);
+    if longer <= PREVIEW_SIDE {
+        return (s.width, s.height);
+    }
+    let k = f64::from(PREVIEW_SIDE) / f64::from(longer);
+    let side = |v: u32| ((f64::from(v) * k).round() as u32).clamp(1, PREVIEW_SIDE);
+    (side(s.width), side(s.height))
+}
+
+/// The bytes of a placed file's preview of `s` ([`preview`]).
+fn preview_bytes(s: &Samples) -> usize {
+    let (w, h) = preview_size(s);
+    4 * w as usize * h as usize
+}
+
 /// A placed file's preview of `s`: its width, height and rows of premultiplied ARGB, the top one
 /// first; the image's own pixels when neither side is longer than [`PREVIEW_SIDE`], else scaled
 /// down to it, each preview pixel the average of the premultiplied pixels it covers.
 fn preview(s: &Samples) -> (u32, u32, Vec<u8>) {
     let (w, h) = (u64::from(s.width), u64::from(s.height));
-    let longer = s.width.max(s.height);
-    let (pw, ph) = if longer > PREVIEW_SIDE {
-        let k = f64::from(PREVIEW_SIDE) / f64::from(longer);
-        let side = |v: u32| ((f64::from(v) * k).round() as u32).clamp(1, PREVIEW_SIDE);
-        (side(s.width), side(s.height))
-    } else {
-        (s.width, s.height)
-    };
+    let (pw, ph) = preview_size(s);
     let n = usize::from(channels(s.kind));
     let cmyk_memo = std::cell::RefCell::new(std::collections::HashMap::new());
     // Pixel `i` premultiplied: r, g, b, a.

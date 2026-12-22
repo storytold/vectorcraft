@@ -153,8 +153,13 @@ private editing data. VectorCraft:
   (opacity, blending mode, isolation, knockout and knockout shape), objects' opacity masks, and clipping groups and
   clipping layers clipped by a path or compound path, linear and radial gradients on fills and strokes (with their
   stops' opacity, midpoints and spot colors, elliptical radials and focal points) and gradient swatches, and
-  patterns whose tiles make a grid and hold their art within the tile, with no pattern fill in that art, as
-  pattern definitions with their fills, strokes and swatches. Embedded images are written with their pixels (gray,
+  patterns as pattern definitions with their fills, strokes and swatches. A pattern whose tiles make a grid and
+  hold their art is defined by its tile. Any other pattern (brick and hex tiles, art that reaches past the tile) is
+  defined, with a warning, by one repeat of its tiling cut at its edge, which draws the same and opens as a grid
+  pattern; opaque copies of its art that lie exactly under another copy are left out. A pattern fill in another
+  pattern's tile, and a pattern whose repeat holds more than 20,000 objects (VectorCraft's own limit), are written
+  as their tiles cut to the shape. Copies of images that would bring the image data past 512 MB (VectorCraft's own
+  limit) are left out with a warning; the first copy of each image is always written. Embedded images are written with their pixels (gray,
   RGB or CMYK ink amounts, and their alpha channel) and linked images as placed files with their path, their folder
   relative to the document's and a preview; images that can't be decoded or have more than 33,554,432 pixels are
   written as their outlines filled mid gray, images of 16 bits a channel at 8 bits, and linked images in opacity

@@ -20,6 +20,7 @@ mod assets;
 mod blends;
 mod brushes;
 mod envelopes;
+mod folds;
 mod images;
 mod meshes;
 mod paints;
@@ -36,6 +37,8 @@ pub(super) use brushes::BRUSHES;
 #[cfg(test)]
 pub(super) use envelopes::ENVELOPES;
 #[cfg(test)]
+pub(super) use folds::FOLD_LIMIT;
+#[cfg(test)]
 pub(super) use meshes::MESHES;
 pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, styled_objects};
 #[cfg(test)]
@@ -46,7 +49,9 @@ pub(super) use texts::wraps_held;
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
-pub(super) use images::{COLORIZED, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
+pub(super) use images::{
+    COLORIZED, IMAGE_DATA, IMAGE_DATA_LIMIT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT,
+};
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
@@ -66,7 +71,8 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 pub(super) const MAX_NEST: u32 = 8;
 
 pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), and type with inline graphics, ruby, gradient or pattern paint, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
-pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERNS: &str = "pattern fills in another pattern's tile or in a large canvas's symbol, pattern fills nested more than 8 deep, and pattern fills whose tiles aren't a grid or whose art reaches past the tile when one repeat of them holds more than 20,000 objects or nests too deep, are written as their tiles cut to the shape in the editing data for other apps";
+pub(super) const PATTERN_FOLDED: &str = "patterns whose tiles aren't a grid or whose art reaches past the tile are written as one repeat of their tiles, cut at its edge, in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
@@ -216,7 +222,8 @@ pub(super) struct Writer<'a> {
     /// The art being written has the copies of distorted Repeaters in groups
     /// ([`vectorcraft_effects::UndistortedCopies::Groups`]).
     undistorted_groups: bool,
-    /// How many times art was left out for [`Self::max_objects`].
+    /// How many times art was left out for [`Self::max_objects`], or a copy of an image for the
+    /// limit on image data ([`Self::image_data_fits`]).
     left_out: usize,
     /// The objects of the pattern and symbol definitions written so far, which stay written when
     /// the art that first used them is not ([`Self::give_back`]).
@@ -245,9 +252,10 @@ pub(super) struct Writer<'a> {
     next_gradient: u64,
     /// The pattern definitions written, each after those its art uses.
     patterns: paints::PatternDefs,
-    /// Whether each pattern has a grid tile that holds its art, by document and pattern name.
-    /// Symbol definitions can temporarily use a different document ([`Self::define_symbol`]).
-    pattern_tiles_fit: RefCell<HashMap<*const Document, HashMap<String, bool>>>,
+    /// What each pattern's definition holds, by document and pattern name (`None`: it can't be
+    /// defined). Symbol definitions can temporarily use a different document
+    /// ([`Self::define_symbol`]).
+    pattern_forms: RefCell<HashMap<*const Document, HashMap<String, Option<folds::TileForm>>>>,
     /// The patterns whose definitions are being written.
     defining: Vec<String>,
     /// Writing the palette: the definitions it adds are for its swatches only.
@@ -257,6 +265,8 @@ pub(super) struct Writer<'a> {
     /// The binary parts of the program (images' samples, placed files' previews), each in the
     /// text as a mark ([`PAYLOAD`], its index, [`PAYLOAD`]).
     pub(super) payloads: Vec<Vec<u8>>,
+    /// How many bytes [`Self::payloads`] holds.
+    payload_bytes: usize,
     /// How many parts of the data written on `%_` lines (opacity masks' art, patterns' tiles) the
     /// art being written is in.
     hidden: u32,
@@ -374,6 +384,9 @@ pub(super) struct Writer<'a> {
     /// The images written whole so far, by the address of their data (which each entry keeps), each
     /// with the index of its samples in [`Self::payloads`].
     whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
+    /// The images written as placed files so far, in the same way, each with the index of its
+    /// preview.
+    placed_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
     shown: Vec<craft_geom::BezPath>,
@@ -419,11 +432,12 @@ impl<'a> Writer<'a> {
             gradients: paints::GradientDefs::default(),
             next_gradient: 1,
             patterns: paints::PatternDefs::default(),
-            pattern_tiles_fit: RefCell::default(),
+            pattern_forms: RefCell::default(),
             defining: vec![],
             in_palette: false,
             canvas_origin: origin,
             payloads: vec![],
+            payload_bytes: 0,
             hidden: 0,
             mask_level: None,
             contents_level: None,
@@ -495,6 +509,7 @@ impl<'a> Writer<'a> {
             read_samples: images::SampleCache::default(),
             last_inked: None,
             whole_images: HashMap::new(),
+            placed_images: HashMap::new(),
             shown: vec![],
             windowed: None,
             in_graph: false,
@@ -588,8 +603,9 @@ impl<'a> Writer<'a> {
     /// Art written since `c` as `lines` is not used: the objects and symbol art charged since, and
     /// the objects counted as written with their graphic style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
-    /// are emptied (the others keep their indices). An image whose whole copy is among them is no
-    /// longer written whole ([`Self::whole_images`]). The warning of [`Self::note_undistorted`] goes
+    /// are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`].
+    /// An image whose whole copy is among them is no longer written whole ([`Self::whole_images`]),
+    /// nor one whose preview is as a placed file ([`Self::placed_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
@@ -603,12 +619,13 @@ impl<'a> Writer<'a> {
         let mut emptied = HashSet::new();
         for index in lines.split(PAYLOAD).skip(1).step_by(2) {
             if let Some((i, p)) = index.parse::<usize>().ok().and_then(|i| Some((i, self.payloads.get_mut(i)?))) {
-                *p = Vec::new();
+                self.payload_bytes -= std::mem::take(p).len();
                 emptied.insert(i);
             }
         }
         if !emptied.is_empty() {
             self.whole_images.retain(|_, (_, i)| !emptied.contains(i));
+            self.placed_images.retain(|_, (_, i)| !emptied.contains(i));
         }
     }
 

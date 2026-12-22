@@ -898,10 +898,11 @@ impl Writer<'_> {
     /// one; a group with its members; an image with its pixels, or on the layers a linked image as
     /// a placed file with its path, folder and preview), its name and opacity mask; then
     /// `1 (name) XW`.
-    /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
-    /// room for them, nothing is written, and the object counts neither as written with its graphic
-    /// style nor as written with a brush on its stroke. An image written as an image takes one of
-    /// the reader's checks ([`Self::check_left`]).
+    /// The look's group and the object itself are counted first ([`Self::take_objects`]), and an
+    /// image's pixels are checked against the limit on image data ([`Self::styled_image_fits`]):
+    /// without room for them, nothing is written, and the object counts neither as written with its
+    /// graphic style nor as written with a brush on its stroke. An image written as an image takes
+    /// one of the reader's checks ([`Self::check_left`]).
     pub(super) fn styled_object(&mut self, n: &Node, orig: &Node, name: &str) {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -909,6 +910,11 @@ impl Writer<'_> {
             NodeKind::Group { .. } | NodeKind::Image(_) => 1,
             _ => 0,
         };
+        if let NodeKind::Image(im) = &orig.kind
+            && !self.styled_image_fits(&self.doc.shown_image(orig, im), n)
+        {
+            return;
+        }
         if !self.take_objects(1 + own) {
             return;
         }
@@ -967,7 +973,7 @@ impl Writer<'_> {
             // The reader checks the object only when it is an image, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
+                if self.image_copy(orig, &self.doc.shown_image(orig, im), xy, false) {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
                 self.styled_copy = was;
