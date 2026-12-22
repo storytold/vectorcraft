@@ -282,20 +282,42 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 
 /// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
-/// its reference point is placed at, and its move takes `moves`.
+/// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
+/// longer than the effect takes once placed, keep the file's values and take `moves` as their
+/// [`crate::distort::MOVE_MAP`].
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
     let flag = |key| crate::util::flag(&p, key, false);
-    let offset = moves * Point::new(num("moveH", 0.0), num("moveV", 0.0));
-    set_params(e, [("moveH", offset.x), ("moveV", offset.y)]);
+    let random = flag("random");
+    let offset = crate::distort::move_values(&p);
+    // Art placed in a file that is itself placed can have a map already.
+    let map = crate::distort::move_map(&p).map_or(moves, |inner| moves * inner);
+    let to = map * offset.to_point();
+    let fits = to.x.abs().max(to.y.abs()) <= crate::distort::MAX_MOVE;
+    let [xx, xy, yx, yy, _, _] = map.as_coeffs();
+    if fits && (!random || xy == 0.0 && yx == 0.0) {
+        set_params(e, [("moveH", to.x), ("moveV", to.y)]);
+        if let Some(p) = e.params.as_object_mut() {
+            p.remove(crate::distort::MOVE_MAP);
+        }
+    } else if map.is_finite() {
+        // Random takes its shares of the file's values, and the limit on moves is on those too.
+        set_params(e, [("moveH", offset.x), ("moveV", offset.y)]);
+        e.params[crate::distort::MOVE_MAP] = serde_json::json!([xx, xy, yx, yy]);
+    }
+    if random && swaps_axes(a) {
+        let swapped = !flag(crate::distort::SCALE_SHARES_SWAPPED);
+        set_params(e, []);
+        e.params[crate::distort::SCALE_SHARES_SWAPPED] = serde_json::json!(swapped);
+    }
     let limit = crate::distort::MAX_SCALE;
     let turn = Turn {
         rotate: num("rotate", 0.0),
         scale: [num("scaleH", 100.0).clamp(-limit, limit), num("scaleV", 100.0).clamp(-limit, limit)],
         reflect: [flag("reflectX"), flag("reflectY")],
     };
-    let placed = turn.placed(a, flag("random"));
+    let placed = turn.placed(a, random);
     if placed != turn {
         set_params(e, [("rotate", placed.rotate), ("scaleH", placed.scale[0]), ("scaleV", placed.scale[1])]);
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);

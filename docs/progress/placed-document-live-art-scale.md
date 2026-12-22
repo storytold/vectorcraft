@@ -1,0 +1,1 @@
+In blends, envelopes and exports that evaluate live art, a placed document's strokes in symbol art, pattern tiles, unlinked opacity masks and effects follow the scale, turn and reflection of the placement. The moves of Transform effects follow it too: with Random on they take the same shares as in the file, and the limit on the length of a move applies to the move in the file.

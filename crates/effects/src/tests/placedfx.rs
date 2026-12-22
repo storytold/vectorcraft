@@ -77,6 +77,56 @@ fn a_random_transform_effect_keeps_its_ranges() {
     assert_eq!(read(Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])), [270.0, 80.0, 150.0]);
 }
 
+/// With Random on, placed art takes the shares that the art of the file takes: a quarter turn does
+/// not give the horizontal move and scale the shares of the vertical ones, also when the file is in
+/// another placed file, and a move turned by any angle keeps its direction in the art.
+#[test]
+fn a_random_transform_effect_keeps_its_shares() {
+    let file = Rect::new(10.0, 20.0, 90.0, 60.0);
+    let quarter = Affine::new([0.0, 1.6, -1.6, 0.0, 0.0, 0.0]);
+    let params = json!({"rotate": 30, "scaleH": 150, "scaleV": 60, "reflectX": true, "moveH": 50, "moveV": 9, "reference": 2, "random": true});
+    for a in [quarter, Affine::scale_non_uniform(-1.6, 1.6), Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0])] {
+        let once = placed(params.clone(), a);
+        for seed in 1..4 {
+            let map = transform_affine(file, &params, seed);
+            let got = transform_affine(a.transform_rect_bbox(file), &once, seed);
+            assert_same(got, a * map * a.inverse(), &format!("{a:?}, seed {seed}"));
+
+            let both = quarter * a;
+            let got = transform_affine(both.transform_rect_bbox(file), &placed(once.clone(), quarter), seed);
+            assert_same(got, both * map * both.inverse(), &format!("{a:?} placed again, seed {seed}"));
+        }
+    }
+
+    let move_only = json!({"moveH": 50, "moveV": 9, "random": true});
+    let a = Affine::rotate(0.5) * Affine::scale_non_uniform(3.0, 1.0);
+    let want = a * transform_affine(file, &move_only, 1) * a.inverse();
+    assert_same(transform_affine(a.transform_rect_bbox(file), &placed(move_only, a), 1), want, "turned");
+}
+
+/// The longest move a Transform effect takes limits the move in the file, not the placed one.
+#[test]
+fn a_long_move_takes_the_scale_of_the_placement() {
+    let moved = |p: &Value| transform_affine(Rect::ZERO, p, 0).translation();
+    let half = Affine::scale(0.5);
+    let huge = Affine::scale(2.0e9);
+    for (a, move_h, want) in [(Affine::scale(2.0), 6.0e6, 1.2e7), (half, 3.0e7, 5.0e6), (huge, 0.125, 2.5e8), (huge, 1.0e7, 1.0e9)] {
+        assert_eq!(moved(&placed(json!({"moveH": move_h}), a)), craft_geom::Vec2::new(want, 0.0), "{move_h}");
+    }
+    // Back at a size where the move fits, the effect has plain values again.
+    let back = placed(placed(json!({"moveH": 6.0e6}), Affine::scale(2.0)), half);
+    assert_eq!((back["moveH"].as_f64(), back.get("moveMap")), (Some(6.0e6), None));
+}
+
+/// A map for the move that a file brings gives a finite move, or none when it is not a map.
+#[test]
+fn a_move_map_from_a_file_is_limited() {
+    for (map, want) in [(json!([1.0e308, 0, -1.0e308, 0]), 0.0), (json!([1.0e308, 0, 0, 0]), 1.0e9), (json!([1, 2]), 1.0e7), (json!("x"), 1.0e7)] {
+        let params = json!({"moveH": 1.0e300, "moveV": 1.0e300, "moveMap": map});
+        assert_eq!(transform_affine(Rect::ZERO, &params, 0).translation().x, want, "{params}");
+    }
+}
+
 /// A drop shadow before Transform effects draws where the placement takes it, whether those
 /// effects follow the placement exactly (a quarter turn) or need a skew they do not have (45°).
 #[test]
