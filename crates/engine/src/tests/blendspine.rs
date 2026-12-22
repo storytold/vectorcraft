@@ -210,6 +210,56 @@ fn converting_anchors_of_a_replaced_spine_changes_only_its_handles() {
 }
 
 #[test]
+fn editing_a_replacement_spine_uses_the_displayed_anchor_index() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let mut s = session();
+    let mut keys = Vec::new();
+    for x in [0, 100, 200] {
+        keys.push(id_of(&s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 10, "height": 10})).unwrap()).0);
+    }
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": keys, "steps": 1})).unwrap());
+    let spine = id_of(&s.execute("path.create", &json!({"d": "M0 0 L150 0 L200 0"})).unwrap());
+    s.execute("select.set", &json!({"ids": [blend.0, spine.0]})).unwrap();
+    s.execute("object.blend.replaceSpine", &json!({})).unwrap();
+    let before = spec(&s, blend);
+    assert!(before.key_anchors.is_empty());
+    let edited = Point::new(150.0, 20.0);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 0.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, edited.x, edited.y), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, edited.x, edited.y), view).unwrap();
+    assert!(s.overlays(view).iter().any(|overlay| matches!(overlay, Overlay::Anchor { p, filled: true, .. } if p.distance(edited) < 0.01)));
+    let after = spec(&s, blend);
+    let path = after.spine.unwrap();
+    assert_eq!(path.subpaths[0].anchors[2].p, edited);
+    assert!(path.subpaths[0].anchors[1].p.distance(Point::new(100.0, 0.0)) < 0.01);
+    assert_eq!(after.key_anchors, vec![0, 1, 3]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spec(&s, blend), before);
+    assert!(!s.overlays(view).iter().any(|overlay| matches!(overlay, Overlay::Anchor { filled: true, .. })));
+
+    // Grab just to one side of where the middle key will split the first straight segment.
+    use craft_geom::ParamCurve;
+    let path = before.spine.unwrap();
+    let t = 0.60;
+    let grabbed = path.subpaths[0].segment(0).eval(t);
+    let target = Point::new(grabbed.x, grabbed.y + 3.0);
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": t, "dx": 0, "dy": 3})).unwrap();
+    let reshaped = spec(&s, blend).spine.unwrap();
+    assert!(reshaped.nearest(target).is_some_and(|(_, _, _, point, _)| point.distance(target) < 0.01));
+    s.execute("edit.undo", &json!({})).unwrap();
+    // This grab maps almost exactly onto the inserted key. The blend's key stays put and
+    // a small drag must not send the neighboring handles thousands of points away.
+    let at_pin = 0.613_036_856_9;
+    s.execute("object.blend.spine.reshapeSegment", &json!({"id": blend.0, "segment": 0, "t": at_pin, "dx": 0, "dy": 3})).unwrap();
+    let path = spec(&s, blend).spine.unwrap();
+    assert!(path.subpaths[0].anchors[1].p.distance(Point::new(100.0, 0.0)) < 0.01);
+    assert!(path.bounds().unwrap().height() < 150.0);
+}
+
+#[test]
 fn moving_a_key_point_moves_the_key_and_the_other_way_round() {
     let mut s = session();
     let (a, b, g) = blend(&mut s);

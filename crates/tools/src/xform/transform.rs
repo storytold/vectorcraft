@@ -216,7 +216,7 @@ pub struct TransformTool {
 struct PointSnapOptions {
     /// Smart Guides, Snap to Point, the grid and pixels snapping, the guides unlocked and shown, and
     /// the templates hidden.
-    view: [bool; 7],
+    view: [bool; 8],
     /// The Smart Guides and the Snap to Point distance.
     tolerances: [f64; 2],
     /// How the lines and labels that show where it lands are drawn.
@@ -498,7 +498,16 @@ impl TransformTool {
     fn snap_dragged_point(&mut self, cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
         let pixels = cx.snaps_to_pixel(PixelOp::Drawing);
         let options = PointSnapOptions {
-            view: [cx.smart_guides, cx.snap_to_point, cx.snap_to_grid, pixels, cx.guides, cx.guides_visible, cx.hide_templates],
+            view: [
+                cx.smart_guides,
+                cx.snap_to_point,
+                cx.snap_to_grid,
+                cx.grid_overrides_snap_targets(),
+                pixels,
+                cx.guides,
+                cx.guides_visible,
+                cx.hide_templates,
+            ],
             tolerances: [cx.snapping_tolerance, cx.snap_tolerance],
             style: GuideStyle::of(cx),
         };
@@ -525,6 +534,13 @@ impl Tool for TransformTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some_and(|d| d.began)
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.hover.clear();
+            self.axis_to = None;
+        }
     }
 
     fn readout(&self, _cx: &ToolContext) -> Option<Readout> {
@@ -1457,6 +1473,11 @@ mod tests {
         // Hovering a corner labels it before the click.
         t.pointer(&c, &ev(PointerKind::Move, 199.0, 101.0));
         assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { text, p, .. } if text == "anchor" && *p == Point::new(200.0, 100.0))));
+        t.hover_ended(&c);
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })), "idle anchor labels clear off canvas");
+        assert_eq!(t.reference_point(&c), Some(Point::new(150.0, 150.0)), "the chosen reference remains");
+        t.pointer(&c, &ev(PointerKind::Move, 199.0, 101.0));
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })), "anchor labels return on reentry");
         t.pointer(&c, &ev(PointerKind::Move, 175.0, 120.0));
         assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { .. })));
         // Snapping off: the point stays where it was clicked.
@@ -1918,6 +1939,11 @@ mod tests {
         t.pointer(&c, &ev(PointerKind::Move, 200.0, 260.0));
         let line = Overlay::Line { a: Point::new(100.0, 100.0), b: Point::new(200.0, 260.0), color: super::super::CYAN, dashed: true };
         assert!(t.overlays(&c).contains(&line), "{:?}", t.overlays(&c));
+        t.hover_ended(&c);
+        assert!(!t.overlays(&c).contains(&line), "the axis preview disappears off canvas");
+        assert!(t.ends_on_escape(&c), "the first click still establishes an unfinished axis");
+        t.pointer(&c, &ev(PointerKind::Move, 200.0, 260.0));
+        assert!(t.overlays(&c).contains(&line), "the preview returns on reentry");
         let m = reflected(&click(&mut t, &c, 200.0, 200.0, none), false);
         for fixed in [Point::new(100.0, 100.0), Point::new(200.0, 200.0), Point::new(300.0, 300.0)] {
             assert!((m * fixed).distance(fixed) < 1e-9, "{m:?}");

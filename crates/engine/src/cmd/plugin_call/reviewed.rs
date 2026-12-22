@@ -77,6 +77,8 @@ pub(super) const ALLOWED: &[&str] = &[
     "addon.pathtools.setAnchor",
     "addon.pathtools.shape.convert",
     "addon.pathtools.shape.create",
+    "addon.pathtools.shape.duplicateReverseSlice",
+    "addon.pathtools.shape.reverseSlice",
     "addon.pathtools.shape.set",
     "addon.pathtools.slideAnchor",
     "addon.pathtools.smooth",
@@ -417,6 +419,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "object.rotateBoundingBox",
     "object.scale",
     "object.setBounds",
+    "object.setLength",
     "object.setLiveShape",
     "object.setPixelAligned",
     "object.setProps",
@@ -791,6 +794,7 @@ pub(super) const ALLOWED: &[&str] = &[
 pub(super) const DENIED: &[&str] = &[
     "addon.cleanup.splitText",
     "addon.pathtools.movePointsTogether",
+    "addon.pathtools.shape.basicShape",
     "addon.pen.nextSegment",
     "addon.type.fontSheet",
     "addon.type.numbers",
@@ -804,6 +808,12 @@ pub(super) const DENIED: &[&str] = &[
     "connector.get",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.install",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.preview",
+    #[cfg(not(target_arch = "wasm32"))]
+    "material.source.search",
     "object.blend.createSpine",
     "object.blend.options",
     "object.liquify",

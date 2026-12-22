@@ -3458,6 +3458,19 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
 }
 
+/// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
+/// is not saved again.
+#[test]
+fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
+    for beside in [true, false] {
+        let read: Prefs = serde_json::from_value(json!({"addToolMenuBeside": beside, "toolStripsInRow": true})).unwrap();
+        assert!(read.tool_strips_in_row, "the other settings are read");
+        assert!(read.to_json().get("addToolMenuBeside").is_none(), "the key is not saved again");
+    }
+    let mut s = Session::new();
+    assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
+}
+
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once
 /// set, is saved and read back by a new session; a value that is not one of the three is refused and changes nothing.
 #[test]

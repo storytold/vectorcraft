@@ -32,7 +32,7 @@ The modern Extrude & Bevel, Revolve, Inflate and Rotate effects, the three Class
 
 The editable document material library and local User Library support open-format PBR texture exchange (#12918). Asset Export avoids repeated scans for the default 3D format and collects 3D asset IDs when the format changes (#13266, #13465). These are implementation changes. No new performance measurements or depth estimates are available.
 
-Open PR #13072 adds optional AmbientCG CC0 catalogue browsing and material downloads. Open PR #11910 exposes the panel's named rotation presets through CLI and MCP. The existing panel presets and material library remain available independently. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
+The desktop Materials panel supports optional AmbientCG CC0 catalogue browsing and material downloads (#13072), as described under [AmbientCG material source](#ambientcg-material-source). Named rotation presets are available in the panel. CLI and MCP access to them remains in open PR #11910. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
 
 ## 3D and Materials panel
 
@@ -691,6 +691,18 @@ also apply. Export 3D Object defaults to glTF for a newly collected object using
 textures and the solid's UV coordinates preserve the applied material, including its repeat, rotation and offset.
 Choose glTF when exporting these objects; OBJ and USD export of library surfaces is currently unavailable.
 Wireframe retains the editable effect and shows its edges.
+
+## AmbientCG material source
+
+The desktop Materials panel can search the public [ambientCG catalog](https://ambientcg.com/) after you connect
+explicitly. It sends search terms and asset requests only to the material provider. The results offer a preview and
+available JPG/PNG texture archive resolutions within the import size limit. Search, preview and archive decoding
+run in the background. Cancel discards the result of an outstanding request. The
+panel shows Cancelling… until the background work stops. A request that waits for the network stops when data arrives
+or when it times out, after at most two minutes. While an archive is being read, Cancel takes effect before
+the next texture. An archive is applied only to the drawing that started the download. Choose Download and Add to keep an editable document material. Select Also save to User Library
+before downloading to keep the package for other drawings. Each downloaded material carries its source asset and [CC0 license](https://docs.ambientcg.com/license/)
+when saved in the drawing or exported as a ZIP material package. No provider account is needed. Disconnect stops further requests.
 
 ## Graphics
 
