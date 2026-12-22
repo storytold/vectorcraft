@@ -2285,11 +2285,15 @@ pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Nod
 }
 
 /// Reject art when inline artwork or its geometry effects were incomplete
-/// ([`INLINES_DROPPED`]).
+/// ([`INLINES_DROPPED`]). A geometry effect left incomplete also fails the enclosing evaluation
+/// that requires whole effects ([`crate::try_whole_effects`]).
 fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let outer = INLINES_DROPPED.replace(false);
     let art = crate::try_whole_effects(build);
     let dropped = INLINES_DROPPED.replace(outer);
+    if art.is_err() {
+        crate::note_incomplete_effect();
+    }
     art.ok()?.filter(|_| !dropped)
 }
 
