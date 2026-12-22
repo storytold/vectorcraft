@@ -809,12 +809,16 @@ fn draws_printable_colors(h: &craft::ui::dialog::DialogHost, dialog: &craft::ui:
 }
 
 /// Whether the export dialog `id` writes CMYK colors with its current options: the one format of a format's own options
-/// dialog, or the format whose Format Settings show in Export for Screens. `None` for any other dialog.
+/// dialog, the format whose Format Settings show in Export for Screens, or the raster format whose options show in
+/// Export As. `None` for any other dialog.
 fn export_cmyk(h: &craft::ui::dialog::DialogHost, id: DialogId) -> Option<bool> {
     if let Some(screens) = h.get_by_id::<super::export_for_screens::ExportForScreensDialog>(id) {
         return Some(screens.settings_write_cmyk());
     }
     let dialog = h.get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(id)?;
+    if id == dialog_id(super::export_as::KIND) {
+        return super::export_as::inline_cmyk(dialog.fields());
+    }
     ["jpgOptions", "tiffOptions", "psdOptions", "bmpOptions", "tgaOptions"]
         .into_iter()
         .any(|kind| id == dialog_id(kind))

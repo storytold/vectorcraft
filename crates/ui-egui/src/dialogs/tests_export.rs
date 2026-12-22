@@ -460,19 +460,30 @@ fn inline_raster_batch_retires_a_named_resolution_draft_at_the_same_value() {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
 
-    let (mut app, _) = app(1);
-    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
-    app.run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
+    let (app, _) = app(1);
+    // The panel gives the app its own window, so the dialog opens after it.
     let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
     panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    panel.app().run("file.exportAs", json!({"format": "png", "useArtboards": true})).unwrap();
     panel.frame();
     set(&mut panel.app(), "__otherPpi", json!(true));
+    set(&mut panel.app(), "ppi", json!(100.0));
     panel.frame();
     let stored = fields(&panel.app())["ppi"].clone();
+    // Whether OK files its answer: a typed text that is not a number holds it back.
+    let ok_files = |panel: &crate::tests::panel_harness::Panel| {
+        on_top(&panel.app(), |host, ctx, id| {
+            host.confirm_by_id(ctx, id);
+            matches!(host.held_state(id), Some(HeldOk::Waiting))
+        })
+        .expect("the dialog is open")
+    };
     panel.click_role("Resolution:", Role::SPIN_BUTTON);
     panel.key(Key::A, Modifiers::COMMAND);
-    panel.type_text("250");
-    assert_ne!(fields(&panel.app())["ppi"], stored);
+    panel.type_text("x");
+    assert_eq!(fields(&panel.app())["ppi"], stored, "the typed text leaves the stored resolution as it was");
+    assert!(!ok_files(&panel), "the typed text is still a draft");
 
     on_top(&panel.app(), |host, _, id| {
         super::export_as::set_inline_batch(
@@ -490,6 +501,7 @@ fn inline_raster_batch_retires_a_named_resolution_draft_at_the_same_value() {
     assert_eq!(fields(&panel.app())["ppi"], stored);
     assert_eq!(fields(&panel.app())["interlaced"], true);
     assert_eq!(fields(&panel.app())["__otherPpi"], true, "the Other row stays selected");
+    assert!(ok_files(&panel), "the batch dropped the draft of the field it named");
 }
 
 #[test]

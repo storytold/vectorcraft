@@ -229,6 +229,13 @@ fn raster_format(fields: &DialogFields) -> Option<&'static Format> {
     BUILT_IN.iter().copied().find(|format| format.raster && Some(format.id) == fields.text("format"))
 }
 
+/// Whether Export As with the values `fields` writes CMYK colors through the raster options it shows. `None` when it
+/// shows none.
+pub(super) fn inline_cmyk(fields: &DialogFields) -> Option<bool> {
+    raster_format(fields).filter(|_| fields.contains("__rasterDefaults"))?;
+    Some(fields.text("colorModel").is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+}
+
 fn reset_raster_fields(fields: &mut DialogFields) {
     let Some(FieldValue::Json(Value::Object(defaults))) = fields.get("__rasterDefaults").cloned() else { return };
     for key in defaults.values().filter_map(Value::as_object).flat_map(|values| values.keys()) {
