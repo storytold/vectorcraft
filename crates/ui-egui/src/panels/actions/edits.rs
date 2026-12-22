@@ -494,9 +494,11 @@ pub fn insert_stop(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
 /// step holds the params that clicking the item sends now
 /// ([`crate::panels::align::menu_align_params`]), and an Effect › Pathfinder item's step holds the
 /// Pathfinder Options in force now ([`crate::dialogs::pathfinder_options::menu_effect_params`]).
-/// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too, and
-/// an Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then.
-/// The step keeps these values for playback. A View menu item that the app runs itself
+/// A command that journals `trimInnerStrokeLobes` holds the setting in force at insertion too, an
+/// Ungroup step holds `includeClipGroups` as General › Ungroup Keeps Clipping Masks sets it then,
+/// and an Object › Repeat › Release step holds `selectShapesOnly` as General › Repeat › Select Only
+/// the Shapes When Releasing a Repeater sets it then. The step keeps these values for playback.
+/// A View menu item that the app runs itself
 /// ([`crate::menus::plays_in_app`]) plays on its own, with no undo step. The place is as
 /// [`insert_stop`] takes it, and the step is selected as a stop is. A command and params that no such
 /// item has, a param of another type, params that are not an object, or a place [`insert_stop`]
@@ -530,6 +532,11 @@ pub fn insert_menu_item(app: &mut VectorcraftApp, p: &Value) -> Result<Value, St
         && let Some(fields) = params.as_object_mut()
     {
         fields.entry("includeClipGroups").or_insert_with(|| json!(!app.session.prefs.ungroup_keeps_clipping_masks));
+    }
+    if command == "object.repeat.release"
+        && let Some(fields) = params.as_object_mut()
+    {
+        fields.entry("selectShapesOnly").or_insert_with(|| json!(app.session.prefs.repeater_release_selects_shapes));
     }
     insert(app, p, ActionStep::new(command, params))
 }

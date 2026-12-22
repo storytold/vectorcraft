@@ -1,5 +1,7 @@
 //! The Properties panel: sections that change with the selection.
 
+use std::sync::Arc;
+
 use craft::behavior::{ColumnWidth, IconId, Proposal};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
@@ -21,13 +23,15 @@ use crate::i18n::LangExt as _;
 pub struct PropertiesUi {
     /// The Global Edit Options popover is open.
     pub global_edit_open: bool,
+    /// The separate Quick Actions panel's Global Edit Options popover.
+    quick_actions_global_edit_open: bool,
     /// The panel's More Options popover is open.
     pub more_options_open: bool,
     /// The cache of `appearance_section::edited_strokes_profiled`, keyed by (document uid, revision,
     /// active Appearance row).
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
-    quick_actions: Option<(u64, Vec<quick_actions::Shown>)>,
+    quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
     /// The [`content_key`] the sections were last shown for.
     content: Option<u64>,
     /// The document (uid, revision) the sections were last shown for.
@@ -37,7 +41,7 @@ pub struct PropertiesUi {
     /// The selection whose Transform field should take the focus when the panel shows it.
     focus_selection: Option<SelectionFocus>,
     /// The Stroke popover that the Appearance rows' Stroke link opens was open when the rows last ran.
-    stroke_popover_open: bool,
+    pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
 }
@@ -138,6 +142,40 @@ pub(crate) struct QuickAction {
     pub command: &'static str,
 }
 
+/// The independently dockable panel exposing the Properties Quick Actions.
+pub(crate) const QUICK_ACTIONS_ID: &str = "quickActions";
+
+/// Show just the actions for the current document, artboard or artwork, using the same buttons
+/// as Properties. User-customized actions stay shared while a popover belongs to its own panel.
+pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(st) = app.session.active() else {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        super::empty_state(ui, "dc-actions", tl!("No document open"), tl!("Open a document to see its quick actions."));
+        return;
+    };
+    let n_sel = st.selection.len();
+    let n_artboards = st.doc.artboards.len();
+    if app.session.tool_id() == "artboard" {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        artboard_sections::quick_actions_buttons(ui, n_artboards);
+    } else if let Some(first) = first_selected(app) {
+        if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
+            super::image_trace::trace_button(app, ui);
+        }
+        quick_action_buttons(app, ui);
+        let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
+        appearance_section::global_edit_row_with_flag(app, ui, &mut open);
+        app.ui.properties_panel.quick_actions_global_edit_open = open;
+    } else {
+        app.ui.properties_panel.quick_actions_global_edit_open = false;
+        if super::transform::selected_guides(app).is_some() {
+            super::empty_state(ui, "dc-actions", tl!("No Quick Actions"), tl!("Select artwork to see its quick actions."));
+        } else {
+            document_sections::quick_actions_buttons(ui);
+        }
+    }
+}
+
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool; with no art or ruler guide selected, the document's, after the active tool's Tool
 /// Options when no slice is selected either and the tool's options are a dialog
@@ -146,6 +184,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
+        close_paint_popovers(app, ui);
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
         inspector.target("no-document").show(ui, |ui, _| {
             super::empty_state(ui, "settings", tl!("No document open"), tl!("Open a document to see its properties."));
@@ -159,6 +198,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let editing_artboards = app.session.tool_id() == "artboard";
     // Ruler guides selected on their own (a click on one): their position.
     let guides = super::transform::selected_guides(app);
+    if editing_artboards || (first.is_none() && guides.is_some()) {
+        close_paint_popovers(app, ui);
+    }
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
     if app
@@ -210,6 +252,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let _ = panel.measure_in(ui, Proposal::Size(ui.available_size()), &mut sections);
     }
     panel.show(ui, sections);
+}
+
+/// Drop only the Properties paint popovers when their anchor rows disappear.
+fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    super::close_properties_paint_popover(app);
+    app.ui.properties_panel.stroke_popover_open = false;
 }
 
 /// What the sections show besides the document's revision: the document, the selection, the tool and isolation mode.
@@ -398,16 +449,17 @@ pub(crate) fn quick_actions_version(app: &VectorcraftApp) -> Option<u64> {
 pub(crate) fn memo_quick_actions(app: &VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
     let has_actions = app.session.tool_id() != "artboard" && app.session.active().is_some_and(|st| !st.selection.objects.is_empty());
     has_actions.then(|| {
-        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.as_slice()).unwrap_or_default();
+        let actions = app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default();
         let state = |run: &CommandRef| app.menus.states.get(run).cloned();
-        (actions.iter().map(|action| (action.clone(), state(&action.run))).collect::<Vec<_>>(), state(&CommandRef::new("select.globalEdit")))
+        let states = actions.iter().map(|action| state(&action.run)).collect::<Vec<_>>();
+        (actions, states, state(&CommandRef::new("select.globalEdit")))
     })
 }
 
 /// [`quick_actions::shown`], listed again only when [`quick_actions_key`] changed.
-fn shown_quick_actions(app: &mut VectorcraftApp) -> Vec<quick_actions::Shown> {
+fn shown_quick_actions(app: &mut VectorcraftApp) -> Arc<[quick_actions::Shown]> {
     refresh_quick_actions(app);
-    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| actions.clone()).unwrap_or_default()
+    app.ui.properties_panel.quick_actions.as_ref().map(|(_, actions)| Arc::clone(actions)).unwrap_or_default()
 }
 
 fn refresh_quick_actions(app: &mut VectorcraftApp) {
@@ -415,7 +467,7 @@ fn refresh_quick_actions(app: &mut VectorcraftApp) {
     if app.ui.properties_panel.quick_actions.as_ref().is_some_and(|(kept, _)| *kept == key) {
         return;
     }
-    let actions = quick_actions::shown(app);
+    let actions = quick_actions::shown(app).into();
     app.ui.properties_panel.quick_actions = Some((key, actions));
 }
 

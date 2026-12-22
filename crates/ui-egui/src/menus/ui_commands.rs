@@ -131,6 +131,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
+    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -143,7 +144,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{folder?} Type › Find Font's Find in Folder…: asks for a folder (or takes folder), then opens Missing Fonts looking there for the files of the fonts the active document misses (text.findFontFiles). Disabled where there is no folder picker (the web)",
     ),
-    ("file.recentFiles", "Recent Files", "", "{} → [path…] most recent first; under an automation read root, only the files inside it"),
+    (
+        "file.recentFiles",
+        "Recent Files",
+        "",
+        "{} The toolbar and Command Palette open the Home screen's Recent Files list. Direct calls return [path…], most recent first. Under an automation read root, the response includes only files inside it.",
+    ),
     (
         "file.export.svg",
         "Export As SVG…",
@@ -1257,7 +1263,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.swatchOptions",
         "Swatch Options…",
         "",
-        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with `name` only; it shows the gradient), pattern editing for a pattern",
+        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with editable stops or freeform color points and a local gradient draft), pattern editing for a pattern",
     ),
     (
         "ui.newSwatch",
@@ -2231,7 +2237,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.installPlugin",
         "Install Plug-in…",
         "",
-        "{path?: a .wasm file, or with the pluginZipArchives preference on a .zip archive (desktop) | dataBase64?: the module, name?: the file name shown as its source (with dataBase64), entry?, archiveHash?: the plug-in to install from the .zip archive path gives and that archive's SHA-256 (as plugin.install; refused without path), replace?: bool (true: the user agreed it takes the place of the plug-in with its id, as plugin.install), hash?: the module's SHA-256 (as plugin.install)} install a WebAssembly plug-in (plugin.install); without a path pick one (the web opens the browser's file picker; File › Open of a .wasm installs it too). With the pluginZipArchives preference on, the desktop picker also offers .zip files; an archive that holds several .wasm or .vcplugin plug-ins, given without entry, opens dialog `pluginArchive` listing them (fields entry and entries), whose Install installs the one picked as below, from the archive as it was listed (one changed since installs nothing), and whose Cancel installs nothing, and an archive with one plug-in installs it. A plug-in that lists permissions the user hasn't granted it asks the user first, showing its name, id, version, file SHA-256 and what each permission lets it do, so does a filter that asks for a heavy budget, showing its id and file SHA-256, and so does one without replace that would take the place of another module with its id and get its settings and cache (needsReplace in plugin.inspect), showing its id and file SHA-256: OK installs it if the file still has the SHA-256 shown, Cancel installs nothing. Only a person can press OK: ui.dialog.confirm, answer_dialog and synthetic input are refused. When automation asked (a control or MCP request, synthetic input, or a file dialog one of them opened, even when the person picked the file), replace: true doesn't skip the question about replacing, and nothing in the dialog installs it, the person's OK included: the person chooses Object › Plug-ins › Install Plug-in… to install it → plugin.install's result | {pending: \"pluginArchive\"} while it asks which plug-in of an archive to install | {pending: \"pluginInstall\"} while it asks | {pending: \"pluginInstall\", approval: \"personMustStartInstall\"} while it asks what automation asked | null on the web without path or dataBase64, once the browser's file picker opens (the picked file is handled as above) | {pending: true} on the web while a Web Worker checks module bytes no worker has checked yet, after which the install goes on as above in the app",
+        "{path?: a .wasm file or a .zip archive (desktop with pluginZipArchives enabled) | dataBase64?: the module, name?: the file name shown as its source (with dataBase64), entry?, archiveHash?: the plug-in to install from the .zip archive path gives and that archive's SHA-256 (as plugin.install; refused without path), replace?: bool (true: the user agreed it takes the place of the plug-in with its id, as plugin.install), hash?: the module's SHA-256 (as plugin.install)} install a WebAssembly plug-in (plugin.install); without a path pick one (the web opens the browser's file picker; File › Open of a .wasm installs it too). With the pluginZipArchives preference on, the desktop picker also offers .zip files; an archive that holds several .wasm or .vcplugin plug-ins, given without entry, opens dialog `pluginArchive` listing them (fields entry and entries), whose Install installs the one picked as below, from the archive as it was listed (one changed since installs nothing), and whose Cancel installs nothing, and an archive with one plug-in installs it. A plug-in that lists permissions the user hasn't granted it asks the user first, showing its name, id, version, file SHA-256 and what each permission lets it do, so does a filter that asks for a heavy budget, showing its id and file SHA-256, and so does one without replace that would take the place of another module with its id and get its settings and cache (needsReplace in plugin.inspect), showing its id and file SHA-256: OK installs it if the file still has the SHA-256 shown, Cancel installs nothing. Only a person can press OK: ui.dialog.confirm, answer_dialog and synthetic input are refused. When automation asked (a control or MCP request, synthetic input, or a file dialog one of them opened, even when the person picked the file), replace: true doesn't skip the question about replacing, and nothing in the dialog installs it, the person's OK included: the person chooses Object › Plug-ins › Install Plug-in… to install it → plugin.install's result | {pending: \"pluginArchive\"} while it asks which plug-in of an archive to install | {pending: \"pluginInstall\"} while it asks | {pending: \"pluginInstall\", approval: \"personMustStartInstall\"} while it asks what automation asked | null on the web without path or dataBase64, once the browser's file picker opens (the picked file is handled as above) | {pending: true} on the web while a Web Worker checks module bytes no worker has checked yet, after which the install goes on as above in the app",
     ),
     (
         "ui.failedPlugins",
