@@ -204,8 +204,8 @@ impl Renderer {
         let (clip, opacity) = (c.clip, c.opacity);
         let before = self.draw_work();
         let art = Frame { neutral_editor_marks: true, ..*f };
-        let probes = self.probe_marks(ctx, f, r, before, draw);
-        self.set_draw_work(before);
+        let probes = self.probe_marks(ctx, f, r, &before, draw);
+        self.set_draw_work(&before);
         let isolated_art = c.isolated || !c.blends;
         if !isolated_art && probes.is_none() {
             return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
@@ -275,7 +275,7 @@ impl Renderer {
         ctx: &RenderContext,
         f: &Frame,
         r: Region,
-        before: (u64, u64, u64, u64, u64, u32),
+        before: &crate::fx::DrawWork,
         draw: &mut Content,
     ) -> Option<(Vec<u8>, Vec<u8>)> {
         // Both drawings are charged alike, so the groups in them fit the budget alike.

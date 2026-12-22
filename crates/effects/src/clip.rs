@@ -202,15 +202,35 @@ fn strip_clip_effects(n: &mut Node) {
     }
 }
 
+/// Does `n`, a clipping path or part of one, or anything it clips by have a visible geometry effect
+/// that [`clip_effects_applied`] applies (with `items` as it takes it)? A guide clips nothing, so
+/// its effects do not count.
+pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
+    if matches!(n.kind, NodeKind::Path { guide: true, .. }) {
+        return false;
+    }
+    let compound = matches!(n.kind, NodeKind::Compound { .. });
+    crate::has_geometry(&n.appearance.effects)
+        || (items
+            && (compound || matches!(n.kind, NodeKind::Path { .. }))
+            && n.appearance.items.iter().any(|i| crate::has_geometry(crate::bake::item_effects(i))))
+        || clip_members(n).any(|(_, c)| clip_takes_geometry(c, items && !compound))
+}
+
 /// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
-/// strokes are left out.
+/// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
+/// visited in an inline graphic makes that graphic incomplete
+/// ([`crate::reshape::note_inline_art_left`]).
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
     let mut m: Option<Node> = None;
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
-    for (i, c) in clip_members(n) {
+    let mut members = clip_members(n);
+    while let Some((i, c)) = members.next() {
         if !take() {
+            let takes = |c: &Node| clip_takes_geometry(c, items && !compound);
+            crate::reshape::note_inline_art_left(|| takes(c) || members.any(|(_, c)| takes(c)));
             break;
         }
         if let Some(r) = clip_effects_applied(c, items && !compound, take)
