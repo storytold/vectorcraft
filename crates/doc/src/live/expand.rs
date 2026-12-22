@@ -908,6 +908,15 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How often [`Generating::charge`] has refused objects on this thread.
+    static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often live evaluation on this thread has left art out because it would make more objects
+/// than its budget takes. A caller compares the count before and after an evaluation to learn
+/// whether the art is complete.
+pub fn generation_refusals() -> u64 {
+    GENERATION_REFUSALS.get()
 }
 
 std::thread_local! {
@@ -997,20 +1006,21 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        if !PlacementBudget::reserve(n) {
-            return false;
-        }
-        match GENERATED_LEFT.get() {
-            None => true,
-            Some(left) => {
-                GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                if n > left {
-                    PlacementBudget::refuse();
-                    return false;
+        let fits = PlacementBudget::reserve(n)
+            && match GENERATED_LEFT.get() {
+                None => true,
+                Some(left) => {
+                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+                    if n > left {
+                        PlacementBudget::refuse();
+                    }
+                    n <= left
                 }
-                true
-            }
+            };
+        if !fits {
+            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
+        fits
     }
 }
 

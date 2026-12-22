@@ -395,11 +395,19 @@ impl BrushKey {
 /// The panel's rows: a group per shown type in [`KINDS`] order, without the `hidden` types, each over its brushes of
 /// `shown` in library order. Of two brushes with one name only the first, the one a stroke that names it draws with,
 /// has a row, so row keys stay unique.
-fn rows(doc: (u64, u64), shown: &[Shown], hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
-    let first = by_name(shown);
+fn rows(doc: (u64, u64), shown: &[Shown], first: &HashMap<&str, &Shown>, hidden: &[String]) -> Vec<PresetRow<BrushKey>> {
+    let visible = KINDS.map(|(ty, _)| !hidden.iter().any(|h| h == ty));
+    let mut grouped: [Vec<&Shown>; KINDS.len()] = std::array::from_fn(|_| Vec::new());
+    for brush in shown {
+        if let Some(kind) = KINDS.iter().position(|(ty, _)| *ty == brush.ty)
+            && visible[kind]
+            && first.get(brush.name.as_str()).is_some_and(|f| std::ptr::eq(*f, brush))
+        {
+            grouped[kind].push(brush);
+        }
+    }
     let mut rows = Vec::new();
-    for (ty, label) in KINDS.iter().filter(|(ty, _)| !hidden.iter().any(|h| h == ty)) {
-        let of_type: Vec<&Shown> = shown.iter().filter(|b| b.ty == *ty && first.get(b.name.as_str()).is_some_and(|f| std::ptr::eq(*f, *b))).collect();
+    for ((ty, label), of_type) in KINDS.iter().zip(grouped) {
         if of_type.is_empty() {
             continue;
         }
@@ -427,7 +435,7 @@ struct BrushSource<'a> {
 
 /// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview.
 fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
-    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, &s.hidden))
+    let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, s.first, &s.hidden))
         .accepts(|s, drag, over, _| {
             if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
                 return false;
@@ -629,15 +637,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(sel) => store_selection(app, sel.clone()),
         None => app.ui.brush_selection = None,
     }
-    let sel_brush = selected_brush(app);
-    let highlighted = sel_brush.clone().or_else(|| current.clone());
+    let highlighted = selected_brush(app).or_else(|| current.clone());
     let given = match &multi {
         Some(sel) => keys_of(sel, (uid, reverts)),
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
-    let targets = targets(app, &list, current.as_deref());
+    // The footer acts on the same selection the panel started this pass with.
+    let targets = match &multi {
+        Some(sel) => sel.items.as_slice(),
+        None => highlighted.as_slice(),
+    };
     let (remove, expand) = brush_actions(app);
     let on = FooterOn {
         libraries_open: library_panel::any_open::<BrushLibraries>(&app.ui),
@@ -715,7 +726,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             }
             PresetEvent::Menu { target, command, .. } => item_command(app, &target, &command, multi.as_ref()),
-            PresetEvent::Reorder(edit) => move_brush(app, &rows((uid, reverts), &memo, &hidden), first, &edit),
+            PresetEvent::Reorder(edit) => move_brush(app, &rows((uid, reverts), &memo, first, &hidden), first, &edit),
             PresetEvent::Dropped { at, payload, .. } => {
                 if let (DropAt::Onto(key), Some(ids)) = (&at, payload.get::<PanelDrag>().and_then(|p| art_of(p, uid, reverts))) {
                     crate::dialogs::brush_replace_art::replace(app, &key.name, &ids);
@@ -734,7 +745,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, &targets);
+        run_footer(app, &out, targets);
     }
 }
 

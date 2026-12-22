@@ -3119,6 +3119,38 @@ fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {
     assert!((turn - 31.0).abs() < 1e-9, "{turn}");
 }
 
+/// #13044: with Smart Guides › Level Guides While Rotating on, a bounding-box rotation that comes
+/// within Snapping Tolerance of putting a side of the selected triangle level takes that turn and
+/// shows a line through the side, from either side of it; farther, with Shift's 45° steps, with
+/// Cmd/Ctrl, with the preference off or with Smart Guides off, the turn follows the pointer and no
+/// line shows.
+#[test]
+fn a_bounding_box_rotation_snaps_to_a_level_with_the_preference_on() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let on = ToolContext { rotation_level_guides: true, ..cx(&d, &s, &p) };
+    let level = -(30f64.atan2(100.0).to_degrees());
+    let none = Mods::default();
+    for deg in [-16.0, -18.0] {
+        let (turn, lines, _) = box_turn(&on, deg, none);
+        assert!((turn - level).abs() < 1e-9, "{deg}: {turn}");
+        assert_eq!(lines, 1, "{deg}");
+    }
+    // 3.7° short of the level lies 5.5 pt away at 84.9 pt, beyond a 4 px Snapping Tolerance.
+    assert_eq!(box_turn(&on, -13.0, none).1, 0);
+    assert!((box_turn(&on, -13.0, none).0 + 13.0).abs() < 1e-9);
+    assert!(box_turn(&on, -16.0, Mods { shift: true, ..none }).0.abs() < 1e-9, "Shift steps by 45°");
+    assert!((box_turn(&on, -16.0, Mods { cmd: true, ..none }).0 + 16.0).abs() < 1e-9, "Cmd/Ctrl suspends the snap");
+    let guides_off = ToolContext { rotation_level_guides: true, smart_guides: false, ..cx(&d, &s, &p) };
+    for off in [cx(&d, &s, &p), guides_off] {
+        let (turn, lines, _) = box_turn(&off, -16.0, none);
+        assert!((turn + 16.0).abs() < 1e-9, "{turn}");
+        assert_eq!(lines, 0);
+    }
+}
+
 #[test]
 fn handle_drag_snaps_to_the_other_objects_with_smart_guides() {
     use vectorcraft_doc::{Appearance, Node};

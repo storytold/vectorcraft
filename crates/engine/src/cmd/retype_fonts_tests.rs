@@ -68,6 +68,31 @@ fn matching_fonts_rank_by_how_many_shapes_each_matches() {
 }
 
 #[test]
+fn outlined_shapes_without_exact_matches_can_rank_a_loaded_font() {
+    let db = bundled();
+    let face = db.face("Source Sans 3", "Regular").unwrap();
+    let glyph = |ch| {
+        let gid = face.mapped_chars().iter().find(|(c, _)| *c == ch).unwrap().1;
+        db.outline(&face, gid)
+    };
+    let exact = glyph('A');
+    let curved = glyph('q');
+    let mut flattened = kurbo::BezPath::new();
+    kurbo::flatten(curved.iter(), 0.5, |el| flattened.push(el));
+    let shapes = [&*exact, &flattened];
+    let keys = shapes.iter().filter_map(|s| vectorcraft_text::retype::shape_key(s)).collect();
+    let index = vectorcraft_text::retype::RetypeIndex::build(db, [face.clone()], &keys);
+    assert!(!index.all_matches(&exact).is_empty());
+    assert!(index.all_matches(&flattened).is_empty(), "flattened outline has no exact match");
+
+    let (ranked, found) = super::rank_fonts(db, vec![face], &shapes, &[], false, None).unwrap();
+    assert_eq!(ranked.len(), 1);
+    assert_eq!(ranked[0].matched, 2, "both the exact and near glyph count");
+    assert!(ranked[0].residual > 0.0);
+    assert_eq!((found.read, found.skipped), (0, 0));
+}
+
+#[test]
 fn count_lists_the_first_fonts_and_more_says_others_match() {
     let mut s = session();
     let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Aa", "size": 30, "font": "Source Sans 3", "style": "Regular"}));
