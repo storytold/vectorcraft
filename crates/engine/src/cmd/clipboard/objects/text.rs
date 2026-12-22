@@ -1,7 +1,7 @@
 //! Text nodes: VectorCraft type as craft-objects text and stories, and back.
 //!
-//! Complete area text threads share a story. Each pasted frame receives its portion of the
-//! story and keeps its links when all frames support threading.
+//! Complete threads of area type and type on a path share a story. Each pasted frame receives its
+//! portion of the story and keeps its links when all frames support threading.
 //!
 //! What the core can't carry (vertical type, rotated characters, East Asian and Middle Eastern
 //! settings, lists, inline graphics, Area and Type on a Path options beyond the core's, ...) is
@@ -499,7 +499,7 @@ pub(super) fn prepare(r: &mut Reader, roots: &[co::Node]) {
                 one.set_paragraph_styles(paras);
             }
             many => {
-                let linked = shown.len() == story.frames.len() && many.iter().all(|t| matches!(t.kind, TextKind::Area { .. }));
+                let linked = shown.len() == story.frames.len() && many.iter().all(|t| !matches!(t.kind, TextKind::Point));
                 if linked {
                     r.threads.push(story.frames.clone());
                 } else {
