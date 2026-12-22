@@ -2946,6 +2946,27 @@ fn ai_type_in_a_style_its_family_lacks_is_named_in_a_warning() {
     }
 }
 
+/// A `.ai` whose type is in an installed font without a glyph for one of its characters opens with
+/// one note that names the font, whichever way its editing data is read, and with none when the font
+/// has them all (#13858).
+#[test]
+fn ai_type_in_a_font_without_some_of_its_characters_is_named_in_a_warning() {
+    let db = vectorcraft_text::FontDb::global();
+    for (family, name, characters) in [("Glyphgap Sans", "GlyphgapSans-Regular", "Hambur"), ("Glyphfull Sans", "GlyphfullSans-Regular", "Hamburg")] {
+        assert_eq!(db.add_font(vectorcraft_text::test_fonts::limited_font(family, name, characters).unwrap()), 1);
+    }
+    let face = db.resolve("Glyphfull Sans", "Regular").unwrap().0;
+    let width = |c: char| face.advance(face.glyph_for(c)) * 1000.0 / face.units_per_em();
+    let note = format!("{}: Glyphgap Sans Regular", vectorcraft_text::LACKING_GLYPHS_NOTE);
+    for (name, want) in [("GlyphgapSans-Regular", vec![note.as_str()]), ("GlyphfullSans-Regular", vec![])] {
+        for (opts, page_width) in editing_copy_paths() {
+            let loaded = load_with("glyphs.ai", &type_in_copy_ai(name, page_width == 200.0, page_width, width), &opts).unwrap();
+            assert!(loaded.editing_data, "{name}, page {page_width}: {:?}", loaded.warnings);
+            assert_eq!(font_notes(&loaded), want, "{name}, page {page_width}, {:?}", opts.crop);
+        }
+    }
+}
+
 /// A `.ai` whose type names a font by a PostScript name no installed face has, where the family
 /// and style read from the name are an installed font of another PostScript name, keeps the name
 /// on its type and opens with a note naming it and the font it shows in, whichever way its editing

@@ -276,7 +276,8 @@ fn type_in_the_legacy_format_is_the_layers_own_and_the_page_has_text() {
 /// The warning about fonts that aren't available names the fonts of the type the document keeps,
 /// wherever it came from: type the editing copy sets in a font that isn't available is named
 /// though the page sets it in one that is, and type only the page sets in such a font is not. A
-/// style that an available family lacks is named with its family (#12937).
+/// style that an available family lacks is named with its family (#12937), and so is an available
+/// font without a glyph for some of the type (#13858).
 #[test]
 fn the_missing_fonts_warning_names_the_fonts_of_the_documents_type() {
     let page = |font: &str| format!("{}\n0 0 0 1 setcmykcolor /{font} findfont 12 scalefont setfont 10 50 moveto (Hi) show", page_square(10, 10));
@@ -284,7 +285,11 @@ fn the_missing_fonts_warning_names_the_fonts_of_the_documents_type() {
     let words = |font: &str| format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_{font} 12 Tf\n(Hi) Tx\nTO");
     let font = vectorcraft_text::test_fonts::named_copy(false, ("Epsgap Sans", "Regular", "1.0", "EpsgapSans-Regular")).unwrap();
     assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    // A font without a glyph for the `i` of `Hi`.
+    let few = vectorcraft_text::test_fonts::limited_font("Epsfew Sans", "EpsfewSans-Regular", "H").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(few), 1);
     let cases = [
+        ("Inter-Regular", "EpsfewSans-Regular", Some((vectorcraft_text::LACKING_GLYPHS_NOTE, "Epsfew Sans Regular"))),
         ("Inter-Regular", "Nowhere-Bold", Some((vectorcraft_text::MISSING_FONTS_NOTE, "Nowhere"))),
         ("Nowhere-Bold", "Inter-Regular", None),
         ("EpsgapSans-Regular", "EpsgapSans-BlackCondensed", Some((vectorcraft_text::MISSING_STYLES_NOTE, "Epsgap Sans Black Condensed"))),

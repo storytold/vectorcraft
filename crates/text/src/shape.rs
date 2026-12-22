@@ -758,7 +758,7 @@ pub(crate) fn shape_runs(
         }
         // A span's style is the style of its first source run.
         let Some(primary) = run_face(db, faces, source_runs.start, st) else { continue };
-        let pmap = primary.skrifa().map(|f| f.charmap());
+        let pmap = character_map(&primary);
         // Split into segments by font coverage (and case, for Small Caps).
         let mut seg = Segment { db, range: a..a, runs, source_runs, st, face: primary.clone(), small: false, level: level_at(a) };
         let mut cache: std::collections::HashMap<&str, Arc<FontFace>> = std::collections::HashMap::new();
@@ -1551,6 +1551,21 @@ fn small_capital(cluster: &str, st: &CharStyle) -> bool {
 /// Does the face with charmap `map` have a glyph for `c` (any face does when it has no charmap)?
 fn in_face(map: Option<&Charmap<'_>>, c: char) -> bool {
     map.is_none_or(|m| m.map(c).is_some())
+}
+
+/// The map from characters to glyphs that decides which characters `face` draws and which go to a
+/// fallback face ([`in_face`]).
+fn character_map(face: &FontFace) -> Option<Charmap<'_>> {
+    face.skrifa().map(|f| f.charmap())
+}
+
+/// Does shaping `text`, a piece of [`shaped_texts`], in style `st` with primary face `face` send a
+/// visible character to a fallback face, because `face` has no glyph for it? White space and
+/// characters with no width of their own ([`crate::justify::is_format_control`]) look the same in
+/// any face, so they don't count.
+pub(crate) fn lacks_a_glyph(face: &FontFace, text: &str, st: &CharStyle) -> bool {
+    let map = character_map(face);
+    cased_chars(text, st).any(|c| !c.is_whitespace() && !crate::justify::is_format_control(c) && !in_face(map.as_ref(), c))
 }
 
 /// The face of a grapheme cluster drawn as `drawn` ([`cluster_chars`]) that the primary face
