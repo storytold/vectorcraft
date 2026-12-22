@@ -32,6 +32,8 @@ struct Draft {
     /// What was selected while it was typed ([`transform::selection_target`]).
     target: IdSalt,
     length: f64,
+    /// The panel was drawn since [`drop_unshown_draft`] last ran.
+    shown: bool,
 }
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -53,6 +55,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if ui.memory(|memory| memory.focused().is_none()) {
         app.ui.path_length_panel.draft = None;
     }
+    if let Some(draft) = &mut app.ui.path_length_panel.draft {
+        draft.shown = true;
+    }
     for event in edit.iter().flat_map(|edit| edit.events.iter()) {
         apply(app, event, target);
     }
@@ -65,7 +70,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn apply(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, target: IdSalt) {
     let (id, entered) = match event {
         EditEvent::Update { id, value, .. } => {
-            app.ui.path_length_panel.draft = value.map(|length| Draft { id: *id, target, length });
+            app.ui.path_length_panel.draft = value.map(|length| Draft { id: *id, target, length, shown: true });
             return;
         }
         EditEvent::Commit { id, after, .. } => (Some(*id), *after),
@@ -93,6 +98,14 @@ pub(crate) fn commit_draft(app: &mut VectorcraftApp) {
     {
         app.settled_previews.insert(draft.id);
         set_length(app, draft.length);
+    }
+}
+
+/// Forgets a draft whose panel was not drawn in the pass that ends: its field is gone, and the edit with it.
+pub(crate) fn drop_unshown_draft(app: &mut VectorcraftApp) {
+    let draft = &mut app.ui.path_length_panel.draft;
+    if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
+        *draft = None;
     }
 }
 
@@ -314,6 +327,34 @@ mod tests {
         commit_draft(&mut panel.app());
         assert_eq!(bounds(&panel, id), before);
         assert!(!panel.app().ui.status.contains("nothing selected"), "{}", panel.app().ui.status);
+    }
+
+    /// A length being typed when the panel is hidden is not run by a press after the panel shows again.
+    #[test]
+    fn a_length_typed_in_a_panel_that_is_hidden_is_dropped() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 60, "height": 40})).unwrap();
+        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
+        let ctx = crate::testing::ui_context();
+        let frame = |app: &mut VectorcraftApp| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0)));
+            crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect, ..Default::default() });
+        };
+        frame(&mut app);
+        let target = transform::selection_target(&mut app);
+        apply(&mut app, &EditEvent::update(GestureId::new(1), Some(500.0)), target);
+        app.run("window.panel.close", json!({"panel": ID})).unwrap();
+        assert!(app.ui.path_length_panel.draft.is_some());
+        // The draft counts as drawn in the pass it was typed in, so it can take a second frame to go.
+        frame(&mut app);
+        frame(&mut app);
+        app.run("window.panel", json!({"panel": "Path Length"})).unwrap();
+        let steps = app.session.active().unwrap().history.undo.len();
+        // The canvas takes a press before the panel is drawn again.
+        commit_draft(&mut app);
+        assert_eq!(app.session.selection_path_length(), Ok(200.0));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
     }
 
     /// Without a length to set, the field is disabled and the panel says why.
