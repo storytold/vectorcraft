@@ -537,14 +537,20 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
         })
     };
     let (mut base, mut old_base) = (over_defaults(&normal)?, over_defaults(old_normal)?);
-    // Under a style in another font, text does not have the PostScript name of Normal's font.
+    // Under a style in another font, text does not have what Normal gives its own font: a version,
+    // a PostScript name and Variable Font settings.
     if kind == Kind::Char {
         for (under, attrs) in [(&mut base, new), (&mut old_base, old)] {
             if FONT.iter().any(|k| attrs.get(*k).is_some_and(|v| under.get(*k) != Some(v))) {
-                under.insert(FONT_POSTSCRIPT.into(), Value::Null);
+                for (k, none) in [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))] {
+                    under.insert(k.into(), none);
+                }
             }
         }
     }
+    // What text following the new definition has: its attributes over Normal's.
+    let mut given = base.clone();
+    given.extend(new.clone());
     each_text_mut(d, &mut |t| {
         let mut changed = false;
         // The first character whose leading the new definition changed.
@@ -569,7 +575,7 @@ fn update_users(d: &mut Document, kind: Kind, name: &str, old: &Map<String, Valu
                             r.style.leading = l;
                         }
                         let was = r.style.leading;
-                        r.style = font_change(&r.style, restyle(&r.style, char_run_attrs, old, new, &base, &old_base), new);
+                        r.style = font_change(&r.style, restyle(&r.style, char_run_attrs, old, new, &base, &old_base), &given);
                         changed = true;
                         if r.style.leading != was && leading_at.is_none() {
                             leading_at = Some(off);

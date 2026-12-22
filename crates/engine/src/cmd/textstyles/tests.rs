@@ -79,6 +79,21 @@ fn a_changed_or_removed_font_selector_updates_linked_text() {
     }
 }
 
+#[test]
+fn text_returned_to_normals_font_takes_its_selectors() {
+    let (mut s, id) = session_with_text("Linked");
+    let normal = json!({"font_family": "Base", "font_version": "1", "font_postscript": "Base-Custom", "fontAxes": {"wght": 650.0}});
+    s.execute("charStyle.setAttrs", &json!({"name": NORMAL_CHAR, "attrs": normal})).unwrap();
+    let attrs = json!({"font_family": "Test", "font_version": "2", "font_postscript": "Test-Custom", "fontAxes": {}, "size": 24});
+    s.execute("charStyle.new", &json!({"name": "Body", "attrs": attrs})).unwrap();
+    s.execute("charStyle.apply", &json!({"name": "Body", "id": id})).unwrap();
+    s.execute("charStyle.setAttrs", &json!({"name": "Body", "attrs": {"size": 24}})).unwrap();
+    let style = runs(&s, id)[0].style.clone();
+    assert_eq!((style.font_family.as_str(), style.font_version.as_deref()), ("Base", Some("1")));
+    assert_eq!(style.font_postscript.as_deref(), Some("Base-Custom"));
+    assert_eq!(style.font_axes, [("wght".to_string(), 650.0)].into());
+}
+
 /// A style that names no family applies to text in any font.
 #[test]
 fn text_in_its_own_font_keeps_its_selector_when_the_styles_changes() {
