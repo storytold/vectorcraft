@@ -14025,7 +14025,7 @@ fn opacity_masks_keep_their_size_when_large_canvas_editing_data_is_read_alone() 
 fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page() {
     let mut doc = on_large_canvas(Document::new(200.0, 100.0));
     let origin = craft_geom::Vec2::new(40.0, 10.0);
-    doc.artboards[0].rect += origin;
+    doc.artboards[0].rect = doc.artboards[0].rect + origin;
     let shape = Rect::new(0.0, 0.0, 100.0, 80.0);
     let ordinary = Rect::new(12.0, 16.0, 40.0, 36.0);
     let symbol_mask = Rect::new(57.0, 16.0, 85.0, 36.0);
