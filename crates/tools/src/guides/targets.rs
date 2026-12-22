@@ -1887,6 +1887,11 @@ impl Targets {
         // and the gap it repeats (None: equal gaps to both neighbours).
         let edge = if moving_min == Some(false) { r1 } else { r0 };
         let mut starts: Vec<(f64, Option<f64>)> = vec![];
+        let mut propose = |start: f64, gap| {
+            if (start - edge).abs() <= tol {
+                starts.push((start, gap));
+            }
+        };
         if let (Some(a), Some(b)) = (before, after)
             && b.1 - a.2 > len
         {
@@ -1896,19 +1901,22 @@ impl Targets {
                 None => (a.2 + b.1 - len) / 2.0,
             };
             if moving_min.is_none() || (a.2 < r0 && r1 < b.1) {
-                starts.push((centered, None));
+                propose(centered, None);
             }
         }
         for (g, _) in &pairs {
-            if moving_min != Some(false) {
-                starts.extend(before.map(|a| (a.2 + g, Some(*g))));
+            if moving_min != Some(false)
+                && let Some(a) = before
+            {
+                propose(a.2 + g, Some(*g));
             }
-            if moving_min != Some(true) {
+            if moving_min != Some(true)
+                && let Some(b) = after
+            {
                 let width = if moving_min.is_none() { len } else { 0.0 };
-                starts.extend(after.map(|b| (b.1 - g - width, Some(*g))));
+                propose(b.1 - g - width, Some(*g));
             }
         }
-        starts.retain(|(t, _)| (t - edge).abs() <= tol);
         let nearer = |a: &(f64, Option<f64>), b: &(f64, Option<f64>)| (a.0 - edge).abs().total_cmp(&(b.0 - edge).abs());
         let (start, repeats) = match accept {
             // The nearest start, the first proposed among equally near ones.

@@ -41,7 +41,7 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false);
+        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -95,6 +95,38 @@ fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
     assert_eq!(lefts(&panel.app()), [10.0, 80.0]);
     panel.click("Horizontal Align Left");
     assert_eq!(lefts(&panel.app()), [10.0, 10.0], "the button ran the item");
+}
+
+/// With User Interface › Add Tool… Menu in Submenus off, Add Tool…'s menu lists the tools under their headings and has
+/// no Add Tool submenu. On, Remove Tool and Remove Command come first, the tools move into an Add Tool submenu above Add
+/// Command and Add Menu Item, and a click on a tool there adds it after the toolbar's tools.
+#[test]
+fn add_tool_submenus_moves_the_tools_into_a_submenu() {
+    let with_wand = |app: &mut VectorcraftApp| app.run("toolbar.addTool", json!({"tool": "magicWand", "toolbar": "Mine"})).map(|_| ());
+    let mut off = shown(&["object.group"], draw);
+    with_wand(&mut off.app()).unwrap();
+    off.frame();
+    off.click("Add Tool…");
+    assert!(off.shows("Select:"), "off, the menu lists the tools under their headings");
+    assert_eq!(off.count_named("Add Tool"), 0, "off, the menu has no Add Tool submenu");
+
+    let mut on = shown(&["object.group"], draw);
+    with_wand(&mut on.app()).unwrap();
+    on.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": true})).unwrap();
+    on.frame();
+    on.click("Add Tool…");
+    assert!(!on.shows("Select:"), "on, the menu itself lists no tool headings");
+    let [tool, command, item] = ["Add Tool", "Add Command", "Add Menu Item"].map(|row| on.menu_item_center(row).y);
+    assert!(tool < command && command < item, "Add Tool, Add Command, Add Menu Item: {tool} {command} {item}");
+    let [tools, commands] = ["Remove Tool:", "Remove Command:"].map(|heading| on.rect(heading).center().y);
+    assert!(tools < commands && commands < tool, "Remove Tool, then Remove Command, then the submenus: {tools} {commands} {tool}");
+    on.click_menu_item("Add Tool");
+    on.frame();
+    assert!(on.shows("Select:"), "the submenu lists the tools under their headings");
+    on.click_menu_item("Lasso Tool");
+    on.frame();
+    let slots = on.app().ui.custom_toolbars[0].slots.clone();
+    assert_eq!(slots, [["magicWand"], ["lasso"]], "the click added the tool after the toolbar's tool");
 }
 
 /// Add Command's search finds the menu bar's items that are no results of the Command Palette too,
@@ -505,10 +537,62 @@ fn the_icons_are_the_apps() {
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
     assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    for by in ["lines", "words", "glyphs", "paragraphs"] {
+        let id = format!(r#"addon.cleanup.breakText {{"by":"{by}"}}"#);
+        let drawing = format!("dc-break-text-{by}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some(drawing.as_str()), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
     for item in &menu_bar_items().items {
         for tools in [ToolIcons::Current, ToolIcons::Classic] {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
+    }
+}
+
+/// Every number of a numbered command shows its family's icon and counts as a button that registers
+/// the command icon set ([`super::super::icons::register_for`] asks `uses_command_icon`); the id
+/// without a number, a number past the last command, a leading zero, other characters after the
+/// number and params do not.
+#[test]
+fn numbered_commands_share_their_familys_icon() {
+    use super::super::icons::uses_command_icon;
+    for id in ["view.goto1", "view.goto12", "view.goto25"] {
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-go-to-saved-view"), "{id}");
+        assert!(uses_command_icon(id), "{id} counts toward registering the command icon set");
+    }
+    for id in ["view.goto", "view.goto26", "view.goto0", "view.goto07", "view.goto3x", r#"view.goto3 {"n":3}"#, "view.gotoNext"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!uses_command_icon(id), "{id}");
+    }
+}
+
+#[test]
+fn user_library_slots_share_their_family_icons() {
+    for (prefix, name) in [
+        ("window.userSwatchLibrary", "dc-user-swatch-library"),
+        ("window.userGraphicStyleLibrary", "dc-user-style-library"),
+        ("window.userSymbolLibrary", "dc-user-symbol-library"),
+        ("window.userBrushLibrary", "dc-user-brush-library"),
+    ] {
+        let ids = [1, 10].map(|slot| format!("{prefix}{slot}"));
+        let panel = shown(&ids.each_ref().map(String::as_str), |app, ui| {
+            let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+            ui.scope(|ui| {
+                ui.set_width(width);
+                draw(app, ui);
+            });
+        });
+        for label in ["1", "10"] {
+            assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{prefix}{label}");
+        }
+        for id in &ids {
+            assert!(can_hold(id), "{id}");
+            assert_eq!(icon(id, ToolIcons::Current), Some(name), "{id}");
+        }
+        assert_eq!(icon(prefix, ToolIcons::Current), None, "{prefix}");
+        assert_eq!(icon(&format!("{prefix}11"), ToolIcons::Current), None, "{prefix}");
     }
 }
 
