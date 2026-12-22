@@ -784,14 +784,17 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 
 /// [`with_placement_work`] inside a placement limit that may already be running: `build` gets no
 /// more than either limit has left, and its work comes out of both. The running limit refuses art
-/// from then on only when it was the smaller of the two. It limits the work ([`counts_work`]).
+/// from then on only when it was the smaller of the two. It limits the work ([`counts_work`]), what
+/// `build` counts in art that is refused included.
 pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let outer = PLACEMENT_BUDGET.get();
     let limit = outer.map_or(*left, |work| if work.refused { 0 } else { work.left.min(*left) });
     let mut room = limit;
     let made = with_placement_work(&mut room, || {
         PlacementBudget::count_work();
-        build()
+        let (art, used) = build();
+        PlacementBudget::charge_generated(used.saturating_sub(limit - PlacementBudget::left()));
+        (art, used)
     });
     let spent = limit - room;
     if outer.is_some() {
@@ -805,7 +808,8 @@ pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T
 }
 
 /// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
-/// as far as `build` did not reserve them, and the result is `None` once the limit refuses.
+/// as far as `build` did not reserve them, and the result is `None` once the limit refuses. They are
+/// made by then: those that do not fit take all that the limit has left.
 pub fn charging_unreserved<T>(build: impl FnOnce() -> T, count: impl FnOnce(&T) -> usize) -> Option<T> {
     let before = PlacementBudget::left();
     let made = build();
@@ -813,7 +817,7 @@ pub fn charging_unreserved<T>(build: impl FnOnce() -> T, count: impl FnOnce(&T) 
         return Some(made);
     }
     let reserved = before.saturating_sub(PlacementBudget::left());
-    PlacementBudget::reserve(count(&made).saturating_sub(reserved)).then_some(made)
+    PlacementBudget::charge_generated(count(&made).saturating_sub(reserved)).then_some(made)
 }
 
 /// [`expanded_group`] with [`Hooks`].
@@ -1209,6 +1213,30 @@ mod placement_tests {
         assert_eq!((made, left), (Some((Some(true), 0)), 5), "the two objects past the three reserved are charged");
         let mut left = 4;
         assert!(with_placement_work(&mut left, || (charging_unreserved(|| (), |()| 5), 0)).is_none(), "five objects do not fit in four");
+    }
+
+    #[test]
+    fn refused_work_that_was_done_comes_out_of_both_limits() {
+        // Six objects made without a reservation, past an inner allowance of five.
+        let unreserved = || {
+            assert!(charging_unreserved(|| (), |()| 6).is_none());
+            0
+        };
+        // The art of two objects that `build` counts, after a reservation that is refused.
+        let counted = || {
+            assert!(!reserve_placement_work(|| 6));
+            2
+        };
+        let cases: [(&str, &dyn Fn() -> usize, usize, usize); 2] = [("unreserved", &unreserved, 0, 5), ("counted", &counted, 3, 8)];
+        for (what, build, inner_left, outer_left) in cases {
+            let (mut left, mut around) = (5, 10);
+            let whole = with_placement_work(&mut around, || {
+                assert!(with_inner_placement_work(&mut left, || ((), build())).is_none(), "{what}: refused");
+                ((), 0)
+            });
+            assert!(whole.is_some(), "{what}: the outer limit goes on");
+            assert_eq!((left, around), (inner_left, outer_left), "{what}: what the inner and the outer limit have left");
+        }
     }
 
     #[test]

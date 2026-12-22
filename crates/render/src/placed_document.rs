@@ -850,15 +850,24 @@ pub(crate) fn shown_resources(symbols: &SymbolBoxes, a: &Node) -> Option<Arc<Doc
 /// stay fills, so their art does not, unless another such envelope around that one makes their tiles
 /// part of its art.
 fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
-    // The symbols and the patterns walked, each once for each number of such envelopes around them.
-    let (mut seen, mut patterns) = (HashSet::new(), HashSet::new());
+    /// Whether `around` is the first or the largest number given for `name`.
+    fn rises<'a>(most: &mut HashMap<&'a str, usize>, name: &'a str, around: usize) -> bool {
+        let rises = most.get(name).is_none_or(|m| *m < around);
+        if rises {
+            most.insert(name, around);
+        }
+        rises
+    }
+    // The symbols and the patterns walked, with the most such envelopes around them so far: fewer
+    // make no more tiles part of the art.
+    let (mut seen, mut patterns) = (HashMap::new(), HashMap::new());
     // The objects left, each with how many envelopes around it have still to make tiles of its fills.
     let mut left = vec![(n, 0usize)];
     while let Some((n, around)) = left.pop() {
         let mut inside = around;
         let mut symbol = |name: &str| {
             if let Some(s) = symbols.symbol(name)
-                && seen.insert((s.name.as_str(), around))
+                && rises(&mut seen, &s.name, around)
             {
                 left.push((&s.art, around));
             }
@@ -868,13 +877,14 @@ fn shows_placed_document(symbols: &SymbolBoxes, n: &Node) -> bool {
             NodeKind::SymbolInstance { symbol: name, .. } => symbol(name),
             NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).for_each(|i| symbol(&i.symbol)),
             // A symbol whose art holds an instance of itself in an envelope would count without end.
-            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DEPTH),
+            // Envelopes in symbols nest past the depth of one symbol's art, up to the drawn depth.
+            NodeKind::Envelope { options, .. } if options.patterns() => inside = (around + 1).min(vectorcraft_doc::depth::MAX_DRAWN_DEPTH),
             _ => {}
         }
         if inside > 0 {
             for paint in node_paints(n).chain(override_paints(n)) {
                 if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
-                    && patterns.insert((pattern.as_str(), inside))
+                    && rises(&mut patterns, pattern, inside)
                     && let Some(def) = symbols.document().pattern(pattern)
                 {
                     left.extend(def.art.iter().map(|a| (&**a, inside - 1)));
