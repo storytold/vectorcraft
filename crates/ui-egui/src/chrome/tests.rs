@@ -859,6 +859,11 @@ fn status_readouts_use_regional_numbers_without_changing_document_values() {
     assert_eq!(bar.app().session.general_unit(), unit);
     bar.app().run("view.statusBarShow", json!({"show": "undos"})).unwrap();
     let format = craft::i18n::Format::from_tag("ar-EG");
+    assert_eq!(bar.app().host.language_code(), "en");
+    let sample = super::status_bar::pointer_sample(&format);
+    assert!(sample.contains("٨٨٨٨٫٨٨"), "the reservation sample uses Arabic digits and decimal separator: {sample:?}");
+    let german_sample = super::status_bar::pointer_sample(&craft::i18n::Format::from_tag("de-DE"));
+    assert!(german_sample.contains("8888,88"), "the reservation sample uses the German decimal separator: {german_sample:?}");
     let expected = {
         let app = bar.app();
         let history = &app.session.active().unwrap().history;

@@ -488,11 +488,16 @@ struct PointerReadout<'a> {
     suffix: &'a str,
 }
 
+/// The formatted numeric sample that reserves space for each pointer coordinate.
+pub(super) fn pointer_sample(format: &craft::i18n::Format) -> String {
+    format.number_ungrouped(-8888.88, 2)
+}
+
 /// The pointer position readout of the status bar, from [`PointerReadout`].
 fn show_pointer(p: &mut PointerReadout<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::POINTER_RUNS.with(|n| n.set(n.get() + 1));
-    let sample = Env::of(ui).format().number_ungrouped(-8888.88, 2);
+    let sample = pointer_sample(Env::of(ui).format());
     for (axis, text) in ["X", "Y"].into_iter().zip(p.texts) {
         Text::new(text.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(format!("{axis}: {sample} {}", p.suffix)).show(ui);
     }
@@ -571,10 +576,10 @@ pub(super) fn test_readout_region(app: &mut VectorcraftApp, tag: &str) {
     use craft::host::{AppInfo, Host};
     use craft::i18n::I18n;
     use std::sync::Arc;
-    let (i18n, problems) = I18n::from_owned([("de".into(), String::new(), "@id\ttest.label\tTest\n".into())], &["de"]);
+    let (i18n, problems) = I18n::from_owned([], &[]);
     assert!(problems.is_empty(), "{problems:?}");
     i18n.set_format(craft::i18n::Format::from_tag(tag));
-    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).build());
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
 }
 
 #[cfg(test)]
