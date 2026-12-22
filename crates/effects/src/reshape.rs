@@ -5973,6 +5973,52 @@ mod row_effect_transfer_tests {
     }
 
     #[test]
+    fn print_row_art_skips_art_behind_nested_clipping_members_under_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let nested = Node::new(NodeId(5), NodeKind::Group { children: vec![key(4, 0.0), Arc::new(blend)], clip: true });
+        let single_copy = |id, source| {
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols) = (1, 1);
+            Node::new(NodeId(id), NodeKind::Repeat(repeat))
+        };
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        // Unite takes the art behind the clipping path too, so that art stays under it.
+        let mut united = Node::group(NodeId(13), vec![Arc::new(Node::new(NodeId(11), NodeKind::Group { children: vec![key(4, 0.0), key(12, 5.0)], clip: true }))]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let members = [(nested.clone(), 10.0), (single_copy(6, nested), 10.0), (united.clone(), 15.0), (single_copy(6, united), 15.0)];
+        for (member, width) in members {
+            let mut group = Node::group(NodeId(7), vec![Arc::new(member)]);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+            let clip = single_copy(8, group);
+            let (expected, _) = crate::clip_outline(&clip).unwrap();
+            let art = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(clip), key(9, 5.0)], clip: true });
+            let remaining = Cell::new(100_usize);
+            let reserve = |nodes| {
+                let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                remaining.set(left);
+                true
+            };
+            let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None)).unwrap();
+            let clip = &result.children().unwrap()[0];
+            assert!(clip.path_data().is_some());
+            let (actual, _) = crate::clip_outline(clip).unwrap();
+            let (p, q) = (actual.bounding_box(), expected.bounding_box());
+            for d in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1, q.width() - width] {
+                assert!(d.abs() < 1e-3, "{p:?} and {q:?}");
+            }
+            assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1);
+        }
+    }
+
+    #[test]
     fn print_outline_refuses_run_paths_before_placing_later_inline_art() {
         use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
 

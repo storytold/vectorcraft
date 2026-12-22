@@ -69,7 +69,7 @@ pub fn reshaped_clip_outline(clip: &Node) -> Option<Option<(BezPath, FillRule)>>
 /// [`reshaped_clip_outline`] with the live art it generates charged to `reserve`: no region after a
 /// refusal.
 fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Option<(BezPath, FillRule)>> {
-    let applied = clip_effects_applied(clip, true, || true, false, false, reserve);
+    let applied = clip_effects_applied(clip, true, || true, false, Around::Plain, reserve);
     if reserve.is_some_and(|charge| !charge(0)) {
         return Some(None);
     }
@@ -84,7 +84,7 @@ fn reshaped_clip_outline_reserving(clip: &Node, reserve: Option<&dyn Fn(usize) -
 /// `n`, in the art of a live object, with its geometry effects applied
 /// ([`ClipHooks::live_effects`]).
 fn live_effects_applied(n: &Node, reserve: Option<&dyn Fn(usize) -> bool>) -> Option<Node> {
-    clip_effects_applied(n, true, || true, true, false, reserve)
+    clip_effects_applied(n, true, || true, true, Around::Plain, reserve)
 }
 
 /// Does `found` hold for a live object that `clip` clips by, itself or a member of its groups at
@@ -174,7 +174,7 @@ pub(crate) fn with_clip_effects_applied(n: &Node) -> Option<Node> {
 /// effects still becomes a group of one path per fill and stroke. In both cases the paths in it
 /// that are not visited go into that geometry as they are, and their own effects are not applied.
 pub(crate) fn with_clip_effects_applied_while(n: &Node, take: fn() -> bool) -> Option<Node> {
-    let mut m = clip_effects_applied(n, true, take, false, false, None)?;
+    let mut m = clip_effects_applied(n, true, take, false, Around::Plain, None)?;
     if matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && matches!(m.kind, NodeKind::Group { clip: false, .. }) {
         m.extras_mut().clip_pieces = true;
     }
@@ -323,6 +323,79 @@ pub(crate) fn live_clip_region_reserving(n: &Node, reserve: Option<&dyn Fn(usize
         .filter(|_| vectorcraft_doc::live::generation_refusals() == before && reserve.is_none_or(|charge| charge(0)))
 }
 
+/// Remove the art that clip group `n` clips, which adds neither to the region `n` clips to nor to
+/// its bounds. A clipping layer keeps its members: it clips by all the visible ones.
+fn keep_clipping_path(n: &mut Node) {
+    if let NodeKind::Group { children, clip: true } = &mut n.kind {
+        children.truncate(1);
+    }
+}
+
+/// `n`, a clipping path or part of one, with the live objects it clips by ([`clip_members`])
+/// expanded, one level at a time so that the art behind the clipping path of a nested clip group is
+/// removed before it expands ([`keep_clipping_path`]). Hidden members stay, as a group's bounds take
+/// them in. A Pathfinder operation and a compound shape combine all the art in them, so they expand
+/// whole. The generated art is charged to `reserve`; `None` after a refusal.
+fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
+    use vectorcraft_doc::live::{Hooks, charge_generated, expand_deep_hooks, expanded_group_hooks, is_live};
+
+    if !reserve(0) {
+        return None;
+    }
+    let hooks = Hooks { outline: Some(&crate::reshape::outline_text), without_masks: true, reserve: Some(reserve), ..Default::default() };
+    if crate::has_pathfinder(n) {
+        let art = expand_deep_hooks(n, hooks);
+        return reserve(0).then_some(art);
+    }
+    let mut art = if is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
+        let expanded = expanded_group_hooks(n, hooks);
+        if !reserve(0) {
+            return None;
+        }
+        if !charge_generated(expanded.count()) {
+            return Some(Node::group(n.id, vec![]));
+        }
+        expanded
+    } else {
+        n.clone()
+    };
+    keep_clipping_path(&mut art);
+    let members: Vec<_> = clip_members(&art).map(|(i, c)| (i, c.clone())).collect();
+    if let Some(children) = art.children_mut() {
+        for (i, child) in members {
+            children[i] = std::sync::Arc::new(expand_clip_members(&child, reserve)?);
+        }
+    }
+    Some(art)
+}
+
+/// What the groups and layers around a clipping member do to it when their effects are evaluated
+/// ([`clip_effects_applied`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Around {
+    /// None of them has a geometry effect.
+    Plain,
+    /// A geometry effect reshapes the member.
+    Reshaped,
+    /// A geometry effect reshapes the result of a Pathfinder operation or compound shape that
+    /// combines all the art in the member, also the art that a nested clip group clips.
+    Combined,
+}
+
+impl Around {
+    /// What the members of `n` have around them, with `self` around `n`.
+    fn members_of(self, n: &Node) -> Self {
+        let reshapes = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && !n.clips_by_overlap()
+            && crate::has_geometry(&n.appearance.effects);
+        match self {
+            Self::Plain if !reshapes => Self::Plain,
+            Self::Plain | Self::Reshaped if !crate::has_pathfinder(n) => Self::Reshaped,
+            _ => Self::Combined,
+        }
+    }
+}
+
 /// [`with_clip_effects_applied_while`]; with `items` unset (the paths of a compound path, which
 /// draw with the compound path's fills and strokes), the geometry effects of `n`'s own fills and
 /// strokes are left out. A member with a geometry effect ([`clip_takes_geometry`]) that is not
@@ -332,32 +405,41 @@ pub(crate) fn live_clip_region_reserving(n: &Node, reserve: Option<&dyn Fn(usize
 /// layer's geometry effect, live clipping members with source effects become paths of their regions
 /// before the container evaluates their art without the clipping hooks. With `reserve`, live members
 /// without geometry effects also expand before container evaluation, so their generated art counts
-/// against the allowance. The live art it generates is charged to `reserve`, and it gives `None`
-/// after a refusal.
+/// against the allowance. Nested clip groups there lose the art they clip ([`keep_clipping_path`])
+/// where it adds nothing ([`Around::Reshaped`]). The live art it generates is charged to `reserve`,
+/// and it gives `None` after a refusal.
 fn clip_effects_applied(
     n: &Node,
     items: bool,
     take: fn() -> bool,
     in_live: bool,
-    under_group_effect: bool,
+    around: Around,
     reserve: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Node> {
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
-    if under_group_effect && vectorcraft_doc::live::is_live(n) {
+    if around != Around::Plain && vectorcraft_doc::live::is_live(n) {
         if live_source_has_effects(n) {
             return live_clip_region_reserving(n, reserve);
         }
-        if reserve.is_some() && !crate::has_geometry(&n.appearance.effects) {
-            let hooks = vectorcraft_doc::live::Hooks { outline: Some(&crate::reshape::outline_text), reserve, ..Default::default() };
-            let art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-            return reserve.is_none_or(|charge| charge(0)).then_some(art);
+        if let Some(charge) = reserve
+            && !crate::has_geometry(&n.appearance.effects)
+        {
+            use vectorcraft_doc::live::{Hooks, MAX_GENERATED, expand_deep_hooks, with_generation_budget};
+            if around == Around::Combined {
+                let hooks = Hooks { outline: Some(&crate::reshape::outline_text), reserve, ..Default::default() };
+                let art = expand_deep_hooks(n, hooks);
+                return charge(0).then_some(art);
+            }
+            return with_generation_budget(MAX_GENERATED, || expand_clip_members(n, charge));
         }
     }
-    let under_group_effect = under_group_effect
-        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.clips_by_overlap() && crate::has_geometry(&n.appearance.effects));
+    let around = around.members_of(n);
     let mut m: Option<Node> = None;
+    if around == Around::Reshaped && reserve.is_some() && matches!(n.kind, NodeKind::Group { clip: true, .. }) {
+        keep_clipping_path(m.insert(n.clone()));
+    }
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let mut members = clip_members(n);
@@ -367,7 +449,7 @@ fn clip_effects_applied(
             crate::reshape::note_inline_art_left(|| takes(c) || members.any(|(_, c)| takes(c)));
             break;
         }
-        if let Some(r) = clip_effects_applied(c, items && !compound, take, in_live, under_group_effect, reserve)
+        if let Some(r) = clip_effects_applied(c, items && !compound, take, in_live, around, reserve)
             && let Some(slot) = m.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
         {
             *slot = std::sync::Arc::new(r);
