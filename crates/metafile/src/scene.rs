@@ -402,7 +402,7 @@ impl<'a> Scene<'a> {
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        if vectorcraft_effects::raster_effects_draw(n, painted) {
+        if vectorcraft_effects::raster_effects_draw(n, painted, |st| self.brush(st).is_some_and(|b| b.has_art())) {
             self.warn(RASTER_FX);
         }
     }
@@ -640,11 +640,15 @@ impl<'a> Scene<'a> {
         self.paint(Op::Stroke { path: bp.clone(), pen });
     }
 
+    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
+    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
+        let (doc, name) = (self.doc, st.brush.as_deref()?);
+        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
+    }
+
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let b = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))?;
-        Some(vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
     }
 
     /// A placed image, decoded once per image.

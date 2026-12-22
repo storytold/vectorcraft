@@ -3,7 +3,7 @@
 
 use craft_geom::{Affine, Anchor, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -51,6 +51,7 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
 fn raster_effects_draw_without_art_only_for_a_white_background() {
     let blur = || fx("blur.gaussian", json!({}));
     let white = || fx("rasterize", json!({"background": "white"}));
+    let raster_effects_draw = |n: &Node, drawn| raster_effects_draw(n, drawn, |_| false);
     for (effect, alone) in [(blur(), false), (white(), true)] {
         let on_object = square(1, vec![effect.clone()]);
         assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
@@ -61,6 +62,23 @@ fn raster_effects_draw_without_art_only_for_a_white_background() {
         assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
         on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
         assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
+}
+
+/// A stroke painted with a gradient with only clear stops draws nothing, so its blur doesn't,
+/// unless its brush has art of its own. At 0% opacity that art draws nothing either.
+#[test]
+fn a_clear_gradient_strokes_blur_draws_with_the_art_of_its_brush() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for opacity in [0.0, 1.0] {
+        let mut n = square(1, vec![]);
+        *n.appearance = Appearance::basic(Paint::None, paint.clone(), 2.0);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.effects = vec![fx("blur.gaussian", json!({}))];
+        stroke.opacity = opacity;
+        assert!(!raster_effects_draw(&n, true, |_| false), "opacity {opacity}, no brush art");
+        assert_eq!(raster_effects_draw(&n, true, |_| true), opacity > 0.0, "opacity {opacity}, brush art");
     }
 }
 

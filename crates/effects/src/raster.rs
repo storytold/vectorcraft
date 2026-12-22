@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind, RasterColorModel};
+use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind, RasterColorModel, StrokeLayer};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
@@ -517,21 +517,24 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
-/// SVG filter can.
-pub fn raster_effects_draw(n: &Node, drawn: bool) -> bool {
+/// SVG filter can. `brush_has_art` says whether a stroke draws with a brush that has art of its
+/// own: that art draws under a gradient with only clear stops. It is asked only about strokes with
+/// such a gradient.
+pub fn raster_effects_draw(n: &Node, drawn: bool, mut brush_has_art: impl FnMut(&StrokeLayer) -> bool) -> bool {
     let draw = |effects: &[Effect], drawn: bool| {
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
         }
         raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Rasterize(Rasterize { white: true, .. }) | RasterFx::Pixel(PixelFx::Svg(_))))
     };
-    let item_draws = |i: &AppearanceItem| {
+    let mut item_draws = |i: &AppearanceItem| {
         // A symbol instance's art takes the effects of its fill and stroke above 0% opacity,
         // whatever their paint.
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return i.opacity() > 0.0 && draw(i.effects(), drawn);
         }
-        let clear = matches!(i.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g));
+        let clear = matches!(i.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g))
+            && !matches!(i, AppearanceItem::Stroke(st) if brush_has_art(st));
         draw(i.effects(), drawn && i.opacity() > 0.0 && crate::paints(i) && !clear)
     };
     draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))

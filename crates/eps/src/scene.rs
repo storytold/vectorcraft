@@ -805,7 +805,7 @@ impl<'a> Scene<'a> {
         if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(TRANSPARENCY);
         }
-        if vectorcraft_effects::raster_effects_draw(n, true) {
+        if vectorcraft_effects::raster_effects_draw(n, true, |st| self.brushes.stroke(self.doc, st).is_some_and(|b| b.has_art())) {
             self.warn(RASTER_FX);
         }
     }

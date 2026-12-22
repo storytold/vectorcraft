@@ -516,6 +516,27 @@ fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
     }
 }
 
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
+        let d = doc_with(|d| {
+            let appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let mut n = Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), appearance);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), art, "{brush:?}: {warnings:?}");
+    }
+}
+
 #[test]
 fn art_is_cut_at_the_artboard_and_by_clipping_masks() {
     let d = doc_with(|d| {

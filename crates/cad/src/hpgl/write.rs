@@ -539,6 +539,7 @@ struct Run {
 struct Walk<'a> {
     doc: &'a Document,
     symbols: SymbolBoxes<'a>,
+    brushes: vectorcraft_brush::BrushLookup,
     /// The region the art is cut at.
     region: Rect,
     edge: Option<Region>,
@@ -575,6 +576,7 @@ impl<'a> Walk<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
+            brushes: Default::default(),
             region,
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
             range: None,
@@ -641,7 +643,7 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        if vectorcraft_effects::raster_effects_draw(n, true) {
+        if vectorcraft_effects::raster_effects_draw(n, true, |st| self.brushes.stroke(self.doc, st).is_some_and(|b| b.has_art())) {
             self.warn(RASTER_FX);
         }
         match &n.kind {

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::PathEl;
-use vectorcraft_color::Paint;
+use vectorcraft_color::{GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::stroke;
@@ -865,7 +865,7 @@ impl<'a> Scene<'a> {
         if written && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn("opacity masks are left out");
         }
-        if vectorcraft_effects::raster_effects_draw(n, written) {
+        if vectorcraft_effects::raster_effects_draw(n, written, |st| self.brush(st).is_some_and(|b| b.has_art())) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
     }
@@ -887,27 +887,26 @@ impl<'a> Scene<'a> {
     /// One colour for a paint: a solid colour, the average of a gradient's stops, or a pattern's
     /// first solid fill. `None` for no paint and for a gradient whose every colour is at 0% opacity.
     fn paint_rgb(&mut self, p: &Paint) -> Option<[u8; 3]> {
-        let rgb = |c: &vectorcraft_color::Color| {
-            let [r, g, b, _] = c.to_rgba8(1.0);
-            [r, g, b]
-        };
         match p {
             Paint::None => None,
-            Paint::Solid { color, .. } => Some(rgb(color)),
+            Paint::Solid { color, .. } => Some(rgb_of(color)),
             Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
-            Paint::Gradient(g) => {
-                self.warn("gradients are written as one colour, the average of their stops");
-                let stops = &g.gradient.stops;
-                let n = stops.len().max(1) as f64;
-                let sum = stops.iter().map(|s| rgb(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
-                Some(sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8))
-            }
+            Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
                 let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
-                Some(first.map_or([128; 3], |c| rgb(&c)))
+                Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
         }
+    }
+
+    /// The average colour of a gradient's stops, whatever their opacity, with a warning.
+    fn gradient_rgb(&mut self, g: &GradientPaint) -> [u8; 3] {
+        self.warn("gradients are written as one colour, the average of their stops");
+        let stops = &g.gradient.stops;
+        let n = stops.len().max(1) as f64;
+        let sum = stops.iter().map(|s| rgb_of(&s.color)).fold([0.0; 3], |a, c| [0, 1, 2].map(|i| a[i] + f64::from(c[i])));
+        sum.map(|v| (v / n).round().clamp(0.0, 255.0) as u8)
     }
 
     /// Whether art at `opacity` (times the containers') is left out: it draws nothing, and the
@@ -1040,7 +1039,13 @@ impl<'a> Scene<'a> {
             self.opacity = opacity;
             return;
         }
-        let Some(rgb) = self.paint_rgb(&st.paint) else { return };
+        let rgb = match &st.paint {
+            // A brush's own art draws under a gradient with only clear stops too: the line that
+            // stands for the art is written.
+            Paint::Gradient(g) if self.brush(st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
+            paint => self.paint_rgb(paint),
+        };
+        let Some(rgb) = rgb else { return };
         let plain = stroke::is_plain(st);
         // A linetype has no phase: dashes that start part way into their pattern need outlines. A
         // line can also paint the inner lobes of tight turns that stroke trimming leaves out.
@@ -1085,11 +1090,15 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
+    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
+        let (doc, name) = (self.doc, st.brush.as_deref()?);
+        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
+    }
+
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        let brushes = self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc));
-        let b = st.brush.as_deref().and_then(|name| brushes.iter().find(|b| b.name == name))?;
-        Some(vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -1613,6 +1622,12 @@ impl<'a> Scene<'a> {
         .map_err(|e| format!("an image could not be written: {e}"))?;
         Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
     }
+}
+
+/// Colour `c` in 8-bit RGB.
+fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
+    let [r, g, b, _] = c.to_rgba8(1.0);
+    [r, g, b]
 }
 
 /// The first visible solid fill colour in `n` (pattern art).

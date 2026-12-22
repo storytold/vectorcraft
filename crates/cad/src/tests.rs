@@ -1349,6 +1349,36 @@ fn the_look_of_art_that_is_left_out_gives_no_warning() {
     }
 }
 
+/// The art of a brush draws under a gradient with only clear stops: it is written, or with Maximize
+/// Editability the line that stands for it, and the blur of its stroke is reported. A stroke with no
+/// brush, or with one that draws with the stroke's paint, is clear.
+#[test]
+fn brush_art_under_a_clear_gradient_is_written() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
+        for filled in [false, true] {
+            let d = doc_with(|d| {
+                let fill = if filled { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut n = path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill, paint.clone(), 1.0);
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.brush = brush.map(Into::into);
+                stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+                vec![n]
+            });
+            for (preserve, lines) in [(Preserve::Appearance, false), (Preserve::Editability, true)] {
+                let what = format!("{brush:?}, filled {filled}, lines {lines}");
+                let out = export(&d, &DxfOptions { preserve, alter_paths: false, ..opts(&d) }).unwrap();
+                assert_eq!(entities(&out).is_empty(), !art && !filled, "{what}: {:?}", kinds(&out));
+                let warned = |loss: &str| out.warnings.iter().any(|w| w.contains(loss));
+                assert_eq!(warned("raster effects"), art, "{what}: {:?}", out.warnings);
+                assert_eq!(warned("arrowheads and brushes are left out"), art && lines, "{what}: {:?}", out.warnings);
+            }
+        }
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

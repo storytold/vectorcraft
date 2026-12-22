@@ -737,6 +737,12 @@ impl Brush {
         }
     }
 
+    /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
+    /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
+    pub fn has_art(&self) -> bool {
+        !self.art().is_empty()
+    }
+
     /// [`Brush::art`], to change (relink the resources it uses).
     pub fn art_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.kind {

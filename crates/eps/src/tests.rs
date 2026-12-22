@@ -597,6 +597,25 @@ fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
     }
 }
 
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
+        let d = doc_with(|d| {
+            let mut n = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}: {:?}", out.warnings);
+    }
+}
+
 /// Fills, strokes, objects and layers at opacity 0 draw nothing, and EPS has no opacity: none of
 /// them is painted (a path's own fill and stroke, a type object's own fill and stroke, a whole
 /// object, the opaque art of a group and of a layer at opacity 0), while the opaque art beside
