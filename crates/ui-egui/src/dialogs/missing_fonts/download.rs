@@ -109,15 +109,17 @@ impl Part {
         }
     }
 
-    pub(super) fn check_confirm(&self, app: &VectorcraftApp) -> Result<(), String> {
-        match self.asked() {
-            Some(Ask::Download(caller)) => {
-                check_roots(app, caller)?;
-                app.font_downloads.check_start(caller, self.access)
-            }
+    pub(super) fn check_confirm(&mut self, app: &VectorcraftApp) -> Result<(), String> {
+        let result = match self.asked() {
+            Some(Ask::Download(caller)) => check_roots(app, caller).and_then(|()| app.font_downloads.check_start(caller, self.access)),
             Some(Ask::Stop) if !self.running() => Err(NO_DOWNLOAD_RUNNING.to_string()),
             _ => Ok(()),
+        };
+        if result.is_err() {
+            self.wanted.clear();
+            self.stop = false;
         }
+        result
     }
 
     /// Adds the fields automation sees to `fields`.
@@ -217,9 +219,9 @@ pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
     let label = crate::i18n::fmt(tl!("Download {font}"), &[("font", &name)]);
     let mut pressed = false;
     Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(details).shade(Shade::Muted).show(ui);
+        Text::new(details.clone()).shade(Shade::Muted).show(ui);
         let id = format!("download {} {}", font.family, font.style);
-        pressed = clicked(&Button::new(label).id_salt(id).enabled(part.may_start()).show(ui));
+        pressed = clicked(&Button::new(label.clone()).id_salt(id).enabled(part.may_start()).show(ui));
     });
     pressed.then(|| {
         part.wanted = vec![font];
@@ -395,8 +397,8 @@ fn own_id() -> DialogId {
     dialog_id(KIND)
 }
 
-/// The status line of an ended download. Returns `None` when every font was downloaded and the rescan left a warning.
-/// The status bar already shows that warning.
+/// Reports the download outcome. Returns `None` when every font was downloaded and the rescan left a warning,
+/// which the status bar already shows.
 fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>) -> Option<String> {
     let status = match (errors.first(), stopped) {
         (None, false) if warning.is_some() => return None,
