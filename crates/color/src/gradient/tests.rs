@@ -495,6 +495,7 @@ fn expanded_stops_stay_in_order_for_a_midpoint_out_of_range() {
             let mut g = two_stops(red, blue, method);
             (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
             let stops: Vec<_> = g.expanded().collect();
+            assert!(stops.len() > 2, "{method:?}, midpoint {midpoint}: {stops:?}");
             assert!(stops.windows(2).all(|w| w[0].0 < w[1].0), "{method:?}, midpoint {midpoint}: out of order: {stops:?}");
             let half = stops.iter().find(|s| s.3.is_some()).expect("a stop for the midpoint");
             assert_eq!(half.0, midpoint.clamp(0.01, 0.99), "{method:?}, midpoint {midpoint}");
@@ -512,8 +513,9 @@ fn ink_curves_stay_in_order_for_a_midpoint_out_of_range() {
         let mut g = two_stops(ink, ink.tinted(0.0), GradientMethod::Perceptual);
         g.stops[0].midpoint = midpoint;
         let tints = g.ink_tints(&ink, &[]).expect("tints of the ink");
-        assert!(tints.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {tints:?}");
         let mixes = g.ink_mixes().expect("mixes of the stops' inks");
+        assert!(tints.len() > 1 && mixes.len() > 1, "midpoint {midpoint}: {tints:?}, {mixes:?}");
+        assert!(tints.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {tints:?}");
         assert!(mixes.windows(2).all(|w| w[0].0 < w[1].0), "midpoint {midpoint}: {mixes:?}");
     }
 }
