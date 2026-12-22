@@ -1545,6 +1545,34 @@ fn row_menu_locate_object_finds_the_canvas_selection() {
     assert_eq!(rows_of(&panel.app()), vec![b], "the selected object's row, not the guide's");
 }
 
+/// From the top-layer row menu, Locate Object scrolls the selected artwork's offscreen row into view.
+#[test]
+fn layer_row_menu_locate_object_scrolls_to_the_selected_artwork() {
+    use crate::tests::panel_harness::Panel;
+
+    let (mut app, layer, [bottom, _]) = two_rects();
+    name_row(&mut app, layer, "Art");
+    name_row(&mut app, bottom, "Located artwork");
+    for i in 0..30 {
+        app.run("shape.rectangle", json!({"x": i * 3, "y": 80, "width": 10, "height": 10})).unwrap();
+    }
+    expand(&mut app, &json!({})).unwrap();
+    app.run("select.set", json!({"ids": [bottom.0]})).unwrap();
+
+    let mut panel = Panel::new(app, show);
+    panel.exact_window(egui::vec2(360.0, 240.0));
+    panel.frame();
+    assert!(!panel.shows("Located artwork") || !panel.in_view("Located artwork"), "the selected object's row starts offscreen");
+    row_menu_on(&mut panel, "Art");
+    assert!(panel.menu_item_enabled("Locate Object"));
+    panel.click_menu_item("Locate Object");
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert_eq!(rows_of(&panel.app()), vec![bottom]);
+    assert!(panel.in_view("Located artwork"), "Locate Object scrolls the selected artwork into view");
+}
+
 /// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
 /// Asset Export panel with it selected. Picking it again adds no asset and no undo step and still shows it. An empty
 /// layer's entries are off; a layer holding only a path made into a guide has art to collect.

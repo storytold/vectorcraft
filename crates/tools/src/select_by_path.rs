@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use craft_geom::kurbo::Shape;
 use craft_geom::{BezPath, Point};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{PathTouchOptions, leaves_at, touched_by_path};
+use vectorcraft_doc::hit::{PathTouchOptions, drawn_object, leaves_at, touched_by_path};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -83,15 +83,14 @@ impl SelectByPathTool {
     }
 
     fn refresh_outlines(&mut self, cx: &ToolContext) {
-        let ids: Vec<NodeId> = if self.live_alt_only {
-            let filtered: Vec<NodeId> = self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)).collect();
-            self.live_alt_ids.clone_from(&filtered);
-            filtered
+        self.live_alt_ids.clear();
+        let ids = if self.live_alt_only {
+            self.live_alt_ids.extend(self.live_ids.iter().copied().filter(|id| cx.selection.contains(*id)));
+            &self.live_alt_ids
         } else {
-            self.live_alt_ids.clear();
-            self.live_ids.clone()
+            &self.live_ids
         };
-        self.live_outlines = build_preview_outlines(cx.doc, &ids);
+        self.live_outlines = build_preview_outlines(cx.doc, ids);
         if !self.live_outlines.is_empty() {
             self.live_revision = NEXT_PREVIEW_REVISION.fetch_add(1, Ordering::Relaxed);
         }
@@ -281,7 +280,7 @@ fn build_preview_outlines(doc: &Document, ids: &[NodeId]) -> Arc<[BezPath]> {
         return Arc::from([]);
     }
     let symbols = doc.symbol_boxes();
-    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| doc.node(id).and_then(|n| node_preview_outline(doc, n, &symbols))).collect();
+    let outlines: Vec<BezPath> = ids.iter().filter_map(|&id| drawn_object(doc, id).and_then(|n| node_preview_outline(doc, &n, &symbols))).collect();
     Arc::from(outlines)
 }
 

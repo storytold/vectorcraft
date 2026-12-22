@@ -210,7 +210,8 @@ impl PointSnap {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, geometric);
+            let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, geometric);
         }
         snap
     }
