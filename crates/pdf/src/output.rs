@@ -988,6 +988,14 @@ mod tests {
         // The next image takes what the cache holds.
         assert!(matches!(out.cmyk_tag(Some(&other)), CmykTag::Profile(_)));
         assert_eq!(out.intent_press.lock().unwrap().len(), 1);
+
+        // A profile of another press is remembered as one too.
+        let another = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+        assert!(matches!(out.cmyk_tag(Some(&another)), CmykTag::Profile(_)));
+        let compared = std::mem::replace(&mut out.intent_press.lock().unwrap()[1].1, true);
+        assert!(!compared);
+        assert!(matches!(out.cmyk_tag(Some(&another)), CmykTag::Removed));
+        assert_eq!(out.intent_press.lock().unwrap().len(), 2);
     }
 
     fn by_another_version(icc: &[u8]) -> Vec<u8> {

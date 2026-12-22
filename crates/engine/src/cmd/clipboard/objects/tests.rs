@@ -648,7 +648,7 @@ fn display_p3_paint_copied_by_an_earlier_version_keeps_its_profile() {
 
     let numbers = [0.9, 0.2, 0.1];
     let mut payload = fixtures::minimal();
-    payload.profiles.push(Profile { name: cms::DISPLAY_P3.into(), icc_hash: super::read::EARLIER_DISPLAY_P3.into(), bytes: None });
+    payload.profiles.push(Profile { name: cms::DISPLAY_P3.into(), icc_hash: "debc00887d205cb9b3e6824a60bb4dd1".into(), bytes: None });
     let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
     let colour = Colour { space: ColourSpace::Rgb, components: numbers.map(f64::from).to_vec(), profile: Some(ProfileId(0)), spot: None };
     path.fills = vec![CoPaint::Solid(Solid { colour, opacity: 1.0, swatch: None, tint: None })];

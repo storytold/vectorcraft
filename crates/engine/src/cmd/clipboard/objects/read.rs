@@ -430,7 +430,7 @@ impl Reader<'_> {
 
 /// The ID of the Display P3 profile that versions up to 0.27 wrote, which they put on the clipboard
 /// without its bytes.
-pub(super) const EARLIER_DISPLAY_P3: &str = "debc00887d205cb9b3e6824a60bb4dd1";
+const EARLIER_DISPLAY_P3: &str = "debc00887d205cb9b3e6824a60bb4dd1";
 
 fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>> {
     let profile = payload.profiles.get(id.0 as usize)?;
