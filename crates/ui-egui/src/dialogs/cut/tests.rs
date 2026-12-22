@@ -574,6 +574,27 @@ fn closing_the_last_document_clears_its_preview_error() {
 }
 
 #[test]
+fn a_font_change_invalidates_the_cut_preview_and_dry_run_before_export() {
+    let mut app = opened();
+    app.run("text.create", json!({"x": 20, "y": 60, "text": "Cut"})).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("cut-font-change");
+    let file = dir.join("text.plt");
+    set(&mut app, PATH, json!(file.to_string_lossy()));
+    app.run("ui.cutDryRun", json!({})).unwrap();
+    assert!(fields(&app).get(TRANSCRIPT).is_some());
+
+    // Change the font database for this thread only, between the preview and OK.
+    let font = vectorcraft_doc::CompositeFont::new("Cut test font", "Source Sans 3", "Regular");
+    let _loan = vectorcraft_text::FontDb::global().lend_composite_fonts(&[font]);
+    confirm(&mut app);
+    assert!(!file.exists());
+    assert!(fields(&app).get(TRANSCRIPT).is_none());
+    assert!(fields(&app).get(PREVIEW).is_some());
+    confirm(&mut app);
+    assert!(file.exists());
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);

@@ -17,7 +17,7 @@
 //! (`keep`, or an offset the panel lists, in micrometers), `panelForce` (grams), `panelQuality`,
 //! `panelSmoothing` and `panelAutoUnroll` (places in the panel's lists, from 0); unset, a setting
 //! is left as the panel has it. The `preview` row draws `cut.preview`'s
-//! toolpaths, which [`pump`] runs again whenever the fields, the selection or the document change,
+//! toolpaths, which [`pump`] runs again whenever the fields, selection, document or text layout inputs change,
 //! and shows the program text of the last Dry Run and the progress or result of Send.
 //!
 //! OK (Export Cut File) asks where to save and runs `cut.export`; Dry Run (`ui.cutDryRun`) runs
@@ -58,6 +58,7 @@ use egui::{Color32, Rect, Stroke, pos2};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 use vectorcraft_engine::cmd::fileio;
+use vectorcraft_text::LayoutStamp;
 
 use super::dxf_options::{check_param, choice_param};
 use super::form;
@@ -302,7 +303,7 @@ fn chosen_tool<'a>(machine: &'a MachineRow, fields: &'a DialogFields) -> Option<
     fields.text("tool").filter(|t| machine.tools.iter().any(|m| m == t)).or(machine.tools.first().map(String::as_str))
 }
 
-/// What a preview or a Dry Run is made from: the params, the document's identity and the selection.
+/// What a preview or a Dry Run is made from.
 struct Made {
     /// The params of `cut.preview` or `cut.dryRun`.
     params: Value,
@@ -310,18 +311,33 @@ struct Made {
     document: Weak<vectorcraft_doc::Document>,
     /// The selection.
     selection: Selection,
+    /// Fonts and line-breaking settings can change without an edit to the document.
+    layout: LayoutStamp,
 }
 
 impl PartialEq for Made {
     fn eq(&self, other: &Self) -> bool {
-        self.params == other.params && Weak::ptr_eq(&self.document, &other.document) && self.selection == other.selection
+        self.params == other.params
+            && Weak::ptr_eq(&self.document, &other.document)
+            && self.selection == other.selection
+            && self.layout == other.layout
     }
 }
 
 /// What `params` are made from in the active document now.
 fn preview_key(app: &VectorcraftApp, params: &Value) -> Option<Made> {
     let st = app.session.active()?;
-    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone() })
+    Some(Made { params: params.clone(), document: Arc::downgrade(&st.doc), selection: st.selection.clone(), layout: LayoutStamp::now() })
+}
+
+/// A preview recomputed after the click has not been seen yet.
+fn require_current_layout(app: &VectorcraftApp) -> Result<(), String> {
+    if let Some(layout) = app.cut_dialog.as_ref().and_then(|open| open.reviewed_layout)
+        && layout != LayoutStamp::now()
+    {
+        return Err(tl!("Text layout changed. Review the updated cut preview and try again.").into());
+    }
+    Ok(())
 }
 
 /// The open Cut dialog: what its preview and Dry Run were last made from, and the machine its fields were set up
@@ -330,6 +346,8 @@ pub(crate) struct Open {
     catalog: Arc<Catalog>,
     /// What the shown preview was made from.
     shown: Option<Made>,
+    /// Layout of the preview on screen when the frame's actions were taken.
+    reviewed_layout: Option<LayoutStamp>,
     /// What the shown Dry Run was made from.
     transcript: Option<Made>,
     /// The machine whose tool settings the fields hold.
@@ -771,7 +789,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None, panel: None, panel_target });
+    app.cut_dialog =
+        Some(Open { catalog, shown: None, reviewed_layout: None, transcript: None, machine, tools, sending: None, panel: None, panel_target });
     Ok(Value::Null)
 }
 
@@ -816,6 +835,7 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
     require_canceled_worker_finished(app)?;
+    require_current_layout(app)?;
     // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
@@ -922,10 +942,10 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
     // A machine chosen since the last frame: its tool settings are loaded before they are remembered under it.
     let fields = sync_machine(app, fields);
     let p = params(&catalog, &fields);
+    let made = preview_key(app, &p);
     let reply = app.session.execute("cut.dryRun", &p).map_err(|e| e.to_string())?;
     remember(app, &catalog, &fields);
     set_field(app, TRANSCRIPT, Some(FieldValue::Json(reply.clone())));
-    let made = preview_key(app, &p);
     if let Some(open) = app.cut_dialog.as_mut() {
         open.transcript = made;
     }
@@ -938,6 +958,7 @@ pub(crate) fn dry_run(app: &mut VectorcraftApp) -> Result<Value, String> {
 #[cfg(not(target_arch = "wasm32"))]
 fn start_send(app: &mut VectorcraftApp) -> Result<(), String> {
     require_canceled_worker_finished(app)?;
+    require_current_layout(app)?;
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err("a job is being sent already".into());
@@ -1355,9 +1376,11 @@ pub(crate) fn sync(app: &mut VectorcraftApp) {
 }
 
 /// Once per frame while Cut is open: answers Dry Run, loads a newly chosen machine's tool settings, and
-/// runs `cut.preview` again when the fields, the selection or the document have changed.
+/// runs `cut.preview` again when its inputs have changed.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    let Some(open) = app.cut_dialog.take() else { return };
+    let Some(mut open) = app.cut_dialog.take() else { return };
+    // Send runs here and the host handles OK after this pump has updated the preview.
+    open.reviewed_layout = open.shown.as_ref().or(open.transcript.as_ref()).map(|made| made.layout);
     let Some(action) =
         app.dialogs().and_then(|dialogs| dialogs.with(|h| h.get_mut_by_id::<HostedParamDialog>(dialog_id(KIND)).map(|d| d.take_action())))
     else {
