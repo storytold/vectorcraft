@@ -1,7 +1,7 @@
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry,
-    PlacedKey, PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document,
-    fx, holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
+    Affine, AppearanceItem, Arc, BezPath, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry, PlacedKey,
+    PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document, fx,
+    holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
@@ -294,9 +294,10 @@ impl Renderer {
         {
             return;
         }
+        let darken = |on: bool| if on { vectorcraft_color::BlendMode::Darken } else { vectorcraft_color::BlendMode::Normal };
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
-                ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
+                ctx.set_blend_mode(blend_mode(darken(on)));
             }
         };
         // The object's own fills and strokes paint the whole outline: those below the Characters
@@ -365,14 +366,18 @@ impl Renderer {
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
-                self.fold_alpha(ctx, f.ink, fill);
-                overprint(ctx, overprint_fill);
-                ctx.fill_path(path);
+            } else {
+                let (frame, blend) = f.paint_blend(fill, darken(overprint_fill));
+                if paint::set_fill_paint(ctx, fill, g.bounds, &frame, self) {
+                    self.fold_alpha(ctx, f.ink, fill);
+                    overprint(ctx, blend == darken(true));
+                    ctx.fill_path(path);
+                }
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, overprint_stroke);
+                let (frame, blend) = f.paint_blend(&run.style.stroke, darken(overprint_stroke));
+                overprint(ctx, blend == darken(true));
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -380,7 +385,7 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
-                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                self.draw_stroke(ctx, &frame, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
             }
         }
         overprint(ctx, false);
@@ -497,25 +502,30 @@ impl Renderer {
             let (iw, ih) = (f64::from(e.image.width()), f64::from(e.image.height()));
             let holds = ox <= x0 && oy <= y0 && ox + iw >= x0 + f64::from(w) && oy + ih >= y0 + f64::from(h);
             let fits = e.linear == linear && e.settings == settings && whole(d.x) && whole(d.y) && holds && e.inputs == *inputs && e.node == *n;
-            fits.then(|| {
+            (fits && self.band_pixels.admits(&e.band_pixels)).then(|| {
                 if e.lobe_fallback {
                     crate::effects::stroke::note_lobe_fallback();
                 }
-                (e.image.clone(), ox, oy, e.contour_fallbacks)
+                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks)) => {
+            Some((image, x, y, fallbacks, band_pixels)) => {
                 self.stats.contour_fallbacks += fallbacks;
+                self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
                 let before = self.stats.contour_fallbacks;
-                let (pm, lobe_fallback) =
-                    crate::effects::stroke::with_lobe_fallback(|| self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold));
+                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
+                    crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                if let Some(inputs) = inputs {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
                     let e = TypeEdgeEntry {
@@ -528,6 +538,8 @@ impl Renderer {
                         lobe_fallback,
                         image: image.clone(),
                         contour_fallbacks,
+                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
                 }
@@ -677,17 +689,19 @@ impl Renderer {
                     if fl.opacity <= 0.0 {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
+                    let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                    let f = &*frame;
+                    let layered = fl.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                        ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
                         && g.contour().is_some()
                     {
                         self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, &mut self.stats.contour_fallbacks) {
+                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, self) {
                         ctx.set_fill_rule(peniko::Fill::NonZero);
                         ctx.fill_path(all);
                     }

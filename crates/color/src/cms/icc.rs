@@ -66,7 +66,9 @@ pub struct IccProfile {
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
     identity: OnceLock<String>,
-    /// Whether the original file matches a generated CMYK profile byte for byte.
+    /// The built-in CMYK space whose name is this CMYK profile's description.
+    described_cmyk: Option<&'static str>,
+    /// Whether the profile matches the one generated for that space byte for byte.
     generated_cmyk: OnceLock<bool>,
     /// The source black in linear ProPhoto, measured with each intent's transform.
     source_black: [OnceLock<Option<f32>>; 4],
@@ -105,6 +107,12 @@ impl std::fmt::Debug for IccProfile {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many times this thread compared a whole profile with other bytes.
+    pub(super) static SOURCE_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn text(t: &Option<ProfileText>) -> Option<String> {
     match t.as_ref()? {
         ProfileText::PlainString(s) => Some(s.clone()),
@@ -128,7 +136,10 @@ impl IccProfile {
             DataColorSpace::Gray => ProfileKind::Gray,
             other => return Err(CmsError::Unsupported(format!("profile colour space {other:?} is not RGB, CMYK or Gray"))),
         };
-        let name = name.or_else(|| text(&profile.description)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
+        let description = text(&profile.description);
+        let described_cmyk =
+            description.as_deref().filter(|_| kind == ProfileKind::Cmyk).and_then(|d| super::BUILTIN_CMYK.into_iter().find(|name| *name == d));
+        let name = name.or(description).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             name,
@@ -136,6 +147,7 @@ impl IccProfile {
             kind,
             source: Vec::new(),
             identity: OnceLock::new(),
+            described_cmyk,
             generated_cmyk: OnceLock::new(),
             source_black: Default::default(),
             catalog_lifetime: CatalogLifetime(false),
@@ -173,8 +185,15 @@ impl IccProfile {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
     }
 
-    pub(super) fn matches_source_bytes(&self, bytes: &[u8]) -> bool {
+    fn matches_source_bytes(&self, bytes: &[u8]) -> bool {
+        #[cfg(test)]
+        SOURCE_COMPARISONS.with(|count| count.set(count.get() + 1));
         if self.source.is_empty() { self.bytes().is_ok_and(|encoded| encoded == bytes) } else { self.source == bytes }
+    }
+
+    /// Whether this is the file written for the built-in RGB space `name`.
+    pub(super) fn is_file_of_builtin(&self, name: &str) -> bool {
+        super::BUILTIN_RGB.contains(&name) && super::builtin_icc_bytes(name).is_ok_and(|file| self.matches_source_bytes(&file))
     }
 
     pub(super) fn identity(&self) -> &str {
@@ -187,16 +206,24 @@ impl IccProfile {
         })
     }
 
+    /// Whether this is the profile generated for the built-in CMYK space `name`, byte for byte. A
+    /// generated profile's description is the name of its space, so one with another description
+    /// is never compared.
+    pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
+        self.described_cmyk == Some(name) && self.matches_generated_cmyk()
+    }
+
+    /// Whether the bytes are those generated for the built-in CMYK space the description names.
+    /// They are compared once for each profile.
+    fn matches_generated_cmyk(&self) -> bool {
+        *self.generated_cmyk.get_or_init(|| {
+            self.described_cmyk.is_some_and(|name| super::builtin_icc_bytes(name).is_ok_and(|generated| self.matches_source_bytes(&generated)))
+        })
+    }
+
     /// The generated perceptual and saturation tables already map zero to press black.
     fn has_generated_cmyk_tables(&self) -> bool {
-        *self.generated_cmyk.get_or_init(|| {
-            self.kind == ProfileKind::Cmyk
-                && !self.source.is_empty()
-                && text(&self.profile.description).is_some_and(|name| {
-                    super::BUILTIN_CMYK.contains(&name.as_str())
-                        && super::builtin_icc_bytes(&name).is_ok_and(|generated| generated.as_ref() == self.source.as_slice())
-                })
-        })
+        !self.source.is_empty() && self.matches_generated_cmyk()
     }
 
     fn layout(&self) -> Layout {

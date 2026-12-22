@@ -42,7 +42,9 @@ use breaking::tab_advance;
 use breaking::{break_line, candidates};
 #[cfg(test)]
 pub(crate) use driver::layout_with_ruby_work_limit;
-pub use driver::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
+pub use driver::{
+    decorations, drawn, fit_first_line, fit_source_lines, in_file_fonts, layout, layout_and_ink, layout_for_proof, layout_with, scaled,
+};
 #[cfg(test)]
 pub(crate) use driver::{fit_passes, layout_faces_per_call};
 #[cfg(test)]
