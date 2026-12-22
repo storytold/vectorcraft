@@ -30,7 +30,7 @@ fn inversion_keeps_the_tint_when_the_outline_exceeds_the_limit() {
         let overlays: Vec<_> = quads.iter().map(|&quad| Overlay::TextSelection { quad }).collect();
         frames.frame_shapes(|ui| {
             with_canvas_space(ui, CanvasSpace::new(view, 1.0), |ui| {
-                SelectedText::new(&overlays, Some(&invert)).show_at(ui, CANVAS);
+                SelectedText::new(&overlays, &invert).show_at(ui, CANVAS);
             });
         })
     };
@@ -45,6 +45,58 @@ fn inversion_keeps_the_tint_when_the_outline_exceeds_the_limit() {
         large.iter().all(|shape| matches!(shape, Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == tint))),
         "the large selection paints only the tint"
     );
+}
+
+/// The tint covers the marks a tool lists before the selected text, such as the path that type runs along, and lies
+/// under the marks listed after it. Inverted text lies under all of them.
+#[test]
+fn the_tint_keeps_its_place_among_the_tools_marks() {
+    use craft::ui::canvas::{CanvasSpace, with_canvas_space};
+    use craft::ui::primitives::PaintSlot;
+    use craft::ui::testing::Frames;
+    use craft_geom::Shape as _;
+    use egui::{Color32, Shape, epaint::ColorMode};
+
+    const INVERTED: Color32 = Color32::from_rgb(1, 254, 3);
+    const BEFORE: [u8; 3] = [200, 10, 20];
+    const AFTER: [u8; 3] = [20, 10, 200];
+    let line = |color| {
+        let path = craft_geom::Line::new((20.0, 40.0), (120.0, 40.0)).to_path(0.1);
+        Overlay::Path { path, color, width: 1.0, dashed: false }
+    };
+    let overlays = [line(BEFORE), Overlay::TextSelection { quad: quad(30.0, 30.0, 60.0, 20.0) }, line(AFTER)];
+    let space = CanvasSpace::new(CanvasView::new(CANVAS, Point::new(100.0, 80.0), 1.0), 1.0);
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.services.invert_triangles =
+        Some(Arc::new(|_, triangles| Shape::rect_filled(ScreenRect::from_points(triangles.as_flattened()), 0.0, INVERTED)));
+    let [r, g, b, a] = TINT;
+    let tint = Color32::from_rgba_unmultiplied(r, g, b, a);
+    let [before, after] = [BEFORE, AFTER].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    for (preference, expected) in [(false, [before, tint, after]), (true, [INVERTED, before, after])] {
+        app.session.prefs.invert_text_selection = preference;
+        let shapes = Frames::new().frame_shapes(|ui| {
+            with_canvas_space(ui, space, |ui| {
+                let text_inversion = PaintSlot::reserve(ui.painter());
+                super::super::overlays::show(&app, ui, &space, &overlays, &[], text_inversion);
+            });
+        });
+        let mut order: Vec<Color32> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                Shape::Mesh(mesh) => mesh.vertices.iter().map(|v| v.color).find(|c| [tint, before, after].contains(c)),
+                Shape::Rect(rect) => Some(rect.fill),
+                Shape::LineSegment { stroke, .. } => Some(stroke.color),
+                Shape::Path(path) => match path.stroke.color {
+                    ColorMode::Solid(color) => Some(color),
+                    ColorMode::UV(_) => None,
+                },
+                _ => None,
+            })
+            .filter(|color| [tint, INVERTED, before, after].contains(color))
+            .collect();
+        order.dedup();
+        assert_eq!(order, expected, "preference {preference}");
+    }
 }
 
 #[test]

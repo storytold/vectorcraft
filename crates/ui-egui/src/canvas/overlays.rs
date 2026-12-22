@@ -19,7 +19,7 @@ use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
 
 use super::artboards::names_an_artboard;
-use super::text_highlight::SelectedText;
+use super::text_highlight::{SelectedText, tint};
 use super::{VectorcraftApp, tool_adapter};
 
 /// The part key of a hover tip's disc.
@@ -33,7 +33,8 @@ const CHIP_RING: f32 = 8.0;
 pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 
 /// Shows `overlays` (the session's list, read after the tool host ran) over `extra` (the thread and gap overlays),
-/// on the canvas of `space`. Inverted text is painted in `text_inversion`, below both.
+/// on the canvas of `space`. Inverted text is painted in `text_inversion`, below both; tinted text is painted with the
+/// tool's marks, in the order of `overlays`.
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay], text_inversion: PaintSlot) {
     let rect = space.view.rect;
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
@@ -44,14 +45,15 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
-    let invert = app.services.invert_triangles.as_ref().filter(|_| app.session.prefs.invert_text_selection);
-    let selected_text = |ui: &mut egui::Ui| {
-        if overlays.iter().any(|o| matches!(o, Overlay::TextSelection { .. })) {
+    let mut marks = std::borrow::Cow::Borrowed(overlays);
+    if app.session.prefs.invert_text_selection
+        && let Some(invert) = &app.services.invert_triangles
+        && overlays.iter().any(|o| matches!(o, Overlay::TextSelection { .. }))
+    {
+        super::paint_into(ui, text_inversion, |ui| {
             ui.push_id("selected-text", |ui| SelectedText::new(overlays, invert).show_at(ui, rect));
-        }
-    };
-    if invert.is_some() {
-        super::paint_into(ui, text_inversion, selected_text);
+        });
+        marks = overlays.iter().filter(|o| !matches!(o, Overlay::TextSelection { .. })).cloned().collect();
     }
     ui.push_id("tool-lines", |ui| {
         KeptLines { common: Common::new(), lists }.show_at(ui, rect);
@@ -60,11 +62,7 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
     }
-    for (i, list) in lists.into_iter().enumerate() {
-        // The tint lies over the extras and under the tool's own marks.
-        if i == 1 && invert.is_none() {
-            selected_text(ui);
-        }
+    for (i, list) in [extra, marks.as_ref()].into_iter().enumerate() {
         ui.push_id(("tool-marks", i), |ui| {
             ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
         });
@@ -116,7 +114,7 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
 }
 
 /// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`],
-/// [`KeptLines`] or [`SelectedText`].
+/// [`KeptLines`] or, for inverted text, [`SelectedText`].
 fn is_control(o: &Overlay) -> bool {
     match o {
         Overlay::Marquee(_)
@@ -366,9 +364,9 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                     draw.stroke(&PaintShape::Circle(c, CHIP_RING), StrokeWidth::Medium, style.accent);
                 }
             }
-            // Controls of their own, a kept line, selected text, or a tip: nothing to paint here.
+            Overlay::TextSelection { quad } => tint(draw, view, quad),
+            // Controls of their own, a kept line, or a tip: nothing to paint here.
             Overlay::Marquee(_)
-            | Overlay::TextSelection { .. }
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
             | Overlay::Band { .. }

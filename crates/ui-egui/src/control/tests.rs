@@ -612,7 +612,7 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
 
 #[test]
 fn preferences_keep_their_draft_when_a_field_is_refused() {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
     crate::prefs_dialog::open(&mut app, Some("General"));
     let before = crate::prefs_dialog::fields(&app).unwrap();
     let tips = before["showToolTips"].as_bool().unwrap();

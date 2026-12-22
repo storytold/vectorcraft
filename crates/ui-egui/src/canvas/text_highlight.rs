@@ -54,19 +54,19 @@ pub struct SelectedTextStyle {
     line: StyleColor,
 }
 
-/// The highlight of the selected text in a tool's overlays ([`paint`]).
+/// The inverted highlight of the selected text in a tool's overlays ([`paint`]).
 #[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
 #[component(canvas_control, content_painter)]
 pub(super) struct SelectedText<'a> {
     #[common]
     common: Common,
     overlays: &'a [Overlay],
-    /// Inverts the colors under the text; without it the text is tinted.
-    invert: Option<&'a InvertTriangles>,
+    /// Inverts the colors under the text.
+    invert: &'a InvertTriangles,
 }
 
 impl<'a> SelectedText<'a> {
-    pub(super) fn new(overlays: &'a [Overlay], invert: Option<&'a InvertTriangles>) -> Self {
+    pub(super) fn new(overlays: &'a [Overlay], invert: &'a InvertTriangles) -> Self {
         Self { common: Common::new(), overlays, invert }
     }
 }
@@ -101,24 +101,19 @@ impl Component for SelectedText<'_> {
     }
 }
 
+/// Paints the tint over one `quad` of selected text.
+pub(super) fn tint(draw: &Draw<'_>, view: &CanvasView, quad: &[Point; 4]) {
+    draw.data_fill(&PaintShape::Polygon(quad.iter().map(|q| view.to_screen(*q)).collect()), super::overlays::data_rgba(TINT));
+}
+
 /// Paints the highlight of the selected text in `overlays`: inverted by `invert` with a two-tone outline, or
-/// tinted when `invert` is unavailable or the region exceeds the work or outline limit.
-fn paint(
-    painter: &egui::Painter,
-    draw: &Draw<'_>,
-    view: &CanvasView,
-    overlays: &[Overlay],
-    invert: Option<&InvertTriangles>,
-    style: &SelectedTextStyle,
-) {
+/// tinted when the region exceeds the work or outline limit.
+fn paint(painter: &egui::Painter, draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], invert: &InvertTriangles, style: &SelectedTextStyle) {
     let quads = overlays.iter().filter_map(|o| if let Overlay::TextSelection { quad } = o { Some(quad) } else { None });
     let affine = view.affine();
-    let inverted = invert.and_then(|invert| Some((invert, Region::new(quads.clone().map(|quad| quad.map(|p| affine * p)), view.rect)?)));
-    let Some((invert, region)) = inverted.filter(|(_, region)| region.rim.len() <= MAX_OUTLINE_SEGMENTS) else {
-        let tint = super::overlays::data_rgba(TINT);
-        for quad in quads {
-            draw.data_fill(&PaintShape::Polygon(quad.iter().map(|q| view.to_screen(*q)).collect()), tint);
-        }
+    let region = Region::new(quads.clone().map(|quad| quad.map(|p| affine * p)), view.rect);
+    let Some(region) = region.filter(|region| region.rim.len() <= MAX_OUTLINE_SEGMENTS) else {
+        quads.for_each(|quad| tint(draw, view, quad));
         return;
     };
     if !region.triangles.is_empty() {
