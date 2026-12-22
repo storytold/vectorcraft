@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
@@ -2820,6 +2820,46 @@ fn colr_glyphs_are_vector_art() {
     assert!(!ps.contains("/Width"), "no image: {ps}");
     assert!(ps.contains("1 0 0 rg"), "the red layer: {ps}");
     assert!(ps.contains("0 0 1 rg"), "the foreground layer in the fill: {ps}");
+}
+
+/// The layers of a COLR glyph and the grouped tiles of a character's pattern, both drawn in text
+/// space, are written the same on an artboard away from the document's origin as on one at it, for
+/// type that is moved, and for type that is turned and scaled too.
+#[test]
+fn art_in_text_space_is_the_same_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let colr = |v1: bool| CharStyle { font_family: colr_family(v1).into(), size: 24.0, ..CharStyle::default() };
+    let pattern = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+    let tiled = CharStyle { size: 24.0, fill: pattern, ..CharStyle::default() };
+    // The page's art without the type's own matrix, for an artboard with its corner at `corner`.
+    let page = |corner: Point, text: &str, style: &CharStyle, turned: Affine| {
+        let mut t = TextObject::point(corner + Vec2::new(150.0, 150.0), text, style.clone());
+        t.xf *= turned;
+        let place = format!("{} cm\n", crate::ps::matrix(t.xf));
+        let mut d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(group)]));
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        d.artboards[0].rect = Rect::from_origin_size(corner, (300.0, 300.0));
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        assert!(body.contains(&place), "the type is placed by {place}: {body}");
+        body.replace(&place, "")
+    };
+    let glyph = COLOUR_CHAR.to_string();
+    let cases = [("COLR v0", &*glyph, colr(false)), ("COLR v1", &*glyph, colr(true)), ("pattern", "AB", tiled)];
+    for (case, text, style) in &cases {
+        for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+            let near = page(Point::ZERO, text, style, turned);
+            assert!(near.contains("1 0 0 rg"), "{case} is drawn in red ({turned:?}): {near}");
+            assert_eq!(page(Point::new(700.0, 400.0), text, style, turned), near, "{case} ({turned:?})");
+        }
+    }
 }
 
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `m` per contour
