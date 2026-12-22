@@ -1857,24 +1857,29 @@ fn read_archive(path: &str) -> std::result::Result<Vec<u8>, String> {
     registry::read_regular_file(std::path::Path::new(path), MAX_ARCHIVE_BYTES, &opened).map_err(|e| e.to_string())
 }
 
-/// A bounded view of the Unix file types in the ZIP central directory.
+/// For each entry of the `.zip` archive `bytes`, in the central directory's order, whether its Unix
+/// mode names a special file: a symbolic link, a device, a named pipe or a socket. It is listed by
+/// index because the reader behind it decodes some names differently from [`craft_zip::Archive`].
 #[cfg(not(target_arch = "wasm32"))]
-fn special_archive_entries(bytes: &[u8]) -> std::result::Result<std::collections::HashSet<String>, String> {
+fn special_archive_entries(bytes: &[u8]) -> std::result::Result<Vec<bool>, String> {
     let archive = craft_zip::lenient::parse(bytes, MAX_ARCHIVE_ENTRIES as usize).map_err(|error| error.to_string())?;
-    Ok(archive.entries.into_iter().filter(|entry| entry.special_kind().is_some()).map(|entry| entry.name).collect())
+    Ok(archive.entries.iter().map(|entry| entry.special_kind().is_some()).collect())
 }
 
 /// The plug-ins the `.zip` archive `archive` holds: the names of its `.wasm` and `.vcplugin` file
-/// entries, in the archive's order. An archive with duplicate raw or decoded entry names, or a
-/// plug-in entry that is not a regular file, is refused. Entries whose names climb out of the archive
-/// (`..`, an absolute path, a drive), contain backslashes, or hold AppleDouble metadata are left
-/// out. Archive names use `/`: a `__MACOSX` component or a file name starting with `._` marks
-/// AppleDouble metadata.
+/// entries, in the archive's order. `special` is [`special_archive_entries`] of the same archive. An
+/// archive with duplicate raw or decoded entry names, or a plug-in entry that is not a regular file,
+/// is refused. Entries whose names climb out of the archive (`..`, an absolute path, a drive),
+/// contain backslashes, or hold AppleDouble metadata are left out. Archive names use `/`: a
+/// `__MACOSX` component or a file name starting with `._` marks AppleDouble metadata.
 #[cfg(not(target_arch = "wasm32"))]
-fn plugin_entries(archive: &mut craft_zip::Archive<'_>, special: &std::collections::HashSet<String>) -> std::result::Result<Vec<String>, String> {
+fn plugin_entries(archive: &mut craft_zip::Archive<'_>, special: &[bool]) -> std::result::Result<Vec<String>, String> {
     const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
     if archive.has_duplicate_names() {
         return Err(DUPLICATE_NAME.into());
+    }
+    if special.len() != archive.len() {
+        return Err("the .zip archive's list of entries is damaged".into());
     }
     let show_error = |e: craft_zip::Error| permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
     let mut seen = std::collections::HashSet::new();
@@ -1893,7 +1898,7 @@ fn plugin_entries(archive: &mut craft_zip::Archive<'_>, special: &std::collectio
         if !is_plugin || archive.entry_is_dir(index).map_err(show_error)? != Some(false) {
             continue;
         }
-        if special.contains(&name) || archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
+        if special.get(index) != Some(&false) || archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
             let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
             return Err(format!("the .zip archive's entry {shown} is not a regular file"));
         }
@@ -1970,7 +1975,7 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         let index = index.ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
         let symlink = archive.entry_is_symlink(index).map_err(show_error)?;
         let dir = archive.entry_is_dir(index).map_err(show_error)?;
-        if symlink != Some(false) || dir != Some(false) || special.contains(name) {
+        if symlink != Some(false) || dir != Some(false) || special.get(index) != Some(&false) {
             return Err(io(format!("the archive's entry {shown} is not a regular file")));
         }
         archive.read_index(index, max as u64).map_err(show_error)?.ok_or_else(|| io(format!("the archive holds no entry {shown}")))

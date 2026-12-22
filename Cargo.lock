@@ -2820,6 +2820,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e#352e49044479550d90b81cc51db848ad80e4d21e"
 dependencies = [
  "flate2",
+ "miniz_oxide 0.8.9",
  "thiserror 2.0.21",
  "zip",
 ]

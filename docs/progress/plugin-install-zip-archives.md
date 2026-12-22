@@ -10,12 +10,12 @@ entry's script is read from the same folder of the archive and must be a regular
 
 The archive is read only up to 64 MiB and 4,096 entries, and each entry only up to the module, manifest or script
 limit. Entries whose names leave the archive (`..`, an absolute path), contain backslashes, or mark AppleDouble
-metadata (a `__MACOSX` path component or a file name starting with `._`) are skipped. An archive with a symbolic-link
-plug-in entry or two entries of one name is refused. A plug-in read from an archive goes through the
+metadata (a `__MACOSX` path component or a file name starting with `._`) are skipped. An archive with a plug-in
+entry that is a symbolic link, named pipe, device or socket, or with two entries of one name, is refused. A plug-in read from an archive goes through the
 same SHA-256, permission, heavy-budget and replacement checks as a plug-in file. While the preference is off, a
 `.zip` path is an error and Install Plug-in… offers plug-in files only. The web build does not read archives.
 
 Tests cover the preference in both states, an archive with one plug-in and with several, `entry` and `archiveHash`
-errors, a JavaScript plug-in's script lookup and a linked script entry, entries that leave the archive, a named pipe,
-the entry limit, the picker's file types, the dialog's Install and Cancel, an archive changed while the dialog is
+errors, a JavaScript plug-in's script lookup, plug-in and script entries that are not regular files, entries that leave the
+archive, a named pipe, the entry limit, the picker's file types, the dialog's Install and Cancel, an archive changed while the dialog is
 open, and the read roots of the request that opened it.

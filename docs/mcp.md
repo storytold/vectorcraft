@@ -21340,8 +21340,8 @@ archive of at most 64 MiB and 4,096 entries on the desktop: `plugin.install` and
 `.vcplugin` entry that `entry` names, or the archive's only plug-in when `entry` is left out, and a `.vcplugin` entry's
 script from the same folder of the archive. Entries whose names leave the archive (`..`, an absolute path), contain
 backslashes, or mark AppleDouble metadata (a `__MACOSX` path component or a file name starting with `._`) are skipped.
-An archive with a symbolic-link plug-in entry or two entries of one name is refused. With the preference off, a
-`.zip` path is an error. Install Plug-in… then also offers `.zip` files and asks which plug-in to install when the
+An archive with a plug-in entry that is a symbolic link, named pipe, device or socket, or with two entries of one
+name, is refused. With the preference off, a `.zip` path is an error. Install Plug-in… then also offers `.zip` files and asks which plug-in to install when the
 archive holds several (dialog `pluginArchive`, field `entry`). Whether it installs directly or asks which plug-in to
 install, Install Plug-in… passes the listed archive's SHA-256 as `archiveHash`, so an archive changed after listing
 installs nothing. A `.vcplugin` entry's script must be a regular file entry.

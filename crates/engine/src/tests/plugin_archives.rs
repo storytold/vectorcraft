@@ -174,29 +174,73 @@ fn a_javascript_plugin_reads_its_script_beside_its_manifest_in_the_archive() {
     registry::remove(id);
 }
 
-/// Marks entry `name` of the archive `bytes` as a Unix symbolic link in its central directory record.
-fn as_symlink(mut bytes: Vec<u8>, name: &str) -> Vec<u8> {
+/// Gives entry `name` of the archive `bytes` the Unix mode `mode` in its central directory record.
+fn with_unix_mode(mut bytes: Vec<u8>, name: &str, mode: u32) -> Vec<u8> {
     let at = (46..bytes.len())
         .find(|&i| bytes[i..].starts_with(name.as_bytes()) && bytes[i - 46..].starts_with(&[0x50, 0x4b, 0x01, 0x02]))
         .expect("a central directory record for the entry")
         - 46;
-    // Made by Unix, with the mode of a link in the high half of the external attributes.
+    // Made by Unix, with the mode in the high half of the external attributes.
     bytes[at + 5] = 3;
-    bytes[at + 38..at + 42].copy_from_slice(&(0o120_777u32 << 16).to_le_bytes());
+    bytes[at + 38..at + 42].copy_from_slice(&(mode << 16).to_le_bytes());
     bytes
 }
 
-/// A `.vcplugin` entry whose script is a symbolic-link entry is refused: the link's text is not read as the script.
+/// The Unix modes of a symbolic link, a named pipe, a character device, a block device and a socket.
+const SPECIAL_MODES: [u32; 5] = [0o120_777, 0o010_644, 0o020_644, 0o060_644, 0o140_644];
+
+/// A `.vcplugin` entry whose script is a link, pipe, device or socket entry is refused: the entry's bytes are not
+/// read as the script.
 #[test]
-fn a_javascript_plugin_whose_script_entry_is_a_link_is_refused() {
+fn a_javascript_plugin_whose_script_entry_is_not_a_regular_file_is_refused() {
     let id = "test.engine.zip.jslink";
     let manifest = json!({"id": id, "name": "Linked JS", "kind": "filter", "runtime": "js", "script": "run.js"}).to_string();
-    let bytes = as_symlink(zip(&[("linked.vcplugin", manifest.as_bytes()), ("run.js", b"function run(i) { return i; }")]), "run.js");
-    let path = file("jslink.zip", &bytes);
-    let e = error(&mut session(true), "plugin.install", json!({ "path": path }));
-    std::fs::remove_file(&path).unwrap();
-    assert!(e.contains("run.js is not a regular file"), "{e}");
+    let plain = zip(&[("linked.vcplugin", manifest.as_bytes()), ("run.js", b"function run(i) { return i; }")]);
+    let mut s = session(true);
+    for mode in SPECIAL_MODES {
+        let path = file("jslink.zip", &with_unix_mode(plain.clone(), "run.js", mode));
+        let e = error(&mut s, "plugin.install", json!({ "path": path }));
+        std::fs::remove_file(&path).unwrap();
+        assert!(e.contains("run.js is not a regular file"), "{mode:o}: {e}");
+    }
     assert!(registry::get(id).is_none());
+}
+
+/// An archive with a link, pipe, device or socket entry named as a plug-in is refused, and an entry with the mode of
+/// a regular file, or a Unix entry without a file type, is listed.
+#[test]
+fn a_plugin_entry_that_is_not_a_regular_file_is_refused() {
+    let plain = zip(&[("notes.txt", b"x"), ("filter.wasm", b"module")]);
+    let listed = |mode: u32| {
+        let path = file("mode.zip", &with_unix_mode(plain.clone(), "filter.wasm", mode));
+        let listed = archive_plugins(&path);
+        std::fs::remove_file(&path).unwrap();
+        listed.map(|(entries, _)| entries)
+    };
+    for mode in SPECIAL_MODES {
+        assert_eq!(listed(mode).unwrap_err(), "the .zip archive's entry filter.wasm is not a regular file", "{mode:o}");
+    }
+    for mode in [0o100_644, 0o644] {
+        assert_eq!(listed(mode).unwrap(), ["filter.wasm"], "{mode:o}");
+    }
+}
+
+/// A named-pipe entry is refused when its name is UTF-8 without the flag that says so, which ZIP readers decode in
+/// different ways.
+#[test]
+fn a_named_pipe_entry_with_an_unflagged_name_is_refused() {
+    let name = "é.wasm";
+    let mut bytes = with_unix_mode(zip(&[("notes.txt", b"x"), (name, b"module")]), name, 0o010_644);
+    for (signature, name_offset, flags_offset) in [(b"PK\x03\x04", 30, 6), (b"PK\x01\x02", 46, 8)] {
+        let at = (name_offset..bytes.len())
+            .find(|&i| bytes[i..].starts_with(name.as_bytes()) && bytes[i - name_offset..].starts_with(signature))
+            .expect("a header for the entry");
+        bytes[at - name_offset + flags_offset + 1] &= !0x08;
+    }
+    let path = file("unflagged.zip", &bytes);
+    let listed = archive_plugins(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert!(listed.as_ref().is_err_and(|e| e.contains("is not a regular file")), "{listed:?}");
 }
 
 /// An entry whose name climbs out of the archive is not offered as a plug-in, so an archive whose only plug-in entry
@@ -211,7 +255,7 @@ fn entries_that_leave_the_archive_are_not_plugins() {
         let at: Vec<usize> = bytes.windows(needle.len()).enumerate().filter(|(_, w)| w == needle).map(|(i, _)| i).collect();
         assert_eq!(at.len(), 2, "the local header and the central directory name the entry");
         for i in at {
-            bytes[i..i + 3].copy_from_slice(b"../");
+            bytes[i..i + needle.len()].copy_from_slice(b"../evil.wasm");
         }
         bytes
     };
