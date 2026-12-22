@@ -266,7 +266,7 @@ impl Node {
 
     /// Whether this is a clip group or clip layer that shows no art ([`Node::shows_art`]), whatever
     /// its own visibility.
-    fn is_clip_without_art(&self) -> bool {
+    pub(crate) fn is_clip_without_art(&self) -> bool {
         matches!(self.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. }) && !self.shows_drawn_art()
     }
 
@@ -347,7 +347,7 @@ impl Node {
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
             NodeKind::SymbolInstance { symbol, xf } if frame && self.projection().is_none() => {
                 if let Some(bounds) = symbols.live_placement_in_frame(self, symbol, *xf, a, visual) {
-                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(symbol, self.art_stroke_scale()) } else { 0.0 };
+                    let outset = if visual { self.appearance.outset() + symbols.scaled_brush_pad(self, symbol) } else { 0.0 };
                     return Some(bounds.inflate(outset, outset));
                 }
                 self.transformed_bounds(symbols, a, visual, frame)

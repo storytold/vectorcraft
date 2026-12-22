@@ -1706,8 +1706,10 @@ pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
     lineage(doc, id).map_or(craft_geom::Affine::IDENTITY, |nodes| lineage_transform(&nodes))
 }
 
-/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it.
-fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
+/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it, outermost
+/// first. For an object in the art of an opacity mask they start at the art, and the transform is
+/// the one inside it.
+pub fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
     if !nodes.iter().any(|n| places_keys(n)) {
         return craft_geom::Affine::IDENTITY;
     }
@@ -2228,11 +2230,11 @@ pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOpti
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry
-/// effects of the clipping path and of what it clips by applied, as one path and fill rule
-/// (`Some(None)` when nothing is left to clip by). `None` when nothing in the clipping path has a
-/// live geometry effect or member overlap to evaluate: its plain parts ([`clip_plain_parts`]) must
-/// all contain the point then. Geometry is evaluated above this crate, so the engine registers it
-/// with [`set_clip_region`].
+/// and Pathfinder effects and the compound shapes of the clipping path and of what it clips by
+/// applied, as one path and fill rule (`Some(None)` when nothing is left to clip by). `None` when
+/// nothing in the clipping path has a live geometry effect, a Pathfinder operation or member overlap
+/// to evaluate: its plain parts ([`clip_plain_parts`]) must all contain the point then. Geometry is
+/// evaluated above this crate, so the engine registers it with [`set_clip_region`].
 pub type ClipRegion = fn(&Node) -> Option<Option<(BezPath, FillRule)>>;
 
 static CLIP_REGION: OnceLock<ClipRegion> = OnceLock::new();
@@ -2253,9 +2255,14 @@ pub(crate) fn clip_region_inputs() -> (u64, bool) {
 /// Does contributing clipping geometry have a visible effect of its own or on a fill or stroke?
 /// Hidden group members and the artwork of nested clip groups do not contribute.
 fn has_effects(clip: &Node) -> bool {
+    any_clipping(clip, has_own_effects)
+}
+
+/// Does `test` hold for `clip` or an object it clips by? Stops at the first one it holds for.
+fn any_clipping(clip: &Node, test: impl Fn(&Node) -> bool) -> bool {
     let mut nodes = vec![clip];
     while let Some(n) = nodes.pop() {
-        if has_own_effects(n) {
+        if test(n) {
             return true;
         }
         match &n.kind {
@@ -2271,10 +2278,10 @@ fn has_effects(clip: &Node) -> bool {
 }
 
 /// Does the region `clip` clips to need the registered [`ClipRegion`]: a live effect in it
-/// ([`has_effects`]), or members whose overlap it clips to ([`Node::clips_by_overlap`]), which
-/// takes booleans to measure?
+/// ([`has_effects`]), a compound shape, or members whose overlap it clips to
+/// ([`Node::clips_by_overlap`]), which take booleans to measure?
 fn needs_region(clip: &Node) -> bool {
-    clip.clips_by_overlap() || has_effects(clip)
+    clip.clips_by_overlap() || any_clipping(clip, |n| n.is_compound_shape() || has_own_effects(n))
 }
 
 /// Does `n`, anything it holds, or the art of a symbol an instance in it shows have a visible
