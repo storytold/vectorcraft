@@ -9558,14 +9558,22 @@ fn a_link_left_out_warns() {
         n.extras_mut().graphic_style = Some(id);
         n
     };
-    // A style of two fills: a path isn't read with it.
-    let (warned, back) = warns(&|doc, id| {
-        let ap = doc.graphic_style_by_id(id).unwrap().appearance.clone();
-        linked(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap), id)
-    });
-    assert!(warned);
-    assert_eq!(back.layers[0].children().unwrap()[0].extras().graphic_style, None);
-    assert!(back.graphic_style("Layered").is_some());
+    // The solid stack fits the panel and a non-zero path. Its style does not carry an
+    // even-odd path's fill rule, so only that path loses the link and warns.
+    for (rule, kept) in [(FillRule::NonZero, true), (FillRule::EvenOdd, false)] {
+        let (warned, back) = warns(&|doc, id| {
+            let ap = doc.graphic_style_by_id(id).unwrap().appearance.clone();
+            let mut path = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), ap);
+            if let NodeKind::Path { rule: fill_rule, .. } = &mut path.kind {
+                *fill_rule = rule;
+            }
+            linked(path, id)
+        });
+        assert_eq!(warned, !kept, "{rule:?}");
+        let linked = back.layers[0].children().unwrap()[0].extras().graphic_style.and_then(|id| back.graphic_style_by_id(id));
+        assert_eq!(linked.map(|style| style.name.as_str()), kept.then_some("Layered"), "{rule:?}");
+        assert!(back.graphic_style("Layered").is_some());
+    }
     // An image, a symbol instance and a knockout shape are never written with a style.
     let (warned, _) = warns(&|doc, _| {
         let art = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
