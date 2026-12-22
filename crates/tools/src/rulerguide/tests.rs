@@ -787,3 +787,18 @@ fn the_grid_turned_on_during_a_guide_drag_wins_over_the_targets_gathered_before(
     assert_eq!(snap.snap(&grid, true, 201.0, false), 198.0, "the grid's 9 pt subdivisions");
     assert_eq!(snap.snap(&preferred, true, 201.0, false), 200.0, "the edge takes priority");
 }
+
+/// A guide drag that starts with the grid on goes to the art's targets once they take priority over
+/// the grid, or the grid is off, during the drag.
+#[test]
+fn a_guide_drag_started_on_the_grid_reaches_targets_when_they_take_priority_during_it() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let off = cx(&d, &s, &p);
+    let grid = ToolContext { snap_to_grid: true, ..off };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let mut snap = GuideSnap::new(&grid);
+    assert_eq!(snap.snap(&grid, true, 201.0, false), 198.0, "the grid's 9 pt subdivisions");
+    assert_eq!(snap.snap(&preferred, true, 201.0, false), 200.0, "the rect's right edge takes priority");
+    assert_eq!(snap.snap(&off, true, 201.0, false), 200.0, "the grid is off");
+}
