@@ -32,8 +32,8 @@ pub struct PropertiesUi {
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
-    /// The [`content_key`] the sections were last shown for.
-    content: Option<u64>,
+    /// The content and icon preferences the sections were last measured for.
+    measured: Option<(u64, crate::icons::ToolIcons)>,
     /// The document (uid, revision) the sections were last shown for.
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
@@ -213,7 +213,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
-    let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
+    let measured = (content, crate::icons::ToolIcons::of(&app.session.prefs));
+    let content_changed = app.ui.properties_panel.measured.replace(measured) != Some(measured);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
     // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
     // sections show: the sections are measured again for an edit once the drag ends, not on each move. The edit stays
@@ -267,7 +268,6 @@ fn close_paint_popovers(app: &mut VectorcraftApp, ui: &Ui) {
 fn content_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    crate::icons::ToolIcons::of(&app.session.prefs).hash(&mut h);
     app.session.tool_id().hash(&mut h);
     if let Some(st) = app.session.active() {
         let selection = &st.selection;
