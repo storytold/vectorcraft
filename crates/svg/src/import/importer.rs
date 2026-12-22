@@ -3,8 +3,8 @@ use super::layers::filter_names;
 use super::prepass::{Label, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
-    GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
-    StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
+    GradientStop, ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect,
+    Reuse, StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
 };
 use crate::SvgError;
 use craft_svg::tree::usvg;
@@ -44,24 +44,53 @@ impl Importer {
     }
 
     /// The child of `g` when it's all `g` holds and only wraps art: an id-less group that leaves
-    /// it as it is (but for a transform) and isn't a text.
+    /// it as it is (but for a transform) and isn't a text or a knockout group.
     pub(super) fn wrapper<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
         match g.children() {
-            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() => Some(w),
+            [usvg::Node::Group(w)] if w.id().is_empty() && is_plain(w) && self.text_slot(w).is_none() && !self.knocks_out(w) => Some(w),
             _ => None,
         }
     }
 
+    /// Whether `g` is a knockout group our export wrote: it has elements drawn through masks
+    /// marked `knockout` ([`crate::export::MASK_FLAGS`]).
+    fn knocks_out(&self, g: &usvg::Group) -> bool {
+        g.children().iter().any(|c| self.knockout_masked(c).is_some())
+    }
+
+    /// The knockout setting of the container that holds what [`Self::children`] makes of `g`.
+    pub(super) fn knockout_of(&self, g: &usvg::Group) -> Knockout {
+        if self.knocks_out(g) { Knockout::On } else { Knockout::Neutral }
+    }
+
+    /// The group `n` when its mask is marked `knockout`.
+    fn knockout_masked<'g>(&self, n: &'g usvg::Node) -> Option<&'g usvg::Group> {
+        let usvg::Node::Group(g) = n else { return None };
+        self.mask_flags.get(g.mask()?.id()).is_some_and(|f| f.knockout).then_some(g)
+    }
+
+    /// The objects the children of `g` make. When `g` is a knockout group
+    /// ([`Self::knocks_out`]), they leave out its masks, and the caller gives the container it
+    /// puts them in the group's setting ([`Self::knockout_of`]).
     pub(super) fn children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
         if self.error.is_some() {
             return vec![];
         }
+        let knockout = self.knocks_out(g);
         let mut out = Vec::new();
         for c in g.children() {
             if self.error.is_some() {
                 break;
             }
-            if let Some(node) = self.node(c, acc) {
+            if knockout && let Some(masked) = self.knockout_masked(c) {
+                self.knocked_out.insert(masked as *const usvg::Group as usize);
+            }
+            if let Some(mut node) = self.node(c, acc) {
+                // A neutral group would knock out too, and a plain one pass its members through as
+                // elements: each child of `g` is one element, its members drawn as the file does.
+                if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
+                    node.knockout = Knockout::Off;
+                }
                 out.push(Arc::new(node));
             }
         }
@@ -338,7 +367,13 @@ impl Importer {
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
-            _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
+            _ => {
+                let mut art = self.named("", NodeKind::Group { children: kids, clip: false })?;
+                if self.knocks_out(inner) {
+                    (art.knockout, art.isolate) = (Knockout::On, inner.isolate());
+                }
+                art
+            }
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
         let whole = g.clip_path().is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
@@ -457,7 +492,8 @@ impl Importer {
             (None, "") => "a group".to_string(),
             (None, id) => format!("'{id}'"),
         };
-        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let knocked_out = self.knocked_out.contains(&(g as *const usvg::Group as usize));
+        let mask = g.mask().filter(|_| !knocked_out).and_then(|m| self.opacity_mask(m, ts, &label));
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
@@ -527,6 +563,7 @@ impl Importer {
         n.blend = blend(g.blend_mode());
         n.isolate = g.isolate();
         n.extras_mut().mask = mask;
+        n.knockout = self.knockout_of(g);
         if !is_text && self.sublayers.contains(g.id()) {
             self.sublayer_groups.insert(n.id);
         }
@@ -597,7 +634,7 @@ impl Importer {
         if m.mask().is_some() {
             self.warn(format!("nested mask on {label} ignored"));
         }
-        let (clip, invert) = self.mask_flags.get(m.id()).copied().unwrap_or((true, false));
+        let (clip, invert) = self.mask_flags.get(m.id()).map_or((true, false), |f| (f.clip, f.invert));
         let user = ts;
         let (mut nodes, mut ts) = (m.root().children(), ts);
         if invert
@@ -1003,9 +1040,21 @@ impl Importer {
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.filter_sources),
+            std::mem::take(&mut self.mask_flags),
         );
         let art = self.group_node(tree.root(), acc);
-        (self.links, self.hidden, self.uses, self.labels, self.non_scaling, self.data, self.events, self.ellipses, self.filter_sources) = outer;
+        (
+            self.links,
+            self.hidden,
+            self.uses,
+            self.labels,
+            self.non_scaling,
+            self.data,
+            self.events,
+            self.ellipses,
+            self.filter_sources,
+            self.mask_flags,
+        ) = outer;
         art
     }
 }
@@ -1048,6 +1097,7 @@ mod tests {
             sublayer_groups: HashSet::new(),
             guide_layers: HashSet::new(),
             filter_clips: HashSet::new(),
+            knocked_out: HashSet::new(),
             ellipses: HashSet::new(),
             screen: 1.0,
             converted_nodes: 0,

@@ -66,7 +66,9 @@
 //!   none).
 //! * `<mask>` imports as a luminance opacity mask; a mask we exported keeps its options and art
 //!   (its `data-vectorcraft-mask="noclip invert"` lists the options that differ from clipping and
-//!   not inverted). Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
+//!   not inverted). The masks our export draws a knockout group through (`knockout` in the same
+//!   attribute) are left out, and the group is a knockout group again, unless another app changed
+//!   the file. Nested clip paths (`<clipPath clip-path>`) are clip groups in clip groups.
 //! * Filters that are a Gaussian blur, a drop shadow (`feDropShadow` or the usual chains of offset,
 //!   blur, flood or colour matrix, composite and merge), a glow or a feather (as we export them)
 //!   become those live effects; other filters are ignored (reported as warnings).

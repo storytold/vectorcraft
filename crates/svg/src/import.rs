@@ -10,8 +10,8 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2, shapes}
 use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, LayerColor, LineCap, LineJoin, MAX_SVG_SCRIPTS,
-    Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
+    Appearance, AppearanceItem, Dash, Document, FillLayer, ForeignAttribute, ImageBlob, ImageObject, Knockout, LayerColor, LineCap, LineJoin,
+    MAX_SVG_SCRIPTS, Node, NodeId, NodeKind, PatternDef, SVG_EVENTS, StrokeLayer, Unit,
 };
 
 use crate::export::Reuse;
@@ -41,7 +41,7 @@ mod prepass;
 
 pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
-use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
+use convert::{MaskFlags, aff, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
 use importer::SymbolMade;
 pub(super) use layers::DEFAULT_FONT_SIZE;
@@ -153,6 +153,7 @@ pub(crate) fn import_finding(
         return Err(too_deep());
     }
     let xml = parse(svg)?;
+    let intact = crate::export::knockouts_intact(svg);
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
     let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
@@ -206,7 +207,7 @@ pub(crate) fn import_finding(
     let mut im = Importer {
         doc,
         warnings,
-        mask_flags: mask_flags(&xml),
+        mask_flags: mask_flags(&xml, intact),
         links: found.links,
         slots,
         patterns: HashMap::new(),
@@ -231,6 +232,7 @@ pub(crate) fn import_finding(
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
         filter_clips: HashSet::new(),
+        knocked_out: HashSet::new(),
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -346,6 +348,7 @@ pub(crate) fn import_finding(
             let preset = (im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8;
             let mut l = Node::layer(id, &name, LayerColor::Preset(preset));
             l.set_clips(clip);
+            l.knockout = im.knockout_of(g);
             if let Some(ch) = l.children_mut() {
                 *ch = art;
             }
@@ -367,8 +370,10 @@ pub(crate) fn import_finding(
         if let Some(err) = im.error.clone() {
             return Err(err);
         }
+        let knockout = im.knockout_of(top);
         if let Some(l) = im.doc.layers.first_mut() {
             let l = Arc::make_mut(l);
+            l.knockout = knockout;
             if let Some(ch) = l.children_mut() {
                 *ch = children;
             }
@@ -414,8 +419,8 @@ pub(crate) fn import_finding(
 struct Importer {
     doc: Document,
     warnings: Vec<String>,
-    /// Opacity-mask options our export wrote, by mask id (see [`mask_flags`]).
-    mask_flags: HashMap<String, (bool, bool)>,
+    /// What our export recorded on its masks, by mask id (see [`mask_flags`]).
+    mask_flags: HashMap<String, MaskFlags>,
     /// The URL of each `<a href>`'s group, by its id ([`prepass`]).
     links: HashMap<String, String>,
     /// Texts read from the XML, by placeholder ([`text`]).
@@ -464,6 +469,9 @@ struct Importer {
     guide_layers: HashSet<String>,
     /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
     filter_clips: HashSet<usize>,
+    /// Groups whose mask stands for the knockout of the group around them
+    /// ([`Importer::knocks_out`]), by address in the usvg tree.
+    knocked_out: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

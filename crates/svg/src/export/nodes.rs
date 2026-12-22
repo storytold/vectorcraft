@@ -484,8 +484,11 @@ const MAX_REACH_DEPTH: u32 = 64;
 /// canvas and PDF take it) rather than from linearised ones.
 pub(super) const MASK: &str = "maskUnits=\"userSpaceOnUse\" color-interpolation=\"sRGB\"";
 
-/// Attribute of an exported opacity mask listing its options that differ from the defaults
-/// (clipping, not inverted): `noclip`, `invert`.
+/// Attribute of an exported mask listing the options of an opacity mask that differ from the
+/// defaults (clipping, not inverted): `noclip`, `invert`. `knockout` marks a mask that hides an
+/// element of a knockout group below the elements above it: import makes the group a knockout
+/// group and leaves the mask out, unless another app changed the file
+/// ([`super::knockouts_intact`]).
 pub(crate) const MASK_FLAGS: &str = "data-vectorcraft-mask";
 
 /// The masks one object with an opacity mask, or one knockout group, was written with.
@@ -1245,9 +1248,13 @@ impl Writer<'_> {
     /// The children of group `n`, as the elements of a knockout group when it is one.
     fn group_children(&mut self, n: &Node, children: &[std::sync::Arc<Node>]) {
         let knockout = n.knocks_out(self.knockout);
-        let enclosing = std::mem::replace(&mut self.knockout, knockout);
+        // A filled clipping path paints first in the clipped group, where import would take its
+        // fill for one more element.
+        let restores = !matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
+            || n.children().and_then(|c| c.first()).is_none_or(|clip| clip.clip_paint().fill.is_none());
+        let enclosing = (std::mem::replace(&mut self.knockout, knockout), std::mem::replace(&mut self.knockout_restores, restores));
         self.children(children);
-        self.knockout = enclosing;
+        (self.knockout, self.knockout_restores) = enclosing;
     }
 
     /// Children of the group being written. SVG has no knockout groups: in one, each element is
@@ -1346,6 +1353,8 @@ impl Writer<'_> {
         if elements.len() > MAX_MASKED_ELEMENTS {
             return None;
         }
+        let min_extent = 2.0 * 10_f64.powi(-i32::from(self.decimals));
+        self.knockout_restores &= elements.iter().all(|c| knockout_import(self, c, min_extent).0);
         let boxes = self.paint_boxes(elements);
         let overlap = |a: Option<Option<Rect>>, b: Option<Option<Rect>>| match (a, b) {
             (Some(None), _) | (_, Some(None)) => false,
@@ -1414,7 +1423,9 @@ impl Writer<'_> {
             }
         };
         let mid = self.fresh_id("knockout");
-        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
+        self.marked_knockouts |= self.knockout_restores;
+        let data = if self.knockout_restores { format!(" {MASK_FLAGS}=\"knockout\"") } else { String::new() };
+        self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}{data}>"));
         self.def(2, &format!("<rect {region} fill=\"white\"/>"));
         self.def(2, &format!("<g filter=\"url(#{filter})\">"));
         for id in ids {
@@ -1891,6 +1902,106 @@ pub(super) fn doc_path(paths: &[&PathData]) -> BezPath {
         bp.extend(p.to_bezpath());
     }
     bp
+}
+
+fn painted_item(i: &AppearanceItem) -> bool {
+    i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
+}
+
+/// Paint that imports without rasterization or a generated opacity mask.
+fn knockout_item(i: &AppearanceItem) -> bool {
+    pixel_gradient(i.paint(), i.is_fill()).is_none()
+        && !matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some())
+        && match i {
+            AppearanceItem::Fill(_) => true,
+            AppearanceItem::Stroke(s) => {
+                s.brush.is_none()
+                    && matches!(s.align, StrokeAlign::Center | StrokeAlign::Inside)
+                    && s.start_arrow.is_none()
+                    && s.end_arrow.is_none()
+                    && s.path_gradient().is_none()
+            }
+        }
+}
+
+/// Whether the element can recover its knockout shape, and whether it is certain to import as an
+/// object. Compute both together so that nested groups need only one walk of their art.
+fn knockout_import(w: &Writer, n: &Node, min_extent: f64) -> (bool, bool) {
+    // Paths must retain extent on both axes after coordinate rounding.
+    let has_extent = |n: &Node| {
+        let [_, b, c, ..] = w.xf.as_coeffs();
+        let bounds = if b == 0.0 && c == 0.0 {
+            n.geometric_bounds().map(|r| w.xf.transform_rect_bbox(r))
+        } else {
+            n.path_data().and_then(|p| p.transformed(w.xf).bounds())
+        };
+        bounds.is_some_and(|b| b.width() > min_extent && b.height() > min_extent)
+    };
+    if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. }) {
+        return (true, false);
+    }
+    // Object opacity is written with three decimal places.
+    let own = n.opacity >= 0.0005 && n.extras().mask.as_ref().is_none_or(|m| m.disabled) && (n.opacity >= 1.0 || !n.knockout_shape);
+    if !own || !n.appearance.effects.is_empty() {
+        return (false, false);
+    }
+    let no_effects = n.appearance.items.iter().all(|i| i.effects().is_empty());
+    let mut painted = n.appearance.items.iter().filter(|i| painted_item(i));
+    match &n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => {
+            // A native painted fill with extent survives import; missing patterns, raster paints
+            // and effects can leave no object.
+            let survives = matches!(n.kind, NodeKind::Path { .. })
+                && n.appearance.items.iter().any(|i| match i {
+                    AppearanceItem::Fill(f) if f.visible && f.opacity > 0.0 && f.effects.is_empty() => match &f.paint {
+                        Paint::Solid { .. } => true,
+                        Paint::Gradient(g) => pixel_gradient(&f.paint, true).is_none() && !g.has_only_transparent_stops(),
+                        _ => false,
+                    },
+                    _ => false,
+                })
+                && has_extent(n);
+            (no_effects && painted.all(knockout_item), survives)
+        }
+        NodeKind::Image(im) => {
+            let shown = w.doc.shown_image(n, im);
+            // An external file can differ from its stored pixels. SVG images can import as editable art.
+            let raster = w.doc.image_blob(&shown).is_some_and(|b| {
+                !b.bytes.is_empty()
+                    && !(shown.link.is_some() && w.opts.images == crate::ImageMode::Link)
+                    && matches!(b.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/tiff")
+                    && image::guess_format(&b.bytes).is_ok()
+            });
+            (no_effects && !n.is_distorted_image() && n.extras().colorize.is_none() && raster, false)
+        }
+        NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+            let mut opaque_members = true;
+            let mut survivors = 0;
+            let (clipping, members) = if *clip {
+                let Some((first, rest)) = children.split_first() else { return (false, false) };
+                (Some(first), rest)
+            } else {
+                (None, children.as_slice())
+            };
+            for c in members.iter().filter(|c| c.visible) {
+                let (safe, survives) = knockout_import(w, c, min_extent);
+                opaque_members &= c.opacity >= 1.0 && safe;
+                survivors += usize::from(survives);
+            }
+            let keeps_group = if let Some(clip) = clipping {
+                // The imported clip group always contains its clipping path. If export adds an
+                // outer wrapper for paint outside the clip, that paint must also fold safely.
+                let paint = clip.clip_paint();
+                [paint.background, paint.stroke].iter().flatten().all(|c| c.opacity >= 1.0 && knockout_import(w, c, min_extent).0)
+            } else {
+                // A group that keeps its members includes their opacity and masks in its shape.
+                survivors >= 2
+            };
+            let survives = survivors > 0 && clipping.is_none_or(|c| matches!(c.kind, NodeKind::Path { guide: false, .. }) && has_extent(c));
+            (no_effects && painted.next().is_none() && (keeps_group || clipping.is_none() && opaque_members), survives)
+        }
+        _ => (false, false),
+    }
 }
 
 /// Does `n` paint opaquely wherever it paints (no transparency, blending, masks or effects in

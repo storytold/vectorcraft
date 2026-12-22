@@ -17,8 +17,8 @@ use vectorcraft_effects::stroke::{self, Written, WrittenShape};
 use vectorcraft_text::{FontDb, FontFace};
 
 use crate::{
-    EDITING_NS, Encoding, ExportOptions, ImageMode, LinkedImage, ObjectIds, Output, Profile, Styling, base64_encode, body_hash, fmt_num, fnv1a,
-    xml_escape,
+    EDITING_NS, Encoding, ExportOptions, FNV_SEED, ImageMode, LinkedImage, ObjectIds, Output, Profile, Styling, base64_encode, body_hash, fmt_num,
+    fnv1a, fnv1a_from, xml_escape,
 };
 
 use craft_svg::write::SvgWriter;
@@ -95,22 +95,50 @@ fn export_scoped(
     let layers = vectorcraft_effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
-    if opts.object_ids != ObjectIds::Unique {
-        return write(doc, opts, native, "", observe);
-    }
+    let unique = opts.object_ids == ObjectIds::Unique;
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let (mut out, ids) = write(doc, opts, native, UNIQUE_PLACEHOLDER, observe);
-    let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
-    out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
-    if opts.preserve_editing && native.is_some() {
+    let (mut out, ids) = write(doc, opts, native, if unique { UNIQUE_PLACEHOLDER } else { "" }, observe);
+    if unique {
+        let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
+        out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
+    }
+    let knockouts = knockout_hash(&out.svg);
+    if let Some((at, hash)) = &knockouts {
+        out.svg.replace_range(at.clone(), hash);
+    }
+    if (unique || knockouts.is_some()) && opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
     (out, ids)
 }
 
-/// After replacing the unique placeholder prefix, recompute the editing body hash so that
-/// `editing(&svg).unwrap().intact` remains valid when `preserve_editing` is enabled.
+/// Where the root element's [`KNOCKOUTS`] value is in `svg` and the hash of the text around that
+/// value and outside the `<metadata>`, with each CRLF counted as a line feed. `None` without the root attribute.
+fn knockout_hash(svg: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let open = format!(" {KNOCKOUTS}=\"");
+    let root_start = svg.find("<svg")?;
+    let (root, _) = svg[root_start..].split_once('>')?;
+    let start = root_start + root.find(&open)? + open.len();
+    let (head, rest) = svg.split_at(start);
+    let (value, rest) = rest.split_at(rest.find('"')?);
+    let (body, tail) = rest.split_once("<metadata>").and_then(|(body, meta)| Some((body, meta.split_once("</metadata>")?.1))).unwrap_or((rest, ""));
+    let hash = [head, body, tail]
+        .iter()
+        .flat_map(|part| part.split("\r\n").enumerate().flat_map(|(i, s)| [if i > 0 { "\n" } else { "" }, s]))
+        .fold(FNV_SEED, |h, part| fnv1a_from(h, part.as_bytes()));
+    Some((start..start + value.len(), format!("{hash:016x}")))
+}
+
+/// Is `svg` as export wrote it, so that the masks marked `knockout` ([`MASK_FLAGS`]) still hide
+/// what the elements above them knock out? (Line endings and the metadata aside.)
+pub(crate) fn knockouts_intact(svg: &str) -> bool {
+    knockout_hash(svg).is_some_and(|(at, hash)| svg.get(at) == Some(&*hash))
+}
+
+/// After replacing the unique placeholder prefix or the value of [`KNOCKOUTS`], recompute the
+/// editing body hash so that `editing(&svg).unwrap().intact` remains valid when
+/// `preserve_editing` is enabled.
 fn update_editing_hash(svg: &mut String) {
     let opts = usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
     let Some(xml) = usvg::roxmltree::Document::parse_with_options(svg, opts).ok() else { return };
@@ -184,6 +212,8 @@ fn write(
         filter_context: FilterContext::default(),
         brushes: None,
         knockout: doc.page_knockout,
+        knockout_restores: true,
+        marked_knockouts: false,
         anonymous: false,
         suppress_identity: false,
         knockout_filters: HashMap::new(),
@@ -279,6 +309,9 @@ fn write(
     let mut root = svg.root().attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
     if let Some(prefix) = &class_prefix {
         root = root.attr(GENERATED_CLASSES, format_args!("{prefix}:{}", w.classes.len()));
+    }
+    if w.marked_knockouts {
+        root = root.attr(KNOCKOUTS, "");
     }
     for (ns, prefix) in &w.foreign_ns {
         root = root.attr(&format!("xmlns:{prefix}"), ns);
@@ -376,6 +409,9 @@ type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
 type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
 
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
+/// Root attribute of a file with masks marked `knockout` ([`MASK_FLAGS`]): the hash of the file
+/// ([`knockout_hash`]), which tells import whether another app changed it.
+const KNOCKOUTS: &str = "data-vectorcraft-knockouts";
 const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
 #[derive(Clone, Copy, Default)]
@@ -429,6 +465,11 @@ struct Writer<'a> {
     filter_context: FilterContext,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
+    /// Whether the elements of the knockout group being written, without their masks, are all
+    /// import needs to make it a knockout group that looks the same.
+    knockout_restores: bool,
+    /// Whether a mask marked `knockout` ([`MASK_FLAGS`]) was written.
+    marked_knockouts: bool,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.
