@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Show as _, clicked};
+use craft::ui::contract::{Props as _, Show as _, clicked};
 use craft::ui::dialog::FieldRefusal;
 use egui::Ui;
 use serde_json::{Value, json};
