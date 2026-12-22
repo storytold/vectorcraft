@@ -241,6 +241,7 @@ fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[pr
     let st = app.session.active()?;
     let doc = st.doc.clone();
     let effects = st.plugin_effects.clone();
+    let color = cms::active();
     let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
     let plates: Vec<_> = plates.iter().map(|plate| plate.name.clone()).collect();
     let worker_ctx = ctx.clone();
@@ -248,8 +249,11 @@ fn coverage(app: &VectorcraftApp, ui: &Ui, view: &proof::ProofView, plates: &[pr
     let error_point = point.clone();
     let started = std::thread::Builder::new().name("vectorcraft-ink-readout".into()).spawn(move || {
         let mut renderer = vectorcraft_render::Renderer::new();
-        let result =
-            scope.run(|| effects.view(|| plates.iter().map(|name| proof::sample_plate(&mut renderer, &doc, &point.setup, name, point.at)).collect()));
+        let result = scope.run(|| {
+            cms::with_active(color, || {
+                effects.view(|| plates.iter().map(|name| proof::sample_plate(&mut renderer, &doc, &point.setup, name, point.at)).collect())
+            })
+        });
         worker_ctx.data_mut(|data| {
             if matches!(data.get_temp::<InkReadout>(id), Some(InkReadout::Sampling(current)) if current == point) {
                 data.insert_temp(id, InkReadout::Sampled(point, Arc::new(result)));
