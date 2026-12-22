@@ -682,15 +682,24 @@ fn light_index(fields: &DialogFields, count: usize) -> usize {
     fields.int("__light").and_then(|v| usize::try_from(v).ok()).unwrap_or(0).min(count.saturating_sub(1))
 }
 
+/// The Intensity, in percent, that every 3D effect draws a light of an explicit list with when the light gives none.
+fn list_light_intensity() -> f64 {
+    vectorcraft_three_d::Light::default().intensity * 100.0
+}
+
 /// Only the selected light's six settings are overlaid. Selection is UI state and never enters effect parameters, so
-/// selecting another light creates no document history.
+/// selecting another light creates no document history. A setting the light leaves out reads as it is drawn.
 pub(super) fn selected_light(fields: &DialogFields) -> DialogFields {
     let mut selected = fields.clone();
     selected.remove("lights");
     if let Some(list) = explicit_lights(fields)
         && let Some(light) = list.get(light_index(fields, list.len()))
     {
-        let defaults = vectorcraft_effects::default_params(fields.text("__effect").unwrap_or_default()).unwrap_or(json!({}));
+        let mut defaults = vectorcraft_effects::default_params(fields.text("__effect").unwrap_or_default()).unwrap_or(json!({}));
+        // The classic effects' own Intensity default is their single light's.
+        if let Some(defaults) = defaults.as_object_mut() {
+            defaults.insert("lightIntensity".into(), json!(list_light_intensity()));
+        }
         for (key, field) in LIGHT_KEYS {
             if let Some(value) = light.get(key).or_else(|| defaults.get(field)) {
                 set_value(&mut selected, field, value);
@@ -755,7 +764,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
         Param::new(
             "lightIntensity",
             tl!("Intensity"),
-            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { vectorcraft_three_d::Light::default().intensity * 100.0 }, SliderScale::Linear),
+            ParamKind::range(0.0, 100.0, if classic { 100.0 } else { list_light_intensity() }, SliderScale::Linear),
         )
         .decimals(1)
         .unit(UnitKind::Percent)
@@ -795,7 +804,7 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 let list_settings = (classic && explicit_lights(fields).is_some()).then(|| {
                     let mut rows = settings.clone();
                     if let Some(intensity) = rows.iter_mut().find(|row| row.key == "lightIntensity") {
-                        intensity.kind = ParamKind::range(0.0, 100.0, vectorcraft_three_d::Light::default().intensity * 100.0, SliderScale::Linear);
+                        intensity.kind = ParamKind::range(0.0, 100.0, list_light_intensity(), SliderScale::Linear);
                     }
                     rows
                 });
@@ -843,7 +852,7 @@ fn light_list(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomConte
             }
         }
         // A light in a list starts at the intensity its reset gives, in the classic effects too.
-        set_value(&mut added, "lightIntensity", &json!(vectorcraft_three_d::Light::default().intensity * 100.0));
+        set_value(&mut added, "lightIntensity", &json!(list_light_intensity()));
         set_value(&mut added, "lightRotation", &json!(0.0));
         set_value(&mut added, "lightHeight", &json!(90.0));
         list.push(light_record(&added));
