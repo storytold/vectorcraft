@@ -345,7 +345,15 @@ impl PointSnap {
 
     /// `marked` with the axis a marked size leaves free snapped to the targets: a corner whose
     /// width or height is `held` (x, y) resizes the other one as a drag of the side it moves does.
-    fn snap_free_axis(&self, cx: &ToolContext, bx: &OrientedBox, handle: Handle, marked: Affine, held: [bool; 2], from_center: bool) -> (Affine, Vec<Overlay>) {
+    fn snap_free_axis(
+        &self,
+        cx: &ToolContext,
+        bx: &OrientedBox,
+        handle: Handle,
+        marked: Affine,
+        held: [bool; 2],
+        from_center: bool,
+    ) -> (Affine, Vec<Overlay>) {
         let side = match (handle, held) {
             (Handle::TopLeft | Handle::TopRight, [true, false]) => Handle::Top,
             (Handle::BottomLeft | Handle::BottomRight, [true, false]) => Handle::Bottom,
