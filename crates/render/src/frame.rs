@@ -105,6 +105,9 @@ pub(crate) struct GeomEntry {
     pub(crate) path: Option<Arc<BezPath>>,
     /// The bits of the raster effects resolution ([`Document::raster_ppi`]) `bounds` was measured at.
     pub(crate) raster_ppi: u64,
+    /// The bits of a frame's points per output pixel and how far the strokes drawn wider at that
+    /// zoom can paint past `bounds` (`changed::widened_past_bounds`), once measured.
+    pub(crate) widened: Option<(u64, f64)>,
     pub(crate) stamp: u64,
 }
 

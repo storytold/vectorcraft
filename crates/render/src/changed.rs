@@ -370,23 +370,62 @@ impl crate::Renderer {
     }
 }
 
-/// Stroke reach at one zoom, with symbol results by name and linear placement.
-/// A key of None covers every placement.
+/// How symbol art was measured: whether its strokes keep their stored widths, and its linear
+/// placement. A placement of None covers every one.
+type MeasuredAs = (bool, Option<[u64; 4]>);
+
+/// Stroke reach at one zoom, with symbol results by name and by how the art was measured.
 #[derive(Default)]
 struct SymbolReach {
     px: f64,
     brushes: vectorcraft_brush::BrushLookup,
     // The lookup keeps each brush alive for this measurement.
     by_brush: HashMap<usize, f64>,
-    by_name: HashMap<String, HashMap<Option<[u64; 4]>, f64>>,
+    by_name: HashMap<String, HashMap<MeasuredAs, f64>>,
     nodes_left: usize,
+    /// Leave out the strokes known not to be drawn wider at this zoom.
+    widened_only: bool,
+    /// The reach depends on brushes, inline graphics or 9-slice scaling of character strokes.
+    outside: bool,
 }
 
-/// How many symbol art nodes one drag bounds measurement can visit.
+/// How many symbol art nodes one reach measurement can visit.
 const SYMBOL_REACH_NODES: usize = 65_536;
 
 /// A finite reach too large to draw in drag layers.
 const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
+
+/// How far the strokes of `n` that are drawn wider at `px` points per output pixel
+/// ([`crate::renderer::min_display_width`]) can paint past its cull bounds, two output pixels
+/// included. 0 when none is drawn wider. An object whose reach cannot be measured counts for
+/// nothing. When the node budget runs out, keep the reach measured so far. Also whether the reach
+/// depends on the document's brushes, inline graphics or 9-slice scaling of character strokes,
+/// which can change while `n` stays the same.
+pub(crate) fn widened_past_bounds(symbols: &SymbolBoxes, n: &Node, px: f64) -> (f64, bool) {
+    fn past(n: &Node, symbols: &SymbolBoxes, known: &mut SymbolReach) -> f64 {
+        if let Some(children) = members(n) {
+            return children.iter().filter(|c| c.visible).map(|c| past(c, symbols, known)).fold(0.0, f64::max);
+        }
+        let stored = keeps_stroke_widths(n, usize::MAX);
+        widened_reach(n, stored, symbols, None, known, 0).0
+    }
+    let mut known = SymbolReach { px, nodes_left: SYMBOL_REACH_NODES, widened_only: true, ..Default::default() };
+    let reach = past(n, symbols, &mut known);
+    (reach, known.outside)
+}
+
+/// Whether the strokes in `n` are drawn at their stored widths, or wider at a distant zoom: it
+/// holds no effects and no live objects, which can change them. Returns `false` if the walk needs
+/// more than `nodes_left` nodes. Only the measuring walk spends the shared budget.
+fn keeps_stroke_widths(n: &Node, mut nodes_left: usize) -> bool {
+    walk_drawn_art(n, &mut |m| {
+        if nodes_left == 0 {
+            return false;
+        }
+        nodes_left -= 1;
+        !crate::fx::has_fx(m) && !crate::fx::has_object_fx(m) && !crate::effects::has_pathfinder(m) && !vectorcraft_doc::live::is_drawn_live(m)
+    })
+}
 
 /// Visit the root and its visible source art until the visitor returns false.
 fn walk_drawn_art<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> bool) -> bool {
@@ -401,7 +440,8 @@ fn walk_drawn_art<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> bool) -> bool
 }
 
 /// Widened stroke reach at this zoom, and whether it depends on placement.
-/// A symbol placement charges the walk to the shared budget.
+/// A symbol placement charges the walk to the shared budget. Offscreen regions keep the reach
+/// that can be measured. Drag bounds give up when the reach cannot be measured.
 fn widened_reach(
     n: &Node,
     stored: bool,
@@ -425,89 +465,161 @@ fn widened_reach(
             }
             known.nodes_left -= 1;
         }
-        if has_unmeasured_effect(m) {
-            return false;
+        // A page crop clips to the box. A crop to the art's bounds can draw wider strokes.
+        if has_unmeasured_effect(m) || matches!(&m.kind, NodeKind::PlacedDocument(p) if p.bounding && symbols.document().images.contains_key(&p.key))
+        {
+            return known.widened_only;
         }
-        reach = reach.max(path_reach(&m.appearance, stored, symbols.document(), known));
+        let mut of_object = path_reach(&m.appearance, stored, symbols.document(), known);
         has_live_art |= vectorcraft_doc::live::is_drawn_live(m);
         match &m.kind {
             NodeKind::Text(t) => {
-                shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), None)));
+                let text_xf = xf * t.xf;
+                shown.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| (art.symbol.as_str(), text_xf, None)));
+                known.outside |= t.runs.iter().any(|r| r.inline.is_some());
                 if m.extras().perspective.is_none()
                     && let Some(appearance) = t.type_path_appearance()
                 {
-                    reach = reach.max(path_reach(appearance, false, symbols.document(), known));
+                    of_object = of_object.max(path_reach(appearance, false, symbols.document(), known));
                 }
-                let text_xf = xf * t.xf;
                 let [a, b, c, d, ..] = text_xf.as_coeffs();
                 let scale = a.hypot(c).max(b.hypot(d));
                 for run in t.runs.iter().filter(|r| r.style.has_stroke()) {
                     depends_on_placement = true;
+                    known.outside |= known.widened_only && symbol_xf.is_some();
                     let stroke = run.style.stroke_layer();
+                    let min_width = min_display_width(&stroke, px, text_xf);
+                    if known.widened_only && !stored {
+                        // An additional uniform scale cancels out of the widened stroke's reach.
+                        let width = px * 0.5 * (scale / text_xf.determinant().abs().sqrt().max(1e-9));
+                        of_object = of_object.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
+                    }
+                    if known.widened_only && stroke.width >= min_width {
+                        continue;
+                    }
                     // An outside stroke reaches its whole width from the glyphs.
-                    let width = (2.0 * stroke.width).max(min_display_width(&stroke, px, text_xf)) * scale;
-                    reach = reach.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
+                    let width = (2.0 * stroke.width).max(min_width) * scale;
+                    of_object = of_object.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
                 }
             }
-            NodeKind::SymbolInstance { symbol, xf } => {
+            NodeKind::SymbolInstance { symbol, xf: placement } => {
                 let e = m.extras();
-                if !e.symbol_overrides.is_empty() || e.repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(m) {
-                    reach = UNMEASURED_REACH;
+                if !known.widened_only
+                    && (!e.symbol_overrides.is_empty() || e.repeater_color.is_some() || vectorcraft_doc::symbol_overrides::scales_art_strokes(m))
+                {
+                    of_object = UNMEASURED_REACH;
                 } else {
-                    shown.push((symbol.as_str(), Some(*xf)));
+                    shown.push((symbol.as_str(), xf * *placement, Some(m)));
                 }
-            }
-            // A page crop clips to the box. A crop to the art's bounds can draw wider strokes.
-            NodeKind::PlacedDocument(p) if p.bounding && symbols.document().images.contains_key(&p.key) => {
-                reach = UNMEASURED_REACH;
             }
             _ => {}
         }
-        reach < UNMEASURED_REACH
+        if of_object >= UNMEASURED_REACH {
+            return known.widened_only;
+        }
+        reach = reach.max(of_object);
+        true
     });
     if !complete {
+        if known.widened_only {
+            return (reach, depends_on_placement);
+        }
         return (UNMEASURED_REACH, false);
     }
-    for (name, placement) in shown {
-        let inline = placement.is_none();
-        let by_xf = known.by_name.get(name);
-        if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&None)) {
+    for (name, placement, instance) in shown {
+        if known.widened_only && known.nodes_left == 0 {
+            break;
+        }
+        let inline = instance.is_none();
+        let placement = if known.widened_only && inline { placement * symbols.document().symbol_natural_xf(name) } else { placement };
+        let slice = if known.widened_only && !inline { symbols.slice_map(name, placement) } else { None };
+        let overridden = instance.filter(|m| !m.extras().symbol_overrides.is_empty() || m.extras().repeater_color.is_some());
+        let scaled = instance.is_some_and(vectorcraft_doc::symbol_overrides::scales_art_strokes);
+        // Overrides change paints, and the guides place art using the whole transform.
+        let cacheable = overridden.is_none() && slice.is_none();
+        let by_xf = known.by_name.get(name).filter(|_| cacheable);
+        // Layout places inline art. Drag bounds also treat 9-slice placement as unknown.
+        let placement_unknown = inline || !known.widened_only && symbols.document().symbol_nine_slice(name).is_some();
+        // Art with unknown placement, instances that scale strokes, and art shown by an object
+        // with effects or live art can be drawn with other stroke widths.
+        let stored = stored && known.widened_only && !placement_unknown && !scaled;
+        if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&(stored, None))) {
             if *r >= UNMEASURED_REACH {
+                if known.widened_only {
+                    continue;
+                }
                 return (UNMEASURED_REACH, false);
             }
             reach = reach.max(*r);
             continue;
         }
-        // Layout places inline art, and 9-slice guides can place art cell by cell.
-        let placement_unknown = inline || symbols.document().symbol_nine_slice(name).is_some();
-        let xf = placement.filter(|_| !placement_unknown).map_or(Affine::IDENTITY, |instance| xf * instance).with_translation(Vec2::ZERO);
+        let xf = if known.widened_only {
+            placement
+        } else if placement_unknown {
+            Affine::IDENTITY
+        } else {
+            placement.with_translation(Vec2::ZERO)
+        };
         let [a, b, c, d, ..] = xf.as_coeffs();
-        let key = Some([a, b, c, d].map(f64::to_bits));
+        let key = (stored, Some([a, b, c, d].map(f64::to_bits)));
         let (of_symbol, depends) = if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&key)) {
             (*r, true)
         } else {
             // Symbol depth checks follow instances. Bound recursion through inline graphics too.
             let depth = inline_depth + u32::from(inline);
             if known.nodes_left == 0 || depth > MAX_INLINE_DEPTH {
-                if symbols.symbol(name).is_none() {
+                if known.widened_only || symbols.symbol(name).is_none() {
                     continue;
                 }
                 return (UNMEASURED_REACH, true);
             }
             let (r, depends) = symbols
-                .measure_art(name, |art| widened_reach(art, false, symbols, Some(xf), known, depth))
-                .unwrap_or_else(|| (if symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
-            known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { None }, r);
+                .measure_art(name, |art| {
+                    let shown = overridden.map(|m| crate::instance_art(art, m));
+                    let art = shown.as_ref().unwrap_or(art.as_ref());
+                    let stored = stored && keeps_stroke_widths(art, known.nodes_left);
+                    if let Some(map) = slice {
+                        let mut left = known.nodes_left;
+                        let mut needs_placement = false;
+                        let complete = walk_drawn_art(art, &mut |n| {
+                            if left == 0 {
+                                return false;
+                            }
+                            left -= 1;
+                            needs_placement |= match &n.kind {
+                                NodeKind::Text(t) => t.runs.iter().any(|r| r.style.has_stroke() || r.inline.is_some()),
+                                NodeKind::SymbolInstance { .. } => true,
+                                _ => false,
+                            };
+                            true
+                        });
+                        if complete && needs_placement {
+                            let boxes = symbols.document().symbol_boxes().quick();
+                            if map.most_placed_with(art, &boxes) <= known.nodes_left as u64 {
+                                let placed = map.place_with(art, &boxes);
+                                return widened_reach(&placed, stored, symbols, Some(Affine::IDENTITY), known, depth);
+                            }
+                        }
+                    }
+                    widened_reach(art, stored, symbols, Some(xf), known, depth)
+                })
+                .unwrap_or_else(|| (if !known.widened_only && symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
+            if cacheable {
+                known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { (stored, None) }, r);
+            }
             (r, depends)
         };
-        if of_symbol >= UNMEASURED_REACH || placement_unknown && depends {
+        if of_symbol >= UNMEASURED_REACH && known.widened_only {
+            continue;
+        }
+        if !known.widened_only && (of_symbol >= UNMEASURED_REACH || placement_unknown && depends) {
             return (UNMEASURED_REACH, false);
         }
         reach = reach.max(of_symbol);
         depends_on_placement |= depends;
     }
     // Live art can transform its source when it draws.
-    if has_live_art && depends_on_placement {
+    if !known.widened_only && has_live_art && depends_on_placement {
         return (UNMEASURED_REACH, false);
     }
     (reach, depends_on_placement)
@@ -549,26 +661,29 @@ fn path_reach(appearance: &Appearance, stored: bool, doc: &Document, known: &mut
         if stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
             continue;
         }
-        let extra = if let Some(brush) = known.brushes.stroke(doc, st) {
-            *known.by_brush.entry(Arc::as_ptr(&brush) as usize).or_insert_with(|| brush_reach(&brush, px))
-        } else {
-            hairline_reach(st, px)
-        };
-        reach = reach.max(extra);
+        known.outside |= st.brush.is_some();
+        reach = reach.max(hairline_reach(st, px));
+        if let Some(brush) = known.brushes.stroke(doc, st) {
+            let widened_only = known.widened_only;
+            reach = reach.max(*known.by_brush.entry(Arc::as_ptr(&brush) as usize).or_insert_with(|| brush_reach(&brush, px, widened_only)));
+        }
     }
     reach
 }
 
-/// Reach of widened strokes in a brush's own paths. Other art can need a whole frame.
-fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64) -> f64 {
-    let mut reach = px / 4.0 * 500.0;
+/// Reach of widened strokes in a brush's own paths. Other art counts for nothing in offscreen
+/// regions and can need a whole frame for drag layers.
+fn brush_reach(brush: &vectorcraft_brush::Brush, px: f64, widened_only: bool) -> f64 {
+    let mut reach = if widened_only { 0.0 } else { px / 4.0 * 500.0 };
     for art in brush.art() {
         art.walk_art(&mut |n| {
             if !matches!(
                 n.kind,
                 NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Image(_)
             ) {
-                reach = UNMEASURED_REACH;
+                if !widened_only {
+                    reach = UNMEASURED_REACH;
+                }
                 return;
             }
             for item in &n.appearance.items {

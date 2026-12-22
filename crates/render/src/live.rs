@@ -617,7 +617,7 @@ impl Renderer {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
             let blends = self.blends_through(a);
-            let bounds = if blends { self.frame_bounds_of(f, a) } else { None };
+            let bounds = if blends { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite {
                 blend,
                 editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, a),

@@ -107,6 +107,273 @@ fn a_group_blend_mode_applies_again_to_the_non_isolated_result() {
     assert_near(render(&d).pixel(50, 50), [o[0], o[1], o[2]], "screened multiply");
 }
 
+/// An open black path with a sharp corner at `x`, 50.5 pointing left, its stroke `width` wide with
+/// a miter that reaches 50 times half the drawn width past the corner.
+fn sharp_corner(d: &mut Document, x: f64, width: f64) -> Node {
+    use craft_geom::{Anchor, PathData, Point, SubPath};
+    let anchors = [(x + 40.0, 49.7), (x, 50.5), (x + 40.0, 51.3)].map(|(x, y)| Anchor::corner(Point::new(x, y)));
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+    let stroke = look.stroke_mut().unwrap();
+    (stroke.join, stroke.miter_limit) = (vectorcraft_doc::LineJoin::Miter, 100.0);
+    Node::path(d.alloc_id(), PathData::single(SubPath::new(anchors.to_vec(), false)), look)
+}
+
+/// A stroke drawn wider than its weight keeps its whole miter in the art drawn offscreen: a group
+/// that blends with its backdrop, a masked object, an element of a knockout group, and an instance
+/// of a symbol.
+#[test]
+fn a_miter_drawn_wider_than_its_stroke_is_whole_in_offscreen_art() {
+    type Make = fn(&mut Document) -> Node;
+    let cases: [(&str, Make); 7] = [
+        ("group", |d| {
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.blend = Blend::Multiply;
+            group(d, vec![n], 0.5, Blend::Normal, false)
+        }),
+        ("blended group", |d| {
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.blend = Blend::Multiply;
+            group(d, vec![n], 1.0, Blend::Multiply, false)
+        }),
+        ("masked object", |d| {
+            let mask = rect(d, Rect::new(0.0, 0.0, 100.0, 100.0), [1.0; 3]);
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            n
+        }),
+        ("knockout group", |d| {
+            let mut n = sharp_corner(d, 50.0, 0.01);
+            n.blend = Blend::Multiply;
+            // The group is drawn over a region the corner's own box does not set.
+            let wide = rect(d, Rect::new(5.0, 5.0, 95.0, 10.0), S);
+            let mut g = group(d, vec![wide, n], 1.0, Blend::Normal, false);
+            g.knockout = Knockout::On;
+            g
+        }),
+        ("symbol instance", |d| {
+            let art = sharp_corner(d, 0.0, 0.01);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Corner".into(), art: Arc::new(art) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::translate((50.0, 0.0)) });
+            n.blend = Blend::Multiply;
+            group(d, vec![n], 0.5, Blend::Normal, false)
+        }),
+        ("scaled symbol stroke", |d| {
+            let art = sharp_corner(d, 0.0, 1.0);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Corner".into(), art: Arc::new(art) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::translate((50.0, 0.0)) });
+            n.scale_art_strokes(0.01);
+            n.blend = Blend::Multiply;
+            group(d, vec![n], 0.5, Blend::Normal, false)
+        }),
+        ("overridden symbol stroke", |d| {
+            let mut art = sharp_corner(d, 0.0, 0.01);
+            art.appearance.set_stroke(Paint::None);
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Corner".into(), art: Arc::new(art) });
+            let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Corner".into(), xf: Affine::translate((50.0, 0.0)) });
+            n.extras_mut().symbol_overrides =
+                vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+            n.blend = Blend::Multiply;
+            group(d, vec![n], 0.5, Blend::Normal, false)
+        }),
+    ];
+    for (what, make) in cases {
+        let d = doc(make);
+        let mut r = Renderer::new();
+        // Zoomed in first: the reach measured there is shorter.
+        let near = Affine::scale(4.0) * Affine::translate((-40.0, -40.0));
+        r.render(&d, 100, 100, near, &RenderOptions::default());
+        let drawn = render_with(&mut r, &d, &RenderOptions::default());
+        let below = drawn.pixel(20, 50);
+        assert_near(below, B, "left of the miter");
+        for x in 40..=46 {
+            assert!(drawn.pixel(x, 50)[0] + 4 < below[0], "{what}: the miter is cut at x {x}: {:?}", drawn.pixel(x, 50));
+        }
+    }
+}
+
+/// Only strokes drawn wider than their weight reach past an object's bounds.
+#[test]
+fn only_widened_strokes_reach_past_the_bounds() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let mut d = Document::new(100.0, 100.0);
+    let typed = |d: &mut Document, stroke_width: f64| {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width, ..Default::default() };
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::ZERO, "A", style))))
+    };
+    let (thick, thin) = (sharp_corner(&mut d, 50.0, 1.0), sharp_corner(&mut d, 50.0, 0.01));
+    let (thick_type, thin_type) = (typed(&mut d, 5.0), typed(&mut d, 0.01));
+    let [thick_art, thin_art] = [("Thick", &thick), ("Thin", &thin)].map(|(name, art)| {
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.into(), art: Arc::new(art.clone()) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::scale(0.1) })
+    });
+    let symbols = d.symbol_boxes();
+    let past = |n: Node, px: f64| crate::changed::widened_past_bounds(&symbols, &n, px).0;
+    let holding = |n: &Node| Node::group(NodeId(900), vec![Arc::new(n.clone())]);
+    let mut scaled = thick_art.clone();
+    scaled.scale_art_strokes(0.01);
+    let mut overridden = thin_art.clone();
+    overridden.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke: Some(Paint::None), ..Default::default() }];
+    assert!(past(holding(&scaled), 1.0) > 0.0, "a scaled stroke is drawn wider");
+    assert_eq!(past(holding(&overridden), 1.0), 0.0, "the override removes the stroke");
+    let together = |a: &Node, b: &Node| Node::group(NodeId(900), vec![Arc::new(a.clone()), Arc::new(b.clone())]);
+    assert!(past(together(&thick_art, &scaled), 1.0) > 0.0, "the scaled instance has its own measurement");
+    assert!(past(together(&overridden, &thin_art), 1.0) > 0.0, "the override does not hide the other instance's stroke");
+    for (thick, thin) in [(thick, thin), (thick_type, thin_type), (thick_art, thin_art)] {
+        assert_eq!(past(holding(&thick), 1.0), 0.0, "no stroke is drawn wider");
+        assert!(past(holding(&thick), 20.0) > 0.0, "zoomed out it is");
+        assert!(past(holding(&thin), 1.0) > 0.0, "a thin stroke is");
+    }
+}
+
+/// A bounding crop inside a symbol does not hide the reach of a thin corner in the same group.
+#[test]
+fn unmeasured_symbol_art_keeps_the_reach_of_a_widened_stroke() {
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, Symbol};
+    let mut d = Document::new(100.0, 100.0);
+    let corner = sharp_corner(&mut d, 50.0, 0.01);
+    let p = PlacedDocument {
+        link: LinkInfo::new("placed.vectorcraft"),
+        key: "placed".into(),
+        bounding: true,
+        page_box: Default::default(),
+        width: 20.0,
+        height: 20.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    d.images.insert(p.key.clone(), ImageBlob::new("application/json", Vec::new()));
+    let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(placed), Arc::new(corner.clone())]);
+    d.symbols.push(Symbol { dynamic: false, name: "Mixed".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mixed".into(), xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    let past = |n: &Node| crate::changed::widened_past_bounds(&symbols, n, 1.0).0;
+    assert!(past(&corner) > 0.0);
+    assert_eq!(past(&instance), past(&corner));
+}
+
+/// A large symbol keeps the reach of its late paths, and exhausting the symbol budget leaves the
+/// reach of ordinary paths available.
+#[test]
+fn corners_inside_and_after_expensive_symbol_art_keep_their_reach() {
+    let mut d = Document::new(100.0, 100.0);
+    // The root and its children fill the 65,536-node symbol budget without any strokes.
+    let children: Vec<_> = (0..65_535).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect();
+    let mut shorter = children[..39_998].to_vec();
+    let art = Node::group(d.alloc_id(), children);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Large".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::IDENTITY });
+    let corner = sharp_corner(&mut d, 50.0, 0.01);
+    let group = Node::group(d.alloc_id(), vec![Arc::new(instance.clone()), Arc::new(corner.clone())]);
+    let symbols = d.symbol_boxes();
+    let past = |n: &Node| crate::changed::widened_past_bounds(&symbols, n, 1.0).0;
+    assert!(past(&corner) > 0.0);
+    assert_eq!(past(&group), past(&corner));
+
+    // The corner is the last child of a 40,000-node symbol.
+    shorter.push(Arc::new(corner.clone()));
+    d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), shorter));
+    let symbols = d.symbol_boxes();
+    let past = |n: &Node| crate::changed::widened_past_bounds(&symbols, n, 1.0).0;
+    assert_eq!(past(&instance), past(&corner));
+}
+
+/// The reach of an inline graphic is measured again when its symbol changes: the text that shows it
+/// stays the same object.
+#[test]
+fn the_reach_of_an_inline_graphic_follows_its_symbol() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut d = Document::new(100.0, 100.0);
+    let art = sharp_corner(&mut d, 0.0, 0.01);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let style = CharStyle { size: 20.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(50.0, 50.0), "", style.clone());
+    t.runs[0] = TextRun::inline(InlineArt::new("Mark"), style);
+    let mut scaled = t.clone();
+    scaled.xf = Affine::scale_non_uniform(4.0, 0.25);
+    let scaled_text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(scaled)));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    assert!(crate::changed::widened_past_bounds(&d.symbol_boxes(), &text, 1.0).1, "the reach is not kept with the text");
+    let mut past = |change: fn(&mut vectorcraft_doc::StrokeLayer)| {
+        let mut art = Node::clone(&d.symbols[0].art);
+        change(art.appearance.stroke_mut().unwrap());
+        d.symbols[0].art = Arc::new(art);
+        crate::changed::widened_past_bounds(&d.symbol_boxes(), &text, 1.0).0
+    };
+    // Layout can scale the graphic down until a thick stroke is drawn wider than its weight.
+    let thick = past(|st| st.width = 1.0);
+    assert!(thick >= 25.0, "a quarter of a pixel times the miter limit: {thick}");
+    let short = past(|st| st.miter_limit = 1.0);
+    assert!(short < thick, "the new miter limit is read: {short}");
+
+    let style = CharStyle {
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 5.0,
+        stroke_join: vectorcraft_doc::LineJoin::Miter,
+        stroke_miter_limit: 100.0,
+        ..Default::default()
+    };
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::ZERO, "A", style))));
+    d.symbols[0].art = Arc::new(art);
+    let typed = crate::changed::widened_past_bounds(&d.symbol_boxes(), &text, 1.0).0;
+    assert!(typed >= 25.0, "a quarter of a pixel times the character miter limit: {typed}");
+    assert!(typed <= thick, "the character stroke's stored weight stays inside the bounds: {typed}");
+    let scaled = crate::changed::widened_past_bounds(&d.symbol_boxes(), &scaled_text, 1.0).0;
+    assert_eq!(scaled - 2.0, 4.0 * (typed - 2.0));
+
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+    let (reach, outside) = crate::changed::widened_past_bounds(&d.symbol_boxes(), &instance, 1.0);
+    assert_eq!(reach, 0.0);
+    assert!(outside, "the character stroke's reach can change with 9-slice scaling");
+}
+
+#[test]
+fn inline_character_strokes_follow_the_symbol_natural_size() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::ZERO, "A", style))));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+    let style = CharStyle::default();
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", style.clone());
+    t.runs[0] = TextRun::inline(InlineArt::new("Mark"), style);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let normal = crate::changed::widened_past_bounds(&d.symbol_boxes(), &text, 1.0).0;
+    d.unknown.insert("symbolSizes".into(), serde_json::json!({ "Mark": [80.0, 5.0] }));
+    let wide = crate::changed::widened_past_bounds(&d.symbol_boxes(), &text, 1.0).0;
+    assert!(wide > normal);
+}
+
+#[test]
+fn character_strokes_in_a_stretched_slice_follow_the_cell() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let mut d = Document::new(100.0, 100.0);
+    let style = CharStyle { size: 10.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(50.0, 50.0), "A", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t.clone())));
+    let frame = rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), B);
+    let art = Node::group(d.alloc_id(), vec![Arc::new(frame.clone()), Arc::new(text.clone())]);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Type", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let xf = Affine::translate((10.0, 20.0)) * Affine::scale_non_uniform(2.0, 1.0);
+    let map = d.symbol_slice_map("Type", xf).unwrap();
+    t.xf = map.one_cell(&text, &d).unwrap() * t.xf;
+    let plain = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+    let symbols = d.symbol_boxes();
+    let past = |n: &Node| crate::changed::widened_past_bounds(&symbols, n, 1.0).0;
+    let expected = past(&plain);
+    assert!(expected > past(&text));
+    assert_eq!(past(&instance), expected);
+
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Letter".into(), art: Arc::new(text) });
+    let nested = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Letter".into(), xf: Affine::IDENTITY });
+    d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(nested)]));
+    let symbols = d.symbol_boxes();
+    assert_eq!(crate::changed::widened_past_bounds(&symbols, &instance, 1.0).0, expected);
+}
+
 #[test]
 fn a_clip_group_does_not_isolate_its_children() {
     let d = doc(|d| {
