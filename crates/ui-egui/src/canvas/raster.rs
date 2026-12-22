@@ -170,26 +170,64 @@ fn tile_origin(view: Affine) -> Option<(i64, i64, f64, f64)> {
     Some((x, y, fx, fy))
 }
 
+/// The columns and rows of the tiles `job`'s view shows; `None` when they are more than the cache
+/// holds.
+fn tiles_in_view(job: &crate::render_worker::Job) -> Option<(std::ops::Range<i64>, std::ops::Range<i64>)> {
+    let (x, y, ..) = tile_origin(job.view)?;
+    if job.w == 0 || job.h == 0 || u64::from(job.w) * u64::from(job.h) * 4 > MAX_KEPT_BYTES as u64 {
+        return None;
+    }
+    let axis = |start: i64, size| {
+        let start = -start;
+        start.div_euclid(TILE_SIDE)..(start + i64::from(size) - 1).div_euclid(TILE_SIDE) + 1
+    };
+    let (xs, ys) = (axis(x, job.w), axis(y, job.h));
+    ((xs.end - xs.start) * (ys.end - ys.start) <= TILE_LIMIT as i64).then_some((xs, ys))
+}
+
 impl CanvasTiles {
+    /// Keep tile `at`. A full cache drops the oldest tile outside the view of `xs` by `ys` first, so
+    /// a tile the view still needs stays.
+    fn keep(&mut self, at: (i64, i64), pixels: Vec<u32>, (xs, ys): (&std::ops::Range<i64>, &std::ops::Range<i64>)) {
+        if self.tiles.len() >= TILE_LIMIT {
+            let index = self.tiles.iter().position(|((tx, ty), _)| !xs.contains(tx) || !ys.contains(ty)).unwrap_or(0);
+            self.tiles.remove(index);
+        }
+        self.tiles.push_back((at, pixels));
+    }
+
+    /// Keep the tiles that lie whole in the frame of `job`, cut from its pixels `words`.
+    fn fill(&mut self, job: &crate::render_worker::Job, words: &[u32]) {
+        let (Some((x, y, ..)), Some((xs, ys))) = (tile_origin(job.view), tiles_in_view(job)) else { return };
+        for ty in ys.clone() {
+            for tx in xs.clone() {
+                let (left, top) = (x + tx * TILE_SIDE, y + ty * TILE_SIDE);
+                let inside = left >= 0 && top >= 0 && left + TILE_SIDE <= i64::from(job.w) && top + TILE_SIDE <= i64::from(job.h);
+                if !inside || self.tiles.iter().any(|(key, _)| *key == (tx, ty)) {
+                    continue;
+                }
+                let rows = words.chunks_exact(job.w as usize).skip(top as usize).take(TILE_SIDE as usize);
+                let pixels = rows.flat_map(|row| &row[left as usize..(left + TILE_SIDE) as usize]).copied().collect();
+                self.keep((tx, ty), pixels, (&xs, &ys));
+            }
+        }
+    }
+
+    /// The frame of `job` composed from tiles, when some of them are kept: the others are rendered.
+    /// They share the stack budget of `renderer`, and so does what it draws after them, until
+    /// [`vectorcraft_render::Renderer::set_stack_spent`] is given 0.
     fn draw(
         &mut self,
         renderer: &mut vectorcraft_render::Renderer,
         job: &crate::render_worker::Job,
     ) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
         let (x, y, fx, fy) = tile_origin(job.view)?;
-        if job.w == 0 || job.h == 0 || u64::from(job.w) * u64::from(job.h) * 4 > MAX_KEPT_BYTES as u64 {
-            return None;
-        }
-        let axis = |start: i64, size| {
-            let start = -start;
-            start.div_euclid(TILE_SIDE)..(start + i64::from(size) - 1).div_euclid(TILE_SIDE) + 1
-        };
-        let (xs, ys) = (axis(x, job.w), axis(y, job.h));
-        if (xs.end - xs.start) * (ys.end - ys.start) > TILE_LIMIT as i64 {
+        let (xs, ys) = tiles_in_view(job)?;
+        if !self.tiles.iter().any(|((tx, ty), _)| xs.contains(tx) && ys.contains(ty)) {
             return None;
         }
         let mut words = vec![0; job.w as usize * job.h as usize];
-        for ty in ys {
+        for ty in ys.clone() {
             for tx in xs.clone() {
                 let at = (tx, ty);
                 let (dx, dy) = (x + tx * TILE_SIDE, y + ty * TILE_SIDE);
@@ -208,6 +246,7 @@ impl CanvasTiles {
                     view[5] = fy - (ty * TILE_SIDE) as f64;
                     let view = Affine::new(view);
                     let part = renderer.render_words(&job.doc, TILE_SIDE as u32, TILE_SIDE as u32, view, &job.opts);
+                    renderer.set_stack_spent(renderer.stack_work());
                     if renderer.stats.view_sized > 0
                         || renderer.stats.stacks_deferred > 0
                         || renderer.stats.contour_fallbacks > 0
@@ -226,10 +265,7 @@ impl CanvasTiles {
                     let len = (right - left) as usize;
                     words[to..to + len].copy_from_slice(&pixels[from..from + len]);
                 }
-                if self.tiles.len() >= TILE_LIMIT {
-                    self.tiles.pop_front();
-                }
-                self.tiles.push_back((at, pixels));
+                self.keep(at, pixels, (&xs, &ys));
             }
         }
         Some(vectorcraft_render::Rendered { width: job.w, height: job.h, pixels: words })
@@ -455,7 +491,9 @@ fn composed_frame(
 /// in a way that depends on its size. That whole frame is kept too, so the first step of the next
 /// pan copies from it. A kept frame holds its pixels only when the worker kept no frame before it or
 /// nothing but the position of the view differs from that frame. A frame after a zoom or an edit
-/// holds none, so it costs no copy, and the first pan step after it renders whole.
+/// holds none, so it costs no copy, and the first pan step after it renders whole. On an infinite
+/// canvas a frame rendered whole also fills the tiles ([`CanvasTiles::fill`]), and a pan that shows
+/// some of them copies them and renders only the others.
 pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option<KeptFrame>, job: &crate::render_worker::Job) -> WorkerFrame {
     r.set_stack_budget(canvas_stack_budget());
     let holds_pixels = kept.as_ref().is_none_or(|k| only_position_differs(k, job));
@@ -463,14 +501,9 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         let same_grid = tile_origin(k.view).zip(tile_origin(job.view)).is_some_and(|(a, b)| (a.2, a.3) == (b.2, b.3));
         (same_grid && only_position_differs(k, job)).then(|| k.tiles.take()).flatten()
     });
-    let use_tiles = job.doc.canvas.is_infinite()
-        && job.key.pixel.is_none()
-        && !job.key.interacting
-        && job.opts.mask_view.is_none()
-        && job.may_keep
-        && job.may_copy;
-    let tiled = if use_tiles { tiles.get_or_insert_with(CanvasTiles::default).draw(r, job).map(|img| (img, 0)) } else { None };
-    let copied = tiled.or_else(|| {
+    let has_tiles = job.doc.canvas.is_infinite() && job.key.pixel.is_none() && !job.key.interacting && job.opts.mask_view.is_none() && job.may_keep;
+    let tiled = tiles.as_mut().filter(|_| has_tiles && job.may_copy).and_then(|t| t.draw(r, job));
+    let copied = tiled.map(|img| (img, 0)).or_else(|| {
         kept.as_ref().and_then(|k| {
             let pan = whole_pixel_pan(k, job)?;
             let parts = exposed_parts(job.w, job.h, pan)?;
@@ -495,6 +528,10 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
         && !contour_fallback
         && img.pixels.len().saturating_mul(4) <= MAX_KEPT_BYTES
         && (img.width, img.height) == (job.w, job.h);
+    // A frame rendered whole gives the next pan its tiles, under the same rule as its pixels.
+    if keeps && has_tiles && holds_pixels && !reused {
+        tiles.get_or_insert_with(CanvasTiles::default).fill(job, &img.pixels);
+    }
     *kept = keeps.then(|| KeptFrame {
         key: job.key.clone(),
         opts: job.opts.clone(),
@@ -506,6 +543,7 @@ pub(crate) fn render_job(r: &mut vectorcraft_render::Renderer, kept: &mut Option
     let width = img.width;
     crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut img.pixels), width, job.view, job.key.over());
     r.set_stack_budget(u64::MAX);
+    r.set_stack_spent(0);
     WorkerFrame { img, contour_fallback, moved, reused, view_sized, deferred }
 }
 
@@ -1487,6 +1525,7 @@ fn reproject_frame(app: &VectorcraftApp, painter: &egui::Painter, view: &CanvasV
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use vectorcraft_doc::NodeKind;
     use vectorcraft_engine::Session;
 
     use super::*;
@@ -1500,27 +1539,140 @@ mod tests {
         let mut job = fixture.jobs.try_recv().expect("infinite canvas queues a frame");
         job.may_copy = true;
         let mut renderer = vectorcraft_render::Renderer::new();
-        let mut kept = None;
-        let whole = renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
-        let mut tiles = CanvasTiles::default();
-        let tiled = tiles.draw(&mut renderer, &job).expect("plain artwork can be tiled");
-        assert_eq!(tiled.pixels, whole.pixels);
+        let mut kept: Option<KeptFrame> = None;
+        // A cold view is rendered whole, so it is not rendered again once still.
         let first = render_job(&mut renderer, &mut kept, &job);
-        assert!(first.reused && kept.as_ref().unwrap().tiles.is_some());
+        assert!(!first.reused);
+        // Only the tiles hold pixels to copy from now on.
+        let frame = kept.as_mut().unwrap();
+        frame.pixels = None;
+        assert!(frame.tiles.as_ref().is_some_and(|t| !t.tiles.is_empty()), "the whole frame fills the tiles");
 
         job.view = Affine::translate((-256.0, 0.0)) * job.view;
         job.key.cx += 256.0;
         let panned = render_job(&mut renderer, &mut kept, &job);
         assert!(panned.reused);
-        let fresh = CanvasTiles::default().draw(&mut renderer, &job).unwrap();
-        let mut pixels = fresh.pixels;
-        crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut pixels), job.w, job.view, job.key.over());
+        let fresh = |renderer: &mut vectorcraft_render::Renderer, job: &crate::render_worker::Job| {
+            let mut pixels = renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts).pixels;
+            crate::display_profile::convert_over(job.display.as_deref(), bytemuck::cast_slice_mut(&mut pixels), job.w, job.view, job.key.over());
+            pixels
+        };
+        let pixels = fresh(&mut renderer, &job);
         assert_eq!(panned.img.pixels, pixels);
 
+        // An edit to art that stays in view: no tile of the earlier revision is shown.
+        let center = (job.key.cx, job.key.cy);
+        fixture.app.run("shape.rectangle", json!({"x": center.0 - 150.0, "y": center.1 - 100.0, "width": 300, "height": 200})).unwrap();
+        job.doc = fixture.app.session.active().unwrap().doc.clone();
         job.key.revision += 1;
         let edited = render_job(&mut renderer, &mut kept, &job);
-        assert!(edited.reused && kept.as_ref().unwrap().key.revision == job.key.revision);
-        assert_eq!(edited.img.pixels, pixels);
+        assert!(!edited.reused && kept.as_ref().unwrap().key.revision == job.key.revision);
+        let edited_pixels = fresh(&mut renderer, &job);
+        assert_ne!(edited_pixels, pixels, "the edit shows in view");
+        assert_eq!(edited.img.pixels, edited_pixels);
+    }
+
+    /// A one-tile pan of a view that fills the tile cache renders only the tiles it exposes: the
+    /// tiles the view still shows stay in the cache while the new ones are added.
+    #[test]
+    fn a_pan_of_a_full_tile_cache_keeps_the_tiles_still_in_view() {
+        let mut fixture = OverWorkerFrame::new(12.0);
+        fixture.app.run("document.setup", json!({"canvas":"infinite"})).unwrap();
+        fixture.look_at(1.0, Point::new(200.0, 150.0));
+        fixture.frame(12.0);
+        let mut job = fixture.jobs.try_recv().expect("infinite canvas queues a frame");
+        // An aligned 2048 by 2048 view: 64 tiles, the cache's limit.
+        let side = TILE_SIDE as u32 * 8;
+        (job.w, job.h) = (side, side);
+        let mut coeffs = job.view.as_coeffs();
+        (coeffs[4], coeffs[5]) = (0.0, 0.0);
+        job.view = Affine::new(coeffs);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let mut tiles = CanvasTiles::default();
+        // Pixels no render draws mark what comes from the cache.
+        let mark = 0x0102_0304;
+        let tile = (TILE_SIDE * TILE_SIDE) as usize;
+        tiles.fill(&job, &vec![mark; side as usize * side as usize]);
+        assert_eq!(tiles.tiles.len(), TILE_LIMIT);
+
+        // The art moves right: the column exposed on the left comes first in each row.
+        job.view = Affine::translate((TILE_SIDE as f64, 0.0)) * job.view;
+        let panned = tiles.draw(&mut renderer, &job).expect("plain artwork can be tiled");
+        let cached = panned.pixels.iter().filter(|p| **p == mark).count();
+        assert_eq!(cached, (TILE_LIMIT - 8) * tile, "only the exposed column is rendered");
+        assert_eq!(tiles.tiles.len(), TILE_LIMIT);
+    }
+
+    /// The tiles of a frame share its stack budget: a tile may use what the tiles before it left,
+    /// so stacks that fit the budget in a whole frame fit it in tiles too, and stacks past it do
+    /// not, whether one tile or two show them.
+    #[test]
+    fn the_tiles_of_a_frame_share_its_stack_budget() {
+        let mut fixture = OverWorkerFrame::new(12.0);
+        fixture.app.run("document.setup", json!({"canvas":"infinite"})).unwrap();
+        fixture.look_at(1.0, Point::new(200.0, 150.0));
+        fixture.frame(12.0);
+        let mut job = fixture.jobs.try_recv().expect("infinite canvas queues a frame");
+        (job.w, job.h) = (TILE_SIDE as u32 * 8, TILE_SIDE as u32 * 8);
+        job.view = Affine::IDENTITY;
+        // The page of two stacks lies in the first of the 64 tiles; the upper stack `dx` to its
+        // right. Every document has its own `tone`, so no stack's pixels are kept from another's.
+        let canvas = job.doc.canvas;
+        let stacks = |dx: f64, tone: f32| {
+            let mut doc = crate::testing::two_stacks();
+            doc.canvas = canvas;
+            let mut images = Vec::new();
+            doc.walk(|n| {
+                if matches!(n.kind, NodeKind::Image(_)) {
+                    images.push(n.id);
+                }
+            });
+            assert_eq!(images.len(), 4);
+            for (i, id) in images.into_iter().enumerate() {
+                let node = doc.node_mut(id).unwrap();
+                let color = vectorcraft_color::Color::rgb(0.3, tone, if i % 2 == 0 { 0.2 } else { 0.8 });
+                node.extras_mut().colorize = Some(Box::new(vectorcraft_color::Paint::solid(color)));
+                if let NodeKind::Image(image) = &mut node.kind
+                    && i >= 2
+                {
+                    image.xf = Affine::translate((dx, 0.0)) * image.xf;
+                }
+            }
+            std::sync::Arc::new(doc)
+        };
+        // The last tile, which shows no art, is kept: the others are rendered.
+        let tiles = || CanvasTiles { tiles: [((7, 7), vec![0; (TILE_SIDE * TILE_SIDE) as usize])].into() };
+        // Two images 400 pixels square, and two 200 pixels square.
+        let lower = 400 * 400 * 2;
+        let both = lower + 200 * 200 * 2;
+        for (dx, tone) in [(0.0, 0.31), (TILE_SIDE as f64 + 50.0, 0.33)] {
+            job.doc = stacks(dx, tone);
+            let mut renderer = vectorcraft_render::Renderer::new();
+            renderer.set_stack_budget(both);
+            let drawn = tiles().draw(&mut renderer, &job);
+            assert!(drawn.is_some(), "both stacks fit the frame's budget, the upper one {dx} to the right");
+            assert_eq!(renderer.stack_work(), both);
+
+            job.doc = stacks(dx, tone + 0.01);
+            let mut renderer = vectorcraft_render::Renderer::new();
+            renderer.set_stack_budget(both - 1);
+            let drawn = tiles().draw(&mut renderer, &job);
+            assert!(drawn.is_none(), "both stacks pass the frame's budget, the upper one {dx} to the right");
+            // Drawn whole after the tiles, the frame has what they left: the upper stack waits.
+            renderer.render_words(&job.doc, job.w, job.h, job.view, &job.opts);
+            assert!(renderer.stats.stacks_deferred > 0, "the upper stack waits for a later frame");
+            assert_eq!(renderer.stack_work(), lower, "the upper stack is not made");
+        }
+        // The next frame has its whole budget again.
+        TEST_STACK_BUDGET.with(|b| b.set(both - 1));
+        (job.key.w, job.key.h, job.may_copy) = (job.w, job.h, true);
+        job.doc = stacks(0.0, 0.35);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let (key, opts, view) = (job.key.clone(), job.opts.clone(), job.view);
+        let mut kept = Some(KeptFrame { key, opts, view, pixels: None, tiles: Some(tiles()) });
+        assert!(render_job(&mut renderer, &mut kept, &job).deferred, "the upper stack waits");
+        assert!(!render_job(&mut renderer, &mut kept, &job).deferred, "the next frame makes it");
+        TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
     }
 
     #[test]

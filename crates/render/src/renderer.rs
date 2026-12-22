@@ -195,6 +195,7 @@ impl Renderer {
             bilevel: HashMap::new(),
             stack_work: 0,
             stack_budget: u64::MAX,
+            stack_spent: 0,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -557,6 +558,19 @@ impl Renderer {
         self.stack_budget = budget;
     }
 
+    /// Start the frames drawn from now on with `spent` of their budget ([`Self::set_stack_budget`])
+    /// already used, for a view drawn in several frames that share one budget: pass
+    /// [`Self::stack_work`] after each of them, and 0 before the next view.
+    pub fn set_stack_spent(&mut self, spent: u64) {
+        self.stack_spent = spent;
+    }
+
+    /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
+    /// before it ([`Self::set_stack_spent`]).
+    pub fn stack_work(&self) -> u64 {
+        self.stack_work
+    }
+
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
@@ -579,7 +593,7 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.placed_frame = None;
-        self.stack_work = 0;
+        self.stack_work = self.stack_spent;
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
