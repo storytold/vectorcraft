@@ -1033,6 +1033,7 @@ impl CharChange {
         // Another font: none of the old one's versions or Variable Font settings.
         if self.font.is_some() || self.style.is_some() {
             st.font_version = None;
+            st.font_postscript = None;
             st.font_axes.clear();
         }
         if let Some(v) = &self.font_axes {
@@ -1216,8 +1217,10 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
     };
     let text: Vec<_> = chars(before).zip(chars(runs)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
     let mut rest = text.as_slice();
-    // Byte ranges that keep a font (family, style, version and Variable Font settings).
-    let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_axes.clone());
+    // Byte ranges that keep a font (family, style, version, kept PostScript name and Variable Font
+    // settings).
+    let font =
+        |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_postscript.clone(), st.font_axes.clone());
     let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
     for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
         let (cluster, after) = rest.split_at(len.min(rest.len()));
@@ -1259,6 +1262,7 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
             st.font_family.clone_from(&old.font_family);
             st.font_style.clone_from(&old.font_style);
             st.font_version.clone_from(&old.font_version);
+            st.font_postscript.clone_from(&old.font_postscript);
             st.font_axes.clone_from(&old.font_axes);
         });
     }

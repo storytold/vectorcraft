@@ -480,6 +480,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             font_style: s.font_style.clone(),
             // The font record's version (`/5`) names the face; whether it comes back is `font_kept`'s.
             font_version: s.font_version.clone(),
+            // A kept PostScript name is the font record's name, which the reader keeps again.
+            font_postscript: s.font_postscript.clone(),
             size: s.size,
             leading: s.leading,
             tracking: s.tracking.round(),
@@ -620,7 +622,8 @@ struct FontRecord {
     version: String,
 }
 
-/// The font the font set names for style `st`: an installed face's PostScript name, its version
+/// The font the font set names for style `st`: the PostScript name the style keeps
+/// ([`CharStyle::font_postscript`]), when it keeps one and has no Variable Font settings; else an installed face's PostScript name, its version
 /// for a variable font or when the name alone gives the reader another installed copy, and for a
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
@@ -635,10 +638,15 @@ struct FontRecord {
 ///
 /// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_name(st: &CharStyle) -> FontRecord {
+    let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
+    // Type that keeps the name an opened file gave a font that isn't installed names that font,
+    // unless it has Variable Font settings: those are written with the face it is drawn in.
+    if let Some(name) = st.font_postscript.as_ref().filter(|_| st.font_axes.is_empty()) {
+        return record(name.clone());
+    }
     let db = vectorcraft_text::FontDb::global();
     let (family, style) = db.canonical(&st.font_family, &st.font_style);
     // The face of that family and style (the font database gives a fallback face for others).
-    let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
     match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
             // A static face whose PostScript name is also an installed variable font's named
@@ -714,29 +722,32 @@ fn fixed(v: f32) -> i64 {
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
 /// A static face whose record names a variable instance (#6756) reads back as that variable face,
 /// so it isn't kept. A family named by another of its names may come back under the family's own
-/// name ([`FontDb::canonical`]), which counts as itself.
+/// name ([`FontDb::canonical`]), which counts as itself. A style that keeps a PostScript name
+/// ([`CharStyle::font_postscript`]) comes back as itself only when the reader keeps that name too.
 ///
 /// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {
     let record = font_name(st);
     let version = crate::import::record_version(&record.version);
-    let (family, style, read) = crate::import::document_font(&record.name, version, None);
+    let (family, style, read, kept) = crate::import::document_font_kept(&record.name, version, None);
     let db = vectorcraft_text::FontDb::global();
     let face = |family: &str, style: &str, version: Option<&str>| db.face_version(family, style, version).map(|f| f.id());
     let named = |f: &str, s: &str| family == f && style == s;
     let (own_family, own_style) = db.canonical(&st.font_family, &st.font_style);
     (named(&st.font_family, &st.font_style) || named(&own_family, &own_style))
         && face(&family, &style, read.as_deref()) == face(&st.font_family, &st.font_style, st.font_version.as_deref())
+        && (st.font_postscript.is_none() || kept == st.font_postscript)
 }
 
 /// The font fields of a style, as [`ResolvedFonts`] keeps what they resolve to: the family, style
-/// and version, and each Variable Font setting as the bits of its value, so two settings that
+/// version and kept PostScript name, and each Variable Font setting as the bits of its value, so two settings that
 /// differ are two keys even where they are written as one number.
 #[derive(PartialEq, Eq, Hash)]
 struct FontKey {
     family: String,
     style: String,
     version: Option<String>,
+    postscript: Option<String>,
     axes: Vec<(String, u64)>,
 }
 
@@ -746,6 +757,7 @@ impl FontKey {
             family: st.font_family.clone(),
             style: st.font_style.clone(),
             version: st.font_version.clone(),
+            postscript: st.font_postscript.clone(),
             axes: st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect(),
         }
     }
