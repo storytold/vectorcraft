@@ -629,19 +629,31 @@ pub fn pattern_paint(name: &str) -> Paint {
 }
 
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
-/// Type's type path counts with its own fills and strokes.
+/// Type counts with the fills and strokes of its characters and of its type path.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
         _ => &[],
     };
-    n.appearance.items.iter().chain(type_path).any(|it| {
+    let items = n.appearance.items.iter().chain(type_path).any(|it| {
         let p = match it {
             AppearanceItem::Fill(f) => &f.paint,
             AppearanceItem::Stroke(s) => &s.paint,
         };
-        matches!(p, Paint::Pattern { pattern, .. } if name.is_none_or(|nm| nm == pattern))
-    })
+        paints_with(p, name)
+    });
+    items || characters_use_pattern(n, name)
+}
+
+/// Whether `p` is pattern `name` (any pattern for `None`).
+fn paints_with(p: &Paint, name: Option<&str>) -> bool {
+    matches!(p, Paint::Pattern { pattern, .. } if name.is_none_or(|nm| nm == pattern))
+}
+
+/// Whether the characters of type `n` have a fill or stroke of pattern `name` (any pattern for
+/// `None`). False for every other object.
+pub fn characters_use_pattern(n: &Node, name: Option<&str>) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| paints_with(&r.style.fill, name) || paints_with(&r.style.stroke, name)))
 }
 
 /// Whether the node, its descendants or the art of the opacity masks that move with them
@@ -656,10 +668,24 @@ pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
     uses(n, MaskScope::default())
 }
 
+/// The number of objects at and under `n`, and in the art of the opacity masks that move with them
+/// ([`MaskScope`]), with a pattern fill or stroke: those whose tiles [`transform_patterns_only`] and
+/// [`transform_character_patterns`] move.
+pub fn count_patterned_with_linked_masks(n: &Node) -> usize {
+    fn count(n: &Node, outer: MaskScope) -> usize {
+        let scope = outer.at(n);
+        usize::from(uses_pattern(n, None))
+            + n.extras().mask.as_deref().filter(|m| scope.moves(m)).map_or(0, |m| count(&m.art, scope.mask_art()))
+            + n.children().into_iter().flatten().map(|c| count(c, scope)).sum::<usize>()
+    }
+    count(n, MaskScope::default())
+}
+
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
 /// everything inside it, the art of the opacity masks that move with it ([`MaskScope`]) included,
 /// and the art stays where it is. A generated art object keeps the move, so its art drawn again has
-/// its tiles moved too.
+/// its tiles moved too. The tiles on the characters of type stay on them:
+/// [`transform_character_patterns`] moves those.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
     fn transform(n: &mut Node, m: Affine, outer: MaskScope) {
         let scope = outer.at(n);
@@ -680,7 +706,8 @@ pub fn transform_patterns_only(n: &mut Node, m: Affine) {
 }
 
 /// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
-/// type's type path included.
+/// type's type path included. The pattern paints of type's characters are placed in the type's own
+/// space, so they follow its transform and are left out ([`transform_character_patterns`]).
 pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
     // Without pattern paints there is nothing to change: don't copy the shared appearance.
     let patterned = |it: &AppearanceItem| {
@@ -695,6 +722,29 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
         && let Some(ap) = t.type_path_paint.as_deref_mut()
     {
         move_pattern_tiles(ap.items.iter_mut(), m);
+    }
+}
+
+/// Apply `m`, a transform of the space `n` is stored in, to the pattern placement of every pattern
+/// paint of the characters of type `n`, which stay where they are. A placement is in the type's own
+/// space, so it takes `m` through the type's transform; one that would not be finite (the type is
+/// flattened to a line or a point) stays as it is. Other objects have nothing to change.
+pub fn transform_character_patterns(n: &mut Node, m: Affine) {
+    if !characters_use_pattern(n, None) {
+        return;
+    }
+    let NodeKind::Text(t) = &mut n.kind else { return };
+    let in_type = t.xf.inverse() * m * t.xf;
+    for style in t.runs.iter_mut().map(|r| &mut r.style) {
+        let sources = [style.fill_plate_source.as_deref_mut(), style.stroke_plate_source.as_deref_mut()].into_iter().flatten();
+        for p in [&mut style.fill, &mut style.stroke].into_iter().chain(sources) {
+            if let Paint::Pattern { xf, .. } = p {
+                let moved = in_type * *xf;
+                if moved.is_finite() {
+                    *xf = moved;
+                }
+            }
+        }
     }
 }
 
@@ -2885,6 +2935,32 @@ mod tests {
         }
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "First"));
         assert!(cycled.iter().filter_map(|copy| copy.children()?.first()?.name.as_deref()).any(|name| name == "Second"));
+    }
+
+    /// The tiles on characters take a transform of the document through the type's own transform;
+    /// type flattened to a line keeps them as they are, with finite placements.
+    #[test]
+    fn character_tiles_take_a_transform_through_the_types_own() {
+        let pattern = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("not type") };
+            let Paint::Pattern { xf, .. } = &t.runs[0].style.fill else { panic!("not a pattern") };
+            *xf
+        };
+        let typed = |xf: Affine| {
+            let mut t = crate::TextObject::point(Point::ZERO, "A", crate::CharStyle { fill: pattern_paint("Dots"), ..Default::default() });
+            t.xf = xf;
+            Node::new(crate::NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let mut n = typed(Affine::scale(2.0));
+        assert!(uses_pattern(&n, None) && uses_pattern(&n, Some("Dots")) && !uses_pattern(&n, Some("Lines")));
+        transform_character_patterns(&mut n, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&n), Affine::translate((5.0, 2.0)));
+        // The object's own paints are none, so this has nothing to move.
+        transform_pattern_paints(&mut n, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&n), Affine::translate((5.0, 2.0)));
+        let mut flat = typed(Affine::scale_non_uniform(1.0, 0.0));
+        transform_character_patterns(&mut flat, Affine::translate((10.0, 4.0)));
+        assert_eq!(pattern(&flat), Affine::IDENTITY);
     }
 
     #[test]

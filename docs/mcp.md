@@ -2919,8 +2919,10 @@ A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
 says "gradients or meshes that meet transparency are written as images: see the flattener preset".
 Transparent art too complex to divide into regions is one opaque image clipped to the outlines of the art, each contour
-clipped on its own when the whole is too complex for its clipping path. When an outline on an exported page still can't
-be followed exactly, a warning says "transparent art is too complex to outline exactly: its opaque image can cover gaps
+clipped on its own when the whole is too complex for its clipping path. An opaque image is also clipped to the pixels its
+art paints, so gaps in masked art, art with effects, meshes, pattern fills, gradients that fade out and see-through
+images stay open. When an outline on an exported page can't be followed exactly, or the painted pixels have more than
+524,288 corners, a warning says "transparent art is too complex to outline exactly: its opaque image can cover gaps
 in the art, which simpler paths or clipping paths avoid".
 In the Save PDF dialog, the Custom… button beside Flattener preset sets `flattener` (`ui.savePdfDialog` keeps a
 `flattener` it is given, and refuses one it can't read). PDF
@@ -14026,8 +14028,9 @@ for example "no brush selected".
 In `ui.brushOptions`, art, scatter and pattern brushes in Hue Shift mode show a live brush preview. With
 the Key Color eyedropper active, click the preview artwork to sample its source color and return to the previous tool.
 
-Edit › Keyboard Shortcuts and `shortcuts.list` leave out a command with no default shortcut when a key press cannot
-run it: no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
+`shortcuts.list` and the CSV file of `shortcuts.exportText` leave out a command with no shortcut when a key press
+cannot run it. The table in Edit › Keyboard Shortcuts still lists it, with an empty shortcut. Such a command has no
+default shortcut, no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
 
 - a query with a menu path, such as `swatch.unused`;
 - a command with a menu path whose params doc has a required field (one with no `?` and no `=` default), such as
@@ -14050,14 +14053,17 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `links.placementOptions`, `links.unembed`, `livePaint.gapOptions`, `object.blend.createSpine`,
   `object.blend.setEasing`, `object.intertwine.arrange`, `object.objectsOnPath.options`, `object.puppetWarp.pins`,
   `object.repeater.geometry.apply`, `object.setBounds`, `object.setLiveShape`, `object.setOverprint`,
-  `object.setProps`, `object.slice.select`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`,
-  `paint.setStroke`, `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
+  `object.setProps`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`, `paint.setStroke`,
+  `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
   `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`, `stroke.setAdvanced`,
   `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle`, `threeD.mapArt` and `type.ruby`;
+- `object.slice.select` and `variable.highlight`, which clear the choice when they run without a slice or a variable
+  (Select › Object › Slices, `select.object.slices`, selects the slices). The Command Palette leaves them out too, and
+  `toolbar.addCommand` refuses them. A toolbar saved with a button for one loads without the button;
 - `symbol.new`, which the Symbols panel's New Symbol button and its New Symbol… menu item run through the Symbol
   Options dialog.
 
-They list such a command while the user has changed its shortcut (`overridden: true` in `shortcuts.list`), and
+They list such a command while the user has given it a shortcut (`overridden: true` in `shortcuts.list`), and
 `shortcuts.set` can change or clear it. When every menu bar item that runs a command gives it the same params, a
 shortcut for that command runs what a click on the item runs: Object › Path › Clean Up…, Print Ink Fixes… and Edit ›
 Find and Replace… open their dialogs. When another command asks for the values that such a command needs, a shortcut on
@@ -14066,9 +14072,9 @@ the command that needs them runs the one that asks: `swatch.library.save` opens 
 DXF, `document.save` runs File › Save, and `links.unembed` asks where to write the selected embedded images (the web
 downloads them). When the command that asks is not available, nothing opens and the status bar says why. While the
 Home screen covers the document, a shortcut on a command that acts on the document does nothing. A shortcut on any
-other command that these two lists name, such as `object.align`, runs nothing, and the status bar says that the
-command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-`edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
+other command that these two lists name, such as `object.align` or `object.slice.select`, runs nothing, and the status
+bar says that the command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`,
+`assets.settings.set`, `edit.undoGroup.begin`, `edit.undoGroup.end`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
@@ -14169,8 +14175,8 @@ have are drawn in another font the app has loaded, when one has them. The layout
 
 The CSV file is UTF-8 with a byte order mark, with CRLF line ends and fields quoted as
 [RFC 4180](https://www.rfc-editor.org/rfc/rfc4180.txt) describes. Its header row is `Group,Command,Shortcut` in every
-UI language. Each row the dialog lists has one record, in the sheet's groups and with names and shortcuts in the UI
-language, and a row with no shortcut has an empty Shortcut field. A field that starts with `=`, `+`, `-` or `@` and has
+UI language. Each row `shortcuts.list` gives for the set has one record, in the sheet's groups and with names and
+shortcuts in the UI language, and a row with no shortcut has an empty Shortcut field. A field that starts with `=`, `+`, `-` or `@` and has
 more after it, or that starts with a tab or a carriage return, starts with an apostrophe (`'`).
 
 ```json
@@ -21696,8 +21702,12 @@ flips of the Transform panel and the Properties panel's Transform section send i
 and `patterns` (true for `pattern` and `both`) to `object.setBounds`, `object.rotate`, `object.shear` and
 `object.reflect`; agents pass those switches themselves. Until then (`default`, also after `prefs.reset`) they send
 neither, so pattern tiles follow `transformPatternTiles`, and the menu checks Transform Both while it is on and
-Transform Object Only while it is off. Use Registration Point for Symbol is the
-`useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
+Transform Object Only while it is off. With `objects` false and `patterns` true, a transform command moves the tiles
+of the pattern fills and strokes of type's characters too, and so does `pattern.transform`. Both also move the tiles
+in the art of the opacity masks that move with an object, and generated art keeps the move when
+`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects in that mask art. With
+`objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
+Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
 (after a flip the art's top-left corner is the box's top-right one), give `reference` as the box's point nearest it
 and turn, shear and flip about it (`origin`). Show on Shape Creation is the `showOnShapeCreation` preference (off
@@ -22860,7 +22870,9 @@ describes the three choices). Without `mode` it reads the setting; both return `
 give every new blend a straight spine between the key centers, as before, whatever its key objects are. Never makes blends without a spine: their steps sit where a straight spine puts them, and
 `object.blend.info` reports `hasSpine: false` and no `spine`. Such a blend has no easing (`easingType` and `ramp` are
 refused, and the Blend panel dims Type and Ramp), Reverse Spine and the `object.blend.spine.*` commands refuse it
-("the blend has no spine"), and Release gives back its keys with no spine path. Replace Spine gives it a spine. The
+("the blend has no spine"), and Release gives back its keys with no spine path. Replace Spine
+(`object.blend.replaceSpine`) gives it a spine; for any blend, a selected path whose first subpath has no length, such as
+one of a single anchor, is refused ("Replace Spine: the selected path has no length") and stays in the document. The
 setting is kept with the preferences, is not an undo step and does not change blends already made, and
 `object.blend.make {createSpine}` chooses for one new blend. Any other value is refused ("`mode` must be one of auto,
 always, never") and changes nothing. A blend saved without a spine keeps `noSpine` in the native file; `.ai` and
@@ -23628,7 +23640,10 @@ limit is exceeded. This is an approximation; the stroked paths do not exactly re
 The command is always available through automation. Its desktop menu entry, Object › Plug-ins › Path Precision Tools ›
 Centerline…, is hidden by default. Preferences › Plug-ins & Scratch Disks › Plug-ins › Show Centerline Command
 (`prefs.set {key: "showCenterlineCommand", value: true}`) shows it. The dialog offers Preview; Cancel restores the
-opening artwork, and OK commits one undo step.
+opening artwork, and OK commits one undo step. The desktop app traces the preview in the background: the artwork or the
+last preview stays on show until the new one is ready, changing `tolerance`, `minimumBranchLength` or `variableWidth`
+cancels the trace of the old values, and the status bar shows why a preview was refused, again when the refused
+values return while other values are traced. OK waits for the trace of the dialog's values.
 
 Path Precision Tools is a built-in add-on for exact anchor and path work: its commands are `addon.pathtools.*`, and in
 the desktop app it lives in Object › Plug-ins › Path Precision Tools, in its Anchor Inspector panel
