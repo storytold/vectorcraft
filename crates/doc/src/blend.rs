@@ -698,6 +698,12 @@ fn merged_profile_positions(x: &WidthProfile, y: &WidthProfile) -> (Vec<f64>, bo
 
 impl PreparedProfile {
     fn new(x: Option<&WidthProfile>, y: Option<&WidthProfile>, max_points: Option<usize>) -> Self {
+        Self::sampled(x, y, max_points, false)
+    }
+
+    /// [`Self::new`], where `between` takes samples between the positions of two profiles that have
+    /// points at the same positions too.
+    fn sampled(x: Option<&WidthProfile>, y: Option<&WidthProfile>, max_points: Option<usize>, between: bool) -> Self {
         let uniform = uniform_profile();
         let (x, y) = (x.unwrap_or(&uniform), y.unwrap_or(&uniform));
         let (mut at, smooth) = merged_profile_positions(x, y);
@@ -705,7 +711,7 @@ impl PreparedProfile {
         // both curves' shapes where the other profile's points and steps change the tangents. Two
         // profiles with points at the same positions and the same wrapping behavior need none
         // (so a preset on both keys stays it).
-        let same_positions = same_profile_positions(x, y);
+        let same_positions = !between && same_profile_positions(x, y);
         if let Some(limit) = max_points
             && !same_positions
             && at.len() > limit
@@ -1902,7 +1908,20 @@ impl FoldWidthSource {
     }
 }
 
+/// Whether the curve through the `prepared` knots can differ from the key's `source` curve: knots
+/// were added or moved, or the key's contour has its anchors at other fractions than the fold.
+/// Differences within the `1e-12` of [`same_profile_positions`] do not count.
+fn fold_changes_curve(prepared: Option<&WidthProfile>, source: Option<&FoldWidthSource>, (from, to): FractionMap<'_>) -> bool {
+    let same_anchors = || from.len() == to.len() && from.iter().zip(to).all(|(p, q)| (p - q).abs() <= 1e-12);
+    let unchanged = |prepared: &WidthProfile, source: &FoldWidthSource| {
+        prepared.is_even() || (source.start == 0.0 && same_anchors() && same_profile_positions(prepared, &source.profile))
+    };
+    prepared.zip(source).is_some_and(|(prepared, source)| !unchanged(prepared, source))
+}
+
 /// Prepare a blended row from the moved knots, reading between each key's knots on its source curve.
+/// Keys with knots at the same positions are read between them too where preparing the fold changed
+/// either curve.
 fn prepare_fold_profile(
     open: &StrokeLayer,
     closed: &StrokeLayer,
@@ -1915,7 +1934,8 @@ fn prepare_fold_profile(
     }
     let (open, closed) = (open.profile.as_ref(), closed.profile.as_ref());
     let (a, b, open_side) = if closed_side == Side::B { (open, closed, Side::A) } else { (closed, open, Side::B) };
-    let mut profile = PreparedProfile::new(a, b, None);
+    let between = fold_changes_curve(open, sources.0, (to, to)) || fold_changes_curve(closed, sources.1, (from, to));
+    let mut profile = PreparedProfile::sampled(a, b, None, between);
     read_fold_widths(&mut profile.samples, open, sources.0, open_side, (to, to));
     read_fold_widths(&mut profile.samples, closed, sources.1, closed_side, (to, from));
     Some(profile)
@@ -6203,14 +6223,21 @@ fn profiles_cost_nothing(points: usize) -> bool {
 /// Step weight of the width profiles in a step between keys drawn as `a` and `b`, read as the keys
 /// store them.
 fn appearance_profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> usize {
-    profile_weight(a, b, closure, closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open)
+    profile_weight(a, b, closure, closure.1 == StrokeClosure::Open && closure.0 != StrokeClosure::Open, &[])
 }
 
 /// [`appearance_profile_weight`], where `folds` says whether an open front key's profile is still
-/// to run out and back against a closed back key. It already does in a pair prepared for its steps.
-fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure), folds: bool) -> usize {
+/// to run out and back against a closed back key. It already does in a pair prepared for its steps,
+/// whose sample tables are `prepared` ([`prepare_appearance_profiles`]).
+fn profile_weight(
+    a: &Appearance,
+    b: &Appearance,
+    closure: (StrokeClosure, StrokeClosure),
+    folds: bool,
+    prepared: &[Option<PreparedProfile>],
+) -> usize {
     // Short and thinned profiles count at most the free tuples, so `alone` they cost nothing.
-    let stroke_tuples = |x: &StrokeLayer, y: &StrokeLayer, alone: bool| {
+    let stroke_tuples = |x: &StrokeLayer, y: &StrokeLayer, row: usize, alone: bool| {
         let nx = x.profile.as_ref().map_or(0, |p| p.points.len());
         let ny = y.profile.as_ref().map_or(0, |p| p.points.len());
         // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
@@ -6231,6 +6258,9 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
         let thinned = (xs - ys).abs() > 1e-12 && closure.0 != StrokeClosure::Mixed && closure.1 != StrokeClosure::Mixed;
         // Thinned profiles get added samples only while they fit MAX_BLEND_PROFILE_POINTS.
         if !thinned {
+            if let Some(profile) = prepared.get(row).and_then(Option::as_ref) {
+                return profile.samples.len();
+            }
             let uniform = uniform_profile();
             return unlimited_profile_samples(x.profile.as_ref().unwrap_or(&uniform), y.profile.as_ref().unwrap_or(&uniform));
         }
@@ -6242,8 +6272,9 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
         a.items
             .iter()
             .zip(&b.items)
-            .map(|(x, y)| match (x, y) {
-                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => profile_tuple_weight(stroke_tuples(x, y, true)),
+            .enumerate()
+            .map(|(row, (x, y))| match (x, y) {
+                (AppearanceItem::Stroke(x), AppearanceItem::Stroke(y)) => profile_tuple_weight(stroke_tuples(x, y, row, true)),
                 _ => 0,
             })
             .sum()
@@ -6256,7 +6287,7 @@ fn profile_weight(a: &Appearance, b: &Appearance, closure: (StrokeClosure, Strok
         // copied whole (out and back when an open key blends with a closed one) or switched in
         // halfway.
         let top = match (a.stroke(), b.stroke()) {
-            (Some(x), Some(y)) => stroke_tuples(x, y, lower == 0),
+            (Some(x), Some(y)) => stroke_tuples(x, y, 0, lower == 0),
             (None, Some(y)) => {
                 let ny = profile_points(y);
                 if folds { ny.saturating_mul(2) } else { ny }
@@ -6518,7 +6549,7 @@ impl StepCount {
             None => {
                 let prof = match strokes {
                     StepStrokes::Own => appearance_profile_weight(&a.appearance, &b.appearance, closure),
-                    StepStrokes::Turned(pair) => profile_weight(&pair.a.appearance, &pair.b.appearance, pair.closure, false),
+                    StepStrokes::Turned(pair) => profile_weight(&pair.a.appearance, &pair.b.appearance, pair.closure, false, &pair.profiles),
                     StepStrokes::Scaled(cut) => scaled_profile_weight(a, b, cut),
                 };
                 self.node(a, true).max(self.node(b, true)).saturating_add(prof.saturating_sub(node_profile_weight(a).max(node_profile_weight(b))))
@@ -8244,6 +8275,42 @@ mod tests {
         assert!((left - 1.59375).abs() < 1e-6 && (right - 1.59375).abs() < 1e-6, "{left}, {right}");
     }
 
+    /// A regular polygon key of `count` corners that starts at its top. Its width profile has the
+    /// `widths` at the corners with those numbers (`count` is the end of the path), and two points
+    /// where a corner is listed twice.
+    fn polygon_key(count: u32, widths: &[(usize, f64)]) -> Node {
+        let corners = (0..count).map(|i| f64::from(i) * 2.0 * PI / f64::from(count));
+        let corners: Vec<(f64, f64)> = corners.map(|a| (300.0 + 50.0 * a.sin(), 50.0 - 50.0 * a.cos())).collect();
+        let mut key = stroked_key(&corners, true, |_| {});
+        let at = anchor_fractions(&key.path_data().unwrap().subpaths[0]).unwrap();
+        key.appearance.stroke_mut().unwrap().profile = Some(WidthProfile { points: widths.iter().map(|&(i, w)| (at[i], w, w)).collect() });
+        key
+    }
+
+    /// Two keys whose width points land in the same places, once each has readings at its anchors,
+    /// are still read between them on their own curves.
+    #[test]
+    fn folded_keys_with_width_points_in_the_same_places_read_their_source_curves() {
+        // Out and back, the line has anchors at 0, 1/8, 1/4, 1/2, 3/4 and 7/8, and width points at
+        // 1/4 and 3/4 and on both sides of its far end at 1/2, as the hexagon has at its corners.
+        let line = stroked_key(&[(0.0, 0.0), (0.0, 25.0), (0.0, 50.0), (0.0, 100.0)], false, |s| {
+            s.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 0.0, 0.0)] });
+        });
+        let hexagon = polygon_key(6, &[(0, 0.0), (2, 1.0), (3, 0.0), (3, 0.0), (4, 1.0), (6, 0.0)]);
+        for (a, b, line_first) in [(&line, &hexagon, true), (&hexagon, &line, false)] {
+            let blend = Lerp::new(a, b, (Some(0), Some(0)));
+            let [x, y] = [&blend.a, &blend.b].map(|n| n.appearance.stroke().unwrap().profile.as_ref().unwrap());
+            assert!(same_profile_positions(x, y), "{x:?}, {y:?}");
+            // Half way to the second anchor of either key is a quarter of the way to its widest point.
+            for (closed_weight, at) in [(0.0, 1.0 / 16.0), (1.0, 1.0 / 12.0)] {
+                let step = blend.at(if line_first { closed_weight } else { 1.0 - closed_weight });
+                let profile = step.appearance.stroke().unwrap().profile.as_ref().unwrap();
+                let (left, right) = profile.at(at);
+                assert!((left - 0.296875).abs() < 1e-6 && (right - 0.296875).abs() < 1e-6, "{closed_weight}: {left}, {right}, {profile:?}");
+            }
+        }
+    }
+
     /// A uniform line still blends the closed profile's reading at a corner between its knots.
     #[test]
     fn a_uniform_line_keeps_the_closed_keys_corner_widths() {
@@ -8469,7 +8536,7 @@ mod tests {
             let to = ordered([0.0, 0.125e-6, 1.5e-6, 1.75e-6, 1.0]);
             let samples = ordered([0.0, 0.5e-6, 1.125e-6, 1.625e-6, 1.7e-6]);
             let moved = samples.map(|f| moved_fraction(f, &from, &to));
-            assert!(moved.windows(2).all(|pair| pair[0] < pair[1]), "{moved:?}");
+            assert!(moved.is_sorted_by(|a, b| a < b), "{moved:?}");
             for (f, m) in samples.into_iter().zip(moved) {
                 if off_seam_places(f) {
                     assert!(off_seam_places(m), "{moved:?}");
@@ -12610,6 +12677,22 @@ mod tests {
         assert!((2 * points..2 * points + 100).contains(&drawn), "{drawn}");
         let cost = profile_tuple_weight(drawn);
         assert_eq!(step_costs(&[Arc::new(back), Arc::new(front)], &BlendSpec::default()), vec![1 + cost]);
+    }
+
+    /// Folded keys with width points in the same places are charged for the samples read between them.
+    #[test]
+    fn folded_width_points_in_the_same_places_are_charged_for_their_samples() {
+        let points: Vec<(f64, f64)> = (0..=100).map(|i| (0.0, f64::from(i))).collect();
+        let line = stroked_key(&points, false, |s| s.profile = Some(WidthProfile::taper_end()));
+        let polygon = polygon_key(200, &[(0, 1.0), (100, 2.0), (100, 1.0), (200, 2.0)]);
+        let blend = Lerp::new(&line, &polygon, (Some(0), Some(0)));
+        let [x, y] = [&blend.a, &blend.b].map(|n| n.appearance.stroke().unwrap().profile.as_ref().unwrap());
+        assert!(same_profile_positions(x, y), "{x:?}, {y:?}");
+        let drawn = blend.at(0.5).appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
+        let cost = profile_tuple_weight(drawn);
+        assert!(cost > 0, "{drawn}");
+        let spec = BlendSpec { starts: vec![Some(0); 2], ..Default::default() };
+        assert_eq!(step_costs(&[Arc::new(line), Arc::new(polygon)], &spec), vec![1 + cost]);
     }
 
     /// A short profile of an open key gains points both when it runs out and back against a closed
