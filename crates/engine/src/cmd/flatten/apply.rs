@@ -2537,15 +2537,7 @@ impl<'a> SymbolScan<'a> {
         self.patterns_direct.contains(name) || self.patterns_prepared.contains(name)
     }
 
-    /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
-    fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
-        self.draws_transparent_symbol_at(n, false)
-    }
-
-    fn draws_transparent_symbol_at(&mut self, n: &Node, painted_clip: bool) -> bool {
-        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
-            return false;
-        }
+    fn collect_node_patterns(&mut self, n: &Node, painted_clip: bool) {
         if !self.doc.patterns.is_empty() {
             for item in &n.appearance.items {
                 if !item.visible() || item.paint().is_none() || matches!(item, AppearanceItem::Stroke(s) if s.width <= 0.0) {
@@ -2594,6 +2586,18 @@ impl<'a> SymbolScan<'a> {
                 }
             }
         }
+    }
+
+    /// [`symbol_art_shows_transparency`] for visible instances in `n` and their symbol art.
+    fn draws_transparent_symbol(&mut self, n: &Node) -> bool {
+        self.draws_transparent_symbol_at(n, false)
+    }
+
+    fn draws_transparent_symbol_at(&mut self, n: &Node, painted_clip: bool) -> bool {
+        if !n.visible || matches!(n.kind, NodeKind::Layer { template: true, .. } | NodeKind::Path { guide: true, .. }) {
+            return false;
+        }
+        self.collect_node_patterns(n, painted_clip);
         // A compound paints its combined geometry with its own appearance, not its members' paints.
         if matches!(n.kind, NodeKind::Compound { .. }) {
             return false;
