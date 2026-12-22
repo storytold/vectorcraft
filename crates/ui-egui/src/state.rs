@@ -1053,6 +1053,9 @@ pub struct UiState {
     /// Families starred in the font menus (the ★ filter shows only these).
     #[serde(default)]
     pub favorite_fonts: Vec<String>,
+    /// Sample text choice for the standalone font family dropdowns.
+    #[serde(default)]
+    pub font_sample_text: Option<String>,
     /// Engine preferences (Edit → Preferences), persisted alongside the UI state.
     #[serde(default)]
     pub engine_prefs: Value,
@@ -1877,6 +1880,7 @@ impl Default for UiState {
             recent_commands: vec![],
             command_uses: Default::default(),
             favorite_fonts: vec![],
+            font_sample_text: None,
             engine_prefs: Value::Null,
             original_editor: Default::default(),
             color_guide: Default::default(),
