@@ -2171,26 +2171,12 @@ fn a_placed_eps_file_included_in_an_ai_files_editing_data_draws_without_its_file
     assert!(near(shown(&s), blue), "the page's art: {:?} {r}", shown(&s));
 }
 
-/// A synthetic EPS file that includes another placed EPS file, `depth` levels deep.
-fn nested_included_eps(depth: usize) -> String {
-    let prolog = "/Lb {10 {pop} repeat} def /Ln {pop} def /LB {} def /A {pop} def /` {gsave 5 {pop} repeat concat} def /~ {grestore} def";
-    let mut eps = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n1 0 0 setrgbcolor\n10 20 40 30 rectfill\n%%EOF\n".to_string();
-    for _ in 0..depth {
-        eps = format!(
-            "%!PS-Adobe-3.0 EPSF-3.0\n%%Creator: VectorCraft\n%AI5_FileFormat 4.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n\
-             %%BeginProlog\n{prolog}\n%%EndProlog\n%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Back) Ln\n0 A\n\
-             [1 0 0 1 0 0] 10 20 50 50 (art.eps) `\n%%BeginDocument: art.eps\n{eps}%%EndDocument\n~\nLB\n%AI5_EndLayer--\nshowpage\n%%EOF\n"
-        );
-    }
-    eps
-}
-
 /// Open checks and drawing must not recursively multiply each other's work.
 #[test]
 fn placed_eps_files_included_open_work_is_bounded() {
     let dir = Folder::new("placed-eps-open-work");
     let path = dir.file("deep.eps");
-    write(&path, nested_included_eps(12).as_bytes());
+    write(&path, vectorcraft_testkit::ai::nested_included_eps(12).as_bytes());
     let mut s = session();
     let drawings = crate::cmd::place::document::DOCUMENT_READS.with(std::cell::Cell::get);
     let checks = vectorcraft_eps::included_eps_reads();
@@ -2211,7 +2197,7 @@ fn placed_eps_files_included_open_work_is_bounded() {
 fn placed_eps_files_included_300_deep_open() {
     let dir = Folder::new("placed-eps-300-deep");
     let path = dir.file("deep.eps");
-    write(&path, nested_included_eps(300).as_bytes());
+    write(&path, vectorcraft_testkit::ai::nested_included_eps(300).as_bytes());
     let mut s = session();
     open(&mut s, &path);
     let mut placed = 0;

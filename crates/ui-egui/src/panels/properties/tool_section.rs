@@ -7,11 +7,13 @@ use craft::keymap::CommandRef;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::form::Field;
+use craft::ui::patterns::form_dialogs::{Param, ParamRows};
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Context, Event, Id, ImeEvent, Key, RawInput, Shape, Ui, ViewportId};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use vectorcraft_tools::distort::liquify::LiquifyKind;
+use vectorcraft_tools::settings::SYMBOLISM;
 
 use crate::VectorcraftApp;
 
@@ -64,7 +66,7 @@ impl EditTarget {
         self.document == now.document
             && self.tool == now.tool
             && match key {
-                "width" | "height" => self.unit == now.unit && self.bare_points == now.bare_points,
+                "width" | "height" | "diameter" => self.unit == now.unit && self.bare_points == now.bare_points,
                 "intensity" => self.pressure == now.pressure,
                 _ => true,
             }
@@ -104,12 +106,14 @@ fn panel_shows_options(app: &VectorcraftApp) -> bool {
     crate::panel_docking::panel_body_shown(app, "properties") && eligible(app)
 }
 
-/// Draws the Liquify fields and the button that opens the active tool's dialog.
+/// Draws the active tool's supported fields and the button that opens its dialog.
 pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tool = app.session.tool_id();
     super::section(tl!("Tool Options")).show(ui, |ui, _| {
         if let Some(kind) = LiquifyKind::parse(tool) {
             liquify_fields(app, ui, kind);
+        } else if SYMBOLISM.contains(&tool) {
+            symbolism_fields(app, ui, tool);
         }
         Button::command(CommandRef::with_params("tool.options", json!({ "tool": tool })))
             .label(tl!("Tool Options…"))
@@ -128,33 +132,145 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
     let EditTarget { tool: target, unit, bare_points, pressure, .. } = edit_target;
     let length_target = (target, unit, bare_points);
     let lengths = crate::canvas::rulers::general_lengths(app);
-    let mut set = Map::new();
-    let mut draft = app
-        .ui
-        .properties_panel
-        .tool_draft
-        .take()
-        .filter(|draft| draft.target.holds(draft.key, &edit_target) && opts[draft.key].as_f64() == draft.before);
-    let mut edited = |key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<Option<bool>>, to_option: fn(f64) -> f64| {
-        let before = opts[key].as_f64();
+    let mut edits = ToolEdits::begin(app, &opts, edit_target);
+    for (key, name) in [("width", tl!("Width")), ("height", tl!("Height"))] {
+        let now = opts[key].as_f64();
+        Field::new(name).show(ui, |ui, _| {
+            let field = NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(length_target);
+            let (out, text) = show_number(ui, field);
+            edits.edited(key, now, &out, text, |v| v);
+        });
+    }
+    // The tool keeps Intensity as a fraction. The field shows a whole percentage, as the dialog does, and sets the one shown.
+    let intensity = opts["intensity"].as_f64().map(|v| (v * 100.0).round());
+    Field::new(tl!("Intensity")).show(ui, |ui, _| {
+        let field = NumberField::new(tl!("Intensity"), Bind::given(intensity))
+            .unit_kind(UnitKind::Percent)
+            // The dialog's range.
+            .range(1.0..=100.0)
+            .whole_steps()
+            .commit_decimals(0)
+            .enabled(!pressure)
+            .scrub_by_label()
+            // A value typed is also dropped when Use Pressure Pen dims the field, and when the saved fraction changes
+            // without changing the whole percentage shown.
+            .edit_target((target, pressure, opts["intensity"].as_f64().map(f64::to_bits)));
+        let (out, text) = show_number(ui, field);
+        edits.edited("intensity", intensity, &out, text, |v| v.round() / 100.0);
+    });
+    if kind == LiquifyKind::Twirl {
+        let now = opts["rate"].as_f64();
+        Field::new(tl!("Twirl Rate")).show(ui, |ui, _| {
+            let field = NumberField::new(tl!("Twirl Rate"), Bind::given(now))
+                .unit_kind(UnitKind::Degrees)
+                .range(-180.0..=180.0)
+                .scrub_by_label()
+                .edit_target(target);
+            let (out, text) = show_number(ui, field);
+            edits.edited("rate", now, &out, text, |v| v);
+        });
+    }
+    if kind.has_affects() {
+        let now = opts["complexity"].as_f64();
+        Field::new(tl!("Complexity")).show(ui, |ui, _| {
+            let field = NumberField::new(tl!("Complexity"), Bind::given(now)).range(0.0..=15.0).step(1.0).scrub_by_label().edit_target(target);
+            let (out, text) = show_number(ui, field);
+            edits.edited("complexity", now, &out, text, |v| v);
+        });
+    }
+    edits.finish(app);
+}
+
+/// The active Symbolism tool's shared brush settings and the rows appropriate to that tool.
+fn symbolism_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &str) {
+    let opts = app.session.tool_options_of(tool);
+    let target = EditTarget::of(app);
+    let lengths = crate::canvas::general_lengths(app);
+    let mut rows = crate::dialogs::symbolism_options::params(lengths);
+    let pressure: Vec<_> = rows.iter().filter(|row| row.key == "usePressure").cloned().collect();
+    rows.retain(|row| !matches!(row.key.as_str(), "tool" | "diameter" | "intensity" | "usePressure" | "density"));
+    let mut edits = ToolEdits::begin(app, &opts, target);
+
+    let diameter = opts["diameter"].as_f64();
+    Field::new(tl!("Diameter")).show(ui, |ui, _| {
+        let field = NumberField::length(tl!("Diameter"), Bind::given(diameter), lengths).range(2.0..=2000.0).scrub_by_label().edit_target((
+            tool,
+            target.unit,
+            target.bare_points,
+        ));
+        let (out, text) = show_number(ui, field);
+        edits.edited("diameter", diameter, &out, text, |v| v);
+    });
+    symbolism_number(ui, &mut edits, "intensity", tl!("Intensity"), tool != "symbolSprayer");
+    ui.push_id("symbolism-pressure", |ui| symbolism_choices(ui, &pressure, &mut edits));
+    symbolism_number(ui, &mut edits, "density", tl!("Symbol Set Density:").trim_end_matches([':', '：', ' ', '\u{a0}']), true);
+    ui.push_id("symbolism-options", |ui| symbolism_choices(ui, &rows, &mut edits));
+    edits.finish(app);
+}
+
+fn symbolism_number(ui: &mut Ui, edits: &mut ToolEdits<'_>, key: &'static str, name: &'static str, enabled: bool) {
+    let value = edits.opts[key].as_f64();
+    Field::new(name).show(ui, |ui, _| {
+        let field =
+            NumberField::new(name, Bind::given(value)).range(1.0..=10.0).enabled(enabled).scrub_by_label().edit_target((edits.target.tool, key));
+        let (out, text) = show_number(ui, field);
+        edits.edited(key, value, &out, text, |v| v);
+    });
+}
+
+/// Reuse the dialog's choice and checkbox rows, including the active-tool conditions.
+fn symbolism_choices(ui: &mut Ui, rows: &[Param], edits: &mut ToolEdits<'_>) {
+    let mut values = edits.opts.as_object().cloned().unwrap_or_default();
+    values.insert("tool".into(), json!(edits.target.tool));
+    let mut fields = crate::dialogs::form::fields_of(rows, &values);
+    let out = ParamRows::new(tl!("Symbolism Tools Options"), rows, Bind::bound(&mut fields)).show(ui);
+    let changed = crate::dialogs::form::json_of(rows, &fields);
+    for key in out.edited {
+        if let Some(value) = changed.get(&key).filter(|value| edits.opts.get(&key) != Some(*value)) {
+            edits.set.insert(key, value.clone());
+        }
+    }
+}
+
+/// The pending numeric field and committed tool settings for one pass of Tool Options.
+struct ToolEdits<'a> {
+    opts: &'a Value,
+    target: EditTarget,
+    set: Map<String, Value>,
+    draft: Option<ToolDraft>,
+}
+
+impl<'a> ToolEdits<'a> {
+    fn begin(app: &mut VectorcraftApp, opts: &'a Value, target: EditTarget) -> Self {
+        let draft = app
+            .ui
+            .properties_panel
+            .tool_draft
+            .take()
+            .filter(|draft| draft.target.holds(draft.key, &target) && opts[draft.key].as_f64() == draft.before);
+        Self { opts, target, set: Map::new(), draft }
+    }
+
+    fn edited(&mut self, key: &'static str, shown: Option<f64>, out: &NumberOutput, text: Option<Option<bool>>, to_option: fn(f64) -> f64) {
+        let before = self.opts[key].as_f64();
         let events = &out.edit.events;
         if let Some(value) = events.committed().copied().flatten().map(to_option)
             && before != Some(value)
         {
-            set.insert(key.to_owned(), json!(value));
+            self.set.insert(key.to_owned(), json!(value));
         }
 
-        let current = draft.as_ref().is_some_and(|draft| draft.key == key);
+        let current = self.draft.as_ref().is_some_and(|draft| draft.key == key);
         let update = match events.last() {
             Some(EditEvent::Update { value, .. }) => Some(*value),
             None | Some(EditEvent::Begin { .. }) => None,
             Some(_) => {
-                draft = draft.take().filter(|draft| draft.key != key);
+                self.draft = self.draft.take().filter(|draft| draft.key != key);
                 return;
             }
         };
         if out.rejected || out.edit.rejected || out.escaped || out.submitted || out.text_lost_focus {
-            draft = draft.take().filter(|draft| draft.key != key);
+            self.draft = self.draft.take().filter(|draft| draft.key != key);
         } else if current || update.is_some() {
             let text = match text {
                 // Retain the draft when the clipped field receives no input that could edit its text.
@@ -174,57 +290,14 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, kind: LiquifyKind) {
             };
             // Keep the edit after an expression or a blank withdraws its number.
             let value = value.map(to_option).filter(|value| before != Some(*value));
-            draft = Some(ToolDraft { target: edit_target, key, value, before, shown: true });
+            self.draft = Some(ToolDraft { target: self.target, key, value, before, shown: true });
         }
-    };
-    for (key, name) in [("width", tl!("Width")), ("height", tl!("Height"))] {
-        let now = opts[key].as_f64();
-        Field::new(name).show(ui, |ui, _| {
-            let field = NumberField::length(name, Bind::given(now), lengths).range(0.5..=10_000.0).scrub_by_label().edit_target(length_target);
-            let (out, text) = show_number(ui, field);
-            edited(key, now, &out, text, |v| v);
-        });
     }
-    // The tool keeps Intensity as a fraction. The field shows a whole percentage, as the dialog does, and sets the one shown.
-    let intensity = opts["intensity"].as_f64().map(|v| (v * 100.0).round());
-    Field::new(tl!("Intensity")).show(ui, |ui, _| {
-        let field = NumberField::new(tl!("Intensity"), Bind::given(intensity))
-            .unit_kind(UnitKind::Percent)
-            // The dialog's range.
-            .range(1.0..=100.0)
-            .whole_steps()
-            .commit_decimals(0)
-            .enabled(!pressure)
-            .scrub_by_label()
-            // A value typed is also dropped when Use Pressure Pen dims the field, and when the saved fraction changes
-            // without changing the whole percentage shown.
-            .edit_target((target, pressure, opts["intensity"].as_f64().map(f64::to_bits)));
-        let (out, text) = show_number(ui, field);
-        edited("intensity", intensity, &out, text, |v| v.round() / 100.0);
-    });
-    if kind == LiquifyKind::Twirl {
-        let now = opts["rate"].as_f64();
-        Field::new(tl!("Twirl Rate")).show(ui, |ui, _| {
-            let field = NumberField::new(tl!("Twirl Rate"), Bind::given(now))
-                .unit_kind(UnitKind::Degrees)
-                .range(-180.0..=180.0)
-                .scrub_by_label()
-                .edit_target(target);
-            let (out, text) = show_number(ui, field);
-            edited("rate", now, &out, text, |v| v);
-        });
-    }
-    if kind.has_affects() {
-        let now = opts["complexity"].as_f64();
-        Field::new(tl!("Complexity")).show(ui, |ui, _| {
-            let field = NumberField::new(tl!("Complexity"), Bind::given(now)).range(0.0..=15.0).step(1.0).scrub_by_label().edit_target(target);
-            let (out, text) = show_number(ui, field);
-            edited("complexity", now, &out, text, |v| v);
-        });
-    }
-    app.ui.properties_panel.tool_draft = draft.map(|draft| ToolDraft { shown: true, ..draft });
-    if !set.is_empty() {
-        set_options(app, target, set);
+    fn finish(self, app: &mut VectorcraftApp) {
+        app.ui.properties_panel.tool_draft = self.draft.map(|draft| ToolDraft { shown: true, ..draft });
+        if !self.set.is_empty() {
+            set_options(app, self.target.tool, self.set);
+        }
     }
 }
 
