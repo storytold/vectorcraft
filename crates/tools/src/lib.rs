@@ -587,6 +587,20 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// A closed triangle through (100, 100), (200, 130) and (140, 200), whose box is
+    /// [`doc_with_rect`]'s: its sides lie at 16.70°, 130.60° and 248.20° from the page's right
+    /// (y down), so a turn of -16.70°, -40.60° or -68.20° (or that plus a multiple of 90°) puts one
+    /// level.
+    pub fn doc_with_tilted_triangle() -> (Document, NodeId) {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let corners = [Point::new(100.0, 100.0), Point::new(200.0, 130.0), Point::new(140.0, 200.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        d.insert(Some(l), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        (d, id)
+    }
+
     /// Adds `path` to `d`'s first layer, on top, as a guide object (a path made into a guide).
     pub fn add_guide_object(d: &mut Document, path: craft_geom::PathData) -> NodeId {
         let (l, id) = (d.layers[0].id, d.alloc_id());
@@ -996,6 +1010,7 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_level_guides: false,
             snap_to_last_location: false,
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),

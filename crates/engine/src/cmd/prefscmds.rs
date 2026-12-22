@@ -326,6 +326,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("drawingSpacingGuides", "Smart Guides", "Display Options", "Drawing Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
+    p!("rotationLevelGuides", "Smart Guides", "Display Options", "Level Guides While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
     p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
