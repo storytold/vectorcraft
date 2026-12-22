@@ -382,21 +382,24 @@ impl<'a> Writer<'a> {
     /// image whose file can't be read as its preview. The image's size is the asset's.
     fn image(&mut self, img: &vectorcraft_doc::ImageObject) -> Option<CoKind> {
         let blob = img.pixels.clone().or_else(|| self.doc.images.get(&img.key).map(|b| Arc::new(b.clone())))?;
-        let stored_len = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => proxy.len(),
-            ("image/png" | "image/jpeg", _) => blob.bytes.len(),
-            _ => 0,
+        let stored = match (blob.mime.as_str(), &blob.proxy) {
+            (_, Some(proxy)) if blob.bytes.is_empty() => Some(("image/png", proxy.as_ref())),
+            (mime @ ("image/png" | "image/jpeg"), _) => Some((mime, blob.bytes.as_ref())),
+            _ => None,
         };
-        if stored_len > self.offer_limit {
-            self.stored_image_bytes = usize::MAX;
-            return None;
-        }
-        let (mime, bytes) = match (blob.mime.as_str(), &blob.proxy) {
-            (_, Some(proxy)) if blob.bytes.is_empty() => ("image/png".to_string(), proxy.to_vec()),
-            ("image/png" | "image/jpeg", _) => (blob.mime.clone(), blob.bytes.to_vec()),
-            _ => ("image/png".to_string(), repng(&blob)?),
+        let dimensions = |bytes: &[u8]| image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok();
+        let (mime, bytes, (w, h)) = if let Some((mime, bytes)) = stored {
+            let size = dimensions(bytes)?;
+            if bytes.len() > self.offer_limit {
+                self.stored_image_bytes = usize::MAX;
+                return None;
+            }
+            (mime.to_string(), bytes.to_vec(), size)
+        } else {
+            let bytes = repng(&blob)?;
+            let size = dimensions(&bytes)?;
+            ("image/png".to_string(), bytes, size)
         };
-        let (w, h) = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
         let asset = self.store_image(mime, bytes)?;
         let mut image = co::Image::new(asset, w, h);
         image.link = img.link.as_ref().map(|l| ImageLink { uri: file_uri(&l.path) });
