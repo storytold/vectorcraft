@@ -188,7 +188,7 @@ fn render(doc: &mut Document, nodes: Vec<Node>, region: Rect, scale: f64, anti_a
 }
 
 /// The note for an image that couldn't be decoded and drew nothing.
-pub(crate) const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
+pub const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
 
 /// The note for pixels drawn since [`vectorcraft_render::decode_failures`] stood at `failed`, when
 /// an image among them couldn't be decoded and so drew nothing; `None` otherwise.
