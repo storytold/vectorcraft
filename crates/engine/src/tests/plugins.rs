@@ -3031,6 +3031,7 @@ fn a_folder_queued_behind_the_stored_plugins_replaces_one_with_its_id() {
 fn a_query_runs_while_the_plugins_load() {
     let id = "test.engine.background.query";
     assert!(crate::waits_for_plugin_loads("plugin.list") && !crate::waits_for_plugin_loads("document.info"));
+    assert!(!crate::waits_for_plugin_loads("plugin.capabilities"));
     let (folder, path) = store_with("plugin-background-query", id);
     let held = HeldLoad::new(path);
     let mut s = session();
