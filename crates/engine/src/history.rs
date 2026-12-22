@@ -1104,7 +1104,10 @@ impl History {
         }
         if let Some(e) = self.undo.iter().find(|e| saved.entered_by(e)) {
             // The state may have been replaced since ([`History::rebind_bookmarks`]).
-            saved.before = Some(e.doc.clone());
+            // The returns held past this one started from the same state when they entered from it.
+            if let Some(was) = saved.before.clone().filter(|was| !Arc::ptr_eq(was, &e.doc)) {
+                saved.rebind(Arc::as_ptr(&was), &e.doc);
+            }
         }
         self.symbol_edit_return = saved;
     }

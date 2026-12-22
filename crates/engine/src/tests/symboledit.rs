@@ -405,12 +405,44 @@ fn canceling_a_group_moves_a_trimmed_return_to_the_replaced_state() {
 
 #[test]
 fn entering_again_and_again_holds_a_limited_number_of_returns() {
+    let max = crate::cmd::symboledit::MAX_RETURNS;
     let (mut s, first, _) = undone_entry_over_a_redo_step();
-    for _ in 0..crate::cmd::symboledit::MAX_RETURNS + 2 {
+    let steps = s.doc().unwrap().history.undo.len();
+    for _ in 0..max + 2 {
         run(&mut s, "symbol.edit", json!({"id": first.0}));
         run(&mut s, "edit.undo", json!({}));
     }
-    assert_eq!(s.doc().unwrap().history.symbol_edit_return.chain().count(), crate::cmd::symboledit::MAX_RETURNS);
+    assert_eq!(s.doc().unwrap().history.symbol_edit_return.chain().count(), max);
+    // Every entry Redo still reaches is taken back when it is left without an edit.
+    for _ in 0..max {
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Redo enters the mode");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    assert!(s.doc().unwrap().history.redo.is_empty());
+}
+
+#[test]
+fn canceling_a_group_that_left_symbol_editing_moves_the_earlier_returns_to_the_replaced_state() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    let spacing = s.prefs.gridline_every + 10.0;
+    run(&mut s, "prefs.set", json!({"values": {"gridlineEvery": spacing}}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 5, "y": 5, "width": 5, "height": 5}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "the group's edits are taken back");
+
+    run(&mut s, "symbol.exitEditing", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let h = &s.doc().unwrap().history;
+    assert_eq!((h.undo.len(), h.redo.len()), (steps, 1));
 }
 
 #[test]

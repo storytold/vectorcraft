@@ -149,8 +149,12 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     let saved = &st.history.symbol_edit_return;
     let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
     let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
-    if back.chain().nth(MAX_RETURNS).is_some() {
-        back.cut_after(MAX_RETURNS);
+    // The oldest return kept lets its redo steps go: they hold the entering step of the return that goes.
+    if back.chain().nth(MAX_RETURNS).is_some()
+        && let Some(oldest) = back.link_mut(MAX_RETURNS - 1)
+    {
+        oldest.redo = Arc::default();
+        oldest.outer = None;
     }
     let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
