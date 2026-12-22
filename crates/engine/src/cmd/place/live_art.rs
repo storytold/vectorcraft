@@ -1,6 +1,7 @@
 //! The art of the placed documents that a live object shows, for expanding the object: its images,
-//! symbols, patterns, swatches, brushes and composite fonts join a copy of the document as placing
-//! the files without Link brings them in ([`super::adopt`]), before the object is evaluated.
+//! symbols, patterns, swatches, brushes, graph designs and composite fonts join a copy of the
+//! document as placing the files without Link brings them in ([`super::adopt`]), before the object
+//! is evaluated.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;

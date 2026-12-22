@@ -3118,6 +3118,67 @@ fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_
     }
 }
 
+/// Placing a file without Link, Break Link and Expand Envelope bring in the design that a graph of
+/// the file draws its columns with, under a free name where the document has another of that name,
+/// as one undo step. New data draws the columns with it again.
+#[test]
+fn placed_graphs_keep_the_designs_of_their_file() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let coin = |s: &mut Session, c: [u8; 3]| {
+        let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(c));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Coin".into(), art: Arc::new(art) });
+        d.raise_next_id(1000);
+    };
+    let dir = Folder::new("placed-graph-designs");
+    let src = dir.file("sales.vectorcraft");
+    let mut s = session();
+    coin(&mut s, RED);
+    let graph = json!({"type": "column", "x": 100, "y": 75, "width": 200, "height": 150, "csv": ",2024\nQ1,3\nQ2,5"});
+    let id = s.execute("graph.create", &graph).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    save(&mut s, &src);
+
+    for way in ["place", "break link", "envelope"] {
+        let mut s = session();
+        coin(&mut s, BLUE);
+        if way == "place" {
+            s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
+        } else {
+            let id = place(&mut s, &src);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            if way == "break link" {
+                s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            } else {
+                s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+                s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+                s.execute("object.envelope.expand", &json!({})).unwrap();
+            }
+        }
+        // The design of each name, by its fill.
+        let designs = |s: &Session| -> Vec<(String, Paint)> {
+            s.doc().unwrap().doc.graph_designs.iter().map(|g| (g.name.clone(), g.art.appearance.fill_paint())).collect()
+        };
+        let solid = |[r, g, b]: [u8; 3]| Paint::solid(Color::rgb8(r, g, b));
+        assert_eq!(designs(&s), [("Coin".to_owned(), solid(BLUE)), ("Coin 2".to_owned(), solid(RED))], "{way}");
+        let mut graphs = vec![];
+        s.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.as_deref().map(|g| (n.id, g.series_columns.clone()))));
+        let [(graph, columns)] = graphs.as_slice() else { panic!("{way}: one graph") };
+        assert_eq!(columns.iter().flatten().map(|c| c.design.as_str()).collect::<Vec<_>>(), ["Coin 2"], "{way}");
+
+        s.execute("select.set", &json!({"ids": [graph.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": graph.0, "csv": ",2024\nQ1,4\nQ2,1"})).unwrap();
+        let mut fills = vec![];
+        s.doc().unwrap().doc.node(*graph).unwrap().walk(&mut |n| fills.push(n.appearance.fill_paint()));
+        assert!(fills.contains(&solid(RED)) && !fills.contains(&solid(BLUE)), "{way}: {fills:?}");
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(designs(&s), [("Coin".to_owned(), solid(BLUE))], "{way}: one undo step");
+    }
+}
+
 /// The document at 1 px per point over white, as RGBA rows.
 fn picture(s: &Session) -> Vec<u8> {
     vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels
