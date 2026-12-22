@@ -310,19 +310,177 @@ fn a_translucent_knockout_group_reads_back_as_one_group() {
 }
 
 /// Elements whose opacity defines their knockout shape knock out less than a PDF knockout group
-/// knocks out: each is drawn through one soft mask of the elements above it, so that 200 of them
-/// still read back, every one of them.
+/// knocks out, and leave as much of the art below as they do drawn over it: they need no masks,
+/// and 200 of them read back, every one of them.
 #[test]
-fn elements_whose_opacity_defines_their_knockout_shape_are_drawn_through_one_mask_each() {
+fn elements_whose_opacity_defines_their_knockout_shape_are_drawn_over_each_other() {
     let d = knockout_squares(200, true, false);
     let r = export_with_report(&d, &PdfOptions::default()).unwrap();
     assert!(!r.warnings.iter().any(|w| w.contains("knockout")), "{:?}", r.warnings);
-    assert!(!text(&d).contains("/Ktrue"));
-    let back = import(&r.bytes).unwrap();
-    let mut paths = 0;
-    back.walk(|n| paths += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. })));
-    // The backdrop and the 200 squares (the masks' copies of them are opacity-mask art).
-    assert_eq!(paths, 201);
+    let t = text(&d);
+    assert!(!t.contains("/Ktrue") && !t.contains("/S/Luminosity"));
+    // The backdrop and the 200 squares.
+    assert_eq!(painted_paths(&r.bytes), 201);
+}
+
+/// [`knockout_squares`] with fills at 50% opacity: at 50% object opacity, each square knocks out half
+/// of what is below and covers a quarter of it.
+fn half_filled_squares(n: usize) -> Document {
+    let mut d = knockout_squares(n, false, false);
+    let g = d.layers[0].children().unwrap()[1].id;
+    for s in d.node_mut(g).unwrap().children_mut().unwrap() {
+        std::sync::Arc::make_mut(s).appearance.fill_mut().unwrap().opacity = 0.5;
+    }
+    d
+}
+
+/// Elements under partly transparent knockout shapes at different opacities are drawn through one
+/// mask each, with no warning, and the file draws as the canvas does.
+#[test]
+fn elements_under_partly_transparent_knockout_shapes_are_drawn_through_one_mask_each() {
+    let mut d = half_filled_squares(8);
+    let g = d.layers[0].children().unwrap()[1].id;
+    for (i, s) in d.node_mut(g).unwrap().children_mut().unwrap().iter_mut().enumerate() {
+        std::sync::Arc::make_mut(s).opacity = 0.125 * (i + 1) as f32;
+    }
+    let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(!r.warnings.iter().any(|w| w.contains("knockout")), "{:?}", r.warnings);
+    let t = text(&d);
+    assert!(!t.contains("/Ktrue"));
+    // The top square is at full object opacity, so neither it nor the one below it needs a mask.
+    assert_eq!(t.matches("/S/Luminosity").count(), 6);
+    // The backdrop and the 8 squares (the masks' copies of them are opacity-mask art).
+    assert_eq!(painted_paths(&r.bytes), 9);
+    vectorcraft_testkit::raster::assert_similar(
+        &vectorcraft_testkit::raster::render_artboard(&import(&r.bytes).unwrap()),
+        &vectorcraft_testkit::raster::render_artboard(&d),
+        4.0,
+        0.01,
+    );
+}
+
+/// A 20 × 20 square in `rgb` (0 to 255) at 50% opacity, in a group at `opacity` whose members don't
+/// knock each other out: the group's knockout shape is half opaque.
+fn half_opaque_group(d: &mut Document, rgb: [u8; 3], opacity: f32) -> Node {
+    let mut square = bytes_square(d, rgb);
+    square.opacity = 0.5;
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(square)]);
+    (group.opacity, group.knockout) = (opacity, vectorcraft_doc::Knockout::Off);
+    group
+}
+
+/// An opaque 20 × 20 square in `rgb` (0 to 255).
+fn bytes_square(d: &mut Document, [r, g, b]: [u8; 3]) -> Node {
+    let mut square = rect(Rect::new(0.0, 0.0, 20.0, 20.0), (f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0));
+    square.id = d.alloc_id();
+    square
+}
+
+/// A 20 × 20 document with a knockout group of a red square under `over`, bottom first.
+fn knockout_over_red(mut d: Document, over: Vec<Node>) -> Document {
+    let red = bytes_square(&mut d, [200, 0, 0]);
+    let mut group = Node::group(NodeId(0), std::iter::once(red).chain(over).map(std::sync::Arc::new).collect());
+    group.knockout = vectorcraft_doc::Knockout::On;
+    add(&mut d, group);
+    d
+}
+
+/// Asserts that `d`, on the canvas and in the PDF file read back, draws `want` over white at `x`,
+/// 10.
+#[track_caller]
+fn assert_drawn(d: &Document, x: u32, want: [u8; 3]) {
+    let back = import(&export(d, &PdfOptions::default()).unwrap()).unwrap();
+    for drawn in [d, &back] {
+        vectorcraft_testkit::raster::assert_rgb(&vectorcraft_testkit::raster::render_artboard(drawn), x, 10, want, 4);
+    }
+}
+
+/// An element of a knockout group with a partly transparent knockout shape leaves as much of the
+/// art below as its shape lets through, whatever its own opacity, as on the canvas. The elements
+/// below one that paints as its shape need no mask for it.
+#[test]
+fn a_translucent_knockout_shape_keeps_the_art_below_as_on_the_canvas() {
+    let (green, blue, yellow) = ([0, 160, 0], [0, 0, 200], [200, 200, 0]);
+    /// A group's color and opacity (`None` for a plain opaque square).
+    type Element = ([u8; 3], Option<f32>);
+    // The elements over the red square, bottom first, the color they show and the masks they need.
+    let cases: [(&[Element], [u8; 3], usize); 5] = [
+        // Half of the red, half blue.
+        (&[(blue, Some(1.0))], [100, 0, 100], 0),
+        // Half of the red, a quarter blue.
+        (&[(blue, Some(0.5))], [164, 64, 114], 1),
+        // The green covers the red, and half of it shows.
+        (&[(green, None), (blue, Some(0.5))], [64, 144, 114], 2),
+        // A quarter of the red, an eighth green, a quarter blue.
+        (&[(green, Some(0.5)), (blue, Some(0.5))], [146, 116, 146], 2),
+        // An eighth of the red, a sixteenth green, a quarter blue, a tenth yellow.
+        (&[(green, Some(0.5)), (blue, Some(1.0)), (yellow, Some(0.2))], [163, 148, 168], 3),
+    ];
+    for (over, want, masks) in cases {
+        let mut d = Document::new(20.0, 20.0);
+        let elements = over
+            .iter()
+            .map(|(rgb, opacity)| match opacity {
+                Some(o) => half_opaque_group(&mut d, *rgb, *o),
+                None => bytes_square(&mut d, *rgb),
+            })
+            .collect();
+        let d = knockout_over_red(d, elements);
+        assert_eq!(text(&d).matches("/S/Luminosity").count(), masks, "{over:?}");
+        assert_drawn(&d, 10, want);
+    }
+}
+
+/// An opacity mask that does not define the knockout shape hides the element, not what the shape
+/// knocks out: where it is black, the art below still shows through the shape by half.
+#[test]
+fn a_masked_element_with_a_translucent_knockout_shape_keeps_the_art_below() {
+    let mut d = Document::new(20.0, 20.0);
+    let mut blue = half_opaque_group(&mut d, [0, 0, 200], 1.0);
+    let mut mask = vectorcraft_doc::OpacityMask::new(rect(Rect::new(0.0, 0.0, 10.0, 20.0), (1.0, 1.0, 1.0)), true);
+    mask.linked = false;
+    blue.extras_mut().mask = Some(Box::new(mask));
+    let d = knockout_over_red(d, vec![blue]);
+    // Half of the red and half blue, then half of the red over the white paper.
+    assert_drawn(&d, 5, [100, 0, 100]);
+    assert_drawn(&d, 15, [228, 128, 128]);
+}
+
+/// Under an element that blends with or overprints what is below it, the masks hide all that its
+/// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
+/// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
+/// in opacity-mask art.
+#[test]
+fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
+    let (hidden, shown) = (["blend", "member", "fill", "overprint", "brushed mask"], ["plain", "isolated", "mask art"]);
+    for (case, dodges) in hidden.map(|c| (c, false)).into_iter().chain(shown.map(|c| (c, true))) {
+        let mut d = Document::new(20.0, 20.0);
+        let mut over = half_opaque_group(&mut d, [0, 0, 200], 0.5);
+        let mut multiply = bytes_square(&mut d, [0, 0, 200]);
+        multiply.blend = BlendMode::Multiply;
+        let fill = |over: &mut Node, change: &dyn Fn(&mut vectorcraft_doc::FillLayer)| {
+            let member = std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]);
+            change(member.appearance.fill_mut().unwrap());
+        };
+        match case {
+            "blend" => over.blend = BlendMode::Multiply,
+            "member" | "isolated" => {
+                over.children_mut().unwrap().push(std::sync::Arc::new(multiply));
+                over.isolate = case == "isolated";
+            }
+            "fill" => fill(&mut over, &|f| f.blend = BlendMode::Multiply),
+            "overprint" => fill(&mut over, &|f| f.overprint = true),
+            "mask art" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(multiply, true))),
+            "brushed mask" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(brushed_square(), true))),
+            _ => {}
+        }
+        let d = knockout_over_red(d, vec![over]);
+        let t = text(&d);
+        assert!(t.contains("/S/Luminosity"), "{case}");
+        assert_eq!(t.contains("/BM/ColorDodge"), dodges, "{case}");
+        let r = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert_eq!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_HIDES), !dodges, "{case}: {:?}", r.warnings);
+    }
 }
 
 /// When the masks would draw more than [`crate::export::MAX_KNOCKOUT_MASK_OBJECTS`] objects, the
@@ -331,7 +489,7 @@ fn elements_whose_opacity_defines_their_knockout_shape_are_drawn_through_one_mas
 fn a_knockout_group_too_large_to_mask_is_a_pdf_knockout_group_with_a_warning() {
     // 400 elements that all overlap: 79,800 objects in their masks.
     const { assert!(400 * 399 / 2 > crate::export::MAX_KNOCKOUT_MASK_OBJECTS) };
-    let d = knockout_squares(400, true, false);
+    let d = half_filled_squares(400);
     let r = export_with_report(&d, &PdfOptions::default()).unwrap();
     assert!(r.warnings.iter().any(|w| w == crate::export::KNOCKOUT_SHAPES), "{:?}", r.warnings);
     assert_eq!(text(&d).matches("/Ktrue").count(), 1);
@@ -374,7 +532,8 @@ fn knockout_masks_hold_only_the_elements_that_overlap() {
         .map(|i| {
             let x = f64::from(i) * 60.0;
             let mut s = rect(Rect::new(x, 0.0, x + 40.0, 40.0), (0.0, 0.0, 1.0));
-            (s.id, s.opacity, s.knockout_shape) = (d.alloc_id(), 0.5, true);
+            (s.id, s.opacity) = (d.alloc_id(), 0.5);
+            s.appearance.fill_mut().unwrap().opacity = 0.5;
             std::sync::Arc::new(s)
         })
         .collect();
@@ -420,7 +579,7 @@ fn panel_instances(mask_objects: usize, xs: &[f64]) -> Document {
         .map(|&x| {
             let xf = Affine::translate((x, 20.0)) * Affine::scale_non_uniform(2.0, 1.5);
             let mut n = Node::new(NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Panel".into(), xf });
-            (n.id, n.opacity, n.knockout_shape) = (d.alloc_id(), 0.5, true);
+            (n.id, n.opacity) = (d.alloc_id(), 0.5);
             std::sync::Arc::new(n)
         })
         .collect();

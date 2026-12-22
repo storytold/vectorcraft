@@ -55,6 +55,42 @@ struct MaskedImage {
     expanded: Option<Node>,
 }
 
+/// An element of a knockout group whose knockout shape a mask over the elements below it holds.
+#[derive(Clone, Copy)]
+struct KnockoutShape<'a> {
+    node: &'a Node,
+    measured: &'a Measured,
+    /// How opaque the element is inside its knockout shape: its opacity, as a gray level below 255
+    /// ([`Exporter::knockout_mask_art`]). 0 when the mask hides all that the shape covers, as it does
+    /// under an element that blends with or overprints what is below it.
+    level: u8,
+    /// The element's opacity mask, which `level` is drawn through.
+    mask: Option<&'a vectorcraft_doc::OpacityMask>,
+}
+
+impl KnockoutShape<'_> {
+    /// The shape with how opaque the element is inside it. The level is 0 for a piece of a
+    /// mesh-warped image, whose shape is not what it paints, and for an element whose own opacity
+    /// mask lies over opaque paint, where the shape lets nothing through but along its edges.
+    /// `None` when the opacity mask would draw a brushed stroke (`search`).
+    fn shown(self, search: &mut BrushSearch) -> Option<Self> {
+        let node = self.node;
+        let (opacity, mask) = if node.knockout_outline().is_some() {
+            (0.0, None)
+        } else if paints_as_shape(node) {
+            (1.0, None)
+        } else {
+            match node.extras().mask.as_deref().filter(|m| !m.disabled) {
+                None => (node.opacity, None),
+                Some(_) if paints_opaque(node) => (0.0, None),
+                Some(m) if search.node(&m.art, true, 0) => return None,
+                mask => (node.opacity, mask),
+            }
+        };
+        Some(Self { level: (opacity * 255.0).round().clamp(0.0, 254.0) as u8, mask, ..self })
+    }
+}
+
 /// Box `b` grown by `reach`, the room brush art can paint past it; `b` itself when `reach` is 0.
 fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
     if reach > 0.0 { b.map(|b| b.inflate(reach, reach)) } else { b }
@@ -207,9 +243,9 @@ impl Exporter<'_> {
         let several = elements.len() > 1;
         // A PDF knockout group (`/K`) knocks out by the area each element paints. Where an element
         // above another knocks out by less (its opacity or mask defines its knockout shape, or it
-        // paints translucently), each element is drawn through one soft mask of where the
-        // elements above it that overlap it paint, while those masks hold no more than
-        // [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
+        // paints translucently), the elements below one that does not paint as its knockout shape
+        // are each drawn through one soft mask of the elements above them that overlap them, while
+        // those masks hold no more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects and no brushed stroke.
         if several
             && !elements.iter().skip(1).all(|(c, _)| shape_is_coverage(c))
             && let Some(masks) = self.element_masks(s, &elements, page)
@@ -268,13 +304,26 @@ impl Exporter<'_> {
     /// none), or no masks, with a warning, when the group is written as a PDF knockout group.
     #[inline(never)]
     fn element_masks(&mut self, s: &mut Surface, elements: &[(&Node, Measured)], page: Rect) -> Option<Vec<Option<krilla::mask::Mask>>> {
-        let above = match knockout_masks(BrushSearch::new(&self.symbols, &self.brushes), elements) {
-            Ok(above) => above,
+        let search = || BrushSearch { overprints: self.overprint || self.darken_overprints, ..BrushSearch::new(&self.symbols, &self.brushes) };
+        let (above, mixes) = match knockout_masks(search(), elements) {
+            Ok(found) => found,
             Err(warning) => {
                 self.warn(warning);
                 return None;
             }
         };
+        let mut search = search();
+        let mut held: Vec<Option<KnockoutShape>> = vec![None; elements.len()];
+        let mut hides = false;
+        for &j in above.iter().flatten() {
+            let (node, measured) = &elements[j];
+            held[j].get_or_insert_with(|| {
+                let whole = KnockoutShape { node, measured, level: 0, mask: None };
+                let shown = if mixes[j] { None } else { whole.shown(&mut search) };
+                hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node);
+                shown.unwrap_or(whole)
+            });
+        }
         // Every mask is made before anything is drawn: when the symbol objects the masks may hold
         // run out, one would leave out art its element covers, and the group is written as a PDF
         // knockout group instead.
@@ -282,7 +331,7 @@ impl Exporter<'_> {
         let before = *self.mask_counter();
         let mut masks = Vec::with_capacity(above.len());
         for above in above {
-            let shapes: Vec<_> = above.into_iter().map(|j| &elements[j]).collect();
+            let shapes: Vec<_> = above.into_iter().filter_map(|j| held[j]).collect();
             masks.push((!shapes.is_empty()).then(|| self.knockout_mask(s, &shapes, page)));
         }
         let left_out = std::mem::replace(&mut self.mask_art_left_out, outer);
@@ -290,6 +339,9 @@ impl Exporter<'_> {
             *self.mask_counter() = before;
             self.warn(KNOCKOUT_SHAPES);
             return None;
+        }
+        if hides {
+            self.warn(KNOCKOUT_HIDES);
         }
         Some(masks)
     }
@@ -374,12 +426,11 @@ impl Exporter<'_> {
         krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity)
     }
 
-    /// A luminosity mask that is 1 − the knockout shapes of `shapes` (each with its box): white,
-    /// then black through an alpha mask of each (at full object opacity without its own mask,
-    /// unless those define its shape). The symbol instances in the copies count toward
+    /// A luminosity mask of the elements `shapes`, bottom first, for an element below them
+    /// ([`Self::knockout_mask_art`]). The symbol instances in the copies count toward
     /// [`Exporter::mask_symbol_nodes`], not toward the objects the visible art may draw. A
     /// knockout mask drawn inside another one counts toward the same objects as the outer one.
-    fn knockout_mask(&mut self, s: &mut Surface, shapes: &[&(&Node, Measured)], page: Rect) -> krilla::mask::Mask {
+    fn knockout_mask(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> krilla::mask::Mask {
         if self.in_knockout_mask {
             return self.knockout_mask_art(s, shapes, page);
         }
@@ -400,13 +451,29 @@ impl Exporter<'_> {
     }
 
     /// [`Self::knockout_mask`], drawn within the symbol objects counted at the time.
-    fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[&(&Node, Measured)], page: Rect) -> krilla::mask::Mask {
+    ///
+    /// The elements above leave P of the masked element, the product of 1 − each knockout shape:
+    /// white, then black through an alpha mask of each shape (the element at full object opacity
+    /// without its own mask, unless those define its shape). They are then drawn over it, and
+    /// where they are A opaque together, 1 − A of it shows through them. So the mask is
+    /// P ÷ (1 − A), a Color Dodge of P with A ([`Self::cover_of_elements`]), and P itself where
+    /// every [`KnockoutShape::level`] is 0. The levels stay below 255 because readers differ on
+    /// the Color Dodge of black with white: P is 0 where A is 1.
+    fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> krilla::mask::Mask {
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
         let mut ms = Surface::stream(sb.surface());
         ms.push_transform(&transform);
+        // The white is in a group with the Color Dodge, which PDF import keeps together: it reads
+        // a cover at the bottom of a mask as the color outside the mask's art.
+        let dodge = shapes.iter().any(|e| e.level > 0);
+        if dodge {
+            ms.push_isolated();
+        }
         cover(&mut ms, page, 255, 1.0);
-        for (c, measured) in shapes.iter().map(|e| (e.0, &e.1)) {
+        let mut alphas = Vec::with_capacity(if dodge { shapes.len() } else { 0 });
+        for &element in shapes {
+            let KnockoutShape { node: c, measured, .. } = element;
             let shape = if c.knockout_shape {
                 c.clone()
             } else {
@@ -424,15 +491,48 @@ impl Exporter<'_> {
                 self.overprint = overprint;
                 als.pop();
                 als.finish();
-                krilla::mask::Mask::new(ab.finish(), krilla::mask::MaskType::Alpha)
+                ab.finish()
             };
-            ms.push_mask(alpha);
+            if dodge {
+                alphas.push((element, alpha.clone()));
+            }
+            ms.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
             cover(&mut ms, page, 0, 1.0);
+            ms.pop();
+        }
+        if dodge {
+            ms.push_blend_mode(krilla::blend::BlendMode::ColorDodge);
+            ms.push_isolated();
+            self.cover_of_elements(&mut ms, alphas, page);
+            ms.pop();
+            ms.pop();
             ms.pop();
         }
         ms.pop();
         ms.finish();
         krilla::mask::Mask::new(sb.finish(), krilla::mask::MaskType::Luminosity)
+    }
+
+    /// How opaque elements of a knockout group are together, as a gray level: black, then each
+    /// element, bottom first, in the gray of its opacity and opacity mask through its knockout
+    /// shape (`elements`, each with the alpha of its shape).
+    #[inline(never)]
+    fn cover_of_elements(&mut self, s: &mut Surface, elements: Vec<(KnockoutShape, krilla::stream::Stream)>, page: Rect) {
+        cover(s, page, 0, 1.0);
+        for (element, alpha) in elements {
+            s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
+            match element.mask {
+                None => cover(s, page, element.level, 1.0),
+                Some(m) => {
+                    cover(s, page, 0, 1.0);
+                    if self.push_soft_mask(s, m, page) {
+                        cover(s, page, element.level, 1.0);
+                        s.pop();
+                    }
+                }
+            }
+            s.pop();
+        }
     }
 
     /// The box of `n`, and of the members of a plain group or layer. A box grows by the room brush
@@ -1406,17 +1506,26 @@ pub(crate) const MAX_MASKED_ELEMENTS: usize = 2048;
 pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes over other translucent elements are written as PDF knockout groups: \
      their translucent elements knock out what they cover fully";
 
-/// For each element of a knockout group (with its box), the indices of the elements above it whose
-/// boxes overlap its own. The warning to give instead ([`KNOCKOUT_SHAPES`]) when there are more than
-/// [`MAX_MASKED_ELEMENTS`] elements or the masks would draw more than
-/// [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when a mask would draw a
-/// brushed stroke ([`BrushSearch`]), whose brush art the object count leaves out.
-fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Result<Vec<Vec<usize>>, &'static str> {
+/// The warning for a knockout group with a partly transparent element whose mask over the elements
+/// below it hides all that its knockout shape covers ([`KnockoutShape::level`]).
+pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes in their opacity masks \
+     hide too much of the elements below them";
+
+/// For each element of a knockout group (with its box), the indices of the elements above it that
+/// its mask holds: those whose boxes overlap its own, up to the topmost that does not paint as its
+/// knockout shape ([`paints_as_shape`]) or that can blend with or overprint the elements below it.
+/// The elements over that one leave as much of what is below when they are drawn. Also whether
+/// each element found so can blend with or overprint what is below it. The warning to give instead
+/// ([`KNOCKOUT_SHAPES`]) when there are more than [`MAX_MASKED_ELEMENTS`] elements or the masks
+/// would draw more than [`MAX_KNOCKOUT_MASK_OBJECTS`] objects, or ([`KNOCKOUT_BRUSHES`]) when an
+/// element that overlaps one below it draws a brushed stroke ([`BrushSearch`]), whose brush art the
+/// object count leaves out.
+fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Result<(Vec<Vec<usize>>, Vec<bool>), &'static str> {
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
     let counts: Vec<usize> = elements.iter().map(|(c, _)| c.count_with_masks()).collect();
-    let mut checked: Vec<Option<bool>> = vec![None; elements.len()];
+    let (mut searched, mut mixes) = (vec![false; elements.len()], vec![false; elements.len()]);
     let mut objects = 0usize;
     let mut out = Vec::with_capacity(elements.len());
     for (i, (_, below)) in elements.iter().enumerate() {
@@ -1427,16 +1536,25 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
             {
                 // The mask draws a copy of the element without its own opacity mask, unless the
                 // mask defines its knockout shape.
-                if *checked[j].get_or_insert_with(|| search.node(over_node, over_node.knockout_shape, 0)) {
-                    return Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES });
+                if !std::mem::replace(&mut searched[j], true) {
+                    search.mixes = false;
+                    if search.node(over_node, over_node.knockout_shape, 0) {
+                        return Err(if search.exhausted { KNOCKOUT_SHAPES } else { KNOCKOUT_BRUSHES });
+                    }
+                    mixes[j] = search.mixes;
                 }
-                objects = objects.checked_add(counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
                 above.push(j);
             }
         }
+        while above.last().is_some_and(|&j| paints_as_shape(elements[j].0) && !mixes[j]) {
+            above.pop();
+        }
+        for &j in &above {
+            objects = objects.checked_add(counts[j]).filter(|&o| o <= MAX_KNOCKOUT_MASK_OBJECTS).ok_or(KNOCKOUT_SHAPES)?;
+        }
         out.push(above);
     }
-    Ok(out)
+    Ok((out, mixes))
 }
 
 /// The art a [`BrushSearch`] looks through once: a symbol's or a pattern's, by name, or a
@@ -1459,9 +1577,14 @@ struct BrushSearch<'a, 'd> {
     /// is not among them is drawn as a plain stroke.
     brushes: &'a vectorcraft_brush::BrushLookup,
     /// The answer for each symbol's and pattern's art, and each symbol's art with an instance's
-    /// appearance changes, once found: false while it is being looked through, so that art that
-    /// uses itself ends the search.
-    seen: HashMap<(SharedArt, String), bool>,
+    /// appearance changes, once found, and [`Self::mixes`] for that art: false while it is being
+    /// looked through, so that art that uses itself ends the search.
+    seen: HashMap<(SharedArt, String), (bool, bool)>,
+    /// Whether something the search looked through can blend with or overprint what is below the
+    /// art, from outside opacity-mask art and isolated groups, which keep it to themselves.
+    mixes: bool,
+    /// Whether overprinting fills, strokes and characters mix with what is below them in the file.
+    overprints: bool,
     /// The objects the search may still visit or copy: [`MAX_KNOCKOUT_MASK_OBJECTS`] at the start.
     left: usize,
     /// Whether the search stopped because [`Self::left`] ran out; it then answers true.
@@ -1471,7 +1594,16 @@ struct BrushSearch<'a, 'd> {
 impl<'a, 'd> BrushSearch<'a, 'd> {
     /// A search through the document of `symbols`.
     fn new(symbols: &'a vectorcraft_doc::SymbolBoxes<'d>, brushes: &'a vectorcraft_brush::BrushLookup) -> Self {
-        Self { doc: symbols.document(), symbols, brushes, seen: HashMap::new(), left: MAX_KNOCKOUT_MASK_OBJECTS, exhausted: false }
+        Self {
+            doc: symbols.document(),
+            symbols,
+            brushes,
+            seen: HashMap::new(),
+            mixes: false,
+            overprints: false,
+            left: MAX_KNOCKOUT_MASK_OBJECTS,
+            exhausted: false,
+        }
     }
 
     /// Takes `n` objects from [`Self::left`]; false, and the search exhausted, when fewer are left.
@@ -1508,6 +1640,10 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             return true;
         }
         let depth = depth + 1;
+        self.mixes |= n.blend != BlendMode::Normal;
+        let mixes = self.mixes;
+        let characters = |r: &vectorcraft_doc::TextRun| r.style.overprint_fill || r.style.overprint_stroke;
+        self.mixes |= self.overprints && (n.colorize_overprints() || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(characters)));
         // A fill is drawn when it is visible, and a stroke when it also paints and has a width
         // (as `Exporter::shape` draws them).
         let frame = n.type_path_shape();
@@ -1522,13 +1658,28 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
                     &st.paint
                 }
             };
+            self.mixes |= item.blend() != BlendMode::Normal || (self.overprints && item.overprint());
             if self.paint(paint, depth) {
                 return true;
             }
         }
-        if own_mask && n.extras().mask.as_deref().is_some_and(|m| !m.disabled && self.node(&m.art, true, depth)) {
-            return true;
+        if own_mask && let Some(m) = n.extras().mask.as_deref().filter(|m| !m.disabled) {
+            let outside = self.mixes;
+            if self.node(&m.art, true, depth) {
+                return true;
+            }
+            self.mixes = outside;
         }
+        let brushed = self.members(n, depth);
+        if n.isolate && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
+            self.mixes = mixes;
+        }
+        brushed
+    }
+
+    /// [`Self::node`] for what `n` holds or places: its members, symbol art, inline graphics and
+    /// evaluated art, `depth` objects deep.
+    fn members(&mut self, n: &Node, depth: usize) -> bool {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 // Instances can replace pattern paints through overrides or a sampled color.
@@ -1586,12 +1737,15 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
     /// The answer of `search` for the shared art `kind` named `name`, found once.
     fn shared(&mut self, kind: SharedArt, name: &str, search: impl FnOnce(&mut Self) -> bool) -> bool {
         let key = (kind, name.to_string());
-        if let Some(&b) = self.seen.get(&key) {
+        if let Some(&(b, mixes)) = self.seen.get(&key) {
+            self.mixes |= mixes;
             return b;
         }
-        self.seen.insert(key.clone(), false);
+        self.seen.insert(key.clone(), (false, false));
+        let outer = std::mem::take(&mut self.mixes);
         let b = search(self);
-        self.seen.insert(key, b);
+        self.seen.insert(key, (b, self.mixes));
+        self.mixes |= outer;
         b
     }
 }
@@ -1609,6 +1763,13 @@ fn one_paint(n: &Node) -> bool {
         plain && i.effects().is_empty() && matches!(i.paint(), Paint::Solid { .. })
     });
     matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && n.appearance.effects.is_empty() && simple && items.next().is_none()
+}
+
+/// Whether element `c` of a knockout group is as opaque as its knockout shape wherever it paints: at
+/// full opacity without an opacity mask, or with both defining its shape. Drawn over the elements
+/// below it, it leaves as much of them as its shape does.
+fn paints_as_shape(c: &Node) -> bool {
+    c.knockout_outline().is_none() && (c.knockout_shape || (c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled)))
 }
 
 /// Whether element `c` of a knockout group knocks out all of the area it paints, as an element of
@@ -1786,7 +1947,10 @@ mod tests {
         let brushes = vectorcraft_brush::BrushLookup::default();
         let below = &d.symbols[0].art.children().unwrap()[0];
         let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
-        let masks = |group: &Node| knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]);
+        group.opacity = 0.5;
+        let masks = |group: &Node| {
+            knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())]).map(|(above, _)| above)
+        };
         assert_eq!(masks(&group), Ok(vec![vec![1], vec![]]), "the solid samples replace the brushed paint and fit the knockout budget");
 
         group.children_mut().unwrap().push(Arc::new(instance()));

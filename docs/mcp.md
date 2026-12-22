@@ -6983,10 +6983,14 @@ object's opacity and opacity mask scale how much it knocks out. `transparency.to
 `transparency.togglePageIsolatedBlending` (`{value?}`) treat the whole page as a knockout or isolated group; they are
 saved with the document and undoable, and `transparency.info` reports them. PDF writes a knockout group as a PDF
 knockout group, which PDF import reads back as one. Where an element knocks out less than the area it paints
-(`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws each element through one soft mask of
-the overlapping elements above it, as SVG does for every knockout group of translucent art. A group whose masks would
-hold more than 65,536 objects (PDF) or shapes (SVG), or that has more than 2,048 elements, is written as a PDF knockout
-group or a plain SVG group instead, and the export reports a warning.
+(`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws the elements below one that has its own
+opacity or opacity mask through one soft mask each of the overlapping elements above them, and needs none under an
+element without them, or whose opacity and mask define its knockout shape. Under a partly transparent element that blends
+with or overprints the art below it, or whose opacity mask has a brushed stroke, the PDF hides too much of that art, and
+the export reports a warning. SVG draws every element of a knockout group of translucent art through one mask of the
+overlapping elements above it. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that
+has more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
+warning.
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
