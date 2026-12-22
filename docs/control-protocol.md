@@ -110,7 +110,8 @@ folders the app reads or writes on its own (Additional Fonts Folder, Additional 
 Recovery's folder, the Templates folder) can only be pointed inside the roots by automation. The app's own folders
 (preferences, Data Recovery, the library folders, VectorCraft's Fonts folder) are not confined, since no
 agent names a path there. A path is checked, then opened: another program that swaps in a link between
-the two can still win that race.
+the two can still win that race. The font files that `text.findFontFiles` and `text.addFontFiles` read are
+also checked once open (see [MCP](mcp.md#confining-file-access)).
 
 For `engine.commands`, `filter` (or `query` when `filter` is absent or empty) matches a case-insensitive substring
 of the id, label or menu path. `menu` matches the menu path with levels joined by ` > `, also case-insensitively.
