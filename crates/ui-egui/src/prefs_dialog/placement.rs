@@ -211,6 +211,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 "Snapping",
                 &[
                     "allowSnapping",
+                    "snapToSizeReference",
                     "snapToLastLocation",
                     "snappingTolerance",
                     "snapTangent",

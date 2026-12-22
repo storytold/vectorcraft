@@ -328,6 +328,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("rotationAngleTicks", "Smart Guides", "Display Options", "Angle Ticks While Rotating", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
     p!("allowSnapping", "Smart Guides", "", "Allow Snapping", bool),
+    p!("snapToSizeReference", "Smart Guides", "", "Snap to Size Reference", bool),
     p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),

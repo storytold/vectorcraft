@@ -759,6 +759,11 @@ impl Session {
             paint: &self.paint,
             outline: view.outline,
             smart_guides,
+            snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
+                st.snap_size_reference
+            } else {
+                None
+            },
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,

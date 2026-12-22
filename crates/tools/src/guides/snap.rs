@@ -171,12 +171,13 @@ pub struct PointSnap {
     /// whose edges line up with the other art's geometric bounds while the handle drags the visual
     /// box ([`Self::snap_scale`]).
     edges: Option<OrientedBox>,
+    size_reference: bool,
 }
 
 impl PointSnap {
     /// Snapping onto `targets`, which pull within their number of screen pixels.
     fn onto(op: PixelOp, targets: Option<(Targets, f64)>) -> Self {
-        Self { targets: targets.map(|(t, tol)| (ShownTargets::new(t), tol)), op, edges: None }
+        Self { targets: targets.map(|(t, tol)| (ShownTargets::new(t), tol)), op, edges: None, size_reference: false }
     }
 
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
@@ -208,6 +209,7 @@ impl PointSnap {
     /// Bounds on, the selection's geometric bounds are the edges that line up.
     pub fn scaling_selection(cx: &ToolContext) -> Self {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
+        snap.size_reference = true;
         if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
             let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
@@ -317,6 +319,18 @@ impl PointSnap {
             let mark = (!pixel && cx.alignment_guides).then(|| (cx.tol(34.0), cx.smart_guide_color));
             return Targets::grid_lines(moved, step, mark).snap_scale(bx, handle, a, proportional, from_center, tolerance);
         }
+        if self.size_reference
+            && let Some(size) = cx.snap_size_reference
+            && let Some(snapped) = snap_marked_size(bx.rect, handle, a, proportional, from_center, size, cx.tol(cx.snapping_tolerance))
+        {
+            let mut guides = vec![];
+            if cx.alignment_guides {
+                let at = bx.to_doc() * (snapped * handle.pos(bx.rect));
+                let fixed = if from_center { bx.rect.center() } else { handle.opposite().pos(bx.rect) };
+                guides.push(Overlay::Line { a: bx.to_doc() * fixed, b: at, color: cx.smart_guide_color, dashed: true });
+            }
+            return (snapped, guides);
+        }
         // The geometric box lines up when it turns with the box the handle drags.
         let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));
         match self.shown(cx) {
@@ -324,6 +338,45 @@ impl PointSnap {
             None => (a, vec![]),
         }
     }
+}
+
+/// Snap the moving handle within the tolerance, preserving flips and its fixed point.
+fn snap_marked_size(
+    rect: Rect,
+    handle: Handle,
+    scale: Affine,
+    proportional: bool,
+    from_center: bool,
+    size: [f64; 2],
+    tolerance: f64,
+) -> Option<Affine> {
+    let fixed = if from_center { rect.center() } else { handle.opposite().pos(rect) };
+    let [sx, _, _, sy, _, _] = scale.as_coeffs();
+    let (x, y) = handle.axes();
+    let d = handle.pos(rect) - fixed;
+    let (width, height) = (rect.width(), rect.height());
+    let candidate = |current: f64, length: f64, target: f64, moving: bool| {
+        (moving && length > 0.0 && target > 0.0).then(|| (target / length).copysign(current)).filter(|v| v.is_finite() && v.abs() >= 1e-4)
+    };
+    let next_x = candidate(sx, width, size[0], x);
+    let next_y = candidate(sy, height, size[1], y);
+    let distance = |nx: f64, ny: f64| Vec2::new((nx - sx) * d.x, (ny - sy) * d.y).hypot();
+    let [nx, ny] = if proportional {
+        [next_x, next_y]
+            .into_iter()
+            .flatten()
+            .map(|factor| [factor.abs().copysign(sx), factor.abs().copysign(sy)])
+            .filter(|[nx, ny]| distance(*nx, *ny) <= tolerance)
+            .min_by(|[a, b], [c, d]| distance(*a, *b).total_cmp(&distance(*c, *d)))?
+    } else {
+        let nx = next_x.filter(|v| distance(*v, sy) <= tolerance);
+        let ny = next_y.filter(|v| distance(sx, *v) <= tolerance);
+        if nx.is_none() && ny.is_none() {
+            return None;
+        }
+        [nx.unwrap_or(sx), ny.unwrap_or(sy)]
+    };
+    Some(Affine::translate(fixed.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-fixed.to_vec2()))
 }
 
 /// The Construction Guides angle set new preferences start with.

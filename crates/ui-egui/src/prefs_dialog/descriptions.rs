@@ -357,6 +357,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
+    ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",

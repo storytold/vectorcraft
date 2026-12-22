@@ -925,6 +925,7 @@ pub(crate) mod testutil {
             paint: p,
             outline: false,
             smart_guides: true,
+            snap_size_reference: None,
             guides: true,
             guides_visible: true,
             hide_templates: false,
