@@ -9,17 +9,23 @@
 //! **Repeat** objects are live nodes (`NodeKind::Repeat`) holding the source art and the
 //! arrangement; `vectorcraft_doc::pattern` evaluates the instances.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
+use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_paints, walk_with_masks};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::Rect;
 
+use super::brushsym::frame_marker;
 use super::edit::{outermost, selected_roots};
 use super::pathops::Beside;
-use super::*;
+use super::{
+    CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
+    matrix_param, ok, switch_or, targets, text_param,
+};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -29,16 +35,34 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Pattern"],
             None,
-            "{ids?, name? (trimmed; blank: New Pattern N), tileType?: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, brickOffset?: 0..1 (0.5), width?, height?, edit?: bool (true)} make a pattern swatch from the selection and enter pattern editing mode → {name}",
-            has_selection,
+            "{ids?, name? (trimmed; blank: New Pattern N), tileType?: grid|brickByRow|brickByColumn|hexByColumn|hexByRow, brickOffset?: 0..1 (0.5), width?, height?, edit?: bool (true)} make a pattern swatch from the selection and enter pattern editing mode; refused while an opacity mask is edited → {name}",
+            can_make_pattern,
             pattern_make
+        ),
+        cmd!(
+            "object.pattern.replaceArt",
+            "Replace Pattern Art",
+            [],
+            None,
+            "{name, ids?} make copies of the selected art the tile art of pattern `name`, as Alt-dragging (Option-dragging on macOS) art onto its swatch in the Swatches panel does; the pattern keeps its name, swatch and options; an unpainted rectangle at the back of the art (or at the back of one selected group, as pattern.placeArt places it) becomes the tile and is left out of the tile art, otherwise the tile keeps its size and moves as far as the art's bounds moved from the old tile art's (with Size Tile to Art on, the tile fits the new art); every fill and stroke painted with it draws the new tile, and the art stays on the canvas, selected; one undo step, none when the art and tile match the pattern's already; refused while a pattern is edited, with nothing selected, for an id that names no object, and for art painted with the pattern itself → {name}",
+            can_replace_pattern_art,
+            pattern_replace_art
+        ),
+        cmd!(
+            "pattern.placeArt",
+            "Place Pattern Art",
+            [],
+            None,
+            "{name, x?, y?} place a copy of pattern `name`'s tile art, as dragging its swatch from the Swatches panel onto an empty part of the canvas does: one group with an unpainted rectangle of the tile at its back, centered on (x, y) (default: the center of the first artboard) in the layer new art goes into, and selected; object.pattern.replaceArt reads the rectangle back as the tile; the pattern does not change; one undo step; refused while a pattern is edited and for a pattern with no art → {id}",
+            can_replace_pattern_art,
+            pattern_place_art
         ),
         cmd!(
             "object.pattern.edit",
             "Edit Pattern",
             ["Object", "Pattern"],
             Some("Cmd+Shift+F8"),
-            "{name?} edit a pattern (default: the selected object's fill pattern) in pattern editing mode",
+            "{name?} edit a pattern (default: the selected object's fill pattern) in pattern editing mode; refused while an opacity mask is edited",
             can_edit_pattern,
             pattern_edit
         ),
@@ -51,7 +75,15 @@ pub fn specs() -> Vec<CommandSpec> {
             in_pattern_edit,
             pattern_done
         ),
-        cmd!("object.pattern.cancel", "Cancel", [], None, "{} leave pattern editing mode, discarding changes", in_pattern_edit, pattern_cancel),
+        cmd!(
+            "object.pattern.cancel",
+            "Cancel",
+            [],
+            None,
+            "{} leave pattern editing mode, discarding changes; a pattern made for this edit is removed with its swatches, and every paint of it, new art's fill and stroke included, becomes none",
+            in_pattern_edit,
+            pattern_cancel
+        ),
         cmd!(
             "object.pattern.saveCopy",
             "Save a Copy",
@@ -66,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pattern Options",
             ["Window", "Pattern Options"],
             None,
-            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, hSpacing?, vSpacing?, sizeTileToArt?: bool, overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
+            "{name? (default: the pattern being edited), newName? (trimmed; blank: the name is kept), tileType?, brickOffset?, width?, height?, proportional?: bool (a new width changes the height in proportion, or a height given alone the width, as the Pattern Options panel's Constrain Width and Height Proportions link does), hSpacing?, vSpacing?, sizeTileToArt?: bool, moveTileWithArt?: bool (in pattern editing mode, a move of all of the tile art moves the tile with it; off for a new pattern), overlap?: {h: left|right, v: top|bottom}, copies?: 3|5|7|9, dimCopies?: %, showTileEdge?: bool, showSwatchBounds?: bool (outline the part of the tiling the swatch repeats, dashed)}",
             has_doc,
             pattern_options
         ),
@@ -75,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Pattern",
             [],
             None,
-            "{name} delete a pattern swatch (objects painted with it lose that paint)",
+            "{name} delete a pattern and its swatches; every paint of it, new art's fill and stroke included, becomes none → {unpainted: the number of document paints cleared}",
             has_doc,
             pattern_delete
         ),
@@ -95,7 +127,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Radial",
             ["Object", "Repeat"],
             None,
-            "{ids?, instances?: n (8), radius?: pt} radial repeat of the selection (or switch the selected repeat to radial) → {id}",
+            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_radial
         ),
@@ -104,7 +136,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3)} grid repeat of the selection → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -113,7 +145,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror",
             ["Object", "Repeat"],
             None,
-            "{ids?, angle?: deg (90 = vertical axis), offset?: pt (10)} mirror repeat of the selection → {id}",
+            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
             has_selection,
             repeat_mirror
         ),
@@ -122,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Repeat"],
             None,
-            "{} release the selected repeats back to their source art → {ids}",
+            "{ids?: Repeat ids (default: selection), selectShapesOnly?: bool (default: the repeaterReleaseSelectsShapes preference; false in a saved step that omits it or gives null)} release the repeats back to their source art, which keeps each repeat's own effects (on a group around the art, with the repeat's id), opacity, blend mode, isolation, knockout and opacity mask (on a single object, or on a group around several), and select the released art, or that group; with selectShapesOnly true, a Repeater's boundary is released unselected and only its shapes are selected, inside such a group too → {ids (the objects that replace the repeats: the released art, or the group around it, selected or not)}",
             has_repeat,
             repeat_release
         ),
@@ -131,7 +163,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Options…",
             ["Object", "Repeat"],
             None,
-            "{instances?, radius?, reverseOverlap?, startAngle?, endAngle?, center?: [x,y] | hSpacing?, vSpacing?, rows?, cols?, gridType?, flipRows?, flipCols? | angle?} set the options of the selected repeats",
+            "{instances?, radius?, reverseOverlap?, startAngle?, endAngle?: deg clockwise (0: where the source art sits), center?: [x,y] | hSpacing?, vSpacing?, rows?, cols?, gridType?, brickOffset?, flipRows?, flipCols? | angle?: deg clockwise from level (the mirror axis; 90 = vertical)} set the options of the selected repeats",
             has_repeat,
             repeat_options
         ),
@@ -140,7 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{} replace the selected repeats by groups of their instances → {ids}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes; sampled symbol colors become editable artwork, with copies in perspective or with visible fill or stroke effects kept linked → {ids, linkedSampledSymbols?, warning?}",
             has_repeat,
             repeat_expand
         ),
@@ -158,11 +190,27 @@ fn in_pattern_edit(s: &Session) -> std::result::Result<(), String> {
     editing(s).map(|_| ()).ok_or_else(|| "not in pattern editing mode".into())
 }
 
+/// Make: a selection, and no opacity mask or symbol is being edited
+/// ([`super::maskedit::outside_mask_editing`], [`outside_symbol_editing`]), since the tile layer
+/// would replace that mode's editing layer as the isolated layer.
+fn can_make_pattern(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    super::maskedit::outside_mask_editing(s)?;
+    outside_symbol_editing(s)
+}
+
+/// No symbol is being edited (symbol editing mode shows the symbol in isolation mode).
+fn outside_symbol_editing(s: &Session) -> std::result::Result<(), String> {
+    if s.active().is_some_and(|st| st.doc.symbol_edit.is_some()) { Err("exit isolation mode first".into()) } else { Ok(()) }
+}
+
 fn can_edit_pattern(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     if editing(s).is_some() {
         return Err("already editing a pattern".into());
     }
+    super::maskedit::outside_mask_editing(s)?;
+    outside_symbol_editing(s)?;
     if s.active().is_some_and(|st| st.doc.patterns.is_empty()) { Err("the document has no patterns".into()) } else { Ok(()) }
 }
 
@@ -170,8 +218,16 @@ fn has_selection_or_ids(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)
 }
 
-fn selected_repeats(s: &Session) -> Vec<NodeId> {
-    let Some(st) = s.active() else { return vec![] };
+/// Replace Pattern Art: a document, and no pattern is being edited.
+fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    if editing(s).is_some() { Err("finish editing the pattern first".into()) } else { Ok(()) }
+}
+
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+/// Shared repeats appear once. The result is empty during dynamic symbol part selection.
+pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
+    let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
     for id in &st.selection.objects {
         for a in st.doc.ancestry(*id).unwrap_or_default().into_iter().rev() {
@@ -186,8 +242,16 @@ fn selected_repeats(s: &Session) -> Vec<NodeId> {
     out
 }
 
+/// Is `r` a Repeater ([`RepeatKind::Repeater`])?
+pub(super) fn is_repeater(s: &Session, r: NodeId) -> bool {
+    s.active()
+        .and_then(|st| st.doc.node(r))
+        .is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Repeater(_))))
+}
+
 fn has_repeat(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
+    super::edit::no_symbol_part(s)?;
     if selected_repeats(s).is_empty() { Err("select a repeat".into()) } else { Ok(()) }
 }
 
@@ -197,10 +261,15 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-fn roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
-    match ids_param(p, "ids") {
+/// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
+/// no object is an error, so the command never acts on the other ids alone.
+pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match ids_param(p, "ids", cmd)? {
         Some(ids) => {
             let st = s.doc()?;
+            if let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_none()) {
+                return Err(bad(cmd, format!("no such object id {}", id.0)));
+            }
             let mut sel = Selection::default();
             sel.set(ids.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| !n.is_layer())));
             Ok(outermost(&st.doc, sel.in_paint_order(&st.doc)))
@@ -249,8 +318,9 @@ fn enter_edit(d: &mut Document, sel: &mut Selection, name: &str, original: Optio
 /// Leave editing mode: drop the layer, return the edit record.
 fn leave_edit(d: &mut Document, sel: &mut Selection) -> Result<(PatternEdit, Vec<Arc<Node>>)> {
     let pe = d.pattern_edit.take().ok_or_else(|| EngineError::Other("not in pattern editing mode".into()))?;
-    let art = match d.remove(pe.layer) {
-        Ok(l) => l.children().cloned().unwrap_or_default(),
+    // The tile art: ruler guides on the edit layer are not part of it and stay in the document.
+    let art = match d.remove_edit_layer(pe.layer) {
+        Ok(l) => l.children().into_iter().flatten().cloned().collect(),
         Err(_) => vec![],
     };
     sel.clear();
@@ -259,15 +329,18 @@ fn leave_edit(d: &mut Document, sel: &mut Selection) -> Result<(PatternEdit, Vec
 
 fn after_edit_mode(s: &mut Session, layer: Option<NodeId>) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = layer;
+    st.choose_isolation(layer);
     st.active_layer = layer.or_else(|| st.doc.default_layer());
     st.revision += 1;
     Ok(())
 }
 
+/// The tile type `p` gives `cmd` (`tileType`, `brickOffset`), else `current` with a given brick offset.
+/// A `tileType` that is not a string, or a `brickOffset` that is not a number, is an error.
 fn tile_type_param(p: &Value, cmd: &str, current: TileType) -> Result<TileType> {
+    check_numbers(p, &["brickOffset"], cmd)?;
     let off = p.get("brickOffset").and_then(Value::as_f64).map(|o| if o > 1.0 { o / 100.0 } else { o });
-    match str_param(p, "tileType") {
+    match text_param(p, "tileType", cmd)? {
         Some(t) => TileType::parse(t, off).ok_or_else(|| bad(cmd, format!("unknown tileType `{t}` ({})", TileType::IDS.join("|")))),
         None => Ok(match (current, off) {
             (TileType::BrickByRow { .. }, Some(o)) => TileType::BrickByRow { offset: o },
@@ -284,17 +357,18 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if editing(s).is_some() {
         return Err(bad(C, "already in pattern editing mode"));
     }
-    let roots = roots(s, p)?;
+    let roots = roots(s, p, C)?;
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
     let tt = tile_type_param(p, C, TileType::Grid)?;
+    check_numbers(p, &["width", "height"], C)?;
     let (w, h) = (p.get("width").and_then(Value::as_f64), p.get("height").and_then(Value::as_f64));
     if w.is_some_and(|v| !(v.is_finite() && v > 0.0)) || h.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
         return Err(bad(C, "width/height must be > 0"));
     }
-    let edit = bool_or(p, "edit", true);
-    let wanted = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let edit = switch_or(p, "edit", true, C)?;
+    let wanted = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let name = s.edit("Make Pattern", |d, sel| {
         let name = match &wanted {
             Some(n) => unique_pattern_name(d, n),
@@ -321,7 +395,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn pattern_edit(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.edit";
-    let name = match str_param(p, "name") {
+    let name = match text_param(p, "name", C)? {
         Some(n) => n.to_string(),
         None => {
             // The selected object's fill (or stroke) pattern.
@@ -352,47 +426,285 @@ fn pattern_name(p: &Paint) -> Option<String> {
     }
 }
 
-fn pattern_done(s: &mut Session, _: &Value) -> Result<Value> {
-    let name = s.edit("Done Editing Pattern", |d, sel| {
-        let (pe, art) = leave_edit(d, sel)?;
-        if let Some(def) = d.pattern_mut(&pe.pattern) {
-            def.art = art;
-            if def.size_tile_to_art {
-                def.fit_tile_to_art();
-            }
-        }
-        Ok(pe.pattern)
-    })?;
+/// Save the edited tile art into the pattern and leave pattern editing mode (`object.pattern.done`).
+/// `object.exitIsolation` runs it too while a pattern is edited.
+pub(crate) fn pattern_done(s: &mut Session, _: &Value) -> Result<Value> {
+    if editing(s).is_some() {
+        s.end_text_edit();
+    }
+    let name = s.edit("Done Editing Pattern", finish_edit)?;
     after_edit_mode(s, None)?;
     Ok(json!({ "name": name }))
 }
 
-fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
-    s.edit("Cancel Pattern Editing", |d, sel| {
-        let (pe, _) = leave_edit(d, sel)?;
-        match pe.original {
-            Some(orig) => {
-                if let Some(def) = d.pattern_mut(&pe.pattern) {
-                    *def = orig;
-                }
-            }
-            None => {
-                d.patterns.retain(|p| p.name != pe.pattern);
-                d.swatches.retain(|sw| !matches!(&sw.paint, Paint::Pattern { pattern, .. } if *pattern == pe.pattern));
-            }
+/// Leave pattern editing mode in `d`, storing the editing layer's art as the pattern's tile art
+/// (resizing the tile to the art when the pattern does so) → the pattern's name.
+pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<String> {
+    let (pe, art) = leave_edit(d, sel)?;
+    if let Some(def) = d.pattern_mut(&pe.pattern) {
+        def.art = art;
+        if def.size_tile_to_art {
+            def.fit_tile_to_art();
+        }
+    }
+    Ok(pe.pattern)
+}
+
+/// Give pattern `name` fresh-id copies of the selected art (or of `ids`) as its tile art, as one
+/// undo step (`object.pattern.replaceArt`). The pattern keeps its name, swatch and options. An
+/// unpainted rectangle at the back of the art becomes the tile ([`tile_and_art`]); without one the
+/// tile keeps its size and moves as far as the art's bounds moved from the old tile art's, so art
+/// drawn anywhere stays in its tile. With Size Tile to Art on, the tile fits the new art. Paints
+/// refer to a pattern by name, so every fill and stroke of it draws the new tile. The art stays
+/// where it is, selected as before. Art and a tile that match the pattern's already record nothing.
+fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.pattern.replaceArt";
+    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
+    let roots = roots(s, p, C)?;
+    let d = &s.doc()?.doc;
+    let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
+    let (src, marked) = tile_and_art(roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect());
+    if src.is_empty() {
+        return Err(bad(C, "select the art for the pattern tile"));
+    }
+    if paints_pattern(d, &src, &name) {
+        return Err(bad(C, format!("art painted with `{name}` can't be its tile")));
+    }
+    let mut next = def.clone();
+    next.tile = match (marked, vectorcraft_doc::live::nodes_bounds(&def.art), vectorcraft_doc::live::nodes_bounds(&src)) {
+        (Some(tile), ..) => tile,
+        (None, Some(was), Some(now)) => def.tile + (now.origin() - was.origin()),
+        (None, ..) => def.tile,
+    };
+    next.art = src.clone();
+    if next.size_tile_to_art {
+        next.fit_tile_to_art();
+    }
+    let tile = next.tile;
+    // Copies made from the same next id are equal when the art matches the tile art.
+    let fresh = |art: &[Arc<Node>]| copies(&mut Document::clone(d), art);
+    if tile == def.tile && fresh(&def.art) == fresh(&src) {
+        return Ok(json!({ "name": name }));
+    }
+    s.edit("Replace Pattern Art", |d, _| {
+        let art: Vec<Arc<Node>> = copies(d, &src).into_iter().map(Arc::new).collect();
+        if let Some(def) = d.pattern_mut(&name) {
+            def.art = art;
+            def.tile = tile;
         }
         Ok(())
     })?;
+    Ok(json!({ "name": name }))
+}
+
+/// The tile art and the tile that art `src` (in paint order) gives a pattern: an unpainted
+/// rectangle at the back of the art ([`frame_marker`]), or at the back of a lone plain group as
+/// `pattern.placeArt` places it, is the tile and is left out of the art, and that group's members
+/// are the art. Without such a rectangle the art is `src` and there is no tile.
+fn tile_and_art(src: Vec<Arc<Node>>) -> (Vec<Arc<Node>>, Option<Rect>) {
+    let mut art = src;
+    if let [g] = art.as_slice()
+        && let NodeKind::Group { children, clip: false } = &g.kind
+        && children.first().is_some_and(|c| frame_marker(c).is_some())
+        && **g == Node::group(g.id, children.clone())
+    {
+        art = children.clone();
+    }
+    match art.first().and_then(|c| frame_marker(c)) {
+        Some(tile) => (art.split_off(1), Some(tile)),
+        None => (art, None),
+    }
+}
+
+/// `pattern.placeArt`: a copy of pattern `name`'s tile art in one group, with an unpainted
+/// rectangle of its tile at the back, centered on (`x`, `y`) (default: the center of the first
+/// artboard) in the layer new art goes into, and selected, as one undo step. The pattern does not
+/// change; `object.pattern.replaceArt` reads the rectangle back as the tile ([`tile_and_art`]).
+fn pattern_place_art(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "pattern.placeArt";
+    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
+    let d = &s.doc()?.doc;
+    let center = d.artboards.first().map(|a| a.rect.center()).unwrap_or(Point::ZERO);
+    let at = Point::new(super::number_or(p, "x", center.x, C)?, super::number_or(p, "y", center.y, C)?);
+    let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
+    if def.art.is_empty() {
+        return Err(bad(C, "no artwork"));
+    }
+    let unpainted = vectorcraft_doc::Appearance::basic(Paint::None, Paint::None, 1.0);
+    let marker = Node::path(NodeId(0), craft_geom::shapes::rectangle(def.tile), unpainted);
+    let mut art = Node::group(NodeId(0), std::iter::once(Arc::new(marker)).chain(def.art.iter().cloned()).collect());
+    if let Some(r) = art.geometric_bounds_with(&d.symbol_boxes()) {
+        art.transform(craft_geom::Affine::translate(at - r.center()), false);
+    }
+    let parent = s.doc()?.target_parent()?;
+    let id = s.edit("Place Pattern Art", |d, sel| {
+        let art = d.reid(&art);
+        let id = art.id;
+        d.insert(parent, usize::MAX, art)?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0 }))
+}
+
+/// What a piece of art uses by name, for [`paints_pattern`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Uses<'a> {
+    Symbol(&'a str),
+    Pattern(&'a str),
+    GraphDesign(&'a str),
+    Brush(&'a str),
+}
+
+/// Does `art` paint pattern `name`, itself or through the symbols (of its instances and of the
+/// inline graphics in its type), patterns, graph designs and brushes it uses? A graph's stored
+/// series and label paints count, since its marks and labels take them each time it is drawn again.
+fn paints_pattern(d: &Document, art: &[Arc<Node>], name: &str) -> bool {
+    let brushes = vectorcraft_brush::library(d);
+    // What was already looked into, and the art left to look at.
+    let mut seen: HashSet<Uses> = HashSet::new();
+    let mut left: Vec<&Node> = art.iter().map(|a| &**a).collect();
+    while let Some(n) = left.pop() {
+        let mut used = vec![];
+        walk_with_masks(n, &mut |c| {
+            match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => used.push(Uses::Symbol(symbol.as_str())),
+                // The symbol of every inline graphic in type counts, overset or not.
+                NodeKind::Text(t) => used.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|a| Uses::Symbol(a.symbol.as_str()))),
+                _ => {}
+            }
+            for it in &c.appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Stroke(sk) = it
+                    && let Some(b) = &sk.brush
+                {
+                    used.push(Uses::Brush(b.as_str()));
+                }
+            }
+            for p in node_paints(c).chain(override_paints(c)).chain(graph_paints(c)) {
+                if let Paint::Pattern { pattern, .. } = p {
+                    used.push(Uses::Pattern(pattern.as_str()));
+                }
+            }
+            if let Some(g) = c.extras().graph.as_deref() {
+                used.extend(g.series_markers.iter().flatten().map(|m| Uses::GraphDesign(m.as_str())));
+                used.extend(g.series_columns.iter().flatten().map(|c| Uses::GraphDesign(c.design.as_str())));
+            }
+        });
+        for u in used {
+            if u == Uses::Pattern(name) {
+                return true;
+            }
+            if !seen.insert(u) {
+                continue;
+            }
+            match u {
+                Uses::Symbol(symbol) => left.extend(d.symbols.iter().find(|x| x.name == symbol).map(|x| &*x.art)),
+                Uses::Pattern(pattern) => left.extend(d.pattern(pattern).into_iter().flat_map(|x| x.art.iter().map(|a| &**a))),
+                Uses::GraphDesign(design) => left.extend(d.graph_designs.iter().find(|x| x.name == design).map(|x| &*x.art)),
+                Uses::Brush(brush) => left.extend(brushes.iter().filter(|x| x.name == brush).flat_map(|x| x.art())),
+            }
+        }
+    }
+    false
+}
+
+/// Leave pattern editing mode, discarding the changes (`object.pattern.cancel`). An existing
+/// pattern gets its definition back, its name included when Pattern Options renamed it while it was
+/// edited and no other pattern, swatch or color group has taken that name since. A new pattern is
+/// removed with its swatches, and every paint of it left in the document and in the fill, stroke
+/// and appearance new art takes becomes no paint ([`forget_pattern`]).
+fn pattern_cancel(s: &mut Session, _: &Value) -> Result<Value> {
+    let changed = s.edit("Cancel Pattern Editing", |d, sel| {
+        let (pe, _) = leave_edit(d, sel)?;
+        match pe.original {
+            Some(mut orig) => {
+                if orig.name != pe.pattern && (d.pattern(&orig.name).is_some() || swatch_name_clash(d, &pe.pattern, &orig.name)) {
+                    orig.name = pe.pattern.clone();
+                }
+                let back = (orig.name != pe.pattern).then(|| orig.name.clone());
+                if let Some(def) = d.pattern_mut(&pe.pattern) {
+                    *def = orig;
+                }
+                if let Some(old) = &back {
+                    rename_pattern_uses(d, &pe.pattern, old);
+                }
+                Ok(back.map(|old| (pe.pattern, Some(old))))
+            }
+            None => {
+                forget_pattern(d, &pe.pattern);
+                Ok(Some((pe.pattern, None)))
+            }
+        }
+    })?;
     after_edit_mode(s, None)?;
+    if let Some((name, to)) = changed {
+        map_new_art_paints(s, &mut pattern_paints(&name, to.as_deref()))?;
+    }
     ok()
 }
 
+/// A [`PaintFn`] that puts a paint of pattern `to` in place of each paint of pattern `name`, with
+/// its placement kept, or no paint for `to` `None`.
+fn pattern_paints<'a>(name: &'a str, to: Option<&'a str>) -> impl FnMut(&Paint) -> Option<Paint> + 'a {
+    move |p| match p {
+        Paint::Pattern { pattern, xf } if pattern == name => Some(match to {
+            Some(n) => Paint::Pattern { pattern: n.to_string(), xf: *xf },
+            None => Paint::None,
+        }),
+        _ => None,
+    }
+}
+
+/// Remove pattern `name` from `d`: its definition and every swatch, grouped or not, whose paint is
+/// the pattern. Every paint of the pattern left anywhere in the document (the art, opacity masks,
+/// type, symbol definitions, graph designs, graphs' stored series and label paints, other patterns'
+/// tiles, graphic and character styles and the art of brushes) becomes no paint. Returns the number of such paints.
+fn forget_pattern(d: &mut Document, name: &str) -> usize {
+    d.patterns.retain(|p| p.name != name);
+    let is_it = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if pattern == name);
+    d.swatches.retain(|sw| !is_it(sw));
+    for g in &mut d.swatch_groups {
+        g.swatches.retain(|sw| !is_it(sw));
+    }
+    super::swatch::map_all_paints(d, &mut pattern_paints(name, None))
+}
+
+/// Apply `f` to the fill and stroke new art takes and to the paints of its template appearance. A
+/// change is recorded with the step just made, so Undo and Redo put these paints back with the
+/// document.
+fn map_new_art_paints(s: &mut Session, f: &mut PaintFn) -> Result<()> {
+    let start = super::colormgmt::new_art_colors_before(s)?;
+    let old = s.paint.clone();
+    let pd = &mut s.paint;
+    let template = pd.appearance.iter_mut().flat_map(|a| a.items.iter_mut()).map(|it| match it {
+        vectorcraft_doc::AppearanceItem::Fill(f) => &mut f.paint,
+        vectorcraft_doc::AppearanceItem::Stroke(s) => &mut s.paint,
+    });
+    for p in [&mut pd.fill, &mut pd.stroke].into_iter().chain(template) {
+        if let Some(q) = f(p) {
+            *p = q;
+        }
+    }
+    if s.paint != old {
+        super::colormgmt::record_new_art_colors(s, start)?;
+        // The step takes the paints the command finally leaves, after the selection's appearance
+        // is inherited.
+        let st = s.doc()?;
+        if st.interaction.is_none() {
+            let uid = st.uid;
+            s.batch_paint_docs.push(uid);
+        }
+    }
+    Ok(())
+}
+
 fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
-    let wanted = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    let wanted = text_param(p, "name", "object.pattern.saveCopy")?.map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let name = s.edit("Save a Copy", |d, _| {
         let pe = d.pattern_edit.clone().ok_or_else(|| EngineError::Other("not in pattern editing mode".into()))?;
         let mut def = d.pattern(&pe.pattern).cloned().ok_or_else(|| EngineError::Other("pattern missing".into()))?;
-        let art: Vec<Arc<Node>> = d.node(pe.layer).and_then(|l| l.children().cloned()).unwrap_or_default();
+        let art: Vec<Arc<Node>> =
+            d.node(pe.layer).into_iter().flat_map(|l| l.children().into_iter().flatten()).filter(|c| !c.is_ruler_guide()).cloned().collect();
         let name = unique_pattern_name(d, wanted.as_deref().unwrap_or(&format!("{} copy", pe.pattern.trim())));
         def.name = name.clone();
         def.art = copies(d, &art).into_iter().map(Arc::new).collect();
@@ -405,21 +717,40 @@ fn pattern_save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
+/// The size `pattern.options` gives a tile that is `tile` now, for its `width` and `height`
+/// params: a missing one keeps its side. With `proportional`, the other side scales with the given
+/// one so the tile keeps its proportions; with both given, the width wins, as in
+/// `object.setBounds`. A tile with a side that is not a positive number has no proportions to
+/// keep, so its other side is kept or taken as given.
+fn tile_size(tile: Rect, width: Option<f64>, height: Option<f64>, proportional: bool) -> (f64, f64) {
+    let (w0, h0) = (tile.width(), tile.height());
+    let usable = |v: f64| v.is_finite() && v > 0.0;
+    match (proportional, width, height) {
+        // Divide first: `h0 * w` overflows for a large but finite width the quotient keeps.
+        (true, Some(w), _) if usable(h0 * (w / w0)) => (w, h0 * (w / w0)),
+        (true, None, Some(h)) if usable(w0 * (h / h0)) => (w0 * (h / h0), h),
+        _ => (width.unwrap_or(w0), height.unwrap_or(h0)),
+    }
+}
+
 fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.options";
-    let name = match str_param(p, "name") {
+    let name = match text_param(p, "name", C)? {
         Some(n) => n.to_string(),
         None => editing(s).map(|e| e.pattern.clone()).ok_or_else(|| bad(C, "give `name` (or edit a pattern)"))?,
     };
     let cur = s.doc()?.doc.pattern(&name).cloned().ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
     let tt = tile_type_param(p, C, cur.tile_type)?;
+    check_numbers(p, &["width", "height", "hSpacing", "vSpacing", "copies", "dimCopies"], C)?;
+    check_switches(p, &["sizeTileToArt", "moveTileWithArt", "showTileEdge", "showSwatchBounds"], C)?;
+    let proportional = switch_or(p, "proportional", false, C)?;
     let num = |k: &str| p.get(k).and_then(Value::as_f64);
     for k in ["width", "height"] {
         if num(k).is_some_and(|v| !(v.is_finite() && v > 0.0)) {
             return Err(bad(C, format!("{k} must be > 0")));
         }
     }
-    let new_name = str_param(p, "newName").map(str::trim).filter(|n| !n.is_empty() && *n != name).map(str::to_string);
+    let new_name = text_param(p, "newName", C)?.map(str::trim).filter(|n| !n.is_empty() && *n != name).map(str::to_string);
     if let Some(n) = &new_name {
         let d = &s.doc()?.doc;
         if d.pattern(n).is_some() {
@@ -430,18 +761,23 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let overlap = match p.get("overlap") {
-        Some(o) => Overlap {
-            right_in_front: str_param(o, "h").map_or(cur.overlap.right_in_front, |v| v == "right"),
-            bottom_in_front: str_param(o, "v").map_or(cur.overlap.bottom_in_front, |v| v == "bottom"),
+        None | Some(Value::Null) => cur.overlap,
+        Some(o) if o.is_object() => Overlap {
+            right_in_front: overlap_side(o, "h", ["left", "right"], cur.overlap.right_in_front, C)?,
+            bottom_in_front: overlap_side(o, "v", ["top", "bottom"], cur.overlap.bottom_in_front, C)?,
         },
-        None => cur.overlap,
+        Some(got) => {
+            let (path, expected) = ("overlap", "an object");
+            return Err(bad(C, format!("`{path}` must be {expected}, not {got}")));
+        }
     };
     let edit_layer = editing(s).filter(|e| e.pattern == name).map(|e| e.layer);
     let out_name = new_name.clone().unwrap_or(name.clone());
-    s.edit("Pattern Options", |d, _| {
-        // While editing, the tile art is the edit layer's.
-        let live_art: Option<Vec<Arc<Node>>> = edit_layer.and_then(|l| d.node(l)).and_then(|l| l.children().cloned());
-        let def = d.pattern_mut(&name).ok_or_else(|| EngineError::Other("pattern missing".into()))?;
+    // While editing, the tile art is the edit layer's.
+    let live_art = |d: &Document| -> Option<Vec<Arc<Node>>> {
+        edit_layer.and_then(|l| d.node(l)).and_then(|l| l.children()).map(|ch| ch.iter().filter(|c| !c.is_ruler_guide()).cloned().collect())
+    };
+    let apply = |def: &mut PatternDef, live_art: Option<Vec<Arc<Node>>>| {
         def.tile_type = tt;
         def.overlap = overlap;
         if let Some(v) = num("hSpacing") {
@@ -452,6 +788,9 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(v) = p.get("sizeTileToArt").and_then(Value::as_bool) {
             def.size_tile_to_art = v;
+        }
+        if let Some(v) = p.get("moveTileWithArt").and_then(Value::as_bool) {
+            def.move_tile_with_art = v;
         }
         if let Some(v) = num("copies") {
             def.copies = (v as u32).clamp(1, 15) | 1;
@@ -467,20 +806,88 @@ fn pattern_options(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if def.size_tile_to_art {
             let saved = std::mem::take(&mut def.art);
-            def.art = live_art.clone().unwrap_or_else(|| saved.clone());
+            def.art = live_art.unwrap_or_else(|| saved.clone());
             def.fit_tile_to_art();
             def.art = saved;
         } else if num("width").is_some() || num("height").is_some() {
             let c = def.tile.center();
-            def.tile = Rect::from_center_size(c, (num("width").unwrap_or(def.tile.width()), num("height").unwrap_or(def.tile.height())));
+            def.tile = Rect::from_center_size(c, tile_size(def.tile, num("width"), num("height"), proportional));
         }
+    };
+    // Options that change nothing leave the document and its undo history as they are.
+    let mut next = cur.clone();
+    apply(&mut next, live_art(&s.doc()?.doc));
+    if next == cur && new_name.is_none() {
+        return Ok(json!({ "name": out_name }));
+    }
+    s.edit("Pattern Options", |d, _| {
+        let live = live_art(d);
+        let def = d.pattern_mut(&name).ok_or_else(|| EngineError::Other("pattern missing".into()))?;
+        apply(def, live);
         if let Some(nn) = &new_name {
             def.name = nn.clone();
             rename_pattern_uses(d, &name, nn);
         }
         Ok(())
     })?;
+    if let Some(nn) = &new_name {
+        map_new_art_paints(s, &mut pattern_paints(&name, Some(nn)))?;
+    }
     Ok(json!({ "name": out_name }))
+}
+
+/// The tile art's objects (the editing layer's, ruler guides aside) while `d` edits a pattern that
+/// has Move Tile with Art on, with the pattern's name.
+fn moving_tile_art(d: &Document) -> Option<(String, Vec<Arc<Node>>)> {
+    let pe = d.pattern_edit.as_ref()?;
+    if !d.pattern(&pe.pattern).is_some_and(|p| p.move_tile_with_art) {
+        return None;
+    }
+    let art = d.node(pe.layer)?.children()?.iter().filter(|c| !c.is_ruler_guide()).cloned().collect();
+    Some((pe.pattern.clone(), art))
+}
+
+/// Before a move: the bounds of the tile art for [`move_tile_with_art`], `None` unless `d` edits a
+/// pattern with Move Tile with Art on.
+pub(crate) fn tile_art_bounds(d: &Document) -> Option<Rect> {
+    moving_tile_art(d).and_then(|(_, art)| vectorcraft_doc::live::nodes_bounds(&art))
+}
+
+/// Move Tile with Art: after a move of `moved` that takes every object of the tile art (a group
+/// counting when all of its objects moved), the tile moves by as much as the art did, measured from
+/// its bounds `before` the move (objects aligned to the pixel grid snap back to it). A move of only
+/// some of the art leaves the tile where it is.
+pub(crate) fn move_tile_with_art(d: &mut Document, moved: &[NodeId], before: Rect) {
+    let Some((name, art)) = moving_tile_art(d) else { return };
+    let moved: std::collections::HashSet<NodeId> = moved.iter().copied().collect();
+    // An object moves whole when it moved, or when every object in it did (a group whose members
+    // were selected and moved one by one).
+    fn whole(n: &Node, moved: &std::collections::HashSet<NodeId>) -> bool {
+        moved.contains(&n.id) || n.children().is_some_and(|ch| !ch.is_empty() && ch.iter().all(|c| whole(c, moved)))
+    }
+    if art.is_empty() || !art.iter().all(|c| whole(c, &moved)) {
+        return;
+    }
+    let Some(after) = vectorcraft_doc::live::nodes_bounds(&art) else { return };
+    let by = after.origin() - before.origin();
+    if (by.x != 0.0 || by.y != 0.0)
+        && let Some(def) = d.pattern_mut(&name)
+    {
+        def.tile = def.tile + by;
+    }
+}
+
+/// Side `side` of the `overlap` object `o` gives `cmd`: true for the second of `names`, false for the
+/// first, `current` when `o` leaves it out or gives null. Any other value is an error.
+fn overlap_side(o: &Value, side: &str, names: [&str; 2], current: bool, cmd: &str) -> Result<bool> {
+    match o.get(side) {
+        None | Some(Value::Null) => Ok(current),
+        Some(Value::String(v)) if names.contains(&v.as_str()) => Ok(v == names[1]),
+        Some(_) => {
+            let key = format!("overlap.{side}");
+            Err(bad(cmd, format!("`{key}` must be one of {}", names.join(", "))))
+        }
+    }
 }
 
 /// Is `new` taken for pattern `old` by a swatch or a color group (they share one namespace,
@@ -495,81 +902,32 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 }
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
-/// pattern's own take the new name.
+/// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
 fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
-    let fix = |p: &mut Paint| {
-        if let Paint::Pattern { pattern, .. } = p
-            && pattern == old
-        {
-            *pattern = new.to_string();
-        }
-    };
-    for sw in d.swatches.iter_mut().chain(d.swatch_groups.iter_mut().flat_map(|g| g.swatches.iter_mut())) {
+    for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
             sw.name = new.to_string();
         }
-        fix(&mut sw.paint);
     }
     if let Some(pe) = &mut d.pattern_edit
         && pe.pattern == old
     {
         pe.pattern = new.to_string();
     }
-    let ids = nodes_using(d, Some(old));
-    for id in ids {
-        if let Some(n) = d.node_mut(id) {
-            for it in n.appearance.items.iter_mut() {
-                match it {
-                    vectorcraft_doc::AppearanceItem::Fill(f) => fix(&mut f.paint),
-                    vectorcraft_doc::AppearanceItem::Stroke(s) => fix(&mut s.paint),
-                }
-            }
-        }
-    }
-}
-
-fn nodes_using(d: &Document, name: Option<&str>) -> Vec<NodeId> {
-    let mut ids = vec![];
-    d.walk(|n| {
-        if pattern::uses_pattern(n, name) {
-            ids.push(n.id);
-        }
-    });
-    ids
+    super::swatch::map_all_paints(d, &mut pattern_paints(old, Some(new)));
 }
 
 fn pattern_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pattern.delete";
-    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing name"))?.to_string();
+    let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
     if s.doc()?.doc.pattern(&name).is_none() {
         return Err(bad(C, format!("no pattern `{name}`")));
     }
     if editing(s).is_some_and(|e| e.pattern == name) {
         return Err(bad(C, "finish editing the pattern first"));
     }
-    let n = s.edit("Delete Pattern", |d, _| {
-        d.patterns.retain(|p| p.name != name);
-        let is_it = |sw: &vectorcraft_color::Swatch| matches!(&sw.paint, Paint::Pattern { pattern, .. } if *pattern == name);
-        d.swatches.retain(|sw| !is_it(sw));
-        for g in &mut d.swatch_groups {
-            g.swatches.retain(|sw| !is_it(sw));
-        }
-        let ids = nodes_using(d, Some(&name));
-        for id in &ids {
-            if let Some(n) = d.node_mut(*id) {
-                for it in n.appearance.items.iter_mut() {
-                    let p = match it {
-                        vectorcraft_doc::AppearanceItem::Fill(f) => &mut f.paint,
-                        vectorcraft_doc::AppearanceItem::Stroke(s) => &mut s.paint,
-                    };
-                    if matches!(p, Paint::Pattern { pattern, .. } if *pattern == name) {
-                        *p = Paint::None;
-                    }
-                }
-            }
-        }
-        Ok(ids.len())
-    })?;
+    let n = s.edit("Delete Pattern", |d, _| Ok(forget_pattern(d, &name)))?;
+    map_new_art_paints(s, &mut pattern_paints(&name, None))?;
     Ok(json!({ "unpainted": n }))
 }
 
@@ -590,6 +948,7 @@ fn pattern_list(s: &mut Session, _: &Value) -> Result<Value> {
                 "hSpacing": p.h_spacing,
                 "vSpacing": p.v_spacing,
                 "sizeTileToArt": p.size_tile_to_art,
+                "moveTileWithArt": p.move_tile_with_art,
                 "overlap": {"h": if p.overlap.right_in_front { "right" } else { "left" }, "v": if p.overlap.bottom_in_front { "bottom" } else { "top" }},
                 "copies": p.copies,
                 "dimCopies": p.dim_copies,
@@ -633,13 +992,27 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- Repeat ----------
 
-/// Make a repeat from the selection, or switch the selected repeat's kind.
-fn make_repeat(s: &mut Session, p: &Value, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
+/// A compound assembles paths from direct members and cannot draw a Repeat. Wrapping uses
+/// the last root's parent, which must be checked before removing any members.
+pub(super) fn check_repeat_parent(doc: &Document, roots: &[NodeId], command: &str) -> Result<()> {
+    if roots.last().and_then(|id| doc.parent_of(*id)).and_then(|id| doc.node(id)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
+        return Err(bad(command, "a Repeat cannot be placed inside a compound path"));
+    }
+    Ok(())
+}
+
+/// Make a repeat from the selection, or switch the selected repeat's kind unless nesting is requested.
+fn make_repeat(s: &mut Session, p: &Value, cmd: &str, label: &str, make: impl Fn(Vec<Arc<Node>>) -> RepeatSpec) -> Result<Value> {
     let existing = selected_repeats(s);
-    if ids_param(p, "ids").is_none()
+    let nest = switch_or(p, "nest", false, cmd)?;
+    if !nest
+        && ids_param(p, "ids", cmd)?.is_none()
         && let [r] = existing.as_slice()
     {
         let r = *r;
+        if is_repeater(s, r) {
+            return Err(bad(cmd, "release the Repeater first: its boundary would be repeated with its shapes"));
+        }
         s.edit(label, |d, _| {
             let n = d.node_mut(r).ok_or(EngineError::NoNode(r))?;
             if let NodeKind::Repeat(spec) = &mut n.kind {
@@ -649,10 +1022,11 @@ fn make_repeat(s: &mut Session, p: &Value, label: &str, make: impl Fn(Vec<Arc<No
         })?;
         return Ok(json!({ "id": r.0 }));
     }
-    let roots = roots(s, p)?;
+    let roots = roots(s, p, cmd)?;
     if roots.is_empty() {
         return Err(EngineError::Other("select the art to repeat".into()));
     }
+    check_repeat_parent(&s.doc()?.doc, &roots, cmd)?;
     let id = s.edit(label, |d, sel| {
         let id = d.alloc_id();
         d.wrap(&roots, |nodes| Node::new(id, NodeKind::Repeat(make(nodes))))?;
@@ -663,19 +1037,26 @@ fn make_repeat(s: &mut Session, p: &Value, label: &str, make: impl Fn(Vec<Arc<No
 }
 
 fn repeat_radial(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "object.repeat.radial";
+    check_numbers(p, &["instances", "radius"], C)?;
     let n = f64_or(p, "instances", 8.0);
     if !(1.0..=1000.0).contains(&n) {
-        return Err(bad("object.repeat.radial", "instances must be 1..1000"));
+        return Err(bad(C, "instances must be 1..1000"));
     }
-    let radius = p.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0);
-    make_repeat(s, p, "Radial Repeat", |src| RepeatSpec::radial(src, n as u32, radius))
+    let radius = p.get("radius").and_then(Value::as_f64);
+    if radius.is_some_and(|r| r < 0.0) {
+        let key = "radius";
+        return Err(bad(C, format!("`{key}` must be a number not below 0")));
+    }
+    make_repeat(s, p, C, "Radial Repeat", |src| RepeatSpec::radial(src, n as u32, radius))
 }
 
 fn repeat_grid(s: &mut Session, p: &Value) -> Result<Value> {
+    check_numbers(p, &["hSpacing", "vSpacing", "rows", "cols"], "object.repeat.grid")?;
     let (hs, vs) = (p.get("hSpacing").and_then(Value::as_f64), p.get("vSpacing").and_then(Value::as_f64));
-    let rows = p.get("rows").and_then(Value::as_u64).map(|v| v.clamp(1, 500) as u32);
-    let cols = p.get("cols").and_then(Value::as_u64).map(|v| v.clamp(1, 500) as u32);
-    make_repeat(s, p, "Grid Repeat", |src| {
+    let rows = p.get("rows").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
+    let cols = p.get("cols").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
+    make_repeat(s, p, "object.repeat.grid", "Grid Repeat", |src| {
         let b = vectorcraft_doc::live::nodes_bounds(&src).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut r = RepeatSpec::grid(src, hs.unwrap_or(b.width() / 4.0), vs.unwrap_or(b.height() / 4.0));
         if let RepeatKind::Grid { rows: rr, cols: cc, .. } = &mut r.kind {
@@ -687,101 +1068,266 @@ fn repeat_grid(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn repeat_mirror(s: &mut Session, p: &Value) -> Result<Value> {
+    check_numbers(p, &["angle", "offset"], "object.repeat.mirror")?;
     let angle = f64_or(p, "angle", 90.0);
     let offset = f64_or(p, "offset", 10.0);
-    make_repeat(s, p, "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
+    make_repeat(s, p, "object.repeat.mirror", "Mirror Repeat", |src| RepeatSpec::mirror(src, angle, offset))
 }
 
-fn repeat_release(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
+/// Does Release leave each Repeater's boundary unselected, selecting only its shapes
+/// (`selectShapesOnly` param, else General › Repeat › Select Only the Shapes When Releasing a
+/// Repeater)? Noted in the journal, so a replay selects the same objects whatever the preference
+/// is at the time. A saved step without `selectShapesOnly` was recorded before the preference
+/// existed, so it selects the boundary too, as it did then.
+fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
+    let default = s.prefs.repeater_release_selects_shapes && !s.replaying();
+    let on = switch_or(p, "selectShapesOnly", default, "object.repeat.release")?;
+    s.note_journal("selectShapesOnly", json!(on));
+    Ok(on)
+}
+
+fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
+    let shapes_only = selects_shapes_only(s, p)?;
+    let reps = repeat_targets(s, p, "object.repeat.release")?;
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
+        let mut selected = vec![];
         let mut released = Beside::replacing(d, &reps);
         for r in &reps {
             let Some(n) = d.node(*r).cloned() else { continue };
-            let art: Vec<Node> = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = n.children().into_iter().flatten().map(|c| (**c).clone()).collect();
+            let art = super::live::carry_look(d, &n, art);
             out.extend(art.iter().map(|c| c.id));
+            match &n.kind {
+                // The shapes keep their ids, in the group that carries the Repeater's look too.
+                NodeKind::Repeat(spec) if shapes_only && spec.boundary().is_some() => selected.extend(spec.repeated().iter().map(|c| c.id)),
+                _ => selected.extend(art.iter().map(|c| c.id)),
+            }
             released.put(d, *r, art)?;
         }
         released.finish(d)?;
-        sel.set(out.iter().copied());
+        sel.set(selected);
         Ok(out)
     })?;
     Ok(ids_json(&ids))
 }
 
-fn fix_ids(d: &mut Document, n: &mut Node) {
-    if n.id == NodeId(0) {
-        n.id = d.alloc_id();
+fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {
+    let original = n.id;
+    n.id = d.alloc_id();
+    if let Some(copies) = tracked.get_mut(&original) {
+        copies.push(n.id);
     }
-    if let Some(ch) = n.children_mut() {
-        for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
+    mark_placed_sample(n, placed);
+    n.remap_blend_child_ids(|n| {
+        for c in n.children_mut().into_iter().flatten() {
+            fix_ids(d, Arc::make_mut(c), placed, tracked);
         }
+    });
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        fix_ids(d, Arc::make_mut(&mut mask.art), placed, tracked);
     }
 }
 
-fn repeat_expand(s: &mut Session, _: &Value) -> Result<Value> {
-    let reps = selected_repeats(s);
-    let ids = s.edit("Expand Repeat", |d, sel| {
+fn mark_placed_sample(node: &Node, placed: &mut HashSet<NodeId>) {
+    if matches!(&node.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(g) if g.backdrop.sample.is_some())) {
+        placed.insert(node.id);
+    }
+}
+
+fn mark_materialized_samples(art: &Node, placed: &mut HashSet<NodeId>) {
+    walk_with_masks(art, &mut |node| mark_placed_sample(node, placed));
+}
+
+fn repeat_targets(s: &Session, p: &Value, command: &str) -> Result<Vec<NodeId>> {
+    let mut ids = super::ids_param(p, "ids", command)?.unwrap_or_else(|| selected_repeats(s));
+    if ids.is_empty() {
+        return Err(bad(command, "select a Repeat"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    let doc = &s.doc()?.doc;
+    let editable = doc.editable();
+    for id in &ids {
+        if !doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Repeat(_))) {
+            return Err(bad(command, "each target must be a Repeat"));
+        }
+        if !editable(*id) {
+            return Err(bad(command, "each target must be editable"));
+        }
+        if doc.ancestry(*id).is_some_and(|ancestors| ancestors.iter().any(|a| a != id && seen.contains(a))) {
+            return Err(bad(command, "Repeat targets must not contain one another"));
+        }
+    }
+    Ok(ids)
+}
+
+fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    let reps = repeat_targets(s, p, "object.repeat.expand")?;
+    let linked = s.edit_with_placed_backdrops("Expand Repeat", |d, sel, placed| {
+        let mut work = RepeatExpansion::new(placed);
         for r in &reps {
-            expand_repeat(d, *r)?;
+            work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
-        Ok(reps.clone())
+        Ok(work.linked_sampled_symbols)
     })?;
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&reps);
+    report_linked_sampled_symbols(&mut reply, &linked);
+    Ok(reply)
 }
 
-/// Repeat `r` replaced by a group of its instances, keeping its id and place; every generated
-/// instance node gets a fresh id.
-fn expand_repeat(d: &mut Document, r: NodeId) -> Result<()> {
-    let Some(n) = d.node(r).cloned() else { return Ok(()) };
-    let hooks = vectorcraft_doc::live::Hooks { symbols: Some(d), ..Default::default() };
-    let mut g = vectorcraft_doc::live::expanded_group_hooks(&n, hooks);
-    if let Some(ch) = g.children_mut() {
-        for c in ch.iter_mut() {
-            fix_ids(d, Arc::make_mut(c));
+pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
+    if !ids.is_empty() {
+        reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
+        reply["warning"] = json!("Sampled symbol copies in perspective or with visible fill or stroke effects remain linked.");
+    }
+}
+
+pub(super) struct RepeatExpansion<'a> {
+    placed: &'a mut HashSet<NodeId>,
+    copies_left: usize,
+    symbols_left: u64,
+    linked_sampled_symbols: Vec<NodeId>,
+}
+
+impl<'a> RepeatExpansion<'a> {
+    pub(super) fn new(placed: &'a mut HashSet<NodeId>) -> Self {
+        Self {
+            placed,
+            copies_left: vectorcraft_doc::live::MAX_GENERATED,
+            symbols_left: super::brushsym::MAX_EXPAND_NODES as u64,
+            linked_sampled_symbols: Vec::new(),
         }
     }
-    let (par, idx, _) = d.position(r).ok_or(EngineError::NoNode(r))?;
-    d.remove(r)?;
-    d.insert(par, idx, g)?;
-    Ok(())
-}
 
-/// Object › Expand: every repeat in the subtrees of `roots` becomes a group of its instances
-/// ([`expand_repeat`]), inner ones first so an outer repeat repeats plain art. Returns how many.
-pub(crate) fn expand_repeats(d: &mut Document, roots: &[NodeId]) -> Result<usize> {
-    let mut reps = vec![];
-    for r in roots {
-        if let Some(n) = d.node(*r) {
-            n.walk(&mut |c| {
-                if pattern::is_repeat(c) {
-                    reps.push(c.id);
+    /// Install the completed subtree at the original Repeat's ID and position.
+    pub(super) fn replace(&mut self, d: &mut Document, id: NodeId, nested: bool) -> Result<()> {
+        self.replace_tracking(d, id, nested, &mut HashMap::new())
+    }
+
+    /// Place a Repeat, recording new IDs for the source IDs the caller already chose to track.
+    /// Flattening a selected descendant uses one placement for all selected source roots.
+    pub(super) fn replace_tracking(&mut self, d: &mut Document, id: NodeId, nested: bool, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<()> {
+        let Some(n) = d.node(id).cloned() else { return Ok(()) };
+        let mut art = self.copies(d, &n, tracked)?;
+        let mut final_ids: HashMap<_, _> = tracked.values().flatten().map(|id| (*id, *id)).collect();
+        self.finish_copies(d, &mut art, nested, 0, &mut final_ids)?;
+        for id in tracked.values_mut().flatten() {
+            *id = final_ids[id];
+        }
+        let (parent, index, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
+        d.remove(id)?;
+        d.insert(parent, index, art)?;
+        Ok(())
+    }
+
+    pub(super) fn into_linked(self) -> Vec<NodeId> {
+        self.linked_sampled_symbols
+    }
+
+    /// Repeat `n` as a group of its copies that draws as `n` did, with `n`'s object effects and
+    /// attributes ([`super::live::keep_own_look`]).
+    fn copies(&mut self, d: &mut Document, n: &Node, tracked: &mut HashMap<NodeId, Vec<NodeId>>) -> Result<Node> {
+        let (mut group, _) = vectorcraft_doc::live::expanded_repeat_group_charged(n, d, &mut self.copies_left)
+            .ok_or_else(|| EngineError::Other("Expand Repeat: generated artwork exceeds the expansion limit".into()))?;
+        super::live::keep_own_look(n, &mut group);
+        for child in group.children_mut().into_iter().flatten() {
+            fix_ids(d, Arc::make_mut(child), self.placed, tracked);
+        }
+        Ok(group)
+    }
+
+    // Lay out live Repeats before touching their sources. Repeat Expand leaves a
+    // nested Repeat live, including the sampled paint on its source instances.
+    fn finish_copies(&mut self, d: &mut Document, art: &mut Node, nested: bool, depth: usize, final_ids: &mut HashMap<NodeId, NodeId>) -> Result<()> {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH {
+            return Err(EngineError::Other(crate::TOO_DEEP.into()));
+        }
+        let original_id = art.id;
+        let placed_depth = super::brushsym::expand_colored_instance(d, art, &mut self.symbols_left, depth)?;
+        if placed_depth != depth {
+            // Materializing a sampled symbol assigns IDs to artwork that fix_ids could not see.
+            mark_materialized_samples(art, self.placed);
+            if let Some(id) = final_ids.get_mut(&original_id) {
+                *id = art.id;
+            }
+        }
+        if matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() {
+            self.linked_sampled_symbols.push(art.id);
+        }
+        // The replacement group keeps the outer Repeat's existing mask.
+        if (depth != 0 || placed_depth != depth)
+            && let Some(mask) = &art.extras().mask
+        {
+            walk_with_masks(&mask.art, &mut |node| {
+                if super::brushsym::sampled_instance_stays_linked(node) {
+                    self.linked_sampled_symbols.push(node.id);
                 }
             });
         }
+        if pattern::is_repeat(art) {
+            if !nested {
+                return Ok(());
+            }
+            *art = self.copies(d, art, &mut HashMap::new())?;
+        }
+        for child in art.children_mut().into_iter().flatten() {
+            self.finish_copies(d, Arc::make_mut(child), nested, placed_depth + 1, final_ids)?;
+        }
+        Ok(())
     }
-    for r in reps.iter().rev() {
-        expand_repeat(d, *r)?;
+}
+
+/// Object › Expand: replace all Repeats below the selected roots with their placed copies.
+/// Return the sampled instances that stay linked.
+pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>) -> Result<Vec<NodeId>> {
+    fn gather(n: &Node, out: &mut Vec<NodeId>) {
+        if pattern::is_repeat(n) {
+            out.push(n.id);
+        } else if let Some(children) = n.children() {
+            for child in children {
+                gather(child, out);
+            }
+        }
     }
-    Ok(reps.len())
+    let mut reps = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        gather(n, &mut reps);
+    }
+    let mut work = RepeatExpansion::new(placed);
+    for id in reps {
+        work.replace(d, id, true)?;
+    }
+    Ok(work.linked_sampled_symbols)
 }
 
 fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeat.options";
     let reps = selected_repeats(s);
+    if reps.iter().any(|r| is_repeater(s, *r)) {
+        return Err(bad(C, "a Repeater's options are set with object.repeater.options"));
+    }
+    let numbers = ["instances", "radius", "startAngle", "endAngle", "hSpacing", "vSpacing", "rows", "cols", "brickOffset", "angle"];
+    check_numbers(p, &numbers, C)?;
+    check_switches(p, &["reverseOverlap", "flipRows", "flipCols"], C)?;
     let num = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     let flag = |k: &str| p.get(k).and_then(Value::as_bool);
     if num("instances").is_some_and(|n| !(1.0..=1000.0).contains(&n)) {
         return Err(bad(C, "instances must be 1..1000"));
     }
-    let grid_type = match str_param(p, "gridType") {
+    let grid_type = match text_param(p, "gridType", C)? {
         Some(t) => Some(TileType::parse(t, num("brickOffset")).ok_or_else(|| bad(C, format!("unknown gridType `{t}`")))?),
         None => None,
     };
-    let center = point_param(p, "center");
+    let center = match p.get("center") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let key = "center";
+            let [x, y] = finite_numbers::<2>(v).ok_or_else(|| bad(C, format!("{key} must be [x, y] with finite coordinates")))?;
+            Some(Point::new(x, y))
+        }
+    };
     s.edit("Repeat Options", |d, _| {
         for r in &reps {
             let Some(NodeKind::Repeat(spec)) = d.node_mut(*r).map(|n| &mut n.kind) else { continue };
@@ -819,8 +1365,17 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(v) = num("cols") {
                         *cols = (v as u32).clamp(1, 500);
                     }
-                    if let Some(t) = grid_type {
+                    if let Some(mut t) = grid_type {
+                        // Without a `brickOffset` each brick grid keeps its own.
+                        if num("brickOffset").is_none()
+                            && let TileType::BrickByRow { offset: kept } | TileType::BrickByColumn { offset: kept } = *gt
+                            && let TileType::BrickByRow { offset } | TileType::BrickByColumn { offset } = &mut t
+                        {
+                            *offset = kept;
+                        }
                         *gt = t;
+                    } else if let (Some(v), TileType::BrickByRow { offset } | TileType::BrickByColumn { offset }) = (num("brickOffset"), &mut *gt) {
+                        *offset = v;
                     }
                     if let Some(v) = flag("flipRows") {
                         *flip_rows = v;
@@ -837,9 +1392,411 @@ fn repeat_options(s: &mut Session, p: &Value) -> Result<Value> {
                         *c = v;
                     }
                 }
+                // Refused above.
+                RepeatKind::Repeater(_) => {}
             }
         }
         Ok(())
     })?;
     ok()
+}
+
+#[cfg(test)]
+mod expansion_tests {
+    use super::*;
+    use craft_geom::{Affine, PathData, SubPath, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::node::OpacityMask;
+    use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    fn sampled_instance(doc: &mut Document) -> Node {
+        let art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
+        );
+        doc.symbols.push(Symbol { name: "Stamp".into(), art: Arc::new(art), dynamic: false });
+        let mut inst = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Stamp".into(), xf: Affine::IDENTITY });
+        inst.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        inst
+    }
+
+    #[test]
+    fn a_tracked_sampled_instance_follows_its_materialized_root() {
+        let mut doc = Document::new(100., 100.);
+        let mut inst = sampled_instance(&mut doc);
+        let original = inst.id;
+        let mut tracked = HashMap::from([(original, original)]);
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut tracked).unwrap();
+        assert!(matches!(inst.kind, NodeKind::Path { .. }));
+        assert_ne!(inst.id, original);
+        assert_eq!(tracked[&original], inst.id);
+    }
+
+    #[test]
+    fn sampled_symbol_isolation_survives_repeat_expansion() {
+        let mut doc = Document::new(100.0, 100.0);
+        let base = sampled_instance(&mut doc);
+        for isolate in [true, false] {
+            let mut inst = base.clone();
+            inst.isolate = isolate;
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
+            assert_eq!(inst.isolate, isolate);
+            assert_eq!(matches!(inst.kind, NodeKind::Group { .. }), isolate);
+        }
+    }
+
+    #[test]
+    fn expanding_a_repeat_keeps_the_stretched_blends_middle_step() {
+        use vectorcraft_doc::blend::{blend_expand, blend_matches};
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+        let member_step = |keys: &[Arc<Node>], spec: &BlendSpec| blend_expand(keys, spec)[1].children().unwrap()[0].path_data().unwrap().clone();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let (id, before) = s
+            .edit("Add repeated blend", |doc, sel| {
+                let keys: Vec<_> = [[(-4.0, 0.0), (4.0, -1.0), (0.0, 2.0)], [(0.0, -2.0), (2.0, 1.0), (-1.0, 1.0)]]
+                    .into_iter()
+                    .map(|points| {
+                        let path = PathData::single(SubPath::polyline(&points.map(|(x, y)| Point::new(x, y)), true));
+                        let member = Node::path(doc.alloc_id(), path, Appearance::default_art());
+                        Arc::new(Node::group(doc.alloc_id(), vec![Arc::new(member)]))
+                    })
+                    .collect();
+                let plain = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+                let spec = BlendSpec { matches: blend_matches(&keys, &plain), ..plain.clone() };
+                let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(spec) });
+                blend.transform(Affine::scale_non_uniform(1.0, 4.0), false);
+                let NodeKind::Blend { children, spec } = &blend.kind else { panic!("expected a blend") };
+                let before = member_step(children, spec);
+                assert_ne!(before, member_step(children, &plain));
+
+                let repeat = RepeatSpec::grid(vec![Arc::new(blend)], 0.0, 0.0);
+                let id = doc.alloc_id();
+                doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(repeat)))?;
+                sel.set([id]);
+                Ok((id, before))
+            })
+            .unwrap();
+
+        s.execute("object.repeat.expand", &json!({})).unwrap();
+        let expanded = s.doc().unwrap().doc.node(id).unwrap();
+        // The first grid copy sits at the source position.
+        let copy = &expanded.children().unwrap()[0].children().unwrap()[0];
+        let NodeKind::Blend { children, spec } = &copy.kind else { panic!("expected an expanded blend copy") };
+        assert_eq!(member_step(children, spec), before);
+        assert_eq!(spec.matches[0].keys, [children[0].id, children[1].id]);
+        assert_eq!(spec.matches[0].members, vec![[Some(children[0].children().unwrap()[0].id), Some(children[1].children().unwrap()[0].id)]]);
+    }
+
+    #[test]
+    fn expand_repeater_keeps_sampled_fill_effects_linked() {
+        check_sampled_row_effect("object.repeat.expand", true, false);
+    }
+
+    #[test]
+    fn expand_repeater_keeps_sampled_stroke_effects_linked() {
+        check_sampled_row_effect("object.repeat.expand", false, false);
+    }
+
+    #[test]
+    fn object_expand_keeps_sampled_fill_effects_linked() {
+        check_sampled_row_effect("object.expand", true, false);
+    }
+
+    #[test]
+    fn object_expand_keeps_sampled_stroke_effects_linked() {
+        check_sampled_row_effect("object.expand", false, false);
+    }
+
+    #[test]
+    fn object_expand_reports_sampled_symbols_in_transform_copies() {
+        check_sampled_row_effect("object.expand", true, true);
+    }
+
+    fn check_sampled_row_effect(command: &str, fill: bool, transform_copies: bool) {
+        use vectorcraft_doc::{AppearanceItem, Effect, FillLayer, StrokeLayer};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let effect = Effect { id: "path.offsetPath".into(), params: json!({"offset":2}), visible: true };
+        let backdrop = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let id = s
+            .edit("Add sampled Repeater", |doc, sel| {
+                let mut instance = sampled_instance(doc);
+                instance.extras_mut().repeater_color = None;
+                let source = [Some(true), Some(false), None]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, visibility)| {
+                        let mut inst = instance.clone();
+                        inst.id = doc.alloc_id();
+                        inst.transform(Affine::translate((index as f64 * 20.0, 0.0)), false);
+                        if let Some(visible) = visibility {
+                            let mut effect = effect.clone();
+                            effect.visible = visible;
+                            let mut item = if fill {
+                                AppearanceItem::Fill(FillLayer::new(Paint::None))
+                            } else {
+                                AppearanceItem::Stroke(StrokeLayer::new(Paint::None, 0.0))
+                            };
+                            item.effects_mut().push(effect);
+                            inst.appearance.items.push(item);
+                        }
+                        Arc::new(inst)
+                    })
+                    .collect();
+                let boundary = Arc::new(Node::path(
+                    doc.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 120.0, 60.0)),
+                    Appearance::basic(backdrop.clone(), Paint::None, 0.0),
+                ));
+                let mut spec = RepeatSpec::repeater(source, boundary);
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("Repeater fixture") };
+                grid.extent_w = 120.0;
+                grid.extent_h = 60.0;
+                grid.space_x = 0.0;
+                grid.space_y = 0.0;
+                grid.fixed_tile_count = true;
+                grid.clipped = false;
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+                let id = doc.alloc_id();
+                let layer = doc.default_layer();
+                doc.insert(layer, 0, Node::new(id, NodeKind::Repeat(spec)))?;
+                sel.set([id]);
+                if command == "object.expand" {
+                    // Also trigger the ordinary appearance pass with a separate selected path.
+                    let mut path = doc.symbols[0].art.as_ref().clone();
+                    path.id = doc.alloc_id();
+                    path.appearance.effects.push(effect.clone());
+                    sel.set([id, path.id]);
+                    doc.insert(layer, 1, path)?;
+                }
+                Ok(id)
+            })
+            .unwrap();
+
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("Repeater fixture") };
+        let copies = spec.expand(Some(doc));
+        let [copy] = copies.as_slice() else { panic!("one Repeater cell expected") };
+        let color = copy.children().unwrap()[0].extras().repeater_color.as_deref().unwrap().clone();
+        let [red, green, blue, _] = color.color().unwrap().to_rgba8(1.0);
+        assert!(red > green && red > blue, "the placed copy must sample the red backdrop");
+
+        let root = if transform_copies {
+            s.execute("select.set", &json!({"ids":[id.0]})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({"ids":[group], "effect":"distort.transform", "params":{"moveH":150,"copies":1}})).unwrap();
+            NodeId(group)
+        } else {
+            id
+        };
+        let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+        let reply = s.execute(command, &params).unwrap();
+        let group = s.doc().unwrap().doc.node(root).unwrap();
+        let mut linked = vec![];
+        let mut editable = 0;
+        group.walk(&mut |node| match &node.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                assert_eq!(symbol, "Stamp");
+                assert_eq!(node.extras().repeater_color.as_deref(), Some(&color));
+                assert_eq!(node.appearance.items.len(), 1);
+                let item = &node.appearance.items[0];
+                assert_eq!(item.is_fill(), fill);
+                assert_eq!(item.effects().as_slice(), std::slice::from_ref(&effect));
+                linked.push(node.id.0);
+            }
+            NodeKind::Path { .. } if node.appearance.fill().is_some_and(|item| item.paint == color) => editable += 1,
+            _ => {}
+        });
+        assert!(!linked.is_empty(), "{command} must keep sampled copies with visible row effects linked");
+        assert_eq!(editable, linked.len() * 2, "{command} must expand copies with hidden or absent row effects");
+        if transform_copies {
+            assert!(linked.len() > 1, "the Transform effect must create additional linked copies");
+            let mut reported: Vec<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
+            reported.sort_unstable();
+            linked.sort_unstable();
+            assert_eq!(reported, linked, "{command} must report every final linked instance");
+        } else {
+            assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
+        }
+        assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("fill or stroke effects")), "{command}: {reply}");
+    }
+
+    #[test]
+    fn expand_commands_report_projected_sampled_symbols_in_copied_masks() {
+        for (command, transform_copies) in [("object.repeat.expand", false), ("object.expand", false), ("object.expand", true)] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let (id, source_id, outer_mask_id, placed_count) = s
+                .edit("Add masked repeat", |doc, sel| {
+                    let mut projected = sampled_instance(doc);
+                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                        ..Default::default()
+                    }));
+                    assert!(projected.projection().is_some());
+                    let source_id = projected.id;
+                    let mut outer_mask = projected.clone();
+                    outer_mask.id = doc.alloc_id();
+                    let outer_mask_id = outer_mask.id;
+                    let mut path = doc.symbols[0].art.as_ref().clone();
+                    path.id = doc.alloc_id();
+                    path.extras_mut().mask = Some(Box::new(OpacityMask::new(projected, true)));
+                    let spec = RepeatSpec::mirror(vec![Arc::new(path)], 90.0, 0.0);
+                    let copies = spec.expand(Some(doc));
+                    assert!(!copies.is_empty());
+                    for copy in &copies {
+                        let mask = copy.children().unwrap()[0].extras().mask.as_ref().unwrap();
+                        assert!(mask.art.projection().is_some());
+                        assert!(mask.art.extras().repeater_color.is_some());
+                    }
+                    let id = doc.alloc_id();
+                    let mut repeat = Node::new(id, NodeKind::Repeat(spec));
+                    if !transform_copies {
+                        repeat.extras_mut().mask = Some(Box::new(OpacityMask::new(outer_mask, true)));
+                    }
+                    doc.insert(doc.default_layer(), 0, repeat)?;
+                    sel.set([id]);
+                    Ok((id, source_id, outer_mask_id, copies.len()))
+                })
+                .unwrap();
+            let root = if transform_copies {
+                let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+                s.execute("effect.apply", &json!({"ids":[g], "effect":"distort.transform", "params":{"moveH":150,"copies":1}})).unwrap();
+                NodeId(g)
+            } else {
+                id
+            };
+            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+            let reply = s.execute(command, &params).unwrap();
+            let doc = &s.doc().unwrap().doc;
+            let expanded = doc.node(root).unwrap();
+            if !transform_copies {
+                assert_eq!(expanded.extras().mask.as_ref().unwrap().art.id, outer_mask_id);
+            }
+            let mut linked = vec![];
+            for child in expanded.children().unwrap() {
+                walk_with_masks(child, &mut |node| {
+                    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                        assert_ne!(node.id, source_id);
+                        assert!(node.projection().is_some());
+                        linked.push(node.id.0);
+                    }
+                });
+            }
+            assert!(!linked.is_empty(), "{command} must retain the projected mask art");
+            if transform_copies {
+                assert!(linked.len() > placed_count, "the Transform effect must create more sampled mask copies");
+                let ids: HashSet<_> = linked.iter().copied().collect();
+                assert_eq!(ids.len(), linked.len(), "Transform copies must have distinct mask IDs");
+                let reported: HashSet<u64> = serde_json::from_value(reply["linkedSampledSymbols"].clone()).unwrap();
+                assert_eq!(reported, ids, "{command} must report the final mask IDs");
+            } else {
+                assert_eq!(reply["linkedSampledSymbols"], json!(linked), "{command}");
+            }
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")), "{command} answered {reply}");
+        }
+    }
+
+    #[test]
+    fn expand_commands_report_projected_sampled_copies() {
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            let (id, projection) = s
+                .edit("Add projected repeat", |doc, sel| {
+                    let flat = sampled_instance(doc);
+                    let mut projected = flat.clone();
+                    projected.id = doc.alloc_id();
+                    projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+                        projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+                        ..Default::default()
+                    }));
+                    let projection = projected.projection().unwrap();
+                    let spec = RepeatSpec::mirror(vec![Arc::new(projected), Arc::new(flat)], 90.0, 0.0);
+                    let id = doc.alloc_id();
+                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Repeat(spec)))?;
+                    sel.set([id]);
+                    Ok((id, projection))
+                })
+                .unwrap();
+            let params = if command == "object.expand" { json!({"stroke":false,"fill":false}) } else { json!({}) };
+            let reply = s.execute(command, &params).unwrap();
+            assert_eq!(reply["ids"], json!([id.0]));
+            assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("perspective")));
+            let doc = &s.doc().unwrap().doc;
+            let group = doc.node(id).unwrap();
+            let mut linked = vec![];
+            let mut editable = false;
+            let mut original_projection = false;
+            group.walk(&mut |node| {
+                if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                    linked.push(node.id.0);
+                    original_projection |= node.projection() == Some(projection);
+                }
+                editable |= matches!(node.kind, NodeKind::Path { .. });
+            });
+            assert!(!linked.is_empty() && editable && original_projection);
+            assert_eq!(reply["linkedSampledSymbols"], json!(linked));
+        }
+    }
+
+    #[test]
+    fn a_projected_sampled_symbol_keeps_its_projection_when_expanded() {
+        let mut doc = Document::new(100.0, 100.0);
+        let mut inst = sampled_instance(&mut doc);
+        let mut projected = inst.clone();
+        projected.extras_mut().perspective = Some(Box::new(vectorcraft_doc::perspective::PerspectiveAttachment {
+            projection: Some([1.0, 0.1, 5.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]),
+            ..Default::default()
+        }));
+        let projection = projected.projection().unwrap();
+        for nested in [false, true] {
+            let mut art = projected.clone();
+            RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut art, nested, 0, &mut HashMap::new()).unwrap();
+            assert_eq!(art.projection(), Some(projection));
+            assert_eq!(art.extras().repeater_color, projected.extras().repeater_color);
+        }
+        RepeatExpansion::new(&mut HashSet::new()).finish_copies(&mut doc, &mut inst, false, 0, &mut HashMap::new()).unwrap();
+        assert!(matches!(inst.kind, NodeKind::Path { .. }));
+    }
+
+    #[test]
+    fn materialized_symbols_preserve_samples_in_their_art_and_masks() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut sampled = || {
+            let path = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            let mut spec = RepeatSpec::repeater(vec![path(doc.alloc_id())], path(doc.alloc_id()));
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("repeater fixture") };
+            grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            grid.backdrop.sample = BackdropSample::new(1, 1, Affine::scale(10.0), vec![[255, 0, 0]]).map(Arc::new);
+            Node::new(doc.alloc_id(), NodeKind::Repeat(spec))
+        };
+        let child = sampled();
+        let mask = sampled();
+        let original = [child.id, mask.id];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(child)]);
+        group.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        doc.symbols.push(Symbol { name: "With mask".into(), art: Arc::new(group), dynamic: false });
+        let mut instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "With mask".into(), xf: Affine::translate((20.0, 0.0)) });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+
+        let mut placed = HashSet::new();
+        RepeatExpansion::new(&mut placed).finish_copies(&mut doc, &mut instance, false, 0, &mut HashMap::new()).unwrap();
+        let child = instance.children().unwrap()[0].id;
+        let mask = instance.extras().mask.as_ref().unwrap().art.id;
+        assert!(!original.contains(&child) && !original.contains(&mask));
+        assert_eq!(placed, HashSet::from([child, mask]), "both samples must survive the edit's refresh");
+
+        let before = doc.clone();
+        doc.insert(doc.default_layer(), 0, instance).unwrap();
+        let mut doc = Arc::new(doc);
+        let mut wrap = super::super::textwrap::WrapRefreshBudget::new();
+        let refreshed = super::super::repeater::refresh_backdrops(&before, &mut doc, &placed, &mut wrap, None).unwrap();
+        assert!(refreshed.is_none(), "the live copies keep their placed samples during the edit refresh");
+    }
 }

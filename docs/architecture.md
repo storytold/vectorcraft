@@ -1,6 +1,6 @@
 # Architecture
 
-> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-13 · **Change:** minor (shared PDF reader and writer; app output policy and editable-import adapter retained; verified PngSuite downloads, #1729; synthetic control-input budgets, #1709; desktop printing uses craft-print; Windows 7 fallback retained) · **Target:** Adobe Illustrator 2026 (30.x)
+> **Last reviewed:** 2026-10-10 · **Last updated:** 2026-10-13 · **Change:** minor (shared PDF reader and writer; app output policy and editable-import adapter retained; verified PngSuite downloads, #1729; synthetic control-input budgets, #1709; desktop printing uses craft-print) · **Target:** Adobe Illustrator 2026 (30.x)
 
 How VectorCraft is built today. The design rationale lives in the local, gitignored `plan/architecture.md`;
 this file describes what is committed. Day-to-day rules (clean-room, never crash, quality gates) are in
@@ -8,9 +8,7 @@ this file describes what is committed. Day-to-day rules (clean-room, never crash
 
 ## Shape
 
-A Cargo workspace of 23 library crates under `crates/`, three apps under `apps/` and `xtask`, ~354k lines of Rust,
-pure Rust (no handwritten JS/TS). The same engine runs the desktop app, the browser build (WASM), the headless
-CLI and the MCP server.
+On 2026-12-22, the workspace contains 27 crate manifests under `crates/`, six app manifests under `apps/` and `xtask`. The same engine runs the desktop app, browser build (WASM), headless CLI and MCP server. The additional app packages provide plug-in worker and system preview or thumbnail integration.
 
 ## Layers
 
@@ -19,16 +17,26 @@ nothing below L6 depends on a UI toolkit (egui, eframe, winit, rfd). Table: `xta
 
 | Layer | Crates | Role |
 |---|---|---|
-| L0 | `geom`, `color`; `affinity` (standalone, no workspace deps) | curves and transforms (on `kurbo`), colour models, ICC and conversions; the Affinity reader |
+| L0 | `color`; `affinity`, `freehand`, `scriptcheck`, `js`, `apischema` (standalone) | Color models and conversion; standalone file readers, script analysis, JavaScript runtime and command schema |
 | L1 | `doc` | the document model: artboards, layers, objects, appearance, text, symbols; pure data + serde, structural sharing |
-| L2 | `pathops`, `brush`, `trace`, `text`, `effects`, `plugins`, `three-d` | booleans/Shape Builder/offset/outline; brushes; Image Trace; fonts, shaping (HarfRust, skrifa), bidi and layout; live effects and the pixel-filter pipeline; sandboxed WebAssembly plug-ins (wasmi); 3D surfaces of revolution, projection and shading (`three-d`, on `geom` only) |
-| L3 | `render`, `svg`, `pdf`, `format`, `eps`, `cad`, `metafile` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (with its own interpreter), DXF, EMF/WMF readers and writers |
+| L2 | `brush`, `trace`, `text`, `effects`, `plugins`, `three-d` | Brushes; Image Trace; fonts, shaping (HarfRust, skrifa), bidi and layout; live effects and raster filters; WebAssembly plug-ins (wasmi); 3D geometry, projection and shading |
+| L3 | `render`, `svg`, `pdf`, `format`, `eps`, `cad`, `metafile`, `cut` | document to pixels (`vello_cpu`, multithreaded); SVG, PDF, native JSON, EPS/PostScript (with its own interpreter), DXF, EMF/WMF readers and writers |
+| L4 | `quicklook` | bounded extraction of a native file's embedded preview, scaled to a thumbnail |
 | L4 | `tools` | tool state machines: pointer events in, commands and overlays out (Pen, Direct Selection, smart guides…) |
-| L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry (~710 commands), file I/O, the panic guard |
+| L5 | `engine` | sessions, history (unlimited undo by structural sharing), selection, the command registry, file I/O, the panic guard |
 | L6 | `ui-egui`, `mcp` | the egui front end (menus, panels, dialogs, canvas, i18n); the MCP server (JSON-RPC over stdio) |
-| L7 | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `xtask` | desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), build tooling |
+| Apps and tooling | `apps/vectorcraft`, `apps/vectorcraft-cli`, `apps/vectorcraft-web`, `apps/vectorcraft-plugin-worker`, `apps/vectorcraft-ql`, `apps/vectorcraft-thumbnail-handler`, `xtask` | Desktop app (eframe, wgpu), CLI (`run`, `convert`, `info`, `bench`, `perf`, `mcp`), browser runner (WebGPU, WebGL2 fallback), plug-in worker, system preview and thumbnail helpers, build tooling |
 
 `testkit` holds test helpers (fixtures, generators, render comparison) and is only a dev-dependency.
+
+The former local `geom` and `pathops` implementations are now supplied by
+`craft-geom` and `craft-pathops` from the official Craft Libs dependency pin.
+The local layer table retains entries for their previous names. The app owns
+Image Trace through `vectorcraft-trace` in `crates/trace`, although Craft Libs
+also provides a `craft-trace` crate. A shared geometry or path operation change
+becomes part of the application after its dependency revision is adopted.
+Changes to the shared tracer require a separate compatibility and integration
+step before they affect VectorCraft Image Trace.
 
 ## Everything is a command
 
@@ -48,16 +56,14 @@ effects are rendered offscreen per object and cached while panning. See
 ## Files
 
 The native `.vectorcraft` format is versioned, compressed JSON with embedded images, saved atomically, readable
-down to v1 and from the old `.drawcraft` name. The `FORMATS` table in `crates/engine/src/cmd/fileio/mod.rs`
+down to v1 and from the old `.drawcraft` name. The `FORMATS` table in `crates/engine/src/cmd/fileio/formats.rs`
 lists every format read or written; importers are fuzzed (`crates/engine/tests/import_fuzz.rs`). See
 [file-format-parity.md](file-format-parity.md).
 
 Desktop printer discovery and PDF submission use `craft-print`, pinned to an immutable
 craft-libs revision. The engine still owns sheet composition, copies, separations and colour
 management. Submission runs on the existing background worker; its receipt or refusal
-reaches the status bar, and Quit waits for pending submissions. Windows 7 retains WMI discovery
-and the installed viewer's Print/PrintTo verb;
-its target excludes the shared backend because Windows.Data.Pdf is unavailable there.
+reaches the status bar, and Quit waits for pending submissions.
 
 PDF writing uses the optional `craft-pdf` writer at an immutable craft-libs revision. Shared
 configuration, metadata, font preparation and guarded serialization leave drawing, colour

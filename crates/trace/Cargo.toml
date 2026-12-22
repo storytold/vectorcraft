@@ -9,11 +9,13 @@ description = "VectorCraft Image Trace: raster to vector tracing (quantize, boun
 workspace = true
 
 [dependencies]
-vectorcraft-geom = { workspace = true }
+craft-geom = { workspace = true }
 kurbo = { workspace = true }
-image = { workspace = true }
+craft-image-codecs = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Test fixtures only: the JPEG-block test needs the block artifacts of the encoder it was tuned on.
+image = { workspace = true }

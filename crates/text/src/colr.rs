@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use skrifa::color::{Brush, ColorGlyph, ColorGlyphCollection, ColorPainter, ColorPalettes, ColorStop, CompositeMode, Extend, Transform};
 use skrifa::instance::{LocationRef, Size};
@@ -12,9 +13,8 @@ use skrifa::outline::DrawSettings;
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::BoundingBox;
 use skrifa::{GlyphId, MetadataProvider};
-use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, FillLayer, ImageBlob, Node, NodeId, NodeKind};
-use vectorcraft_geom::PathData;
 use vello_cpu::peniko;
 
 use crate::GlyphImage;
@@ -22,6 +22,10 @@ use crate::fontdb::FlipPen;
 
 /// The most nodes a colour glyph's tree may have: past it, a font's glyph draws its outline.
 const MAX_COLR_NODES: usize = 4096;
+
+/// The most path elements the clips and fills of a colour glyph's tree may hold in all: layers
+/// that repeat one large outline each hold a copy of it.
+const MAX_COLR_POINTS: usize = 1 << 20;
 /// The deepest the groups of a colour glyph may nest.
 const MAX_COLR_DEPTH: usize = 64;
 /// The pixels per em an image of a colour glyph is drawn at.
@@ -53,26 +57,52 @@ pub(crate) fn has_colour_glyph(font: &skrifa::FontRef<'_>, gid: u32) -> bool {
     ColorGlyphCollection::new(font).get(GlyphId::new(gid)).is_some()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Foreground<'a> {
+    pub(crate) color: Color,
+    pub(crate) link: Option<(&'a str, f32)>,
+}
+
+impl<'a> Foreground<'a> {
+    pub(crate) fn from_paint(paint: &'a Paint, ink_links: bool) -> Self {
+        match paint {
+            Paint::Solid { color, swatch, tint } => Self { color: *color, link: swatch.as_deref().filter(|_| ink_links).map(|name| (name, *tint)) },
+            _ => Self::from(Color::BLACK),
+        }
+    }
+}
+
+impl From<Color> for Foreground<'_> {
+    fn from(color: Color) -> Self {
+        Self { color, link: None }
+    }
+}
+
 /// Glyph `gid`'s colour content in `font` at `location`, palette 0's colours and `foreground` for
 /// palette index 0xFFFF, and whether it used `foreground`; `None` when it isn't a colour glyph, or
 /// its graph doesn't read (a cycle, too deep, too many layers).
-pub(crate) fn colour_glyph(
+pub(crate) fn colour_glyph<'a>(
     font: &skrifa::FontRef<'_>,
     location: LocationRef<'_>,
     upem: f64,
     gid: u32,
-    foreground: Color,
+    foreground: impl Into<Foreground<'a>>,
 ) -> (Option<ColourContent>, bool) {
+    let foreground = foreground.into();
     let Some(glyph) = ColorGlyphCollection::new(font).get(GlyphId::new(gid)) else { return (None, false) };
     let mut tree = Tree::new(font, location, foreground);
     if glyph.paint(location, &mut tree).is_err() {
         return (None, false);
     }
     let used = tree.foreground_used;
+    // Over the budget nothing is drawn, not even the raster fallback: it would replay the graph.
+    if tree.too_large {
+        return (None, used);
+    }
     if tree.unsupported.is_some() {
         // What it paints, y up, for a glyph without a clip box.
         let painted = tree.painted.map(|b| FLIP.transform_rect_bbox(b));
-        return (raster(&glyph, font, location, upem, foreground, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
+        return (raster(&glyph, font, location, upem, foreground.color, painted).map(|i| ColourContent::Image(Arc::new(i))), used);
     }
     (tree.finish().map(ColourContent::Art), used)
 }
@@ -110,7 +140,7 @@ fn outline(font: &skrifa::FontRef<'_>, location: LocationRef<'_>, gid: GlyphId) 
     if let Some(g) = font.outline_glyphs().get(gid) {
         let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), location), &mut pen);
     }
-    let mut path = pen.0;
+    let mut path = pen.finish();
     path.apply_affine(FLIP);
     path
 }
@@ -129,11 +159,13 @@ struct Tree<'a> {
     font: &'a skrifa::FontRef<'a>,
     location: LocationRef<'a>,
     palette: Vec<(Color, f32)>,
-    foreground: Color,
+    foreground: Foreground<'a>,
     /// Font units y up → the tree's space (y down), with the paint graph's transforms.
     transforms: Vec<Affine>,
     groups: Vec<Open>,
     nodes: usize,
+    /// The path elements of the clips and fills so far.
+    points: usize,
     /// What VectorCraft has no form for, the first one met: the glyph becomes an image.
     unsupported: Option<&'static str>,
     /// The graph is past [`MAX_COLR_NODES`] or [`MAX_COLR_DEPTH`].
@@ -142,10 +174,13 @@ struct Tree<'a> {
     painted: Option<Rect>,
     /// It paints with the foreground colour (palette index 0xFFFF).
     foreground_used: bool,
+    /// A fill draws nothing (a radial gradient none of whose circles has a positive radius), so a
+    /// glyph with nothing else is colour art that draws nothing, not its outline.
+    drew_nothing: bool,
 }
 
 impl<'a> Tree<'a> {
-    fn new(font: &'a skrifa::FontRef<'a>, location: LocationRef<'a>, foreground: Color) -> Self {
+    fn new(font: &'a skrifa::FontRef<'a>, location: LocationRef<'a>, foreground: Foreground<'a>) -> Self {
         let root = Open { clip: None, blend: Some(BlendMode::Normal), children: vec![], flooded: false };
         Tree {
             font,
@@ -155,11 +190,24 @@ impl<'a> Tree<'a> {
             transforms: vec![FLIP],
             groups: vec![root],
             nodes: 0,
+            points: 0,
             unsupported: None,
             too_large: false,
             painted: None,
             foreground_used: false,
+            drew_nothing: false,
         }
+    }
+
+    /// Glyph `gid`'s outline in the current transform; empty once the glyph is over budget, so
+    /// the layers that follow cost nothing (a compact layer list can name one big outline often).
+    fn layer_outline(&mut self, gid: GlyphId) -> BezPath {
+        if self.too_large {
+            return BezPath::new();
+        }
+        let mut path = outline(self.font, self.location, gid);
+        path.apply_affine(self.transform());
+        path
     }
 
     fn transform(&self) -> Affine {
@@ -172,6 +220,13 @@ impl<'a> Tree<'a> {
         if let Some(g) = self.groups.last_mut().filter(|_| !self.too_large) {
             g.children.push(Arc::new(node));
         }
+    }
+
+    /// Count `path` against [`MAX_COLR_POINTS`]: whether it may be kept.
+    fn charge(&mut self, path: &BezPath) -> bool {
+        self.points = self.points.saturating_add(path.elements().len());
+        self.too_large |= self.points > MAX_COLR_POINTS;
+        !self.too_large
     }
 
     fn open(&mut self, group: Open) {
@@ -229,7 +284,7 @@ impl<'a> Tree<'a> {
             self.close();
         }
         let root = self.groups.pop()?;
-        if root.children.is_empty() {
+        if root.children.is_empty() && !self.drew_nothing {
             return None;
         }
         Some(Arc::new(Node::group(NO_ID, root.children)))
@@ -249,48 +304,82 @@ impl<'a> Tree<'a> {
             stops
                 .iter()
                 .filter_map(|s| {
-                    let (color, opacity) = colour(&tree.palette, tree.foreground, s.palette_index, s.alpha)?;
-                    Some(GradientStop { opacity, ..GradientStop::new(s.offset, color) })
+                    let (color, opacity) = colour(&tree.palette, tree.foreground.color, s.palette_index, s.alpha)?;
+                    let mut stop = GradientStop { opacity, ..GradientStop::new(s.offset, color) };
+                    if s.palette_index == 0xFFFF
+                        && let Some((name, tint)) = tree.foreground.link
+                    {
+                        stop.set_color(color, Some((name.to_owned(), tint)));
+                    }
+                    Some(stop)
                 })
                 .collect()
         };
-        let gradient = |kind, stops: Vec<GradientStop>, geom| {
-            let mut paint = GradientPaint::new(Gradient { kind, stops, ..Gradient::default() });
+        let gradient = |kind, stops: Vec<GradientStop>, spread, geom| {
+            // COLR repeats the interval from the first stop to the last, and one run of the
+            // stops spans the gradient's vector.
+            let mut paint = GradientPaint::new(Gradient { kind, stops, spread, ..Gradient::default() });
             paint.geom = Some(geom);
             Paint::Gradient(Box::new(paint))
         };
         match brush {
             Brush::Solid { palette_index, alpha } => {
-                let (c, a) = colour(&self.palette, self.foreground, *palette_index, *alpha)?;
-                Some((Paint::solid(c), a))
+                let (color, a) = colour(&self.palette, self.foreground.color, *palette_index, *alpha)?;
+                let paint = if *palette_index == 0xFFFF
+                    && let Some((name, tint)) = self.foreground.link
+                {
+                    Paint::Solid { color, swatch: Some(name.to_owned()), tint }
+                } else {
+                    Paint::solid(color)
+                };
+                Some((paint, a))
             }
             Brush::LinearGradient { p0, p1, color_stops, extend } => {
-                if *extend != Extend::Pad {
-                    self.unsupported.get_or_insert("a repeating or reflecting gradient");
+                let spread = spread(*extend);
+                let (p0, p1) = (point(*p0), point(*p1));
+                let stops = stops(color_stops, self);
+                // Without a stop, the others would repeat over a different interval.
+                if !spread.is_pad() && stops.len() < color_stops.len() {
+                    self.unsupported.get_or_insert("a repeating or reflecting gradient with a stop missing from the palette");
                     return None;
                 }
-                let (p0, p1) = (point(*p0), point(*p1));
-                let (stops, first, last) = normalized(stops(color_stops, self))?;
+                let (stops, first, last) = normalized(stops)?;
                 // Stops past 0 and 1 move the ends instead.
                 let mut geom = GradientGeom { start: p0.lerp(p1, f64::from(first)), end: p0.lerp(p1, f64::from(last)), aspect: 1.0, focal: None };
                 geom.transform(xf, GradientKind::Linear);
-                Some((gradient(GradientKind::Linear, stops, geom), 1.0))
+                Some((gradient(GradientKind::Linear, stops, spread, geom), 1.0))
             }
             Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend } => {
-                if *extend != Extend::Pad {
-                    self.unsupported.get_or_insert("a repeating or reflecting gradient");
+                let spread = spread(*extend);
+                let line = stops(color_stops, self);
+                // Without a stop, the others would repeat over a different interval.
+                if !spread.is_pad() && line.len() < color_stops.len() {
+                    self.unsupported.get_or_insert("a repeating or reflecting gradient with a stop missing from the palette");
                     return None;
                 }
-                let (c0, c1, r0, r1) = (point(*c0), point(*c1), f64::from(*r0), f64::from(*r1));
+                let Some((c0, r0, c1, r1, mut stops)) = non_negative_radii(point(*c0), f64::from(*r0), point(*c1), f64::from(*r1), line, *extend)
+                else {
+                    self.drew_nothing = true;
+                    return None;
+                };
                 let concentric = (c0 - c1).hypot() < 1e-6;
                 if (r0 > 1e-6 && !concentric) || r1 <= r0 || (c0 - c1).hypot() >= r1 {
                     self.unsupported.get_or_insert("a radial gradient from a circle");
                     return None;
                 }
-                let mut stops = stops(color_stops, self);
                 if stops.iter().any(|s| !(0.0..=1.0).contains(&s.offset)) {
                     self.unsupported.get_or_insert("a radial gradient with stops past its circles");
                     return None;
+                }
+                if !spread.is_pad() {
+                    // A run of the stops is the whole way from the center to the circle: one that
+                    // starts at a circle (a first stop past the center comes as one) repeats over
+                    // less of it. The normalized ends can be a rounding error off 0 and 1.
+                    let (lo, hi) = stops.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(s.offset), hi.max(s.offset)));
+                    if r0.abs() > 1e-6 || lo.abs() > 1e-4 || (hi - 1.0).abs() > 1e-4 {
+                        self.unsupported.get_or_insert("a repeating or reflecting radial gradient that doesn't start at its center");
+                        return None;
+                    }
                 }
                 // A start circle around the centre starts the stops further out.
                 for s in &mut stops {
@@ -298,7 +387,7 @@ impl<'a> Tree<'a> {
                 }
                 let mut geom = GradientGeom { start: c1, end: c1 + Vec2::new(r1, 0.0), aspect: 1.0, focal: (!concentric).then_some(c0) };
                 geom.transform(xf, GradientKind::Radial);
-                Some((gradient(GradientKind::Radial, stops, geom), 1.0))
+                Some((gradient(GradientKind::Radial, stops, spread, geom), 1.0))
             }
             Brush::SweepGradient { .. } => {
                 self.unsupported.get_or_insert("a sweep gradient");
@@ -309,11 +398,24 @@ impl<'a> Tree<'a> {
 
     /// `path` (in the tree's space) filled with `brush` (in the current transform's).
     fn fill_path(&mut self, path: &BezPath, brush: &Brush<'_>) {
+        if !self.charge(path) {
+            return;
+        }
         let b = path.bounding_box();
         self.painted = Some(self.painted.map_or(b, |p| p.union(b)));
         let Some((paint, opacity)) = self.paint(brush) else { return };
         let fill = vectorcraft_doc::AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(paint) });
         self.add(Node::path(NO_ID, PathData::from_bezpath(path), Appearance { items: vec![fill], ..Appearance::default() }));
+    }
+}
+
+/// A COLR extend mode as the gradient's spread; an unknown one pads, as the COLR specification
+/// says.
+fn spread(extend: Extend) -> GradientSpread {
+    match extend {
+        Extend::Repeat => GradientSpread::Repeat,
+        Extend::Reflect => GradientSpread::Reflect,
+        _ => GradientSpread::Pad,
     }
 }
 
@@ -329,6 +431,100 @@ fn normalized(mut stops: Vec<GradientStop>) -> Option<(Vec<GradientStop>, f32, f
     Some((stops, first, if span > 0.0 { last } else { first + 1.0 }))
 }
 
+/// A radial gradient's circles (`c0`, `r0`) and (`c1`, `r1`) and color line `stops` (0 and 1 at
+/// the circles) recast so that neither circle has a negative radius, as normalizing a color line
+/// to 0..1 can give. Circles of a negative radius are not drawn, only those on the side of the
+/// circle of radius 0 (the tip of the cone) where the radius is positive. With pad, the stops on
+/// the other side become one stop at the tip with the color there; with repeat and reflect, the
+/// circles move along by whole periods of the color line to the drawn side
+/// (https://learn.microsoft.com/en-us/typography/opentype/spec/colr, Radial gradients). `None`
+/// when no circle is drawn.
+fn non_negative_radii(
+    c0: Point,
+    r0: f64,
+    c1: Point,
+    r1: f64,
+    mut stops: Vec<GradientStop>,
+    extend: Extend,
+) -> Option<(Point, f64, Point, f64, Vec<GradientStop>)> {
+    if (r0 >= 0.0 && r1 >= 0.0) || stops.is_empty() {
+        return Some((c0, r0, c1, r1, stops));
+    }
+    if r0 == r1 {
+        return None;
+    }
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    let tip = r0 / (r0 - r1);
+    let grows = r1 > r0;
+    let (from, to, stops) = match extend {
+        Extend::Repeat | Extend::Reflect => {
+            // A reflected color line repeats every 2: once forward, then back.
+            let (period, stops) = if extend == Extend::Reflect {
+                let forward = stops.iter().map(|s| GradientStop { offset: s.offset / 2.0, ..s.clone() });
+                let back = stops.iter().rev().map(|s| GradientStop { offset: 1.0 - s.offset / 2.0, ..s.clone() });
+                (2.0, forward.chain(back).collect())
+            } else {
+                (1.0, stops)
+            };
+            let from = if grows { (tip / period).ceil() * period } else { (tip / period).floor() * period - period };
+            (from, from + period, stops)
+        }
+        _ => {
+            // The color line runs from 0 to 1, and further where its stops do.
+            let first = stops.first().map_or(0.0, |s| f64::from(s.offset).min(0.0));
+            let last = stops.last().map_or(1.0, |s| f64::from(s.offset).max(1.0));
+            let (from, to) = match (grows, tip) {
+                (true, t) if t < last => (t, last),
+                (true, t) => (t, t + 1.0),
+                (false, t) if t > first => (first, t),
+                (false, t) => (t - 1.0, t),
+            };
+            let line = Gradient { stops, ..Gradient::default() };
+            // The color at `w`, as a stop at `offset` of the new line.
+            let at = |w: f64, offset: f32| {
+                let (color, opacity) = line.sample(w as f32);
+                let mut stop = GradientStop { opacity, ..GradientStop::new(offset, color) };
+                if let Some(name) = line.stops.first().and_then(|s| s.swatch.as_ref())
+                    && line.stops.iter().all(|s| s.swatch.as_ref() == Some(name))
+                {
+                    let tints = Gradient {
+                        stops: line.stops.iter().map(|s| GradientStop { color: Color::gray(s.tint), ..s.clone() }).collect(),
+                        ..line.clone()
+                    };
+                    let (tint, _) = tints.sample_with(w as f32, Color::lerp_keep_model);
+                    if let Color::Gray { k } = tint {
+                        stop.set_color(color, Some((name.clone(), k)));
+                    }
+                }
+                stop
+            };
+            // Stops at the tip stay on the drawn side of its stop, so a sharp change of color there
+            // keeps the color on that side.
+            let mut kept: Vec<GradientStop> = line
+                .stops
+                .iter()
+                .filter(|s| (from - 1e-6..=to + 1e-6).contains(&f64::from(s.offset)))
+                .map(|s| GradientStop { offset: ((f64::from(s.offset) - from) / (to - from)).clamp(0.0, 1.0) as f32, ..s.clone() })
+                .collect();
+            if grows {
+                kept.insert(0, at(tip, 0.0));
+                if kept.last().is_none_or(|s| s.offset < 1.0) {
+                    kept.push(at(to, 1.0));
+                }
+            } else {
+                kept.push(at(tip, 1.0));
+                if kept.first().is_none_or(|s| s.offset > 0.0) {
+                    kept.insert(0, at(from, 0.0));
+                }
+            }
+            (from, to, kept)
+        }
+    };
+    let circle = |w: f64| (c0.lerp(c1, w), (r0 + w * (r1 - r0)).max(0.0));
+    let ((c0, r0), (c1, r1)) = (circle(from), circle(to));
+    Some((c0, r0, c1, r1, stops))
+}
+
 impl ColorPainter for Tree<'_> {
     fn push_transform(&mut self, transform: Transform) {
         let t = self.transform() * affine(&transform);
@@ -342,8 +538,8 @@ impl ColorPainter for Tree<'_> {
     }
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
-        let mut clip = outline(self.font, self.location, glyph_id);
-        clip.apply_affine(self.transform());
+        let clip = self.layer_outline(glyph_id);
+        self.charge(&clip);
         self.open(Open { clip: Some(clip), blend: None, children: vec![], flooded: false });
     }
 
@@ -363,19 +559,29 @@ impl ColorPainter for Tree<'_> {
             self.unsupported.get_or_insert("a fill outside any glyph");
             return;
         };
-        let Some(clip) = self.groups.get(at).and_then(|g| g.clip.clone()) else { return };
-        if at + 1 == self.groups.len()
-            && let Some(g) = self.groups.last_mut()
-        {
-            g.flooded = g.children.is_empty();
+        if self.too_large {
+            return;
         }
+        let Some(clip) = self.groups.get(at).and_then(|g| g.clip.clone()) else { return };
+        let innermost = at + 1 == self.groups.len();
+        let before = self.groups.last().map_or(0, |g| g.children.len());
         self.fill_path(&clip, &brush);
+        // Flooded only when this fill added the group's first child. A fill that paints nothing
+        // adds none and leaves the flag as it was, so the clip stays around what comes after it.
+        if innermost
+            && let Some(g) = self.groups.last_mut()
+            && g.children.len() > before
+        {
+            g.flooded = before == 0;
+        }
     }
 
     /// The glyph's outline filled, the brush moved by `brush_transform` (the glyph stays).
     fn fill_glyph(&mut self, glyph_id: GlyphId, brush_transform: Option<Transform>, brush: Brush<'_>) {
-        let mut path = outline(self.font, self.location, glyph_id);
-        path.apply_affine(self.transform());
+        if self.too_large {
+            return;
+        }
+        let path = self.layer_outline(glyph_id);
         let brush_xf = self.transform() * brush_transform.as_ref().map_or(Affine::IDENTITY, affine);
         self.transforms.push(brush_xf);
         self.fill_path(&path, &brush);
@@ -522,10 +728,24 @@ impl ColorPainter for Pixels<'_, '_> {
             Brush::LinearGradient { p0, p1, color_stops, extend: e } => {
                 peniko::Gradient::new_linear(point(p0), point(p1)).with_stops(stops(color_stops).as_slice()).with_extend(extend(e)).into()
             }
-            Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend: e } => peniko::Gradient::new_two_point_radial(point(c0), r0, point(c1), r1)
-                .with_stops(stops(color_stops).as_slice())
-                .with_extend(extend(e))
-                .into(),
+            Brush::RadialGradient { c0, r0, c1, r1, color_stops, extend: e } => {
+                let line = color_stops
+                    .iter()
+                    .map(|s| {
+                        let (c, a) = colour(&self.palette, self.foreground, s.palette_index, s.alpha).unwrap_or((Color::BLACK, 0.0));
+                        GradientStop { opacity: a, ..GradientStop::new(s.offset, c) }
+                    })
+                    .collect();
+                let Some((c0, r0, c1, r1, line)) = non_negative_radii(point(c0), f64::from(r0), point(c1), f64::from(r1), line, e) else { return };
+                let stops: Vec<peniko::ColorStop> = line
+                    .iter()
+                    .map(|s| {
+                        let [r, g, b, a] = s.color.to_rgba8(s.opacity);
+                        peniko::ColorStop::from((s.offset, peniko::Color::from_rgba8(r, g, b, a)))
+                    })
+                    .collect();
+                peniko::Gradient::new_two_point_radial(c0, r0 as f32, c1, r1 as f32).with_stops(stops.as_slice()).with_extend(extend(e)).into()
+            }
             Brush::SweepGradient { c0, start_angle, end_angle, color_stops, extend: e } => {
                 peniko::Gradient::new_sweep(point(c0), start_angle.to_radians(), end_angle.to_radians())
                     .with_stops(stops(color_stops).as_slice())
@@ -582,5 +802,36 @@ impl ColorPainter for Pixels<'_, '_> {
 
     fn pop_layer(&mut self) {
         self.ctx.pop_layer();
+    }
+}
+
+#[cfg(test)]
+mod ink_stop_tests {
+    use super::*;
+
+    #[test]
+    fn clipped_radial_stops_retain_common_ink_and_interpolated_tint() {
+        let stop = |offset, tint, name: &str| {
+            let mut s = GradientStop::new(offset, Color::gray(tint));
+            s.set_color(s.color, Some((name.into(), tint)));
+            s
+        };
+        for (r0, r1) in [(-250.0, 500.0), (500.0, -250.0)] {
+            let stops = vec![stop(0.0, 0.25, "Gold"), stop(1.0, 1.0, "Gold")];
+            let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, r0, Point::ZERO, r1, stops, Extend::Pad).unwrap();
+            assert!(trimmed.len() >= 2, "the trimmed gradient retains its endpoints");
+            assert!(trimmed.iter().all(|s| s.swatch.as_deref() == Some("Gold")));
+            let tip = if r1 > r0 { trimmed.first().unwrap() } else { trimmed.last().unwrap() };
+            assert!(tip.tint > 0.25 && tip.tint < 1.0, "the new stop samples the tint between its neighbors");
+        }
+        let stops = vec![stop(0.0, 0.5, "Gold"), stop(1.0, 0.5, "Gold")];
+        let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, -250.0, Point::ZERO, 500.0, stops.clone(), Extend::Pad).unwrap();
+        assert!(trimmed.len() >= 2, "the constant gradient retains its endpoints");
+        assert!(trimmed.iter().all(|s| s.swatch.as_deref() == Some("Gold") && (s.tint - 0.5).abs() < 1e-6), "constant ink stays constant");
+        let mut mixed = stops.clone();
+        mixed[1].swatch = Some("Other".into());
+        let (_, _, _, _, trimmed) = non_negative_radii(Point::ZERO, -250.0, Point::ZERO, 500.0, mixed, Extend::Pad).unwrap();
+        assert!(trimmed[0].swatch.is_none(), "different inks cannot synthesize a common link");
+        assert!(non_negative_radii(Point::ZERO, -1.0, Point::ZERO, -1.0, stops, Extend::Pad).is_none(), "no drawable circle");
     }
 }

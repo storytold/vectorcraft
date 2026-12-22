@@ -24,8 +24,7 @@ use crate::{Error, Kind, Limits, Plugin, Result, registry};
 /// document: 200 times a filter's base budget.
 pub const FUEL: u64 = 10_000_000_000;
 
-/// Wall-clock budget of one export, in milliseconds (native builds; the web build has no clock,
-/// and the instruction budget alone bounds it there).
+/// Wall-clock budget of one export, in milliseconds.
 pub const WALL_TIME_MS: u64 = 300_000;
 
 /// Most warnings an export reports.
@@ -33,6 +32,11 @@ pub const MAX_WARNINGS: usize = 100;
 
 /// Longest warning, in characters.
 pub const MAX_WARNING_CHARS: usize = 500;
+
+/// The limit ([`Error::Limit`]) an export reports when the document and its parameters together are
+/// more than the exporter takes ([`Plugin::takes`]): it is refused before the exporter runs, so it
+/// can be told apart from a memory limit the exporter reaches while it runs.
+pub const TOO_LARGE: &str = "input size (the document is too large to hand over)";
 
 /// The format id of exporter `plugin_id`: `plugin.<id>`.
 pub fn format_id(plugin_id: &str) -> String {
@@ -75,19 +79,24 @@ pub struct Target<'a> {
 
 /// The limits of an export by `plugin`: its own, with the budgets of an export.
 pub fn limits(plugin: &Plugin) -> Limits {
-    Limits { fuel_base: FUEL, wall_time_ms: WALL_TIME_MS, ..plugin.limits().clone() }
+    let own = plugin.limits();
+    Limits { fuel_base: own.export_fuel, wall_time_ms: own.export_wall_time_ms, ..own.clone() }
 }
 
 /// Runs exporter `plugin` on `document`, the native file's JSON, with `params` (checked against
-/// its manifest: missing ones take their defaults) for the file `target`.
+/// its manifest: missing ones take their defaults) for the file `target`. A document that, with its
+/// parameters, is more than the exporter takes is refused before it runs, with [`TOO_LARGE`].
 pub fn run(plugin: &Plugin, document: &[u8], params: &Value, target: Target) -> Result<Exported> {
     let m = plugin.manifest();
     if m.kind != Kind::Exporter {
-        return Err(Error::Params(format!("`{}` is a {}, not an exporter", m.id, m.kind.name())));
+        return Err(Error::Params(format!("`{}` is a plug-in of kind `{}`, not an exporter", m.id, m.kind.name())));
     }
     let mut params = Value::Object(m.resolve_params(params)?);
     params["_context"] = json!({"mode": "export", "extension": target.extension, "name": target.name});
     let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
+    if !document.len().checked_add(params.len()).is_some_and(|bytes| plugin.takes(bytes)) {
+        return Err(Error::Limit(TOO_LARGE.into()));
+    }
     decode(&plugin.run_limited(document, &params, &limits(plugin))?)
 }
 

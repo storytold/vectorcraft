@@ -50,7 +50,23 @@ fn eps_covers_the_art_y_up_from_the_first_artboard_with_a_preview_and_the_docume
     let bytes = b64(&r);
     // The default TIFF preview sits behind the binary header.
     let (_, tiff) = vectorcraft_eps::sections(&bytes).unwrap();
-    let preview = image::load_from_memory_with_format(tiff.unwrap(), image::ImageFormat::Tiff).unwrap();
+    let preview = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff.unwrap())
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap();
     assert_eq!((preview.width(), preview.height()), (100, 40));
     let ps = postscript(&bytes);
     assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("50 100 150 140"), "60..100 down is 100..140 up");
@@ -80,8 +96,13 @@ fn use_artboards_writes_a_file_per_artboard_named_with_an_underscore() {
     let r = s.execute("document.export", &json!({"format": "eps", "useArtboards": true, "previewFormat": "none"})).unwrap();
     let files = r["files"].as_array().unwrap();
     let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["Untitled-1_Artboard-1.eps", "Untitled-1_Artboard-2.eps"]);
-    for f in files {
+    assert_eq!(names, ["Untitled-1.eps", "Untitled-1_Artboard-1.eps", "Untitled-1_Artboard-2.eps"]);
+    // The central file comes first: the whole document, bounded by the visible art of both artboards.
+    let central = b64(&files[0]);
+    assert_eq!(dsc(&postscript(&central), "BoundingBox").as_deref(), Some(format!("10 60 {} 90", second + 40.0).as_str()));
+    let native = vectorcraft_format::load(&vectorcraft_eps::native(&central).unwrap()).unwrap();
+    assert_eq!((native.artboards.len(), native.layers[0].children().unwrap().len()), (2, 2));
+    for f in &files[1..] {
         let bytes = b64(f);
         let ps = postscript(&bytes);
         assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("0 0 100 100"));
@@ -89,14 +110,67 @@ fn use_artboards_writes_a_file_per_artboard_named_with_an_underscore() {
         let native = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
         assert_eq!(native.artboards.len(), 1);
     }
+    // Named artboards, two or more, get the central file too.
+    let r = s.execute("document.exportEps", &json!({"artboards": [1, 0], "previewFormat": "none"})).unwrap();
+    let names: Vec<&str> = r["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Untitled-1.eps", "Untitled-1_Artboard-2.eps", "Untitled-1_Artboard-1.eps"]);
     // A range names the artboards (useArtboards implied); one file keeps the path's name.
     let r = s.execute("document.exportEps", &json!({"range": "2", "previewFormat": "none"})).unwrap();
     assert!(r.get("files").is_none());
     assert!(postscript(&b64(&r)).contains(&format!("[1 0 0 -1 {} 100] cm", -second)));
+    // useArtboards: false writes one file of the visible art, even with artboards named.
+    let r = s.execute("document.exportEps", &json!({"useArtboards": false, "artboards": [0, 1], "previewFormat": "none"})).unwrap();
+    assert!(r.get("files").is_none());
+    assert_eq!(dsc(&postscript(&b64(&r)), "BoundingBox").as_deref(), Some(format!("10 60 {} 90", second + 40.0).as_str()));
     assert!(s.execute("document.exportEps", &json!({"artboard": 5})).is_err());
     // Without art there is nothing to bound.
     let mut empty = session(100.0, 100.0, 1);
     assert!(empty.execute("document.exportEps", &json!({})).unwrap_err().to_string().contains("nothing to export"));
+    // Artboards without art still get their files, but no central file.
+    let mut empty = session(100.0, 100.0, 2);
+    let r = empty.execute("document.exportEps", &json!({"useArtboards": true, "previewFormat": "none"})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "{r}");
+    // Named artboards without useArtboards get the same files.
+    let r = empty.execute("document.exportEps", &json!({"range": "1-2", "previewFormat": "none"})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "{r}");
+}
+
+#[test]
+fn use_artboards_writes_the_central_file_beside_the_artboard_files() {
+    let mut s = session(100.0, 100.0, 2);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let dir = std::env::temp_dir().join(format!("vc-epsboards-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("logo.eps").to_string_lossy().to_string();
+    s.execute("document.exportEps", &json!({"path": path, "useArtboards": true, "previewFormat": "none"})).unwrap();
+    let mut written: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    written.sort();
+    assert_eq!(written, ["logo.eps", "logo_Artboard-1.eps", "logo_Artboard-2.eps"]);
+    let central = std::fs::read(&path).unwrap();
+    assert_eq!(dsc(&postscript(&central), "BoundingBox").as_deref(), Some("10 60 40 90"));
+    let _ = std::fs::remove_dir_all(dir);
+    // Export for Screens still writes one EPS per artboard, with no central file.
+    let rows = json!({"formats": [{"format": "eps", "useArtboards": true}], "settings": {"eps": {"useArtboards": true}}});
+    let r = s.execute("document.exportForScreens", &rows).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "{r}");
+}
+
+#[test]
+fn an_opacity_mask_in_a_symbol_instance_is_flattened() {
+    let mut s = session(200.0, 200.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let art = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 90, "height": 70})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#808080"})).unwrap();
+    let mask = id(s.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 40, "height": 30})).unwrap());
+    s.execute("select.set", &json!({"ids": [art, mask]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [art]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Masked", "keepArt": false})).unwrap();
+    let opts = json!({"previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    let w = warnings(&s.execute("document.exportEps", &opts).unwrap());
+    assert!(w.iter().any(|w| w.contains("flattened")), "the instance's mask is flattened: {w:?}");
+    assert!(!w.iter().any(|w| w.contains("written opaque")), "the instance's mask is not written opaque: {w:?}");
 }
 
 #[test]
@@ -130,15 +204,225 @@ fn transparency_is_flattened_with_the_flattener_preset() {
     assert!(e.contains("preset"), "{e}");
 }
 
+/// A 300 × 160 pt rectangle at (20, 20) filled with a red-to-blue linear gradient (`end`: the
+/// blue stop's opacity in percent).
+fn gradient_rect(s: &mut Session, end: u32) -> u64 {
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff", "opacity": end}]);
+    s.execute("paint.setFill", &json!({"ids": [id], "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    id
+}
+
+/// The EPS of the first artboard in RGB without preview or thumbnail, flattened with `preset`,
+/// its page code without the comment lines, and the export's warnings.
+fn flat_eps(s: &mut Session, preset: &str) -> (Vec<u8>, String, Vec<String>) {
+    flat_eps_with(s, preset, json!({}))
+}
+
+/// The EPS, page code and warnings with extra export options.
+fn flat_eps_with(s: &mut Session, preset: &str, extra: Value) -> (Vec<u8>, String, Vec<String>) {
+    let mut opts = json!({"artboards": [0], "flattenerPreset": preset, "previewFormat": "none", "thumbnails": false, "cmykPostScript": false});
+    opts.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let r = s.execute("document.exportEps", &opts).unwrap();
+    let bytes = b64(&r);
+    let code = postscript(&bytes).lines().filter(|l| !l.starts_with('%')).collect::<Vec<_>>().join("\n");
+    (bytes, code, warnings(&r))
+}
+
+#[test]
+fn selected_level2_eps_keeps_the_flattener_raster_fringe() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    for (x, trim, writes_image) in [(100.5, false, true), (100.5, true, true), (130.0, true, false)] {
+        let mut s = session(100.0, 100.0, 1);
+        s.execute("shape.rectangle", &json!({"x": x, "y": 30, "width": 12, "height": 12})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+        let (_, _, warnings) = with_trim_inner_lobes(trim, || {
+            flat_eps_with(&mut s, "medium", json!({"level": 2, "flattener": {"balance": 0, "lineArtPpi": 72, "gradientPpi": 72}}))
+        });
+        assert_eq!(warnings.iter().any(|w| w.contains("transparent image pixels are written white")), writes_image, "source x={x}, trim={trim}");
+    }
+}
+
+/// The most any channel of a pixel inside `area` (but for those `edge` names) differs between the
+/// document of `s` and what the EPS `bytes` prints, both drawn over white at 1 px per point, and
+/// that pixel.
+fn printed_difference(s: &Session, bytes: &[u8], area: craft_geom::Rect, edge: impl Fn(f64, f64) -> bool) -> (u8, (u32, u32)) {
+    let page = craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0);
+    let back = vectorcraft_eps::import_with(bytes, false).unwrap().document;
+    let want = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, page, 1.0, true);
+    let got = vectorcraft_render::Renderer::new().render_region(&back, page, 1.0, true);
+    let mut most = (0, (0, 0));
+    for y in area.y0 as u32..area.y1 as u32 {
+        for x in area.x0 as u32..area.x1 as u32 {
+            if edge(f64::from(x) + 0.5, f64::from(y) + 0.5) {
+                continue;
+            }
+            let (a, b) = (want.pixel(x, y), got.pixel(x, y));
+            let off = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).fold(0, u8::max);
+            if off > most.0 {
+                most = (off, (x, y));
+            }
+        }
+    }
+    most
+}
+
+/// A gradient whose end stop is half transparent is written as a smooth shading of the colors it
+/// shows over white, with no image, under the default preset and under High Resolution.
+#[test]
+fn a_gradient_with_a_transparent_stop_is_written_as_a_gradient() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let mut s = session(400.0, 200.0, 1);
+        gradient_rect(&mut s, 50);
+        let (bytes, code, w) = flat_eps(&mut s, preset);
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{preset}: {code}");
+        assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{preset}: {w:?}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{preset}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// A half-transparent gradient prints over white even when Preserve Alpha is requested.
+#[test]
+fn eps_flattens_a_gradient_over_white_with_preserve_alpha() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("transparency.set", &json!({"ids": [g], "opacity": 50})).unwrap();
+    for extra in [json!({}), json!({"flattener": {"preserveAlpha": true}})] {
+        let (bytes, code, _) = flat_eps_with(&mut s, "high", extra.clone());
+        assert!(code.contains("shfill") && !code.contains("/ImageType"), "{extra}: {code}");
+        let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), |_, _| false);
+        assert!(off <= 3, "{extra}: the file prints colors {off}/255 off at {at:?}");
+    }
+}
+
+/// An opaque gradient under a half-transparent white circle is written as two smooth shadings, one
+/// outside the circle and one of the lighter colors inside it, with no image.
+#[test]
+fn a_gradient_under_a_transparent_object_is_written_as_gradients() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 120, "y": 50, "width": 100, "height": 100})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    let (bytes, code, w) = flat_eps(&mut s, "medium");
+    assert!(!code.contains("/ImageType") && code.matches("shfill").count() >= 2, "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // Pixels the circle's edge crosses are drawn by both regions, each anti-aliased.
+    let edge = |x: f64, y: f64| ((x - 170.0).hypot(y - 100.0) - 50.0).abs() < 2.0;
+    let (off, at) = printed_difference(&s, &bytes, craft_geom::Rect::new(24.0, 24.0, 316.0, 176.0), edge);
+    assert!(off <= 3, "the file prints colors {off}/255 off at {at:?}");
+}
+
+/// Where two gradients meet transparency the color depends on both, so that part is still an
+/// image, and the export says gradients went into images.
+#[test]
+fn overlapping_gradients_with_transparency_are_still_an_image_with_a_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    gradient_rect(&mut s, 100);
+    let top = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [top], "dx": 60, "dy": 0})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [top], "opacity": 50})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+    // A gradient with a drop shadow is drawn as pixels with its shadow: the warning says so too.
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 100);
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [g]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A hidden gradient inside a shadowed group adds no gradient rasterization warning.
+#[test]
+fn hidden_gradients_in_a_shadowed_group_give_no_gradient_warning() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let hidden = gradient_rect(&mut s, 100);
+    let solid = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 300, "height": 160})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [hidden, solid]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [hidden]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "ids": [group]})).unwrap();
+    let (_, code, w) = flat_eps(&mut s, "high");
+    assert!(code.contains("/ImageType"), "{code}");
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+#[test]
+fn wholly_clipped_gradients_give_no_warning_when_everything_is_rasterized() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let gradient = gradient_rect(&mut s, 100);
+    s.execute("object.move", &json!({"ids": [gradient], "dx": 100, "dy": 0})).unwrap();
+    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [solid], "color": "#ff0000"})).unwrap();
+    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.clippingMask.make", &json!({"ids": [gradient, solid, clip]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [group], "opacity": 50})).unwrap();
+    let out = s.execute("document.exportEps", &json!({"previewFormat": "none", "flattener": {"balance": 0, "clipComplexRegions": false}})).unwrap();
+    let w = warnings(&out);
+    assert!(postscript(&b64(&out)).contains("/ImageType"));
+    assert!(!w.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), "{w:?}");
+}
+
+/// A picture cropped by a clipping path, in a clip group at 80%, over a square that only the
+/// hidden part of the picture covers: the file prints the square, and its image is as large as
+/// the crop, with the default preset (a rectangle of image) and with High Resolution (an image
+/// clipped to its regions).
+#[test]
+fn flattening_cropped_art_keeps_the_art_under_its_hidden_part() {
+    use super::tests_pdfx::{Art, CROP, cropped, drawn, lost, shown_image_sizes};
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for preset in ["medium", "high"] {
+        let (mut s, _) = cropped("rgb", 400.0, Art::Image { see_through: false });
+        s.execute("transparency.set", &json!({"opacity": 80})).unwrap();
+        let canvas = drawn(&s.doc().unwrap().doc);
+        let opts = json!({"artboards": [0], "flattenerPreset": preset, "previewFormat": "none", "thumbnails": false});
+        let r = s.execute("document.exportEps", &opts).unwrap();
+        // What the file prints, not the document it carries.
+        let back = vectorcraft_eps::import_with(&b64(&r), false).unwrap().document;
+        assert_eq!(lost(&canvas, &drawn(&back)), 0, "{preset}: art went missing");
+        let sizes = shown_image_sizes(&back);
+        assert!(!sizes.is_empty() && sizes.iter().all(|(w, h)| *w <= CROP[2] + 1.0 && *h <= CROP[3] + 1.0), "{preset}: the images show {sizes:?}");
+    }
+}
+
 #[test]
 fn overprints_are_kept_or_discarded() {
     let mut s = session(100.0, 100.0, 1);
     let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": {"c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
     s.execute("attributes.set", &json!({"ids": [id], "overprintFill": true})).unwrap();
     let kept = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
     assert!(kept.contains("true op\n"), "{kept}");
     let dropped = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none", "overprints": "discard"})).unwrap()));
     assert!(!dropped.contains("true op"));
+
+    // A white fill or stroke that overprints knocks out with Discard White Overprint (on by
+    // default), and overprints without it, as in PDF export.
+    let white = json!({"c": 0, "m": 0, "y": 0, "k": 0});
+    let filled = [json!({"ids": [id], "color": white}), json!({"ids": [id], "none": true})];
+    let stroked = [json!({"ids": [id], "none": true}), json!({"ids": [id], "color": white})];
+    for (i, [fill, stroke]) in [filled, stroked].iter().enumerate() {
+        s.execute("paint.setFill", fill).unwrap();
+        s.execute("paint.setStroke", stroke).unwrap();
+        s.execute("attributes.set", &json!({"ids": [id], "overprintFill": i == 0, "overprintStroke": i == 1})).unwrap();
+        s.execute("document.setup", &json!({"discardWhiteOverprint": true})).unwrap();
+        let knocked_out = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
+        assert!(!knocked_out.contains("true op"), "{i}: {knocked_out}");
+        s.execute("document.setup", &json!({"discardWhiteOverprint": false})).unwrap();
+        let overprinted = postscript(&b64(&s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap()));
+        assert!(overprinted.contains("true op\n"), "{i}: {overprinted}");
+    }
 }
 
 #[test]
@@ -156,6 +440,141 @@ fn placed_images_are_written_and_previews_are_black_and_white_on_request() {
     assert!(l3.contains("/FlateDecode filter >> image"));
 }
 
+/// The PNG thumbnail of an EPS file, decoded.
+fn thumbnail_png(bytes: &[u8]) -> image::RgbaImage {
+    let png = vectorcraft_eps::thumbnail(bytes).expect("a thumbnail");
+    craft_image_codecs::decode_as(craft_image_codecs::Format::Png, &png)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
+}
+
+/// The TIFF preview of an EPS file, decoded.
+pub(super) fn preview_tiff(bytes: &[u8]) -> image::RgbaImage {
+    let tiff = vectorcraft_eps::sections(bytes).unwrap().1.expect("a preview");
+    craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, tiff)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
+}
+
+/// The size of a thumbnail render of the rect an EPS file's preview shows (its bounding box).
+fn thumbnail_size(bytes: &[u8]) -> (u32, u32) {
+    let b: Vec<f64> = dsc(&postscript(bytes), "BoundingBox").unwrap().split(' ').map(|v| v.parse().unwrap()).collect();
+    let rect = craft_geom::Rect::new(b[0], b[1], b[2], b[3]);
+    let long = rect.width().max(rect.height());
+    vectorcraft_render::raster_size(rect, if long > 128.0 { 128.0 / long } else { 1.0 }).unwrap()
+}
+
+/// The thumbnail is the color preview made smaller, the area average of its pixels at the size a
+/// 128 px render has, not a second render of the document; it shows the same picture as one.
+#[test]
+fn the_thumbnail_is_made_from_the_preview() {
+    let mut s = session(1000.0, 700.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#2060c0"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 37.3, "y": 41.9, "width": 811.7, "height": 563.1})).unwrap();
+    let r = s.execute("document.exportEps", &json!({"useArtboards": true, "previewFormat": "tiffColor", "transparentPreview": false})).unwrap();
+    let bytes = b64(&r);
+    let preview = preview_tiff(&bytes);
+    assert_eq!(preview.dimensions(), (1000, 700));
+    let thumb = thumbnail_png(&bytes);
+    assert_eq!(thumb.dimensions(), (128, 90));
+    // An opaque preview's straight pixels are its premultiplied ones.
+    let shown = vectorcraft_render::Rendered { width: 1000, height: 700, pixels: preview.into_raw() };
+    assert!(thumb.as_raw() == &shown.area_resized(128, 90).unwrap().pixels, "the thumbnail isn't the preview made smaller");
+    let doc = &s.doc().unwrap().doc;
+    let fresh = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 1000.0, 700.0), 0.128, true);
+    let mut diffs: Vec<u8> = thumb.as_raw().iter().zip(&fresh.pixels).map(|(a, b)| a.abs_diff(*b)).collect();
+    diffs.sort_unstable();
+    let mean = diffs.iter().map(|d| f64::from(*d)).sum::<f64>() / diffs.len() as f64;
+    let p95 = diffs[diffs.len() * 95 / 100];
+    assert!(mean <= 8.0 && p95 <= 32, "mean {mean}, 95th percentile {p95}");
+}
+
+/// A thumbnail is opaque color on white whatever the preview: a transparent color preview's, and a
+/// black-and-white preview's, which keeps the art's colors.
+#[test]
+fn thumbnails_of_transparent_and_black_and_white_previews_are_opaque_color() {
+    let mut s = session(400.0, 200.0, 1);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let fresh = vectorcraft_render::Renderer::new().render_region(doc, craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), 0.32, true);
+    let red: [u8; 4] = fresh.pixels[(32 * 128 + 10) * 4..][..4].try_into().unwrap();
+    for preview in ["tiffColor", "tiffBw"] {
+        let r = s.execute("document.exportEps", &json!({"useArtboards": true, "previewFormat": preview})).unwrap();
+        let thumb = thumbnail_png(&b64(&r));
+        assert_eq!(thumb.dimensions(), (128, 64), "{preview}");
+        assert_eq!(thumb.get_pixel(10, 32).0, red, "{preview}");
+        assert_eq!(thumb.get_pixel(120, 32).0, [255, 255, 255, 255], "{preview}");
+        assert_eq!(thumb.pixels().len(), 128 * 64, "{preview}");
+        assert!(thumb.pixels().all(|p| p[3] == 255), "{preview}");
+    }
+}
+
+/// A page that fits in a thumbnail gets its preview's own pixels, unresampled.
+#[test]
+fn a_small_page_s_thumbnail_is_its_preview() {
+    let mut s = session(100.0, 60.0, 1);
+    s.execute("shape.ellipse", &json!({"x": 10.5, "y": 7.25, "width": 70, "height": 41})).unwrap();
+    let bytes = b64(&s.execute("document.exportEps", &json!({"useArtboards": true, "transparentPreview": false})).unwrap());
+    let thumb = thumbnail_png(&bytes);
+    assert_eq!(thumb.dimensions(), (100, 60));
+    assert!(thumb == preview_tiff(&bytes), "the thumbnail isn't the preview");
+}
+
+/// Every file has a thumbnail at the size a thumbnail render has, with any page shape, on Save
+/// too and without a preview; with thumbnails off there is none.
+#[test]
+fn every_file_s_thumbnail_has_the_thumbnail_size() {
+    let mut s = session(333.3, 77.7, 2);
+    let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+    s.execute("shape.rectangle", &json!({"x": 3.7, "y": 5.1, "width": 300, "height": 61.3})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": second + 1.0, "y": 2.0, "width": 20, "height": 70})).unwrap();
+    for preview in ["tiffColor", "tiffBw", "none"] {
+        let r = s.execute("document.exportEps", &json!({"useArtboards": true, "previewFormat": preview})).unwrap();
+        let files = r["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        for f in files {
+            let bytes = b64(f);
+            assert_eq!(thumbnail_png(&bytes).dimensions(), thumbnail_size(&bytes), "{preview} {}", f["name"]);
+        }
+    }
+    assert_eq!(thumbnail_size(&b64(&s.execute("document.exportEps", &json!({"range": "1"})).unwrap())), (128, 30));
+    let saved = b64(&s.execute("document.save", &json!({"format": "eps", "previewFormat": "tiffColor"})).unwrap());
+    assert_eq!(thumbnail_png(&saved).dimensions(), thumbnail_size(&saved));
+    let r = s.execute("document.exportEps", &json!({"useArtboards": true, "thumbnails": false})).unwrap();
+    assert!(r["files"].as_array().unwrap().iter().all(|f| vectorcraft_eps::thumbnail(&b64(f)).is_none()));
+}
+
 /// Two placed images whose pixel data can't be decoded are left out of the EPS, and `warnings`
 /// holds the note raster exports give, once, without naming either image's key.
 #[test]
@@ -171,6 +590,32 @@ fn images_that_cant_be_decoded_give_the_raster_note_once() {
     assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{w:?}");
     assert!(!w.iter().any(|w| keys.iter().any(|k| w.contains(k.as_str()))), "{w:?}");
     assert!(!postscript(&b64(&r)).contains("filter >> image"), "no image is written");
+}
+
+/// The flattener draws an image under a see-through object into its raster; when the image
+/// can't be decoded, the EPS's warnings say so once, also when another such image stays an image
+/// on the page.
+#[test]
+fn a_flattened_image_that_cant_be_decoded_gives_the_raster_note_once() {
+    const NOTE: &str = "an image couldn't be decoded and is missing from the picture";
+    let mut s = session(100.0, 80.0, 1);
+    crate::tests_menucmds::place_undecodable_png(&mut s);
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 30})).unwrap();
+    let rect = r["id"].as_u64().unwrap();
+    s.execute("object.setProps", &json!({"ids": [rect], "opacity": 50})).unwrap();
+    let flattened = |w: &[String]| w.iter().any(|w| w.starts_with("transparency is flattened"));
+    for p in [json!({"previewFormat": "none"}), json!({"previewFormat": "none", "editableEps": true})] {
+        let r = s.execute("document.exportEps", &p).unwrap();
+        let w = warnings(&r);
+        assert!(flattened(&w), "{p}: {w:?}");
+        assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{p}: {w:?}");
+    }
+    let apart = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    s.execute("object.move", &json!({"ids": [apart.0], "dx": 30, "dy": 30})).unwrap();
+    let r = s.execute("document.exportEps", &json!({"previewFormat": "none"})).unwrap();
+    let w = warnings(&r);
+    assert!(flattened(&w), "{w:?}");
+    assert_eq!(w.iter().filter(|w| *w == NOTE).count(), 1, "{w:?}");
 }
 
 #[test]
@@ -222,4 +667,225 @@ fn selected_only_writes_the_selection() {
     s.execute("select.set", &json!({"ids": [b]})).unwrap();
     let ps = postscript(&b64(&s.execute("document.exportEps", &json!({"selectedOnly": true, "previewFormat": "none"})).unwrap()));
     assert_eq!(dsc(&ps, "BoundingBox").as_deref(), Some("100 80 150 100"));
+}
+
+#[test]
+fn gradient_raster_warnings_follow_the_exported_pages() {
+    for format in ["eps", "pdf"] {
+        let mut s = session(400.0, 200.0, 2);
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let second = s.doc().unwrap().doc.artboards[1].rect.x0;
+        let g = s.execute("shape.rectangle", &json!({"x": second + 20.0, "y": 20, "width": 100, "height": 100})).unwrap()["id"].clone();
+        s.execute(
+            "paint.setFill",
+            &json!({"ids": [g], "gradient": {"kind": "conic", "stops": [
+            {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+        )
+        .unwrap();
+        s.execute("transparency.set", &json!({"ids": [g], "opacity": 50})).unwrap();
+        for boards in [json!([0]), json!([1]), json!([0, 1])] {
+            let r = if format == "eps" {
+                s.execute("document.exportEps", &json!({"artboards": boards, "previewFormat": "none", "thumbnails": false})).unwrap()
+            } else {
+                s.execute("document.exportPdf", &json!({"artboards": boards, "compatibility": "1.3", "preserveEditing": false, "thumbnails": false}))
+                    .unwrap()
+            };
+            let warns = warnings(&r).iter().any(|w| w.contains("gradients or meshes"));
+            assert_eq!(warns, boards.as_array().unwrap().contains(&json!(1)), "{format} {boards}");
+        }
+        let mut options = json!({"format": format, "useArtboards": false, "thumbnails": false});
+        if format == "pdf" {
+            options["compatibility"] = json!("1.3");
+            options["preserveEditing"] = json!(false);
+        }
+        let whole = s.execute("document.export", &options).unwrap();
+        assert!(warnings(&whole).iter().any(|w| w.contains("gradients or meshes")));
+        if format == "pdf" {
+            let bleed = s
+                .execute(
+                    "document.exportPdf",
+                    &json!({"artboards": [0], "compatibility": "1.3",
+                "preserveEditing": false, "bleed": {"right": 72}}),
+                )
+                .unwrap();
+            assert!(warnings(&bleed).iter().any(|w| w.contains("gradients or meshes")), "art in the bleed counts");
+        }
+        assert!(s.execute("document.export", &json!({"format": format, "artboards": [99]})).is_err());
+    }
+}
+
+#[test]
+fn hard_endpoint_gradients_keep_their_printed_padding() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let g = gradient_rect(&mut s, 50);
+    s.execute(
+        "paint.setFill",
+        &json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+        {"offset": 0, "color": "#ffff00"}, {"offset": 0, "color": "#ff0000"},
+        {"offset": 1, "color": "#0000ff", "opacity": 50}, {"offset": 1, "color": "#00ff00"}]}}),
+    )
+    .unwrap();
+    s.execute("paint.setGradientGeom", &json!({"ids": [g], "start": [100, 100], "end": [240, 100]})).unwrap();
+    let (bytes, code, warnings) = flat_eps(&mut s, "high");
+    assert!(code.contains("image"));
+    assert!(warnings.iter().any(|w| w.contains("gradients or meshes")));
+    let (off, at) =
+        printed_difference(&s, &bytes, craft_geom::Rect::new(30.0, 30.0, 310.0, 170.0), |x, _| (x - 100.0).abs() < 2.0 || (x - 240.0).abs() < 2.0);
+    assert!(off <= 3, "error {off} at {at:?}");
+}
+
+#[test]
+fn gradient_warnings_in_effect_groups_follow_gradient_extents() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for (distance, clipped) in [(80.0, false), (2.0, false), (80.0, true)] {
+                let mut s = session(200.0, 100.0, 2);
+                let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                let g = s.execute("shape.rectangle", &json!({"x": 200.0 + distance, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
+                s.execute(
+                    "paint.setFill",
+                    &json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+                    {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+                )
+                .unwrap();
+                let group = if clipped {
+                    let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+                    s.execute("object.clippingMask.make", &json!({"ids": [solid, g, clip]})).unwrap()["id"].clone()
+                } else {
+                    s.execute("object.group", &json!({"ids": [solid, g]})).unwrap()["id"].clone()
+                };
+                s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                let mut options = json!({"artboards": [0], "thumbnails": false,
+                    "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
+                if format == "eps" {
+                    options["previewFormat"] = json!("none");
+                } else {
+                    options["compatibility"] = json!("1.3");
+                    options["preserveEditing"] = json!(false);
+                }
+                let cmd = if format == "eps" { "document.exportEps" } else { "document.exportPdf" };
+                let first = s.execute(cmd, &options).unwrap();
+                assert_eq!(
+                    warnings(&first).iter().any(|w| w.contains("gradients or meshes")),
+                    distance < 10.0 && !clipped,
+                    "{format}, whole {whole}, distance {distance}, clipped {clipped}: {:?}",
+                    warnings(&first)
+                );
+                options["artboards"] = json!([0, 1]);
+                let both = s.execute(cmd, &options).unwrap();
+                assert_eq!(warnings(&both).iter().any(|w| w.contains("gradients or meshes")), !clipped);
+            }
+        }
+    }
+}
+
+/// A clipping path paints its fill inside the clip and its stroke outside it too. Both
+/// contribute to raster warnings, but an enclosing clipping path can hide either one.
+#[test]
+fn painted_clipping_gradients_give_raster_warnings() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for masked in [false, true] {
+                for (stroke, both, hidden) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (true, true, false),
+                    (false, false, true),
+                    (true, false, true),
+                    (false, true, true),
+                    (true, true, true),
+                ] {
+                    let mut s = session(200.0, 100.0, 1);
+                    let solid = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+                    // Only the stroke reaches the page when the clip starts beyond its edge.
+                    let clip =
+                        s.execute("shape.rectangle", &json!({"x": if stroke {202} else {40}, "y": 20, "width": 30, "height": 30})).unwrap()["id"]
+                            .clone();
+                    let group = s.execute("object.clippingMask.make", &json!({"ids": [solid, clip]})).unwrap()["id"].clone();
+                    if both {
+                        s.execute(if stroke { "paint.setFill" } else { "paint.setStroke" }, &json!({"ids": [clip], "color": "#ffffff"})).unwrap();
+                    }
+                    let paint = json!({"ids": [clip], "gradient": {"kind": "linear", "stops": [
+                        {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}});
+                    s.execute(if stroke { "paint.setStroke" } else { "paint.setFill" }, &paint).unwrap();
+                    if stroke || both {
+                        s.execute("stroke.set", &json!({"ids": [clip], "weight": 20})).unwrap();
+                    }
+                    let group = if hidden {
+                        let outer = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 35, "height": 80})).unwrap()["id"].clone();
+                        s.execute("object.clippingMask.make", &json!({"ids": [group, outer]})).unwrap()["id"].clone()
+                    } else {
+                        group
+                    };
+                    if masked {
+                        s.execute("paint.setFill", &json!({"color": "#ffffff", "defaultsOnly": true})).unwrap();
+                        s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+                        let mask = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 260, "height": 100})).unwrap()["id"].clone();
+                        s.execute("transparency.makeOpacityMask", &json!({"ids": [group, mask]})).unwrap();
+                    } else {
+                        s.execute("effect.apply", &json!({"ids": [group], "effect": "stylize.dropShadow"})).unwrap();
+                    }
+                    let mut options = json!({"artboards": [0], "thumbnails": false,
+                        "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole}});
+                    if format == "eps" {
+                        options["previewFormat"] = json!("none");
+                    } else {
+                        options["compatibility"] = json!("1.3");
+                        options["preserveEditing"] = json!(false);
+                    }
+                    let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+                    assert_eq!(
+                        warnings(&result).iter().any(|w| w.contains("gradients or meshes")),
+                        !hidden,
+                        "{format}, whole {whole}, masked {masked}, stroke {stroke}, both {both}, hidden {hidden}: {:?}",
+                        warnings(&result)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A gradient stroke's empty interior does not contribute to an exported page.
+#[test]
+fn painted_clip_gradient_warnings_follow_the_stroke_footprint() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for (x, expected) in [(110, false), (995, true), (1020, false)] {
+                let mut s = session(80.0, 80.0, 1);
+                s.execute("artboard.move", &json!({"index": 0, "dx": x, "dy": 110, "moveArt": false})).unwrap();
+                let child = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 1000})).unwrap()["id"].clone();
+                s.execute("transparency.set", &json!({"ids": [child], "opacity": 50})).unwrap();
+                let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 1000})).unwrap()["id"].clone();
+                s.execute("object.clippingMask.make", &json!({"ids": [child, clip]})).unwrap();
+                s.execute(
+                    "paint.setStroke",
+                    &json!({"ids": [clip], "gradient": {"kind": "linear", "stops": [
+                    {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+                )
+                .unwrap();
+                s.execute("stroke.set", &json!({"ids": [clip], "weight": 10})).unwrap();
+                let mut options = json!({"artboards": [0], "thumbnails": false,
+                    "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole, "lineArtPpi": 18, "gradientPpi": 18}});
+                if format == "eps" {
+                    options["previewFormat"] = json!("none");
+                } else {
+                    options["compatibility"] = json!("1.3");
+                    options["preserveEditing"] = json!(false);
+                }
+                let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+                assert_eq!(
+                    warnings(&result).iter().any(|w| w.contains("gradients or meshes")),
+                    expected,
+                    "{format}, whole {whole}, x {x}: {:?}",
+                    warnings(&result)
+                );
+            }
+        }
+    }
 }

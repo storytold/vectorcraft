@@ -1,24 +1,32 @@
 //! EPS export for every EPS path (`document.export {format: eps}`, `document.exportEps`, Export As
 //! → EPS Options): the options parsed from the params, transparency flattened with a flattener
-//! preset, one file of the art's bounds or one per artboard, the preview and thumbnail rendered,
-//! and the native document embedded for reopening.
+//! preset, one file of the art's bounds or one per artboard (with a central file of the whole
+//! document when there are several and art shows), the preview rendered and the thumbnail made
+//! from it, and the native document embedded for reopening.
 
 use std::borrow::Cow;
 
+use craft_geom::{Point, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
-use vectorcraft_geom::{Point, Rect};
+use vectorcraft_render::{RenderOptions, Rendered};
 
-use super::super::flatten::{FlattenOptions, flatten_document};
-use super::super::*;
+use super::super::flatten::{
+    FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
+    symbol_art_shows_transparency,
+};
+use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
 const C: &str = "document.export";
 
 /// Most pixels along a side of a preview.
 const MAX_PREVIEW: f64 = 2048.0;
+/// Save needs a lightweight compatibility preview, not an uncompressed 16 MiB image beside
+/// a small vector. TIFF format choices are unchanged; there is no public resolution option.
+const SAVE_PREVIEW: f64 = 1024.0;
 /// Most pixels along a side of a thumbnail.
 const THUMBNAIL: f64 = 128.0;
 
@@ -28,14 +36,14 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export EPS",
         [],
         None,
-        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {the options of object.flattenTransparency over the preset}, embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard) | false (default: one file, the bounding box the visible art, y up from the first artboard's bottom-left corner), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (with useArtboards: the artboards written)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none); the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}",
+        "{path?, level?: 2|3 (default; PostScript language level: 3 writes smooth gradients and masks transparent image pixels out, 2 steps gradients and writes those pixels white), previewFormat?: none|tiffBw|tiffColor (default: a TIFF preview other apps show), transparentPreview?: true (else on white), overprints?: preserve (default; paper white fills and strokes knock out with document.setup discardWhiteOverprint; white linked to a spot swatch that has a color, at a tint above 0%, still overprints)|discard, flattenerPreset?: \"medium\" (default; high, low or a saved preset: flattener.presets.list), flattener?: {preset fields of object.flattenTransparency over the preset} (export trimming follows the General preference), editableEps?: false (include an editing copy for other applications; requires the whole document with one artboard), embedFonts?: true (type is always written as outlines, so no fonts are needed), includeLinkedFiles?: false (the embedded document keeps linked images whole, not just their previews), thumbnails?: true (a PNG thumbnail in the file), cmykPostScript?: true (RGB documents written in CMYK), compatibleGradients?: false (stepped gradients at level 3 too), selectedOnly?: false, useArtboards?: true (one file per chosen artboard, artboards?/range?, {stem}_{artboard}.eps, the bounding box the artboard; with two or more, also the central file {stem}.eps first: the whole document, the bounding box the visible art; none when no art shows) | false (one file, the bounding box the visible art, y up from the first artboard's bottom-left corner, even when artboards are named; the default when none are named), format?: \"eps\", artboard?: i | artboards?: [i…] | range?: \"1-3, 5\" (the artboards written; naming them without useArtboards works as useArtboards: true)} → {path, bytes, warnings, files?}; no path → {dataBase64, …}. Transparency is flattened with the preset (EPS has none); the native document rides along in comments, for reopening the file as it was. Same as document.export {format: eps}. A key EPS doesn't take, and an unknown key inside flattener, are refused",
         has_doc,
         export_eps
     )]
 }
 
 /// The EPS options `document.formats` lists.
-pub(super) const OPTIONS: &[FormatOption] = &[
+pub(crate) const OPTIONS: &[FormatOption] = &[
     super::ARTBOARD,
     super::ARTBOARDS,
     super::RANGE,
@@ -43,7 +51,7 @@ pub(super) const OPTIONS: &[FormatOption] = &[
         name: "useArtboards",
         ty: "boolean",
         default: "null",
-        description: "true: one file per chosen artboard (default all), <file>_<artboard>.eps; false or absent: one file of the visible art (naming artboards also uses them)",
+        description: "true: one file per chosen artboard (default all), <file>_<artboard>.eps, and with two or more a central <file>.eps of the whole document (when no art shows, Export writes none and Save writes it on the first artboard); absent: the same when artboard, artboards or range names artboards, else one file of the visible art; false: one file of the visible art, even when artboards are named (Save: the first artboard when no art shows)",
     },
     FormatOption { name: "level", ty: "integer", default: "3", description: "PostScript language level, 2 or 3" },
     FormatOption {
@@ -69,7 +77,7 @@ pub(super) const OPTIONS: &[FormatOption] = &[
         name: "flattener",
         ty: "object",
         default: "null",
-        description: "flattener options over the preset (as object.flattenTransparency)",
+        description: "object.flattenTransparency preset fields over the preset. Export trimming follows the General preference",
     },
     FormatOption {
         name: "embedFonts",
@@ -92,6 +100,12 @@ pub(super) const OPTIONS: &[FormatOption] = &[
     },
     FormatOption { name: "compatibleGradients", ty: "boolean", default: "false", description: "gradients as stepped fills at level 3 too" },
     FormatOption { name: "selectedOnly", ty: "boolean", default: "false", description: "only the selected objects, in their layers" },
+    FormatOption {
+        name: "editableEps",
+        ty: "boolean",
+        default: "false",
+        description: "include an editing copy for other applications in a whole-document EPS with one artboard",
+    },
 ];
 
 /// The EPS params, as they come (each checked when read).
@@ -122,6 +136,7 @@ struct Settings {
     thumbnails: bool,
     boards: ArtboardPick,
     use_artboards: Option<bool>,
+    editable: bool,
 }
 
 /// An option read by `read`, or an error listing what it may be.
@@ -148,6 +163,8 @@ fn parse(p: &Value) -> Result<Settings> {
     let overprint = choice("overprints", q.overprints.clone(), Overprint::from_id, d.overprint, "preserve or discard")?;
     let mut flatten = flattener(&q, &[])?;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
+    // The writer draws colorized images in their ink.
+    flatten.keeps_colorize = true;
     let level = q.level.as_ref().map(super::dxf::text);
     let eps = EpsOptions {
         level: choice("level", level, Level::from_id, d.level, "2 or 3")?,
@@ -165,7 +182,36 @@ fn parse(p: &Value) -> Result<Settings> {
         thumbnails: q.thumbnails.unwrap_or(true),
         boards: q.boards,
         use_artboards: q.use_artboards,
+        editable: editable_requested(p, C)?,
     })
+}
+
+fn editable_requested(p: &Value, command: &str) -> Result<bool> {
+    switch_or(p, "editableEps", false, command)
+}
+
+const EDITABLE_SCOPE: &str = "Editable EPS requires the whole document with one artboard";
+
+/// An export that crops the document cannot carry a whole-document editing copy.
+pub fn check_scoped_export(p: &Value, command: &str) -> Result<()> {
+    if editable_requested(p, command)? {
+        return Err(bad(command, EDITABLE_SCOPE));
+    }
+    Ok(())
+}
+
+/// Refuse editing copies of cropped exports before scheduling any file work.
+pub fn check_editable_scope(doc: &Document, p: &Value) -> Result<()> {
+    let set = params(p)?;
+    if editable_requested(p, C)?
+        && (doc.artboards.len() != 1
+            || set.use_artboards == Some(true)
+            || (set.use_artboards != Some(false) && set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?.is_some())
+            || switch_or(p, "selectedOnly", false, C)?)
+    {
+        return Err(bad(C, EDITABLE_SCOPE));
+    }
+    Ok(())
 }
 
 /// `p` checked (dialogs keep themselves open on an error) and with a saved flattener preset of
@@ -196,9 +242,15 @@ fn expanded(cmd: &str, p: &Value, saved: &[super::super::FlattenerPreset]) -> Re
     }
 }
 
+/// One file to write: its artboard, region and origin.
+type Page = (Option<usize>, Rect, Point);
+
 /// The files to write: `(artboard, region, origin)` each — every chosen artboard with its corner
-/// as the origin, or the visible art's bounds with the first artboard's corner.
-fn pages(doc: &Document, set: &Settings) -> Result<Vec<(Option<usize>, Rect, Point)>> {
+/// as the origin, or the visible art's bounds with the first artboard's corner. With two or more
+/// chosen artboards, a central file of the visible art comes first (none when no art shows).
+/// `saving`: Save always writes the file it names, so with no visible art that file's region is
+/// the first artboard, and the second value is true.
+fn pages(doc: &Document, set: &Settings, saving: bool) -> Result<(Vec<Page>, bool)> {
     let n = doc.artboards.len();
     let named = set.boards.resolve(n).map_err(|e| bad(C, e))?;
     let boards = match (set.use_artboards, named) {
@@ -208,31 +260,70 @@ fn pages(doc: &Document, set: &Settings) -> Result<Vec<(Option<usize>, Rect, Poi
         (None, None) => None,
     };
     let corner = |r: Rect| Point::new(r.x0, r.y1);
+    let art = |art: Rect| (None, art, doc.artboards.first().map_or(corner(art), |a| corner(a.rect)));
+    // The visible art's bounds; for Save with no visible art, the first artboard (true).
+    let visible = || match vectorcraft_render::encode::art_bounds(doc) {
+        Some(bounds) => Some((bounds, false)),
+        None if saving => doc.artboards.first().map(|a| (a.rect, true)),
+        None => None,
+    };
     match boards {
-        Some(boards) => boards
-            .into_iter()
-            .map(|b| doc.artboards.get(b).map(|a| (Some(b), a.rect, corner(a.rect))).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))))
-            .collect(),
+        Some(boards) => {
+            let central = (boards.len() > 1).then(visible).flatten();
+            let each = boards
+                .into_iter()
+                .map(|b| doc.artboards.get(b).map(|a| (Some(b), a.rect, corner(a.rect))).ok_or_else(|| bad(C, format!("no artboard {}", b + 1))));
+            let pages = central.map(|(bounds, _)| Ok(art(bounds))).into_iter().chain(each).collect::<Result<_>>()?;
+            Ok((pages, central.is_some_and(|(_, blank)| blank)))
+        }
         None => {
-            let art = vectorcraft_render::encode::art_bounds(doc).ok_or_else(|| bad(C, "nothing to export: the document has no visible art"))?;
-            Ok(vec![(None, art, doc.artboards.first().map_or(corner(art), |a| corner(a.rect)))])
+            let missing = if saving { "the document has no artboard" } else { "nothing to export: the document has no visible art" };
+            let (bounds, blank) = visible().ok_or_else(|| bad(C, missing))?;
+            Ok((vec![art(bounds)], blank))
         }
     }
 }
 
-/// `rect` of `doc` drawn at a pixel a point (fewer when larger than `max` a side), straight RGBA,
-/// transparent or on white.
-fn render(r: &mut vectorcraft_render::Renderer, doc: &Document, rect: Rect, max: f64, transparent: bool) -> Result<Raster> {
+/// Pixels a point for `rect`: one, or fewer when it is larger than `max` a side.
+fn fit(rect: Rect, max: f64) -> f64 {
     let long = rect.width().max(rect.height());
-    let scale = if long > max { max / long } else { 1.0 };
+    if long > max { max / long } else { 1.0 }
+}
+
+/// `rect` of `doc` drawn at [`fit`]'s scale for `max`, transparent or on white.
+fn render(r: &mut vectorcraft_render::Renderer, doc: &Document, rect: Rect, max: f64, transparent: bool) -> Result<Rendered> {
+    let scale = fit(rect, max);
     vectorcraft_render::raster_size(rect, scale).map_err(|e| bad(C, e))?;
-    let img = r.render_region(doc, rect, scale, !transparent);
-    Ok(Raster { width: img.width, height: img.height, rgba: img.to_straight() })
+    let opts = RenderOptions { background: (!transparent).then_some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    Ok(r.render_region_with(doc, rect, scale, &opts))
+}
+
+/// `img` as the writer takes it: straight RGBA.
+fn straight(img: &Rendered) -> Raster {
+    Raster { width: img.width, height: img.height, rgba: img.to_straight() }
+}
+
+/// The thumbnail of `rect` made from `preview`, the same rect rendered larger: at the size a
+/// thumbnail render of `rect` has, each pixel the average of the preview's pixels under it, on white.
+fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
+    let (width, height) = vectorcraft_render::raster_size(rect, fit(rect, THUMBNAIL)).map_err(|e| bad(C, e))?;
+    let mut rgba = preview.area_resized(width, height).map_err(|e| bad(C, e))?.pixels;
+    // Premultiplied over white: each channel gains the white the pixel's alpha leaves showing.
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let clear = 255 - px[3];
+        for c in &mut px[..3] {
+            *c = c.saturating_add(clear);
+        }
+        px[3] = 255;
+    }
+    Ok(Raster { width, height, rgba })
 }
 
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
-/// several artboards), with linked images whole when `include_linked`.
+/// several artboards), with linked images whole when `include_linked`, and without an Export for
+/// Screens folder outside the read roots ([`super::access::with_readable_settings_folder`]).
 fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> Vec<u8> {
+    let doc = &*super::access::with_readable_settings_folder(doc);
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {
         return vectorcraft_format::save(doc, false);
@@ -251,12 +342,61 @@ fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> Vec<u8>
 }
 
 /// Encode `doc` as EPS: one file of the visible art, or with Use Artboards one per chosen
-/// artboard. Transparency is flattened first (once for all of them); the previews show `doc`
-/// itself.
+/// artboard (after a central file of the whole document when there are several and art shows).
+/// Transparency is flattened first (once for all of them); the previews show `doc` itself.
 pub(super) fn encode(doc: &Document, p: &Value) -> Result<Encoded> {
+    encode_document(doc, p, false)
+}
+
+/// Save writes the pages Export does (the visible art's bounds, or with Use Artboards the chosen
+/// artboards), with a smaller preview. A single file, the one the document becomes, carries all
+/// the native editing data; with no visible art its page is the first artboard.
+pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
+    encode_document(doc, p, true)
+}
+
+pub(super) fn check_save_options(doc: &Document, p: &Value) -> Result<()> {
     let set = parse(p)?;
+    check_artwork_scope(doc, p, true)?;
+    set.boards.resolve(doc.artboards.len()).map_err(|e| bad(C, e))?;
+    Ok(())
+}
+
+fn check_artwork_scope(doc: &Document, p: &Value, saving: bool) -> Result<()> {
+    check_editable_scope(doc, p)?;
+    if saving && bool_or(p, "selectedOnly", false) {
+        return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
+    }
+    Ok(())
+}
+
+fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let (out, fallback) = with_lobe_fallback(|| encode_document_inner(doc, p, saving));
+    let mut out = out?;
+    if fallback {
+        out.warnings.retain(|warning| warning != STROKE_OUTLINE_LOBES);
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    if let Some(w) = crate::cmd::rasterfx::rasterize_band_warning(band_fallbacks)
+        && !out.warnings.iter().any(|note| note == w)
+    {
+        out.warnings.push(w.into());
+    }
+    Ok(out)
+}
+
+/// Prepare the printable art and write the requested EPS files.
+fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
+    let mut set = parse(p)?;
+    // EPS flattens over white and keeps no alpha.
+    set.flatten.preserve_alpha = false;
+    check_artwork_scope(doc, p, saving)?;
     let original = doc;
     let (full, warnings) = crate::cmd::place::document::full_documents(doc);
+    let _reads = full.use_prepared_placed_reads();
     let doc = &*full;
     // Include available bytes while retaining missing, relinkable objects in the attachment.
     let editing = if set.include_linked {
@@ -266,44 +406,104 @@ pub(super) fn encode(doc: &Document, p: &Value) -> Result<Encoded> {
     } else {
         Cow::Borrowed(original)
     };
-    let pages = pages(doc, &set)?;
+    let (pages, blank) = pages(doc, &set, saving)?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
+    // The file Save writes alone becomes the document's own, so it carries every artboard.
+    let whole = saving && pages.len() == 1;
+    // The artboards' background colors, behind the art (the editing data keeps them as colors);
+    // a page on the first artboard because no art shows has that artboard's color.
+    let fills = pages.iter().filter_map(|(b, ..)| *b).chain(blank.then_some(0));
+    let filled = super::export::with_artboard_fills(doc, p, fills).map_err(|e| bad(C, e))?;
+    let doc = &*filled;
     let regions: Vec<Rect> = pages.iter().map(|(_, region, _)| *region).collect();
-    let transparent = doc.layers.iter().any(|l| l.shows_transparency());
-    let flat = flatten_document(doc, &set.flatten)?;
-    let drawn = flat.as_ref().unwrap_or(doc);
+    let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
+    let source = expanded.as_ref().unwrap_or(doc);
+    let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l))
+        || placed_art_shows_transparency(source, &set.flatten)
+        || symbol_art_shows_transparency(source, &set.flatten);
+    // The flattener prepares the raster effects of all the art; the band warning covers the art
+    // over the pages.
+    let (flat, band) = super::export::with_band_warning_over(
+        source,
+        source,
+        &regions,
+        super::export::HiddenArtwork::Omitted,
+        || flatten_expanded_noting_in(source, &set.flatten, &regions),
+        |_| transparent.then_some(set.flatten.line_art_ppi.min(set.flatten.gradient_ppi)),
+        |art| {
+            let _ = flatten_expanded_noting_in(art, &set.flatten, &regions);
+        },
+    );
+    let (flat, flat_notes) = flat?;
+    // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
+    let drawn =
+        super::export::trim_export_source(flat.as_ref().unwrap_or(source), if pages.iter().any(|(b, _, _)| b.is_some()) { &regions } else { &[] });
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
-    if transparent && flat.is_some() {
+    if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
     }
+    if flat_notes.gradients {
+        enc.warnings.push(GRADIENTS_RASTERIZED.into());
+    }
+    // An image the flattener draws into a raster on the pages is not one the EPS writer checks.
+    if flat_notes.undecoded {
+        enc.warnings.push(crate::cmd::rasterfx::UNDECODED.into());
+    }
+    let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
     for (board, region, origin) in pages {
-        let rect = vectorcraft_eps::preview_rect(region, origin);
-        let preview = match set.eps.preview {
-            Preview::None => None,
-            kind => Some(render(&mut renderer, doc, rect, MAX_PREVIEW, set.eps.transparent_preview && kind == Preview::TiffColor)?),
+        let editable = if set.editable {
+            let options = vectorcraft_eps::AiEditingOptions { title: doc.info_title().to_owned(), created: doc.metadata.created.or(created) };
+            let (editing, warnings) = vectorcraft_eps::eps_editing_data(&doc.without_edit_modes(), &options, region).map_err(|e| bad(C, e))?;
+            for w in warnings {
+                if !enc.warnings.contains(&w) {
+                    enc.warnings.push(w);
+                }
+            }
+            Some(editing)
+        } else {
+            None
         };
-        let thumbnail = set.thumbnails.then(|| render(&mut renderer, doc, rect, THUMBNAIL, false)).transpose()?;
+        let rect = vectorcraft_eps::preview_rect(region, origin);
+        let shown = match set.eps.preview {
+            Preview::None => None,
+            kind => Some(render(&mut renderer, doc, rect, preview_limit, set.eps.transparent_preview && kind == Preview::TiffColor)?),
+        };
+        // The thumbnail is made from the preview; only a file without one renders it.
+        let thumbnail = match (set.thumbnails, &shown) {
+            (false, _) => None,
+            (true, Some(img)) => Some(thumbnail_of(img, rect)?),
+            (true, None) => Some(straight(&render(&mut renderer, doc, rect, THUMBNAIL, false)?)),
+        };
+        let preview = shown.as_ref().map(straight);
+        drop(shown);
         let o = EpsOptions {
             region,
             origin,
-            title: doc.title.clone(),
+            title: doc.info_title().to_owned(),
             created,
-            native: Some(native(&editing, board, set.include_linked)),
+            native: Some(native(&editing, if whole { None } else { board }, set.include_linked)),
+            editing: editable,
             ..set.eps.clone()
         };
-        let out = vectorcraft_eps::export(drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
+        let out = vectorcraft_eps::export(&drawn, &o, preview.as_ref(), thumbnail.as_ref()).map_err(|e| bad(C, e))?;
         enc.files.push((board, out.bytes));
         for w in out.warnings {
             if !enc.warnings.contains(&w) {
                 enc.warnings.push(w);
             }
         }
+        enc.add_setting_notes(out.setting_notes);
     }
-    enc.warnings.extend(crate::cmd::fonts::export_type_warnings(doc, &doc.layers, Some(&regions)));
+    for warning in crate::cmd::fonts::export_text_warnings(doc, &doc.layers, &regions) {
+        if !enc.warnings.contains(&warning) {
+            enc.warnings.push(warning);
+        }
+    }
+    enc.warnings.extend(band.map(str::to_owned));
     Ok(enc)
 }
 
@@ -319,4 +519,71 @@ pub(super) fn with_flattener<'a>(s: &Session, cmd: &str, p: Cow<'a, Value>) -> R
         Some(q) => Cow::Owned(q),
         None => p,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopening_an_editable_eps_keeps_the_editing_copy_on_save() {
+        let scratch = vectorcraft_testkit::TempDir::new("editable-eps");
+        let path = scratch.join("area.eps").to_string_lossy().into_owned();
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
+        session.execute("file.saveAs", &json!({"path": path, "options": {"editableEps": true, "previewFormat": "none"}})).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(vectorcraft_eps::has_editable_eps_data(&bytes));
+        let crlf = String::from_utf8(bytes).unwrap().replace('\n', "\r\n");
+        std::fs::write(&path, crlf).unwrap();
+
+        let mut session = Session::new();
+        let opened = session.execute("document.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened["restored"], true);
+        session.execute("shape.rectangle", &json!({"x": 110, "y": 10, "width": 40, "height": 60})).unwrap();
+        session.execute("document.save", &json!({})).unwrap();
+        assert!(vectorcraft_eps::has_editable_eps_data(&std::fs::read(&path).unwrap()));
+    }
+
+    #[test]
+    fn editable_eps_refuses_scoped_exports_before_writing() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 180, "height": 120})).unwrap();
+        session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 60})).unwrap();
+        let whole = json!({"format": "eps", "editableEps": true, "previewFormat": "none", "thumbnails": false});
+        let mut explicit_whole = whole.clone();
+        explicit_whole["useArtboards"] = json!(false);
+        explicit_whole["artboard"] = json!(0);
+        let output = session.execute("document.export", &explicit_whole).unwrap();
+        let bytes = vectorcraft_format::base64_decode(output["dataBase64"].as_str().unwrap()).unwrap();
+        let (drawing, _) = vectorcraft_eps::sections(&bytes).unwrap();
+        assert!(drawing.windows(b"%AI9_PrivateDataBegin".len()).any(|part| part == b"%AI9_PrivateDataBegin"));
+
+        for (command, option, value) in [
+            ("document.export", "selectedOnly", json!(true)),
+            ("document.export", "useArtboards", json!(true)),
+            ("document.export", "artboard", json!(0)),
+            ("document.serialize", "range", json!("all")),
+            ("document.exportSelection", "editableEps", json!(true)),
+        ] {
+            let mut params = whole.clone();
+            params[option] = value;
+            let error = session.execute(command, &params).unwrap_err();
+            assert!(error.to_string().contains(EDITABLE_SCOPE), "{command} with {option}: {error}");
+        }
+        let mut malformed = whole.clone();
+        malformed["editableEps"] = json!("yes");
+        assert!(session.execute("document.export", &malformed).is_err());
+        let mut ordinary = whole.clone();
+        ordinary["editableEps"] = json!(false);
+        ordinary["useArtboards"] = json!(true);
+        assert!(session.execute("document.export", &ordinary).is_ok());
+        let screens = json!({"formats": [{"format": "eps", "editableEps": true}]});
+        let error = session.execute("document.exportForScreens", &screens).unwrap_err();
+        assert!(error.to_string().contains(EDITABLE_SCOPE), "{error}");
+        session.execute("artboard.new", &json!({"name": "Second"})).unwrap();
+        let error = session.execute("document.export", &whole).unwrap_err();
+        assert!(error.to_string().contains(EDITABLE_SCOPE), "{error}");
+    }
 }

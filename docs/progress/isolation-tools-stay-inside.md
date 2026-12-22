@@ -1,0 +1,7 @@
+In isolation mode, the Eraser, Knife, Blob Brush, Join, Liquify, Symbolism, Shaper, Width, Mesh, Live Paint Bucket, Corner, Extend Path, Slide Anchor and Shared Edge restrict their searches for existing artwork to geometry in the isolated object. Exceptions for selected artwork and Shaper sources are described below. Regression tests: `crates/engine/src/tests/isolation_scope.rs`.
+
+Scribbles in Construction mode or with an original source isolated replace the enclosing Shaper Group and leave source isolation. Clicks in Construction mode select originals. Shaper refuses isolated compound members; isolate the whole compound before scribbling. Width cannot change a shared stroke outside isolation. A cut that splits the isolated root ends that root’s isolation, keeping all selected pieces editable.
+
+Canceling edits restores isolation ended by a cut or deletion unless a later explicit isolation choice superseded it. This includes choosing another object and explicitly leaving isolation. Choices whose objects were removed by cancellation fall back to a valid prior scope. Restored mask, pattern and symbol editing modes require isolation within their editing layer.
+
+Shaper uses multiple selected objects as-is, even outside isolation. The Bucket can also convert selected artwork outside isolation; its scope restriction applies to painting existing faces and edges. Knife may store the enclosing compound's gradient fit when cutting an isolated member. Retained Mesh and Width point selections follow the current isolation scope for keyboard edits and overlays.

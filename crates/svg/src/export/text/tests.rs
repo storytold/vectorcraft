@@ -1,0 +1,536 @@
+//! The advances a reader gives live type ([`reader_advances`]): the same as when the type is laid
+//! out again each time, which happens only when a reader sets the type differently from its layout.
+//! The type writers draw one layout of the type ([`handed`]) and write what laying it out in each
+//! writer writes.
+
+use super::*;
+use craft_geom::{Point, shapes};
+use vectorcraft_doc::text::{Bullet, ParaList};
+use vectorcraft_doc::{Appearance, Document, JustificationOptions, Mojikumi, TextRun};
+
+#[test]
+fn a_shear_keeps_document_coordinate_precision() {
+    let shear = Affine::new([7.0, 0.0, 7.0, 1.0, 0.0, 0.0]);
+    let scale = stroke_scale(shear).unwrap();
+    assert_eq!(scale.extra_decimals, 2, "both coordinate rounding errors can add horizontally");
+}
+
+/// The advances with `t` laid out again as a reader sets it, whatever it holds.
+fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {
+    let mut set = TextObject { kind: TextKind::Point, ..t.clone() };
+    for p in std::iter::once(&mut set.para).chain(set.paras.iter_mut()) {
+        p.mojikumi = Mojikumi::None;
+        p.mojikumi_before_roman = None;
+        p.mojikumi_after_roman = None;
+        p.justification = JustificationOptions::default();
+    }
+    if !kerning {
+        for r in &mut set.runs {
+            r.style.kerning.get_or_insert(0.0);
+        }
+    }
+    let mut out: HashMap<usize, (f64, f64)> = HashMap::new();
+    for g in vectorcraft_text::layout(FontDb::global(), &set).glyphs.iter().filter(|g| g.len > 0) {
+        let (advance, _) = out.entry(g.byte).or_insert((0.0, (g.xf.translation().x - g.origin.x) * lay.fit_scale));
+        *advance += g.advance * lay.fit_scale;
+    }
+    out
+}
+
+fn style() -> CharStyle {
+    CharStyle { size: 12.0, fill: Paint::solid(vectorcraft_color::Color::BLACK), ..CharStyle::default() }
+}
+
+/// Point type with Line-end Punctuation Half Width, the setting new type gets.
+fn point(text: &str) -> TextObject {
+    let mut t = TextObject::point(Point::new(20.0, 20.0), text, style());
+    t.para.mojikumi = Mojikumi::LineEndHalf;
+    t
+}
+
+/// How many times [`reader_advances`] laid out `t` again (`kerning` as it is given), after checking
+/// that it gives what laying out again gives.
+fn layouts_again(t: &TextObject, kerning: bool) -> usize {
+    let lay = vectorcraft_text::layout(FontDb::global(), t);
+    READER_LAYOUTS.with(|n| n.set(0));
+    let got = reader_advances(t, &lay, kerning);
+    let again = READER_LAYOUTS.with(std::cell::Cell::get);
+    assert_eq!(got, laid_out_again(t, &lay, kerning), "{:?}", t.plain_text());
+    again
+}
+
+/// SVG export of `texts`, each a type object, and how many times it laid type out again for its
+/// reader advances.
+fn export_layouts_again(texts: Vec<TextObject>) -> (String, usize) {
+    let mut d = Document::new(300.0, 200.0);
+    let l = d.layers[0].id;
+    for t in texts {
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    }
+    READER_LAYOUTS.with(|n| n.set(0));
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    (svg, READER_LAYOUTS.with(std::cell::Cell::get))
+}
+
+#[test]
+fn latin_type_with_mojikumi_is_not_laid_out_again() {
+    assert_eq!(layouts_again(&point("Latin words, digits 2026 and (brackets)."), true), 0);
+    let (svg, again) = export_layouts_again(vec![point("Ab0"), point("Ab1"), point("Ab2")]);
+    assert_eq!(again, 0, "{svg}");
+    assert!(svg.contains(">Ab1</tspan>"), "{svg}");
+}
+
+#[test]
+fn empty_and_one_character_type() {
+    assert_eq!(layouts_again(&point(""), true), 0);
+    assert_eq!(layouts_again(&point("A"), true), 0);
+    assert_eq!(layouts_again(&point("A"), false), 1);
+    let (svg, again) = export_layouts_again(vec![point(""), point("A")]);
+    assert_eq!(again, 0, "{svg}");
+}
+
+#[test]
+fn japanese_type_with_mojikumi_is_laid_out_again() {
+    for text in ["「かな」、漢字とLatin。", "雅", "、"] {
+        assert_eq!(layouts_again(&point(text), true), 1, "{text}");
+    }
+    // Without Mojikumi, a reader sets it as the layout does.
+    let mut none = point("「かな」、漢字とLatin。");
+    none.para.mojikumi = Mojikumi::None;
+    assert_eq!(layouts_again(&none, true), 0);
+}
+
+#[test]
+fn live_svg_preserves_custom_mojikumi_gaps_with_the_none_preset() {
+    let mut t = point("雅A楽");
+    t.para.mojikumi = Mojikumi::None;
+    let (plain, _) = export_layouts_again(vec![t.clone()]);
+    assert!(plain.contains(">雅A楽</tspan>"), "{plain}");
+
+    t.para.mojikumi_before_roman = Some(500);
+    t.para.mojikumi_after_roman = Some(750);
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(lay.glyphs.len(), 3);
+    let mut plain_text = t.clone();
+    plain_text.para.mojikumi_before_roman = None;
+    plain_text.para.mojikumi_after_roman = None;
+    let plain_lay = vectorcraft_text::layout(FontDb::global(), &plain_text);
+    assert_eq!(reader_advances(&t, &lay, true), reader_advances(&plain_text, &plain_lay, true));
+    assert_eq!(layouts_again(&t, true), 1);
+    let (spaced, again) = export_layouts_again(vec![t]);
+    assert_eq!(again, 1, "{spaced}");
+    for (letter, glyph) in ["雅", "A", "楽"].into_iter().zip(&lay.glyphs) {
+        let end = spaced.find(&format!(">{letter}</tspan>")).unwrap();
+        let tag = &spaced[..end];
+        let tag = &tag[tag.rfind("<tspan").unwrap()..];
+        for (axis, expected) in [("x", glyph.origin.x), ("y", glyph.origin.y)] {
+            let attr = format!("{axis}=\"");
+            let value = tag.split_once(&attr).unwrap().1.split('"').next().unwrap().parse::<f64>().unwrap();
+            assert!((value - expected).abs() < 0.001, "{letter} {axis}: {value} != {expected}");
+        }
+    }
+}
+
+/// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out
+/// again with each set that spaces them.
+#[test]
+fn middle_dots_with_mojikumi_are_laid_out_again() {
+    for set in [Mojikumi::YakumonoHankaku, Mojikumi::GyomatsuYakumonoHankaku] {
+        let mut t = point("・・");
+        t.para.mojikumi = set;
+        assert_eq!(layouts_again(&t, true), 1, "{set:?}");
+    }
+}
+
+#[test]
+fn a_japanese_run_or_paragraph_lays_the_whole_object_out_again() {
+    let mut runs = point("Latin ");
+    runs.runs.push(TextRun::new("漢字", style()));
+    assert_eq!(layouts_again(&runs, true), 1);
+    let paras = point("Latin\n漢字");
+    assert_eq!(layouts_again(&paras, true), 1);
+}
+
+#[test]
+fn area_and_justified_type_is_laid_out_again() {
+    let mut area = point("aa bb cc dd ee ff");
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 160.0)) };
+    area.para.justify = Justify::JustifyLeft;
+    assert_eq!(layouts_again(&area, true), 1);
+    let mut spaced = point("Latin words");
+    spaced.para.justification = JustificationOptions { letter_spacing: [0.0, 5.0, 10.0], ..JustificationOptions::default() };
+    assert_eq!(layouts_again(&spaced, true), 1);
+}
+
+#[test]
+fn unkerned_advances_lay_out_again_only_for_runs_without_manual_kerning() {
+    let mut wide = point("AVAV");
+    wide.runs[0].style.h_scale = 150.0;
+    assert_eq!(layouts_again(&wide, false), 1);
+    wide.runs[0].style.kerning = Some(0.0);
+    assert_eq!(layouts_again(&wide, false), 0);
+}
+
+#[test]
+fn list_items_with_latin_markers_are_not_laid_out_again() {
+    let mut bullets = point("first\nsecond");
+    bullets.para.list = Some(ParaList::bulleted(Bullet::Dot));
+    assert_eq!(layouts_again(&bullets, true), 0);
+    let mut numbers = point("一つ\n二つ");
+    numbers.para.list = Some(ParaList::numbered(vectorcraft_doc::text::NumberStyle::Arabic));
+    assert_eq!(layouts_again(&numbers, true), 1);
+}
+
+#[test]
+fn a_mixed_document_lays_out_again_only_the_japanese_type() {
+    let (svg, again) = export_layouts_again(vec![point("Latin"), point("「かな」。"), point(""), point("Ab2")]);
+    assert_eq!(again, 1, "{svg}");
+}
+
+/// Type `t`, with the object's own fills and strokes `items`, alone in a document.
+fn doc_of(t: TextObject, items: Vec<AppearanceItem>) -> Document {
+    let mut d = Document::new(300.0, 200.0);
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.appearance.items = items;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// Type on a straight path across the page.
+fn on_path(text: &str, st: CharStyle) -> TextObject {
+    let mut t = TextObject::point(Point::ZERO, text, st);
+    let mut line = BezPath::new();
+    line.move_to((20.0, 100.0));
+    line.line_to((280.0, 100.0));
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    t
+}
+
+/// A character style with a stroke on side `align`.
+fn stroked(align: StrokeAlign) -> CharStyle {
+    CharStyle { stroke: Paint::solid(vectorcraft_color::Color::rgb8(200, 0, 0)), stroke_width: 2.0, stroke_align: align, ..style() }
+}
+
+fn red_fill() -> Vec<AppearanceItem> {
+    vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0))))]
+}
+
+/// The type the writers handle differently, each with how many times its export lays the type
+/// out: once, plus the layout of the copy that checks for hanging glyphs on a path; and how many
+/// times with each writer laying the type out on its own ([`LAY_OUT_AGAIN`]).
+fn writer_cases() -> Vec<(&'static str, Document, crate::ExportOptions, u64, u64)> {
+    let opts = crate::ExportOptions::default;
+    let outlined = || crate::ExportOptions { outline_text: true, ..crate::ExportOptions::default() };
+    let mut runs = point("Red ");
+    runs.runs.push(TextRun::new("green ", CharStyle { underline: true, ..stroked(StrokeAlign::Outside) }));
+    runs.runs.push(TextRun::new("blue", CharStyle { strikethrough: true, ..style() }));
+    let mut many = point("");
+    many.runs = (0..200).map(|i| TextRun::new(if i % 7 == 6 { " " } else { "x" }, CharStyle { size: 8.0 + f64::from(i % 5), ..style() })).collect();
+    let mut rtl_run = point("abc");
+    rtl_run.runs[0].style.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft);
+    let mut skewed = on_path("Skewed", style());
+    skewed.path_effect = vectorcraft_doc::PathEffect::Skew;
+    let mut hanging = on_path("\u{201C}Quoted.\u{201D}", style());
+    hanging.optical_margin = true;
+    let mut inside = point("Inside out");
+    inside.runs.push(TextRun::new(" plain", style()));
+    inside.runs[0].style = CharStyle { underline: true, ..stroked(StrokeAlign::Inside) };
+    let outside = TextObject::point(Point::new(20.0, 20.0), "Outside", stroked(StrokeAlign::Outside));
+    vec![
+        ("point type", doc_of(point("Plain type"), vec![]), opts(), 1, 1),
+        ("point type with a fill", doc_of(point("Filled type"), red_fill()), opts(), 1, 2),
+        ("type on a path", doc_of(on_path("Type on a path", style()), vec![]), opts(), 1, 2),
+        ("type on a path with a fill", doc_of(on_path("Filled path type", style()), red_fill()), opts(), 1, 3),
+        ("bidirectional type", doc_of(point("abc \u{5D0}\u{5D1}\u{5D2} def"), vec![]), opts(), 1, 2),
+        ("a run set right to left", doc_of(rtl_run, vec![]), opts(), 1, 2),
+        ("bidirectional type on a path", doc_of(on_path("abc \u{5D0}\u{5D1}\u{5D2}", style()), vec![]), opts(), 1, 2),
+        ("type on a path with Skew", doc_of(skewed, vec![]), opts(), 1, 2),
+        ("type on a path that may hang", doc_of(hanging, vec![]), opts(), 2, 3),
+        ("outside character stroke", doc_of(outside, vec![]), opts(), 1, 3),
+        ("inside character stroke", doc_of(inside, vec![]), opts(), 1, 3),
+        ("runs with a stroke and decorations", doc_of(runs.clone(), vec![]), opts(), 1, 3),
+        ("runs as outlines", doc_of(runs.clone(), vec![]), outlined(), 1, 1),
+        ("outside stroke on a path with a fill", doc_of(on_path("Stroked", stroked(StrokeAlign::Outside)), red_fill()), opts(), 1, 4),
+        ("inside stroke on a path", doc_of(on_path("Stroked", stroked(StrokeAlign::Inside)), vec![]), opts(), 1, 4),
+        ("many runs as outlines", doc_of(many.clone(), vec![]), outlined(), 1, 1),
+        ("many runs", doc_of(many, vec![]), opts(), 1, 1),
+    ]
+}
+
+/// SVG export of `d` with each type writer laying the type out again (`again`) or drawing the
+/// layout it is handed, and how many times the export laid type out.
+fn export_counting(d: &Document, opts: &crate::ExportOptions, again: bool) -> (crate::Output, u64) {
+    LAY_OUT_AGAIN.with(|a| a.set(again));
+    let before = vectorcraft_text::test_fonts::layouts_on_this_thread();
+    let out = crate::export_full(d, opts, None);
+    let laid = vectorcraft_text::test_fonts::layouts_on_this_thread() - before;
+    LAY_OUT_AGAIN.with(|a| a.set(false));
+    (out, laid)
+}
+
+#[test]
+fn every_type_writer_draws_one_layout() {
+    for (name, d, opts, layouts, own_layouts) in writer_cases() {
+        let (out, laid) = export_counting(&d, &opts, false);
+        assert_eq!(laid, layouts, "{name}: {}", out.svg);
+        // The same file and warnings as each writer laying the type out on its own.
+        let (again, laid_again) = export_counting(&d, &opts, true);
+        assert_eq!(laid_again, own_layouts, "{name}");
+        assert_eq!(out.svg, again.svg, "{name}");
+        assert_eq!(out.warnings, again.warnings, "{name}");
+        assert_eq!(out.setting_notes, again.setting_notes, "{name}");
+    }
+}
+
+/// The CPU time this thread has run, from Linux's scheduler statistics; wall time elsewhere.
+fn thread_time(start: std::time::Instant) -> std::time::Duration {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse().ok())
+        .map_or_else(|| start.elapsed(), std::time::Duration::from_nanos)
+}
+
+fn median(mut v: Vec<std::time::Duration>) -> std::time::Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
+/// Timing, not a check: SVG export of a large document with each writer laying the type out again
+/// and with one layout handed to them, alternating, seven runs each; and grouping the glyphs of
+/// type with 1,000 runs by run, one filter per run against one pass. Run with
+/// `cargo test --release -p vectorcraft-svg --lib svg_type_layout_timing -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing"]
+fn svg_type_layout_timing() {
+    let mut d = Document::new(2000.0, 2000.0);
+    let l = d.layers[0].id;
+    let add = |d: &mut Document, t: TextObject, items: Vec<AppearanceItem>| {
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.appearance.items = items;
+        d.insert(Some(l), usize::MAX, n).unwrap();
+    };
+    let words: String = "Type set along a path for timing. ".chars().cycle().take(60).collect();
+    for _ in 0..1000 {
+        add(&mut d, on_path(&words, style()), vec![]);
+    }
+    let hebrew = "abc \u{5D0}\u{5D1}\u{5D2}\u{5D3} def ".repeat(6);
+    for _ in 0..1000 {
+        add(&mut d, point(&hebrew.chars().take(80).collect::<String>()), vec![]);
+    }
+    for _ in 0..300 {
+        add(&mut d, TextObject::point(Point::new(20.0, 20.0), "Stroked outside", stroked(StrokeAlign::Outside)), vec![]);
+    }
+    let mut runs = point("");
+    runs.runs = (0..1000).map(|i| TextRun::new(if i % 9 == 8 { " " } else { "x" }, CharStyle { size: 8.0 + f64::from(i % 3), ..style() })).collect();
+    let mut outlined = Document::new(2000.0, 2000.0);
+    let ol = outlined.layers[0].id;
+    for _ in 0..300 {
+        let n = Node::new(outlined.alloc_id(), NodeKind::Text(Box::new(runs.clone())));
+        outlined.insert(Some(ol), usize::MAX, n).unwrap();
+    }
+    let docs = [
+        ("1,000 on a path, 1,000 bidirectional, 300 outside strokes", &d, crate::ExportOptions::default()),
+        ("300 texts of 1,000 runs as outlines", &outlined, crate::ExportOptions { outline_text: true, ..crate::ExportOptions::default() }),
+    ];
+    for (name, doc, opts) in docs {
+        let (one, again) = (export_counting(doc, &opts, false), export_counting(doc, &opts, true));
+        assert_eq!(one.0.svg, again.0.svg, "{name}");
+        let (mut base, mut handed) = (vec![], vec![]);
+        for _ in 0..7 {
+            for (again, times) in [(true, &mut base), (false, &mut handed)] {
+                let start = std::time::Instant::now();
+                let t0 = thread_time(start);
+                let _ = export_counting(doc, &opts, again);
+                times.push(thread_time(start) - t0);
+            }
+        }
+        let (from, to, base_median, handed_median) = (again.1, one.1, median(base.clone()), median(handed.clone()));
+        println!(
+            "{name}: layouts {from} -> {to}; laid out again {base:?} (median {base_median:?}); one layout {handed:?} (median {handed_median:?})"
+        );
+    }
+    // The glyphs of one 1,000-run text, grouped by run 300 times.
+    let lay = vectorcraft_text::layout(FontDb::global(), &runs);
+    let (mut filtered, mut bucketed) = (vec![], vec![]);
+    for _ in 0..7 {
+        let start = std::time::Instant::now();
+        let t0 = thread_time(start);
+        for _ in 0..300 {
+            for i in 0..runs.runs.len() {
+                for g in lay.glyphs.iter().filter(|g| g.run == i) {
+                    std::hint::black_box(g);
+                }
+            }
+        }
+        filtered.push(thread_time(start) - t0);
+        let start = std::time::Instant::now();
+        let t0 = thread_time(start);
+        for _ in 0..300 {
+            let mut run_glyphs = vec![Vec::new(); runs.runs.len()];
+            for g in &lay.glyphs {
+                if let Some(gs) = run_glyphs.get_mut(g.run) {
+                    gs.push(g);
+                }
+            }
+            for g in run_glyphs.iter().flatten() {
+                std::hint::black_box(g);
+            }
+        }
+        bucketed.push(thread_time(start) - t0);
+    }
+    println!(
+        "grouping 300 texts of 1,000 runs: filter per run {filtered:?} (median {:?}); one pass {bucketed:?} (median {:?})",
+        median(filtered.clone()),
+        median(bucketed.clone())
+    );
+}
+
+/// Frame anonymity cannot collide with a valid maximum document ID.
+#[test]
+fn review11_frame_identity_is_explicit() {
+    for mode in 0..4 {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        if mode > 0 {
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+        }
+        let mut n = Node::new(NodeId(u64::MAX), NodeKind::Text(Box::new(t)));
+        n.name = Some("maximum-node".into());
+        if mode == 2 {
+            n.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let opts = crate::ExportOptions { outline_text: mode == 0 || mode == 3, ..Default::default() };
+        let svg = crate::export(&d, &opts);
+        assert_eq!(svg.matches("id=\"maximum-node\"").count(), 1, "{svg}");
+    }
+}
+
+/// Splitting a clipping frame's identity preserves links on the character artwork.
+#[test]
+fn review11_clipping_text_keeps_url() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut t = point("Hi");
+    t.kind = TextKind::Area { frame: shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 160.0, 80.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.edit_attrs(|a| a.url = "https://example.com/frame".into());
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    assert!(svg.contains("xlink:href=\"https://example.com/frame\""), "{svg}");
+}
+
+/// A clipping text background carries identity only when characters carry none.
+#[test]
+fn review13_background_only_clip_identity() {
+    for (characters, effected) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::default_art()));
+        if !characters {
+            for r in &mut t.runs {
+                r.style.fill = Paint::None;
+            }
+        }
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.name = Some("clip-text".into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/clip".into();
+            a.data.push(("role".into(), "clip".into()));
+        });
+        if effected {
+            n.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 10}),
+                visible: true,
+            });
+        }
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"clip-text\"").count(), 1, "characters={characters}, effected={effected}: {svg}");
+        assert!(svg.contains("xlink:href=\"https://example.com/clip\""), "{svg}");
+        assert!(svg.contains("data-role=\"clip\""), "{svg}");
+    }
+}
+
+/// Separating a frame to bake its effects keeps the text object's SVG identity on one element.
+#[test]
+fn baked_type_frame_keeps_one_text_identity() {
+    for bake in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        let mut frame = Appearance::default_art();
+        if bake {
+            frame.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+        }
+        t.type_path_paint = Some(Box::new(frame));
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.name = Some("linked-text".into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/text".into();
+            a.data.push(("role".into(), "sample".into()));
+        });
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert!(svg.contains("id=\"linked-text\""), "{svg}");
+        assert_eq!(svg.matches("linked-text").count(), 1, "{svg}");
+        assert_eq!(svg.matches("xlink:href=\"https://example.com/text\"").count(), 1, "{svg}");
+        assert_eq!(svg.matches("data-role=\"sample\"").count(), 1, "{svg}");
+        assert!(svg.contains("<text"), "characters stay editable: {svg}");
+    }
+}
+
+#[test]
+fn svg_source_does_not_mark_synthetic_text_paths_as_editable() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::FillLayer;
+
+    let items = vec![
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK))),
+        AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(40, 60, 200)))),
+    ];
+    let mut doc = doc_of(point("A"), items);
+    doc.node_mut_at(&[0, 0]).unwrap().appearance.set_contents_at(2);
+
+    let source = crate::source::project(&doc).source;
+    assert_eq!(source.matches("<path ").count(), 2, "{source}");
+    assert!(!source.contains(crate::source::PATH_KEY), "{source}");
+}
+
+/// Pattern definitions keep independent artwork attributes when first used by a frame.
+#[test]
+fn review13_frame_pattern_preserves_tile_attributes() {
+    for framed in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        tile.edit_attrs(|a| {
+            a.classes.push("tile-art".into());
+            a.data.push(("source".into(), "tile".into()));
+        });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let ap = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+        let mut n = if framed {
+            let mut t = point("Hi");
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+            t.type_path_paint = Some(Box::new(ap));
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        } else {
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)), ap)
+        };
+        n.name = Some("pattern-owner".into());
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"pattern-owner\"").count(), 1, "resource export restores the caller's identity scope: {svg}");
+        assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
+    }
+}

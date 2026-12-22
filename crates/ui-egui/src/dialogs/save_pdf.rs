@@ -1,1156 +1,1202 @@
-//! File → Save as PDF: the Save PDF dialog. Preset, Standard and Compatibility on top, then the
-//! sections General, Compression, Marks and Bleeds, Output, Advanced, Security and Summary.
+//! File → Save as PDF: the Save PDF dialog, a hosted `HostedPdfExport` that the window's dialog host
+//! owns. The app keeps one open record ([`SavePdfOpen`]) for it; [`pump`] runs once per frame and
+//! carries out what the dialog asked for: preset changes, Custom…, Save Summary… and OK.
 //!
-//! The fields are the `document.exportPdf` options (sections are objects such as `compression`),
-//! plus `preset`, `range`, `path?` and UI-only `__` keys, so agents fill the dialog with
-//! `ui.dialog.set`. OK runs `document.exportPdf` through [`io::export_pdf`]; the Summary is
-//! `document.pdfSettings`. Save Preset… names the settings as a preset (`pdf.preset.save`).
+//! The settings are the `document.exportPdf` options, so agents fill the dialog through the
+//! host's JSON fields (`ui.dialog.set`). OK runs `document.exportPdf` through [`io::export_pdf`];
+//! the Summary is `document.pdfSettings` for the artboards OK writes, whose export in memory runs as a
+//! background job (in line on the web) while the Summary says the document is being checked, and its
+//! Save Summary… writes it to a text file once that check ends (`ui.pdfSummary.save`). Opened from
+//! Export As with Use Artboards off, the dialog has no Artboards group, and OK writes one page of the
+//! visible art's bounds through [`io::export`]; opened from Export Selection, OK's page is the
+//! selection's crop, and the Summary checks a page of all the visible art.
 //!
-//! The same dialog edits a preset (kind `pdfPreset`, from Edit → PDF Presets): a `name` and
-//! `description` instead of the preset and artboards, and OK saves the preset.
+//! The same dialog edits a preset (from Edit → PDF Presets): a name and description instead of the
+//! preset and artboards, and OK saves the preset.
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
+use craft::ui::contract::{Politeness, announce};
+use craft::ui::dialog::{DialogHost, DialogId, StackDialog};
+use craft::ui::patterns::form_dialogs::{
+    HostedPdfExport, ParamResult, PdfArtboards, PdfExportAnswer, PdfExportMode, PdfExportWords, PdfPresetEvent, PresetDraft,
+};
+use craft::ui::patterns::presets::PresetError;
+use craft::ui::runtime::env::{Label, UnitKind};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::Unit;
+use vectorcraft_doc::cancel::{self, CancelToken};
+use vectorcraft_doc::{Document, Unit};
 use vectorcraft_engine::cmd::FlattenOptions;
 use vectorcraft_engine::cmd::fileio::{SaveMode, pdf};
-use vectorcraft_pdf::{
-    Changes, Choice, ColorConversion, Compatibility, Downsample, Encryption, ImageCodec, JpegQuality, MarkKind, MonoCodec, Overprint, PdfSettings,
-    Printing, ProfileInclusion, Standard,
-};
+use vectorcraft_engine::file_access::ScopeHandle;
+use vectorcraft_pdf::{APP, ActiveProfiles, PdfSettings, default_preset_name};
 
-use super::{DialogSpec, form};
-use crate::state::Dialog;
-use crate::theme::{self, Tokens};
-use crate::{VectorcraftApp, io, widgets};
+use super::host::{HeldOptions, open_held_with};
+use crate::{VectorcraftApp, file_asks, io};
 
-pub(super) const KIND: &str = "savePdf";
+/// The `pending` reply of a save that waits for the Save PDF dialog.
+const PENDING: &str = "savePdf";
+/// Why a Summary cannot be written without the dialog.
+const NOT_OPEN: &str = "the Save PDF dialog is not open";
+const WRONG_DOCUMENT: &str = "Return to the original drawing to save the PDF or its summary";
 
-pub(super) const SPEC: DialogSpec = DialogSpec { heading: |_| tl!("Save PDF").into(), body, confirm, ok: Some("Save PDF"), ..DialogSpec::FORM };
-
-/// The dialog kind of the preset editor (New / Edit in Edit → PDF Presets).
-pub(super) const PRESET_KIND: &str = "pdfPreset";
-
-pub(super) const PRESET_SPEC: DialogSpec = DialogSpec {
-    heading: |d| if d.str(EDITING).is_empty() { tl!("New PDF Preset") } else { tl!("Edit PDF Preset") }.into(),
-    body,
-    confirm: confirm_preset,
-    ok: Some("Save Preset"),
-    ..DialogSpec::FORM
-};
-
-/// The preset editor's field holding the name of the saved preset it edits (empty: a new one).
-const EDITING: &str = "__editing";
-/// Save PDF's field holding the name typed for Save Preset… (present while that row shows).
-const SAVE_AS: &str = "__savePresetAs";
-
-pub(super) const SECTIONS: [&str; 7] = ["General", "Compression", "Marks and Bleeds", "Output", "Advanced", "Security", "Summary"];
-
-/// The default settings as JSON: what a field an agent left out reads as.
-static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PdfSettings::default()).unwrap_or_default());
-
-/// Is `name` a built-in PDF preset's? Those are ours (translated where listed); the saved ones are
-/// names.
-pub(super) fn is_builtin_preset(name: &str) -> bool {
-    static NAMES: LazyLock<Vec<String>> = LazyLock::new(|| vectorcraft_pdf::builtin_presets().into_iter().map(|p| p.name).collect());
-    NAMES.iter().any(|n| n == name)
+/// What the Save PDF dialog was opened for; the preset editor has none.
+pub(crate) struct SavePdfJob {
+    /// The drawing this job reads and writes.
+    pub(crate) document: u64,
+    /// The file the PDF goes to; none: the write asks.
+    pub(crate) path: Option<String>,
+    /// The save command (`file.saveAs`, `file.saveCopy`) this PDF finishes; none: a plain PDF copy.
+    pub(crate) save_mode: Option<String>,
+    /// The name Save counted up from, when this dialog continues a suggested web save.
+    pub(crate) suggested_from: Option<String>,
+    /// The Custom… flattener options over the settings' flattener preset.
+    pub(crate) flattener: Option<FlattenOptions>,
+    /// Opened from Export Selection: the page is the selection's crop.
+    pub(crate) selection: bool,
+    // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
 }
 
-/// Trim mark weights offered (pt).
-const WEIGHTS: [f64; 3] = [0.125, 0.25, 0.5];
-const WEIGHT_LABELS: [&str; 3] = ["0.125 pt", "0.25 pt", "0.5 pt"];
-
-/// The Destination entry for the document's own profile (stored as "").
-const DOCUMENT_PROFILE: &str = "Document profile";
-/// The Output Intent Profile entry for no output intent (stored as "").
-const NO_PROFILE: &str = "None";
-/// That entry with a PDF/X standard, whose files always have an output intent.
-const PDFX_INTENT: &str = "CMYK profile in effect";
-
-pub(super) const LABEL_WIDTH: f32 = 150.0;
-/// Width of the section list (its frame adds 6 px a side).
-pub(super) const LIST_WIDTH: f32 = 150.0;
-/// The top rows' labels end where the section content starts, so their dropdowns line up with it.
-pub(super) const TOP_LABEL_WIDTH: f32 = LIST_WIDTH + 26.0;
+/// The open Save PDF dialog (Save PDF or the preset editor) and what the app remembers of it.
+pub(crate) struct SavePdfOpen {
+    /// The dialog on the window's host.
+    pub(crate) id: DialogId,
+    /// The save job; `None` in the preset editor.
+    pub(crate) job: Option<SavePdfJob>,
+    /// The saved preset the editor edits (empty: a new one).
+    editing: String,
+    /// The document check, with the key and file-access scope it was computed under.
+    checked: Option<(egui::Id, ScopeHandle, Result<Vec<String>, String>)>,
+    /// The document check still running on a worker.
+    checking: Option<Checking>,
+    /// The key and scope of a check that stopped before returning a result.
+    stopped: Option<(egui::Id, ScopeHandle)>,
+    /// A Save Summary… press waiting for the check of its settings and document.
+    save_summary_for: Option<PendingSummary>,
+    shown_warnings: Vec<String>,
+    /// The start of a check was announced and its outcome was not, also while another section shows.
+    start_announced: bool,
+    /// The next outcome the Summary shows is a new one, to announce once: a check started or was refused, or another
+    /// drawing was active, since the last announced outcome.
+    outcome_due: bool,
+    options: Value,
+    /// Grows when the options or the active drawing change, so a value that comes back is still a change.
+    option_generation: u64,
+    /// What [`active_drawing`] gave when last looked at.
+    drawing: (Option<u64>, u64),
+    /// The flattener preset the dialog showed at the last pump: choosing another drops the Custom… options.
+    flattener_preset: Option<String>,
+}
 
 /// Open the dialog with `params` (`document.exportPdf` options and `path?`) applied over their
-/// preset.
+/// preset. `useArtboards: false` makes the page the bounds of the visible art.
 pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
-    let mut fields = settings_fields(app, params)?;
-    let s = |k: &str| params.get(k).and_then(Value::as_str);
-    fields.insert("preset".into(), json!(s("preset").unwrap_or(pdf::DEFAULT_PRESET)));
-    fields.insert("__presets".into(), json!(pdf::presets(&app.session)));
-    fields.insert("__section".into(), json!(SECTIONS[0]));
-    fields.insert("__allArtboards".into(), json!(s("range").is_none()));
-    fields.insert("range".into(), json!(s("range").unwrap_or("")));
-    if let Some(path) = s("path") {
-        fields.insert("path".into(), json!(path));
-    }
-    app.ui.dialog = Some(Dialog { kind: KIND.into(), fields });
-    Ok(Value::Null)
+    open_with(app, params, false)
 }
 
-/// The settings `params` ask for (their preset, built-in or saved, with their options applied) as
-/// dialog fields. A standard the writer can't produce yet still shows (Save PDF then says so).
-fn settings_fields(app: &VectorcraftApp, params: &Value) -> Result<Map<String, Value>, String> {
-    let settings = pdf::resolve("ui.savePdfDialog", params, &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
-    match serde_json::to_value(&settings).map_err(|e| e.to_string())? {
-        Value::Object(mut fields) => {
-            // Serialization omits passwords from presets and summaries; the live dialog needs
-            // the validated passwords so confirming it still encrypts the PDF.
-            let security = fields.get_mut("security").and_then(Value::as_object_mut).ok_or("PDF security settings are not an object")?;
-            for (key, password) in
-                [("openPassword", settings.security.open_password), ("permissionsPassword", settings.security.permissions_password)]
-            {
-                if !password.is_empty() {
-                    security.insert(key.into(), json!(password));
-                }
-            }
-            Ok(fields)
-        }
-        _ => Err("PDF settings are not an object".into()),
-    }
-}
-
-/// The `document.exportPdf` params the dialog stands for.
-fn params(d: &Dialog) -> Value {
-    let mut p = form::params(d);
-    if (d.bool("__allArtboards") || d.str("range").trim().is_empty())
-        && let Some(o) = p.as_object_mut()
-    {
-        o.remove("range");
-    }
-    p
-}
-
-/// Save PDF: write the file (a PDF copy, or the PDF a Save As / Save a Copy asked for, `__save`);
-/// the dialog stays open when that fails (bad range, cancelled save…). While Save Preset… asks for
-/// a name, OK (and Enter) saves the preset instead.
-fn confirm(app: &mut VectorcraftApp, d: &Dialog) -> Result<Value, String> {
-    if d.fields.contains_key(SAVE_AS) {
-        let mut d = d.clone();
-        let r = save_preset(app, &mut d);
-        app.ui.dialog = Some(d);
-        return r;
-    }
-    let r = match SaveMode::of(&d.str("__save")) {
-        Some(mode) => io::save_pdf(app, mode, params(d)),
-        None => io::export_pdf(app, params(d)),
+/// [`open`], for Export Selection when `selection` (the page is the selection's crop).
+pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) -> Result<Value, String> {
+    let document = app.session.active().ok_or("no document")?.uid;
+    let art_bounds = match params.get("useArtboards") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => !b,
+        Some(v) => return Err(format!("useArtboards must be true or false, not {v}")),
     };
-    if r.is_ok() {
-        app.ui.dialog = None;
-    }
-    r
-}
-
-/// The settings as `pdf.preset.save` params (without the artboards and path).
-fn preset_params(d: &Dialog) -> Value {
-    let mut p = form::params(d);
-    if let Some(o) = p.as_object_mut() {
-        for k in ["range", "path"] {
-            o.remove(k);
+    // The PDF settings keep no flattener options: those asked for go over the flattener preset.
+    let flattener = match params.get("flattener") {
+        None | Some(Value::Null) => None,
+        Some(f @ Value::Object(o)) => {
+            let known = serde_json::to_value(FlattenOptions::default()).unwrap_or_default();
+            if let Some(k) = o.keys().find(|k| known.get(k.as_str()).is_none()) {
+                return Err(format!("flattener.{k} is not a flattener option"));
+            }
+            Some(FlattenOptions::for_export(None, Some(f), &[]).map_err(|e| format!("flattener: {e}"))?)
+        }
+        Some(v) => return Err(format!("flattener must be an object of flattener options, not {v}")),
+    };
+    let s = |k: &str| params.get(k).and_then(Value::as_str);
+    let mut settings = pdf::resolve("ui.savePdfDialog", params, &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
+    // The flattener preset shows as the list names it: the export finds a name in any case.
+    if !settings.flattener_preset.trim().is_empty() {
+        let name = flattener_name(&settings.flattener_preset);
+        if let Some(listed) = app.session.flattener_presets().into_iter().find(|p| p.name.eq_ignore_ascii_case(&name)) {
+            settings.flattener_preset = listed.name;
         }
     }
-    p
+    let artboards = match (art_bounds, s("range")) {
+        (true, _) => PdfArtboards::ArtBounds,
+        (false, Some(range)) => PdfArtboards::Range(range.to_string()),
+        (false, None) => PdfArtboards::All,
+    };
+    let preset = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
+    let dialog = base_dialog(app, settings).preset(preset).artboards(artboards);
+    let job = SavePdfJob { document, path: s("path").map(str::to_string), save_mode: None, suggested_from: None, flattener, selection };
+    open_dialog(app, dialog, Some(job), String::new())
 }
 
-/// Save Preset…: save the settings under the typed name and pick that preset.
-fn save_preset(app: &mut VectorcraftApp, d: &mut Dialog) -> Result<Value, String> {
-    let mut p = preset_params(d);
-    p["name"] = json!(d.str(SAVE_AS));
-    let r = app.run("pdf.preset.save", p)?;
-    d.fields.remove(SAVE_AS);
-    d.fields.insert("preset".into(), r["name"].clone());
-    d.fields.insert("__presets".into(), json!(pdf::presets(&app.session)));
-    Ok(r)
+/// A save as PDF (`mode`) asks with the Save PDF dialog; its OK finishes the save ([`io::save_pdf`]).
+pub(crate) fn open_for_save(app: &mut VectorcraftApp, params: &Value, mode: SaveMode, suggested_from: Option<String>) -> Result<Value, String> {
+    open_with(app, params, false)?;
+    if let Some(job) = app.save_pdf.as_mut().and_then(|o| o.job.as_mut()) {
+        job.save_mode = Some(mode.command().to_string());
+        job.suggested_from = suggested_from;
+    }
+    Ok(json!({ "pending": PENDING }))
 }
 
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
 /// (default: the app default).
 pub fn open_preset(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     let s = |k: &str| params.get(k).and_then(Value::as_str);
-    let (base, name, description, editing) = match s("name") {
+    let mut draft = PresetDraft::default();
+    let (base, editing) = match s("name") {
         Some(name) => {
             let p = app.session.prefs.pdf_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name.trim()));
             let p = p.ok_or_else(|| format!("no saved PDF preset named `{name}` (built-in presets are read-only: start a new one from them)"))?;
-            (p.name.clone(), p.name.clone(), p.description.clone(), p.name.clone())
+            (draft.name, draft.description) = (p.name.clone(), p.description.clone());
+            (p.name.clone(), p.name.clone())
         }
-        None => (s("preset").unwrap_or(pdf::DEFAULT_PRESET).to_string(), app.session.new_pdf_preset_name(), String::new(), String::new()),
+        None => {
+            let base = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
+            draft.name = app.session.new_pdf_preset_name();
+            (base, String::new())
+        }
     };
-    let mut fields = settings_fields(app, &json!({ "preset": base }))?;
-    fields.insert("name".into(), json!(name));
-    fields.insert("description".into(), json!(description));
-    fields.insert(EDITING.into(), json!(editing));
-    fields.insert("__section".into(), json!(SECTIONS[0]));
-    app.ui.dialog = Some(Dialog { kind: PRESET_KIND.into(), fields });
+    let settings = pdf::resolve("ui.savePdfDialog", &json!({ "preset": base }), &app.session.prefs.pdf_presets).map_err(|e| e.to_string())?;
+    let taken = taken_names(app, &editing);
+    let dialog = base_dialog(app, settings).preset(base).mode(PdfExportMode::PresetEditor).draft(draft).check_name(move |n| name_error(&taken, n));
+    open_dialog(app, dialog, None, editing)
+}
+
+/// The names a preset other than `editing` (empty: a new one) has: a built-in preset's or another saved one's.
+fn taken_names(app: &VectorcraftApp, editing: &str) -> Vec<String> {
+    vectorcraft_pdf::builtin_presets(APP)
+        .into_iter()
+        .map(|p| p.name)
+        .chain(app.session.prefs.pdf_presets.iter().map(|p| p.name.clone()))
+        .filter(|n| editing.is_empty() || !n.eq_ignore_ascii_case(editing.trim()))
+        .collect()
+}
+
+/// Why the preset name `n` can't be used: empty, or one of `taken` (case and spaces ignored).
+fn name_error(taken: &[String], n: &str) -> Option<PresetError> {
+    let n = n.trim();
+    if n.is_empty() {
+        Some(PresetError::EmptyName)
+    } else if taken.iter().any(|t| t.eq_ignore_ascii_case(n)) {
+        Some(PresetError::NameTaken)
+    } else {
+        None
+    }
+}
+
+/// The dialog for `settings` with what the document and the app tell it.
+fn base_dialog(app: &VectorcraftApp, settings: PdfSettings) -> HostedPdfExport {
+    let session = &app.session;
+    let prefs = &session.prefs;
+    let doc = session.active().map(|s| &s.doc);
+    // `vectorcraft_pdf` leaves the framework's `ColorMode` out: the app names its own colour modes so.
+    let color_mode = match doc.map(|d| d.color_mode) {
+        Some(vectorcraft_doc::ColorMode::Cmyk) => craft::pdf::settings::ColorMode::Cmyk,
+        _ => craft::pdf::settings::ColorMode::Rgb,
+    };
+    HostedPdfExport::new(APP, settings)
+        .saved_presets(prefs.pdf_presets.clone())
+        .flattener_presets(prefs.flattener_presets.iter().map(|p| p.name.clone()).collect())
+        .profiles(vectorcraft_color::cms::profiles().into_iter().map(|p| p.name).collect())
+        .catalog(Arc::new(ActiveProfiles::default()))
+        .color_mode(color_mode)
+        .length_unit(unit_kind(session.general_unit()))
+        .document_bleed(doc.map_or([0.0; 4], |d| d.setup.bleed))
+        .artboard_count(doc.map_or(0, |d| d.artboards.len()))
+}
+
+/// The dialog's unit kind for a document unit.
+fn unit_kind(unit: Unit) -> UnitKind {
+    match unit {
+        Unit::Picas => UnitKind::Picas,
+        Unit::Inches => UnitKind::Inches,
+        Unit::Millimeters => UnitKind::Millimetres,
+        Unit::Centimeters => UnitKind::Centimetres,
+        Unit::Pixels => UnitKind::Pixels,
+        Unit::Meters => UnitKind::Metres,
+        Unit::Yards => UnitKind::Yards,
+        Unit::Feet => UnitKind::Feet,
+        _ => UnitKind::Points,
+    }
+}
+
+/// Open `dialog` on the window's host, replacing an earlier Save PDF, and record it.
+fn open_dialog(app: &mut VectorcraftApp, dialog: HostedPdfExport, job: Option<SavePdfJob>, editing: String) -> Result<Value, String> {
+    let dialogs = app.dialogs().ok_or("no window to show the dialog in")?;
+    // The flattener preset it opens with is the one a later choice is compared with, before any frame too.
+    let flattener_preset = Some(dialog.settings().flattener_preset.clone());
+    let id = dialogs.with(|host| host.open(dialog));
+    app.save_pdf = Some(SavePdfOpen {
+        id,
+        job,
+        editing,
+        checked: None,
+        checking: None,
+        stopped: None,
+        save_summary_for: None,
+        shown_warnings: Vec::new(),
+        start_announced: false,
+        outcome_due: false,
+        options: Value::Null,
+        option_generation: 0,
+        drawing: active_drawing(app),
+        flattener_preset,
+    });
     Ok(Value::Null)
 }
 
-/// Save Preset (the preset editor's OK): `pdf.preset.save`, then back to Edit → PDF Presets on it.
-/// A new preset may not take the name of another one.
-fn confirm_preset(app: &mut VectorcraftApp, d: &Dialog) -> Result<Value, String> {
-    let mut p = preset_params(d);
-    let (name, editing) = (d.str("name"), d.str(EDITING));
-    if editing.is_empty() {
-        if app.session.pdf_presets().iter().any(|q| q.name.eq_ignore_ascii_case(name.trim())) {
-            return Err(format!("a preset named `{}` exists", name.trim()));
+/// The settings as `document.exportPdf` params. Serialization omits the passwords, which the dialog
+/// holds and the export needs.
+fn settings_json(s: &PdfSettings) -> Map<String, Value> {
+    // A plain settings struct always serializes; an empty object only stands in for the impossible.
+    let Ok(Value::Object(mut m)) = serde_json::to_value(s) else { return Map::new() };
+    if let Some(Value::Object(security)) = m.get_mut("security") {
+        for (key, password) in [("openPassword", &s.security.open_password), ("permissionsPassword", &s.security.permissions_password)] {
+            if !password.is_empty() {
+                security.insert(key.into(), json!(password));
+            }
+        }
+    }
+    m
+}
+
+/// The name of the flattener preset `name` stands for: a built-in one named by id (`high`) as its name.
+fn flattener_name(name: &str) -> String {
+    let name = name.trim();
+    FlattenOptions::preset_label(&name.to_ascii_lowercase()).unwrap_or(name).to_string()
+}
+
+/// Carry out what the open Save PDF dialog asked for this frame.
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    let Some(mut open) = app.save_pdf.take() else { return };
+    let closed = drive(app, ctx, &mut open);
+    if !closed && app.save_pdf.is_none() {
+        app.save_pdf = Some(open);
+    }
+}
+
+/// What the dialog filed since the last frame.
+struct Filed {
+    settings: Value,
+    fields: Value,
+    events: Vec<PdfPresetEvent>,
+    custom: bool,
+    showing_summary: bool,
+    save_summary: bool,
+    ok: Option<PdfExportAnswer>,
+}
+
+/// One frame of [`pump`] for `open`. True once the dialog has closed.
+fn drive(app: &mut VectorcraftApp, ctx: &egui::Context, open: &mut SavePdfOpen) -> bool {
+    let Some(dialogs) = app.dialogs() else { return false };
+    let id = open.id;
+    let filed = dialogs.with(|host| {
+        host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
+            let mut fields = d.json_fields().unwrap_or_default();
+            let section = fields.as_object_mut().and_then(|fields| fields.remove("section"));
+            Filed {
+                settings: Value::Object(settings_json(d.settings())),
+                fields,
+                events: d.take_preset_events(),
+                custom: d.take_custom_flattener(),
+                showing_summary: section.as_ref().and_then(Value::as_str) == Some("summary"),
+                save_summary: d.take_save_summary().is_some(),
+                ok: d.take_ok(),
+            }
+        })
+    });
+    let Some(filed) = filed else {
+        // Its answer is carried out already; the host keeps the result until it is taken.
+        dialogs.with(|host| {
+            host.take_by_id::<HostedPdfExport>(id);
+        });
+        return true;
+    };
+    for event in filed.events {
+        if let Err(e) = preset_event(app, event) {
+            app.status(e);
+        }
+    }
+    if filed.custom
+        && let Some(job) = &open.job
+    {
+        let saved = super::flatten::preset_rows(app).1;
+        let child = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(id).map(|parent| super::flatten::custom_dialog(ctx, parent, job, &saved)));
+        if let Some(child) = child {
+            open_held_with(app, child, custom_ok, HeldOptions { parent: Some(id), ..HeldOptions::default() });
+        }
+    }
+    let source = summary_source(app, open);
+    // Only Summary shows the document report, which generates a PDF in memory on a worker. Editing
+    // options uses the widget's own settings and range checks; Export reports its actual write result.
+    let settings = open.observe_dialog_options(filed.settings, filed.fields);
+    if filed.ok.is_some() {
+        // The dialog stays open when OK is refused: its next check waits for this one to end.
+        if let Some(checking) = &mut open.checking {
+            checking.retire();
+        }
+        open.save_summary_for = None;
+    } else if filed.save_summary {
+        // The check and write may run on later frames, so keep the scope and origin of the press.
+        open.save_summary_for = Some(PendingSummary {
+            option_generation: open.option_generation,
+            presets_revision: app.session.export_presets_revision(),
+            document: app.session.active().map(|st| (st.uid, st.doc.clone())),
+            scope: ScopeHandle::capture(),
+            automated: app.automation_asked(),
+        });
+    } else if open.save_summary_for.as_ref().is_some_and(|pending| !pending.matches(app, open.option_generation)) {
+        open.save_summary_for = None;
+        let message = tl!("Save Summary was canceled because the document or an option changed. Press Save Summary… again to save it.");
+        app.status(message);
+        announce(ctx, message, Politeness::Polite);
+        ctx.request_repaint();
+    }
+    let scope = open.save_summary_for.as_ref().map_or_else(ScopeHandle::capture, |pending| pending.scope.clone());
+    let (warnings, done) = if open.save_summary_for.is_some() || (filed.showing_summary && filed.ok.is_none()) {
+        match &source {
+            Ok(()) => match check(app, open, &settings, &scope, false, filed.save_summary) {
+                Some(checked) => (worded(checked), Some(checked.map(|_| ()).map_err(str::to_owned))),
+                None => (worded(Ok(&[CHECKING.to_string()])), None),
+            },
+            Err(e) => (worded(Err(e)), Some(Err(e.clone()))),
         }
     } else {
-        p["name"] = json!(editing);
-        p["newName"] = json!(name);
+        // A stale check is canceled even when the Summary is hidden.
+        if let Some(stale) = &open.checking
+            && (stale.key != summary_key(app, open.option_generation, &settings) || !stale.scope.same_reads(&scope))
+        {
+            stale.cancel.cancel();
+        }
+        (Vec::new(), None)
+    };
+    // A Save Summary… whose check has ended: a failed check refuses the write, as `ui.pdfSummary.save` does.
+    // While another section shows, the outcome is announced on the return to Summary.
+    let outcome = done.as_ref().filter(|_| filed.showing_summary).map(Result::is_ok);
+    let save_summary = done.and_then(|done| open.save_summary_for.take().map(|pending| (pending, done)));
+    let words = save_summary.is_some().then(|| app.host.words().set::<PdfExportWords>());
+    // Whether `show_warnings` announces the outcome this frame.
+    let announced = outcome.is_some() && open.outcome_due;
+    let summary = dialogs.with(|host| {
+        let d = host.get_mut_by_id::<HostedPdfExport>(id)?;
+        show_presets(app, open, d);
+        show_warnings(open, d, warnings, outcome, Some(ctx));
+        words.as_ref().map(|words| d.summary_text(words))
+    });
+    if let Some((PendingSummary { scope, automated, .. }, done)) = save_summary {
+        // A failed check refuses the press: say why, unless the Summary announces that error this frame.
+        let unannounced = done.is_err() && !announced;
+        // The button is taken as a request; format its text with this frame's settings and warnings.
+        let saved = done.and_then(|()| {
+            let text = summary.ok_or(NOT_OPEN)?;
+            scope.run(|| file_asks::as_automated(app, automated, |app| write_summary(app, Some(id), None, &text)))
+        });
+        if let Err(e) = saved
+            && e != "cancelled"
+        {
+            let message = crate::i18n::message(crate::i18n::current(), &e);
+            if unannounced {
+                announce(ctx, &message, Politeness::Polite);
+            }
+            app.status(message);
+        }
     }
-    let r = app.run("pdf.preset.save", p)?;
+    if let Some(answer) = filed.ok {
+        let reply = match &open.job {
+            Some(job) => check_source(app, open).and_then(|()| write(app, job, &answer)),
+            None => save_preset(app, &open.editing, &answer),
+        };
+        // A write that asks first (the save panel, or whether to replace the file the document was opened from) closes
+        // the dialog as a written one does; the question stays open, as in production.
+        let answer = reply.map(|_| ()).map_err(|e| Label::from(crate::i18n::message(crate::i18n::current(), &e)));
+        dialogs.with(|host| {
+            if let Some(d) = host.get_mut_by_id::<HostedPdfExport>(id) {
+                d.answer_ok(answer);
+            }
+        });
+    }
+    false
+}
+
+/// The active drawing, if any, with the session's count of switches, which changes when another drawing was active in
+/// between, even within one command.
+fn active_drawing(app: &VectorcraftApp) -> (Option<u64>, u64) {
+    (app.session.active().map(|st| st.uid), app.session.activations())
+}
+
+fn check_source(app: &VectorcraftApp, open: &SavePdfOpen) -> Result<(), String> {
+    if let Some(job) = &open.job
+        && app.session.active().map(|doc| doc.uid) != Some(job.document)
+    {
+        return Err(WRONG_DOCUMENT.into());
+    }
+    Ok(())
+}
+
+/// Record the active drawing, then say whether the Summary can be checked for it.
+fn summary_source(app: &VectorcraftApp, open: &mut SavePdfOpen) -> Result<(), String> {
+    open.observe_drawing(app);
+    check_source(app, open)
+}
+
+impl SavePdfOpen {
+    fn observe_options(&mut self, mut fields: Value, settings: &Value) {
+        // The dialog's JSON leaves out the passwords and the job's Custom… options.
+        for key in ["security", "flattener"] {
+            if let Some(value) = settings.get(key) {
+                fields[key] = value.clone();
+            }
+        }
+        if self.options != fields {
+            self.options = fields;
+            self.option_generation = self.option_generation.wrapping_add(1);
+        }
+    }
+
+    /// Another drawing was active since the last look: the running check is canceled, and the next one waits for it.
+    fn observe_drawing(&mut self, app: &VectorcraftApp) {
+        let drawing = active_drawing(app);
+        if self.drawing != drawing {
+            self.drawing = drawing;
+            self.option_generation = self.option_generation.wrapping_add(1);
+            self.outcome_due = true;
+            if let Some(checking) = &mut self.checking {
+                checking.retire();
+            }
+        }
+    }
+
+    fn observe_dialog_options(&mut self, settings: Value, fields: Value) -> Value {
+        follow_flattener_preset(self, &settings);
+        let settings = with_custom(self, settings);
+        let settings = with_pages(settings, &fields);
+        self.observe_options(fields, &settings);
+        settings
+    }
+}
+
+/// Record the options and the active drawing as they are now, before the next edit or automation request can
+/// restore them. A changed option or another drawing makes the check and a pending Save Summary… stale.
+pub(crate) fn observe(app: &mut VectorcraftApp) {
+    let Some(dialogs) = app.dialogs() else { return };
+    let Some(mut open) = app.save_pdf.take() else { return };
+    if let Some((settings, fields)) = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(open.id).map(summary_dialog_fields)) {
+        open.observe_dialog_options(settings, fields);
+    }
+    open.observe_drawing(app);
+    app.save_pdf = Some(open);
+}
+
+fn summary_dialog_fields(dialog: &HostedPdfExport) -> (Value, Value) {
+    let mut fields = dialog.json_fields().unwrap_or_default();
+    if let Some(fields) = fields.as_object_mut() {
+        fields.remove("section");
+    }
+    (Value::Object(settings_json(dialog.settings())), fields)
+}
+
+/// OK of Custom…: the open save flattens with its options ([`super::flatten::apply_custom`]); when the saved preset
+/// they started from is gone, Save PDF's flattener preset shows no name.
+fn custom_ok(app: &mut VectorcraftApp, answer: &ParamResult) -> Result<(), String> {
+    let mut open = app.save_pdf.take().ok_or(NOT_OPEN)?;
+    let saved = app.session.prefs.flattener_presets.clone();
+    let id = open.id;
+    let dialogs = app.dialogs().ok_or(NOT_OPEN)?;
+    let applied = match open.job.as_mut() {
+        Some(job) => dialogs
+            .with(|host| host.get_by_id::<HostedPdfExport>(id).map(|parent| super::flatten::apply_custom(job, parent, &answer.fields, &saved)))
+            .unwrap_or_else(|| Err(NOT_OPEN.to_string())),
+        None => Err(NOT_OPEN.to_string()),
+    };
+    app.save_pdf = Some(open);
+    if applied? {
+        let ctx = app.ui_ctx.clone().ok_or(NOT_OPEN)?;
+        dialogs.with(|host| host.set_json_field(&ctx, id, "flattenerPreset", json!("")))?;
+        // The blanked name is no preset choice: the options just set stay.
+        if let Some(open) = app.save_pdf.as_mut() {
+            open.flattener_preset = Some(String::new());
+        }
+        observe(app);
+    }
+    Ok(())
+}
+
+/// `ui.dialog.set` of a Custom… option, `flattener.<option>`, on Save PDF: its settings keep only the flattener
+/// preset's name, so the option goes to the job, over the options it flattens with now. `None` for another request.
+// The shortcut takes one `field` with only `dialog`, `field` and `value` keys, and a `null` `fields`, which the
+// framework reads as omitted; other requests go to the framework.
+pub(crate) fn dialog_set(app: &mut VectorcraftApp, params: &Value) -> Option<Result<Value, String>> {
+    let field = params.get("field")?.as_str()?;
+    let key = field.strip_prefix("flattener.")?;
+    let known = params.as_object()?.iter().all(|(k, v)| matches!(k.as_str(), "dialog" | "field" | "value") || (k == "fields" && v.is_null()));
+    if !known {
+        return None;
+    }
+    let dialogs = app.dialogs()?;
+    let saved = app.session.prefs.flattener_presets.clone();
+    let open = app.save_pdf.as_mut()?;
+    let id = open.id;
+    let (named, name, settings) = dialogs.with(|host| {
+        let d = host.get_by_id::<HostedPdfExport>(id);
+        (
+            craft::automation::dialogs::dialog_id(host, params) == Ok(id),
+            d.map(super::flatten::preset_name),
+            d.map(|d| Value::Object(settings_json(d.settings()))),
+        )
+    });
+    let (true, Some(name), Some(settings)) = (named, name, settings) else { return None };
+    // A flattener preset chosen since the last frame drops the old Custom… options before this one goes over it.
+    follow_flattener_preset(open, &settings);
+    let job = open.job.as_mut()?;
+    let custom = job.flattener.as_ref().and_then(|f| serde_json::to_value(f).ok());
+    let set = FlattenOptions::for_export(Some(&name), custom.as_ref(), &saved).and_then(|now| {
+        let mut options = serde_json::to_value(now).map_err(|e| e.to_string())?;
+        *options.get_mut(key).ok_or_else(|| format!("unknown field `{field}`"))? = params.get("value").cloned().unwrap_or(Value::Null);
+        FlattenOptions::for_export(None, Some(&options), &[]).map_err(|e| format!("{field}: {e}"))
+    });
+    Some(set.map(|options| {
+        job.flattener = Some(options);
+        let shown = dialogs.with(|host| craft::automation::dialogs::inspect(host));
+        shown
+            .as_array()
+            .and_then(|list| list.iter().find(|d| d["id"].as_str() == Some(id.value().to_string().as_str())))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }))
+}
+
+/// `ui.dialog.set` of a settings object (`bleed`, `marks`, `compression.color`…) on Save PDF or the preset editor,
+/// the dialog `id`: the object sets only the options it holds, and the ones it leaves out keep the dialog's values. A
+/// value that isn't an object is refused there. The fields are set in order, all or none, as the framework sets a
+/// `fields` list. `None` for a request that sets no settings object on that dialog.
+pub(crate) fn set_settings_objects(host: &mut DialogHost, ctx: &egui::Context, id: DialogId, params: &Value) -> Option<Result<(), String>> {
+    let named = craft::automation::dialogs::dialog_id(host, params) == Ok(id);
+    let known = params.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "field" | "value" | "fields"));
+    if !named || !known {
+        return None;
+    }
+    let item = |f: &Value| Some((f.get("field")?.as_str()?.to_owned(), f.get("value").cloned().unwrap_or(Value::Null)));
+    let items: Vec<(String, Value)> = match params.get("fields") {
+        Some(_) if params.get("field").is_some() || params.get("value").is_some() => return None,
+        Some(list) => {
+            list.as_array().filter(|l| l.len() <= craft::automation::dialogs::MAX_DIALOG_FIELDS)?.iter().map(item).collect::<Option<_>>()?
+        }
+        None => vec![item(params)?],
+    };
+    let settings = |host: &DialogHost| host.get_by_id::<HostedPdfExport>(id).and_then(|d| serde_json::to_value(d.settings()).ok());
+    let now = settings(host)?;
+    if !items.iter().any(|(field, _)| option_at(&now, field).is_some_and(Value::is_object)) {
+        return None;
+    }
+    let before = dialog_fields(host, id);
+    let passwords = host.get_by_id::<HostedPdfExport>(id).map(|d| {
+        let security = &d.settings().security;
+        [("security.openPassword", security.open_password.clone()), ("security.permissionsPassword", security.permissions_password.clone())]
+    });
+    let mut changed = false;
+    for (field, value) in &items {
+        let set = match settings(host).as_ref().and_then(|s| option_at(s, field)).filter(|v| v.is_object()) {
+            Some(_) if !value.is_object() => Err(format!("`{field}` must be an object of options, not {value}")),
+            Some(old) => {
+                let mut merged = old.clone();
+                merge_options(&mut merged, value);
+                host.set_json_field(ctx, id, field, merged)
+            }
+            None => host.set_json_field(ctx, id, field, value.clone()),
+        };
+        if let Err(e) = set {
+            // A refused field leaves the dialog as it was, so only the fields set before it go back.
+            if changed {
+                restore_fields(host, ctx, id, before, passwords);
+            }
+            return Some(Err(e));
+        }
+        changed = true;
+    }
+    Some(Ok(()))
+}
+
+/// The JSON fields of the open dialog `id`.
+fn dialog_fields(host: &DialogHost, id: DialogId) -> Option<Value> {
+    host.open_dialogs().into_iter().find(|d| d.id == id).and_then(|d| d.fields)
+}
+
+/// The option at the dotted `path` (`compression.color`) of the settings `settings`.
+fn option_at<'a>(settings: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(settings, |at, key| at.get(key))
+}
+
+/// Set the options `over` holds on `base`, object by object; any other value replaces `base`.
+fn merge_options(base: &mut Value, over: &Value) {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                match b.get_mut(k) {
+                    Some(slot) => merge_options(slot, v),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o.clone(),
+    }
+}
+
+/// Set the dialog `id`'s fields that differ from `before` back to it. The preset goes first, since choosing it
+/// replaces every setting and clears the passwords. The `passwords` the dialog had, which its fields leave out, are set
+/// back last when they differ.
+fn restore_fields(host: &mut DialogHost, ctx: &egui::Context, id: DialogId, before: Option<Value>, passwords: Option<[(&str, String); 2]>) {
+    let Some(Value::Object(before)) = before else { return };
+    let preset = before.get("preset").filter(|old| dialog_fields(host, id).as_ref().and_then(|now| now.get("preset")) != Some(*old));
+    if let Some(old) = preset {
+        let _ = host.set_json_field(ctx, id, "preset", old.clone());
+    }
+    // The standard goes next, since it enables and sets other fields. A field that another one still disables is set
+    // again in a later pass, once that one is back; one that stays disabled keeps its value, as the framework's own
+    // rollback leaves it.
+    let rest = || before.get_key_value("standard").into_iter().chain(before.iter().filter(|(k, _)| !matches!(k.as_str(), "preset" | "standard")));
+    for _ in 0..3 {
+        let now = dialog_fields(host, id).unwrap_or(Value::Null);
+        let differ: Vec<_> = rest().filter(|(name, old)| now.get(name.as_str()) != Some(*old)).collect();
+        if differ.is_empty() {
+            break;
+        }
+        for (name, old) in differ {
+            let _ = host.set_json_field(ctx, id, name, old.clone());
+        }
+    }
+    let now = host
+        .get_by_id::<HostedPdfExport>(id)
+        .map(|d| [d.settings().security.open_password.clone(), d.settings().security.permissions_password.clone()]);
+    for ((name, password), now) in passwords.into_iter().flatten().zip(now.into_iter().flatten()) {
+        if password != now {
+            let _ = host.set_json_field(ctx, id, name, Value::String(password));
+        }
+    }
+}
+
+/// Drop the job's Custom… flattener options when the dialog's `settings` name another flattener preset than
+/// they did at the last call, and remember the one they name. When nothing was remembered yet (`None`), the call only remembers it.
+fn follow_flattener_preset(open: &mut SavePdfOpen, settings: &Value) {
+    let preset = settings.get("flattenerPreset").and_then(Value::as_str).map(str::to_owned);
+    if open.flattener_preset.is_some()
+        && open.flattener_preset != preset
+        && let Some(job) = open.job.as_mut()
+    {
+        job.flattener = None;
+    }
+    open.flattener_preset = preset;
+}
+
+/// Set on the dialog `d` the app's saved PDF presets and saved flattener preset names, and whether the
+/// job of `open` has Custom… flattener options, as they are now.
+fn show_presets(app: &VectorcraftApp, open: &SavePdfOpen, d: &mut HostedPdfExport) {
+    let prefs = &app.session.prefs;
+    d.set_saved_presets(prefs.pdf_presets.clone());
+    d.set_flattener_presets(prefs.flattener_presets.iter().map(|p| p.name.clone()).collect());
+    d.set_custom_flattener(open.job.as_ref().is_some_and(|j| j.flattener.is_some()));
+}
+
+/// The artboards the dialog's `fields` (`artboards` and `range`) choose, as its OK names them.
+fn fields_artboards(fields: &Value) -> PdfArtboards {
+    let range = fields.get("range").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    match fields.get("artboards").and_then(Value::as_str) {
+        Some("artBounds") => PdfArtboards::ArtBounds,
+        Some("range") if !range.is_empty() => PdfArtboards::Range(range.to_owned()),
+        _ => PdfArtboards::All,
+    }
+}
+
+/// Add the page options of `artboards` to the export params `p`: `range`, or `useArtboards: false` for a page of the
+/// art's bounds. Save PDF's OK and the Summary's document check both call it.
+fn insert_pages(p: &mut Map<String, Value>, artboards: &PdfArtboards) {
+    match artboards {
+        PdfArtboards::Range(range) if !range.trim().is_empty() => {
+            p.insert("range".into(), json!(range.trim()));
+        }
+        PdfArtboards::ArtBounds => {
+            p.insert("useArtboards".into(), json!(false));
+        }
+        _ => {}
+    }
+}
+
+/// The check's `settings` with the pages the dialog's `fields` choose, so the Summary checks the pages OK writes.
+fn with_pages(mut settings: Value, fields: &Value) -> Value {
+    if let Some(p) = settings.as_object_mut() {
+        insert_pages(p, &fields_artboards(fields));
+    }
+    settings
+}
+
+/// The dialog's `settings` with the job's Custom… flattener options, as the export gets them.
+fn with_custom(open: &SavePdfOpen, mut settings: Value) -> Value {
+    if let Some(options) = open.job.as_ref().and_then(|job| job.flattener.as_ref()).and_then(|f| serde_json::to_value(f).ok()) {
+        settings["flattener"] = options;
+    }
+    settings
+}
+
+/// Carry out a change the dialog made to the saved presets.
+fn preset_event(app: &mut VectorcraftApp, event: PdfPresetEvent) -> Result<(), String> {
+    // PLAN: assumed `PdfPreset { name, description, settings }` and the params `name`/`newName` of `pdf.preset.rename`.
+    let (command, params) = match event {
+        PdfPresetEvent::Saved(preset) => {
+            let mut p = settings_json(&preset.settings);
+            p.insert("name".into(), json!(preset.name));
+            p.insert("description".into(), json!(preset.description));
+            ("pdf.preset.save", Value::Object(p))
+        }
+        PdfPresetEvent::Renamed { from, to, .. } => ("pdf.preset.rename", json!({ "name": from, "newName": to })),
+        PdfPresetEvent::Deleted(name) => ("pdf.preset.delete", json!({ "name": name })),
+        _ => return Ok(()),
+    };
+    app.run(command, params).map(|_| ())
+}
+
+/// The preset editor's OK: `pdf.preset.save`, then back to Edit → PDF Presets on it.
+fn save_preset(app: &mut VectorcraftApp, editing: &str, answer: &PdfExportAnswer) -> Result<Value, String> {
+    let draft = answer.draft.as_ref().ok_or("the preset editor gave no name")?;
+    // The editor's OK is off on such a name; an OK by automation is refused here.
+    match name_error(&taken_names(app, editing), &draft.name) {
+        Some(PresetError::NameTaken) => return Err("A preset with this name already exists.".into()),
+        Some(_) => return Err("This name can't be used.".into()),
+        None => {}
+    }
+    let mut p = settings_json(&answer.result.options);
+    p.insert("description".into(), json!(draft.description));
+    if editing.is_empty() {
+        p.insert("name".into(), json!(draft.name));
+    } else {
+        p.insert("name".into(), json!(editing));
+        p.insert("newName".into(), json!(draft.name));
+    }
+    let r = app.run("pdf.preset.save", Value::Object(p))?;
     super::pdf_presets::open(app, r["name"].as_str());
     Ok(r)
 }
 
-// ---------- fields by path (`compression.color.ppi`) ----------
-
-fn lookup<'a>(m: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
-    let mut keys = path.split('.');
-    let first = m.get(keys.next()?)?;
-    keys.try_fold(first, |v, k| v.get(k))
-}
-
-/// The value at `path`: the dialog's, else the default of the settings it edits (the PDF
-/// settings, or the print settings of the Print dialogs).
-pub(super) fn get<'a>(d: &'a Dialog, path: &str) -> &'a Value {
-    let defaults = super::print::defaults(&d.kind).unwrap_or(&DEFAULTS);
-    lookup(&d.fields, path).or_else(|| defaults.as_object().and_then(|m| lookup(m, path))).unwrap_or(&Value::Null)
-}
-
-pub(super) fn set(d: &mut Dialog, path: &str, value: Value) {
-    let (parents, key) = path.rsplit_once('.').unwrap_or(("", path));
-    let mut map = &mut d.fields;
-    for k in parents.split('.').filter(|k| !k.is_empty()) {
-        let e = map.entry(k).or_insert(Value::Null);
-        if !e.is_object() {
-            *e = Value::Object(Map::new());
-        }
-        let Value::Object(m) = e else { return };
-        map = m;
+/// Write the file (a PDF copy, or the PDF a Save As / Save a Copy asked for); the dialog stays open
+/// when that fails (bad range, cancelled save…).
+fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -> Result<Value, String> {
+    let mut p = settings_json(&answer.result.options);
+    insert_pages(&mut p, &answer.result.artboards);
+    if let Some(path) = &job.path {
+        p.insert("path".into(), json!(path));
     }
-    map.insert(key.into(), value);
-}
-
-// ---------- widgets bound to a path ----------
-
-pub(super) fn heading(ui: &mut egui::Ui, text: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.add_space(6.0);
-    ui.label(egui::RichText::new(text).font(theme::semibold(12.5)).color(t.text_strong));
-    ui.add_space(2.0);
-}
-
-pub(super) fn note(ui: &mut egui::Ui, text: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.label(egui::RichText::new(text).size(11.5).color(t.text_dim));
-}
-
-/// A labelled row.
-pub(super) fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    row_with(ui, label, LABEL_WIDTH, add);
-}
-
-pub(super) fn row_with(ui: &mut egui::Ui, label: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let t = Tokens::get(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(egui::vec2(width, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.set_min_width(width);
-            ui.label(egui::RichText::new(label).color(t.text));
-        });
-        add(ui);
-    });
-}
-
-pub(super) fn flag(ui: &mut egui::Ui, d: &mut Dialog, path: &str, label: &str, enabled: bool) {
-    let on = get(d, path).as_bool().unwrap_or(false);
-    if widgets::check(ui, label, on, enabled) {
-        set(d, path, json!(!on));
+    if let Some(flattener) = &job.flattener {
+        p.insert("flattener".into(), serde_json::to_value(flattener).map_err(|e| e.to_string())?);
+    }
+    let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
+    let p = Value::Object(p);
+    match job.save_mode.as_deref().and_then(SaveMode::of) {
+        Some(mode) => io::save_pdf_with(app, mode, p, job.suggested_from.as_deref()),
+        None if art_bounds => export_art(app, p, job.selection),
+        None => io::export_pdf(app, p),
     }
 }
 
-/// The index in `T`'s choices of the value at `path`.
-fn choice_index<T: Choice>(d: &Dialog, path: &str) -> Option<usize> {
-    get(d, path).as_str().and_then(|s| T::IDS.iter().position(|i| *i == s))
+/// A page of the art's bounds (Export As with Use Artboards off), or of the selection's crop
+/// (Export Selection): written as Export As writes other formats ([`io::export`]), with the
+/// dialog's options and a saved preset written out.
+fn export_art(app: &mut VectorcraftApp, mut p: Value, selection: bool) -> Result<Value, String> {
+    let path = p.as_object_mut().and_then(|o| o.remove("path")).and_then(|v| v.as_str().map(str::to_string));
+    let p = pdf::expand_preset(&app.session, "file.exportAs", &p).map_err(|e| e.to_string())?.into_owned();
+    io::export(app, Some("pdf"), path, &super::export_as::exported(selection, p))
 }
 
-/// The choice at `path`.
-pub(super) fn choice<T: Choice>(d: &Dialog, path: &str) -> Option<T> {
-    choice_index::<T>(d, path).and_then(|i| T::ALL.get(i).copied())
+/// What the Summary's warnings say while the document check runs.
+const CHECKING: &str = "Checking the document…";
+/// Why a document check gave no result.
+const CHECK_STOPPED: &str = "the document check stopped before it finished";
+
+/// The command whose check [`check`] runs, and whose name its errors carry.
+const SUMMARY_COMMAND: &str = "document.pdfSettings";
+
+/// A document check running on a worker for the fields, document and presets of `key`. Dropping it cancels
+/// the check, and its result is not read; the next check waits for a worker already in the encoder.
+struct Checking {
+    key: egui::Id,
+    scope: ScopeHandle,
+    result: mpsc::Receiver<Result<Vec<String>, String>>,
+    cancel: CancelToken,
+    /// Canceled by OK or by another drawing: every later check, the command's too, waits for this one to end.
+    retired: bool,
+    /// Set by the worker as it starts, or by a drop before that: a worker that finds it set runs no encoder.
+    claimed: Arc<AtomicBool>,
+    /// Where a drop leaves the result of a worker already in the encoder.
+    settling: SettlingChecks,
 }
 
-/// A dropdown of the choices `T` (options for which `enabled` is false are greyed).
-pub(super) fn pick<T: Choice>(ui: &mut egui::Ui, d: &mut Dialog, path: &str, width: f32, enabled: impl Fn(T) -> bool) -> bool {
-    let current = choice_index::<T>(d, path);
-    let labels: Vec<_> = T::LABELS.iter().map(|label| choice_label(crate::i18n::current(), path, label)).collect();
-    let label = current.and_then(|i| labels.get(i)).copied().unwrap_or_default();
-    let chosen = widgets::dropdown_with(ui, path, label, &labels, width, |i| T::ALL.get(i).is_some_and(|c| enabled(*c)));
-    let Some(id) = chosen.and_then(|i| T::IDS.get(i)) else { return false };
-    set(d, path, json!(id));
-    true
-}
+/// The results of Summary checks dropped while their worker was in the encoder, kept across Save PDF dialogs: no
+/// check starts until they end, so two checks never encode at once.
+#[derive(Clone, Default)]
+pub(crate) struct SettlingChecks(Arc<Mutex<Vec<CheckResult>>>);
 
-/// Printer mark styles use adjectives, separately from interface language names.
-pub(super) fn choice_label<'a>(lang: crate::i18n::Lang, path: &str, label: &'a str) -> &'a str {
-    if path == "marks.kind" { crate::i18n::tr_ctx(lang, "mark-style", label) } else { crate::i18n::tr(lang, label) }
-}
+/// Where the result of a Summary check arrives: its warnings, or the error that stopped it.
+type CheckResult = mpsc::Receiver<Result<Vec<String>, String>>;
 
-pub(super) fn number(ui: &mut egui::Ui, d: &mut Dialog, path: &str, suffix: &str, enabled: bool) {
-    let v = get(d, path).as_f64().unwrap_or(0.0);
-    ui.add_enabled_ui(enabled, |ui| {
-        if let Some(x) = widgets::plain_field(ui, path, v, suffix, 3, 64.0) {
-            set(d, path, json!(x));
-        }
-    });
-}
-
-/// A length in points, shown in the document's units.
-pub(super) fn length(ui: &mut egui::Ui, d: &mut Dialog, path: &str, unit: Unit, enabled: bool) {
-    let v = get(d, path).as_f64();
-    ui.add_enabled_ui(enabled, |ui| {
-        if let Some(x) = widgets::num_field(ui, path, v, unit, 80.0) {
-            set(d, path, json!(x));
-        }
-    });
-}
-
-pub(super) fn text(ui: &mut egui::Ui, d: &mut Dialog, path: &str, enabled: bool) {
-    let mut s = get(d, path).as_str().unwrap_or_default().to_string();
-    if ui.add_enabled(enabled, egui::TextEdit::singleline(&mut s).desired_width(240.0)).changed() {
-        set(d, path, json!(s));
-    }
-}
-
-// ---------- the dialog ----------
-
-fn body(app: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
-    let t = Tokens::get(ui.ctx());
-    let editor = d.kind == PRESET_KIND;
-    if editor {
-        row_with(ui, tl!("Preset name:"), TOP_LABEL_WIDTH, |ui| {
-            form::text_edit(ui, d, "name", 288.0);
-        });
-    } else {
-        preset_rows(app, ui, d);
-    }
-    row_with(ui, tl!("Standard:"), TOP_LABEL_WIDTH, |ui| {
-        let picked = pick::<Standard>(ui, d, "standard", 170.0, |_| true);
-        let standard = choice::<Standard>(d, "standard").unwrap_or_default();
-        if picked {
-            standard_chosen(d, standard);
-        }
-        ui.add_space(16.0);
-        ui.label(egui::RichText::new(tl!("Compatibility:")).color(t.text));
-        pick::<Compatibility>(ui, d, "compatibility", 110.0, |c| standard.allows(c));
-    });
-    ui.add_space(10.0);
-    let section = current_section(d, &SECTIONS);
-    ui.horizontal_top(|ui| {
-        section_frame(ui, |ui| section_list(ui, d, &SECTIONS, section));
-        ui.add_space(14.0);
-        ui.vertical(|ui| {
-            ui.set_width(500.0);
-            ui.label(egui::RichText::new(tl!(section)).font(theme::semibold(14.0)).color(t.text_strong));
-            egui::ScrollArea::vertical().id_salt(("save-pdf", section)).max_height(360.0).auto_shrink([false, false]).show(ui, |ui| match section {
-                "Compression" => compression(ui, d),
-                "Marks and Bleeds" => marks_and_bleeds(app, ui, d),
-                "Output" => output(ui, d),
-                "Advanced" => advanced(app, ui, d),
-                "Security" => security(ui, d),
-                "Summary" => summary(app, ui, d),
-                _ => general(ui, d, editor),
-            });
-        });
-    });
-    false
-}
-
-/// The section `__section` names (default: the first).
-pub(super) fn current_section(d: &Dialog, sections: &[&'static str]) -> &'static str {
-    sections.iter().copied().find(|s| *s == d.str("__section")).or_else(|| sections.first().copied()).unwrap_or_default()
-}
-
-/// The frame of the section list column, at least as tall as the section content.
-pub(super) fn section_frame(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.fill(t.panel_darker).corner_radius(egui::CornerRadius::same(4)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-        ui.set_width(LIST_WIDTH);
-        ui.set_min_height(380.0);
-        ui.vertical(add);
-    });
-}
-
-/// The section list: clicking a section shows it (`__section`).
-pub(super) fn section_list(ui: &mut egui::Ui, d: &mut Dialog, sections: &[&str], section: &str) {
-    let t = Tokens::get(ui.ctx());
-    ui.spacing_mut().item_spacing.y = 1.0;
-    for s in sections {
-        let sel = *s == section;
-        let label = egui::RichText::new(tl!(*s)).size(12.5).color(if sel { t.text_strong } else { t.text });
-        if ui.add(egui::Button::selectable(sel, label).min_size(egui::vec2(LIST_WIDTH - 12.0, 24.0))).clicked() {
-            d.fields.insert("__section".into(), json!(s));
-        }
-    }
-}
-
-/// What choosing `standard` changes: the compatibility, to its version unless it allows the one
-/// chosen, and off what files of a standard can't have (editing data, passwords; layers in PDF/X-1a
-/// and PDF/X-3).
-fn standard_chosen(d: &mut Dialog, standard: Standard) {
-    if choice::<Compatibility>(d, "compatibility").is_some_and(|c| !standard.allows(c)) {
-        set(d, "compatibility", json!(standard.version().id()));
-    }
-    if standard != Standard::None {
-        set(d, "preserveEditing", json!(false));
-        for p in [OPEN_PASSWORD, PERMISSIONS_PASSWORD] {
-            set(d, p, json!(""));
-        }
-    }
-    if !standard.allows_layers() {
-        set(d, "createLayers", json!(false));
-    }
-}
-
-/// The Preset row (the presets, built-in and saved, and Save Preset…) and, while Save Preset…
-/// asks for a name, the row taking it.
-fn preset_rows(app: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    row_with(ui, tl!("Preset:"), TOP_LABEL_WIDTH, |ui| {
-        let presets = pdf::presets(&app.session);
-        let names: Vec<&str> = presets.iter().map(String::as_str).collect();
-        // The built-in presets come first (translated); the saved ones are names.
-        let builtins = names.len().saturating_sub(app.session.prefs.pdf_presets.len());
-        let chosen = super::mixed_dropdown(ui, "pdf-preset", &d.str("preset"), &names, 300.0, |k| k < builtins)
-            .and_then(|i| names.get(i))
-            .map(|p| p.to_string());
-        if let Some(name) = chosen {
-            apply_preset(app, d, &name);
-        }
-        let asking = d.fields.contains_key(SAVE_AS);
-        if ui
-            .add_enabled_ui(!asking, |ui| widgets::flat_button(ui, tl!("Save Preset…"), 96.0))
-            .inner
-            .on_hover_text(tl!("Save these settings as a preset"))
-            .clicked()
-        {
-            d.fields.insert(SAVE_AS.into(), json!(app.session.new_pdf_preset_name()));
-        }
-    });
-    if d.fields.contains_key(SAVE_AS) {
-        row_with(ui, tl!("Save as preset:"), TOP_LABEL_WIDTH, |ui| {
-            form::text_edit(ui, d, SAVE_AS, 200.0);
-            if widgets::flat_button(ui, tl!("Save"), 52.0).clicked()
-                && let Err(e) = save_preset(app, d)
-            {
-                app.status(e);
+impl SettlingChecks {
+    /// Whether every dropped check has ended. With `wait`, waits for them to end first.
+    fn settled(&self, wait: bool) -> bool {
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if wait {
+            for result in running.drain(..) {
+                let _ = result.recv();
             }
-            if widgets::flat_button(ui, tl!("Cancel"), 60.0).clicked() {
-                d.fields.remove(SAVE_AS);
+        }
+        running.retain(|result| matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        running.is_empty()
+    }
+}
+
+impl Checking {
+    fn retire(&mut self) {
+        self.retired = true;
+        self.cancel.cancel();
+    }
+}
+
+/// A Save Summary… press waiting for the check of its settings and document.
+struct PendingSummary {
+    option_generation: u64,
+    /// The saved PDF and flattener presets' revision at the press: a change counts even when a later one undoes it.
+    presets_revision: u64,
+    document: Option<(u64, Arc<Document>)>,
+    /// The file-access scope for a new check and the write.
+    scope: ScopeHandle,
+    /// Automation pressed the button ([`VectorcraftApp::automation_asked`]): the write runs as its.
+    automated: bool,
+}
+
+impl PendingSummary {
+    /// Whether the fields, presets and document content still match the press, allowing font relayout.
+    fn matches(&self, app: &VectorcraftApp, option_generation: u64) -> bool {
+        self.option_generation == option_generation
+            && self.presets_revision == app.session.export_presets_revision()
+            && match (&self.document, app.session.active()) {
+                (Some((uid, doc)), Some(st)) => *uid == st.uid && st.same_content(doc),
+                (None, None) => true,
+                _ => false,
             }
-        });
     }
 }
 
-/// Replace the settings with preset `name`'s (the artboard choice and path stay).
-fn apply_preset(app: &mut VectorcraftApp, d: &mut Dialog, name: &str) {
-    match settings_fields(app, &json!({ "preset": name })) {
-        Ok(settings) => {
-            d.fields.extend(settings);
-            d.fields.insert("preset".into(), json!(name));
+impl Drop for Checking {
+    fn drop(&mut self) {
+        // A worker that has not started runs no encoder; the result of one still running is kept until it ends. It is
+        // kept before the cancel, so the worker cannot end in between.
+        if self.claimed.swap(true, Ordering::AcqRel) && matches!(self.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            let (_, ended) = mpsc::channel();
+            let result = std::mem::replace(&mut self.result, ended);
+            self.settling.0.lock().unwrap_or_else(PoisonError::into_inner).push(result);
         }
-        Err(e) => app.status(e),
+        self.cancel.cancel();
     }
 }
 
-/// General: the options, then the artboards (Save PDF) or the description (preset editor).
-fn general(ui: &mut egui::Ui, d: &mut Dialog, editor: bool) {
-    heading(ui, tl!("Options"));
-    let standard = choice::<Standard>(d, "standard").unwrap_or_default();
-    flag(ui, d, "preserveEditing", tl!("Preserve editing capabilities"), standard == Standard::None);
-    flag(ui, d, "thumbnails", tl!("Embed page thumbnails"), true);
-    flag(ui, d, "fastWebView", tl!("Optimize for fast web view"), true);
-    flag(ui, d, "viewAfterSaving", tl!("View PDF after saving"), true);
-    // PDF layers need PDF 1.5, and PDF/X-1a and PDF/X-3 have none.
-    let layers = standard.allows_layers() && choice::<Compatibility>(d, "compatibility").unwrap_or_default().has_layers();
-    flag(ui, d, "createLayers", tl!("Create PDF layers from layers and sublayers"), layers);
-    flag(ui, d, "includeNonPrinting", tl!("Include non-printing layers"), true);
-    if editor {
-        heading(ui, tl!("Description"));
-        if let Some(text) = widgets::text_field(ui, "pdf-preset-description", Some(&d.str("description")), 460.0, 3) {
-            d.fields.insert("description".into(), json!(text));
-        }
-        return;
+/// The document's warnings for `settings` (`document.pdfSettings` with an export in memory), kept
+/// until a field, the document, the saved PDF or flattener presets, the loaded color profiles or the
+/// available fonts change, or the caller needs a scope with different read access. The export runs on a
+/// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
+/// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
+/// can replace a stale worker that has not started at once; it waits for one already in the encoder, and for one that
+/// OK or another drawing canceled. A check dropped by a closed dialog is waited for the same way. `None` also when fonts or
+/// a color profile arrived before the check ended, with a result or without one: the next call checks again.
+fn check<'a>(
+    app: &VectorcraftApp,
+    open: &'a mut SavePdfOpen,
+    settings: &Value,
+    scope: &ScopeHandle,
+    wait: bool,
+    pressed: bool,
+) -> Option<Result<&'a [String], &'a str>> {
+    let key = summary_key(app, open.option_generation, settings);
+    // After a worker stops, keep showing the error for this key and scope. Only a new press, the
+    // command, or a change of key or scope retries, so repeated failures cannot drive a repaint loop.
+    if !pressed && !wait && open.stopped.as_ref().is_some_and(|(k, s)| *k == key && s.same_reads(scope)) {
+        return Some(Err(CHECK_STOPPED));
     }
-    heading(ui, tl!("Artboards"));
-    let mut all = d.bool("__allArtboards");
-    ui.horizontal(|ui| {
-        let changed = ui.radio_value(&mut all, true, tl!("All")).changed() | ui.radio_value(&mut all, false, tl!("Range:")).changed();
-        if changed {
-            d.fields.insert("__allArtboards".into(), json!(all));
-        }
-        let mut range = d.str("range");
-        if ui.add_enabled(!all, egui::TextEdit::singleline(&mut range).desired_width(140.0).hint_text("1-3, 5")).changed() {
-            d.fields.insert("range".into(), json!(range));
-        }
-    });
-}
-
-fn image_rows(ui: &mut egui::Ui, d: &mut Dialog, key: &str, title: &str) {
-    heading(ui, title);
-    let base = format!("compression.{key}");
-    let on = get(d, &format!("{base}.downsample")) != Downsample::None.id();
-    ui.horizontal(|ui| {
-        pick::<Downsample>(ui, d, &format!("{base}.downsample"), 150.0, |_| true);
-        ui.label(tl!("to"));
-        number(ui, d, &format!("{base}.ppi"), " ppi", on);
-        ui.label(tl!("above"));
-        number(ui, d, &format!("{base}.abovePpi"), " ppi", on);
-    });
-    ui.horizontal(|ui| {
-        ui.label(tl!("Compression:"));
-        if key == "mono" {
-            pick::<MonoCodec>(ui, d, &format!("{base}.compression"), 150.0, |_| true);
-        } else {
-            pick::<ImageCodec>(ui, d, &format!("{base}.compression"), 120.0, |_| true);
-            let lossy = get(d, &format!("{base}.compression")).as_str().is_some_and(|c| c != ImageCodec::None.id() && c != ImageCodec::Zip.id());
-            ui.label(tl!("Quality:"));
-            ui.add_enabled_ui(lossy, |ui| {
-                pick::<JpegQuality>(ui, d, &format!("{base}.quality"), 110.0, |_| true);
-            });
-        }
-    });
-}
-
-fn compression(ui: &mut egui::Ui, d: &mut Dialog) {
-    image_rows(ui, d, "color", tl!("Color images"));
-    image_rows(ui, d, "gray", tl!("Grayscale images"));
-    image_rows(ui, d, "mono", tl!("Monochrome images"));
-    ui.add_space(8.0);
-    flag(ui, d, "compression.compressText", tl!("Compress text and line art"), true);
-}
-
-pub(super) fn marks_and_bleeds(app: &VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let unit = app.session.general_unit();
-    const MARKS: [(&str, &str); 4] = [
-        ("marks.trim", "Trim marks"),
-        ("marks.registration", "Registration marks"),
-        ("marks.colorBars", "Color bars"),
-        ("marks.pageInfo", "Page information"),
-    ];
-    heading(ui, tl!("Marks"));
-    let all = MARKS.iter().all(|(p, _)| get(d, p).as_bool() == Some(true));
-    if widgets::check(ui, tl!("All printer's marks"), all, true) {
-        for (p, _) in MARKS {
-            set(d, p, json!(!all));
-        }
+    open.stopped = None;
+    if open.checked.as_ref().is_some_and(|(k, s, _)| *k != key || !s.same_reads(scope)) {
+        open.checked = None;
     }
-    egui::Grid::new("pdf-marks").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
-        for pair in MARKS.chunks(2) {
-            for (p, label) in pair {
-                flag(ui, d, p, tl!(label), true);
-            }
-            ui.end_row();
-        }
-    });
-    row(ui, tl!("Printer mark type:"), |ui| {
-        pick::<MarkKind>(ui, d, "marks.kind", 130.0, |_| true);
-    });
-    row(ui, tl!("Trim mark weight:"), |ui| {
-        let w = get(d, "marks.weight").as_f64().unwrap_or(0.25);
-        let current =
-            WEIGHTS.iter().zip(WEIGHT_LABELS).find(|(x, _)| (*x - w).abs() < 1e-9).map_or_else(|| format!("{w} pt"), |(_, l)| l.to_string());
-        if let Some(x) = widgets::dropdown(ui, "marks.weight", &current, &WEIGHT_LABELS, 130.0).and_then(|i| WEIGHTS.get(i)) {
-            set(d, "marks.weight", json!(x));
-        }
-    });
-    row(ui, tl!("Offset:"), |ui| length(ui, d, "marks.offset", unit, true));
-    heading(ui, tl!("Bleeds"));
-    flag(ui, d, "bleed.useDocument", tl!("Use document bleed settings"), true);
-    // With the document's bleed the fields show it (Document Setup's `[top, bottom, left, right]`).
-    let document = (get(d, "bleed.useDocument").as_bool() == Some(true)).then(|| app.session.active().map_or([0.0; 4], |s| s.doc.setup.bleed));
-    egui::Grid::new("pdf-bleed").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
-        for pair in [
-            [(0, "bleed.top", tl!("Top:")), (1, "bleed.bottom", tl!("Bottom:"))],
-            [(2, "bleed.left", tl!("Left:")), (3, "bleed.right", tl!("Right:"))],
-        ] {
-            for (i, p, label) in pair {
-                ui.label(label);
-                match document {
-                    Some(b) => {
-                        ui.add_enabled_ui(false, |ui| widgets::num_field(ui, p, b.get(i).copied(), unit, 80.0));
-                    }
-                    None => length(ui, d, p, unit, true),
+    if open.checked.is_none() {
+        // A canceled check is stale even when the fields are back to its own: it may end without a result.
+        if let Some(stale) = open.checking.as_ref().filter(|c| c.key != key || !c.scope.same_reads(scope) || c.cancel.is_cancelled()) {
+            if !wait {
+                stale.cancel.cancel();
+                if matches!(stale.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    return None;
                 }
+            } else if stale.retired {
+                let _ = stale.result.recv();
             }
-            ui.end_row();
+            // Dropping it cancels the worker; one already in the encoder is waited for below.
+            open.checking = None;
         }
-    });
-}
-
-/// A dropdown of names such as colour profiles or flattener presets (`names`, the first one
-/// standing for "" at `path`), showing the name at `path` (one that isn't among them too). The
-/// first `builtins` entries are ours (translated); the others (profiles, saved presets) are names.
-pub(super) fn profile_pick(ui: &mut egui::Ui, d: &mut Dialog, path: &str, names: &[&str], builtins: usize, enabled: bool) {
-    let blank = names.first().copied().unwrap_or_default();
-    let current = get(d, path).as_str().filter(|s| !s.is_empty()).unwrap_or(blank).to_string();
-    ui.add_enabled_ui(enabled, |ui| {
-        if let Some(i) = super::mixed_dropdown(ui, path, &current, names, 300.0, |k| k < builtins) {
-            set(d, path, json!(if i == 0 { "" } else { names.get(i).copied().unwrap_or_default() }));
+        // A check this dialog or a closed one dropped while it was encoding ends before another starts.
+        if open.checking.is_none() && !app.pdf_checks_settling.settled(wait) {
+            return None;
         }
-    });
-}
-
-fn output(ui: &mut egui::Ui, d: &mut Dialog) {
-    let profiles = vectorcraft_color::cms::profiles();
-    let names = |blank: &'static str| -> Vec<&str> { std::iter::once(blank).chain(profiles.iter().map(|p| p.name.as_str())).collect() };
-    let standard = choice::<Standard>(d, "standard").unwrap_or_default();
-    heading(ui, tl!("Color"));
-    row(ui, tl!("Color conversion:"), |ui| {
-        pick::<ColorConversion>(ui, d, "output.conversion", 300.0, |_| true);
-    });
-    // PDF/X-1a converts to CMYK even without a conversion.
-    let converting = get(d, "output.conversion") != ColorConversion::None.id() || standard.cmyk_only();
-    // The document's own profile (blank), the CMYK profile in effect, then every profile.
-    let destinations: Vec<&str> = std::iter::once(DOCUMENT_PROFILE)
-        .chain(std::iter::once(vectorcraft_pdf::DOCUMENT_CMYK))
-        .chain(profiles.iter().map(|p| p.name.as_str()))
-        .collect();
-    row(ui, tl!("Destination:"), |ui| profile_pick(ui, d, "output.destination", &destinations, 2, converting));
-    row(ui, tl!("Profile inclusion:"), |ui| {
-        // A standard decides whether colours are tagged.
-        ui.add_enabled_ui(standard == Standard::None, |ui| pick::<ProfileInclusion>(ui, d, "output.profiles", 300.0, |_| true));
-    });
-    if standard.cmyk_only() {
-        note(ui, tl!("PDF/X-1a files are CMYK: every colour is converted to the destination (blank: the output intent's CMYK profile), untagged."));
-    } else if standard != Standard::None {
-        note(ui, tl!("Files of this standard tag their colours with ICC profiles."));
-    }
-    heading(ui, tl!("Output Intent"));
-    // PDF/A files carry their own output intent; PDF/X files always have one.
-    let own = standard != Standard::PdfA2b;
-    let blank = if standard.is_pdfx() { PDFX_INTENT } else { NO_PROFILE };
-    row(ui, tl!("Output intent profile:"), |ui| profile_pick(ui, d, "output.outputIntent", &names(blank), 1, own));
-    for (p, label) in [
-        ("output.outputCondition", tl!("Output condition:")),
-        ("output.outputConditionId", tl!("Condition identifier:")),
-        ("output.registry", tl!("Registry name:")),
-    ] {
-        row(ui, label, |ui| text(ui, d, p, own));
-    }
-    flag(ui, d, "output.trapped", tl!("Mark as trapped"), own);
-    if !own {
-        note(ui, tl!("PDF/A files carry their own output intent."));
-    }
-}
-
-fn advanced(app: &VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    heading(ui, tl!("Fonts"));
-    let outline = get(d, "advanced.outlineText").as_bool() == Some(true);
-    row(ui, tl!("Subset fonts below:"), |ui| {
-        number(ui, d, "advanced.fontSubsetPercent", "%", !outline);
-        ui.label(tl!("of characters used"));
-    });
-    flag(ui, d, "advanced.outlineText", tl!("Convert text to outlines"), true);
-    heading(ui, tl!("Overprint and Transparency Flattener"));
-    row(ui, tl!("Overprint:"), |ui| {
-        pick::<Overprint>(ui, d, "advanced.overprint", 130.0, |_| true);
-    });
-    // PDF 1.3 files (PDF/X-1a and PDF/X-3 ones too) have no transparency: it is flattened.
-    let flat = choice::<Compatibility>(d, "compatibility") == Some(Compatibility::Pdf13)
-        || choice::<Standard>(d, "standard").is_some_and(Standard::flattens);
-    row(ui, tl!("Flattener preset:"), |ui| {
-        let presets = app.session.flattener_presets();
-        let names: Vec<&str> = presets.iter().map(|p| p.name.as_str()).collect();
-        // The built-in presets come first (translated); the saved ones are names.
-        let builtins = names.len().saturating_sub(app.session.prefs.flattener_presets.len());
-        let name = get(d, "flattenerPreset").as_str().map(str::trim).filter(|n| !n.is_empty()).unwrap_or(pdf::DEFAULT_FLATTENER);
-        // A built-in preset named by id (`high`) shows as its name.
-        let current = FlattenOptions::preset_label(&name.to_ascii_lowercase()).unwrap_or(name).to_string();
-        ui.add_enabled_ui(flat, |ui| {
-            if let Some(n) = super::mixed_dropdown(ui, "flattenerPreset", &current, &names, 200.0, |k| k < builtins).and_then(|i| names.get(i)) {
-                set(d, "flattenerPreset", json!(n));
+        if open.checking.is_none() {
+            open.outcome_due = true;
+            match scope.clone().run(|| start_check(app, key, settings)) {
+                Ok(checking) => open.checking = Some(checking),
+                Err(e) => open.checked = Some((key, scope.clone(), Err(e))),
             }
-        });
-    });
-    if !flat {
-        note(ui, tl!("PDF 1.3 files have no transparency: the preset flattens it."));
-    }
-}
-
-/// The password fields (never stored in presets).
-const OPEN_PASSWORD: &str = "security.openPassword";
-const PERMISSIONS_PASSWORD: &str = "security.permissionsPassword";
-
-/// A checkbox turning a password on (UI-only `flag`) or off (clearing it); checked while the
-/// password is set. Returns whether the password applies.
-fn password_check(ui: &mut egui::Ui, d: &mut Dialog, path: &str, flag: &str, label: &str, enabled: bool) -> bool {
-    let on = d.bool(flag) || get(d, path).as_str().is_some_and(|s| !s.is_empty());
-    if widgets::check(ui, label, on, enabled) {
-        d.fields.insert(flag.into(), json!(!on));
-        if on {
-            set(d, path, json!(""));
+        }
+        if let Some(c) = &open.checking {
+            let received = match (wait, c.result.try_recv()) {
+                (_, Ok(r)) => Ok(r),
+                (true, Err(mpsc::TryRecvError::Empty)) => c.result.recv(),
+                (false, Err(mpsc::TryRecvError::Empty)) => return None,
+                (_, Err(mpsc::TryRecvError::Disconnected)) => Err(mpsc::RecvError),
+            };
+            let (key, scope) = (c.key, c.scope.clone());
+            open.checking = None;
+            match received {
+                Ok(result) => open.checked = Some((key, scope, result)),
+                Err(_) => open.stopped = Some((key, scope)),
+            }
+        }
+        if summary_key(app, open.option_generation, settings) != key {
+            open.checked = None;
+            open.stopped = None;
+            if let Some(ctx) = &app.ui_ctx {
+                ctx.request_repaint();
+            }
+            return None;
+        }
+        if open.stopped.is_some() {
+            return Some(Err(CHECK_STOPPED));
         }
     }
-    on && enabled
+    open.checked.as_ref().map(|(_, _, r)| r.as_ref().map(Vec::as_slice).map_err(String::as_str))
 }
 
-fn password_field(ui: &mut egui::Ui, d: &mut Dialog, path: &str, enabled: bool) {
-    let mut s = get(d, path).as_str().unwrap_or_default().to_string();
-    if ui.add_enabled(enabled, egui::TextEdit::singleline(&mut s).password(true).desired_width(200.0)).changed() {
-        set(d, path, json!(s));
-    }
-}
-
-fn security(ui: &mut egui::Ui, d: &mut Dialog) {
-    let plain = choice::<Standard>(d, "standard").unwrap_or_default() == Standard::None;
-    if !plain {
-        note(ui, tl!("Files of a PDF standard can't be password-protected."));
-    }
-    heading(ui, tl!("Document open password"));
-    let open = password_check(ui, d, OPEN_PASSWORD, "__requireOpenPassword", tl!("Require a password to open the document"), plain);
-    row(ui, tl!("Open password:"), |ui| password_field(ui, d, OPEN_PASSWORD, open));
-    heading(ui, tl!("Permissions"));
-    let restrict = password_check(ui, d, PERMISSIONS_PASSWORD, "__restrictPermissions", tl!("Restrict printing, editing and other tasks"), plain);
-    row(ui, tl!("Permissions password:"), |ui| password_field(ui, d, PERMISSIONS_PASSWORD, restrict));
-    ui.add_enabled_ui(restrict, |ui| {
-        row(ui, tl!("Printing allowed:"), |ui| {
-            pick::<Printing>(ui, d, "security.printing", 260.0, |_| true);
-        });
-        row(ui, tl!("Changes allowed:"), |ui| {
-            pick::<Changes>(ui, d, "security.changes", 260.0, |_| true);
-        });
-    });
-    flag(ui, d, "security.copy", tl!("Enable copying of text, images and other content"), restrict);
-    let reader = tl!("Enable text access for screen readers");
-    if get(d, "security.copy").as_bool() == Some(true) {
-        // What can be copied can be read out.
-        widgets::check(ui, reader, true, false);
-    } else {
-        flag(ui, d, "security.screenReader", reader, restrict);
-    }
-    let compatibility = choice::<Compatibility>(d, "compatibility").unwrap_or_default();
-    flag(
-        ui,
-        d,
-        "security.plaintextMetadata",
-        tl!("Enable plaintext metadata"),
-        (open || restrict) && !matches!(compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
-    );
-    ui.add_space(6.0);
-    note(ui, &crate::i18n::fmt(tl!("Encryption: {name} (set by Compatibility)"), &[("name", Encryption::for_compatibility(compatibility).label())]));
-}
-
-/// The section a changed option belongs to (for the Summary's order).
-pub(super) fn section_of(option: &str) -> usize {
-    match option.split('.').next().unwrap_or_default() {
-        "compression" => 1,
-        "marks" | "bleed" => 2,
-        "output" => 3,
-        "advanced" => 4,
-        "security" => 5,
-        _ => 0,
-    }
-}
-
-/// `compression.color.abovePpi` → "Compression › Color › Above Ppi": the section, then the keys
-/// (without the section's own object), `thumbnails` → "General › Thumbnails".
-pub(super) fn option_label(option: &str) -> String {
-    let section = SECTIONS.get(section_of(option)).copied().unwrap_or(SECTIONS[0]);
-    let mut keys = option.split('.').peekable();
-    keys.next_if(|k| k.eq_ignore_ascii_case(section));
-    std::iter::once(section.to_string()).chain(keys.map(|k| form::humanize(k).trim_end_matches(':').to_string())).collect::<Vec<_>>().join(" › ")
-}
-
-/// `document.pdfSettings` for the dialog with the document's warnings (an export in memory),
-/// cached until a field or the document changes.
-fn summary_of(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Result<Value, String> {
-    let revision = app.session.active().map_or(0, |s| s.revision);
-    let stamp = egui::Id::new((p.to_string(), revision));
-    let key = egui::Id::new("save-pdf-summary");
-    if let Some((s, v)) = ctx.data(|m| m.get_temp::<(egui::Id, Result<Value, String>)>(key))
-        && s == stamp
-    {
-        return v;
-    }
-    let mut q = p.clone();
-    q["includeDocument"] = json!(true);
-    let v = app.session.execute("document.pdfSettings", &q).map_err(|e| e.to_string());
-    ctx.data_mut(|m| m.insert_temp(key, (stamp, v.clone())));
-    v
-}
-
-fn summary(app: &mut VectorcraftApp, ui: &mut egui::Ui, d: &mut Dialog) {
-    let t = Tokens::get(ui.ctx());
-    let v = match summary_of(app, ui.ctx(), &params(d)) {
-        Ok(v) => v,
-        Err(e) => {
-            heading(ui, tl!("Error"));
-            ui.label(egui::RichText::new(format!("⚠ {e}")).color(t.text));
+/// Start the check of the document for `settings`, the fields of `key`, on a worker. Validate the options
+/// and snapshot the document here. The worker checks for cancellation before encoding and reports errors
+/// found while writing the PDF, such as an artboard range outside the document.
+fn start_check(app: &VectorcraftApp, key: egui::Id, settings: &Value) -> Result<Checking, String> {
+    let check = pdf::document_check(&app.session, SUMMARY_COMMAND, settings).map_err(|e| e.to_string())?;
+    let (tx, result) = mpsc::channel();
+    let stop = CancelToken::new();
+    let token = stop.clone();
+    let reply = CheckReply { sender: Some(tx), ctx: app.ui_ctx.clone() };
+    // The automation roots in force here are in force there, as for a background export.
+    let scope = ScopeHandle::capture();
+    let worker_scope = scope.clone();
+    let claimed = Arc::new(AtomicBool::new(false));
+    let claim = claimed.clone();
+    let job = move || {
+        // Dropped before it started: the reply closes without a result.
+        if claim.swap(true, Ordering::AcqRel) {
             return;
         }
+        let warnings = worker_scope
+            .run(|| {
+                vectorcraft_engine::guard::catch_panic(|| {
+                    cancel::scope(&token, None, || {
+                        cancel::check().map_err(|e| e.to_string())?;
+                        check.warnings().map_err(|e| e.to_string())
+                    })
+                })
+            })
+            .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
+        reply.send(warnings);
     };
-    heading(ui, tl!("Options"));
-    let mut changed: Vec<&Value> = v["changed"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-    changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()));
-    if changed.is_empty() {
-        let base = if d.kind == PRESET_KIND { pdf::DEFAULT_PRESET } else { tl!("the preset") };
-        note(ui, &crate::i18n::fmt(tl!("Every option matches {base}."), &[("base", base)]));
-    }
-    option_rows(ui, changed, option_label);
-    heading(ui, tl!("Warnings"));
-    warning_rows(ui, v["warnings"].as_array().map(Vec::as_slice).unwrap_or_default());
+    app.jobs().spawn("pdf-summary", Box::new(job));
+    Ok(Checking { key, scope, result, cancel: stop, retired: false, claimed, settling: app.pdf_checks_settling.clone() })
 }
 
-/// A Summary line per changed option (`{option, value}`), labelled by `label`.
-pub(super) fn option_rows<'a>(ui: &mut egui::Ui, changed: impl IntoIterator<Item = &'a Value>, label: impl Fn(&str) -> String) {
-    let t = Tokens::get(ui.ctx());
-    for c in changed {
-        let value = match &c["value"] {
-            Value::Bool(b) => if *b { tl!("On") } else { tl!("Off") }.to_string(),
-            Value::String(s) if c["option"] == "marks.kind" => choice_label(crate::i18n::current(), "marks.kind", s).to_string(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        ui.label(egui::RichText::new(format!("{}: {value}", label(c["option"].as_str().unwrap_or_default()))).color(t.text));
+/// Wakes the dialog after the host runs or discards the queued job.
+struct CheckReply {
+    sender: Option<mpsc::Sender<Result<Vec<String>, String>>>,
+    ctx: Option<egui::Context>,
+}
+
+impl CheckReply {
+    fn send(self, warnings: Result<Vec<String>, String>) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.send(warnings);
+        }
     }
 }
 
-/// The Summary's warnings ("None." without any).
-pub(super) fn warning_rows(ui: &mut egui::Ui, warnings: &[Value]) {
-    let t = Tokens::get(ui.ctx());
-    if warnings.is_empty() {
-        note(ui, tl!("None."));
+impl Drop for CheckReply {
+    fn drop(&mut self) {
+        // Close the channel before waking the UI so it can observe a missing result.
+        drop(self.sender.take());
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
     }
-    for w in warnings {
-        ui.label(egui::RichText::new(format!("⚠ {}", w.as_str().unwrap_or_default())).color(t.text));
+}
+
+/// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the
+/// revision of the saved PDF presets (which `preset` can name) and flattener presets (which
+/// `flattenerPreset` can name), the loaded color profiles (which `output.destination` and
+/// `output.outputIntent` can name) and the available fonts (which decide what is embedded or outlined).
+fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -> egui::Id {
+    let document = app.session.active().map(|s| (s.uid, s.revision));
+    let presets = app.session.export_presets_revision();
+    let shared = (vectorcraft_color::cms::profiles_generation(), vectorcraft_text::FontDb::global().generation());
+    egui::Id::unique((option_generation, settings.to_string(), document, presets, shared))
+}
+
+/// The pump runs after the dialog paints. Repaint when the next frame will show different warnings.
+/// Announce when the check starts, then once announce its `outcome`: its successful completion, or the error shown
+/// in the Summary, also when no frame showed the check running, as on the web. `None` while the check runs or the
+/// Summary is hidden.
+fn show_warnings(open: &mut SavePdfOpen, dialog: &mut HostedPdfExport, warnings: Vec<String>, outcome: Option<bool>, ctx: Option<&egui::Context>) {
+    let changed = warnings != open.shown_warnings;
+    if changed {
+        dialog.set_host_warnings(warnings.clone());
+        open.shown_warnings = warnings;
+    }
+    let Some(ctx) = ctx else { return };
+    if changed && open.shown_warnings == worded(Ok(&[CHECKING.to_string()])) {
+        if !std::mem::replace(&mut open.start_announced, true) {
+            announce(ctx, tl!("Checking the document for the Summary."), Politeness::Polite);
+        }
+    } else if let Some(succeeded) = outcome
+        && std::mem::take(&mut open.outcome_due)
+    {
+        open.start_announced = false;
+        let error = open.shown_warnings.first().filter(|_| !succeeded);
+        let ended = error.map_or(tl!("The document check finished. The Summary lists its warnings."), String::as_str);
+        announce(ctx, ended, Politeness::Polite);
+    }
+    if changed {
+        ctx.request_repaint();
+    }
+}
+
+/// The host warnings of a document check: its warnings, or the error that refused it, in the
+/// interface language.
+fn worded(checked: Result<&[String], &str>) -> Vec<String> {
+    let lang = crate::i18n::current();
+    match checked {
+        Ok(warnings) => warnings.iter().map(|w| crate::i18n::message(lang, w)).collect(),
+        Err(e) => vec![crate::i18n::message(lang, e)],
+    }
+}
+
+/// The UI command that writes the Summary to a text file.
+pub(crate) const SAVE_SUMMARY: &str = "ui.pdfSummary.save";
+
+/// Is a dialog with the Summary open (Save PDF, or the preset editor)?
+pub(crate) fn summary_open(app: &VectorcraftApp) -> bool {
+    app.dialogs().is_some_and(|d| d.with(|host| host.is_open::<HostedPdfExport>()))
+}
+
+/// `ui.pdfSummary.save {path}`: write the open Save PDF dialog's (or preset editor's) Summary as
+/// text to `path` (the web downloads it under the path's file name). The check of the document is
+/// the one the dialog shows when it used the same read access as the command. The command waits for
+/// its check to finish and refuses the write if it fails. The Summary uses the dialog's flattener
+/// preset and the saved presets as they are now, as the next frame would show them, even when they
+/// changed since the last frame. The dialog stays open and the document is not changed → `{path, bytes}`.
+/// A missing, empty or non-string `path` is an error that writes nothing.
+pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    let key = "path";
+    let path = match p.get(key) {
+        None | Some(Value::Null) => return Err("missing `path`".into()),
+        Some(Value::String(s)) if s.trim().is_empty() => return Err("path is empty".into()),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(format!("`{key}` must be a string")),
+    };
+    let mut open = app.save_pdf.take().ok_or(NOT_OPEN)?;
+    let text = summary_of(app, &mut open);
+    if app.save_pdf.is_none() {
+        app.save_pdf = Some(open);
+    }
+    write_summary(app, None, path, &text?)
+}
+
+/// How many checks [`check_now`] runs when the fonts or the color profiles keep changing during them.
+const MAX_CHECKS: usize = 4;
+
+/// Lays out the document's type in the fonts there are now, as the next frame would, the fonts the watch of the
+/// installed ones found included.
+fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
+    app.follow_fonts();
+    app.session.poll_fonts();
+}
+
+/// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
+/// during the wait makes the result stale, so the document is laid out and checked again. So does one that arrived after
+/// the document was laid out and before its check started: the document is laid out again before its result counts.
+fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
+    let scope = ScopeHandle::capture();
+    lay_out_in_fonts_now(app);
+    let mut key = summary_key(app, open.option_generation, settings);
+    for _ in 0..MAX_CHECKS {
+        let checked = check(app, open, settings, &scope, true, false).map(|r| r.map(<[String]>::to_vec).map_err(str::to_owned));
+        lay_out_in_fonts_now(app);
+        let checked_key = std::mem::replace(&mut key, summary_key(app, open.option_generation, settings));
+        if let Some(checked) = checked
+            && checked_key == key
+        {
+            return checked;
+        }
+    }
+    // The Summary keeps showing this error for the same read access until a press, the command or a later change checks
+    // again.
+    open.checked = None;
+    open.stopped = Some((key, scope));
+    Err(CHECK_STOPPED.into())
+}
+
+/// The Summary text of the open dialog `open`, after the document check; the dialog shows the check's
+/// result, its error included.
+fn summary_of(app: &mut VectorcraftApp, open: &mut SavePdfOpen) -> Result<String, String> {
+    summary_source(app, open)?;
+    let Some(dialogs) = app.dialogs() else { return Err(NOT_OPEN.into()) };
+    let id = open.id;
+    let not_open = || NOT_OPEN.to_string();
+    let (settings, fields) = dialogs.with(|host| host.get_by_id::<HostedPdfExport>(id).map(summary_dialog_fields)).ok_or_else(not_open)?;
+    let settings = open.observe_dialog_options(settings, fields);
+    let checked = check_now(app, open, &settings);
+    let warnings = worded(checked.as_deref().map_err(String::as_str));
+    let words = app.host.words().set::<PdfExportWords>();
+    dialogs
+        .with(|host| {
+            host.get_mut_by_id::<HostedPdfExport>(id).map(|d| {
+                show_presets(app, open, d);
+                // While another section shows, the outcome is announced on the return to Summary.
+                let showing_summary = d.json_fields().is_some_and(|fields| fields["section"] == "summary");
+                let outcome = showing_summary.then_some(checked.is_ok());
+                show_warnings(open, d, warnings, outcome, app.ui_ctx.as_ref());
+                checked.map(|_| d.summary_text(&words))
+            })
+        })
+        .ok_or_else(not_open)?
+}
+
+/// Write the Summary's `text` (UTF-8) to `path`, else to a picked `<document> PDF Summary.txt`
+/// next to the document → `{path, bytes}`; a failed write is told over the dialog `over`, the one it was asked from.
+fn write_summary(app: &mut VectorcraftApp, over: Option<DialogId>, path: Option<String>, text: &str) -> Result<Value, String> {
+    let title = app.session.active().map(|d| d.title()).unwrap_or_default();
+    let stem = std::path::Path::new(&title).file_stem().map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+    let (name, bytes) = (format!("{stem} PDF Summary.txt"), text.len());
+    let saved = move |app: &mut VectorcraftApp, path: String| {
+        app.status(format!("Saved {path}"));
+        Ok(json!({ "path": path, "bytes": bytes }))
+    };
+    match over {
+        Some(parent) => io::write_named_over(app, parent, path, &name, text.as_bytes().to_vec(), saved),
+        None => io::write_named(app, path, &name, text.as_bytes().to_vec(), saved),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use vectorcraft_engine::Session;
-
-    use super::*;
-    use crate::Services;
-
-    type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
-
-    /// The built-in presets are told from saved ones by name (only theirs are translated).
-    #[test]
-    fn built_in_presets_are_known_by_name() {
-        assert!(vectorcraft_pdf::builtin_presets().iter().all(|p| is_builtin_preset(&p.name)));
-        assert!(is_builtin_preset(pdf::DEFAULT_PRESET) && !is_builtin_preset("Default") && !is_builtin_preset("My Preset"));
-    }
-
-    /// An app with two artboards whose writer and URL opener record what they get.
-    fn app() -> (VectorcraftApp, Log, Log) {
-        let (written, opened) = (Log::default(), Log::default());
-        let (w, o) = (written.clone(), opened.clone());
-        let services = Services {
-            write: Some(Box::new(move |p: &str, b: &[u8]| {
-                w.borrow_mut().push((p.to_string(), b.to_vec()));
-                Ok(())
-            })),
-            open_url: Some(Box::new(move |u: &str| o.borrow_mut().push((u.to_string(), vec![])))),
-            ..Default::default()
-        };
-        let mut app = VectorcraftApp::new(Session::new(), services);
-        app.run("file.new", json!({"width": 120, "height": 90, "artboards": 3})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
-        (app, written, opened)
-    }
-
-    /// One headless frame of the dialog layer.
-    fn frame(app: &mut VectorcraftApp) {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| super::super::show(app, ui.ctx()));
-        out.textures_delta.clear();
-    }
-
-    fn set_field(app: &mut VectorcraftApp, path: &str, v: Value) {
-        set(app.ui.dialog.as_mut().expect("dialog open"), path, v);
-    }
-
-    #[test]
-    fn every_section_draws() {
-        let (mut app, _, _) = app();
-        app.run("file.export.pdf", json!({})).unwrap();
-        assert_eq!(app.ui.dialog.as_ref().map(|d| d.kind.as_str()), Some(KIND));
-        assert_eq!(super::super::DialogKind::of(KIND), Some(super::super::DialogKind::SavePdf));
-        for s in SECTIONS {
-            set_field(&mut app, "__section", json!(s));
-            frame(&mut app);
-            assert!(app.ui.dialog.is_some(), "{s} closed the dialog");
-        }
-        // The Summary lists what changed and the warnings for options not applied yet (permissions
-        // without a password; thumbnails are embedded).
-        set_field(&mut app, "thumbnails", json!(true));
-        set_field(&mut app, "security.printing", json!("low"));
-        let p = params(app.ui.dialog.as_ref().unwrap());
-        let v = summary_of(&mut app, &egui::Context::default(), &p).unwrap();
-        let changed: Vec<&str> = v["changed"].as_array().unwrap().iter().map(|c| c["option"].as_str().unwrap()).collect();
-        assert_eq!(changed, ["security.printing", "thumbnails"]);
-        let warnings = v["warnings"].as_array().unwrap();
-        assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().contains("permissions"), "{warnings:?}");
-    }
-
-    #[test]
-    fn confirm_runs_export_pdf_with_the_dialog_options() {
-        let (mut app, written, opened) = app();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
-        set_field(&mut app, "__allArtboards", json!(false));
-        set_field(&mut app, "range", json!("1,3"));
-        set_field(&mut app, "compression.compressText", json!(false));
-        set_field(&mut app, "viewAfterSaving", json!(true));
-        let r = super::super::confirm(&mut app).unwrap();
-        assert!(app.ui.dialog.is_none(), "closes after saving");
-        assert_eq!(r["path"], "/tmp/out.pdf");
-        assert!(r.get("dataBase64").is_none());
-        let w = written.borrow();
-        assert_eq!(w.len(), 1);
-        assert_eq!(w[0].0, "/tmp/out.pdf");
-        assert!(w[0].1.starts_with(b"%PDF-1.5"), "compatibility reaches the writer");
-        assert_eq!(vectorcraft_pdf::import(&w[0].1).unwrap().artboards.len(), 2, "range 1,3");
-        assert!(!String::from_utf8_lossy(&w[0].1).contains("/FlateDecode"), "uncompressed content");
-        assert_eq!(opened.borrow().len(), 1, "View PDF after Saving opens the file once");
-        let url = &opened.borrow()[0].0;
-        assert!(url.starts_with("file:///") && url.ends_with("/tmp/out.pdf"), "the written file as a URL: {url}");
-        assert!(app.ui.status.starts_with("Saved /tmp/out.pdf"), "{}", app.ui.status);
-    }
-
-    #[test]
-    fn warnings_reach_the_status_and_errors_keep_the_dialog_open() {
-        let (mut app, written, opened) = app();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/w.pdf"})).unwrap();
-        set_field(&mut app, "security.printing", json!("low"));
-        super::super::confirm(&mut app).unwrap();
-        assert!(app.ui.status.contains("1 note(s)") && app.ui.status.contains("permissions"), "{}", app.ui.status);
-        assert!(opened.borrow().is_empty(), "not opened unless asked");
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/bad.pdf"})).unwrap();
-        set_field(&mut app, "__allArtboards", json!(false));
-        set_field(&mut app, "range", json!("7"));
-        assert!(super::super::confirm(&mut app).is_err());
-        assert!(app.ui.dialog.is_some(), "a bad range keeps the dialog open");
-        assert_eq!(written.borrow().len(), 1);
-        // Without a path, bad options are refused before a save dialog asks for one.
-        let asked = Rc::new(RefCell::new(0));
-        let a = asked.clone();
-        app.services.pick_save = Some(Box::new(move |pick: &crate::FilePick| {
-            *a.borrow_mut() += 1;
-            Some(format!("/tmp/picked-{}", pick.name))
-        }));
-        app.run("ui.savePdfDialog", json!({"range": "7"})).unwrap();
-        assert!(super::super::confirm(&mut app).is_err());
-        assert_eq!(*asked.borrow(), 0, "no save dialog for a bad range");
-        set_field(&mut app, "range", json!("2"));
-        let r = super::super::confirm(&mut app).unwrap();
-        assert_eq!(*asked.borrow(), 1);
-        assert!(r["path"].as_str().is_some_and(|p| p.starts_with("/tmp/picked-") && p.ends_with(".pdf")), "{r}");
-        // Agents can export without the dialog.
-        let r = app.run("file.export.pdf", json!({"path": "/tmp/direct.pdf", "range": "2"})).unwrap();
-        assert_eq!(r["path"], "/tmp/direct.pdf");
-        assert!(r["warnings"].is_array());
-    }
-
-    /// A placed image whose pixel data can't be decoded is left out of the PDF, and the status bar
-    /// shows the note raster exports give.
-    #[test]
-    fn an_image_that_couldnt_be_decoded_is_named_in_the_status() {
-        let (mut app, written, _) = app();
-        // A PNG whose header reads (so it places at its size) but whose pixel data is cut short.
-        let mut cut = vec![];
-        image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
-            .write_to(&mut std::io::Cursor::new(&mut cut), image::ImageFormat::Png)
-            .unwrap();
-        let idat = cut.windows(4).position(|w| w == b"IDAT").unwrap();
-        cut.truncate(idat + 8);
-        // The image is placed on the first artboard.
-        app.run("file.place", json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&cut), "at": [60, 50]})).unwrap();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/cut.pdf"})).unwrap();
-        super::super::confirm(&mut app).unwrap();
-        assert_eq!(app.ui.status, "Saved /tmp/cut.pdf with 1 note(s): an image couldn't be decoded and is missing from the picture");
-        assert_eq!(written.borrow().len(), 1);
-    }
-
-    #[test]
-    fn presets_reset_the_settings_and_fields_fall_back_to_defaults() {
-        let (mut app, _, _) = app();
-        app.run("ui.savePdfDialog", json!({"compatibility": "1.4", "marks": {"trim": true}})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        assert_eq!(get(d, "compatibility"), "1.4");
-        assert_eq!(get(d, "marks.weight"), 0.25, "the rest of a section keeps its defaults");
-        d.fields.remove("compression");
-        assert_eq!(get(d, "compression.color.ppi"), 300.0, "a field an agent dropped reads as its default");
-        let mut d = d.clone();
-        apply_preset(&mut app, &mut d, pdf::DEFAULT_PRESET);
-        assert_eq!(get(&d, "compatibility"), "1.7");
-        assert_eq!(get(&d, "marks.trim"), false);
-        assert!(app.run("ui.savePdfDialog", json!({"compatibility": "1.0"})).is_err(), "bad options are refused");
-    }
-
-    #[test]
-    fn marks_and_bleeds_reach_the_pdf() {
-        let (mut app, written, _) = app();
-        app.run("document.setup", json!({"bleed": 9})).unwrap();
-        let notes = app.run("layer.new", json!({})).unwrap()["id"].clone();
-        app.run("layer.setProps", json!({"id": notes, "printable": false})).unwrap();
-        app.run("shape.ellipse", json!({"x": 60, "y": 40, "width": 20, "height": 20})).unwrap();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/marks.pdf"})).unwrap();
-        set_field(&mut app, "__section", json!("Marks and Bleeds"));
-        set_field(&mut app, "bleed.useDocument", json!(true));
-        set_field(&mut app, "marks.trim", json!(true));
-        frame(&mut app);
-        set_field(&mut app, "__section", json!("General"));
-        set_field(&mut app, "includeNonPrinting", json!(true));
-        frame(&mut app);
-        let r = super::super::confirm(&mut app).unwrap();
-        assert_eq!(r["warnings"], json!([]), "marks and bleed are applied");
-        let bytes = &written.borrow()[0].1;
-        let page = &vectorcraft_pdf::info(bytes, None).unwrap().pages[0];
-        let trim = page.boxes.iter().find(|(b, _)| *b == vectorcraft_pdf::CropTo::Trim).unwrap().1;
-        assert_eq!((trim.width(), trim.x0), (120.0, 9.0 + 18.0 + 0.25), "the trim box is the artboard, inside the bleed and marks");
-        let mut ellipse = false;
-        vectorcraft_pdf::import(bytes).unwrap().walk(|n| {
-            let b = n.path_data().and_then(|p| p.bounds()).unwrap_or_default();
-            ellipse |= (b.width() - 20.0).abs() < 0.1 && (b.height() - 20.0).abs() < 0.1;
-        });
-        assert!(ellipse, "the non-printing layer is included");
-    }
-
-    #[test]
-    fn option_labels_read_well() {
-        assert_eq!(option_label("compression.color.abovePpi"), "Compression › Color › Above Ppi");
-        assert_eq!(option_label("compression.compressText"), "Compression › Compress Text");
-        assert_eq!(option_label("thumbnails"), "General › Thumbnails");
-        assert_eq!(option_label("bleed.top"), "Marks and Bleeds › Bleed › Top");
-        assert_eq!(section_of("bleed.top"), 2);
-        assert_eq!(SECTIONS[section_of("standard")], "General");
-    }
-
-    #[test]
-    fn confirming_preserves_passwords_supplied_when_opening_the_dialog() {
-        for (open, owner) in [("open", ""), ("", "owner"), ("open", "owner")] {
-            let (mut app, written, _) = app();
-            app.run(
-                "ui.savePdfDialog",
-                json!({"path": "/tmp/locked.pdf", "security": {"openPassword": open, "permissionsPassword": owner, "printing": "none"}}),
-            )
-            .unwrap();
-            // Drawing the Security and Summary sections must retain the live passwords.
-            for section in ["Security", "Summary"] {
-                set_field(&mut app, "__section", json!(section));
-                frame(&mut app);
-            }
-            let p = params(app.ui.dialog.as_ref().unwrap());
-            let summary = summary_of(&mut app, &egui::Context::default(), &p).unwrap();
-            assert!(!summary.to_string().contains("Password"), "summaries omit passwords");
-            let mut d = app.ui.dialog.clone().unwrap();
-            set(&mut d, SAVE_AS, json!("Protected"));
-            save_preset(&mut app, &mut d).unwrap();
-            let saved = &app.session.prefs.pdf_presets[0].settings.security;
-            assert!(saved.open_password.is_empty() && saved.permissions_password.is_empty(), "presets forget passwords");
-
-            super::super::confirm(&mut app).unwrap();
-            assert!(app.ui.dialog.is_none());
-            let written = written.borrow();
-            let bytes = &written[0].1;
-            assert!(String::from_utf8_lossy(bytes).contains("/Encrypt"));
-            if open.is_empty() {
-                assert_eq!(vectorcraft_pdf::info(bytes, None).unwrap().pages.len(), 3);
-            } else {
-                assert_eq!(vectorcraft_pdf::info(bytes, None).unwrap_err(), vectorcraft_pdf::PdfError::NeedsPassword);
-            }
-            assert_eq!(vectorcraft_pdf::info(bytes, Some("wrong")).unwrap_err(), vectorcraft_pdf::PdfError::WrongPassword);
-            for password in [open, owner].into_iter().filter(|p| !p.is_empty()) {
-                assert_eq!(vectorcraft_pdf::info(bytes, Some(password)).unwrap().pages.len(), 3);
-            }
-        }
-    }
-
-    #[test]
-    fn the_security_section_takes_passwords_that_presets_drop() {
-        let (mut app, _, _) = app();
-        app.run("ui.savePdfDialog", json!({})).unwrap();
-        set_field(&mut app, "__section", json!("Security"));
-        set_field(&mut app, OPEN_PASSWORD, json!("open"));
-        set_field(&mut app, PERMISSIONS_PASSWORD, json!("own"));
-        set_field(&mut app, "security.copy", json!(false));
-        frame(&mut app);
-        let p = params(app.ui.dialog.as_ref().unwrap());
-        assert_eq!((p["security"]["openPassword"].as_str(), p["security"]["permissionsPassword"].as_str()), (Some("open"), Some("own")));
-        assert_eq!(p["security"]["copy"], false);
-        // With a standard the section still draws (greyed); a preset brings its own security.
-        set_field(&mut app, "standard", json!(Standard::PdfA2b.id()));
-        frame(&mut app);
-        let mut d = app.ui.dialog.clone().unwrap();
-        apply_preset(&mut app, &mut d, pdf::DEFAULT_PRESET);
-        assert_eq!(get(&d, OPEN_PASSWORD), &Value::Null, "presets carry no passwords");
-        assert_eq!(get(&d, "security.copy"), true);
-    }
-
-    #[test]
-    fn choosing_a_pdfx_standard_sets_its_version_and_writes_the_standard() {
-        let (mut app, written, _) = app();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/x.pdf", "createLayers": true})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        set(d, "standard", json!(Standard::PdfX1a.id()));
-        standard_chosen(d, Standard::PdfX1a);
-        assert_eq!((get(d, "compatibility"), get(d, "createLayers"), get(d, "preserveEditing")), (&json!("1.3"), &json!(false), &json!(false)));
-        for s in SECTIONS {
-            set_field(&mut app, "__section", json!(s));
-            frame(&mut app);
-        }
-        super::super::confirm(&mut app).unwrap();
-        let pdf = String::from_utf8_lossy(&written.borrow()[0].1).into_owned();
-        assert!(pdf.starts_with("%PDF-1.3") && pdf.contains("/GTS_PDFXConformance(PDF/X-1a:2001)") && pdf.contains("/S/GTS_PDFX"));
-        // PDF/X-4 keeps layers and is PDF 1.6.
-        app.run("ui.savePdfDialog", json!({"compatibility": "2.0", "createLayers": true})).unwrap();
-        let d = app.ui.dialog.as_mut().unwrap();
-        set(d, "standard", json!(Standard::PdfX4.id()));
-        standard_chosen(d, Standard::PdfX4);
-        assert_eq!((get(d, "compatibility"), get(d, "createLayers")), (&json!("1.6"), &json!(true)));
-    }
-
-    #[test]
-    fn create_layers_writes_pdf_layers() {
-        let (mut app, written, _) = app();
-        app.run("layer.new", json!({"name": "Notes"})).unwrap();
-        app.run("shape.ellipse", json!({"x": 60, "y": 40, "width": 20, "height": 20})).unwrap();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/layers.pdf", "createLayers": true})).unwrap();
-        // The option is drawn greyed at PDF 1.4 (no PDF layers there), then live again.
-        for c in ["1.4", "1.7"] {
-            set_field(&mut app, "compatibility", json!(c));
-            frame(&mut app);
-        }
-        let r = super::super::confirm(&mut app).unwrap();
-        assert_eq!(r["warnings"], json!([]));
-        let back = vectorcraft_pdf::import(&written.borrow()[0].1).unwrap();
-        let names: Vec<_> = back.layers.iter().filter_map(|l| l.name.clone()).collect();
-        // The empty pages of the other artboards come in as page layers.
-        assert_eq!(names[..2], ["Layer 1", "Notes"]);
-    }
-
-    #[test]
-    fn pdf_1_3_takes_a_flattener_preset_in_advanced() {
-        let (mut app, written, _) = app();
-        app.run("ui.savePdfDialog", json!({"path": "/tmp/old.pdf", "compatibility": "1.3"})).unwrap();
-        for s in ["Advanced", "Security"] {
-            set_field(&mut app, "__section", json!(s));
-            frame(&mut app);
-        }
-        set_field(&mut app, "flattenerPreset", json!("Low Resolution"));
-        let p = params(app.ui.dialog.as_ref().unwrap());
-        assert_eq!((p["compatibility"].as_str(), p["flattenerPreset"].as_str()), (Some("1.3"), Some("Low Resolution")));
-        super::super::confirm(&mut app).unwrap();
-        assert!(written.borrow()[0].1.starts_with(b"%PDF-1.3"));
-        // A preset keeps the flattener preset.
-        app.run("pdf.preset.save", json!({"name": "Old", "compatibility": "1.3", "flattenerPreset": "Low Resolution"})).unwrap();
-        let saved = app.session.prefs.pdf_presets.iter().find(|p| p.name == "Old").unwrap();
-        assert_eq!((saved.settings.compatibility, saved.settings.flattener_preset.as_str()), (Compatibility::Pdf13, "Low Resolution"));
-    }
-}
+mod tests;

@@ -1,0 +1,628 @@
+//! What a file's lines of type were (#508): the layer art ending a group's marked content belongs
+//! to, layers ordered as the pages mark them, a stroke written as stroked glyph outlines, spaces
+//! read from wide gaps, and lines wrapped in a frame rebuilt as area type.
+
+use craft_geom::{Affine, Rect, shapes};
+use kurbo::{BezPath, PathEl, Point, Shape};
+use serde_json::json;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{AppearanceItem, CharStyle, Document, Justify, Node, NodeKind, TextKind, TextObject};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with_catalog};
+
+use crate::*;
+
+const HELVETICA: &str = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+
+/// Groups "A" and "B" (A painted first) for a file of `pages` pages, and the catalog entries.
+fn groups(pages: usize) -> ([String; 2], String, String) {
+    let (a, b) = (first_extra(pages), first_extra(pages) + 1);
+    let objs = ["<< /Type /OCG /Name (A) >>".to_string(), "<< /Type /OCG /Name (B) >>".to_string()];
+    let catalog = format!("/OCProperties << /OCGs [{a} 0 R {b} 0 R] /D << /Order [{b} 0 R {a} 0 R] >> >> ");
+    let resources = format!("/Properties << /MC0 {a} 0 R /MC1 {b} 0 R >> {HELVETICA}");
+    (objs, catalog, resources)
+}
+
+/// A file of 100 × 100 pt pages drawing `contents`, with groups A (`/MC0`) and B (`/MC1`).
+fn layered(contents: &[&str]) -> Document {
+    let (objs, catalog, resources) = groups(contents.len());
+    let pages: Vec<PdfPage> = contents.iter().map(|c| PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, c) }).collect();
+    import(&pdf_with_catalog(&pages, &[&objs[0], &objs[1]], &catalog, None)).unwrap()
+}
+
+/// The layers' names, bottom first, and the kinds of their art.
+fn layers(d: &Document) -> Vec<(String, Vec<&'static str>)> {
+    let kind = |n: &std::sync::Arc<Node>| match n.kind {
+        NodeKind::Text(_) => "text",
+        NodeKind::Group { .. } => "group",
+        _ => "path",
+    };
+    d.layers.iter().map(|l| (l.name.clone().unwrap_or_default(), l.children().map_or(vec![], |c| c.iter().map(kind).collect()))).collect()
+}
+
+fn texts(d: &Document) -> Vec<TextObject> {
+    let mut v = vec![];
+    d.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            v.push((**t).clone());
+        }
+    });
+    v
+}
+
+fn named(layers: &[(&str, &[&'static str])]) -> Vec<(String, Vec<&'static str>)> {
+    layers.iter().map(|(n, k)| (n.to_string(), k.to_vec())).collect()
+}
+
+#[test]
+fn type_ending_a_layers_marked_content_stays_in_its_layer() {
+    // The line is still being gathered when the group's sequence ends.
+    let d = layered(&["/OC /MC0 BDC 0 0 1 rg 0 0 10 10 re f BT /F1 12 Tf 10 50 Td (Lead) Tj ET EMC /OC /MC1 BDC EMC"]);
+    assert_eq!(layers(&d), named(&[("A", &["path", "text"]), ("B", &[])]));
+}
+
+#[test]
+fn a_clip_ending_in_a_later_group_stays_with_its_art() {
+    // The clip opens in A, its art is drawn in A, and it closes after B's (empty) sequence.
+    let d = layered(&["/OC /MC0 BDC q 0 0 50 50 re W n 1 0 0 rg 40 40 20 20 re f EMC /OC /MC1 BDC EMC Q"]);
+    assert_eq!(layers(&d), named(&[("A", &["group"]), ("B", &[])]));
+}
+
+#[test]
+fn layers_stack_as_the_pages_mark_them_when_one_first_paints_on_a_later_page() {
+    // A, the bottom layer, is empty on page 1 and has art on page 2 only.
+    let d = layered(&["/OC /MC0 BDC EMC /OC /MC1 BDC 1 0 0 rg 0 0 10 10 re f EMC", "/OC /MC0 BDC 0 0 1 rg 0 0 10 10 re f EMC /OC /MC1 BDC EMC"]);
+    assert_eq!(layers(&d), named(&[("A", &["path"]), ("B", &["path"])]));
+    // A group marked with no art on any page is an empty layer in its place.
+    let d = layered(&["/OC /MC0 BDC EMC /OC /MC1 BDC 1 0 0 rg 0 0 10 10 re f EMC"]);
+    assert_eq!(layers(&d), named(&[("A", &[]), ("B", &["path"])]));
+}
+
+/// A 100 × 100 pt page drawing `content` in Helvetica.
+fn page(content: &str) -> Vec<u8> {
+    vectorcraft_testkit::pdf::pdf(&[PdfPage { resources: HELVETICA.into(), ..PdfPage::new(100.0, 100.0, content) }], None)
+}
+
+/// The outline of glyph `c` drawn at 24 pt from (x, y), in PDF operators (y up), stroked.
+fn outline(c: char, x: f64, y: f64) -> String {
+    let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
+    let d = import_with_report(&page(&format!("BT /F1 24 Tf {x} {y} Td ({c}) Tj ET")), &opts).unwrap().document;
+    let mut p: Option<BezPath> = None;
+    d.walk(|n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            p = Some(path.to_bezpath());
+        }
+    });
+    let pt = |q: Point| format!("{:.3} {:.3}", q.x, 100.0 - q.y);
+    let ops: String = p
+        .unwrap()
+        .elements()
+        .iter()
+        .map(|e| match e {
+            PathEl::MoveTo(a) => format!("{} m ", pt(*a)),
+            PathEl::LineTo(a) => format!("{} l ", pt(*a)),
+            PathEl::QuadTo(a, b) => format!("{} {} {} c ", pt(*a), pt(*b), pt(*b)),
+            PathEl::CurveTo(a, b, c) => format!("{} {} {} c ", pt(*a), pt(*b), pt(*c)),
+            PathEl::ClosePath => "h ".into(),
+        })
+        .collect();
+    ops + "S "
+}
+
+#[test]
+fn a_stroke_written_as_stroked_glyph_outlines_is_the_types_stroke() {
+    // "Hi": the H is 722 units wide in Helvetica.
+    let strokes = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0, 50.0), outline('i', 10.0 + 0.722 * 24.0, 50.0));
+    let text = "BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET ";
+    for (content, below) in [(format!("{text}{strokes}"), false), (format!("{strokes}{text}"), true)] {
+        let d = import(&page(&content)).unwrap();
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "one object: {art:?}");
+        let NodeKind::Text(t) = &art[0].kind else { panic!("{:?}", art[0].kind) };
+        assert_eq!(t.plain_text(), "Hi");
+        assert_eq!(t.first_style().fill.color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        let ap = &art[0].appearance;
+        let [AppearanceItem::Stroke(st)] = ap.items.as_slice() else { panic!("{ap:?}") };
+        assert_eq!(st.paint.color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+        assert!((st.width - 0.5).abs() < 1e-6);
+        assert_eq!(ap.contents_at(), usize::from(below), "a stroke drawn first paints below the characters");
+    }
+    // A stroke that isn't on the glyphs stays a path.
+    let d = import(&page(&format!("{text}0 0 1 RG 0.5 w {}", outline('H', 40.0, 50.0)))).unwrap();
+    assert_eq!(d.layers[0].children().unwrap().len(), 2);
+}
+
+/// A `.ai` page moved right in the row, so its art past the artboard clears the page before it
+/// (#1528), still has the stroke drawn on its type's glyphs read as the type's stroke.
+#[test]
+fn a_stroke_on_the_type_of_a_moved_ai_page_is_still_the_types_stroke() {
+    let ai = "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>";
+    let content = format!(
+        "0 g -70 10 80 20 re f BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET 0 0 1 RG 0.5 w {}{}",
+        outline('H', 10.0, 50.0),
+        outline('i', 10.0 + 0.722 * 24.0, 50.0)
+    );
+    let pages = [("0 g 10 10 20 20 re f", String::new()), (content.as_str(), HELVETICA.to_string())].map(|(c, resources)| PdfPage {
+        entries: ai.into(),
+        resources,
+        ..PdfPage::new(100.0, 100.0, c)
+    });
+    let d = import(&vectorcraft_testkit::pdf::pdf(&pages, None)).unwrap();
+    assert!(d.artboards[1].rect.x0 > d.artboards[0].rect.x1 + 36.0 + 1.0, "page 2 moved: {:?}", d.artboards);
+    let art = d.layers[1].children().unwrap();
+    assert_eq!(art.len(), 2, "the note and the type: {art:?}");
+    assert!(matches!(art[1].appearance.items.as_slice(), [AppearanceItem::Stroke(_)]), "{:?}", art[1].appearance);
+}
+
+#[test]
+fn glyphs_each_followed_by_their_stroked_outline_stay_one_object() {
+    // Type on a path is written glyph by glyph: each glyph, then its outline stroked in the same
+    // colour (a shadow under the type).
+    let glyph = |c: char, x: f64, stroke: &str| format!("BT 0 0 1 rg /F1 24 Tf {x} 50 Td ({c}) Tj ET {stroke} 0.5 w {}", outline(c, x, 50.0));
+    let i_at = 10.0 + 0.722 * 24.0;
+    let d = import(&page(&(glyph('H', 10.0, "0 0 1 RG") + &glyph('i', i_at, "0 0 1 RG")))).unwrap();
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one object: {art:?}");
+    let NodeKind::Text(t) = &art[0].kind else { panic!("{:?}", art[0].kind) };
+    assert_eq!(t.plain_text(), "Hi");
+    let [AppearanceItem::Stroke(st)] = art[0].appearance.items.as_slice() else { panic!("{:?}", art[0].appearance) };
+    assert_eq!(st.paint.color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+    // A stroke of another colour drawn over each glyph in turn would also cover the next one's
+    // neighbour as one object's stroke: the glyphs stay as the file draws them.
+    let d = import(&page(&(glyph('H', 10.0, "1 1 1 RG") + &glyph('i', i_at, "1 1 1 RG")))).unwrap();
+    assert_eq!(texts(&d).len(), 2);
+}
+
+/// A 300 × 200 pt page with `lines` of (x, y from the top, size, text) in Source Sans 3.
+fn source_sans(lines: &[(f32, f32, f32, &str)]) -> Vec<u8> {
+    crate::tests_live_text::text_pdf(lines, false)
+}
+
+#[test]
+fn spaces_read_from_wide_gaps_keep_the_glyphs_after_them_in_place() {
+    // A barcode's digits in three groups, set apart by more than a space.
+    let (x1, x2) = (29.0, 69.0);
+    let bytes = source_sans(&[(20.0, 50.0, 10.0, "3"), (x1, 50.0, 10.0, "533121"), (x2, 50.0, 10.0, "010629")]);
+    let t = texts(&import(&bytes).unwrap());
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].plain_text(), "3 533121 010629");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+    let at = |byte: usize| (t[0].xf * laid.glyphs.iter().find(|g| g.byte == byte).unwrap().origin).x;
+    assert!((at(2) - f64::from(x1)).abs() < 0.05, "the second group starts where the file has it: {} vs {x1}", at(2));
+    assert!((at(9) - f64::from(x2)).abs() < 0.05, "the third group starts where the file has it: {} vs {x2}", at(9));
+}
+
+#[test]
+fn words_set_ems_apart_keep_their_place() {
+    // Gaps of about 1.75 and 2.6 em (#2384): each space's own tracking is more than an em.
+    let (x1, x2) = (48.0, 84.0);
+    let bytes = source_sans(&[(20.0, 50.0, 10.0, "ab"), (x1, 50.0, 10.0, "cd"), (x2, 50.0, 10.0, "ef")]);
+    let t = texts(&import(&bytes).unwrap());
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].plain_text(), "ab cd ef");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+    let at = |byte: usize| (t[0].xf * laid.glyphs.iter().find(|g| g.byte == byte).unwrap().origin).x;
+    assert!((at(3) - f64::from(x1)).abs() < 0.05, "the second word starts where the file has it: {} vs {x1}", at(3));
+    assert!((at(6) - f64::from(x2)).abs() < 0.05, "the third word starts where the file has it: {} vs {x2}", at(6));
+}
+
+#[test]
+fn words_set_ems_apart_beside_the_spaces_the_file_draws_keep_their_place() {
+    // The same words, the file drawing each space (2 pt wide) after a word, before the next one,
+    // or alone with a gap on each side.
+    let (x1, x2) = (48.0, 84.0);
+    let drawings: [&[(f32, f32, f32, &str)]; 3] = [
+        &[(20.0, 50.0, 10.0, "ab "), (x1, 50.0, 10.0, "cd "), (x2, 50.0, 10.0, "ef")],
+        &[(20.0, 50.0, 10.0, "ab"), (x1 - 2.0, 50.0, 10.0, " cd"), (x2 - 2.0, 50.0, 10.0, " ef")],
+        &[(20.0, 50.0, 10.0, "ab"), (36.0, 50.0, 10.0, " "), (x1, 50.0, 10.0, "cd"), (70.0, 50.0, 10.0, " "), (x2, 50.0, 10.0, "ef")],
+    ];
+    for (k, lines) in drawings.iter().enumerate() {
+        let t = texts(&import(&source_sans(lines)).unwrap());
+        assert_eq!(t.len(), 1, "drawing {k}");
+        assert_eq!(t[0].plain_text(), "ab cd ef", "drawing {k}");
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+        let at = |byte: usize| (t[0].xf * laid.glyphs.iter().find(|g| g.byte == byte).unwrap().origin).x;
+        assert!((at(3) - f64::from(x1)).abs() < 0.05, "drawing {k}: the second word starts where the file has it: {} vs {x1}", at(3));
+        assert!((at(6) - f64::from(x2)).abs() < 0.05, "drawing {k}: the third word starts where the file has it: {} vs {x2}", at(6));
+    }
+}
+
+#[test]
+fn words_set_ems_apart_beside_a_drawn_no_break_or_thin_space_keep_their_place() {
+    // As above, the file drawing a no-break space and a thin space alone, with a gap on each side.
+    let (x1, x2) = (48.0, 84.0);
+    let lines: &[(f32, f32, f32, &str)] =
+        &[(20.0, 50.0, 10.0, "ab"), (36.0, 50.0, 10.0, "\u{a0}"), (x1, 50.0, 10.0, "cd"), (70.0, 50.0, 10.0, "\u{2009}"), (x2, 50.0, 10.0, "ef")];
+    let t = texts(&import(&source_sans(lines)).unwrap());
+    assert_eq!(t.len(), 1);
+    assert_eq!(t[0].plain_text(), "ab\u{a0}cd\u{2009}ef");
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+    let at = |byte: usize| (t[0].xf * laid.glyphs.iter().find(|g| g.byte == byte).unwrap().origin).x;
+    assert!((at(4) - f64::from(x1)).abs() < 0.05, "the second word starts where the file has it: {} vs {x1}", at(4));
+    assert!((at(9) - f64::from(x2)).abs() < 0.05, "the third word starts where the file has it: {} vs {x2}", at(9));
+}
+
+/// A document of area type `text` (Source Sans 3, 10 pt) `width` wide at (20, 30).
+fn area_doc(text: &str, justify: Justify, width: f64, space_before: f64) -> Document {
+    let style = CharStyle { size: 10.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(Point::ORIGIN, text, style);
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, width, 200.0)) };
+    t.xf = Affine::translate((20.0, 30.0));
+    t.para.justify = justify;
+    t.para.space_before = space_before;
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+/// `d` exported (real text) and imported again.
+fn round_trip(d: &Document) -> Document {
+    let settings: PdfSettings = serde_json::from_value(json!({"compression": {"compressText": false}, "advanced": {"outlineText": false}})).unwrap();
+    let bytes = export_with_report(d, &PdfOptions { settings, ..Default::default() }).unwrap().bytes;
+    import(&bytes).unwrap()
+}
+
+const PROSE: &str = "Stop losing your sinkers on the cast: the clip holds the lead until a snag pulls it free, \
+                     so the fish swims on without the weight.\nIt works on every running rig and leaves the line clear.";
+
+#[test]
+fn lines_wrapped_in_a_frame_come_back_as_area_type() {
+    for (justify, space) in [(Justify::Left, 0.0), (Justify::JustifyLeft, 4.0)] {
+        let d = round_trip(&area_doc(PROSE, justify, 120.0, space));
+        let t = texts(&d);
+        assert_eq!(t.len(), 1, "{justify:?}: one object, not a line each: {:?}", t.iter().map(TextObject::plain_text).collect::<Vec<_>>());
+        assert_eq!(t[0].plain_text(), PROSE);
+        assert_eq!(t[0].para.justify, justify);
+        assert!((t[0].para.space_before - space).abs() < 0.01, "{}", t[0].para.space_before);
+        let TextKind::Area { frame } = &t[0].kind else { panic!("{:?}", t[0].kind) };
+        let w = frame.to_bezpath().bounding_box().width();
+        assert!(w <= 120.5 && w > 100.0, "{w}");
+        let origin = t[0].xf * Point::ZERO;
+        assert!((origin.x - 20.0).abs() < 0.05, "{origin:?}");
+    }
+}
+
+#[test]
+fn justified_lines_come_back_as_area_type_only_with_their_word_gaps_alike() {
+    // "aa bb cc", "aa bb cc", "aa" with the file's spaces drawn, the wrapped lines 44 pt wide: "cc"
+    // ends at 64, and "bb" starts where both gaps are 4.87 pt wider than a space, or elsewhere.
+    let lines = |bb: f32| {
+        [
+            (20.0, 50.0, 10.0, "aa "),
+            (bb, 50.0, 10.0, "bb "),
+            (54.88, 50.0, 10.0, "cc "),
+            (20.0, 62.0, 10.0, "aa "),
+            (bb, 62.0, 10.0, "bb "),
+            (54.88, 62.0, 10.0, "cc "),
+            (20.0, 74.0, 10.0, "aa"),
+        ]
+    };
+    let t = texts(&import(&source_sans(&lines(36.95))).unwrap());
+    assert_eq!(t.len(), 1, "one object: {:?}", t.iter().map(TextObject::plain_text).collect::<Vec<_>>());
+    assert_eq!(t[0].plain_text(), "aa bb cc aa bb cc aa");
+    assert_eq!(t[0].para.justify, Justify::JustifyLeft);
+    // Gaps 1 and 8.74 pt wider than a space were set by hand: the lines keep their words in place.
+    let t = texts(&import(&source_sans(&lines(33.08))).unwrap());
+    assert_eq!(t.len(), 3, "{:?}", t.iter().map(TextObject::plain_text).collect::<Vec<_>>());
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+    let bb = (t[0].xf * laid.glyphs.iter().find(|g| g.byte == 3).unwrap().origin).x;
+    assert!((bb - 33.08).abs() < 0.05, "the second word starts where the file has it: {bb} vs 33.08");
+}
+
+#[test]
+fn wrapped_lines_a_frame_does_not_break_alike_stay_lines() {
+    // A line far short of the others.
+    let bytes = source_sans(&[(20.0, 50.0, 10.0, "One two three four five six "), (20.0, 62.0, 10.0, "a "), (20.0, 74.0, 10.0, "seven")]);
+    assert_eq!(texts(&import(&bytes).unwrap()).len(), 3);
+}
+
+#[test]
+fn centered_and_right_aligned_lines_wrapped_in_a_frame_come_back_as_area_type() {
+    for justify in [Justify::Center, Justify::Right, Justify::JustifyCenter, Justify::JustifyRight] {
+        let d = area_doc(PROSE, justify, 120.0, 4.0);
+        let t = texts(&round_trip(&d));
+        assert_eq!(t.len(), 1, "{justify:?}: one object: {:?}", plain(&t));
+        assert_eq!(t[0].plain_text(), PROSE);
+        assert_eq!(t[0].para.justify, justify);
+        assert!((t[0].para.space_before - 4.0).abs() < 0.01, "{justify:?}: {}", t[0].para.space_before);
+        assert!(matches!(t[0].kind, TextKind::Area { .. }), "{justify:?}: {:?}", t[0].kind);
+        for (got, want) in line_starts(&t[0]).iter().zip(line_starts(&texts(&d)[0])) {
+            assert!(got.distance(want) < 0.3, "{justify:?}: a line starts at {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// The text of each of `t`.
+fn plain(t: &[TextObject]) -> Vec<String> {
+    t.iter().map(TextObject::plain_text).collect()
+}
+
+/// Where the first glyph of each line of `t` is, on the page.
+fn line_starts(t: &TextObject) -> Vec<Point> {
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    laid.lines.iter().map(|l| t.xf * laid.glyphs[l.glyph_start].origin).collect()
+}
+
+/// How long Source Sans 3 sets `text` at `size`, the spaces ending it left out.
+fn set_width(text: &str, size: f64) -> f64 {
+    let t = TextObject::point(Point::ORIGIN, text.trim_end(), CharStyle { size, ..Default::default() });
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    laid.lines[0].x1 - laid.lines[0].x0
+}
+
+/// Lines of (y, text) set in 10 pt, `share` of each line's length left of x = 100 (0: left
+/// aligned, 0.5: centered, 1: right aligned).
+fn aligned<'a>(share: f64, lines: &[(f32, &'a str)]) -> Vec<(f32, f32, f32, &'a str)> {
+    lines.iter().map(|&(y, text)| ((100.0 - share * set_width(text, 10.0)) as f32, y, 10.0, text)).collect()
+}
+
+#[test]
+fn lines_sharing_an_edge_and_leading_come_back_as_one_point_type_object() {
+    // (#12833) None wrapped: each line ended with a Return.
+    for (share, justify) in [(0.0, Justify::Left), (0.5, Justify::Center), (1.0, Justify::Right)] {
+        for (rotated, step) in [(false, 12.0), (false, 15.0), (true, 12.0)] {
+            let lines = aligned(share, &[(50.0, "Hooks"), (50.0 + step, "Swivels"), (50.0 + step * 2.0, "Leads")]);
+            let t = texts(&import(&crate::tests_live_text::text_pdf(&lines, rotated)).unwrap());
+            assert_eq!(t.len(), 1, "{justify:?}, {step} apart, rotated {rotated}: one object, not a line each: {:?}", plain(&t));
+            assert_eq!(t[0].plain_text(), "Hooks\nSwivels\nLeads");
+            assert!(matches!(t[0].kind, TextKind::Point), "{:?}", t[0].kind);
+            assert_eq!(t[0].para.justify, justify);
+            // Auto leading is 120% of the size.
+            assert_eq!(t[0].first_style().leading, (step != 12.0).then_some(f64::from(step)));
+            let page = if rotated { Affine::new([0.0, 1.0, -1.0, 0.0, 150.0, 20.0]) } else { Affine::IDENTITY };
+            let starts = line_starts(&t[0]);
+            assert_eq!(starts.len(), 3);
+            for (got, line) in starts.iter().zip(&lines) {
+                let want = page * Point::new(line.0.into(), line.1.into());
+                assert!(got.distance(want) < 0.1, "{justify:?}: a line starts at {got:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn centered_lines_ending_in_spaces_a_frame_does_not_break_at_are_point_type() {
+    // "We are" fits a frame as wide as the last line: the spaces were typed before Returns.
+    let lines = aligned(0.5, &[(50.0, "We "), (62.0, "are "), (74.0, "open today")]);
+    let t = texts(&import(&source_sans(&lines)).unwrap());
+    assert_eq!(plain(&t), ["We\nare\nopen today"]);
+    assert!(matches!(t[0].kind, TextKind::Point), "{:?}", t[0].kind);
+    assert_eq!(t[0].para.justify, Justify::Center);
+}
+
+#[test]
+fn each_joined_line_keeps_its_own_spacing() {
+    // The second line's letters are 1 pt further apart.
+    let mut lines = vec![(20.0, 50.0, 10.0, "Hooks")];
+    let mut x = 20.0;
+    for c in ["o", "p", "e", "n"] {
+        lines.push((x, 62.0, 10.0, c));
+        x += set_width(c, 10.0) as f32 + 1.0;
+    }
+    let bytes = source_sans(&lines);
+    let t = texts(&import(&bytes).unwrap());
+    assert_eq!(plain(&t), ["Hooks\nopen"]);
+    let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t[0]);
+    let glyphs: Vec<_> = laid.glyphs.iter().filter(|g| g.byte > 5).collect();
+    assert_eq!(glyphs.len(), 4);
+    for (g, want) in glyphs.iter().zip(&lines[1..]) {
+        let at = (t[0].xf * g.origin).x;
+        assert!((at - f64::from(want.0)).abs() < 0.05, "a glyph is at {at}, not {}", want.0);
+    }
+}
+
+#[test]
+fn joined_lines_keep_the_font_the_file_carries() {
+    use craft::pdf::write::backend as krilla;
+    let mut pdf = krilla::Document::new();
+    let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(300.0, 200.0).unwrap());
+    let mut s = page.surface();
+    let font = krilla::text::Font::new(crate::tests_live_text::uninstalled_serif().into(), 0).unwrap();
+    for (y, text) in [(50.0, "Hooks"), (62.0, "Swivels"), (74.0, "Leads")] {
+        s.draw_text(krilla::geom::Point::from_xy(20.0, y), font.clone(), 10.0, text, false, krilla::text::TextDirection::Auto);
+    }
+    s.finish();
+    page.finish();
+    // The document holds the font's bytes.
+    let d = import(&pdf.finish().unwrap()).unwrap();
+    let t = texts(&d);
+    assert_eq!(plain(&t), ["Hooks\nSwivels\nLeads"]);
+    let db = vectorcraft_text::FontDb::global();
+    let laid = vectorcraft_text::layout(db, &t[0]);
+    let carried = laid.glyphs.iter().filter(|g| db.is_file_font(g.font_id)).count();
+    assert_eq!((carried, laid.glyphs.len()), (17, 17), "every glyph is the file's");
+}
+
+#[test]
+fn lines_join_only_when_all_the_fonts_the_file_carries_fit() {
+    use crate::import_text::LineFacts;
+    use vectorcraft_doc::{FileFont, FileFonts};
+
+    let fonts: Vec<_> = (0..65).map(|i| FileFont { family: format!("Font {i}"), style: "Regular".into(), key: format!("font{i}") }).collect();
+    let lines: Vec<_> = fonts
+        .iter()
+        .map(|font| {
+            let style = CharStyle { font_family: font.family.clone(), font_style: font.style.clone(), ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "H", style);
+            t.file_fonts = Some(Box::new(FileFonts::new(vec![font.clone()], "H")));
+            t
+        })
+        .collect();
+    let facts = LineFacts::default();
+    for (count, expected) in [(64, Some(fonts[..64].to_vec())), (65, None)] {
+        let texts: Vec<_> = lines[..count].iter().map(|t| (t, &facts)).collect();
+        let runs = lines[..count].iter().flat_map(|t| t.runs.clone()).collect();
+        let joined = crate::import_lines::joined(&texts, runs);
+        assert_eq!(joined.map(|t| t.file_fonts_in_use().to_vec()), expected);
+    }
+}
+
+#[test]
+fn lines_that_are_not_alike_stay_objects_of_their_own() {
+    // The second line's x, y and size, under one at 20, 50 in 10 pt.
+    let cases = [
+        ("no shared edge", (33.0, 62.0, 10.0)),
+        ("another size", (20.0, 62.0, 8.0)),
+        ("labels far apart", (20.0, 75.0, 10.0)),
+        ("one above the other", (20.0, 38.0, 10.0)),
+    ];
+    for (what, (x, y, size)) in cases {
+        let t = texts(&import(&source_sans(&[(20.0, 50.0, 10.0, "Hooks"), (x, y, size, "Swivels")])).unwrap());
+        assert_eq!(t.len(), 2, "{what}: {:?}", plain(&t));
+    }
+}
+
+/// Source Sans 3, with its width for `H`.
+const SOURCE_SANS_H: &str = "/Font << /F1 << /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding \
+                             /FirstChar 72 /LastChar 72 /Widths [652] >> >>";
+
+#[test]
+fn lines_join_where_one_object_draws_what_they_did() {
+    let fade = "/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> /G1 << /BM /Multiply >> >> /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 \
+                /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >> ";
+    for (what, state, step, want) in [
+        ("opaque lines apart", "", 12, 1),
+        ("opaque lines drawn over each other", "", 6, 1),
+        ("see-through lines apart", "/G0 gs", 12, 1),
+        // Each line shows through the other where they overlap; one object fades as a whole.
+        ("see-through lines drawn over each other", "/G0 gs", 6, 2),
+        ("blended lines apart", "/G1 gs", 12, 1),
+        ("blended lines drawn over each other", "/G1 gs", 6, 2),
+        ("stroked lines apart", "0 0 1 RG 0.5 w 2 Tr", 12, 1),
+        // The second line's letters cover the first one's stroke.
+        ("stroked lines drawn over each other", "0 0 1 RG 0.5 w 2 Tr", 6, 2),
+        // A gradient is fitted to the object it fills.
+        ("lines filled with a gradient", "/Pattern cs /P0 scn", 12, 2),
+    ] {
+        // Two lines ended by Returns, and one wrapped after its space.
+        for first in ["HHH", "HHH "] {
+            let content = format!("BT {state} /F1 10 Tf 20 60 Td ({first}) Tj 0 -{step} Td (HHH) Tj ET");
+            let page = PdfPage { resources: format!("{fade}{SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
+            let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+            assert_eq!(t.len(), want, "{what}, {first:?} first: {:?}", plain(&t));
+        }
+    }
+    // A heading filled with a gradient stays apart; the lines under it are one object.
+    let content = "BT /F1 10 Tf /Pattern cs /P0 scn 20 80 Td (Tackle) Tj 0 g 0 -12 Td (Hooks) Tj 0 -12 Td (Swivels) Tj 0 -12 Td (Leads) Tj ET";
+    let page = PdfPage { resources: format!("{fade}{HELVETICA}"), ..PdfPage::new(100.0, 100.0, content) };
+    assert_eq!(plain(&texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap())), ["Tackle", "Hooks\nSwivels\nLeads"]);
+}
+
+#[test]
+fn lines_filled_with_a_tiling_pattern_stay_lines() {
+    let p = first_extra(1);
+    let cell = crate::tests_import_fidelity::stream(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>",
+        "1 0 0 rg 0 0 5 5 re f",
+    );
+    let content = "BT /Pattern cs /P0 scn /F1 10 Tf 20 60 Td (H) Tj 0 -12 Td (H) Tj ET";
+    let page = PdfPage { resources: format!("/Pattern << /P0 {p} 0 R >> {SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf_with(&[page], &[&cell], None)).unwrap());
+    assert_eq!(plain(&t), ["H", "H"]);
+    assert_eq!(t.iter().filter(|t| matches!(t.first_style().fill, Paint::Pattern { .. })).count(), 2);
+}
+
+#[test]
+fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
+    for (first, second) in [(3, 3), (0, 1)] {
+        let content = format!("BT /F1 10 Tf {first} Tr 20 60 Td (HHH) Tj {second} Tr 0 -12 Td (HHH) Tj ET");
+        let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, &content) };
+        let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+        assert_eq!(plain(&t), ["HHH", "HHH"], "{first} Tr, {second} Tr");
+    }
+}
+
+#[test]
+fn lines_with_a_stroke_on_their_glyph_outlines_join_only_with_plain_paint() {
+    let gradient = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
+                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> /Extend [true true] >> >> >>";
+    // Each line is followed by its glyphs' outlines, stroked alike.
+    for (stroke, expected) in [("/Pattern CS /P0 SCN", vec!["Hi", "Hi"]), ("0 0 1 RG", vec!["Hi\nHi"])] {
+        let line = |y| {
+            format!("BT 1 0 0 rg /F1 24 Tf 10 {y} Td (Hi) Tj ET {stroke} 0.5 w {}{}", outline('H', 10.0, y), outline('i', 10.0 + 0.722 * 24.0, y))
+        };
+        let content = line(50.0) + &line(20.0);
+        let page = PdfPage { resources: format!("{gradient} {HELVETICA}"), ..PdfPage::new(100.0, 100.0, &content) };
+        let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), expected.len(), "{stroke}: {art:?}");
+        assert_eq!(plain(&texts(&d)), expected);
+        for n in art {
+            let [AppearanceItem::Stroke(st)] = n.appearance.items.as_slice() else { panic!("{:?}", n.appearance) };
+            if stroke.starts_with("/Pattern") {
+                assert!(matches!(st.paint, Paint::Gradient(_)));
+            } else {
+                assert_eq!(st.paint.color(), Some(Color::rgb(0.0, 0.0, 1.0)));
+            }
+            assert!((st.width - 0.5).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn unwrapped_lines_with_many_runs_join_in_blocks() {
+    use std::fmt::Write as _;
+
+    let mut content = String::new();
+    let mut expected = vec![];
+    for i in 0..600 {
+        let fill = if i % 2 == 0 { "1 0 0 rg" } else { "0 0 1 rg" };
+        let y = 7300 - i * 12;
+        write!(content, "BT {fill} /F1 10 Tf 20 {y} Td ({i}) Tj ET ").unwrap();
+        expected.push(i.to_string());
+    }
+    let page = PdfPage { resources: HELVETICA.into(), ..PdfPage::new(100.0, 7400.0, &content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+    assert!(t.len() > 1);
+    assert!(t.iter().any(|t| t.runs.len() > 1));
+    assert!(t.iter().all(|t| t.runs.len() <= 512));
+    assert_eq!(plain(&t).join("\n"), expected.join("\n"));
+}
+
+#[test]
+fn centered_wrapped_lines_with_many_runs_stay_lines() {
+    use std::fmt::Write as _;
+
+    // "H HH" fits a frame as wide as "HHHHH": the spaces were typed before Returns.
+    let mut content = String::new();
+    let mut expected = vec![];
+    for i in 0..600 {
+        let text = ["H", "HH", "HHHHH"][i % 3];
+        let x = 50.0 - text.len() as f64 * 3.26;
+        let y = 7300 - i * 12;
+        let fill = if i % 2 == 0 { "1 0 0 rg" } else { "0 0 1 rg" };
+        write!(content, "BT {fill} /F1 10 Tf {x} {y} Td ({text} ) Tj ET ").unwrap();
+        expected.push(text);
+    }
+    let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 7400.0, &content) };
+    let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+    assert_eq!(plain(&t).iter().map(|s| s.trim_end()).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn lines_with_different_stroke_weights_join_when_their_ink_is_apart() {
+    for (first, second, want) in [(7.0, 0.5, 1), (0.5, 7.0, 1), (7.0, 6.0, 2)] {
+        let content = format!("BT 0 0 1 RG 2 Tr /F1 10 Tf {first} w 20 60 Td (HHH) Tj {second} w 0 -12 Td (HHH) Tj ET");
+        let page = PdfPage { resources: SOURCE_SANS_H.to_string(), ..PdfPage::new(100.0, 100.0, &content) };
+        let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
+        assert_eq!(t.len(), want, "{first}, {second}: {:?}", plain(&t));
+    }
+}
+
+#[test]
+fn a_line_set_closer_to_the_lines_after_it_goes_with_them() {
+    let body = [(68.0, "Hooks"), (80.0, "Swivels"), (92.0, "Leads")];
+    // A title 18 pt above lines 12 pt apart.
+    let mut lines = aligned(0.0, &[(50.0, "Tackle")]);
+    lines.extend(aligned(0.0, &body));
+    assert_eq!(plain(&texts(&import(&source_sans(&lines)).unwrap())), ["Tackle", "Hooks\nSwivels\nLeads"]);
+    // Lines further from the ones before them than those are from each other.
+    let lines = aligned(0.0, &[(50.0, "Hooks"), (62.0, "Swivels"), (80.0, "Tackle"), (92.0, "Leads")]);
+    assert_eq!(plain(&texts(&import(&source_sans(&lines)).unwrap())), ["Hooks\nSwivels", "Tackle\nLeads"]);
+    // A title centered over the first of lines sharing their left edge, at their leading.
+    let title = 100.0 + (set_width("Hooks", 10.0) - set_width("Tackle box", 10.0)) / 2.0;
+    let mut lines = vec![(title as f32, 56.0, 10.0, "Tackle box")];
+    lines.extend(aligned(0.0, &body));
+    assert_eq!(plain(&texts(&import(&source_sans(&lines)).unwrap())), ["Tackle box", "Hooks\nSwivels\nLeads"]);
+}

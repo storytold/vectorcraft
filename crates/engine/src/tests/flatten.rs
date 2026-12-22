@@ -1,0 +1,1470 @@
+//! Object → Flatten Transparency (M3.91): atomic regions with the composited colours, rasterized
+//! complex regions, the options and presets, undo and the look of the result.
+
+use craft_geom::{BezPath, Point, Rect, Shape};
+use serde_json::{Value, json};
+use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_render::{Rendered, Renderer};
+
+use crate::tests_expand::{RANDOM_CASES, random_transforms};
+use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
+use crate::*;
+
+/// Colours here go through the process-wide colour settings, which the colour management tests
+/// change: one at a time with them.
+fn settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn session() -> Session {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s
+}
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap()
+}
+
+/// An unstroked rectangle filled with `color`.
+fn rect(s: &mut Session, x: f64, y: f64, w: f64, h: f64, color: &str) -> u64 {
+    let id = run(s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].as_u64().unwrap();
+    run(s, "paint.setFill", json!({"color": color, "ids": [id]}));
+    run(s, "paint.setStroke", json!({"none": true, "ids": [id]}));
+    id
+}
+
+fn node(s: &Session, id: u64) -> Node {
+    s.doc().unwrap().doc.node(NodeId(id)).unwrap().clone()
+}
+
+fn exists(s: &Session, id: u64) -> bool {
+    s.doc().unwrap().doc.node(NodeId(id)).is_some()
+}
+
+/// The document over white at 1 px per point.
+fn picture(s: &Session) -> Rendered {
+    Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+}
+
+fn flatten(s: &mut Session, p: Value) -> (Vec<u64>, u64, u64) {
+    let r = run(s, "object.flattenTransparency", p);
+    let ids = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    (ids, r["vector"].as_u64().unwrap(), r["rasterized"].as_u64().unwrap())
+}
+
+fn outline(n: &Node) -> BezPath {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.to_bezpath(),
+        NodeKind::Compound { children, .. } => children.iter().fold(BezPath::new(), |mut bp, c| {
+            bp.extend(outline(c));
+            bp
+        }),
+        _ => panic!("a region is a path: {}", n.kind_label()),
+    }
+}
+
+/// The flat-colour regions in a flattened group.
+fn regions(s: &Session, group: u64) -> Vec<Node> {
+    let g = node(s, group);
+    g.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })).map(|c| (**c).clone()).collect()
+}
+
+/// A pixel centre well inside `n` (2 pt from its edges).
+fn interior(n: &Node) -> Option<Point> {
+    let bp = outline(n);
+    let b = bp.bounding_box();
+    let inside = |p: Point| [(0.0, 0.0), (2.0, 0.0), (-2.0, 0.0), (0.0, 2.0), (0.0, -2.0)].iter().all(|(dx, dy)| bp.winding(p + (*dx, *dy)) != 0);
+    (b.y0.floor() as i32..b.y1.ceil() as i32)
+        .flat_map(|y| (b.x0.floor() as i32..b.x1.ceil() as i32).map(move |x| Point::new(x as f64 + 0.5, y as f64 + 0.5)))
+        .find(|p| inside(*p))
+}
+
+/// A region's colour over white, as 8-bit RGB.
+fn shown(n: &Node) -> [u8; 3] {
+    let AppearanceItem::Fill(f) = &n.appearance.items[0] else { panic!("a region has one fill") };
+    let [r, g, b] = f.paint.color().unwrap().to_rgb();
+    let a = n.opacity;
+    let q = |v: f32| ((v * a + 1.0 - a) * 255.0).round() as u8;
+    [q(r), q(g), q(b)]
+}
+
+fn pixel(img: &Rendered, p: Point) -> [u8; 3] {
+    let [r, g, b, _] = img.pixel(p.x as u32, p.y as u32);
+    [r, g, b]
+}
+
+/// Every region of `group` shows the colour `before` had inside it, within `tol`/255: 1 where the
+/// renderer composites once, 2 where it rounds a group's 8-bit pixels again (the regions' own
+/// colours are exact).
+fn assert_regions_match(s: &Session, before: &Rendered, group: u64, tol: u8, what: &str) {
+    let regions = regions(s, group);
+    assert!(!regions.is_empty(), "{what}: no regions");
+    for r in &regions {
+        let Some(p) = interior(r) else { continue };
+        let (want, got) = (pixel(before, p), shown(r));
+        assert!(want.iter().zip(got).all(|(a, b)| a.abs_diff(b) <= tol), "{what}: at {p:?} the art showed {want:?}, the region has {got:?}");
+    }
+}
+
+/// Share of pixels whose colour moved by more than 8/255.
+fn changed(a: &Rendered, b: &Rendered) -> f64 {
+    let n = a
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.pixels.as_chunks::<4>().0)
+        .filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > 8))
+        .count();
+    n as f64 / (a.pixels.len() / 4) as f64
+}
+
+/// Our synthetic clipping type has a painted frame larger than its glyph and transparent art.
+fn painted_type_clip(layer: bool) -> (Session, NodeId) {
+    let mut s = session();
+    let id =
+        run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"}))["id"].as_u64().unwrap();
+    let root = s
+        .edit("Clipping fixture", |d, _| {
+            let mut text = d.node(NodeId(id)).unwrap().clone();
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            for run in &mut t.runs {
+                run.style.stroke = Paint::solid(Color::BLACK);
+                run.style.stroke_width = 1.0;
+            }
+            t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(
+                Paint::solid(Color::from_hex("#ff0000").unwrap()),
+                Paint::solid(Color::from_hex("#00ff00").unwrap()),
+                4.0,
+            )));
+            let mut art = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)),
+                vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#0000ff").unwrap()), Paint::None, 0.0),
+            );
+            art.opacity = 0.5;
+            let mut clip = if layer {
+                Node::layer(d.alloc_id(), "Clipping type", vectorcraft_doc::LayerColor::Preset(0))
+            } else {
+                Node::group(d.alloc_id(), vec![])
+            };
+            *clip.children_mut().unwrap() = vec![Arc::new(text), Arc::new(art)];
+            clip.set_clips(true);
+            // Keep the clipping layer inside an object so the same traversal sees both kinds.
+            let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            let id = root.id;
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(root)];
+            Ok(id)
+        })
+        .unwrap();
+    (s, root)
+}
+
+fn assert_painted_type_clip(before: &Rendered, after: &Rendered) {
+    let outside = before.pixel(140, 100);
+    assert!(outside[0] > outside[2], "the frame paints outside the glyph without the clipped blue artwork");
+    assert_eq!(after.pixel(140, 100), before.pixel(140, 100), "frame paint must not enlarge the glyph clip");
+    let stroke = before.pixel(20, 100);
+    assert!(stroke[1] > stroke[0] && stroke[1] > stroke[2], "the frame stroke paints outside the glyph");
+    assert_eq!(after.pixel(20, 100), stroke, "retain the painted frame stroke");
+    assert!(changed(before, after) < 0.02, "retain the glyph artwork and frame paint order");
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (mut s, root) = painted_type_clip(layer);
+        let before = picture(&s);
+        let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [root.0], "preset": "high"}));
+        assert!(vector > 0 && rasterized == 0, "solid artwork stays vector");
+        assert_painted_type_clip(&before, &picture(&s));
+    }
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region_for_export() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (s, _) = painted_type_clip(layer);
+        let before = picture(&s);
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let doc = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        let after = Renderer::new().render_region(&doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        assert_painted_type_clip(&before, &after);
+    }
+}
+
+#[test]
+fn two_half_transparent_rects_give_three_regions_with_their_pixels() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#ff0000");
+    let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [a, b], "opacity": 50}));
+    let before = picture(&s);
+    let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [a, b]}));
+    assert_eq!((ids.len(), vector, rasterized), (1, 3, 0));
+    assert!(!exists(&s, a) && !exists(&s, b), "the objects are replaced");
+    let rs = regions(&s, ids[0]);
+    assert_eq!(rs.len(), 3);
+    assert!(rs.iter().all(|r| r.opacity == 1.0 && r.has_default_transparency()), "regions are opaque");
+    assert_regions_match(&s, &before, ids[0], 1, "50% rects");
+    // Red alone over white is pink; blue over red over white is purple.
+    let at = |p: Point| rs.iter().find(|r| outline(r).winding(p) != 0).map(shown).unwrap();
+    assert_eq!(at(Point::new(30.0, 30.0)), [255, 128, 128]);
+    assert!(at(Point::new(85.0, 85.0)).iter().zip([128, 64, 191]).all(|(x, y)| x.abs_diff(y) <= 1), "{:?}", at(Point::new(85.0, 85.0)));
+    assert_eq!(s.doc().unwrap().selection.objects, vec![NodeId(ids[0])]);
+}
+
+#[test]
+fn every_blend_mode_flattens_to_its_pixels() {
+    let _settings = settings_lock();
+    for mode in BlendMode::ALL {
+        // Normal at full opacity is no transparency: nothing to flatten.
+        for opacity in if mode == BlendMode::Normal { &[70][..] } else { &[100, 70][..] } {
+            let mut s = session();
+            let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#cc6633");
+            let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#4d99e6");
+            run(&mut s, "transparency.set", json!({"ids": [b], "blend": mode.label(), "opacity": opacity}));
+            let before = picture(&s);
+            let (ids, vector, _) = flatten(&mut s, json!({"ids": [a, b]}));
+            assert_eq!(vector, 3, "{mode:?}");
+            // The renderer rounds the blended source again before mixing it in by its opacity.
+            assert_regions_match(&s, &before, ids[0], 2, &format!("{mode:?} at {opacity}%"));
+            // The overlap is the reference formula's colour.
+            let [r, g, b] = [0xcc, 0x66, 0x33].map(|v| v as f32 / 255.0);
+            let src = [0x4d, 0x99, 0xe6].map(|v| v as f32 / 255.0);
+            let want = vectorcraft_color::blend::composite(mode, [r, g, b, 1.0], [src[0], src[1], src[2], *opacity as f32 / 100.0]);
+            let overlap = regions(&s, ids[0]).into_iter().find(|r| outline(r).winding(Point::new(85.0, 85.0)) != 0).unwrap();
+            let got = shown(&overlap);
+            assert!((0..3).all(|i| (want[i] * 255.0 - got[i] as f32).abs() <= 0.5 + 1e-3), "{mode:?} at {opacity}%: {got:?} vs {want:?}");
+        }
+    }
+}
+
+#[test]
+fn groups_flatten_as_they_composite() {
+    let _settings = settings_lock();
+    type Setup = fn(&mut Session, u64, u64, u64);
+    let cases: [(&str, Setup); 8] = [
+        ("group with its own fill", |s, _, b, c| {
+            run(s, "select.set", json!({"ids": [b, c]}));
+            let g = run(s, "object.group", json!({}))["id"].clone();
+            run(s, "appearance.addFill", json!({"ids": [g]}));
+            run(s, "appearance.setItem", json!({"ids": [g], "index": 0, "color": "#ffff00", "opacity": 50, "blend": "Multiply"}));
+        }),
+        ("knockout shape", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+            run(s, "transparency.set", json!({"ids": [c], "opacity": 40, "knockoutShape": true}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"knockout": "on"}));
+        }),
+        ("knockout group", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [b, c], "opacity": 50}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"knockout": "on"}));
+        }),
+        ("non-isolated group with opacity", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [c], "blend": "Multiply"}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"opacity": 60}));
+        }),
+        ("isolated group", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [c], "blend": "Difference"}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"opacity": 80, "isolate": true}));
+        }),
+        ("blending group with blending content", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [c], "blend": "Multiply"}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"blend": "Screen", "opacity": 90}));
+        }),
+        ("non-isolated knockout group", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+            run(s, "transparency.set", json!({"ids": [c], "blend": "Multiply", "opacity": 80}));
+            run(s, "select.set", json!({"ids": [b, c]}));
+            run(s, "object.group", json!({}));
+            run(s, "transparency.set", json!({"knockout": "on"}));
+        }),
+        ("clip group", |s, _, b, c| {
+            run(s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+            let e = run(s, "shape.ellipse", json!({"x": 40, "y": 40, "width": 120, "height": 120}))["id"].clone();
+            run(s, "select.set", json!({"ids": [b, c, e]}));
+            run(s, "object.clippingMask.make", json!({}));
+        }),
+    ];
+    for (what, setup) in cases {
+        let mut s = session();
+        let a = rect(&mut s, 0.0, 80.0, 200.0, 40.0, "#33aa55");
+        let b = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#e04020");
+        let c = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#2060e0");
+        setup(&mut s, a, b, c);
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (ids, vector, rasterized) = flatten(&mut s, json!({}));
+        assert!(ids.len() == 1 && vector >= 3 && rasterized == 0, "{what}: {ids:?} {vector} {rasterized}");
+        assert_regions_match(&s, &before, ids[0], 2, what);
+        assert!(changed(&before, &picture(&s)) < 0.02, "{what}: the look changed");
+    }
+}
+
+#[test]
+fn balance_trades_vector_regions_for_an_image() {
+    let _settings = settings_lock();
+    let setup = || {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#ff8000");
+        let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#0080ff");
+        run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50, "blend": "Multiply"}));
+        (s, a, b)
+    };
+    let (mut s, a, b) = setup();
+    assert_eq!(flatten(&mut s, json!({"ids": [a, b], "balance": 100})).1, 3);
+    let (mut s, a, b) = setup();
+    let before = picture(&s);
+    let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [a, b], "balance": 0, "clipComplexRegions": true, "lineArtPpi": 144}));
+    assert_eq!((vector, rasterized), (0, 1));
+    let g = node(&s, ids[0]);
+    let clip = &g.children().unwrap()[0];
+    assert!(clip.clips(), "clipped to the regions");
+    let NodeKind::Image(im) = &clip.children().unwrap()[1].kind else { panic!("an image") };
+    assert!(im.width >= 300, "at the line art resolution: {}", im.width);
+    assert!(changed(&before, &picture(&s)) < 0.02);
+    // Unclipped, the image is a plain rectangle.
+    let (mut s, a, b) = setup();
+    let (ids, ..) = flatten(&mut s, json!({"ids": [a, b], "balance": 0, "clipComplexRegions": false}));
+    assert!(matches!(node(&s, ids[0]).children().unwrap()[0].kind, NodeKind::Image(_)));
+    assert!(changed(&before, &picture(&s)) < 0.02);
+    // In between, a group splitting into more regions than the balance allows is rasterized.
+    let (mut s, a, b) = setup();
+    assert_eq!(flatten(&mut s, json!({"ids": [a, b], "balance": 5})).2, 1);
+}
+
+/// The balance's region limit, `10^(balance/20)` rounded down, is the most regions a group keeps.
+#[test]
+fn the_region_limit_is_the_most_regions_the_balance_keeps() {
+    use crate::cmd::FlattenOptions;
+    for balance in [0.0, 1.0, 5.0, 16.0, 17.0, 20.0, 40.0, 60.0, 75.0, 99.0, 99.99, 100.0] {
+        for clip in [false, true] {
+            let o = FlattenOptions::from_params(&json!({"balance": balance, "clipComplexRegions": clip})).unwrap();
+            match o.region_limit() {
+                Some(n) => {
+                    assert!(!o.rasterize_all(n) && o.rasterize_all(n + 1), "balance {balance}: limit {n}");
+                    assert!(!clip, "balance {balance}: a limit with Clip Complex Regions");
+                }
+                None => assert!(clip || balance <= 0.0 || balance >= 100.0, "balance {balance}: no limit"),
+            }
+        }
+    }
+}
+
+/// A row of four half-transparent rectangles splits into 7 regions. Under the balance's region
+/// limit (10), at it (7), just over it (6) and far over it (1), Flatten Transparency, the flattened
+/// document and the EPS file come out as they do when every region is built.
+#[test]
+fn groups_over_the_region_limit_flatten_as_with_every_region_built() {
+    use crate::cmd::FlattenOptions;
+    use crate::cmd::flatten::{flatten_document, with_every_region as every};
+    let _settings = settings_lock();
+    let setup = || {
+        let mut s = session();
+        let ids: Vec<u64> = (0..4).map(|k| rect(&mut s, 10.0 + 30.0 * f64::from(k), 10.0, 40.0, 60.0, "#ff8000")).collect();
+        run(&mut s, "transparency.set", json!({"ids": ids, "opacity": 50}));
+        (s, ids)
+    };
+    let eps = |s: &mut Session, balance: u32| {
+        let r = run(s, "document.exportEps", json!({"flattener": {"balance": balance}, "previewFormat": "none", "thumbnails": false}));
+        let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+        String::from_utf8_lossy(&bytes).lines().filter(|l| !l.contains("CreationDate")).collect::<Vec<_>>().join("\n")
+    };
+    for (balance, vector, rasterized) in [(20, 7, 0), (17, 7, 0), (16, 0, 1), (5, 0, 1)] {
+        let (mut s, _) = setup();
+        let o = FlattenOptions::from_params(&json!({"balance": balance})).unwrap();
+        let src = s.doc().unwrap().doc.clone();
+        let flat = flatten_document(&src, &o).unwrap();
+        assert!(flat == every(|| flatten_document(&src, &o).unwrap()), "balance {balance}: flattened document");
+        assert_eq!(eps(&mut s, balance), every(|| eps(&mut s, balance)), "balance {balance}: EPS");
+        let (mut s, ids) = setup();
+        let got = flatten(&mut s, json!({"ids": ids, "balance": balance}));
+        assert_eq!((got.1, got.2), (vector, rasterized), "balance {balance}");
+        let (mut t, ids) = setup();
+        let want = every(|| flatten(&mut t, json!({"ids": ids, "balance": balance})));
+        assert_eq!(got, want, "balance {balance}");
+        // The two documents were made apart, so their creation times can differ.
+        let (a, b) = (&s.doc().unwrap().doc, &t.doc().unwrap().doc);
+        assert!(a.layers == b.layers && a.images == b.images, "balance {balance}: Flatten Transparency");
+    }
+}
+
+/// A red-to-blue gradient fill of `kind` on `id`.
+fn red_to_blue(s: &mut Session, id: u64, kind: &str) {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+    run(s, "paint.setFill", json!({"ids": [id], "gradient": {"kind": kind, "stops": stops}}));
+}
+
+/// The gradient paints of the regions in a flattened group.
+fn region_gradients(s: &Session, group: u64) -> Vec<vectorcraft_color::GradientPaint> {
+    regions(s, group)
+        .iter()
+        .filter_map(|n| match &n.appearance.items[0] {
+            AppearanceItem::Fill(f) => match &f.paint {
+                Paint::Gradient(g) => Some((**g).clone()),
+                _ => None,
+            },
+            AppearanceItem::Stroke(_) => None,
+        })
+        .collect()
+}
+
+/// A conic gradient under a half-transparent object is rasterized; the flat areas stay vector.
+#[test]
+fn gradients_rasterize_and_flat_areas_stay_vector() {
+    let _settings = settings_lock();
+    for clip in [true, false] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+        red_to_blue(&mut s, g, "conic");
+        let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
+        run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [g, t], "preset": "high", "clipComplexRegions": clip}));
+        assert_eq!(rasterized, 1, "clip {clip}");
+        assert!(vector >= 1, "the green alone stays vector (clip {clip})");
+        assert_regions_match(&s, &before, ids[0], 1, "gradient");
+        assert!(changed(&before, &picture(&s)) < 0.02, "clip {clip}");
+    }
+}
+
+/// A linear or radial gradient under a half-transparent object becomes regions of gradients: the
+/// gradient alone, and its colors under the object, with no image, and the look stays.
+#[test]
+fn linear_and_radial_gradients_under_transparency_stay_gradients() {
+    let _settings = settings_lock();
+    for kind in ["linear", "radial"] {
+        for clip in [true, false] {
+            let mut s = session();
+            let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+            red_to_blue(&mut s, g, kind);
+            let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
+            run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+            let before = picture(&s);
+            let ((ids, vector, rasterized), preparations) = crate::cmd::flatten::with_source_preparations(|| {
+                flatten(&mut s, json!({"ids": [g, t], "preset": "high", "clipComplexRegions": clip}))
+            });
+            assert_eq!(preparations, 1, "one source preparation shared by both gradient regions");
+            assert_eq!((rasterized, vector), (0, 3), "{kind}, clip {clip}");
+            let grads = region_gradients(&s, ids[0]);
+            assert_eq!(grads.len(), 2, "{kind}, clip {clip}: the gradient alone and under the green");
+            let want = if kind == "linear" { vectorcraft_color::GradientKind::Linear } else { vectorcraft_color::GradientKind::Radial };
+            assert!(grads.iter().all(|p| p.gradient.kind == want), "{kind}");
+            assert!(changed(&before, &picture(&s)) < 0.005, "{kind}, clip {clip}");
+        }
+    }
+}
+
+/// A gradient whose stop opacity changes along it gets stops added until the colors over white
+/// stay within a level of the art's; one whose colors change too often to follow with 256 stops
+/// is rasterized.
+#[test]
+fn a_gradient_with_changing_opacity_gets_the_stops_it_needs() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff", "opacity": 0}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let before = picture(&s);
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+    let n = grad.gradient.stops.len();
+    assert!(n > 2 && n <= 256, "{n} stops");
+    assert!(grad.gradient.stops.iter().all(|st| st.opacity >= 1.0), "opaque over white");
+    assert!(changed(&before, &picture(&s)) < 0.005);
+    // 200 stops that swap color and opacity at each: past 256 stops, it stays an image.
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops: Vec<Value> = (0..200)
+        .map(|k| json!({"offset": f64::from(k) / 199.0, "color": if k % 2 == 0 { "#ff0000" } else { "#0000ff" }, "opacity": if k % 2 == 0 { 100 } else { 0 }}))
+        .collect();
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+}
+
+/// Over a gradient, art in a blend mode whose result bends sharply with the colors under it
+/// (Difference, then Darken) leaves the gradient's regions rasterized; art in Multiply or Screen
+/// composites smoothly, so its region becomes a gradient. Both keep their look.
+#[test]
+fn gradients_under_sharp_blend_modes_are_rasterized_and_under_multiply_stay_gradients() {
+    let _settings = settings_lock();
+    let setup = |modes: &[(&str, &str)]| {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        let stops = json!([{"offset": 0, "color": "#000000"}, {"offset": 1, "color": "#ffffff"}]);
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        let mut ids = vec![g];
+        for (color, mode) in modes {
+            let t = rect(&mut s, 10.0, 10.0, 180.0, 100.0, color);
+            run(&mut s, "transparency.set", json!({"ids": [t], "blend": mode}));
+            ids.push(t);
+        }
+        (s, ids)
+    };
+    let (mut s, ids) = setup(&[("#202020", "Difference"), ("#191919", "Darken")]);
+    let before = picture(&s);
+    let (_, vector, rasterized) = flatten(&mut s, json!({"ids": ids, "preset": "high"}));
+    assert_eq!((vector, rasterized), (0, 1));
+    assert!(changed(&before, &picture(&s)) < 0.02);
+    for mode in ["Multiply", "Screen"] {
+        let (mut s, ids) = setup(&[("#80c0ff", mode)]);
+        let before = picture(&s);
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": ids, "preset": "high"}));
+        assert_eq!((vector, rasterized), (1, 0), "{mode}");
+        assert_eq!(region_gradients(&s, ids[0]).len(), 1, "{mode}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "{mode}");
+    }
+}
+
+#[test]
+fn flattened_nearly_constant_gradients_keep_their_interior_color() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#fbffff", "opacity": 20}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let paints = region_gradients(&s, ids[0]);
+    assert!(!paints.is_empty(), "the interior differs from the first stop by more than the flattening tolerance");
+    let ramp = vectorcraft_color::gradient::Ramp::new(&paints[0].gradient, &Color::to_rgb);
+    let got = ramp.at(0.5)[0];
+    let want = 1.0 - (1.0 - (1.0 + 251.0 / 255.0) / 2.0) * 0.6;
+    assert!((got - want).abs() <= 1.0 / 255.0, "red {got}, expected {want}");
+}
+
+#[test]
+fn flattened_knockout_gradients_match_the_rendered_backdrop() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let blue = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#0000ff");
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ff0000");
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000", "opacity": 0}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "blend": "Multiply"}));
+    let group = run(&mut s, "object.group", json!({"ids": [g]}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [group], "knockout": "on"}));
+    let before = picture(&s);
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [blue, group], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let after = picture(&s);
+    for x in [55.0, 100.0, 145.0] {
+        let p = Point::new(x, 60.0);
+        let (want, got) = (pixel(&before, p), pixel(&after, p));
+        let error = want.into_iter().zip(got).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+        assert!(error <= 3, "{p:?}: {got:?}, expected {want:?}");
+    }
+}
+
+#[test]
+fn flattened_gradients_ignore_disjoint_and_covered_sharp_blends() {
+    let _settings = settings_lock();
+    for covered in [false, true] {
+        let mut s = session();
+        let sharp = rect(&mut s, if covered { 10.0 } else { 130.0 }, 10.0, 60.0, 100.0, "#202020");
+        run(&mut s, "transparency.set", json!({"ids": [sharp], "blend": "Difference"}));
+        let g = rect(&mut s, 10.0, 10.0, 60.0, 100.0, "#ff0000");
+        red_to_blue(&mut s, g, "linear");
+        let group = run(&mut s, "object.group", json!({"ids": [sharp, g]}))["id"].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [group], "preset": "high"}));
+        assert_eq!(rasterized, 0, "covered {covered}");
+        assert!(!region_gradients(&s, ids[0]).is_empty(), "covered {covered}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "covered {covered}");
+    }
+}
+
+/// Two linear gradient fills on a half-transparent object stay rasterized.
+#[test]
+fn two_gradient_fills_on_a_transparent_object_stay_rasterized() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    run(&mut s, "appearance.addFill", json!({"ids": [g]}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+}
+
+/// A gradient placed inside its rectangle, with two stops at each end: past each end of its vector
+/// the rectangle keeps showing what it showed there.
+#[test]
+fn a_flattened_gradient_keeps_the_outer_stops_of_its_hard_ends() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    let stops = json!([
+        {"offset": 0, "color": "#ffff00"},
+        {"offset": 0, "color": "#ff0000"},
+        {"offset": 1, "color": "#0000ff", "opacity": 50},
+        {"offset": 1, "color": "#00ff00"}
+    ]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "paint.setGradientGeom", json!({"ids": [g], "start": [60, 50], "end": [140, 50]}));
+    let before = picture(&s);
+    let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1, "hard endpoint padding stays in the image");
+    let after = picture(&s);
+    for x in [20, 180] {
+        let (a, b) = (pixel(&before, Point::new(f64::from(x), 60.0)), pixel(&after, Point::new(f64::from(x), 60.0)));
+        let off = a.iter().zip(b).map(|(a, b)| a.abs_diff(b)).fold(0, u8::max);
+        assert!(off <= 2, "at x {x}: {a:?} before, {b:?} after");
+    }
+    assert!(changed(&before, &after) < 0.005);
+}
+
+/// In a CMYK document, a gradient under a half-transparent object becomes gradients of CMYK stops;
+/// a black-only gradient stays black only.
+#[test]
+fn a_cmyk_document_s_flattened_gradient_has_cmyk_stops() {
+    let _settings = settings_lock();
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    let t = rect(&mut s, 80.0, 80.0, 100.0, 100.0, "#20c040");
+    run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+    let before = picture(&s);
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g, t], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let grads = region_gradients(&s, ids[0]);
+    assert!(!grads.is_empty());
+    assert!(grads.iter().flat_map(|g| &g.gradient.stops).all(|st| matches!(st.color, Color::Cmyk { .. })));
+    assert!(changed(&before, &picture(&s)) < 0.01);
+    // Black ink from 0% to 100% at half opacity: every stop is black ink alone.
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"}));
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    let stops = json!([{"offset": 0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 0, "y": 0, "k": 100}}]);
+    run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient region") };
+    assert!(!grad.gradient.stops.is_empty());
+    let (mut smallest, mut largest) = (f32::INFINITY, f32::NEG_INFINITY);
+    for st in &grad.gradient.stops {
+        let Color::Cmyk { c, m, y, k } = st.color else { panic!("a CMYK stop: {:?}", st.color) };
+        assert!(c.max(m).max(y) < 1e-3 && k <= 0.5 + 1e-3, "{:?}", st.color);
+        smallest = smallest.min(k);
+        largest = largest.max(k);
+    }
+    assert!(largest >= 0.45, "largest K: {largest}");
+    assert!(smallest <= 0.05, "smallest K: {smallest}");
+}
+
+/// A rasterized area is stored as a PNG written with fast compression: its zlib header (RFC 1950)
+/// gives compression level 0, the fastest.
+#[test]
+fn rasterized_areas_are_png_with_fast_compression() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "conic");
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 1);
+    let mut keys = vec![];
+    node(&s, ids[0]).walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            keys.push(im.key.clone());
+        }
+    });
+    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+    let png = &s.doc().unwrap().doc.images[key].bytes;
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "a PNG");
+    let mut at = 8;
+    let level = loop {
+        let (Some(len), Some(kind)) = (png.get(at..at + 4), png.get(at + 4..at + 8)) else { panic!("a PNG with image data") };
+        if kind == b"IDAT" {
+            break png[at + 9] >> 6;
+        }
+        at += 12 + u32::from_be_bytes(len.try_into().unwrap()) as usize;
+    };
+    assert_eq!(level, 0, "zlib FLEVEL of the stored PNG");
+}
+
+#[test]
+fn a_long_rasterized_area_is_placed_whole() {
+    let _settings = settings_lock();
+    let mut s = session();
+    // 5569 pt long: more than the renderer's 32,768 pixels a side at the 64 Mpx limit's scale.
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 5569.0, "#000000");
+    red_to_blue(&mut s, g, "conic");
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 40}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "lineArtPpi": 1200, "gradientPpi": 1200}));
+    assert_eq!(rasterized, 1);
+    let mut placed = vec![];
+    node(&s, ids[0]).walk(&mut |c| {
+        if let NodeKind::Image(im) = &c.kind {
+            placed.push((im.height, im.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)))));
+        }
+    });
+    let [(height, b)] = placed[..] else { panic!("one image: {placed:?}") };
+    assert!(height <= vectorcraft_render::MAX_RASTER_SIDE, "{height} pixels");
+    assert!(b.y0 <= 10.0 && b.y1 >= 5579.0, "the image covers the strip: {b:?}");
+}
+
+#[test]
+fn flatten_says_when_an_image_could_not_be_decoded() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let cut = place_undecodable_png(&mut s).0;
+    let t = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#20c040");
+    run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+    let r = run(&mut s, "object.flattenTransparency", json!({"ids": [cut, t]}));
+    assert!(warns_undecoded(&r), "{r}");
+    assert_eq!(r["rasterized"], 1, "the image area is still flattened: {r}");
+}
+
+#[test]
+fn flatten_is_one_undo_step() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#ff0000");
+    let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+    let steps = s.doc().unwrap().history.undo.len();
+    let doc = s.doc().unwrap().doc.clone();
+    flatten(&mut s, json!({"ids": [a, b]}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Flatten Transparency");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc.layers, doc.layers);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!exists(&s, a));
+}
+
+/// Flattening a document for export in which two objects have the same id (a damaged file)
+/// removes both objects and puts one group in their place.
+#[test]
+fn flattening_objects_that_share_an_id_removes_both() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#ff0000");
+    let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [a, b], "opacity": 50}));
+    let mut doc = (*s.doc().unwrap().doc).clone();
+    doc.node_mut(NodeId(b)).unwrap().id = NodeId(a);
+    let flat = crate::cmd::flatten::flatten_document(&doc, &crate::cmd::FlattenOptions::default()).unwrap().unwrap();
+    let art = flat.layers[0].children().unwrap();
+    assert_eq!(art.len(), 1, "one group where the two objects were");
+    assert!(matches!(art[0].kind, NodeKind::Group { .. }) && art[0].id != NodeId(a));
+}
+
+/// A blurred fill draws nothing while it is hidden: the see-through art over its object still
+/// flattens to vector regions, and an object its blur would reach when shown is left alone.
+#[test]
+fn a_hidden_blurred_fill_is_not_rasterized_and_reaches_nothing() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 60.0, 60.0, "#ff0000");
+    let b = rect(&mut s, 40.0, 40.0, 60.0, 60.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+    let near = rect(&mut s, 105.0, 10.0, 20.0, 20.0, "#00ff00");
+    run(&mut s, "appearance.addFill", json!({"ids": [b]}));
+    let row = node(&s, b).appearance.items.len() - 1;
+    run(&mut s, "effect.apply", json!({"ids": [b], "item": row, "effect": "blur.gaussian", "params": {"radius": 10}}));
+    run(&mut s, "appearance.setItem", json!({"ids": [b], "index": row, "visible": false}));
+    let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [a, b, near]}));
+    assert_eq!((vector, rasterized), (3, 0));
+    assert!(exists(&s, near), "the opaque object beside it stays");
+}
+
+#[test]
+fn objects_without_transparency_stay_unless_outlined() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#ff0000");
+    run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
+    let far = rect(&mut s, 120.0, 120.0, 50.0, 50.0, "#00ff00");
+    run(&mut s, "paint.setStroke", json!({"color": "#000000", "ids": [far]}));
+    let text = run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].as_u64().unwrap();
+    // Nothing transparent: nothing happens.
+    let steps = s.doc().unwrap().history.undo.len();
+    let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [far, text]}));
+    assert_eq!((ids, vector, rasterized, s.doc().unwrap().history.undo.len()), (vec![far, text], 0, 0, steps));
+    // The transparent rectangle is flattened; the others keep their ids.
+    let (ids, vector, _) = flatten(&mut s, json!({"ids": [a, far, text]}));
+    assert_eq!(vector, 1);
+    assert!(exists(&s, far) && exists(&s, text) && !exists(&s, a) && ids.contains(&far) && ids.contains(&text));
+    // On request, type and strokes are outlined too.
+    let (ids, ..) = flatten(&mut s, json!({"ids": [far, text], "textToOutlines": true, "strokesToOutlines": true}));
+    assert!(!exists(&s, far) && !exists(&s, text) && ids.len() == 2);
+    for id in ids {
+        node(&s, id).walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_)), "type is outlined");
+            assert!(c.appearance.stroke().is_none_or(|st| st.paint.is_none()), "strokes are outlined");
+        });
+    }
+}
+
+/// A row of opaque rectangles 1.5 pt apart (closer than twice the antialiasing margin), with a
+/// see-through one touching each end: only the two next to a see-through one are flattened, and
+/// the document looks the same.
+#[test]
+fn opaque_art_that_touches_only_opaque_art_stays() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let under = rect(&mut s, 0.0, 50.0, 10.0, 10.0, "#2060c0");
+    run(&mut s, "transparency.set", json!({"ids": [under], "opacity": 50}));
+    let row: Vec<u64> = (1..15).map(|i| rect(&mut s, 11.5 * f64::from(i), 50.0, 10.0, 10.0, "#e04010")).collect();
+    let over = rect(&mut s, 11.5 * 15.0, 50.0, 10.0, 10.0, "#20a040");
+    run(&mut s, "transparency.set", json!({"ids": [over], "opacity": 50, "blend": "Multiply"}));
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (ids, vector, rasterized) = flatten(&mut s, json!({}));
+    assert_eq!((vector, rasterized), (4, 0), "two groups of two regions each");
+    let (ends, kept) = (row[0], row.last().copied().unwrap());
+    assert!(!exists(&s, under) && !exists(&s, over) && !exists(&s, ends) && !exists(&s, kept));
+    assert!(row[1..row.len() - 1].iter().all(|id| exists(&s, *id) && ids.contains(id)), "the rest of the row stays");
+    assert_eq!(ids.len(), row.len() - 2 + 2);
+    let diff = changed(&before, &picture(&s));
+    assert!(diff == 0.0, "{:.2}% of the pixels changed", diff * 100.0);
+}
+
+/// Opaque art between a see-through object's group and the top of that group, painting over a
+/// member, joins the group (along a chain too), so it still paints over it; opaque art under the
+/// group stays.
+#[test]
+fn opaque_art_the_group_would_move_under_joins_it() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let d = rect(&mut s, 40.0, 80.0, 25.0, 40.0, "#f0d000");
+    let a = rect(&mut s, 60.0, 50.0, 45.0, 40.0, "#e01010");
+    let b = rect(&mut s, 20.0, 20.0, 45.0, 35.0, "#10a010");
+    let c = rect(&mut s, 0.0, 0.0, 25.0, 25.0, "#1010e0");
+    let t = rect(&mut s, 100.0, 50.0, 40.0, 40.0, "#000000");
+    run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 50}));
+    let before = picture(&s);
+    let (ids, ..) = flatten(&mut s, json!({"ids": [d, a, b, c, t]}));
+    assert!(exists(&s, d) && ids.contains(&d), "the art under the group stays");
+    assert!([a, b, c, t].iter().all(|id| !exists(&s, *id)), "the others are flattened together");
+    // Where B paints over A, and C over B, they still do.
+    for p in [Point::new(62.5, 52.5), Point::new(22.5, 22.5), Point::new(62.5, 85.5), Point::new(102.5, 70.5)] {
+        assert_eq!(pixel(&picture(&s), p), pixel(&before, p), "at {p:?}");
+    }
+    assert!(changed(&before, &picture(&s)) == 0.0);
+}
+
+#[test]
+fn outlined_type_keeps_its_underline() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let text = run(&mut s, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].as_u64().unwrap();
+    run(&mut s, "text.setFormat", json!({"ids": [text], "underline": true}));
+    let (ids, ..) = flatten(&mut s, json!({"ids": [text], "textToOutlines": true}));
+    // "Hi" has no ink below its baseline (y 150): the outlines reach the bar under it.
+    let b = node(&s, ids[0]).geometric_bounds().unwrap();
+    assert!(b.y1 > 151.0, "{b:?}");
+}
+
+/// Flattening transparent type that runs over several lines gives a group per line, each holding
+/// that line's regions (#5252).
+#[test]
+fn flattening_multiline_transparent_text_gives_one_group_per_line() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let text =
+        run(&mut s, "text.create", json!({"x": 10, "y": 40, "text": "First line\nSecond line\nThird line", "size": 24}))["id"].as_u64().unwrap();
+    run(&mut s, "transparency.set", json!({"ids": [text], "opacity": 50}));
+    let NodeKind::Text(t) = &node(&s, text).kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let baselines: Vec<f64> = layout.baselines().iter().map(|(a, _)| (t.xf * *a).y).collect();
+    assert_eq!(baselines.len(), 3, "{baselines:?}");
+    let before = picture(&s);
+    let (ids, vector, _) = flatten(&mut s, json!({"ids": [text]}));
+    assert_eq!(ids.len(), 1);
+    assert!(vector > 0);
+    let g = node(&s, ids[0]);
+    let lines: Vec<&std::sync::Arc<Node>> = g.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Group { .. })).collect();
+    assert_eq!(lines.len(), 3, "expected one group per line, got {} children", g.children().unwrap().len());
+    for (line, y) in lines.iter().zip(&baselines) {
+        let b = line.geometric_bounds().unwrap();
+        assert!(b.y0 > y - 24.0 && b.y1 < y + 10.0, "line at baseline {y} has bounds {b:?}");
+        assert_regions_match(&s, &before, line.id.0, 2, "line");
+    }
+}
+
+#[test]
+fn outlined_type_keeps_its_gradient_on_the_outlines_its_transform_effect_moves() {
+    let _settings = settings_lock();
+    // "IIII" at 80 pt with its baseline at (x, y), its characters filled with a red-to-blue gradient
+    // that runs left to right, with a Transform effect of `params` if any.
+    let typed = |x: f64, y: f64, params: Option<Value>| {
+        let mut s = session();
+        let t = run(&mut s, "text.create", json!({"x": x, "y": y, "text": "IIII", "size": 80}))["id"].as_u64().unwrap();
+        let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
+        run(&mut s, "paint.setFill", json!({"ids": [t], "gradient": {"kind": "linear", "stops": stops}}));
+        if let Some(params) = params {
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": params, "ids": [t], "item": null}));
+        }
+        (s, t)
+    };
+    let mut diffs = vec![];
+    // The effect moves the type 30 pt right (along the gradient) or 20 pt down (across it). Type
+    // laid out at the moved baseline is the reference.
+    for (dx, dy) in [(30.0, 0.0), (0.0, 20.0)] {
+        let reference = picture(&typed(10.0 + dx, 150.0 + dy, None).0);
+        let (mut s, t) = typed(10.0, 150.0, Some(json!({"moveH": dx, "moveV": dy})));
+        flatten(&mut s, json!({"ids": [t], "textToOutlines": true}));
+        diffs.push(changed(&picture(&s), &reference));
+        // The outlines draw the same after the document is saved and opened again.
+        let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+        diffs.push(changed(&Renderer::new().render_region(&back, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true), &reference));
+    }
+    assert!(diffs.iter().all(|&d| d < 0.0002), "shares of the pixels that changed: {diffs:?}");
+}
+
+/// Random in a Transform effect takes its seed from the object's id. Each of [`random_transforms`]'
+/// objects at 50% opacity draws as the canvas drew it with its geometry effects baked, as Flatten
+/// Transparency bakes them first, and after Flatten Transparency, within the seams between its
+/// regions (the same objects without Random change 1.4% to 2.3% of the pixels).
+#[test]
+fn flattened_art_keeps_the_random_transforms_the_canvas_drew() {
+    let _settings = settings_lock();
+    let mut diffs = vec![];
+    for case in RANDOM_CASES {
+        let mut s = session();
+        let id = random_transforms(&mut s, case);
+        run(&mut s, "transparency.set", json!({"ids": [id.0], "opacity": 50}));
+        let before = picture(&s);
+        let baked = vectorcraft_render::effects::bake_document(&s.doc().unwrap().doc).unwrap();
+        let baked = Renderer::new().render_region(&baked, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        flatten(&mut s, json!({"ids": [id.0]}));
+        diffs.push((case, changed(&before, &baked), changed(&before, &picture(&s))));
+    }
+    assert!(diffs.iter().all(|&(_, baked, flat)| baked == 0.0 && flat < 0.03), "shares of the pixels that changed: {diffs:?}");
+}
+
+#[test]
+fn preserve_alpha_composites_over_nothing() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#ff0000");
+    run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
+    let before = picture(&s);
+    let (ids, ..) = flatten(&mut s, json!({"ids": [a], "preserveAlpha": true}));
+    let r = &regions(&s, ids[0])[0];
+    assert_eq!((r.opacity, r.appearance.fill_paint()), (0.5, Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+    assert_regions_match(&s, &before, ids[0], 1, "preserve alpha");
+    // Over white by default: opaque pink.
+    run(&mut s, "edit.undo", json!({}));
+    let (ids, ..) = flatten(&mut s, json!({"ids": [a]}));
+    let r = &regions(&s, ids[0])[0];
+    assert_eq!((r.opacity, shown(r)), (1.0, [255, 128, 128]));
+}
+
+/// With Preserve Alpha a half-transparent gradient keeps its colors and gets stops at half
+/// opacity; over white its stops are opaque and lighter.
+#[test]
+fn preserve_alpha_keeps_a_gradient_s_alpha_in_its_stops() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preserveAlpha": true}));
+    assert_eq!(rasterized, 0);
+    let stops_near = |s: &Session, id: u64, want: [([f32; 3], f32); 2]| {
+        let [grad] = &region_gradients(s, id)[..] else { panic!("one gradient region") };
+        let got: Vec<([f32; 3], f32)> = grad.gradient.stops.iter().map(|st| (st.color.to_rgb(), st.opacity)).collect();
+        let near = |(c, a): &([f32; 3], f32), (d, b): &([f32; 3], f32)| (a - b).abs() < 1e-3 && c.iter().zip(d).all(|(x, y)| (x - y).abs() < 1e-3);
+        assert!(got.len() == 2 && got.iter().zip(&want).all(|(g, w)| near(g, w)), "{got:?}");
+    };
+    stops_near(&s, ids[0], [([1.0, 0.0, 0.0], 0.5), ([0.0, 0.0, 1.0], 0.5)]);
+    run(&mut s, "edit.undo", json!({}));
+    let (ids, ..) = flatten(&mut s, json!({"ids": [g]}));
+    stops_near(&s, ids[0], [([1.0, 0.5, 0.5], 1.0), ([0.5, 0.5, 1.0], 1.0)]);
+}
+
+#[test]
+fn single_paints_keep_their_colour_and_overprint() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 100.0, 100.0, "#000000");
+    run(&mut s, "paint.setFill", json!({"ids": [a], "color": {"c": 0, "m": 100, "y": 50, "k": 0}}));
+    run(&mut s, "object.setOverprint", json!({"ids": [a], "fill": true}));
+    let b = rect(&mut s, 60.0, 60.0, 100.0, 100.0, "#0000ff");
+    run(&mut s, "transparency.set", json!({"ids": [b], "opacity": 50}));
+    let cmyk_region = |s: &Session, ids: &[u64]| regions(s, ids[0]).into_iter().find(|r| outline(r).winding(Point::new(30.0, 30.0)) != 0).unwrap();
+    let (ids, ..) = flatten(&mut s, json!({"ids": [a, b]}));
+    let r = cmyk_region(&s, &ids);
+    let AppearanceItem::Fill(f) = &r.appearance.items[0] else { panic!() };
+    assert!(matches!(f.paint.color(), Some(Color::Cmyk { .. })) && f.overprint, "{:?}", f);
+    run(&mut s, "edit.undo", json!({}));
+    let (ids, ..) = flatten(&mut s, json!({"ids": [a, b], "preserveOverprints": false}));
+    let r = cmyk_region(&s, &ids);
+    let AppearanceItem::Fill(f) = &r.appearance.items[0] else { panic!() };
+    assert!(matches!(f.paint.color(), Some(Color::Rgb { .. })) && !f.overprint);
+}
+
+#[test]
+fn options_come_from_presets_and_params() {
+    let _settings = settings_lock();
+    use crate::cmd::FlattenOptions;
+    let high = FlattenOptions::preset("High Resolution").unwrap();
+    assert_eq!((high.balance, high.line_art_ppi, high.clip_complex_regions), (100.0, 1200.0, true));
+    assert_eq!(FlattenOptions::default(), FlattenOptions::preset("medium").unwrap());
+    assert_ne!(FlattenOptions::preset("low"), FlattenOptions::preset("medium"));
+    let o = FlattenOptions::from_params(&json!({"preset": "low", "balance": 40, "options": {"antiAlias": false}})).unwrap();
+    assert_eq!((o.balance, o.gradient_ppi, o.anti_alias), (40.0, 150.0, false));
+    for bad in [json!({"preset": "ultra"}), json!({"balance": 120}), json!({"lineArtPpi": 0}), json!({"balance": "lots"})] {
+        assert!(FlattenOptions::from_params(&bad).is_err(), "{bad}");
+    }
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 50.0, 50.0, "#ff0000");
+    run(&mut s, "transparency.set", json!({"ids": [a], "opacity": 50}));
+    assert!(s.execute("object.flattenTransparency", &json!({"ids": [a], "balance": -1})).is_err());
+    run(&mut s, "select.none", json!({}));
+    assert!(s.execute("object.flattenTransparency", &json!({})).is_err(), "nothing to flatten");
+    let r = run(&mut s, "object.flattenTransparency", json!({"ids": [a], "preset": "high"}));
+    assert_eq!(r["options"]["lineArtPpi"], 1200.0);
+}
+
+#[test]
+fn a_mixed_scene_looks_the_same_flattened() {
+    let _settings = settings_lock();
+    for preset in FlattenPresets::ALL {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#ffcc00");
+        let r = rect(&mut s, 30.0, 30.0, 80.0, 80.0, "#3355cc");
+        run(&mut s, "paint.setStroke", json!({"color": "#000000", "ids": [r]}));
+        run(&mut s, "stroke.set", json!({"weight": 8, "ids": [r]}));
+        run(&mut s, "transparency.set", json!({"ids": [r], "opacity": 60}));
+        let t = run(&mut s, "text.create", json!({"x": 40, "y": 170, "text": "Hi", "size": 48, "color": "#e01010"}))["id"].clone();
+        run(&mut s, "transparency.set", json!({"ids": [t], "opacity": 70, "blend": "Multiply"}));
+        let e = run(&mut s, "shape.ellipse", json!({"x": 120, "y": 40, "width": 60, "height": 60}))["id"].clone();
+        run(&mut s, "paint.setFill", json!({"color": "#20a040", "ids": [e]}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "ids": [e]}));
+        let m = rect(&mut s, 130.0, 130.0, 40.0, 40.0, "#8040c0");
+        run(&mut s, "transparency.set", json!({"ids": [m], "opacity": 50}));
+        run(&mut s, "select.set", json!({"ids": [m]}));
+        let sym = run(&mut s, "symbol.new", json!({"name": "Half"}))["id"].as_u64().unwrap();
+        assert!(matches!(node(&s, sym).kind, NodeKind::SymbolInstance { .. }));
+        let before = picture(&s);
+        run(&mut s, "select.all", json!({}));
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"preset": preset, "lineArtPpi": 216, "gradientPpi": 144}));
+        assert!(ids.len() == 1 && rasterized == 1, "{preset}: the shadow is rasterized ({ids:?}, {rasterized})");
+        assert!(preset == "low" || vector > 4, "{preset}: {vector} regions");
+        let mut kinds = vec![];
+        node(&s, ids[0]).walk(&mut |c| kinds.push(c.kind_label()));
+        assert!(!kinds.iter().any(|k| ["Type", "Symbol"].contains(k)), "{preset}: {kinds:?}");
+        let diff = changed(&before, &picture(&s));
+        assert!(diff < 0.03, "{preset}: {:.1}% of the pixels changed", diff * 100.0);
+    }
+}
+
+struct FlattenPresets;
+impl FlattenPresets {
+    const ALL: [&'static str; 3] = crate::cmd::FlattenOptions::PRESETS;
+}
+
+#[test]
+fn opacity_masks_are_rasterized_with_their_look() {
+    let _settings = settings_lock();
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 200.0, 200.0, "#ffffff");
+    let a = rect(&mut s, 20.0, 20.0, 160.0, 160.0, "#d02060");
+    let m = rect(&mut s, 40.0, 40.0, 120.0, 120.0, "#000000");
+    run(
+        &mut s,
+        "paint.setFill",
+        json!({"ids": [m], "gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}}),
+    );
+    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [a, m]}));
+    assert!(node(&s, a).extras().mask.is_some());
+    let before = picture(&s);
+    run(&mut s, "select.all", json!({}));
+    let (ids, _, rasterized) = flatten(&mut s, json!({"lineArtPpi": 144}));
+    assert_eq!((ids.len(), rasterized), (1, 1));
+    let mut masks = 0;
+    node(&s, ids[0]).walk(&mut |c| masks += c.extras().mask.is_some() as usize);
+    assert_eq!(masks, 0, "no transparency is left");
+    assert!(changed(&before, &picture(&s)) < 0.02);
+}
+
+#[test]
+fn flattened_constant_gradients_ignore_redundant_source_stops() {
+    let _settings = settings_lock();
+    for varying in [false, true] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        let stops: Vec<_> = (0..300)
+            .map(|i| {
+                json!({"offset": f64::from(i) / 299.0,
+            "color": if varying && i % 2 == 0 { "#0000ff" } else { "#ff0000" }})
+            })
+            .collect();
+        run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let before = picture(&s);
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high", "clipComplexRegions": true}));
+        if varying {
+            assert!(rasterized > 0, "a genuinely large output still uses an image");
+        } else {
+            assert_eq!(rasterized, 0);
+            assert!(region_gradients(&s, ids[0]).is_empty(), "one solid color");
+            assert!(changed(&before, &picture(&s)) < 0.005);
+        }
+    }
+}
+
+#[test]
+fn flattened_knockout_coverage_does_not_hide_a_sharp_blend() {
+    let _settings = settings_lock();
+    for knockout in ["on", "off"] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        red_to_blue(&mut s, g, "linear");
+        let difference = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#202020");
+        run(&mut s, "transparency.set", json!({"ids": [difference], "blend": "Difference"}));
+        let blue = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#0000ff");
+        let white = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#ffffff");
+        run(&mut s, "transparency.set", json!({"ids": [white], "opacity": 50}));
+        let group = run(&mut s, "object.group", json!({"ids": [blue, white]}))["id"].as_u64().unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [group], "isolate": true, "knockout": knockout}));
+        let before = picture(&s);
+        let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g, difference, group], "preset": "high"}));
+        assert_eq!(rasterized > 0, knockout == "on", "{knockout}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "{knockout}");
+    }
+}
+
+#[test]
+fn flattened_solid_cover_keeps_its_spot_and_overprint() {
+    let _settings = settings_lock();
+    for (opacity, preserve) in [(100, true), (50, true), (100, false)] {
+        let mut s = session();
+        let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+        red_to_blue(&mut s, g, "linear");
+        if opacity == 50 {
+            let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#ff0000"}]);
+            run(&mut s, "paint.setFill", json!({"ids": [g], "gradient": {"kind": "linear", "stops": stops}}));
+        }
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let cover = rect(&mut s, 80.0, 10.0, 110.0, 100.0, "#000000");
+        run(&mut s, "swatch.new", json!({"name": "Test Ink", "color": {"c": 0, "m": 100, "y": 50, "k": 0}, "spot": true}));
+        run(&mut s, "paint.setFill", json!({"ids": [cover], "swatch": "Test Ink"}));
+        run(&mut s, "object.setOverprint", json!({"ids": [cover], "fill": true}));
+        run(&mut s, "transparency.set", json!({"ids": [cover], "opacity": opacity}));
+        let original = node(&s, cover).appearance.items[0].paint().clone();
+        let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g, cover], "preset": "high", "preserveOverprints": preserve}));
+        assert_eq!(rasterized, 0);
+        let r = regions(&s, ids[0]).into_iter().find(|r| outline(r).winding(Point::new(100.0, 60.0)) != 0).unwrap();
+        let AppearanceItem::Fill(f) = &r.appearance.items[0] else { panic!("fill") };
+        assert!(matches!(f.paint, Paint::Solid { .. }), "constant composites stay solid");
+        let keep_original = opacity == 100 && preserve;
+        assert_eq!(f.paint == original, keep_original);
+        assert_eq!(f.overprint, keep_original);
+    }
+}
+
+#[test]
+fn flattened_near_duplicate_endpoint_uses_the_emitted_span_color() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+    red_to_blue(&mut s, g, "linear");
+    {
+        let n = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(g)).unwrap();
+        let AppearanceItem::Fill(f) = &mut n.appearance.items[0] else { panic!("fill") };
+        let Paint::Gradient(p) = &mut f.paint else { panic!("gradient") };
+        p.gradient.stops = vec![
+            vectorcraft_color::GradientStop::new(0.0, Color::rgb(1.0, 1.0, 1.0)),
+            vectorcraft_color::GradientStop::new(0.0, Color::rgb(0.9964, 1.0, 1.0)),
+            vectorcraft_color::GradientStop { opacity: 0.2, ..vectorcraft_color::GradientStop::new(1.0, Color::rgb(0.982, 1.0, 1.0)) },
+        ];
+    }
+    let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+    assert_eq!(rasterized, 0);
+    let [grad] = &region_gradients(&s, ids[0])[..] else { panic!("one gradient") };
+    let ramp = vectorcraft_color::gradient::Ramp::new(&grad.gradient, &Color::to_rgb);
+    for i in 1..100 {
+        let t = i as f32 / 100.0;
+        let red = 0.9964 + (0.982 - 0.9964) * t;
+        let alpha = 1.0 - 0.8 * t;
+        let want = red * alpha + 1.0 - alpha;
+        assert!((ramp.at(t)[0] - want).abs() <= 1.0 / 255.0, "at {t}: {:?}, expected {want}", ramp.at(t));
+    }
+}
+
+#[test]
+fn flattened_spread_gradients_rasterize_when_writer_runs_are_capped() {
+    let _settings = settings_lock();
+    for kind in ["linear", "radial"] {
+        for spread in ["repeat", "reflect", "pad"] {
+            for repeats in [1, 100] {
+                let mut s = session();
+                let g = rect(&mut s, 10.0, 10.0, 300.0, 30.0, "#000000");
+                run(
+                    &mut s,
+                    "paint.setFill",
+                    json!({"ids": [g], "gradient": {
+                        "kind": kind, "spread": spread, "repeats": repeats, "start": [10, 25], "end": [110, 25],
+                        "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]
+                    }}),
+                );
+                run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+                let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+                let capped = spread != "pad" && repeats == 100;
+                assert_eq!(rasterized > 0, capped, "{kind} {spread} {repeats}");
+                assert_eq!(region_gradients(&s, ids[0]).is_empty(), capped);
+            }
+        }
+    }
+    // Runs can fit while their combined stops exceed the writer's separate stop budget.
+    for count in [2, 100] {
+        let mut s = session();
+        let g = rect(&mut s, 0.0, 10.0, 200.0, 30.0, "#000000");
+        let stops: Vec<_> = (0..count)
+            .map(|i| {
+                json!({"offset": i as f64 / (count - 1) as f64,
+            "color": if i % 2 == 0 { "#ff0000" } else { "#0000ff" }})
+            })
+            .collect();
+        run(
+            &mut s,
+            "paint.setFill",
+            json!({"ids": [g], "gradient": {"kind": "linear", "spread": "repeat", "repeats": 100,
+            "start": [0, 25], "end": [100, 25], "stops": stops}}),
+        );
+        run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+        let (_, _, rasterized) = flatten(&mut s, json!({"ids": [g], "preset": "high"}));
+        assert_eq!(rasterized > 0, count > 2, "{count} stops in each of 200 runs");
+    }
+}
+
+#[test]
+fn flattened_gradients_keep_overprint_only_for_unchanged_source_samples() {
+    let _settings = settings_lock();
+    for mode in ["rgb", "cmyk"] {
+        for constant in [false, true] {
+            for (preserve, alpha, opacity, backdrop) in
+                [(true, false, 100, false), (false, false, 100, false), (true, false, 50, false), (true, true, 50, false), (true, true, 50, true)]
+            {
+                let mut s = session();
+                run(&mut s, "file.new", json!({"width": 200, "height": 200, "colorMode": mode}));
+                let mut inputs = vec![];
+                if backdrop {
+                    inputs.push(rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#00ff00"));
+                }
+                let g = rect(&mut s, 10.0, 10.0, 180.0, 100.0, "#000000");
+                run(
+                    &mut s,
+                    "paint.setFill",
+                    json!({"ids": [g], "gradient": {"kind": "linear", "stops": [
+            {"offset": 0, "color": "#ff0000", "opacity": opacity}, {"offset": 1, "color": if constant {"#ff0000"} else {"#0000ff"}, "opacity": opacity}]}}),
+                );
+                run(&mut s, "object.setOverprint", json!({"ids": [g], "fill": true}));
+                // This disjoint child makes the group require flattening without altering the gradient.
+                let trigger = rect(&mut s, 10.0, 150.0, 20.0, 20.0, "#000000");
+                run(&mut s, "transparency.set", json!({"ids": [trigger], "opacity": 50}));
+                inputs.extend([g, trigger]);
+                let group = run(&mut s, "object.group", json!({"ids": inputs}))["id"].as_u64().unwrap();
+                let (ids, _, rasterized) =
+                    flatten(&mut s, json!({"ids": [group], "preset": "high", "preserveOverprints": preserve, "preserveAlpha": alpha}));
+                assert_eq!(rasterized, 0);
+                let kept: Vec<_> = regions(&s, ids[0])
+                    .into_iter()
+                    .filter_map(|r| match &r.appearance.items[0] {
+                        AppearanceItem::Fill(f) if outline(&r).winding(Point::new(100.0, 60.0)) != 0 => Some(f.overprint),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!kept.is_empty());
+                assert!(
+                    kept.iter().all(|v| *v == (preserve && (opacity == 100 || alpha) && !backdrop)),
+                    "{preserve} {alpha} {opacity} {backdrop}: {kept:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        for paint in ["none", "fill", "stroke", "both"] {
+            for hidden in [false, true] {
+                let mut s = session();
+                let g = rect(&mut s, 20.0, 20.0, 160.0, 160.0, "#000000");
+                red_to_blue(&mut s, g, "linear");
+                run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+                let clip = rect(&mut s, 40.0, 40.0, 120.0, 120.0, "#000000");
+                let group = run(&mut s, "object.clippingMask.make", json!({"ids": [g, clip]}))["id"].as_u64().unwrap();
+                if paint == "fill" || paint == "both" {
+                    run(&mut s, "paint.setFill", json!({"ids": [clip], "color": "#00ff00"}));
+                }
+                if paint == "stroke" || paint == "both" {
+                    run(&mut s, "paint.setStroke", json!({"ids": [clip], "color": "#00ff00"}));
+                    run(&mut s, "stroke.set", json!({"ids": [clip], "weight": 16}));
+                }
+                let inner = group;
+                let group = if hidden {
+                    let outer = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#000000");
+                    run(&mut s, "object.clippingMask.make", json!({"ids": [group, outer]}))["id"].as_u64().unwrap()
+                } else {
+                    group
+                };
+                if layer {
+                    let mut kind = s.doc().unwrap().doc.layers[0].kind.clone();
+                    let NodeKind::Layer { children, clip: clips, .. } = &mut kind else { panic!("layer") };
+                    let mut child = node(&s, inner);
+                    *children = child.children().unwrap().to_vec();
+                    *clips = true;
+                    child.kind = kind;
+                    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                    child.id = d.alloc_id();
+                    d.node_mut(NodeId(inner)).unwrap().kind = NodeKind::Group { children: vec![std::sync::Arc::new(child)], clip: false };
+                }
+                let before = picture(&s);
+                let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [group], "preset": "high"}));
+                assert!(changed(&before, &picture(&s)) < 0.005, "layer {layer}, {paint}, hidden {hidden}: clipping paint changed");
+                if hidden {
+                    assert_eq!(rasterized, 0, "an outer clip hides all the art");
+                } else if paint == "none" {
+                    assert_eq!(rasterized, 0, "an unpainted clip keeps vector fitting");
+                    assert!(!region_gradients(&s, ids[0]).is_empty());
+                } else {
+                    assert!(rasterized > 0, "painted clips retain the raster fallback");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_distorted_repeater_with_effects_of_its_own_keeps_its_boundary_effects() {
+    let _settings = settings_lock();
+    for own in [("distort.transform", json!({"moveV": 90})), ("stylize.dropShadow", json!({}))] {
+        for clipped in [false, true] {
+            let what = format!("{}, clipped {clipped}", own.0);
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            // The same effect on the group Expand makes of the Repeater, which carries the boundary's.
+            run(&mut s, "object.repeat.expand", json!({"ids": [id]}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            let expanded = picture(&s);
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "effect.apply", json!({"ids": [id], "effect": own.0, "params": own.1}));
+            assert!(matches!(node(&s, id).kind, NodeKind::Repeat(_)), "{what}: the Repeater is live again");
+            let live = picture(&s);
+            assert!(changed(&live, &expanded) < 0.005, "{what}: the canvas leaves out the boundary's effect ({})", changed(&live, &expanded));
+            let past_boundary =
+                (0..200u32).flat_map(|y| (120..200u32).map(move |x| (x, y))).filter(|&(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the boundary's effect moves the copies on the canvas");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let baked = Renderer::new().render_region(&baked, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+            assert!(changed(&live, &baked) < 0.005, "{what}: the baked copies moved ({})", changed(&live, &baked));
+        }
+    }
+}
+
+/// Flattening for EPS draws a distorted Repeater that did not fit in the export's allowance with
+/// its distortion, so the file needs no warning about it.
+#[test]
+fn flattening_for_eps_keeps_the_distortion_of_a_repeater_that_stays_live() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+    let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 90}}));
+    run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary, "distorted": true}));
+    let doc = s.doc().unwrap().doc.clone();
+    let page = Rect::new(0.0, 0.0, 200.0, 200.0);
+    let o = crate::cmd::flatten::FlattenOptions { preserve_alpha: false, ..Default::default() };
+    let flat = || crate::cmd::flatten::flatten_expanded_noting_in(&doc, &o, &[page]).unwrap().0;
+    let flat = vectorcraft_render::effects::with_repeater_allowance(0, flat).unwrap_or_else(|| panic!("the Repeater is flattened"));
+    let live = |l| vectorcraft_render::effects::holds_distorted_repeater(&flat, l, Default::default());
+    assert!(!flat.layers.iter().any(|l| live(l)), "no Repeater stays live");
+    let drawn = Renderer::new().render_region(&flat, page, 1.0, true);
+    let live = picture(&s);
+    let past_boundary = (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).any(|(x, y)| live.pixel(x, y)[..3] != [255, 255, 255]);
+    assert!(past_boundary, "the distortion moves the copies past the boundary");
+    // The copies become an image, whose edges are sampled again here.
+    assert!(changed(&live, &drawn) < 0.05, "the flattened copies moved ({})", changed(&live, &drawn));
+}
+
+#[test]
+fn a_distorted_repeater_flattens_and_exports_where_its_boundary_effects_draw_the_copies() {
+    let _settings = settings_lock();
+    let render = |d: &vectorcraft_doc::Document| Renderer::new().render_region(d, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    for transform in [json!({"moveH": 80}), json!({"moveH": 80, "scaleH": 50, "scaleV": 50})] {
+        for clipped in [false, true] {
+            let what = format!("{transform}, clipped {clipped}");
+            let mut s = session();
+            let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0, "#ffffff");
+            let art = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#ff0000");
+            s.edit("Move Boundary Appearance", |doc, _| {
+                doc.node_mut(NodeId(boundary)).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "distort.transform".into(),
+                    params: transform.clone(),
+                    visible: true,
+                });
+                Ok(())
+            })
+            .unwrap();
+            let id = run(&mut s, "object.repeater.make", json!({"ids": [boundary, art], "boundary": boundary}))["id"].as_u64().unwrap();
+            run(&mut s, "object.repeater.options", json!({"ids": [id], "distorted": true, "clipped": clipped}));
+            run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+            run(&mut s, "attributes.set", json!({"ids": [id], "url": "https://example.com/r"}));
+            s.edit("Knockout Group", |doc, _| {
+                doc.node_mut(NodeId(id)).unwrap().knockout = vectorcraft_doc::Knockout::On;
+                Ok(())
+            })
+            .unwrap();
+            let before = picture(&s);
+            let past_boundary =
+                (0..200u32).flat_map(|y| (110..200u32).map(move |x| (x, y))).filter(|&(x, y)| before.pixel(x, y)[..3] != [255, 255, 255]).count();
+            assert!(past_boundary > 0, "{what}: the moved copies draw past the boundary");
+            let doc = s.doc().unwrap().doc.clone();
+            let baked = vectorcraft_render::effects::bake_document(&doc).unwrap();
+            let copies = baked.node(NodeId(id)).unwrap();
+            assert!(!matches!(copies.kind, NodeKind::Repeat(_)), "{what}: baking expands the Repeater");
+            assert_eq!(copies.knockout, vectorcraft_doc::Knockout::Off, "{what}: the copies do not knock each other out");
+            // The Repeater draws the distortion it stored, also once the boundary has no effects.
+            let mut stored = vectorcraft_doc::Document::clone(&doc);
+            stored.node_mut(NodeId(boundary)).unwrap().appearance.effects.clear();
+            let baked = vectorcraft_render::effects::bake_document(&stored).unwrap();
+            assert!(changed(&before, &render(&baked)) < 0.005, "{what}: the stored distortion is baked");
+            let svg = vectorcraft_svg::export(&doc, &Default::default());
+            assert!(svg.contains("xlink:href=\"https://example.com/r\""), "{what}: the SVG keeps the Repeater's link");
+            let pdf = vectorcraft_pdf::export(&doc, &Default::default()).unwrap();
+            for (format, out) in [("SVG", vectorcraft_svg::import(&svg).unwrap()), ("PDF", vectorcraft_pdf::import(&pdf).unwrap())] {
+                let exported = render(&out);
+                assert!(changed(&before, &exported) < 0.01, "{what}, {format}: the exported copies moved ({})", changed(&before, &exported));
+            }
+            let (_, _, rasterized) = flatten(&mut s, json!({"ids": [id]}));
+            assert_eq!(rasterized, 0, "{what}: the moved copies flatten to vector regions");
+            let after = picture(&s);
+            assert!(changed(&before, &after) < 0.005, "{what}: the flattened copies moved ({})", changed(&before, &after));
+        }
+    }
+}

@@ -27,22 +27,59 @@
 //! - `tiff`: the TIFF preview.
 //! - `import`: the PostScript interpreter.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
+//! - `ppd`: PostScript Printer Description files ([`parse_ppd`]): page sizes and imageable areas.
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
+//! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
+//!   ([`export_ai_editing`], [`ai_private_data`]).
+//! - `ai_ops`: the path and line style operators those two write.
+//! - `ai_graph`: the records of a live graph those two write around its group.
+//! - `gradient_key`: the key those two find gradient definitions by.
+//! - [`dcs`]: DCS files, an EPS file with one program per printing plate, read for placing.
+#![doc(test(attr(deny(unsafe_code))))]
 
+mod ai_editing;
+mod ai_graph;
+mod ai_ops;
+pub mod dcs;
+mod gradient_key;
 mod import;
 mod latin;
 mod legacy_ai;
+mod ppd;
 mod print;
 mod ps;
 mod scene;
 mod tiff;
 
-pub use import::{Imported, POSTSCRIPT_ERRORS, ai_alone, family_style, import, import_trusting, import_with, is_loss, layered_ai, page};
-pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai};
-pub use print::{PrintJob, PrintPage, print};
+pub use ai_editing::{
+    AiEditingOptions, AiEditingOutput, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing, private_data as ai_private_data,
+};
+#[cfg(any(test, feature = "work-count"))]
+pub use import::blend_work;
+pub use import::{
+    AiLayers, Imported, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, POSTSCRIPT_ERRORS, PageFonts, STYLES_UNREAD, ai_alone, ai_alone_decoded,
+    ai_alone_decoded_with_fonts, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with, ai_layers_alone, ai_layers_alone_decoded,
+    ai_layers_alone_decoded_with_fonts, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai,
+    import_names, import_trusting, import_with, is_graphic_style_tile_loss, is_loss, layered_ai, layered_ai_from, page, page_widths_note,
+};
+pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
+pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
+pub use print::{DataFormat, PrintFonts, PrintJob, PrintPage, print};
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
+
+#[cfg(any(test, feature = "work-count"))]
+std::thread_local! {
+    /// Included EPS files parsed by open checks on this thread.
+    pub(crate) static INCLUDED_EPS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Included EPS files parsed by open checks on this thread, for tests that count work instead of timing it.
+#[cfg(any(test, feature = "work-count"))]
+pub fn included_eps_reads() -> usize {
+    INCLUDED_EPS_READS.with(std::cell::Cell::get)
+}
 
 /// The PostScript language level the file needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -178,6 +215,8 @@ pub struct EpsOptions {
     pub created: Option<i64>,
     /// The native document the file carries, for reopening it as it was.
     pub native: Option<Vec<u8>>,
+    /// The optional editing copy for other applications.
+    pub editing: Option<EpsEditingData>,
 }
 
 /// A written file.
@@ -186,6 +225,8 @@ pub struct EpsOutput {
     pub bytes: Vec<u8>,
     /// What was approximated or left out.
     pub warnings: Vec<String>,
+    /// Notes on the options: the preview or thumbnail asked for that was left out.
+    pub setting_notes: Vec<String>,
 }
 
 /// The `%%BoundingBox` of `region` with PostScript's origin at document point `origin`: whole
@@ -211,18 +252,33 @@ pub fn preview_rect(region: Rect, origin: Point) -> Rect {
 /// [`EpsOptions::preview`] asks for one, and `thumbnail` a small image of it to embed. Live
 /// geometry effects are applied first; template layers, guides and hidden objects are left out.
 pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
+    use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
+
+    let (out, fallback) = with_lobe_fallback(|| export_inner(doc, opts, preview, thumbnail));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Bake the live effects and write the EPS and its previews.
+fn export_inner(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumbnail: Option<&Raster>) -> Result<EpsOutput, String> {
     let r = opts.region;
     if ![r.x0, r.y0, r.x1, r.y1, opts.origin.x, opts.origin.y].iter().all(|v| v.is_finite()) {
         return Err("the export region is not finite".into());
     }
-    let baked = vectorcraft_effects::bake_document(doc);
+    // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let layers = vectorcraft_effects::WrittenLayers { hidden: false, non_printing: true, hidden_objects: false };
+    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     let doc = baked.as_ref().unwrap_or(doc);
     let page = scene::Scene::new(doc, opts).run();
-    let mut warnings = page.warnings;
+    let mut setting_notes = vec![];
     let thumb = thumbnail.and_then(|t| match tiff::png(t) {
         Ok(png) => Some(png),
         Err(e) => {
-            warnings.push(format!("the thumbnail was left out: {e}"));
+            setting_notes.push(format!("the thumbnail was left out: {e}"));
             None
         }
     });
@@ -230,7 +286,7 @@ pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumb
     let bytes = match (opts.preview, preview) {
         (Preview::None, _) => ps.into_bytes(),
         (_, None) => {
-            warnings.push("the preview was left out: nothing was rendered for it".into());
+            setting_notes.push("the preview was left out: nothing was rendered for it".into());
             ps.into_bytes()
         }
         (kind, Some(img)) => {
@@ -238,7 +294,7 @@ pub fn export(doc: &Document, opts: &EpsOptions, preview: Option<&Raster>, thumb
             dos_eps(ps.as_bytes(), &tiff)?
         }
     };
-    Ok(EpsOutput { bytes, warnings })
+    Ok(EpsOutput { bytes, warnings: page.warnings, setting_notes })
 }
 
 /// Comment lines that start a data section the file carries (`%VectorCraft_BeginData: <name>`)
@@ -263,10 +319,13 @@ pub(crate) fn comments(s: &mut String, title: &str, created: Option<i64>, level:
     }
     let _ = writeln!(s, "%%LanguageLevel: {}", level.id());
     s.push_str("%%DocumentData: Clean7Bit\n");
-    for (i, (name, cmyk)) in custom.iter().enumerate() {
+    // Each `%%+` line continues the comment right above it.
+    for (i, (name, _)) in custom.iter().enumerate() {
         let _ = writeln!(s, "{}{}", if i == 0 { "%%DocumentCustomColors: " } else { "%%+ " }, ps::string(name));
+    }
+    for (i, (name, cmyk)) in custom.iter().enumerate() {
         let [c, m, y, k] = cmyk.map(|v| ps::num(f64::from(v)));
-        let _ = writeln!(s, "%%CMYKCustomColor: {c} {m} {y} {k} {}", ps::string(name));
+        let _ = writeln!(s, "{}{c} {m} {y} {k} {}", if i == 0 { "%%CMYKCustomColor: " } else { "%%+ " }, ps::string(name));
     }
 }
 
@@ -281,7 +340,11 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     comments(&mut s, &o.title, o.created, o.level, custom);
     let _ = writeln!(s, "%%BoundingBox: {} {} {} {}", bb[0], bb[1], bb[2], bb[3]);
     let _ = writeln!(s, "%%HiResBoundingBox: {} {} {} {}", ps::num(hi[0]), ps::num(hi[1]), ps::num(hi[2]), ps::num(hi[3]));
-    s.push_str("%%Pages: 1\n%%EndComments\n");
+    s.push_str("%%Pages: 1\n");
+    if o.editing.is_some() {
+        let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin");
+    }
+    s.push_str("%%EndComments\n");
     if let Some(png) = thumb {
         data_section(&mut s, THUMBNAIL, png);
     }
@@ -302,6 +365,10 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }
     s.push_str("%%EOF\n");
+    if let Some(editing) = &o.editing {
+        s.push_str("%AI9_PrintingDataEnd\n");
+        s.push_str(&editing.0);
+    }
     s
 }
 
@@ -334,64 +401,23 @@ fn read_data(ps: &[u8], name: &str) -> Option<Vec<u8>> {
     None
 }
 
-/// The magic number of an EPS file with a binary header (a preview).
-const DOS_MAGIC: [u8; 4] = [0xC5, 0xD0, 0xD3, 0xC6];
-/// The binary header's size.
-const DOS_HEADER: usize = 30;
+pub use craft_eps::{DOS_HEADER, DOS_MAGIC, Sections, is_eps};
 
 /// `ps` behind a binary header, followed by the TIFF preview `tiff`.
 fn dos_eps(ps: &[u8], tiff: &[u8]) -> Result<Vec<u8>, String> {
-    let big = || "the file is too large for an EPS preview header (4 GB): choose no preview".to_string();
-    let ps_len = u32::try_from(ps.len()).map_err(|_| big())?;
-    let tiff_at = u32::try_from(DOS_HEADER + ps.len()).map_err(|_| big())?;
-    let tiff_len = u32::try_from(tiff.len()).map_err(|_| big())?;
-    tiff_at.checked_add(tiff_len).ok_or_else(big)?;
-    let mut out = Vec::with_capacity(DOS_HEADER + ps.len() + tiff.len());
-    out.extend(DOS_MAGIC);
-    out.extend((DOS_HEADER as u32).to_le_bytes());
-    out.extend(ps_len.to_le_bytes());
-    // No metafile preview.
-    out.extend(0u32.to_le_bytes());
-    out.extend(0u32.to_le_bytes());
-    out.extend(tiff_at.to_le_bytes());
-    out.extend(tiff_len.to_le_bytes());
-    // No checksum.
-    out.extend(0xFFFFu16.to_le_bytes());
-    out.extend(ps);
-    out.extend(tiff);
-    Ok(out)
+    craft_eps::wrap(ps, Some(tiff), None).map_err(|e| e.to_string())
 }
 
 /// The sections of an EPS file: its PostScript and its TIFF preview (binary header), or the whole
 /// file as PostScript. `None` when a binary header points outside the file.
 pub fn sections(bytes: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
-    if !bytes.starts_with(&DOS_MAGIC) {
-        return Some((bytes, None));
-    }
-    let word = |at: usize| bytes.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(|b| u32::from_le_bytes(b) as usize);
-    let part = |at: usize| {
-        let (start, len) = (word(at)?, word(at + 4)?);
-        bytes.get(start..start.checked_add(len)?)
-    };
-    let ps = part(4)?;
-    let tiff = match word(24) {
-        Some(0) | None => None,
-        Some(_) => Some(part(20)?),
-    };
-    Some((ps, tiff))
+    let s = craft_eps::sections(bytes).ok()?;
+    Some((s.postscript, s.tiff))
 }
 
 /// The Windows metafile preview behind an EPS file's binary header, if it has one.
 pub fn metafile_preview(bytes: &[u8]) -> Option<&[u8]> {
-    if !bytes.starts_with(&DOS_MAGIC) {
-        return None;
-    }
-    let word = |at: usize| bytes.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(|b| u32::from_le_bytes(b) as usize);
-    let (start, len) = (word(12)?, word(16)?);
-    if start == 0 || len == 0 {
-        return None;
-    }
-    bytes.get(start..start.checked_add(len)?)
+    craft_eps::sections(bytes).ok()?.metafile
 }
 
 /// The native document an EPS file written by [`export`] carries, if any.
@@ -404,6 +430,19 @@ pub fn native(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn has_native(bytes: &[u8]) -> bool {
     let marker = format!("{BEGIN_DATA}{NATIVE}");
     sections(bytes).is_some_and(|(ps, _)| ps.windows(marker.len()).any(|w| w == marker.as_bytes()))
+}
+
+/// Whether an EPS we wrote carries an additional editing section after its printing program.
+pub fn has_editable_eps_data(bytes: &[u8]) -> bool {
+    sections(bytes).is_some_and(|(ps, _)| {
+        let mut lines = ps.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+        let mut printing_end = false;
+        lines.any(|line| {
+            let found = printing_end && line == b"%AI9_PrivateDataBegin";
+            printing_end = line == b"%AI9_PrintingDataEnd";
+            found
+        })
+    })
 }
 
 /// The PNG thumbnail an EPS file written by [`export`] carries, if any.

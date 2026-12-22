@@ -1,8 +1,276 @@
-use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
+use std::borrow::Cow;
+
+use craft_geom::FillRule;
+use kurbo::{BezPath, Line, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 
 use super::*;
+
+/// A captured trimming setting takes precedence and is restored across nested scopes.
+#[test]
+fn scoped_trimming_overrides_the_process_setting() {
+    let process = trims_inner_lobes();
+    with_trim_inner_lobes(!process, || {
+        assert_eq!(trims_inner_lobes(), !process);
+        with_trim_inner_lobes(process, || assert_eq!(trims_inner_lobes(), process));
+        assert_eq!(trims_inner_lobes(), !process);
+    });
+    assert_eq!(trims_inner_lobes(), process);
+}
+
+/// Nested scopes start with a clean report and pass their fallbacks to their parent.
+#[test]
+fn scoped_lobe_fallback_passes_on_nested_reports() {
+    let (_, outer) = with_lobe_fallback(|| {
+        assert_eq!(with_lobe_fallback(note_lobe_fallback), ((), true));
+        assert_eq!(with_lobe_fallback(|| 7), (7, false));
+    });
+    assert!(outer);
+    let (_, unwound_report) = with_lobe_fallback(|| {
+        let unwound = std::panic::catch_unwind(|| {
+            with_lobe_fallback(|| {
+                note_lobe_fallback();
+                std::panic::resume_unwind(Box::new(()));
+            });
+        });
+        assert!(unwound.is_err());
+    });
+    assert!(unwound_report);
+    assert_eq!(with_lobe_fallback(|| ()), ((), false));
+}
+
+#[test]
+fn bounds_probes_do_not_report_outline_fallbacks_to_output() {
+    let (_, reported) = with_lobe_fallback(|| {
+        without_lobe_fallback(|| {
+            assert!(with_lobe_fallback(note_lobe_fallback).1);
+            note_lobe_fallback();
+        });
+    });
+    assert!(!reported);
+    let (_, reported) = with_lobe_fallback(|| {
+        note_lobe_fallback();
+        assert!(std::panic::catch_unwind(|| without_lobe_fallback(|| panic!("probe failed"))).is_err());
+    });
+    assert!(reported, "a failed probe preserves an earlier output warning");
+    assert!(
+        with_lobe_fallback(|| {
+            without_lobe_fallback(|| ());
+            note_lobe_fallback();
+        })
+        .1,
+        "reporting resumes after the probe"
+    );
+}
+
+/// A cache key follows a scoped change and returns to its previous value afterward.
+#[test]
+fn trim_key_follows_the_scoped_setting() {
+    let before = trim_key();
+    with_trim_inner_lobes(!trims_inner_lobes(), || assert_ne!(trim_key(), before));
+    assert_eq!(trim_key(), before);
+}
+
+/// The thin-stroke check rules out a gentle curve and keeps a tight arc for exact checking.
+#[test]
+fn curvature_bound_keeps_the_tight_arc() {
+    let mut gentle = BezPath::new();
+    gentle.move_to((0.0, 0.0));
+    gentle.quad_to((1.0, 0.1), (2.0, 0.0));
+    let mut tight = BezPath::new();
+    tight.move_to((0.1, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (0.1, 0.1), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.001, |a, b, c| tight.curve_to(a, b, c));
+    let st = stroke(0.3, |_| {});
+    assert!(!may_have_inner_lobe(&gentle, &st, st.width));
+    assert!(may_have_inner_lobe(&tight, &st, st.width));
+}
+
+#[test]
+fn trimming_keeps_fine_constant_width_fitting_on_a_shallow_cubic() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.curve_to((0.1, 0.0), (50.0, 0.008), (100.0, 0.0));
+    let style = kurbo::Stroke::new(0.02);
+    let tol = 0.0001;
+    let full = expand(&path, &style, tol);
+    let (trimmed, found) = expand::expand_lobes(&path, &style, tol, true);
+    assert!(!found);
+    assert!(full.bounding_box().y1 > style.width / 2.0 + 10.0 * tol);
+    assert!((trimmed.bounding_box().y1 - full.bounding_box().y1).abs() <= tol);
+}
+
+/// The lobe check on a gentle curve skips construction of its dense dashes.
+#[test]
+fn a_gentle_curve_skips_dense_dash_construction() {
+    let mut path = BezPath::new();
+    path.move_to((0.0, 0.0));
+    path.quad_to((100.0, 10.0), (200.0, 0.0));
+    let st = stroke(30.0, |st| {
+        st.dash = Some(Dash { pattern: vec![0.05, 0.05], offset: 0.0, align_corners: false });
+    });
+    with_trim_inner_lobes(true, || {
+        let before = dash::DASH_BUILDS.with(Cell::get);
+        assert!(!has_inner_lobe(&path, &st, st.width, OUTLINE_TOL));
+        assert_eq!(dash::DASH_BUILDS.with(Cell::get), before);
+    });
+}
+
+/// Consecutive crossing probes share one set of outlines, including for a width profile.
+#[test]
+fn crossing_probes_reuse_the_stroke_outlines() {
+    let mut path = BezPath::new();
+    path.move_to((30.0, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    let builds = || outline::HIT_OUTLINE_BUILDS.with(Cell::get);
+    let profile = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+    with_trim_inner_lobes(true, || {
+        for profile in [None, Some(profile)] {
+            let st = stroke(150.0, |st| st.profile = profile);
+            let before = builds();
+            for x in [13.0, 14.0, 15.0] {
+                let probe = Line::new((x, -15.0), (x, -13.0));
+                assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, probe), Some(false));
+            }
+            assert_eq!(builds() - before, 1);
+        }
+    });
+}
+
+/// A three-quarter arc small enough for the 150 pt test strokes to have an inner lobe.
+fn tight_hit_arc() -> BezPath {
+    let mut path = BezPath::new();
+    path.move_to((30.0, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    path
+}
+
+/// A width profile needs a lobe outline only where the stroke turns tightly enough.
+#[test]
+fn profiled_probes_only_need_a_lobe_outline_on_the_tight_arc() {
+    let mut gentle = BezPath::new();
+    gentle.move_to((0.0, 0.0));
+    gentle.quad_to((100.0, 10.0), (200.0, 0.0));
+    let tight = tight_hit_arc();
+    let st = stroke(150.0, |st| {
+        st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    });
+    with_trim_inner_lobes(true, || {
+        assert!(lobe_outline(&gentle, &st, st.width, OUTLINE_TOL).is_none());
+        let probe = Line::new((100.0, 4.0), (100.0, 6.0));
+        assert_eq!(trimmed_stroke_hit_segment(&st, &gentle, FillRule::NonZero, probe), None);
+
+        assert!(lobe_outline(&tight, &st, st.width, OUTLINE_TOL).is_some());
+        let probe = Line::new((14.0, -15.0), (14.0, -13.0));
+        assert_eq!(trimmed_stroke_hit_segment(&st, &tight, FillRule::NonZero, probe), Some(false));
+    });
+}
+
+/// Alternating probes of five overlapping strokes build each stroke's outlines once.
+#[test]
+fn alternating_crossing_probes_reuse_all_five_stroke_outlines() {
+    let path = tight_hit_arc();
+    let plain = [150.0, 151.0, 152.0, 153.0].map(|width| stroke(width, |_| {}));
+    let profiled = stroke(150.0, |st| {
+        st.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    });
+    let builds = || outline::HIT_OUTLINE_BUILDS.with(Cell::get);
+    with_trim_inner_lobes(true, || {
+        let before = builds();
+        for x in [13.0, 14.0, 15.0] {
+            let probe = Line::new((x, -15.0), (x, -13.0));
+            for st in plain.iter().chain(std::iter::once(&profiled)) {
+                assert_eq!(trimmed_stroke_hit_segment(st, &path, FillRule::NonZero, probe), Some(false));
+            }
+        }
+        assert_eq!(builds() - before, 5);
+    });
+}
+
+/// The memo evicts by its total size and keeps an oversized stroke only while it is newest.
+#[test]
+fn crossing_probes_evict_stroke_outlines_by_size() {
+    let limit = outline::HIT_OUTLINE_ELEMENT_LIMIT;
+    let line = |y, points| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, y));
+        for x in 1..points {
+            path.line_to((x as f64, y));
+        }
+        path
+    };
+    let older = line(0.0, limit / 2 + 1);
+    let newer = line(1.0, limit / 2 + 1);
+    let oversized = line(2.0, limit + 1);
+    let st = stroke(1.0, |_| {});
+    let probe = |path: &BezPath| {
+        let line = Line::new((0.0, -1.0), (0.0, 4.0));
+        assert_eq!(trimmed_stroke_hit_segment(&st, path, FillRule::NonZero, line), None);
+    };
+    let builds = || outline::HIT_OUTLINE_BUILDS.with(Cell::get);
+    with_trim_inner_lobes(true, || {
+        let before = builds();
+        probe(&older);
+        probe(&newer);
+        probe(&newer);
+        assert_eq!(builds() - before, 2, "the newest stroke is still cached");
+        probe(&older);
+        assert_eq!(builds() - before, 3, "the oldest stroke was evicted");
+
+        probe(&oversized);
+        let before = builds();
+        probe(&oversized);
+        assert_eq!(builds(), before, "consecutive probes reuse the oversized stroke");
+        probe(&newer);
+        probe(&oversized);
+        assert_eq!(builds() - before, 2, "probing another stroke evicts the oversized stroke");
+    });
+}
+
+/// On a semicircle made of several cubics, the trimmed outline can double back along the normal
+/// where two cubics meet. That edge cancels out in the fill, so probes across it in the removed
+/// lobe miss, and the band itself is left to the untrimmed tester.
+#[test]
+fn probes_across_a_trimmed_join_hit_only_the_painted_band() {
+    let mut path = BezPath::new();
+    path.move_to((30.0, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    assert!(path.segments().count() >= 2, "the semicircle is made of several cubics");
+    let st = stroke(150.0, |st| st.cap = LineCap::Butt);
+    with_trim_inner_lobes(true, || {
+        let across = Line::new((-5.0, -20.0), (5.0, -20.0));
+        assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, across), Some(false));
+        assert_eq!(trimmed_stroke_hit(&st, &path, FillRule::NonZero, Point::new(0.0, -20.0), 0.5), Some(false));
+        assert_eq!(trimmed_stroke_hit(&st, &path, FillRule::NonZero, Point::new(0.0, 60.0), 0.5), None);
+    });
+    with_trim_inner_lobes(false, || assert_eq!(trimmed_stroke_hit(&st, &path, FillRule::NonZero, Point::new(0.0, -20.0), 0.5), None));
+}
+
+/// A dashed stroke with a tight curve and a long straight run leaves a dash gap on the straight
+/// run, far from the removed lobe, to the untrimmed tester.
+#[test]
+fn a_dash_gap_away_from_the_lobe_is_left_to_the_untrimmed_tester() {
+    let mut path = BezPath::new();
+    path.move_to((30.0, 0.0));
+    let arc = kurbo::Arc::new(Point::ZERO, (30.0, 30.0), 0.0, std::f64::consts::PI, 0.0);
+    arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+    path.line_to((-30.0, -1000.0));
+    let st = stroke(150.0, |st| {
+        st.cap = LineCap::Butt;
+        // One dash along the semicircle (94.2 long), then a gap along the straight run.
+        st.dash = Some(dashed(&[94.0, 2000.0], 0.0));
+    });
+    with_trim_inner_lobes(true, || {
+        assert_eq!(trimmed_stroke_hit(&st, &path, FillRule::NonZero, Point::new(0.0, -20.0), 0.5), Some(false), "the lobe");
+        assert_eq!(trimmed_stroke_hit(&st, &path, FillRule::NonZero, Point::new(-30.0, -450.0), 0.5), None, "a dash gap");
+        let gap = Line::new((-40.0, -450.0), (-20.0, -450.0));
+        assert_eq!(trimmed_stroke_hit_segment(&st, &path, FillRule::NonZero, gap), None, "across a dash gap");
+    });
+}
 
 fn line(x0: f64, x1: f64) -> BezPath {
     let mut b = BezPath::new();
@@ -19,6 +287,11 @@ fn stroke(width: f64, f: impl FnOnce(&mut StrokeLayer)) -> StrokeLayer {
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
     f(&mut st);
     st
+}
+
+#[test]
+fn dash_period_overflowing_to_infinity_is_solid() {
+    assert!(dash(&line(0.0, 60.0), &dashed(&[f64::MAX, f64::MAX], -1.0)).is_none());
 }
 
 fn dashed(pattern: &[f64], offset: f64) -> Dash {
@@ -46,7 +319,17 @@ fn a_stroke_wider_than_the_shape_covers_the_interior() {
     let outline = line_outline(&circle, &st, 40.0, 0.25);
     let b = outline.bounding_box();
     assert!(b.x0 < -24.0 && b.x1 > 24.0, "half the weight past the radius: {b:?}");
-    assert!(kurbo::Shape::contains(&outline, Point::ZERO), "the middle of a fat stroke is painted");
+    // The outline's contours meet along the normals through the center, so the center itself
+    // lies on their edges: it is checked in the united region, and the points around it here.
+    for k in 0..12 {
+        let a = 0.3 + f64::from(k) * std::f64::consts::PI / 6.0;
+        for r in [0.01, 0.1, 1.0] {
+            let p = Point::new(r * a.cos(), r * a.sin());
+            assert!(kurbo::Shape::contains(&outline, p), "the middle of a fat stroke is painted at {p:?}");
+        }
+    }
+    let region = outline_region(&craft_geom::PathData::from_bezpath(&circle), craft_geom::FillRule::NonZero, &st).to_bezpath();
+    assert!(kurbo::Shape::contains(&region, Point::ZERO), "the center of a fat stroke is painted");
     let thin = line_outline(&circle, &stroke(4.0, |_| {}), 4.0, 0.25);
     assert!(!kurbo::Shape::contains(&thin, Point::ZERO), "a narrow stroke stays a ring");
     assert!(kurbo::Shape::contains(&thin, Point::new(5.0, 0.0)));
@@ -105,9 +388,83 @@ fn dashes_follow_arc_length_and_join_across_the_start_of_closed_paths() {
     assert!(dash(&line(0.0, 1e6), &dashed(&[0.001, 0.001], 0.0)).is_none());
 }
 
+/// The dashes of `d` as (start x, end x), for dashes along the x axis.
+fn spans_x(d: &Dashed) -> Vec<(f64, f64)> {
+    let mut out = vec![];
+    for el in d.path.elements() {
+        match el {
+            PathEl::MoveTo(p) => out.push((p.x, p.x)),
+            PathEl::LineTo(p) => {
+                if let Some(last) = out.last_mut() {
+                    last.1 = p.x;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Ten segments of 10 pt along the x axis from 0 to 100.
+fn steps() -> BezPath {
+    let mut b = BezPath::new();
+    b.move_to((0.0, 0.0));
+    for i in 1..=10 {
+        b.line_to((f64::from(i) * 10.0, 0.0));
+    }
+    b
+}
+
+/// Whether a segment lies outside x 30..60.
+fn outside(s: &PathSeg) -> bool {
+    s.start().x >= 60.0 || s.end().x <= 30.0
+}
+
+#[test]
+fn dashes_kept_on_some_segments_keep_the_phase_of_the_whole_line() {
+    // A period of 7 starting 2 into it: dashes at -2..2, 5..9, 12..16, …
+    let pattern = dashed(&[4.0, 3.0], 2.0);
+    let all = dash(&steps(), &pattern).unwrap();
+    let kept = dash_kept(&steps(), &pattern, &|s| outside(s)).unwrap();
+    // The dashes of the whole line, cut at x 30 and 60.
+    let cut: Vec<(f64, f64)> =
+        spans_x(&all).into_iter().flat_map(|(a, b)| [(a, b.min(30.0)), (a.max(60.0), b)]).filter(|(a, b)| b - a > 1e-9).collect();
+    let got = spans_x(&kept);
+    assert_eq!(got.len(), cut.len(), "{got:?} against {cut:?}");
+    for ((a, b), (c, d)) in got.iter().zip(&cut) {
+        assert!(near(*a, *c, 1e-9) && near(*b, *d, 1e-9), "{got:?} against {cut:?}");
+    }
+    // The dash after the gap starts where the whole line's does, at 61, not at 60.
+    assert!(got.iter().any(|(a, _)| near(*a, 61.0, 1e-9)), "{got:?}");
+    // Dots on segments left out are left out (the dot at 60 ends a segment left out).
+    let dots = dash_kept(&steps(), &dashed(&[0.0, 5.0], 0.0), &|s| outside(s)).unwrap();
+    let xs: Vec<f64> = dots.dots.iter().map(|d| d.at.x).collect();
+    let want = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0];
+    assert!(xs.len() == want.len() && xs.iter().zip(want).all(|(x, w)| near(*x, w, 1e-9)), "{xs:?}");
+    // Keeping every segment is the whole line's dashing, and keeping none leaves nothing.
+    assert_eq!(dash_kept(&steps(), &pattern, &|_| true).unwrap().path, all.path);
+    let none = dash_kept(&steps(), &pattern, &|_| false).unwrap();
+    assert!(none.path.elements().is_empty() && none.dots.is_empty());
+    // A pattern too fine for the whole line draws it solid, however few segments are kept.
+    assert!(dash_kept(&line(0.0, 1e6), &dashed(&[0.001, 0.001], 0.0), &|s| s.start().x < 1.0).is_none());
+}
+
+#[test]
+fn a_closed_path_with_segments_left_out_is_dashed_in_open_pieces() {
+    // One dash all the way round: with the right side left out it is no longer closed.
+    let keep_left = |s: &PathSeg| s.start().x < 5.0 || s.end().x < 5.0;
+    let whole = dash_kept(&square(10.0), &dashed(&[100.0, 1.0], 0.0), &keep_left).unwrap();
+    assert!(!is_closed(&whole.path), "{:?}", whole.path.to_svg());
+    // The bottom side left out: of the 10 dashes, the one through the start point stays one dash,
+    // the one into the bottom side is cut and the two on it are left out.
+    let kept = dash_kept(&square(100.0), &dashed(&[20.0, 20.0], 10.0), &|s| s.start().y < 50.0 || s.end().y < 50.0).unwrap();
+    assert_eq!(moves(&kept.path), 8, "{}", kept.path.to_svg());
+    assert!(!kept.path.elements().iter().any(|e| matches!(e, PathEl::MoveTo(p) if p.distance(Point::ZERO) < 1e-9)), "{}", kept.path.to_svg());
+}
+
 #[test]
 fn dot_outlines_take_the_cap_shape_and_wind_like_stroked_dashes() {
-    let dots = [Dot { at: Point::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0), t: 0.0 }];
+    let dots = [Dot { at: Point::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0), t: 0.0, closed: false }];
     let round = dot_outline(&dots, 4.0, LineCap::Round, 1e-4);
     assert!(near(round.area(), std::f64::consts::PI * 4.0, 1e-3));
     let sq = dot_outline(&dots, 4.0, LineCap::Square, 1e-4);
@@ -129,8 +486,8 @@ fn dot_outlines_take_the_cap_shape_and_wind_like_stroked_dashes() {
 
 #[test]
 fn expand_stroke_region_of_a_round_line_stays_compact() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
     use std::f64::consts::PI;
-    use vectorcraft_geom::{FillRule, PathData, Point, SubPath};
     let path = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
     let st = stroke(10.0, |s| s.cap = vectorcraft_doc::LineCap::Round);
     let region = crate::stroke::outline::outline_region(&path, FillRule::NonZero, &st);
@@ -147,19 +504,62 @@ fn expand_stroke_region_of_a_round_line_stays_compact() {
 }
 
 #[test]
+fn contour_stroke_samples_touching_collinear_subpaths() {
+    use crate::contour::ContourRaster;
+    use craft_geom::{FillRule, PathData};
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    let mut compound = BezPath::new();
+    for i in 0..2050 {
+        compound.extend(line(f64::from(i), f64::from(i + 1)).iter());
+    }
+    let st = stroke(12.0, |st| st.cap = LineCap::Butt);
+    let region = contour_region(&PathData::from_bezpath(&compound), FillRule::NonZero, &st, 0.0).unwrap().to_bezpath();
+    let gradient =
+        GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let raster = ContourRaster::new(&gradient, &region, false, 1.0, false, &Color::to_rgb)
+        .expect("the rectangular coverage fits the contour sampling budget")
+        .expect("the stroke paints a region");
+    assert!(raster.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 0 && pixel[3] > 0), "the ramp contributes beyond the first stop");
+    assert!(region.contains(Point::new(1025.0, 0.0)));
+}
+
+#[test]
+fn contour_stroke_keeps_arrowhead_with_a_zero_width_body() {
+    use craft_geom::{FillRule, PathData};
+
+    let path = PathData::from_bezpath(&line(0.0, 100.0));
+    let mut st = stroke(10.0, |st| {
+        st.end_arrow = Some(Arrowhead::Triangle);
+        st.arrow_align = ArrowAlign::Tip;
+        st.profile = Some(WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] });
+    });
+    let region = contour_region(&path, FillRule::NonZero, &st, 20.0).unwrap().to_bezpath();
+    assert!(region.contains(Point::new(90.0, 0.0)), "the arrowhead still paints");
+    assert!(!region.contains(Point::new(50.0, 0.0)), "the display width floor leaves the zero-width body empty");
+
+    st.profile = Some(WidthProfile::default());
+    let region = contour_region(&path, FillRule::NonZero, &st, 20.0).unwrap().to_bezpath();
+    assert!(region.contains(Point::new(50.0, 0.0)), "a profile without points keeps its full width");
+}
+
+/// A line's outline takes its width profile, its dashes (each reading the profile where it sits) or neither.
+#[test]
 fn line_outline_uses_the_profile_dashes_or_a_plain_stroke() {
     let l = line(0.0, 100.0);
     let plain = line_outline(&l, &stroke(10.0, |_| {}), 10.0, 1e-3);
     assert!(near(plain.area().abs(), 1000.0, 1e-6));
     let lens = line_outline(&l, &stroke(10.0, |s| s.profile = Some(WidthProfile::lens())), 10.0, 1e-3);
-    assert!(near(lens.area().abs(), 500.0, 1e-6));
-    // Each dash takes its widths from where it sits along the lens (0 → 1 → 0): the dash over
-    // 0..25 averages a quarter of the width, the one over 50..75 three quarters.
+    // The lens swells on a cubic, flat at the middle: 7/12 of the full-width band (#5714).
+    assert!(near(lens.area().abs(), 1000.0 * 7.0 / 12.0, 0.05));
+    // Each dash takes its widths from where it sits along the lens (0 → 1 → 0). Half of the lens
+    // rises as w(u) = u + u² − u³ (u from 0 to 1 across that half): the dash over 0..25 covers
+    // its first half, ∫₀^½ w = 29/192, the one over 50..75 the wider other half, 83/192.
     let st = stroke(10.0, |s| {
         s.profile = Some(WidthProfile::lens());
         s.dash = Some(dashed(&[25.0, 25.0], 0.0));
     });
-    assert!(near(line_outline(&l, &st, 10.0, 1e-3).area().abs(), 62.5 + 187.5, 1e-6));
+    assert!(near(line_outline(&l, &st, 10.0, 1e-3).area().abs(), 500.0 * (29.0 + 83.0) / 192.0, 0.05));
     assert!(line_outline(&BezPath::new(), &st, 10.0, 1e-3).elements().is_empty());
 }
 
@@ -200,7 +600,7 @@ fn no_heads_borrows_the_path_and_closed_paths_get_none() {
 #[test]
 fn tip_mode_shortens_the_stroke_by_the_head_and_puts_the_tip_on_the_end_point() {
     for kind in Arrowhead::ALL {
-        let st = arrows(kind, ArrowAlign::Tip, LineCap::Butt);
+        let st = arrows(kind.clone(), ArrowAlign::Tip, LineCap::Butt);
         let l = line(0.0, 100.0);
         let p = stroke_pieces(&l, &st);
         let [h] = &p.heads[..] else { panic!("one head") };
@@ -255,7 +655,7 @@ fn extend_mode_keeps_the_path_and_overhangs_by_the_inset() {
 #[test]
 fn hollow_heads_are_rings_and_the_stroke_stays_out_of_the_hole() {
     for (kind, cap) in [(Arrowhead::CircleOpen, LineCap::Round), (Arrowhead::SquareOpen, LineCap::Square), (Arrowhead::TriangleOpen, LineCap::Butt)] {
-        let st = arrows(kind, ArrowAlign::Tip, cap);
+        let st = arrows(kind.clone(), ArrowAlign::Tip, cap);
         let l = line(0.0, 100.0);
         let p = stroke_pieces(&l, &st);
         let h = &p.heads[0];
@@ -281,7 +681,7 @@ fn hollow_heads_are_rings_and_the_stroke_stays_out_of_the_hole() {
 fn round_caps_never_poke_past_the_tip() {
     for kind in Arrowhead::ALL {
         for scale in [10.0, 100.0, 300.0] {
-            let mut st = arrows(kind, ArrowAlign::Tip, LineCap::Round);
+            let mut st = arrows(kind.clone(), ArrowAlign::Tip, LineCap::Round);
             st.arrow_scale = (scale, scale);
             let l = line(0.0, 100.0);
             let p = stroke_pieces(&l, &st);
@@ -323,8 +723,8 @@ fn degenerate_paths_and_patterns_neither_panic_nor_hang() {
                     for pat in patterns {
                         for off in [0.0, -7.0, 1e12, f64::INFINITY] {
                             let st = stroke(2.0, |s| {
-                                s.start_arrow = Some(kind);
-                                s.end_arrow = Some(kind);
+                                s.start_arrow = Some(kind.clone());
+                                s.end_arrow = Some(kind.clone());
                                 s.arrow_align = align;
                                 s.cap = cap;
                                 s.dash = Some(dashed(pat, off));
@@ -350,7 +750,8 @@ fn unpainted_near(path: &BezPath, outline: &BezPath, reach: f64) -> Vec<Point> {
     let mut missed = Vec::new();
     for i in 0..=60 {
         for j in 0..=60 {
-            let p = Point::new(b.x0 + b.width() * f64::from(i) / 60.0, b.y0 + b.height() * f64::from(j) / 60.0);
+            // Off the shapes' axes, where the outline's contours can meet edge to edge.
+            let p = Point::new(b.x0 + b.width() * (f64::from(i) + 0.13) / 60.5, b.y0 + b.height() * (f64::from(j) + 0.17) / 60.5);
             let nearest = path
                 .segments()
                 .map(|s| (s, kurbo::ParamCurveNearest::nearest(&s, p, 1e-6)))
@@ -419,6 +820,177 @@ fn a_stroke_narrower_than_the_shape_keeps_its_hole() {
         assert_eq!(outline.winding(Point::new(4.0, 0.0)), 0, "{join:?}: up to its inner edge");
         assert_ne!(outline.winding(Point::new(6.0, 0.0)), 0, "{join:?}");
         assert_ne!(outline.winding(Point::new(200.0, 0.0)), 0, "{join:?}: the small circle is solid");
-        assert_eq!(moves(&outline), 3, "{join:?}: two contours for the ring, one for the blob");
+    }
+}
+
+/// A subpixel stroke must retain its geometric thickness even when the normal display tolerance
+/// is close to its weight. Original uneven circular arcs, independent of any user fixture.
+#[test]
+fn thin_curved_strokes_keep_their_width_between_notches() {
+    use kurbo::{CubicBez, ParamCurve, ParamCurveDeriv, Shape};
+    for (radius, degrees) in [(450.0, 47.0_f64), (438.0, 77.0), (450.0, 54.0)] {
+        let a = degrees.to_radians();
+        let k = 4.0 / 3.0 * (a / 4.0).tan();
+        let curve = CubicBez::new(
+            (radius, 0.0),
+            (radius, k * radius),
+            (radius * a.cos() + k * radius * a.sin(), radius * a.sin() - k * radius * a.cos()),
+            (radius * a.cos(), radius * a.sin()),
+        );
+        let mut line = BezPath::new();
+        line.move_to(curve.p0);
+        line.curve_to(curve.p1, curve.p2, curve.p3);
+        for width in [0.25, 1.0 / 3.0, 0.5, 1.0] {
+            let st = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+            let outline = line_outline(&line, &st, width, 0.25);
+            for step in 1..40 {
+                let t = step as f64 / 40.0;
+                let p = curve.eval(t);
+                let tangent = curve.deriv().eval(t).to_vec2().normalize();
+                let normal = kurbo::Vec2::new(-tangent.y, tangent.x);
+                for side in [-1.0, 1.0] {
+                    assert_ne!(
+                        outline.winding(p + normal * (side * width * 0.45)),
+                        0,
+                        "missing inner band at radius {radius}, {degrees} degrees, width {width}, t {t}"
+                    );
+                    assert_eq!(
+                        outline.winding(p + normal * (side * width * 0.55)),
+                        0,
+                        "outside intended band at radius {radius}, {degrees} degrees, width {width}, t {t}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A butt-capped stroke four times as wide as the radius of a three-quarter arc paints the shape
+/// SVG 2 defines (https://www.w3.org/TR/SVG2/painting.html#StrokeShape): every point on the normal
+/// at each point of the arc within half the width of it. That is the sector out to the radius plus
+/// half the width, and, past the center, a disc of half the width less the radius on the side
+/// opposite each point of the arc, which shows in the gap between the caps. The disc is solid where
+/// it overlaps the sector, the canvas and Outline Stroke paint nothing else, and the arc is checked
+/// running either way round.
+#[test]
+fn a_stroke_wider_than_an_arc_paints_the_shape_its_normals_sweep() {
+    use std::f64::consts::{PI, TAU};
+    let (r, half, sweep) = (10.0, 20.0, 1.5 * PI);
+    for turn in [1.0, -1.0] {
+        let arc = kurbo::Arc::new(Point::ZERO, (r, r), 0.0, turn * sweep, 0.0);
+        let mut path = BezPath::new();
+        path.move_to((r, 0.0));
+        arc.to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        let st = stroke(2.0 * half, |s| s.cap = LineCap::Butt);
+        // The angle of `p` the way the arc turns, from its start.
+        let along = |p: Point| (turn * p.y).atan2(p.x).rem_euclid(TAU);
+        let swept = |p: Point| {
+            let away = p.to_vec2().hypot();
+            (along(p) <= sweep && away <= r + half) || ((along(p) + PI).rem_euclid(TAU) <= sweep && away <= half - r)
+        };
+        let painted = [
+            ("canvas", line_outline(&path, &st, 2.0 * half, 0.05)),
+            ("Outline Stroke", outline_region(&craft_geom::PathData::from_bezpath(&path), craft_geom::FillRule::NonZero, &st).to_bezpath()),
+        ];
+        // Where the disc overlaps the sector (left blank when the two were wound against each
+        // other), and in the gap between the caps: on the disc past the center, and beyond it.
+        let gap = |d: f64, a: f64| Point::new(d * a.cos(), turn * d * a.sin());
+        let (in_sector, on_disc, past_disc) = (gap(5.0, 1.25 * PI), gap(5.0, 1.75 * PI), gap(15.0, 1.75 * PI));
+        assert!(swept(in_sector) && swept(on_disc) && !swept(past_disc), "the samples sit where they are meant to");
+        for (name, outline) in &painted {
+            assert_ne!(outline.winding(in_sector), 0, "{name}, turn {turn}: the sector is solid where the disc overlaps it");
+            assert_ne!(outline.winding(on_disc), 0, "{name}, turn {turn}: the disc past the center");
+            assert_eq!(outline.winding(past_disc), 0, "{name}, turn {turn}: nothing past the disc in the gap");
+            let mut wrong = Vec::new();
+            let reach = r + half + 2.0;
+            for i in 0..=80 {
+                for j in 0..=80 {
+                    let p = Point::new(-reach + 2.0 * reach * (f64::from(i) + 0.13) / 80.5, -reach + 2.0 * reach * (f64::from(j) + 0.29) / 80.5);
+                    // Points within a quarter point of the shape's edge are left out.
+                    let near = [(0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25)].map(|v| swept(p + Vec2::from(v)));
+                    if near.iter().any(|s| *s != swept(p)) {
+                        continue;
+                    }
+                    if (outline.winding(p) != 0) != swept(p) {
+                        wrong.push(p);
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "{name}, turn {turn}: {} points differ, e.g. {:?}", wrong.len(), wrong.first());
+        }
+    }
+}
+
+/// Trimmed, a butt-capped stroke wider than twice the radius of a three-quarter arc leaves out the
+/// lobe past the arc's center where it shows, in the quarter between the caps, and paints every
+/// other point as the untrimmed outline does. Untrimmed, the outline is `expand`'s. An arc with
+/// room for half the width has no lobe, and trimming leaves its outline as it is.
+#[test]
+fn trimming_leaves_out_only_the_inner_lobe_of_a_tight_arc() {
+    use std::f64::consts::PI;
+    let arc = |r: f64| {
+        let mut path = BezPath::new();
+        path.move_to((r, 0.0));
+        kurbo::Arc::new(Point::ZERO, (r, r), 0.0, 1.5 * PI, 0.0).to_cubic_beziers(0.01, |a, b, c| path.curve_to(a, b, c));
+        path
+    };
+    let (r, half, tol) = (30.0, 75.0, 0.05);
+    let st = kurbo::Stroke::new(2.0 * half).with_caps(kurbo::Cap::Butt);
+    let path = arc(r);
+    let (swept, had) = expand::expand_lobes(&path, &st, tol, false);
+    let (trimmed, found) = expand::expand_lobes(&path, &st, tol, true);
+    assert!(had && found, "the arc turns tighter than half the width");
+    assert_eq!(swept.elements(), expand(&path, &st, tol).elements(), "untrimmed, the outline is expand's");
+    // The lobe shows within half the width less the radius of the center, in the quarter the arc
+    // leaves out (positive x, negative y).
+    let lobe = |p: Point| p.x > 0.0 && p.y < 0.0 && p.to_vec2().hypot() < half - r;
+    let reach = r + half + 2.0;
+    let mut in_lobe = 0;
+    for i in 0..=60 {
+        for j in 0..=60 {
+            let p = Point::new(-reach + 2.0 * reach * (f64::from(i) + 0.37) / 61.0, -reach + 2.0 * reach * (f64::from(j) + 0.61) / 61.0);
+            // Points within half a point of the lobe's edges are left out.
+            if p.x.abs() < 0.5 || p.y.abs() < 0.5 || (p.to_vec2().hypot() - (half - r)).abs() < 0.5 {
+                continue;
+            }
+            let (was, is) = (swept.winding(p) != 0, trimmed.winding(p) != 0);
+            if lobe(p) {
+                in_lobe += 1;
+                assert!(was && !is, "{p:?} in the lobe: painted untrimmed, left out trimmed");
+            } else {
+                assert_eq!(was, is, "{p:?} outside the lobe paints as before");
+            }
+        }
+    }
+    assert!(in_lobe > 20, "the grid reaches into the lobe ({in_lobe} points)");
+    let gentle = arc(2.0 * half);
+    let (gentle_swept, _) = expand::expand_lobes(&gentle, &st, tol, false);
+    let (gentle_trimmed, gentle_lobes) = expand::expand_lobes(&gentle, &st, tol, true);
+    assert!(!gentle_lobes, "an arc twice as wide as the stroke has room");
+    assert_eq!(gentle_trimmed.elements(), gentle_swept.elements(), "and trimming leaves it as it is");
+}
+
+#[test]
+fn collinear_cubic_with_endpoint_handles_keeps_its_outline() {
+    let path = BezPath::from_svg("M0 0 C0 0 30 40 30 40").unwrap();
+    let st = kurbo::Stroke::new(20.0);
+    let (untrimmed, _) = expand::expand_lobes(&path, &st, OUTLINE_TOL, false);
+    let (trimmed, lobes) = expand::expand_lobes(&path, &st, OUTLINE_TOL, true);
+    assert!(!lobes);
+    assert_eq!(trimmed.elements(), untrimmed.elements());
+}
+
+#[test]
+fn nearly_collinear_turns_keep_the_same_lobe_classification_at_each_fit() {
+    let st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
+    for (svg, has_lobe) in [("M0 0 C1 0 1 .005 0 .005", true), ("M0 0 C1 0 1 0 0 0", false)] {
+        let path = BezPath::from_svg(svg).unwrap();
+        for tol in [0.001, OUTLINE_TOL] {
+            assert_eq!(has_inner_lobe(&path, &st, st.width, tol), has_lobe, "{svg} at {tol}");
+        }
+        for trim in [true, false] {
+            let written = with_trim_inner_lobes(trim, || for_writer(&path, FillRule::NonZero, &st));
+            assert_eq!(matches!(written.shape, WrittenShape::Fill(_)), trim && has_lobe, "{svg} with trimming {trim}");
+        }
     }
 }

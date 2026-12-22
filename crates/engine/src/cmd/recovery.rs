@@ -17,7 +17,11 @@
 //! store can, an announcement that lasts as long as the app ([`RecoveryStore::announce`]: the
 //! browser's Web Locks). Only areas nobody holds any more (their app is gone) are offered, and
 //! while their copies are restored or discarded the area is held, so two apps launched together
-//! never both take it.
+//! never both take it. An area's lock file or folder can be removed while its app runs, so each
+//! recovery save and heartbeat checks that the lock still holds the area, and locks it again or
+//! takes a new area. The copies it had in the old area stay there until it has written them again
+//! in the new one, and an entry `<new area>/keeps-<old area>` ([`mark_left`]) tells other apps
+//! that those copies belong to a running app, so none of them offers or discards them meanwhile.
 //!
 //! A heartbeat alone can't tell a gone app from one whose timers stopped (a background tab), so
 //! when unsure an area counts as held, and its app repairs what another app did meanwhile: each
@@ -43,7 +47,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, ImageBlob};
 
 use super::fileio::{self, SAVE_FORMATS, SaveJob, SaveMode, SavePlan};
-use super::*;
+use super::{CommandSpec, EngineError, Result, Session, bad, cmd, str_param};
 use crate::DocState;
 
 /// Documents with more objects than this are complex: with Preferences → Turn off Data Recovery
@@ -59,6 +63,15 @@ const BLOB_EXT: &str = ".blob";
 /// The heartbeat entry of an area in a store without locks: when its app last said it runs (Unix
 /// seconds, as text).
 const BEAT: &str = "heartbeat";
+/// The start of an entry `<area>/keeps-<left area>`: the app holding `<area>` still keeps the copies
+/// it left in `<left area>` ([`mark_left`]).
+const KEEPS: &str = "keeps-";
+
+#[cfg(not(target_arch = "wasm32"))]
+mod ownership;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use ownership::BEFORE_RECEIPT;
+
 /// The least time without a heartbeat after which an area's app counts as gone (seconds); else
 /// three Data Recovery intervals.
 const MIN_STALE: i64 = 180;
@@ -67,6 +80,16 @@ pub const HEARTBEAT_EVERY: f64 = 60.0;
 
 /// Holds an area while it lives (dropping it releases the lock).
 pub type Hold = Box<dyn std::any::Any + Send + Sync>;
+type SharedHold = Arc<dyn std::any::Any + Send + Sync>;
+type WeakHold = std::sync::Weak<dyn std::any::Any + Send + Sync>;
+
+/// Run `f`, writes that belong together, to its end: canceling the work around it does not stop it.
+fn uncancelable<T>(f: impl FnOnce() -> T) -> T {
+    vectorcraft_doc::cancel::scope(&vectorcraft_doc::cancel::CancelToken::new(), None, f)
+}
+
+/// Finish retiring the same empty, previously owned directory after its lock has closed.
+pub type AfterUnlock = Box<dyn FnOnce() -> std::result::Result<(), String>>;
 
 /// What [`RecoveryStore::lock`] got.
 pub enum Lock {
@@ -76,6 +99,9 @@ pub enum Lock {
     Busy,
     /// The store has no locks: areas are held with heartbeats.
     Unsupported,
+    /// The store can't prove it made the area, and the area has no lock file: no app holds it and
+    /// none can. Its copies can be read, never changed.
+    ReadOnly,
 }
 
 /// Where recovery copies are kept: named entries of bytes, `<area>/<name>`. Called from the UI
@@ -90,15 +116,34 @@ pub trait RecoveryStore: Send + Sync {
     fn remove(&self, name: &str) -> std::result::Result<(), String>;
     /// Where the entries are, as the user knows it (a folder, "browser storage").
     fn location(&self) -> String;
+    /// Is [`RecoveryStore::location`] a folder on this computer (default: no)?
+    fn in_folder(&self) -> bool {
+        false
+    }
     /// The areas in the store (default: those with entries).
     fn areas(&self) -> std::result::Result<Vec<String>, String> {
         let names = self.list()?;
         let set: BTreeSet<String> = names.iter().filter_map(|n| n.split_once('/')).map(|(a, _)| a.to_string()).collect();
         Ok(set.into_iter().collect())
     }
+    /// List one area strictly. Housekeeping must never reason from a partial list.
+    fn list_area(&self, area: &str) -> std::result::Result<Vec<String>, String> {
+        Ok(self.list()?.into_iter().filter(|n| n.split_once('/').is_some_and(|(a, _)| a == area)).collect())
+    }
     /// Hold area `area` exclusively, if the store has locks (default: it hasn't).
     fn lock(&self, _area: &str) -> std::result::Result<Lock, String> {
         Ok(Lock::Unsupported)
+    }
+    /// Does `hold`, which [`RecoveryStore::lock`] gave for area `area`, still hold it? A lock on a
+    /// file or folder that was removed or replaced since holds nothing; when that can't be told now,
+    /// it does (default: it does).
+    fn still_held(&self, _area: &str, _hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+        true
+    }
+    /// Is it certain that `hold` still holds area `area`? [`RecoveryStore::still_held`] keeps a hold
+    /// that can't be checked now; writing or removing entries needs this one (default: the same).
+    fn surely_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+        self.still_held(area, hold)
     }
     /// Stores without locks: also hold area `area` in a way other apps can see that lasts exactly as
     /// long as this app runs, if the store has one (the browser's Web Locks) → it, until dropped.
@@ -111,8 +156,39 @@ pub trait RecoveryStore: Send + Sync {
     fn announced(&self, _area: &str) -> Option<bool> {
         None
     }
-    /// Tidy away area `area` once it holds no copies and nobody holds it (its lock file and folder).
+    /// Is this an app-owned area (default: yes for stores scoped to the application)? A folder
+    /// without proof of ownership can only be read, never modified or tidied.
+    fn made(&self, _area: &str) -> bool {
+        true
+    }
+    /// Even in a store-made folder, a file can have been added or replaced by someone else.
+    fn owns(&self, _name: &str) -> bool {
+        true
+    }
+    /// Cheap receipt and metadata check for non-destructive reads. A mutation must still
+    /// verify the bytes at the point of use.
+    fn recorded(&self, name: &str) -> bool {
+        self.owns(name)
+    }
+    /// Is an unlisted image slot also clear of links and leftover receipts?
+    fn free_entry(&self, _name: &str) -> bool {
+        true
+    }
+    /// A new copy must have two unused names, including on case-insensitive file systems.
+    fn available(&self, _stem: &str) -> bool {
+        true
+    }
+    /// Retire an empty, owned area. The caller holds the area until this returns.
+    fn retire(&self, area: &str, _hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<Option<AfterUnlock>, String> {
+        self.remove_area(area);
+        Ok(None)
+    }
+    /// Release an empty area while it is held (stores that need no work after unlock).
     fn remove_area(&self, _area: &str) {}
+    /// Remove area `area`'s folder if it is empty, after [`RecoveryStore::remove_area`] and after the
+    /// caller let the area go. On some file systems a file that is open is removed only when it is
+    /// closed, so `remove_area` leaves the folder there while the area is held.
+    fn remove_empty_area(&self, _area: &str) {}
     /// The clock heartbeats are judged by (Unix seconds; `None`: none, so no area counts as gone).
     fn now(&self) -> Option<i64> {
         vectorcraft_doc::metadata::now_unix()
@@ -236,6 +312,40 @@ impl FolderStore {
         !part.starts_with('.') && std::path::Path::new(part).file_name().is_some_and(|f| f == part)
     }
 
+    /// Is `name` an area's name as [`claim`] makes them (`<digits>-<digits>`)? Other folders in the
+    /// recovery folder are no areas.
+    fn area_name(name: &str) -> bool {
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        name.split_once('-').is_some_and(|(a, b)| digits(a) && digits(b))
+    }
+
+    /// Is `stem` a copy's file name, without extension, as older versions made them
+    /// (`<title>-<number>`)?
+    fn old_copy_stem(stem: &str) -> bool {
+        stem.rsplit_once('-').is_some_and(|(_, n)| n == "x" || !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    fn marked(dir: &std::path::Path) -> bool {
+        ownership::marker(dir).is_some()
+    }
+
+    /// Make area folder `dir` (and the store's folder) unless it is there, marked as made by this
+    /// store (`ownership::marker`). A folder that is there already stays as it is.
+    fn make_area(&self, dir: &std::path::Path) -> std::result::Result<(), String> {
+        Self::create_area(&self.0)?;
+        let mut builder = std::fs::DirBuilder::new();
+        // Not recursive: whether this call made the folder tells whether it is the store's.
+        builder.recursive(false);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        match builder.create(dir) {
+            // A folder left without its mark would stay there for good.
+            Ok(()) => uncancelable(|| ownership::mark_new(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(Self::folder_error(dir, &e, true)),
+        }
+    }
+
     /// The folder of area `area`.
     fn area(&self, area: &str) -> std::result::Result<std::path::PathBuf, String> {
         if !Self::plain(area) {
@@ -261,23 +371,209 @@ impl FolderStore {
         builder.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(|e| format!("{}: {e}", dir.display()))
+        builder.create(dir).map_err(|e| Self::folder_error(dir, &e, true))
+    }
+
+    /// The first folder on the way to `dir` (`dir` included), from the top down, that is not a
+    /// folder (`true`) or is missing (`false`). None when every one of them is a folder or one of
+    /// them can't be checked.
+    fn in_the_way(dir: &std::path::Path) -> Option<(&std::path::Path, bool)> {
+        let mut way: Vec<&std::path::Path> = dir.ancestors().filter(|p| !p.as_os_str().is_empty()).collect();
+        way.reverse();
+        for p in way {
+            match std::fs::metadata(p) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Some((p, true)),
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => return Some((p, false)),
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// The message for error `e` on folder `dir`, which was being made (`making`) or read. It
+    /// names the first folder on the way to `dir` that is not a folder, or is missing (when
+    /// `making`, the one that couldn't be made), and otherwise `dir`.
+    fn folder_error(dir: &std::path::Path, e: &std::io::Error, making: bool) -> String {
+        match Self::in_the_way(dir) {
+            Some((p, true)) => format!("{} is not a folder: {e}", p.display()),
+            Some((p, false)) if making => format!("couldn't make {}: {e}", p.display()),
+            Some((p, false)) if p != dir => format!("{} is missing", p.display()),
+            _ => format!("{}: {e}", dir.display()),
+        }
+    }
+
+    /// The message for error `e` on file `f`. It names the first folder on the way to `f` that is
+    /// not a folder or is missing, and otherwise `f`.
+    fn file_error(f: &std::path::Path, e: &std::io::Error) -> String {
+        match f.parent().and_then(Self::in_the_way) {
+            Some((p, true)) => format!("{} is not a folder: {e}", p.display()),
+            Some((p, false)) => format!("{} is missing", p.display()),
+            None => format!("{}: {e}", f.display()),
+        }
+    }
+
+    /// The outcome `r` of removing file `f`. A file that is not there counts as removed, unless a
+    /// file is on the way to it: Windows reports that as a missing file, and it is named as for a
+    /// listing.
+    pub(crate) fn removed(f: &std::path::Path, r: std::io::Result<()>) -> std::result::Result<(), String> {
+        match r {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match f.parent().and_then(Self::in_the_way) {
+                Some((p, true)) => Err(format!("{} is not a folder: {e}", p.display())),
+                _ => Ok(()),
+            },
+            Err(e) => Err(Self::file_error(f, &e)),
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// Refuse area folder `dir` unless it is a folder itself, not a link to one, and (on Unix)
+    /// belongs to this account. Listing areas leaves links out, so a name another account had
+    /// linked to a folder of its own in a shared recovery folder looked free, and claiming it
+    /// wrote the copies through the link.
+    fn own_area(dir: &std::path::Path) -> std::result::Result<(), String> {
+        let m = std::fs::symlink_metadata(dir).map_err(|e| Self::folder_error(dir, &e, false))?;
+        Self::not_own(&m).map_or(Ok(()), |why| Err(format!("{}: {why}", dir.display())))
+    }
+
+    /// Why the folder with metadata `m`, read without following a link, can't be an area of this
+    /// account ([`Self::own_area`]), if it can't.
+    fn not_own(m: &std::fs::Metadata) -> Option<&'static str> {
+        if !m.is_dir() || crate::store::is_link_entry(m) {
+            return Some("not a folder of its own");
+        }
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::uid(m) != rustix::process::geteuid().as_raw() {
+            return Some("belongs to another account");
+        }
+        None
+    }
+
+    /// Does error `e` on reading a file or folder show that it is not there (on Unix also that a
+    /// file took the place of its folder)? Any other error says nothing about it.
+    fn is_gone(e: &std::io::Error) -> bool {
+        matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
     }
 
     /// The plain names of the files (or, `dirs`, folders) in `dir`; none when it doesn't exist.
+    /// A file on the way to `dir` is an error: Windows reports such a folder as missing.
     fn names(dir: &std::path::Path, dirs: bool) -> std::result::Result<Vec<String>, String> {
         let entries = match std::fs::read_dir(dir) {
             Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(format!("{}: {e}", dir.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return match Self::in_the_way(dir) {
+                    Some((p, true)) => Err(format!("{} is not a folder: {e}", p.display())),
+                    _ => Ok(vec![]),
+                };
+            }
+            Err(e) => return Err(Self::folder_error(dir, &e, false)),
         };
-        Ok(entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_ok_and(|t| if dirs { t.is_dir() } else { t.is_file() }))
-            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-            // Lock files, and files left by an interrupted atomic write.
-            .filter(|n| Self::plain(n))
-            .collect())
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| Self::folder_error(dir, &e, false))?;
+            let kind = entry.file_type().map_err(|e| Self::file_error(&entry.path(), &e))?;
+            // Leave out lock files and files left by an interrupted atomic write.
+            if (if dirs { kind.is_dir() } else { kind.is_file() })
+                && let Some(name) = entry.file_name().to_str().filter(|n| Self::plain(n))
+            {
+                names.push(name.to_string());
+            }
+        }
+        Ok(names)
+    }
+
+    /// Lock area folder `dir`, which was just made. Another app tidies an empty area away
+    /// (`tidy`) by removing its lock file and folder while it holds the lock. So when the folder
+    /// or the lock file is gone by now, or the lock taken is on a lock file the folder no longer
+    /// has, that app had the area: it is [`Lock::Busy`], and the caller tries another one.
+    pub(crate) fn lock_area(dir: &std::path::Path) -> std::result::Result<Lock, String> {
+        if let Err(e) = Self::own_area(dir) {
+            let gone = std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            return if gone { Ok(Lock::Busy) } else { Err(e) };
+        }
+        let path = dir.join(LOCK_FILE);
+        if Self::marked(dir) {
+            ownership::create_lock(dir, &path)?;
+            // Another session can have made it first, or something else can be there by now.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if !crate::store::is_plain(&m) => Ok(Lock::Busy),
+                _ => Self::open_lock(&path),
+            }
+        } else if std::fs::symlink_metadata(&path).is_ok_and(|m| crate::store::is_plain(&m)) {
+            Self::open_lock(&path)
+        } else {
+            Err(format!("{}: not an owned recovery area", dir.display()))
+        }
+    }
+
+    fn open_lock(path: &std::path::Path) -> std::result::Result<Lock, String> {
+        match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => Self::take(file, path),
+            Err(e) => Self::open_failed(e, path),
+        }
+    }
+
+    /// Opening lock file `path` failed with `e`. When the folder is gone by now, another app had the
+    /// area: it is [`Lock::Busy`]. So it is when the lock file is there but can't be opened: some
+    /// file systems keep a removed file that another app still has open until that app closes it,
+    /// and refuse to open it meanwhile. A lock file that can't be made is an error.
+    pub(crate) fn open_failed(e: std::io::Error, path: &std::path::Path) -> std::result::Result<Lock, String> {
+        match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(Lock::Busy),
+            std::io::ErrorKind::PermissionDenied if std::fs::symlink_metadata(path).is_ok() => Ok(Lock::Busy),
+            _ => Err(Self::file_error(path, &e)),
+        }
+    }
+
+    /// Lock `file`, opened as lock file `path`. The lock holds the area only while `path` still
+    /// names that file.
+    pub(crate) fn take(file: std::fs::File, path: &std::path::Path) -> std::result::Result<Lock, String> {
+        match file.try_lock() {
+            Ok(()) if Self::still_named(&file, path) => Ok(Lock::Held(Box::new(crate::store::LockedFile::new(file)))),
+            Ok(()) | Err(std::fs::TryLockError::WouldBlock) => Ok(Lock::Busy),
+            // The lock file was removed meanwhile, and locking it failed instead.
+            Err(std::fs::TryLockError::Error(_)) if !Self::still_named(&file, path) => Ok(Lock::Busy),
+            Err(std::fs::TryLockError::Error(e)) => Err(Self::file_error(path, &e)),
+        }
+    }
+
+    /// Does `path` still name `file`? On Unix the two must be the same file (device and inode); on
+    /// Windows they must be the same file (volume serial number and file index); elsewhere `path`
+    /// must exist. A link at `path` is not followed, so it names the link and not `file`. When
+    /// either file can't be read, it does not.
+    pub(crate) fn still_named(file: &std::fs::File, path: &std::path::Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match (file.metadata(), std::fs::symlink_metadata(path)) {
+                (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself rather than its target, and
+            // FILE_FLAG_BACKUP_SEMANTICS lets a folder be opened, as `same_file::Handle::from_path`
+            // opens one.
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let opened = file.try_clone().and_then(same_file::Handle::from_file);
+            let named = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .and_then(same_file::Handle::from_file);
+            match (opened, named) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            std::fs::symlink_metadata(path).is_ok()
+        }
     }
 }
 
@@ -286,57 +582,196 @@ impl RecoveryStore for FolderStore {
     fn list(&self) -> std::result::Result<Vec<String>, String> {
         let mut out = vec![];
         for area in self.areas()? {
-            out.extend(Self::names(&self.0.join(&area), false)?.into_iter().map(|f| format!("{area}/{f}")));
+            out.extend(self.list_area(&area)?);
+        }
+        Ok(out)
+    }
+    fn list_area(&self, area: &str) -> std::result::Result<Vec<String>, String> {
+        let mut out = vec![];
+        let dir = self.area(area)?;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if Self::not_own(&m).is_none() => {}
+            // A link or another account's folder is no area.
+            Ok(_) => return Ok(out),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(Self::folder_error(&dir, &e, false)),
+        }
+        let lock = dir.join(LOCK_FILE);
+        let (old_lock, no_lock) = match std::fs::symlink_metadata(&lock) {
+            Ok(m) => (crate::store::is_plain(&m), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, true),
+            Err(e) => return Err(Self::file_error(&lock, &e)),
+        };
+        let marked = Self::marked(&dir);
+        if no_lock && !marked {
+            // An older version's area whose lock file was removed. With neither sign of an area,
+            // only a document named as that version named its copies, with its details beside it,
+            // is a copy.
+            let names: BTreeSet<String> = Self::names(&dir, false)?.into_iter().collect();
+            for stem in names.iter().filter_map(|n| n.strip_suffix(DOC_EXT)).filter(|stem| Self::old_copy_stem(stem)) {
+                let details = format!("{stem}{META_EXT}");
+                if names.contains(&details) {
+                    out.push(format!("{area}/{stem}{DOC_EXT}"));
+                    out.push(format!("{area}/{details}"));
+                }
+            }
+        } else if old_lock || marked {
+            // Older versions used <title>-<number>. Keep even a missing sidecar recoverable,
+            // but an ordinary native file beside an unrelated .lock is not a crash copy.
+            let names = Self::names(&dir, false)?;
+            for name in names {
+                if let Some(stem) = name.strip_suffix(DOC_EXT)
+                    && !Self::old_copy_stem(stem)
+                    && !marked
+                {
+                    continue;
+                }
+                out.push(format!("{area}/{name}"));
+            }
         }
         Ok(out)
     }
     fn read(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
         let f = self.file(name)?;
-        std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))
+        // Entry names come from the copy's metadata: refuse a link (or a folder another account
+        // owns) that would read a file from outside the store.
+        if let Some(dir) = f.parent() {
+            Self::own_area(dir)?;
+        }
+        let m = std::fs::symlink_metadata(&f).map_err(|e| Self::file_error(&f, &e))?;
+        if !crate::store::is_plain(&m) {
+            return Err(format!("{}: not a plain file", f.display()));
+        }
+        // Metadata can be anywhere in a shared folder. Bound the work on the startup thread.
+        let cap = if name.ends_with(META_EXT) { 16 * 1024 * 1024 } else { m.len().min(u64::MAX - 1) };
+        crate::store::read_capped_plain(&f, cap).map_err(|e| format!("{}: {e}", f.display()))
     }
     fn write(&self, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
         let f = self.file(name)?;
         if let Some(dir) = f.parent() {
-            Self::create_area(dir)?;
+            self.make_area(dir)?;
         }
-        vectorcraft_format::write_atomic(&f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+        ownership::Entry::new(&f).ok_or_else(|| format!("{}: not an app-owned recovery area", f.display()))?.write(bytes)
     }
     fn remove(&self, name: &str) -> std::result::Result<(), String> {
         let f = self.file(name)?;
-        match std::fs::remove_file(&f) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", f.display())),
-            _ => Ok(()),
+        if let Err(e) = std::fs::symlink_metadata(&f) {
+            return Self::removed(&f, Err(e));
         }
+        ownership::Entry::new(&f).ok_or_else(|| format!("{}: not an app-owned recovery entry", f.display()))?.remove()
+    }
+    fn owns(&self, name: &str) -> bool {
+        self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.owned()))
+    }
+    fn recorded(&self, name: &str) -> bool {
+        self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.current()))
+    }
+    fn free_entry(&self, name: &str) -> bool {
+        self.file(name).is_ok_and(|f| ownership::Entry::new(&f).is_some_and(|entry| entry.available()))
+    }
+    fn available(&self, stem: &str) -> bool {
+        [DOC_EXT, META_EXT].iter().all(|ext| self.free_entry(&format!("{stem}{ext}")))
     }
     fn location(&self) -> String {
         self.0.to_string_lossy().into_owned()
     }
+    fn in_folder(&self) -> bool {
+        true
+    }
     fn areas(&self) -> std::result::Result<Vec<String>, String> {
-        Self::names(&self.0, true)
+        let mut areas: Vec<_> = Self::names(&self.0, true)?.into_iter().filter(|n| Self::area_name(n)).collect();
+        areas.sort();
+        Ok(areas)
     }
     fn lock(&self, area: &str) -> std::result::Result<Lock, String> {
         let dir = self.area(area)?;
-        Self::create_area(&dir)?;
+        self.make_area(&dir)?;
         let path = dir.join(LOCK_FILE);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(Lock::Held(Box::new(file))),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(Lock::Busy),
-            Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", path.display())),
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if crate::store::is_plain(&m) => {
+                Self::own_area(&dir)?;
+                Self::open_lock(&path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if Self::marked(&dir) {
+                    Self::lock_area(&dir)
+                } else {
+                    Ok(if Self::own_area(&dir).is_ok() { Lock::ReadOnly } else { Lock::Busy })
+                }
+            }
+            _ => Ok(Lock::Busy),
         }
     }
-    fn remove_area(&self, area: &str) {
-        // Best effort: whatever is left is tidied at a later launch. A folder that isn't empty
-        // (copies came back meanwhile) stays.
-        if let Ok(dir) = self.area(area) {
-            let _ = std::fs::remove_file(dir.join(LOCK_FILE));
-            let _ = std::fs::remove_dir(&dir);
+    fn made(&self, area: &str) -> bool {
+        self.area(area).is_ok_and(|dir| Self::marked(&dir))
+    }
+    fn still_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+            return false;
+        };
+        let path = dir.join(LOCK_FILE);
+        // Only a lock file, marker or folder that is gone, or another one in its place, ends the
+        // hold. One that can't be read now (a network folder that doesn't answer) still counts as
+        // held.
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let folder = std::fs::symlink_metadata(&dir).map_or_else(|e| !Self::is_gone(&e), |m| Self::not_own(&m).is_none());
+                folder && Self::still_named(file, &path) && !ownership::replaced(&dir, file)
+            }
+            Err(e) => !Self::is_gone(&e),
+        }
+    }
+    fn surely_held(&self, area: &str, hold: &(dyn std::any::Any + Send + Sync)) -> bool {
+        let (Some(file), Ok(dir)) = (hold.downcast_ref::<crate::store::LockedFile>().map(crate::store::LockedFile::file), self.area(area)) else {
+            return false;
+        };
+        Self::still_named(file, &dir.join(LOCK_FILE)) && ownership::lock_matches(&dir, file)
+    }
+    fn retire(&self, area: &str, hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<Option<AfterUnlock>, String> {
+        let dir = self.area(area)?;
+        if require_mutable(self, area, hold).is_err() {
+            return Ok(None);
+        }
+        // Scan only this area, including hidden entries. A failed or partial listing is not empty.
+        // If a payload (or an unexpected entry) survived cleanup, keep the marker and lock intact.
+        let entries = std::fs::read_dir(&dir).map_err(|e| Self::folder_error(&dir, &e, false))?;
+        for entry in entries {
+            let name = entry.map_err(|e| Self::folder_error(&dir, &e, false))?.file_name();
+            if name != ownership::MARK && name != LOCK_FILE {
+                return Ok(None);
+            }
+        }
+        // A Windows lock can stay present until its handle closes; keep a handle to this empty
+        // directory so the post-unlock step cannot remove a different directory of the same name.
+        #[cfg(windows)]
+        let identity = same_file::Handle::from_path(&dir).map_err(|e| Self::folder_error(&dir, &e, false))?;
+        let lock = dir.join(LOCK_FILE);
+        require_mutable(self, area, hold)?;
+        Self::removed(&lock, std::fs::remove_file(&lock))?;
+        let mark = dir.join(ownership::MARK);
+        if !Self::marked(&dir) {
+            return Ok(None);
+        }
+        Self::removed(&mark, std::fs::remove_file(&mark))?;
+        let remove_empty = move || match std::fs::remove_dir(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Self::folder_error(&dir, &e, false)),
+        };
+        #[cfg(not(windows))]
+        {
+            remove_empty()?;
+            Ok(None)
+        }
+        #[cfg(windows)]
+        {
+            let path = self.area(area)?;
+            Ok(Some(Box::new(move || {
+                if same_file::Handle::from_path(path).is_ok_and(|dir| dir == identity) {
+                    remove_empty()?;
+                }
+                Ok(())
+            })))
         }
     }
 }
@@ -348,7 +783,7 @@ struct Own {
     area: String,
     /// What holds the area for the session's lifetime: its lock, else its announcement (stores
     /// without locks that have them).
-    hold: Option<Hold>,
+    hold: Option<SharedHold>,
     /// Held with a heartbeat (stores without locks).
     beats: bool,
 }
@@ -365,6 +800,12 @@ pub struct Recovery {
     /// heartbeat it wrote there: that one doesn't make them look running, a newer one does (their
     /// app was only paused and came back).
     adopted: BTreeMap<String, i64>,
+    /// Copies in an area this session had to leave (`keep_hold`), by document uid, with their
+    /// store: each stays until its document has a copy in the new area, or needs none. They are
+    /// still this session's: never offered or discarded as a crash's here.
+    left: BTreeMap<u64, (Arc<dyn RecoveryStore>, String)>,
+    /// The `<own area>/keeps-<left area>` entries this session wrote in its area ([`mark_left`]).
+    marked: BTreeSet<String>,
 }
 
 impl Recovery {
@@ -373,10 +814,20 @@ impl Recovery {
         self.store = Some(store);
     }
 
+    /// The installed host's clock, also available when the system clock is unavailable in WebAssembly.
+    pub(crate) fn host_time(&self) -> Option<i64> {
+        self.store.as_deref().and_then(RecoveryStore::now)
+    }
+
     /// The folder copies go to while the `recoveryFolder` preference is empty (desktop; `None`:
     /// none, so Data Recovery is off until the preference names one).
     pub fn set_default_folder(&mut self, folder: Option<String>) {
         self.default_folder = folder;
+    }
+
+    /// The folder copies go to while the `recoveryFolder` preference is empty, if the app set one.
+    pub fn default_folder(&self) -> Option<&str> {
+        self.default_folder.as_deref()
     }
 
     /// This session's area, once it has written a copy.
@@ -392,11 +843,23 @@ pub fn store(s: &Session) -> Option<Arc<dyn RecoveryStore>> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let folder = Some(s.prefs.recovery_folder.trim()).filter(|f| !f.is_empty()).map(str::to_string).or_else(|| s.recovery.default_folder.clone());
-        folder.map(|f| Arc::new(FolderStore::new(f)) as Arc<dyn RecoveryStore>)
+        folder(s).map(|(f, _)| Arc::new(FolderStore::new(f)) as Arc<dyn RecoveryStore>)
     }
     #[cfg(target_arch = "wasm32")]
     None
+}
+
+/// The folder copies go to now, and whether the `recoveryFolder` preference names it (else it is
+/// the folder the app sets). `None` when they go to a store the host installed (browser storage)
+/// or nowhere.
+pub fn folder(s: &Session) -> Option<(String, bool)> {
+    if s.recovery.store.is_some() || cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    match s.prefs.recovery_folder.trim() {
+        "" => s.recovery.default_folder.clone().map(|f| (f, false)),
+        set => Some((set.to_string(), true)),
+    }
 }
 
 fn has_store(s: &Session) -> std::result::Result<(), String> {
@@ -434,14 +897,138 @@ fn beating(store: &dyn RecoveryStore, area: &str, stale: i64, mine: Option<i64>)
 
 /// Refresh this session's hold on its area (the app does this every [`HEARTBEAT_EVERY`] seconds,
 /// so also on its first frame after its timers were paused): its heartbeat in a store without
-/// locks, and its copies ([`repair`]) → the documents whose copies went missing (write them now).
-/// Best effort: a missed beat only lets another app offer the copies once three intervals have
-/// passed.
+/// locks, and its copies ([`repair`]) → the documents whose copies went missing (write them now),
+/// and those whose only copy is in an area the session left (`keep_hold`). Best effort: a missed
+/// beat only lets another app offer the copies once three intervals have passed.
 pub fn heartbeat(s: &mut Session) -> Vec<u64> {
+    let mut lost = keep_hold(s);
+    // An entry that couldn't be written before, or that was removed since (by the user, a
+    // cleaner), is written now.
+    if let Some(own) = &s.recovery.own
+        && !s.recovery.marked.is_empty()
+        && let Ok(names) = own.store.list()
+    {
+        s.recovery.marked.retain(|n| names.contains(n));
+    }
+    mark_left(s);
     if let Some(own) = s.recovery.own.as_ref().filter(|o| o.beats) {
         let _ = beat(own.store.as_ref(), &own.area);
     }
-    repair(s)
+    // A copy that was being written when the session left its area finished there. A document
+    // that gets no copy now (a complex one) keeps the copy it has.
+    lost.extend(
+        s.recovery
+            .left
+            .keys()
+            .filter(|&&uid| s.documents().iter().any(|d| d.uid == uid && d.recovery.is_none() && skip_reason(s, d).is_none()))
+            .copied(),
+    );
+    lost.extend(repair(s));
+    lost.sort_unstable();
+    lost.dedup();
+    lost
+}
+
+/// Check that this session's lock still holds its area (stores with locks). The area's lock file,
+/// or the whole area, can be removed while the app runs (by the user, a cleaner, another program),
+/// and then another app can lock the area and offer or delete this session's copies as a crash's.
+/// The area is locked again, made again first if it went (its copies are then written again).
+/// When another app holds it now, the session takes a new area, and each copy left in the old one
+/// stays until its document has a copy in the new one. → the documents whose copies must be
+/// written again.
+fn keep_hold(s: &mut Session) -> Vec<u64> {
+    drop_left_done(s);
+    let Some(own) = &mut s.recovery.own else { return vec![] };
+    if own.beats || own.hold.as_deref().map_or(!own.store.in_folder(), |h| own.store.still_held(&own.area, h)) {
+        return vec![];
+    }
+    let (store, area) = (own.store.clone(), own.area.clone());
+    // The lock held is on a file the area no longer has, so it holds nothing: it goes first (a
+    // removed file this app still has open can keep a new lock file from being made).
+    own.hold = None;
+    if let Ok(Lock::Held(h)) = store.lock(&area)
+        && require_mutable(store.as_ref(), &area, Some(h.as_ref())).is_ok()
+    {
+        own.hold = Some(Arc::from(h));
+        return repair(s);
+    }
+    let mut lost = vec![];
+    for st in &mut s.docs {
+        if let Some(c) = st.recovery.take() {
+            s.recovery.left.insert(st.uid, (store.clone(), c.file));
+            lost.push(st.uid);
+        }
+    }
+    s.recovery.own = None;
+    // Best effort: when no area can be taken now, the next recovery save says why.
+    let _ = claim(s, &store);
+    lost
+}
+
+/// The copies left in an area this session left whose documents were saved, reverted or closed
+/// since go.
+fn drop_left_done(s: &mut Session) {
+    let done: Vec<u64> =
+        s.recovery.left.keys().filter(|&&uid| !s.documents().iter().any(|d| d.uid == uid && d.is_dirty() && d.recovery.is_none())).copied().collect();
+    for uid in done {
+        drop_left(s, uid);
+    }
+}
+
+/// Document `uid`'s copy in an area this session left goes. A copy that can't be removed now stays
+/// this session's, and a later heartbeat removes it.
+fn drop_left(s: &mut Session, uid: u64) {
+    let Some((store, file)) = s.recovery.left.get(&uid) else { return };
+    if remove_left_copy(store.as_ref(), file).is_ok() {
+        s.recovery.left.remove(&uid);
+        mark_left(s);
+    }
+}
+
+/// A copy may have been left because another instance took the lock. Retry after it lets go.
+fn remove_left_copy(store: &dyn RecoveryStore, file: &str) -> std::result::Result<(), String> {
+    if !store.in_folder() {
+        return remove_copy_files(store, file);
+    }
+    let (area, _) = file.split_once('/').ok_or("not a recovery copy name")?;
+    if !store.made(area) {
+        return Err(format!("`{area}` is not an owned recovery area"));
+    }
+    let Lock::Held(hold) = store.lock(area)? else { return Err(format!("`{area}` is still held")) };
+    require_mutable(store, area, Some(hold.as_ref()))?;
+    remove_copy_files(store, file)
+}
+
+/// Record in this session's area each area it left that still holds copies of its documents: an
+/// entry `<own area>/keeps-<left area>`, so another app leaves those copies alone while this one
+/// runs ([`keeper`]). The entries of areas that hold none of its copies any more go. Best effort:
+/// an entry not written or removed now is written or removed at the next heartbeat.
+fn mark_left(s: &mut Session) {
+    let Some(own) = &s.recovery.own else { return };
+    let (store, area) = (own.store.clone(), own.area.clone());
+    if require_mutable(store.as_ref(), &area, own.hold.as_deref()).is_err() {
+        return;
+    }
+    let want: BTreeSet<String> = s
+        .recovery
+        .left
+        .values()
+        .filter(|(st, _)| st.location() == store.location())
+        .filter_map(|(_, f)| f.split_once('/').map(|(a, _)| a))
+        .filter(|a| *a != area)
+        .map(|a| format!("{area}/{KEEPS}{a}"))
+        .collect();
+    let gone: Vec<String> = s.recovery.marked.difference(&want).cloned().collect();
+    for n in gone {
+        if store.remove(&n).is_ok() {
+            s.recovery.marked.remove(&n);
+        }
+    }
+    for n in want {
+        if !s.recovery.marked.contains(&n) && store.write(&n, b"").is_ok() {
+            s.recovery.marked.insert(n);
+        }
+    }
 }
 
 /// Forget this session's copies that are missing from its area, so the next recovery save writes
@@ -463,12 +1050,22 @@ pub fn repair(s: &mut Session) -> Vec<u64> {
 /// This session's area in `store`, taken now if it has none there yet: a fresh area, held for the
 /// session's lifetime (locked, or with a heartbeat and an announcement where the store has them).
 pub fn claim(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<String> {
-    if let Some(own) = &s.recovery.own {
-        if own.store.location() == store.location() {
+    if s.recovery.own.as_ref().is_some_and(|o| o.store.location() == store.location()) {
+        // Documents whose copies went are left without one, so the caller writes them again.
+        keep_hold(s);
+        if let Some(own) = &s.recovery.own {
             return Ok(own.area.clone());
         }
-        // The store moved (the preference names another folder): copies start again there.
-        release(s);
+    } else if let Some(own) = &s.recovery.own {
+        // A new recovery folder is not a request to discard copies in the old one. Leave them
+        // recoverable even if a write to the new location fails; the next copy starts there.
+        if own.store.in_folder() {
+            let old = own.store.location();
+            s.recovery.left.retain(|_, (store, _)| store.location() != old);
+            leave(s);
+        } else {
+            release(s);
+        }
     }
     let taken = store.areas().map_err(EngineError::Other)?;
     let base = store.now().unwrap_or(0);
@@ -478,14 +1075,17 @@ pub fn claim(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<String> 
             continue;
         }
         let (hold, beats) = match store.lock(&area).map_err(EngineError::Other)? {
-            Lock::Held(h) => (Some(h), false),
-            Lock::Busy => continue,
+            Lock::Held(h) if require_mutable(store.as_ref(), &area, Some(h.as_ref())).is_ok() => (Some(Arc::from(h)), false),
+            Lock::Held(_) | Lock::Busy | Lock::ReadOnly => continue,
             Lock::Unsupported => {
                 beat(store.as_ref(), &area).map_err(EngineError::Other)?;
-                (store.announce(&area), true)
+                (store.announce(&area).map(Arc::from), true)
             }
         };
         s.recovery.own = Some(Own { store: store.clone(), area: area.clone(), hold, beats });
+        // The entries written before are in the area this session had (released or left).
+        s.recovery.marked.clear();
+        mark_left(s);
         return Ok(area);
     }
     Err(EngineError::Other("no free recovery area".into()))
@@ -496,13 +1096,60 @@ pub fn release(s: &mut Session) {
     for st in &mut s.docs {
         st.recovery = None;
     }
-    let Some(Own { store, area, hold, .. }) = s.recovery.own.take() else { return };
-    let mine = |n: &String| n.split_once('/').is_some_and(|(a, _)| a == area);
-    for name in store.list().unwrap_or_default().iter().filter(|n| mine(n)) {
-        let _ = store.remove(name);
+    // Copies left in an area this session had to leave go too.
+    let left: Vec<u64> = s.recovery.left.keys().copied().collect();
+    for uid in left {
+        drop_left(s, uid);
     }
+    let Some(Own { store, area, hold, .. }) = s.recovery.own.take() else { return };
+    // Its `keeps-` entries go with the area's other entries.
+    s.recovery.marked.clear();
+    if let Err(e) = clear_own_area(store.as_ref(), &area, hold) {
+        // Closing or switching recovery folders must not hide/remove copies we couldn't clean up.
+        log::warn!("Could not clean up recovery area {area}: {e}");
+    }
+}
+
+/// Remove documents before any of their metadata or shared blobs. If a listing or a document
+/// removal fails, no sidecar or blob that a surviving document needs has been removed.
+fn clear_own_area(store: &dyn RecoveryStore, area: &str, hold: Option<SharedHold>) -> std::result::Result<(), String> {
+    let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    require_mutable(store, area, hold.as_deref())?;
+    let names = store.list_area(area)?;
+    let mine = || names.iter();
+    let mut remaining = false;
+    for file in mine().filter_map(|n| n.strip_suffix(DOC_EXT)) {
+        if owns_copy(store, file) {
+            remove_copy_files(store, file)?;
+        } else {
+            // Its details and shared images may still be needed, even if they have receipts.
+            remaining = true;
+        }
+    }
+    if remaining {
+        return Ok(());
+    }
+    for n in mine().filter(|n| !n.ends_with(DOC_EXT) && store.owns(n)) {
+        store.remove(n)?;
+    }
+    require_mutable(store, area, hold.as_deref())?;
+    let after_unlock = store.retire(area, hold.as_deref())?;
     drop(hold);
-    store.remove_area(&area);
+    if let Some(finish) = after_unlock {
+        finish()?;
+    }
+    store.remove_empty_area(area);
+    Ok(())
+}
+
+/// Desktop ownership is positive evidence from the marker plus a current exclusive hold. Other
+/// stores are already scoped to recovery and keep their heartbeat/announcement contract.
+fn require_mutable(store: &dyn RecoveryStore, area: &str, hold: Option<&(dyn std::any::Any + Send + Sync)>) -> std::result::Result<(), String> {
+    if store.made(area) && (!store.in_folder() || hold.is_some_and(|h| store.surely_held(area, h))) {
+        Ok(())
+    } else {
+        Err(format!("`{area}` is not an owned and held recovery area"))
+    }
 }
 
 /// Let go of this session's area but leave its copies, as a crash would, so the next app started
@@ -539,16 +1186,49 @@ struct Meta {
     path: Option<String>,
     /// The format Save writes for it ([`SAVE_FORMATS`]).
     format: String,
+    /// A document's own native PDF choice before the recovery copy omits its PDF. None keeps
+    /// inheritance from the current application preference. Older copies did not record a choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_pdf_compatible: Option<bool>,
+    /// A document's own native preview choice before the recovery copy omits its preview, kept as
+    /// [`Meta::native_pdf_compatible`] is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_preview: Option<bool>,
     /// When the copy was written (Unix seconds; none without a clock).
     saved: Option<i64>,
     /// The file it was read from when that import left things out of the document, and what
     /// (see [`crate::DocState::import_losses`]): a restored copy still refuses to replace it.
     imported_from: Option<String>,
     import_losses: Vec<String>,
+    /// The file the links' relative paths name places from, for a copy without `path` (see
+    /// [`crate::DocState::links_from`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links_from: Option<String>,
+    /// The `textAs` the document's file opened with, when it is not the default, and whether it
+    /// was read from a PDF's content ([`crate::DocState::opened_text_as`],
+    /// [`crate::DocState::opened_from_pdf_content`]): File › Revert reads the file again with it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_as: Option<vectorcraft_pdf::TextAs>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    from_pdf_content: bool,
     /// The document's images by key, in entries of the area (none in copies written before
     /// images were kept apart: the document entry holds them).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     images: BTreeMap<String, ImageRef>,
+    /// A command a script ran opened or changed the document since the person last saved it
+    /// ([`crate::DocState::by_script`]): the commands scripts run treat the restored document as
+    /// one a script opened.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    by_script: bool,
+    /// The tab used Standard SVG Open sizing; older copies keep Legacy sizing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_standard_sizing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_restored: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    svg_open_physical: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    svg_save_options: Option<serde_json::Map<String, Value>>,
 }
 
 /// One of a copy's images: its entry in the copy's area.
@@ -571,16 +1251,34 @@ static WRITES: Mutex<()> = Mutex::new(());
 type Named = (Weak<Vec<u8>>, String);
 
 /// The entry names of image bytes already hashed ([`blob_name`]), so an image is hashed once,
-/// not at every interval. Bytes behind a live `Weak` never change (`Arc::make_mut` copies them).
-static NAMES: Mutex<Vec<Named>> = Mutex::new(Vec::new());
+/// not at every interval, keyed by the bytes' address. Bytes behind a live `Weak` never change
+/// (`Arc::make_mut` copies them).
+static NAMES: Mutex<Names> = Mutex::new(Names { by_address: None, live_after_sweep: 0 });
+
+struct Names {
+    by_address: Option<std::collections::HashMap<usize, Named>>,
+    /// How many entries were live at the last sweep of dead ones: the next sweep waits until there
+    /// are twice as many, so sweeping costs a constant per name, not a pass over all of them.
+    live_after_sweep: usize,
+}
 
 /// The name of the entry holding `bytes`: from their content (128 bits of hash and the length), so
 /// identical images share one entry and one written before isn't written again.
 fn blob_name(bytes: &Arc<Vec<u8>>) -> String {
-    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
-    names.retain(|(w, _)| w.strong_count() > 0);
-    if let Some((_, name)) = names.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(bytes))) {
+    let mut guard = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Names { by_address, live_after_sweep } = &mut *guard;
+    let names = by_address.get_or_insert_with(Default::default);
+    let address = Arc::as_ptr(bytes) as usize;
+    // A dead entry at this address named other bytes that were freed there before.
+    if let Some((w, name)) = names.get(&address)
+        && w.strong_count() > 0
+        && std::ptr::eq(w.as_ptr(), Arc::as_ptr(bytes))
+    {
         return name.clone();
+    }
+    if names.len() >= (*live_after_sweep * 2).max(64) {
+        names.retain(|_, (w, _)| w.strong_count() > 0);
+        *live_after_sweep = names.len();
     }
     let hash = |seed: u8| {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -589,8 +1287,51 @@ fn blob_name(bytes: &Arc<Vec<u8>>) -> String {
         h.finish()
     };
     let name = format!("img-{:016x}{:016x}-{}{BLOB_EXT}", hash(1), hash(2), bytes.len());
-    names.push((Arc::downgrade(bytes), name.clone()));
+    names.insert(address, (Arc::downgrade(bytes), name.clone()));
     name
+}
+
+/// Write each distinct image once under the held area's write lock. A crash or error between
+/// publishing an image and its receipt must not make *every future save* fail. Never adopt the
+/// uncertain bytes: choose another slot for that image and name it in the new details instead.
+fn store_images(
+    store: &dyn RecoveryStore,
+    area: &str,
+    meta: &mut Meta,
+    images: &BTreeMap<String, &Arc<Vec<u8>>>,
+) -> std::result::Result<usize, String> {
+    if images.is_empty() {
+        return Ok(0);
+    }
+    let mut have: BTreeSet<_> = store.list_area(area)?.into_iter().collect();
+    let mut renamed = BTreeMap::new();
+    let mut total = 0;
+    for (blob, data) in images {
+        let slot = (0..=1024).find_map(|i| {
+            let slot = if i == 0 { blob.clone() } else { format!("{i}-{blob}") };
+            let name = format!("{area}/{slot}");
+            let present = have.contains(&name);
+            // The name says what the bytes were when the store wrote them. Check that they still are
+            // those: the file can have been replaced with its size and time kept.
+            let usable = if present { store.owns(&name) } else { store.free_entry(&name) };
+            usable.then_some((slot, name, present))
+        });
+        let Some((slot, name, present)) = slot else { return Err("no free recovery image name".into()) };
+        if !present {
+            store.write(&name, data)?;
+            have.insert(name);
+            total += data.len();
+        }
+        if slot != *blob {
+            renamed.insert(blob, slot);
+        }
+    }
+    for image in meta.images.values_mut() {
+        if let Some(slot) = renamed.get(&image.blob) {
+            image.blob.clone_from(slot);
+        }
+    }
+    Ok(total)
 }
 
 /// The MIME type of a linked image's preview (JPEG or PNG), as a save names it.
@@ -601,17 +1342,37 @@ fn proxy_mime(bytes: &[u8]) -> &'static str {
 /// Remove the image entries of `area` no copy's details name any more. Best effort: an entry left
 /// behind goes at the next sweep, or with the area.
 fn sweep(store: &dyn RecoveryStore, area: &str) {
-    let Ok(names) = store.list() else { return };
+    let Ok(names) = store.list_area(area) else { return };
     let in_area = |n: &&String| n.split_once('/').is_some_and(|(a, _)| a == area);
     let mut named = BTreeSet::new();
-    for meta in names.iter().filter(in_area).filter_map(|n| n.strip_suffix(META_EXT)) {
-        named.extend(read_meta(store, meta).images.into_values().map(|r| r.blob));
+    for file in names.iter().filter(in_area).filter_map(|n| n.strip_suffix(DOC_EXT)) {
+        let sidecar = format!("{file}{META_EXT}");
+        if !store.owns(&sidecar) {
+            return;
+        }
+        let Some(meta) = store.read(&sidecar).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok()) else { return };
+        named.extend(meta.images.into_values().map(|r| r.blob));
     }
     for n in names.iter().filter(in_area).filter(|n| n.ends_with(BLOB_EXT)) {
-        if n.split_once('/').is_some_and(|(_, b)| !named.contains(b)) {
+        if n.split_once('/').is_some_and(|(_, b)| !named.contains(b)) && store.owns(n) {
             let _ = store.remove(n);
         }
     }
+}
+
+/// The document's file `path` as a reply names it: under automation read roots, only inside them.
+fn shown_path(path: Option<String>) -> Option<String> {
+    path.filter(|p| crate::file_access::check_read(p).is_ok())
+}
+
+/// Where `store` keeps its copies, as a reply names it: a recovery folder outside the automation
+/// read roots is `null`.
+fn shown_location(store: &dyn RecoveryStore) -> Value {
+    let location = store.location();
+    if store.in_folder() && crate::file_access::check_read(&location).is_err() {
+        return Value::Null;
+    }
+    json!(location)
 }
 
 fn read_meta(store: &dyn RecoveryStore, file: &str) -> Meta {
@@ -630,21 +1391,28 @@ pub struct RecoveryJob {
     pub title: String,
     meta: Meta,
     save: SaveJob,
+    /// The store the copy goes to (the preference can name another folder before it is finished).
+    store: Arc<dyn RecoveryStore>,
+    /// A background job must not write into a directory after its session loses the hold.
+    hold: Option<WeakHold>,
 }
 
 impl RecoveryJob {
     /// Encode the snapshot and store it with its details and the images the area doesn't have
-    /// yet → `{file, title, bytes (the document's), imageBytes (images written now)}`.
-    pub fn write(&self, store: &dyn RecoveryStore) -> std::result::Result<Value, String> {
+    /// yet, in the store the job was made for → `{file, title, bytes (the document's), imageBytes
+    /// (images written now)}`.
+    pub fn write(&self) -> std::result::Result<Value, String> {
+        let store = self.store.as_ref();
         let doc = self.save.doc();
-        // A linked image keeps its preview, as a save writes it.
-        let linked = doc.linked_only_images();
+        // A linked image keeps its preview, as a save writes it (the images in the stored brushes'
+        // art counted too).
+        let linked = super::links::with_brush_art(doc).linked_only_images();
         let mut lean = Document::clone(doc);
         let blobs = std::mem::take(&mut lean.images);
         let enc = self.save.encode_doc(&lean).map_err(|e| e.to_string())?;
         let bytes = enc.files.first().map(|f| f.1.as_slice()).ok_or("nothing encoded")?;
         let mut meta = self.meta.clone();
-        let mut images = vec![];
+        let mut images = BTreeMap::new();
         for (key, b) in &blobs {
             let (mime, data, proxy) = match b.proxy.as_ref().filter(|_| linked.contains(key)) {
                 Some(p) => (proxy_mime(p), p, true),
@@ -652,27 +1420,40 @@ impl RecoveryJob {
             };
             let blob = blob_name(data);
             meta.images.insert(key.clone(), ImageRef { mime: mime.into(), blob: blob.clone(), proxy });
-            images.push((blob, data));
+            images.insert(blob, data);
         }
-        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         let area = self.file.split_once('/').map_or("", |(a, _)| a);
         let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        let have: BTreeSet<String> = if images.is_empty() { BTreeSet::new() } else { store.list()?.into_iter().collect() };
-        let mut image_bytes = 0;
-        for (blob, data) in images {
-            let name = format!("{area}/{blob}");
-            if !have.contains(&name) {
-                store.write(&name, data)?;
-                image_bytes += data.len();
-            }
-        }
+        let hold = self.hold.as_ref().and_then(WeakHold::upgrade);
+        require_mutable(store, area, hold.as_deref())?;
+        // Canceled work stops here. A copy that was started is finished: the session would not know
+        // of half a copy, and nothing would replace or remove it.
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+        uncancelable(|| self.store_copy(store, area, meta, &images, bytes))
+    }
+
+    /// Store the encoded document `bytes` with its details `meta` and `images`, in the held area
+    /// `area`.
+    fn store_copy(
+        &self,
+        store: &dyn RecoveryStore,
+        area: &str,
+        mut meta: Meta,
+        images: &BTreeMap<String, &Arc<Vec<u8>>>,
+        bytes: &[u8],
+    ) -> std::result::Result<Value, String> {
+        let image_bytes = store_images(store, area, &mut meta, images)?;
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
         let meta_name = format!("{}{META_EXT}", self.file);
         // The details name the images, so a crash between writing the document and its details
         // would pair the new document with the old copy's images: when the new document has
-        // images the old details don't name, they name both until the new document is in.
-        let old = read_meta(store, &self.file).images;
-        if meta.images.iter().any(|(k, r)| old.get(k).is_none_or(|o| o.blob != r.blob)) {
+        // images the old details don't name, they name both until the new document is in. Likewise
+        // when a script's command changed the document since the old details: they say so first.
+        let old_meta = read_meta(store, &self.file);
+        let old = old_meta.images;
+        if (meta.by_script && !old_meta.by_script) || meta.images.iter().any(|(k, r)| old.get(k).is_none_or(|o| o.blob != r.blob)) {
             let mut both = meta.clone();
+            both.by_script |= old_meta.by_script;
             for (k, r) in old {
                 both.images.entry(k).or_insert(r);
             }
@@ -687,13 +1468,45 @@ impl RecoveryJob {
 
     /// Once stored: the document (if still open) remembers the copy, so it isn't written again
     /// while unchanged and goes when the document is saved or closed. A document saved or closed
-    /// meanwhile has nothing left to recover: its copy goes at once.
+    /// meanwhile has nothing left to recover: its copy goes at once. So does a copy written in an
+    /// area the session left meanwhile (`keep_hold`), and its document gets a new one.
     pub fn finish(self, s: &mut Session) {
+        // If a valid write finished just before the folder changed, don't delete that old-root
+        // copy when the completion arrives. The live document will be copied to the new root.
+        if self.store.in_folder() && store(s).is_none_or(|now| now.location() != self.store.location()) {
+            return;
+        }
         let snapshot = self.save.snapshot().clone();
         let copy = RecoveryCopy { file: self.file.clone(), doc: snapshot };
+        let area = self.file.split_once('/').map(|(a, _)| a);
+        let current = s.recovery.own.as_ref().is_some_and(|o| o.store.location() == self.store.location() && Some(o.area.as_str()) == area);
         match s.document_mut(self.uid).filter(|st| st.is_dirty()) {
-            Some(st) => st.recovery = Some(copy),
-            None => remove_copy(s, &self.file),
+            Some(st) if current => {
+                st.recovery = Some(copy);
+                drop_left(s, self.uid);
+            }
+            // Written in an area left meanwhile: kept, in place of the copy left there before,
+            // until the document has a copy in the new area.
+            Some(st) if st.recovery.is_none() => {
+                let before = s.recovery.left.insert(self.uid, (self.store.clone(), self.file.clone()));
+                // The copy left there before, unless this one was written over it. Best effort,
+                // as in `remove_copy`.
+                if let Some((store, file)) = before.filter(|(old, f)| old.location() != self.store.location() || *f != self.file)
+                    && let Err(e) = remove_left_copy(store.as_ref(), &file)
+                {
+                    log::warn!("Could not clean up superseded recovery copy {file}: {e}");
+                }
+                mark_left(s);
+            }
+            // Best effort, as in `remove_copy`.
+            _ => {
+                if current {
+                    remove_copy(s, &self.file);
+                } else if let Err(e) = remove_left_copy(self.store.as_ref(), &self.file) {
+                    log::warn!("Could not clean up displaced recovery copy {}: {e}", self.file);
+                }
+                drop_left(s, self.uid);
+            }
         }
     }
 }
@@ -713,10 +1526,13 @@ pub fn skip_reason(s: &Session, st: &DocState) -> Option<&'static str> {
         return Some("unchanged since its last recovery copy");
     }
     if s.prefs.recovery_off_for_complex && object_count(&st.doc) > COMPLEX_OBJECTS {
-        return Some("complex document (Data Recovery is off for complex documents)");
+        return Some(COMPLEX_SKIP);
     }
     None
 }
+
+/// Why a complex document with unsaved changes gets no copy.
+const COMPLEX_SKIP: &str = "complex document (Data Recovery is off for complex documents)";
 
 /// A file name part from a title: letters, digits, `-`, `_` and spaces (others as `-`).
 fn safe_stem(title: &str) -> String {
@@ -734,15 +1550,43 @@ fn copies_in(names: &[String]) -> Vec<(String, String)> {
     v
 }
 
-/// A copy name `<area>/<stem>-<n>` none of `taken` has.
-fn fresh_name(area: &str, stem: &str, taken: &[String]) -> String {
-    (1..=10_000).map(|n| format!("{area}/{stem}-{n}")).find(|f| !taken.contains(f)).unwrap_or_else(|| format!("{area}/{stem}-x"))
+fn recorded_copy(store: &dyn RecoveryStore, file: &str) -> bool {
+    store.recorded(&format!("{file}{DOC_EXT}")) && store.recorded(&format!("{file}{META_EXT}"))
+}
+
+/// Are the images `meta` names, of a copy in `area`, recorded as the store's own?
+fn recorded_images(store: &dyn RecoveryStore, area: &str, meta: &Meta) -> bool {
+    meta.images.values().all(|r| store.recorded(&format!("{area}/{}", r.blob)))
+}
+
+/// Can copy `file` of gone app's area `area`, held by `hold`, be discarded? Listing and discarding
+/// ask the same, so Discard is offered only where it works.
+fn discardable(store: &dyn RecoveryStore, area: &str, file: &str, meta: &Meta, hold: &[Hold]) -> bool {
+    require_mutable(store, area, hold.first().map(|h| h.as_ref())).is_ok() && owns_copy(store, file) && recorded_images(store, area, meta)
+}
+
+/// Only a verified pair can be retired; an interrupted write is a read-only draft.
+fn owns_copy(store: &dyn RecoveryStore, file: &str) -> bool {
+    store.owns(&format!("{file}{DOC_EXT}")) && store.owns(&format!("{file}{META_EXT}"))
+}
+
+/// Avoid both halves of a copy, including a lone sidecar and names that differ only by case.
+fn fresh_name(store: &dyn RecoveryStore, area: &str, stem: &str, taken: &[String]) -> Result<String> {
+    (1..=10_000)
+        .map(|n| format!("{area}/{stem}-{n}"))
+        .find(|f| !taken.contains(f) && store.available(f))
+        .ok_or_else(|| EngineError::Other("no free recovery copy name".into()))
 }
 
 /// The jobs for every document that needs a copy now, in this session's area of `store` (taken
 /// when it has none and a copy is needed) → (jobs, skipped: `[{title, reason}]` for modified
 /// documents that get none).
 pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<RecoveryJob>, Vec<Value>)> {
+    // A lost lock is taken again first: copies that go with it are written again, even of
+    // documents unchanged since.
+    if s.recovery.own.as_ref().is_some_and(|o| o.store.location() == store.location()) {
+        keep_hold(s);
+    }
     // Copies another app removed are written again.
     repair(s);
     let skipped: Vec<Value> = s
@@ -756,7 +1600,7 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
     }
     let area = claim(s, store)?;
     let mut taken: Vec<String> =
-        copies_in(&store.list().map_err(EngineError::Other)?).into_iter().filter(|(a, _)| *a == area).map(|(_, f)| f).collect();
+        copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().filter(|(a, _)| *a == area).map(|(_, f)| f).collect();
     taken.extend(s.documents().iter().filter_map(|d| d.recovery.as_ref()).map(|c| c.file.clone()));
     let native = fileio::format("vectorcraft").ok_or_else(|| EngineError::Other("no native format".into()))?;
     let saved = store.now();
@@ -764,9 +1608,11 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
     for st in s.documents().iter().filter(|st| skip_reason(s, st).is_none()) {
         let title = st.title();
         let file = match &st.recovery {
-            Some(c) => c.file.clone(),
-            None => {
-                let f = fresh_name(&area, &safe_stem(&title), &taken);
+            // The write checks the bytes too, and refuses a replaced file. Reusing its name would
+            // fail again at every later save.
+            Some(c) if owns_copy(store.as_ref(), &c.file) => c.file.clone(),
+            _ => {
+                let f = fresh_name(store.as_ref(), &area, &safe_stem(&title), &taken)?;
                 taken.push(f.clone());
                 f
             }
@@ -775,39 +1621,107 @@ pub fn jobs(s: &mut Session, store: &Arc<dyn RecoveryStore>) -> Result<(Vec<Reco
         let plan = SavePlan {
             mode: SaveMode::Copy,
             path: st.path.clone(),
+            path_given: false,
             format: native,
-            options: Default::default(),
+            // A recovery copy is never shown by a file browser: it carries no preview.
+            options: serde_json::Map::from_iter([("pdfCompatible".into(), json!(false)), ("preview".into(), json!(false))]),
+            use_remembered_options: true,
+            remember_compression: true,
             name: format!("{file}{DOC_EXT}"),
             folder: None,
             modified: None,
+            notes: Vec::new(),
+            lossy_source: None,
+            kept: serde_json::Map::new(),
         };
         let save = fileio::job_for(s, st, plan)?;
         let meta = Meta {
             title: title.clone(),
             path: st.path.clone(),
             format: st.format.to_string(),
+            native_pdf_compatible: if matches!(st.format, "vectorcraft" | "template") {
+                st.save_options.get("pdfCompatible").and_then(Value::as_bool)
+            } else {
+                None
+            },
+            native_preview: if matches!(st.format, "vectorcraft" | "template") {
+                st.save_options.get("preview").and_then(Value::as_bool)
+            } else {
+                None
+            },
             saved,
             imported_from: st.imported_from.clone(),
             import_losses: st.import_losses.clone(),
+            links_from: st.links_from.clone().filter(|_| st.path.is_none()),
+            text_as: Some(st.opened_text_as).filter(|t| *t != vectorcraft_pdf::TextAs::default()),
+            from_pdf_content: st.opened_from_pdf_content,
             // Filled in as the copy is written.
             images: BTreeMap::new(),
+            by_script: st.by_script.is_some(),
+            svg_open_standard_sizing: st.svg_open_sizing == vectorcraft_svg::ImportSizing::Standard,
+            svg_open_restored: st.svg_open_restored,
+            svg_open_physical: st.svg_open_physical,
+            svg_save_options: matches!(st.format, "svg" | "svgz").then(|| super::fileio::remembered_save_options(st)),
         };
-        out.push(RecoveryJob { uid: st.uid, file, title, meta, save });
+        let hold = s.recovery.own.as_ref().and_then(|own| own.hold.as_ref()).map(Arc::downgrade);
+        out.push(RecoveryJob { uid: st.uid, file, title, meta, save, store: store.clone(), hold });
     }
     Ok((out, skipped))
+}
+
+/// Keep the sidecar if unlinking its document fails.
+fn remove_copy_files(store: &dyn RecoveryStore, file: &str) -> std::result::Result<(), String> {
+    // Check the companion before unlinking the document. FolderStore::remove verifies the
+    // document's full bytes at unlink, so don't re-stream them here.
+    if !store.owns(&format!("{file}{META_EXT}")) {
+        return Err(format!("`{file}` is not an owned recovery copy"));
+    }
+    store.remove(&format!("{file}{DOC_EXT}"))?;
+    store.remove(&format!("{file}{META_EXT}"))
 }
 
 /// Remove copy `file` from this session's area. Best effort: a copy that can't be removed is
 /// offered again after the next launch, which loses nothing.
 fn remove_copy(s: &Session, file: &str) {
-    if let Some(own) = &s.recovery.own {
-        let _ = own.store.remove(&format!("{file}{DOC_EXT}"));
-        let _ = own.store.remove(&format!("{file}{META_EXT}"));
+    if let Some(own) = &s.recovery.own
+        && file.split_once('/').is_some_and(|(area, _)| own.area == area)
+        && let Err(e) = require_mutable(own.store.as_ref(), &own.area, own.hold.as_deref()).and_then(|()| remove_copy_files(own.store.as_ref(), file))
+    {
+        log::warn!("Could not clean up recovery copy {file}: {e}");
     }
 }
 
-/// Document `uid` was saved, reverted or closed: its recovery copy goes.
+/// Closed document `st`'s recovery copy goes.
+pub(crate) fn forget_closed(s: &Session, st: &crate::DocState) {
+    if let Some(copy) = &st.recovery {
+        remove_copy(s, &copy.file);
+    }
+}
+
+/// Writes a copy of every document that needs one now. An error when a document with unsaved
+/// changes would be left without a current copy.
+pub(crate) fn save_copies(s: &mut Session) -> Result<()> {
+    let store = need_store(s, "script.run")?;
+    let (jobs, _) = jobs(s, &store)?;
+    let uncopied = s.documents().iter().any(|st| skip_reason(s, st) == Some(COMPLEX_SKIP));
+    if uncopied {
+        return Err(EngineError::Other("a document with unsaved changes has no recovery copy".into()));
+    }
+    for j in jobs {
+        j.write().map_err(EngineError::Other)?;
+        j.finish(s);
+    }
+    Ok(())
+}
+
+/// Document `uid` was saved, reverted or closed: its recovery copy goes. While a script runs the
+/// run's commit settles that.
 pub fn forget(s: &mut Session, uid: u64) {
+    if s.script_in_run {
+        return;
+    }
+    // So does a copy of it left in an area this session left.
+    drop_left(s, uid);
     let Some(copy) = s.document_mut(uid).and_then(|st| st.recovery.take()) else { return };
     remove_copy(s, &copy.file);
 }
@@ -817,11 +1731,15 @@ pub fn forget_all(s: &mut Session) {
     release(s);
 }
 
-/// The copies of documents with no unsaved changes left (undone back to the saved state) go.
+/// The copies of documents with no unsaved changes left (undone back to the saved state) go, and
+/// the copies left in an area this session left of documents closed since.
 pub fn forget_clean(s: &mut Session) {
     let uids: Vec<u64> = s.documents().iter().filter(|d| !d.is_dirty() && d.recovery.is_some()).map(|d| d.uid).collect();
     for uid in uids {
         forget(s, uid);
+    }
+    if !s.script_in_run {
+        drop_left_done(s);
     }
 }
 
@@ -830,12 +1748,12 @@ fn save(s: &mut Session, _: &Value) -> Result<Value> {
     let (jobs, skipped) = jobs(s, &store)?;
     let mut saved = vec![];
     for j in jobs {
-        saved.push(j.write(store.as_ref()).map_err(EngineError::Other)?);
+        saved.push(j.write().map_err(EngineError::Other)?);
         j.finish(s);
     }
     forget_clean(s);
     heartbeat(s);
-    Ok(json!({ "saved": saved, "skipped": skipped, "location": store.location() }))
+    Ok(json!({ "saved": saved, "skipped": skipped, "location": shown_location(store.as_ref()) }))
 }
 
 /// Who an area of the store belongs to.
@@ -853,20 +1771,30 @@ enum Owner {
 /// dropped) and, with `take` in a store without locks, taken over with a fresh heartbeat, so
 /// another app leaves it alone meanwhile. In a store without locks an area is gone only when
 /// nothing says its app runs: no announcement (or the store can't tell) and no heartbeat for three
-/// intervals but the one this session wrote taking it over.
-fn owner(s: &mut Session, store: &dyn RecoveryStore, area: &str, hold: &mut Vec<Hold>, take: bool) -> Owner {
+/// intervals but the one this session wrote taking it over. `held` names the gone apps' areas the
+/// caller already holds.
+fn owner(s: &mut Session, store: &dyn RecoveryStore, area: &str, hold: &mut Vec<Hold>, take: bool, held: &[&str]) -> Owner {
     if s.recovery.own.as_ref().is_some_and(|o| o.area == area && o.store.location() == store.location()) {
         return Owner::Mine;
     }
     match store.lock(area) {
         Ok(Lock::Held(h)) => {
+            // Copies an app left here when it had to leave the area stay its own while it runs.
+            if let Some(who) = keeper(s, store, area, held) {
+                return who;
+            }
             hold.push(h);
             Owner::Gone
         }
+        // Without a hold, its copies are only read.
+        Ok(Lock::ReadOnly) => keeper(s, store, area, held).unwrap_or(Owner::Gone),
         Ok(Lock::Busy) | Err(_) => Owner::Running,
         Ok(Lock::Unsupported) => {
             if store.announced(area).unwrap_or(false) || beating(store, area, stale_after(s), s.recovery.adopted.get(area).copied()) {
                 return Owner::Running;
+            }
+            if let Some(who) = keeper(s, store, area, held) {
+                return who;
             }
             // Best effort: without it another app might offer the copies too, which loses nothing.
             if take && let Ok(t) = beat(store, area) {
@@ -877,18 +1805,86 @@ fn owner(s: &mut Session, store: &dyn RecoveryStore, area: &str, hold: &mut Vec<
     }
 }
 
-/// Tidy away a gone app's area `area` once no copies are left in it, then let it go (`hold`).
-fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) {
-    let names = store.list().unwrap_or_default();
-    let mine: Vec<&String> = names.iter().filter(|n| n.split_once('/').is_some_and(|(a, _)| a == area)).collect();
+/// Who keeps the copies left in `area` by an app that had to leave it, from the entries
+/// `<its area>/keeps-<area>` ([`mark_left`]): this session, or another app that is running. `None`:
+/// no app that runs keeps them. An entry counts only in an area this account can lock or tell is
+/// held ([`holder`]), so an entry in a folder of another account, or in one whose lock can't be
+/// checked, keeps nothing. So does an entry in one of the gone apps' areas the caller holds
+/// (`held`), whose lock this session would otherwise find taken. A store that can't be listed now
+/// keeps them (a copy kept loses nothing).
+fn keeper(s: &Session, store: &dyn RecoveryStore, area: &str, held: &[&str]) -> Option<Owner> {
+    let mark = format!("/{KEEPS}{area}");
+    let names = match store.list() {
+        Ok(names) => names,
+        Err(_) => {
+            // An unlistable area may have a keeps- marker. Only discount it if we know its
+            // owner is gone. Never touch or tidy a directory we failed to inspect.
+            let Ok(areas) = store.areas() else { return Some(Owner::Running) };
+            let mut names = Vec::new();
+            for k in areas.iter().filter(|k| k.as_str() != area && !held.contains(&k.as_str())) {
+                match store.list_area(k) {
+                    Ok(entries) => names.extend(entries),
+                    Err(_) if store.in_folder() && matches!(store.lock(k), Ok(Lock::Held(_))) => {}
+                    Err(_) => return Some(Owner::Running),
+                }
+            }
+            names
+        }
+    };
+    let mut who = None;
+    for k in names.iter().filter_map(|n| n.strip_suffix(mark.as_str())).filter(|k| *k != area && !held.contains(k)) {
+        match holder(s, store, k) {
+            Owner::Mine => return Some(Owner::Mine),
+            Owner::Running => who = Some(Owner::Running),
+            Owner::Gone => {}
+        }
+    }
+    who
+}
+
+/// Whose area `area` is, without taking it over: this session's, a running app's, or nobody's (a
+/// lock taken to tell goes at once). An area whose lock fails (not a recovery area of this
+/// account, a lock file that can't be opened) is nobody's.
+fn holder(s: &Session, store: &dyn RecoveryStore, area: &str) -> Owner {
+    if s.recovery.own.as_ref().is_some_and(|o| o.area == area && o.store.location() == store.location()) {
+        return Owner::Mine;
+    }
+    match store.lock(area) {
+        Ok(Lock::Held(_) | Lock::ReadOnly) | Err(_) => Owner::Gone,
+        Ok(Lock::Busy) => Owner::Running,
+        Ok(Lock::Unsupported) => {
+            let runs = store.announced(area).unwrap_or(false) || beating(store, area, stale_after(s), s.recovery.adopted.get(area).copied());
+            if runs { Owner::Running } else { Owner::Gone }
+        }
+    }
+}
+
+/// Tidy away a gone app's area `area` once no copies are left in it, then let it go (`hold`). The
+/// area is removed while it is still held, so an app taking a new area of that name meanwhile
+/// finds it held or gone and takes the next name.
+fn tidy(store: &dyn RecoveryStore, area: &str, hold: Vec<Hold>) -> std::result::Result<(), String> {
+    let held = hold.first().map(|h| h.as_ref());
+    if require_mutable(store, area, held).is_err() {
+        return Ok(());
+    }
+    let _turn = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mine = store.list_area(area)?;
+    // A folder the store can't prove it made (one the user keeps in the recovery folder) keeps
+    // whatever is in it.
     if mine.iter().any(|n| n.ends_with(DOC_EXT)) {
-        return;
+        return Ok(());
     }
-    for n in mine {
-        let _ = store.remove(n);
+    require_mutable(store, area, held)?;
+    for n in mine.iter().filter(|n| store.owns(n)) {
+        store.remove(n)?;
     }
+    let after_unlock = store.retire(area, held)?;
     drop(hold);
-    store.remove_area(area);
+    if let Some(finish) = after_unlock {
+        finish()?;
+    }
+    store.remove_empty_area(area);
+    Ok(())
 }
 
 /// The copies of documents open now in this session.
@@ -896,29 +1892,71 @@ fn open_copies(s: &Session) -> Vec<String> {
     s.documents().iter().filter_map(|d| d.recovery.as_ref()).map(|c| c.file.clone()).collect()
 }
 
+/// The copies of documents open now in this session that are in an area it left, in `store`.
+fn left_copies(s: &Session, store: &dyn RecoveryStore) -> Vec<String> {
+    s.recovery.left.values().filter(|(st, _)| st.location() == store.location()).map(|(_, f)| f.clone()).collect()
+}
+
+/// Housekeeping is best effort. A failure must not hide another area's drafts, or tell the
+/// user that an already committed Restore failed. Keep paths out of automation replies.
+fn cleanup(result: std::result::Result<(), String>, warnings: &mut Vec<String>) {
+    if let Err(e) = result {
+        log::warn!("Could not clean up recovery data: {e}");
+        let message = "Could not clean up some recovery data. Older copies may be offered again.";
+        if !warnings.iter().any(|w| w == message) {
+            warnings.push(message.into());
+        }
+    }
+}
+
+/// Only discovery can skip an unreadable area. Housekeeping and save use strict listings.
+fn discover(store: &dyn RecoveryStore, area: &str, warnings: &mut Vec<String>) -> Option<Vec<String>> {
+    match store.list_area(area) {
+        Ok(names) => Some(names),
+        Err(e) => {
+            log::warn!("Could not inspect a recovery area: {e}");
+            let message = "Some recovery data could not be checked. Check access to the Data Recovery folder.";
+            if !warnings.iter().any(|w| w == message) {
+                warnings.push(message.into());
+            }
+            None
+        }
+    }
+}
+
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let store = need_store(s, "file.recovery.list")?;
     let open = open_copies(s);
-    let copies = copies_in(&store.list().map_err(EngineError::Other)?);
+    let left = left_copies(s, store.as_ref());
+    let mut warnings = vec![];
     let mut rows = vec![];
     for area in store.areas().map_err(EngineError::Other)? {
+        let Some(names) = discover(store.as_ref(), &area, &mut warnings) else { continue };
+        let copies = copies_in(&names);
+        if copies.is_empty() && !store.made(&area) {
+            continue;
+        }
         let mut hold = vec![];
-        let who = owner(s, store.as_ref(), &area, &mut hold, false);
-        let files: Vec<&String> = copies.iter().filter(|(a, _)| *a == area).map(|(_, f)| f).collect();
-        for f in &files {
+        let who = owner(s, store.as_ref(), &area, &mut hold, false, &[]);
+        for (_, f) in &copies {
             let meta = read_meta(store.as_ref(), f);
+            let copy_only = if who == Owner::Gone {
+                !discardable(store.as_ref(), &area, f, &meta, &hold)
+            } else {
+                !recorded_copy(store.as_ref(), f) || !recorded_images(store.as_ref(), &area, &meta)
+            };
             let title = if meta.title.is_empty() { f.rsplit('/').next().unwrap_or(f).to_string() } else { meta.title };
             rows.push(json!({
-                "file": f, "title": title, "path": meta.path, "format": meta.format, "saved": meta.saved,
-                "open": who == Owner::Mine && open.contains(f), "running": who == Owner::Running,
+                "file": f, "title": title, "path": shown_path(meta.path), "format": meta.format, "saved": meta.saved,
+                "open": (who == Owner::Mine && open.contains(f)) || left.contains(f), "running": who == Owner::Running, "copyOnly": copy_only,
             }));
         }
         // A gone app's empty area is tidied away.
-        if who == Owner::Gone && files.is_empty() {
-            tidy(store.as_ref(), &area, hold);
+        if who == Owner::Gone && copies.is_empty() {
+            cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
         }
     }
-    Ok(json!({ "copies": rows, "location": store.location() }))
+    Ok(json!({ "copies": rows, "location": shown_location(store.as_ref()), "warnings": warnings }))
 }
 
 /// A gone app's area to act on: its name, the copies to act on, and its lock.
@@ -926,23 +1964,47 @@ type Target = (String, Vec<String>, Vec<Hold>);
 
 /// The copies a command acts on, by gone app's area, each area held until its hold is dropped:
 /// `file` (a copy a crash left behind), else every one.
-fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value) -> Result<Vec<Target>> {
-    let copies = copies_in(&store.list().map_err(EngineError::Other)?);
+fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value, discard: bool, warnings: &mut Vec<String>) -> Result<Vec<Target>> {
+    let mut copies = vec![];
+    for area in store.areas().map_err(EngineError::Other)? {
+        if let Some(names) = discover(store, &area, warnings) {
+            copies.extend(copies_in(&names));
+        }
+    }
     let file = str_param(p, "file");
     if let Some(f) = file
         && !copies.iter().any(|(_, c)| c == f)
     {
         return Err(bad(cmd, format!("no recovery copy `{f}` (see file.recovery.list)")));
     }
-    let picked = |c: &str| file.is_none_or(|f| f == c);
+    // A copy this session left in an area it had to leave is still its own.
+    let left = left_copies(s, store);
+    if let Some(f) = file
+        && left.iter().any(|c| c == f)
+    {
+        return Err(bad(cmd, format!("`{f}` is the copy of a document open now")));
+    }
+    let picked = |c: &str| file.is_none_or(|f| f == c) && !left.iter().any(|l| l == c);
     let areas: BTreeSet<&str> = copies.iter().filter(|(_, c)| picked(c)).map(|(a, _)| a.as_str()).collect();
-    let mut out = vec![];
+    let mut out: Vec<Target> = vec![];
     for area in areas {
         let mut hold = vec![];
-        match (owner(s, store, area, &mut hold, true), file) {
+        let held: Vec<&str> = out.iter().map(|(a, _, _)| a.as_str()).collect();
+        match (owner(s, store, area, &mut hold, true, &held), file) {
             (Owner::Gone, _) => {
-                let files = copies.iter().filter(|(a, c)| a == area && picked(c)).map(|(_, c)| c.clone()).collect();
-                out.push((area.to_string(), files, hold));
+                let mut files = vec![];
+                for (_, f) in copies.iter().filter(|(a, c)| a == area && picked(c)) {
+                    if discard && !discardable(store, area, f, &read_meta(store, f), &hold) {
+                        if file.is_some() {
+                            return Err(bad(cmd, format!("`{f}` can be recovered as a copy but cannot be discarded")));
+                        }
+                    } else {
+                        files.push(f.clone());
+                    }
+                }
+                if !files.is_empty() {
+                    out.push((area.to_string(), files, hold));
+                }
             }
             (Owner::Mine, Some(f)) => return Err(bad(cmd, format!("`{f}` is the copy of a document open now"))),
             (Owner::Running, Some(f)) => return Err(bad(cmd, format!("`{f}` belongs to a VectorCraft that is running"))),
@@ -953,98 +2015,193 @@ fn targets(s: &mut Session, store: &dyn RecoveryStore, cmd: &str, p: &Value) -> 
 }
 
 /// Open copy `file` as a new document: "<name> [Recovered]", modified, with its original path
-/// (for Save As) and format. The copy moves into this session's area (another crash keeps it).
-fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str) -> Result<Value> {
+/// (for Save As) and format. An owned copy moves into this session's area; an unmarked one is copied without changing its source.
+fn restore_one(s: &mut Session, store: &Arc<dyn RecoveryStore>, file: &str, from: &str, hold: &[Hold]) -> Result<Value> {
+    vectorcraft_doc::cancel::check()?;
     let bytes = store.read(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;
-    let meta_bytes = store.read(&format!("{file}{META_EXT}")).unwrap_or_default();
-    let meta: Meta = serde_json::from_slice(&meta_bytes).unwrap_or_default();
-    let (mut doc, _, mut warnings) = fileio::native_file(&bytes).map_err(|e| EngineError::Other(format!("recovery copy `{file}`: {e}")))?;
+    vectorcraft_doc::cancel::check()?;
+    // A details entry that is missing or can't be parsed does not say whether a script's command
+    // changed the document: the copy restores as one a script opened, and the details written for
+    // it say so.
+    let read = store.read(&format!("{file}{META_EXT}")).ok().and_then(|b| serde_json::from_slice::<Meta>(&b).ok());
+    let missing_details = read.is_none();
+    let mut meta = read.unwrap_or_else(|| Meta { by_script: true, ..Meta::default() });
+    let (mut doc, _, mut warnings) = fileio::decode_native_file(&bytes).map_err(|e| EngineError::Other(format!("recovery copy `{file}`: {e}")))?;
+    // A frame whose first paragraph continues from the frame before draws it without the
+    // paragraph's first-line indent and list marker.
+    super::threads::mark_continued(&mut doc);
+    if store.in_folder() && missing_details {
+        warnings.push(
+            "The recovery details were missing or unreadable. Images kept separately may be missing; the original draft was left in place.".into(),
+        );
+    }
     // The images, from the entries of the copy's area.
-    let from = file.split_once('/').map_or("", |(a, _)| a);
-    let mut blobs = vec![];
+    let mut copy_only = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).is_err()
+        || !owns_copy(store.as_ref(), file)
+        || (store.in_folder() && missing_details);
+    let mut blobs: BTreeMap<String, Arc<Vec<u8>>> = BTreeMap::new();
     for (key, r) in &meta.images {
-        match store.read(&format!("{from}/{}", r.blob)) {
+        vectorcraft_doc::cancel::check()?;
+        // Keys sharing an entry share its bytes: each entry is read (and written again) once.
+        let read = match blobs.get(&r.blob) {
+            Some(data) => Ok(data.clone()),
+            None => {
+                let name = format!("{from}/{}", r.blob);
+                copy_only |= !store.owns(&name);
+                store.read(&name).map(Arc::new)
+            }
+        };
+        match read {
             Ok(data) => {
-                let mut blob = ImageBlob::new(r.mime.clone(), data);
+                let mut blob = ImageBlob { mime: r.mime.clone(), bytes: data, proxy: None, file_font: Default::default() };
                 // Until the linked file is read, the preview stands in for it.
                 if r.proxy {
                     blob.proxy = Some(blob.bytes.clone());
                 }
-                blobs.push((r.blob.clone(), blob.bytes.clone()));
+                blobs.insert(r.blob.clone(), blob.bytes.clone());
                 doc.images.insert(key.clone(), blob);
             }
-            Err(e) => warnings.push(format!("the image “{key}” of the recovered document couldn't be read: {e}")),
+            Err(e) => {
+                copy_only |= store.in_folder();
+                warnings.push(format!("the image “{key}” of the recovered document couldn't be read: {e}"));
+            }
         }
     }
+    if copy_only {
+        // Keep relative links, but never direct a regular Save back to an unverified original.
+        meta.links_from = meta.path.take().or(meta.links_from);
+        // Unverified metadata must not choose arbitrary entry names in a different, owned area.
+        let mut safe = BTreeMap::new();
+        meta.images.retain(|_, r| {
+            let Some(data) = blobs.get(&r.blob) else { return false };
+            r.blob = blob_name(data);
+            safe.insert(r.blob.clone(), data.clone());
+            true
+        });
+        blobs = safe;
+    }
+    // Linked files are looked for from the document's own folder, else from the file it was read from.
+    let links_from = meta.path.clone().or_else(|| meta.links_from.clone());
+    let base = super::links::LinkBase::file(links_from.as_deref());
+    let links = super::links::resolve(&mut doc, base, s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    vectorcraft_doc::cancel::check()?;
     let area = claim(s, store)?;
-    let mut taken: Vec<String> = copies_in(&store.list().map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
+    let mut taken: Vec<String> = copies_in(&store.list_area(&area).map_err(EngineError::Other)?).into_iter().map(|(_, f)| f).collect();
     taken.extend(open_copies(s));
     let stem = file.rsplit('/').next().unwrap_or(file);
-    let mine = match format!("{area}/{stem}") {
-        f if taken.contains(&f) => fresh_name(&area, stem, &taken),
-        f => f,
+    let preferred = format!("{area}/{stem}");
+    let mine = if copy_only || taken.contains(&preferred) || !store.available(&preferred) {
+        fresh_name(store.as_ref(), &area, &safe_stem(stem), &taken)?
+    } else {
+        preferred
     };
     {
         let _turn = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        for (blob, data) in &blobs {
-            store.write(&format!("{area}/{blob}"), data).map_err(EngineError::Other)?;
-        }
-        store.write(&format!("{mine}{DOC_EXT}"), &bytes).map_err(EngineError::Other)?;
-        store.write(&format!("{mine}{META_EXT}"), &meta_bytes).map_err(EngineError::Other)?;
+        // A cancellation before publication leaves the source available. Once the first destination
+        // write starts, finish the copy and report its outcome instead of returning Cancelled.
+        vectorcraft_doc::cancel::check()?;
+        let dest = s.recovery.own.as_ref().and_then(|own| own.hold.as_deref());
+        require_mutable(store.as_ref(), &area, dest).map_err(EngineError::Other)?;
+        let images = blobs.iter().map(|(key, data)| (key.clone(), data)).collect();
+        uncancelable(|| {
+            store_images(store.as_ref(), &area, &mut meta, &images)?;
+            let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+            // The details go first: a crash in between leaves no copy without them (a copy is its
+            // document entry), and the copy in the old area stays whole.
+            store.write(&format!("{mine}{META_EXT}"), &meta_bytes)?;
+            store.write(&format!("{mine}{DOC_EXT}"), &bytes)
+        })
+        .map_err(EngineError::Other)?;
     }
-    // The copy's images in its old area go with the area, once no copy is left there.
-    store.remove(&format!("{file}{DOC_EXT}")).map_err(EngineError::Other)?;
-    store.remove(&format!("{file}{META_EXT}")).map_err(EngineError::Other)?;
+    // The copy's images in an owned old area go with that area once no copy is left there.
+    if !copy_only {
+        let result = require_mutable(store.as_ref(), from, hold.first().map(|h| h.as_ref())).and_then(|()| remove_copy_files(store.as_ref(), file));
+        cleanup(result, &mut warnings);
+    }
     if doc.title.is_empty() {
         doc.title = if meta.title.is_empty() { stem.to_string() } else { meta.title.clone() };
     }
-    // Linked files are looked for from the document's own folder.
-    let links = super::links::resolve(&mut doc, meta.path.as_deref(), s.prefs.update_links == "automatically", s.prefs.low_res_proxy_eps);
+    // Bind only after the copy's external resources and linked files have been restored.
+    warnings.extend(Session::refresh_text_bounds(&mut doc));
     let index = s.add_document(doc, meta.path.clone());
     let st = s.doc_mut()?;
     st.recovered = true;
+    st.links_from = links_from;
     st.imported_from = meta.imported_from.clone();
     st.import_losses = meta.import_losses.clone();
+    st.opened_text_as = meta.text_as.unwrap_or_default();
+    st.opened_from_pdf_content = meta.from_pdf_content;
     st.format = SAVE_FORMATS.iter().copied().find(|f| *f == meta.format).unwrap_or("vectorcraft");
+    if meta.svg_open_standard_sizing {
+        st.svg_open_sizing = vectorcraft_svg::ImportSizing::Standard;
+    }
+    st.svg_open_restored = meta.svg_open_restored;
+    st.svg_open_physical = meta.svg_open_physical;
+    if matches!(st.format, "svg" | "svgz")
+        && let Some(options) = meta.svg_save_options
+    {
+        st.save_options = options;
+        st.save_artboards = st.doc.artboards.iter().map(|artboard| artboard.id).collect();
+    }
+    if meta.by_script {
+        st.by_script = Some(crate::doc_state::ByScript::Opened);
+    }
+    if let Some(pdf) = meta.native_pdf_compatible {
+        st.save_options.insert("pdfCompatible".into(), json!(pdf));
+    }
+    if let Some(preview) = meta.native_preview {
+        st.save_options.insert("preview".into(), json!(preview));
+    }
     st.mark_unsaved();
     // The copy stays until the document is saved or closed.
     st.recovery = Some(RecoveryCopy { file: mine.clone(), doc: st.doc.clone() });
     let title = st.title();
-    Ok(super::fileio::merge(json!({ "index": index, "title": title, "file": mine, "path": meta.path, "warnings": warnings }), links.to_json()))
+    Ok(super::fileio::merge(
+        json!({ "index": index, "title": title, "file": mine, "path": shown_path(meta.path), "warnings": warnings }),
+        links.to_json(),
+    ))
 }
 
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.recovery.restore";
     let store = need_store(s, C)?;
     let one = str_param(p, "file").is_some();
-    let (mut restored, mut failed) = (vec![], vec![]);
-    for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
+    let (mut restored, mut failed, mut warnings) = (vec![], vec![], vec![]);
+    for (area, files, hold) in targets(s, store.as_ref(), C, p, false, &mut warnings)? {
         for f in files {
-            match restore_one(s, &store, &f) {
+            match restore_one(s, &store, &f, &area, &hold) {
                 Ok(r) => restored.push(r),
+                Err(EngineError::Cancelled) => {
+                    cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
+                    if restored.is_empty() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    return Ok(json!({ "restored": restored, "failed": failed, "warnings": warnings, "cancelled": true }));
+                }
                 Err(e) if one => return Err(e),
                 // A damaged copy doesn't hold the others back.
                 Err(e) => failed.push(json!({ "file": f, "error": e.to_string() })),
             }
         }
-        tidy(store.as_ref(), &area, hold);
+        cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
     }
-    Ok(json!({ "restored": restored, "failed": failed }))
+    Ok(json!({ "restored": restored, "failed": failed, "warnings": warnings }))
 }
 
 fn discard(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.recovery.discard";
     let store = need_store(s, C)?;
     let mut discarded = vec![];
-    for (area, files, hold) in targets(s, store.as_ref(), C, p)? {
+    let mut warnings = vec![];
+    for (area, files, hold) in targets(s, store.as_ref(), C, p, true, &mut warnings)? {
         for f in files {
-            store.remove(&format!("{f}{DOC_EXT}")).map_err(EngineError::Other)?;
-            store.remove(&format!("{f}{META_EXT}")).map_err(EngineError::Other)?;
+            require_mutable(store.as_ref(), &area, hold.first().map(|h| h.as_ref())).map_err(EngineError::Other)?;
+            remove_copy_files(store.as_ref(), &f).map_err(EngineError::Other)?;
             discarded.push(f);
         }
-        tidy(store.as_ref(), &area, hold);
+        cleanup(tidy(store.as_ref(), &area, hold), &mut warnings);
     }
-    Ok(json!({ "discarded": discarded }))
+    Ok(json!({ "discarded": discarded, "warnings": warnings }))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -1054,7 +2211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Recovery Data",
             [],
             None,
-            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web)",
+            "{} write a recovery copy of every modified document changed since its last copy, in this app's own area of the store (the app does this every autosaveInterval minutes while autosaveRecovery is on; documents of more than 20000 objects are skipped while recoveryOffForComplex is on). Images are stored apart, each once while unchanged. A copy goes when its document is saved, reverted or closed → {saved: [{file, title, bytes, imageBytes (images written this time)}], skipped: [{title, reason}], location} (location: the recovery folder, or browser storage on the web; null under automation read roots when the folder is outside them)",
             has_store,
             save
         ),
@@ -1063,7 +2220,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Recovery Data",
             [],
             None,
-            "{} the recovery copies in the store → {copies: [{file (\"<area>/<name>\"), title, path (the document's file, if it had one), format, saved (Unix seconds or null), open (the copy of a document open here), running (kept by another VectorCraft that is running)}], location}; copies neither open nor running were left behind by a crash",
+            "{} the recovery copies in the store → {copies: [{file (\"<area>/<name>\"), title, path (the document's file, if it had one), format, saved (Unix seconds or null), open (the copy of a document open here), running (kept by another VectorCraft that is running), copyOnly (the source lacks app ownership; Restore copies it and Discard leaves it)}], location, warnings}; copies neither open nor running were left behind by a crash; under automation read roots, path is null when the document's file is outside them, and location when the recovery folder is",
             has_store,
             list
         ),
@@ -1072,7 +2229,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Restore Recovered Documents",
             [],
             None,
-            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command)}. The copy moves to this app's area and stays until the document is saved or closed",
+            "{file?} open a copy left behind by a crash (default: every one; a running VectorCraft's copies are never taken) as a new document titled \"<name> [Recovered]\": modified, and Save asks where to save it (suggesting its original file) → {restored: [{index, title, file, path, warnings, missingLinks, modifiedLinks, updatedLinks}], failed: [{file, error}] (damaged copies, when restoring every one; a named one fails the command), warnings}; under automation read roots, path is null when the original file is outside them. When cancellation stops a batch after at least one copy opens, the engine result includes those copies and cancelled: true. An MCP request canceled by the client receives no reply. A copy stays in this app's area until saved or closed. A copyOnly source is never moved or deleted",
             has_store,
             restore
         ),
@@ -1081,7 +2238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Discard Recovered Documents",
             [],
             None,
-            "{file?} delete a copy left behind by a crash (default: every one; copies of open documents and of running VectorCraft apps stay) → {discarded: [file…]}",
+            "{file?} delete a copy left behind by a crash (default: every one; copies marked copyOnly and those of open documents and running VectorCraft apps stay) → {discarded: [file…], warnings}",
             has_store,
             discard
         ),

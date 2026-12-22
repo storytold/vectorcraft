@@ -1,0 +1,352 @@
+//! The app's own interface install for tests: the runtime, the fonts and the root theme the app
+//! gives a real window, so a test lays text out and paints in the app's look; and the frame the
+//! hosts run.
+
+use craft::ui::runtime::frame::{FrameInput, set_input, take_output};
+use craft::ui::shell::embed;
+
+/// Installs the runtime with a window system that has no OS services, the app's interface fonts
+/// ([`crate::ui_fonts`]) and its root values from the default preferences on `ctx`, as the hosts
+/// and [`crate::VectorcraftApp::frame_input`] do. A fixture's context has the runtime already and
+/// gets the fonts alone.
+pub(crate) fn install(ctx: &egui::Context) {
+    let fonts = crate::ui_fonts();
+    crate::VectorcraftApp::install_failed_copy_pastes(ctx);
+    if embed::install(ctx, craft::ui::testing::install_spec(), &fonts).is_err() {
+        fonts.install(ctx);
+    }
+    let prefs = vectorcraft_engine::Prefs::default();
+    let print = crate::state::print_ppi(prefs.display_print_size, None);
+    set_input(ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, print)));
+}
+
+/// `app` shown in a window of its own: its context is the one every frame of the test runs on, so its dialogs open on
+/// the window's host, focus and drags last from frame to frame, and the access tree is on for the tests that find a
+/// control by its role.
+pub(crate) fn windowed(app: crate::VectorcraftApp) -> crate::VectorcraftApp {
+    windowed_in(app, &window_context())
+}
+
+/// The context of a window [`windowed`] shows an app in, with the access tree on. A test that makes a new app for each
+/// item can show each one in the same window with [`windowed_in`].
+pub(crate) fn window_context() -> egui::Context {
+    let ctx = ui_context();
+    ctx.enable_accesskit();
+    ctx
+}
+
+/// `app` shown in the window of `ctx`, as [`windowed`] shows it in a window of its own.
+pub(crate) fn windowed_in(mut app: crate::VectorcraftApp, ctx: &egui::Context) -> crate::VectorcraftApp {
+    app.ui_ctx = Some(ctx.clone());
+    app
+}
+
+/// Waits until the process's lookup of the installed CJK faces has ended: fontconfig's scan on Linux, which
+/// [`crate::ui_fonts`]'s loader starts the first time a CJK character has no glyph. Nothing waits on macOS and Windows.
+/// While the scan runs, Japanese, Chinese and Korean text draws without glyphs; the pass after it ends registers the
+/// face it found, and the next frame lays the text out again, wider or narrower, moving the controls around it. A test
+/// that measures controls in one frame and clicks them in a later one calls this first; then each new context
+/// registers its face after its first pass, and the controls hold still from the second frame on.
+pub(crate) fn wait_for_cjk_fonts() {
+    use craft::ui::fonts::{FontCandidates as _, SystemCandidates};
+    // `pending` starts the scan when it has not started.
+    if !SystemCandidates.pending() {
+        return;
+    }
+    let (ended, wait) = std::sync::mpsc::channel();
+    SystemCandidates.wake_when_ready(craft::host::Wake::new(move || {
+        let _ = ended.send(());
+    }));
+    let _ = wait.recv();
+}
+
+/// A context with the runtime, the app's interface fonts and its root theme installed.
+pub(crate) fn ui_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    install(&ctx);
+    ctx
+}
+
+/// What `run` gives in a run during which no placed file was read: tests run in parallel, and a read by another one makes
+/// the document be hit-tested again ([`vectorcraft_doc::placed_document::reads_revision`]), which a count must not include.
+pub(crate) fn without_placed_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let before = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == before {
+            return out;
+        }
+    }
+}
+
+/// One frame of the whole app on `ctx` as the hosts run it (kb.C26): the app has the window's context, as the hosts
+/// hand it when they create the app, gives the input of the frame
+/// (`embed::before_input`, once, as the hosts call it), the window draws with `raw`, and the app takes what the runtime
+/// gathered in it, running the commands it fired, as the host's next frame begins ([`run_fired`]). The frame's texture
+/// uploads are handled.
+pub(crate) fn app_frame(app: &mut crate::VectorcraftApp, ctx: &egui::Context, raw: egui::RawInput) -> egui::FullOutput {
+    part_frame(app, ctx, raw, |app, ui| {
+        app.tick(ui.ctx());
+        app.ui(ui);
+    })
+}
+
+/// [`app_frame`] with `draw` showing part of the window in place of the whole app.
+pub(crate) fn part_frame(
+    app: &mut crate::VectorcraftApp,
+    ctx: &egui::Context,
+    raw: egui::RawInput,
+    draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui),
+) -> egui::FullOutput {
+    let mut out = part_frame_uploads(app, ctx, raw, draw);
+    out.textures_delta.clear();
+    out
+}
+
+/// [`part_frame`] with the frame's texture uploads kept in the output, for a test that reads them. The test clears
+/// `textures_delta` once it has read it.
+pub(crate) fn part_frame_uploads(
+    app: &mut crate::VectorcraftApp,
+    ctx: &egui::Context,
+    mut raw: egui::RawInput,
+    mut draw: impl FnMut(&mut crate::VectorcraftApp, &mut egui::Ui),
+) -> egui::FullOutput {
+    app.adopt_context(ctx);
+    app.raw_input(ctx, &mut raw);
+    embed::before_input(ctx, |out| app.frame_input(out));
+    let out = ctx.run_ui(raw, |ui| draw(app, ui));
+    run_fired(app, ctx);
+    out
+}
+
+/// Fails the test in which [`crate::VectorcraftApp::tick`] or [`crate::VectorcraftApp::ui`] caught the panic `msg`.
+/// The app shows the panic in the status bar and goes on, so without this a test passes over it, the replay audit's
+/// report of a difference (`craft::ui::testing::audit_replays`) included.
+#[track_caller]
+pub(crate) fn fail_on_caught_panic(msg: &str) -> ! {
+    panic!("the app caught a panic: {msg}")
+}
+
+/// The app takes what the runtime gathered on `ctx` since the last frame began and runs the commands it fired, as the
+/// host's next `embed::before_input` does, without giving the runtime its input: the next frame gives it. A second
+/// input in one frame makes every command state the next frame publishes look changed, and the frame asks for a rerun.
+pub(crate) fn run_fired(app: &mut crate::VectorcraftApp, ctx: &egui::Context) {
+    let _ = app.frame_input(take_output(ctx));
+}
+
+/// The reply to `req`, which [`crate::control::handle`] answered with `reply` just before, as the app sends it on
+/// `answer` ([`crate::VectorcraftApp::settle_control`]): at once, or for a confirm that filed a dialog's held OK, after
+/// the frame whose dialog pump accepted or refused that OK. For that frame the app answers a control channel that
+/// holds the reply.
+pub(crate) fn settled_reply(
+    app: &mut crate::VectorcraftApp,
+    ctx: &egui::Context,
+    req: craft::automation::ControlRequest,
+    answer: &std::sync::mpsc::Receiver<serde_json::Value>,
+    reply: craft::automation::Reply,
+) -> serde_json::Value {
+    let (_requests, rx) = std::sync::mpsc::channel();
+    let previous = app.channel.replace(craft::automation::ControlChannel::new(rx));
+    let now = app.instant();
+    app.settle_control(req, reply, None, 0.0, now);
+    let sent = answer.try_recv().or_else(|_| {
+        app_frame(app, ctx, egui::RawInput::default());
+        answer.try_recv()
+    });
+    app.channel = previous;
+    app.held_confirms.clear();
+    sent.unwrap_or_else(|_| serde_json::json!({"ok": false, "error": "no reply after the frame that pumps the dialogs"}))
+}
+
+/// The reply to control request `method` with `params`, as the control channel answers it: at once, or for a confirm
+/// that filed a dialog's held OK, once the app answered it ([`settled_reply`]) and the next pass closed the dialog
+/// whose OK it accepted. The dialogs' pump runs after it.
+pub(crate) fn control_reply(app: &mut crate::VectorcraftApp, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx.clone().expect("an app with a window");
+    let (req, answer) = craft::automation::ControlRequest::new(method, params.clone());
+    let reply = match crate::control::handle(app, &ctx, &req) {
+        craft::automation::Reply::Done(reply) => reply,
+        held @ craft::automation::Reply::AfterHeldOk { .. } => {
+            let reply = settled_reply(app, &ctx, req, &answer, held);
+            app_frame(app, &ctx, egui::RawInput::default());
+            reply
+        }
+        _ => panic!("{method} {params} is answered at once or after the app's answer to a held OK"),
+    };
+    crate::dialogs::host::pump(app, &ctx);
+    reply
+}
+
+/// Panics unless `doc` (the text of the file `name`, with runs of whitespace read as one space) contains each of
+/// `texts`: the requests a test sends as the docs give them.
+pub(crate) fn assert_documented(name: &str, doc: &str, texts: &[&str]) {
+    let doc = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    for &text in texts {
+        assert!(doc.contains(text), "{name}: missing {text}; the test's requests must be updated with the docs");
+    }
+}
+
+/// Held by a test that changes the custom dictionary, which the whole process shares, or that needs it to hold still:
+/// every change moves the dictionary's generation, and a Check Spelling walk that sees it move checks its scope again
+/// from the start.
+pub(crate) fn custom_dictionary() -> std::sync::MutexGuard<'static, ()> {
+    static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The built-in CMYK profile's file renamed `name`, padded with spaces that profile names drop.
+pub(crate) fn named_cmyk_profile(name: &str) -> Vec<u8> {
+    use vectorcraft_color::cms;
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let mut bytes = cms::icc_bytes(cms::DEVICE_CMYK).unwrap().to_vec();
+    let (from, to) = (utf16(cms::DEVICE_CMYK), utf16(&format!("{name:<width$}", width = cms::DEVICE_CMYK.len())));
+    let at = bytes.windows(from.len()).position(|w| w == from).unwrap();
+    bytes[at..at + to.len()].copy_from_slice(&to);
+    bytes
+}
+
+/// Runs the test `name` (its path in the crate, such as `canvas::tests::a_test`) alone in a child test process, for a
+/// test that loads or removes a color profile. The loaded profiles are the whole process's, and the canvas's frame key
+/// holds their generation ([`vectorcraft_color::cms::profiles_generation`]), so a profile loaded in this process while
+/// another test renders changes that test's keys. A test that assigns a profile to its front document, or changes
+/// Color Settings, also runs here: the active color settings ([`vectorcraft_color::cms::active`]) are the whole
+/// process's too, and another test converting a color while they are changed gets that profile's values. In the child
+/// it returns `true`, and the test goes on. Here it waits for the child, fails when the child's test fails, and returns
+/// `false`.
+pub(crate) fn in_own_process(name: &str) -> bool {
+    in_own_process_without_env(name, &[])
+}
+
+/// Runs [`in_own_process`] with the given environment variables removed from the child.
+pub(crate) fn in_own_process_without_env(name: &str, variables: &[&str]) -> bool {
+    const CHILD: &str = "VECTORCRAFT_TEST_OWN_PROCESS";
+    if std::env::var_os(CHILD).is_some_and(|v| v == name) {
+        return true;
+    }
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]).env(CHILD, name);
+    for variable in variables {
+        command.env_remove(variable);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "{name} failed in its own process:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
+/// Writes forty fonts, "Menu Face 00" to "Menu Face 39", to a folder of their own and has the font scan read it, so that
+/// a font menu has more rows than it shows. Each has the letter H alone, 500 thousandths of an em wide and ten more for
+/// each family after the first. The folder lasts as long as what this returns. The scanned folders are the whole
+/// process's: a caller runs in a process of its own ([`in_own_process`]).
+pub(crate) fn add_menu_faces() -> tempfile::TempDir {
+    use vectorcraft_text::{FileFontInfo, FileGlyph, FontDb, build_file_font};
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    for n in 0..40 {
+        let mut glyph = FileGlyph { ch: 'H', outline: Default::default(), advance: 500.0 + 10.0 * f64::from(n) };
+        glyph.outline.move_to((50.0, 0.0));
+        glyph.outline.line_to((50.0, 700.0));
+        glyph.outline.line_to((450.0, 700.0));
+        glyph.outline.line_to((450.0, 0.0));
+        glyph.outline.close_path();
+        let info =
+            FileFontInfo { family: format!("Menu Face {n:02}"), style: "Regular".into(), ascent: 800.0, descent: -200.0, ..Default::default() };
+        let font = build_file_font(&info, &[glyph]).expect("the test font builds");
+        std::fs::write(dir.path().join(format!("{n:02}.ttf")), font).expect("the test font is written");
+    }
+    vectorcraft_text::set_user_font_dirs(vec![dir.path().to_path_buf()]);
+    let listed = FontDb::global().catalog().listed_families();
+    assert_eq!(listed.iter().filter(|family| family.starts_with("Menu Face ")).count(), 40, "the font scan lists the test fonts");
+    dir
+}
+
+/// The default proof view, held: View › Proof Colors, Overprint Preview and Separations Preview are the whole process's
+/// and the canvas draws through them, so a test that sets them, or that compares the canvas's renders, holds this. It
+/// leaves the default view when it is dropped.
+pub(crate) struct DefaultProofView {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+impl DefaultProofView {
+    pub(crate) fn new() -> Self {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        vectorcraft_render::proof::set_view(Default::default());
+        DefaultProofView { _held: held }
+    }
+}
+
+impl Drop for DefaultProofView {
+    fn drop(&mut self) {
+        vectorcraft_render::proof::set_view(Default::default());
+    }
+}
+
+/// Gives `fixture` the app's input for its next frame as the hosts give it (`embed::before_input`): the commands the
+/// frames since the last call fired run first.
+pub(crate) fn fixture_input(app: &mut crate::VectorcraftApp, fixture: &mut craft::ui::testing::Fixture) {
+    let input = app.frame_input(craft::ui::runtime::frame::take_output(fixture.ctx()));
+    fixture.root(input.root).commands(input.commands);
+    if let Some(host) = input.host {
+        fixture.host(host);
+    }
+}
+
+/// A 100 × 100 pt document with two stacks of colorized images on one pixel grid each, covering
+/// the page over a gray band: red and blue images 400 pixels square, and over them yellow and cyan
+/// ones 200 pixels square, each black on alternate pixels of a checkerboard, so each stack's two
+/// images share every pixel. Drawn shrunk with both stacks made, the page is half yellow, half cyan.
+pub(crate) fn two_stacks() -> vectorcraft_doc::Document {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeKind};
+    let mut d = Document::new(100.0, 100.0);
+    let layer = Some(d.layers[0].id);
+    let band = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+        Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+    );
+    d.insert(layer, 0, band).unwrap();
+    let images = [
+        (400, Color::rgb(0.9, 0.1, 0.2), 0),
+        (400, Color::rgb(0.1, 0.2, 0.9), 1),
+        (200, Color::rgb(1.0, 1.0, 0.0), 0),
+        (200, Color::rgb(0.0, 1.0, 1.0), 1),
+    ];
+    for (i, (size, color, parity)) in images.into_iter().enumerate() {
+        let gray = image::GrayImage::from_fn(size, size, |x, y| image::Luma([if (x + y) % 2 == parity { 0 } else { 255 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        gray.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let key = format!("stacked{i}");
+        d.images.insert(key.clone(), ImageBlob::new("image/png", png.into_inner()));
+        let im = ImageObject {
+            key,
+            width: size,
+            height: size,
+            xf: craft_geom::Affine::scale(100.0 / f64::from(size)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        n.extras_mut().colorize = Some(Box::new(Paint::solid(color)));
+        d.insert(layer, i + 1, n).unwrap();
+    }
+    d
+}
+
+/// The desktop exclusive writer for filesystem-backed export fixtures.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_file_writer() -> crate::services::WriteNewFn {
+    std::sync::Arc::new(|path, bytes| {
+        use std::io::Write;
+        match vectorcraft_engine::cmd::fileio::write_new_file_with(path, |file| file.write_all(bytes)) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
+    })
+}

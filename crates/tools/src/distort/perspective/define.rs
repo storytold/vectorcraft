@@ -9,10 +9,10 @@
 //! axis foreshortens by the distance from the viewer to its vanishing point, which keeps the grid
 //! cells square in the scene whatever the angle.
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_doc::{Document, Unit};
-use vectorcraft_geom::Rect;
 
 use super::{PerspectiveGrid, Plane};
 
@@ -82,7 +82,8 @@ pub struct Rgb(pub [u8; 3]);
 impl Rgb {
     /// `#rrggbb` or `rrggbb`.
     pub fn parse(s: &str) -> Option<Self> {
-        let h = s.trim().trim_start_matches('#');
+        let h = s.trim();
+        let h = h.strip_prefix('#').unwrap_or(h);
         if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
         }
@@ -384,6 +385,7 @@ impl PerspectiveGrid {
             let x = g.station().x;
             g.vp_vertical = [x + def.third_vp[0] * r, g.horizon - def.third_vp[1] * r];
         }
+        g.keep_positioning_valid();
         g.validate()?;
         Ok(g)
     }
@@ -392,10 +394,19 @@ impl PerspectiveGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use serde_json::json;
-    use vectorcraft_geom::Point;
 
     const AB: Rect = Rect::new(0.0, 0.0, 800.0, 600.0);
+
+    #[test]
+    fn rgb_rejects_repeated_hash() {
+        assert!(Rgb::parse("##ff0000").is_none());
+        assert!(Rgb::parse("####00ff00").is_none());
+        assert!(Rgb::try_from(String::from("##ff0000")).is_err());
+        assert_eq!(Rgb::parse("#ff0000"), Some(Rgb([255, 0, 0])));
+        assert_eq!(Rgb::parse("ff0000"), Some(Rgb([255, 0, 0])));
+    }
 
     #[test]
     fn the_station_point_places_the_vanishing_points() {

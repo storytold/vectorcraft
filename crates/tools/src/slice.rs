@@ -9,12 +9,12 @@
 //! the proportions and Alt resizes about the center), opens Slice Options on a double click and
 //! deletes the selected slices with Delete. Hidden or locked slices (View menu) can't be picked.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, OrientedBox, SliceSource};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag};
-use crate::guides::{PointSnap, Targets};
+use crate::guides::{DrawSnap, PointSnap, Targets};
 use crate::shape::drag_rect;
 use crate::xform::{BLUE, polygon, rect_corners};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, json_ids};
@@ -37,22 +37,43 @@ fn has_area(r: Rect) -> bool {
     r.width() > 1e-6 && r.height() > 1e-6
 }
 
-/// Snap `p` as the drawing tools do, then to the nearest ruler guide within reach (guides win).
-fn snap(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
-    let (mut q, ov) = crate::guides::snap_draw(cx, p, &[]);
+/// When the Slice tool snaps a point.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// The pointer hovers before a press.
+    Hover,
+    /// The first corner is pressed: the targets are gathered afresh.
+    Press,
+    /// The other corner is dragged: the press's targets are kept.
+    Drag,
+}
+
+/// Snap `p` as the drawing tools do ([`DrawSnap`]), then to the nearest ruler guide within reach
+/// (guides win, and the Smart Guides are then not shown), unless the guides are hidden.
+fn snap(draw: &mut DrawSnap, cx: &ToolContext, p: Point, phase: Phase) -> (Point, Vec<Overlay>) {
+    let mut q = match phase {
+        Phase::Hover => draw.hover(cx, p, &[], None),
+        Phase::Press => draw.press(cx, p, &[], None),
+        Phase::Drag => draw.drag(cx, p, None),
+    };
+    let mut ov = draw.guides().to_vec();
     let tol = cx.tol(5.0);
+    let guides = if cx.guides_visible { cx.doc.ruler_guides() } else { vec![] };
     let nearest = |vertical: bool, v: f64| {
-        cx.doc
-            .guides
+        guides
             .iter()
-            .filter(|g| g.vertical == vertical && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol))
+            .filter(|g| {
+                g.vertical == vertical && g.slant().is_none() && (g.pos - v).abs() <= tol && cx.doc.guide_shown(g) && cx.doc.guide_passes(g, p, tol)
+            })
             .min_by(|a, b| (a.pos - v).abs().total_cmp(&(b.pos - v).abs()))
     };
     if let Some(g) = nearest(true, p.x) {
         q.x = g.pos;
+        ov.clear();
     }
     if let Some(g) = nearest(false, p.y) {
         q.y = g.pos;
+        ov.clear();
     }
     (q, ov)
 }
@@ -64,6 +85,8 @@ pub struct SliceTool {
     last: Point,
     began: bool,
     guides: Vec<Overlay>,
+    /// Smart Guides for the slice's corners, and for the pointer hovering before a press.
+    snap: DrawSnap,
 }
 
 impl Tool for SliceTool {
@@ -75,16 +98,29 @@ impl Tool for SliceTool {
         self.start.is_some()
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.start.is_none() {
+            self.guides.clear();
+            self.snap.clear();
+        }
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
+            PointerKind::Move => {
+                if self.start.is_none() {
+                    self.guides = snap(&mut self.snap, cx, ev.pos, Phase::Hover).1;
+                }
+                vec![]
+            }
             PointerKind::Down => {
-                let (p, _) = snap(cx, ev.pos);
-                (self.start, self.last, self.began) = (Some(p), p, false);
+                let (p, guides) = snap(&mut self.snap, cx, ev.pos, Phase::Press);
+                (self.start, self.last, self.began, self.guides) = (Some(p), p, false, guides);
                 vec![]
             }
             PointerKind::Drag => {
                 let Some(start) = self.start else { return vec![] };
-                let (p, guides) = snap(cx, ev.pos);
+                let (p, guides) = snap(&mut self.snap, cx, ev.pos, Phase::Drag);
                 (self.last, self.guides) = (p, guides);
                 let mut out = vec![];
                 if !self.began {
@@ -102,6 +138,7 @@ impl Tool for SliceTool {
             }
             PointerKind::Up => {
                 self.guides.clear();
+                self.snap.clear();
                 let began = std::mem::take(&mut self.began);
                 if self.start.take().is_some() && began { vec![Action::Commit] } else { vec![] }
             }
@@ -123,6 +160,8 @@ impl Tool for SliceTool {
                 }
                 o
             }
+            // The hovering pointer's Smart Guides.
+            None => self.guides.clone(),
             _ => vec![],
         }
     }
@@ -134,6 +173,7 @@ impl Tool for SliceTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.start = None;
         self.guides.clear();
+        self.snap.clear();
         if std::mem::take(&mut self.began) { vec![Action::Cancel] } else { vec![] }
     }
 }
@@ -152,8 +192,8 @@ impl Drag {
     }
 }
 
-/// What a user slice's handle snaps to, gathered when it is pressed: what the Slice tool's drag
-/// snaps to ([`snap`]), the art through [`PointSnap`] and the ruler guides on their own.
+/// What a user slice's handle snaps to, gathered when it is pressed: the art's bounds through
+/// [`PointSnap`], as a bounding-box handle snaps, and the ruler guides on their own.
 struct ResizeSnap {
     art: PointSnap,
     rulers: Targets,
@@ -161,16 +201,20 @@ struct ResizeSnap {
 
 impl ResizeSnap {
     fn new(cx: &ToolContext) -> Self {
-        Self { art: PointSnap::new(cx, || Targets::collect(cx.doc, &[], None)), rulers: Targets::rulers(cx) }
+        Self { art: PointSnap::scaling(cx, || Targets::collect(cx.doc, &[], None)), rulers: Targets::rulers(cx) }
     }
 
-    /// Snap the resize `a` ([`scale_for_drag`]) of the slice `rect` by `handle` as [`snap`] snaps
-    /// a drawn slice's corner: the handle snaps as a bounding-box handle does
-    /// ([`PointSnap::snap_scale`]), then a ruler guide within 5 px of where that leaves it takes
-    /// what the handle moves on its axis. Returns the scale and the guides showing why.
+    /// Snap the resize `a` ([`scale_for_drag`]) of the slice `rect` by `handle`: the handle snaps
+    /// as a bounding-box handle does ([`PointSnap::snap_scale`]), then a ruler guide within 5 px of
+    /// where that leaves it takes what the handle moves on its axis, as [`snap`] does for a drawn
+    /// slice's corner. Returns the scale and the guides showing why.
     fn scale(&self, cx: &ToolContext, rect: Rect, handle: Handle, a: Affine, m: Mods) -> (Affine, Vec<Overlay>) {
         let bx = OrientedBox::aligned(rect);
         let (a, ov) = self.art.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
+        // The ruler guides may have been hidden or locked since the press.
+        if !cx.guides {
+            return (a, ov);
+        }
         let (b, guide) = self.rulers.snap_scale(&bx, handle, a, m.shift, m.alt, cx.tol(5.0));
         let (r, s) = (a.transform_rect_bbox(rect), b.transform_rect_bbox(rect));
         let moved = [r.x0 - s.x0, r.y0 - s.y0, r.x1 - s.x1, r.y1 - s.y1].iter().any(|d| d.abs() > 1e-9);
@@ -326,25 +370,24 @@ impl Tool for SliceSelectionTool {
             }
         }
         o.extend(self.guides.iter().cloned());
-        // Smart Guides › Measurement Labels: the size readouts while resizing or moving slices.
-        match self.drag.as_ref().filter(|_| cx.measurement_labels) {
-            Some(Drag::Resize { id, began: true, .. }) => {
-                if let Some(r) = cx.doc.slice_bounds(*id) {
-                    o.push(Overlay::Measure {
-                        p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                        text: cx.size_label(r.width(), r.height()),
-                    });
-                }
-            }
-            Some(Drag::Move { ids, began: true, .. }) => {
-                if let Some(r) = ids.iter().filter_map(|id| cx.doc.slice_bounds(*id)).reduce(|a, b| a.union(b)) {
-                    o.push(Overlay::Measure {
-                        p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
-                        text: cx.size_label(r.width(), r.height()),
-                    });
-                }
-            }
-            _ => {}
+        // Smart Guides › Transform Tools: W/H while resizing; Measurement Labels: while moving.
+        if let Some(Drag::Resize { id, began: true, .. }) = self.drag.as_ref()
+            && cx.transform_tools_guides
+            && let Some(r) = cx.doc.slice_bounds(*id)
+        {
+            o.push(Overlay::Measure {
+                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
+                text: cx.size_label(r.width(), r.height()),
+            });
+        }
+        if let Some(Drag::Move { ids, began: true, .. }) = self.drag.as_ref()
+            && cx.measurement_labels
+            && let Some(r) = ids.iter().filter_map(|id| cx.doc.slice_bounds(*id)).reduce(|a, b| a.union(b))
+        {
+            o.push(Overlay::Measure {
+                p: Point::new(r.x1, r.y1) + Vec2::new(cx.tol(12.0), cx.tol(12.0)),
+                text: cx.size_label(r.width(), r.height()),
+            });
         }
         o
     }
@@ -389,9 +432,25 @@ mod tests {
     }
 
     #[test]
+    fn idle_slice_hover_guides_clear_when_leaving_canvas() {
+        let (doc, _) = doc_with_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = SliceTool::default();
+        let hover = ev(PointerKind::Move, 98.0, 102.0);
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+    }
+
+    #[test]
     fn the_slice_tool_drags_out_a_slice_in_one_undo_step() {
         let (mut d, _) = doc_with_rect();
-        d.guides.push(Guide::new(true, 403.0));
+        d.add_ruler_guide(&Guide::new(true, 403.0));
         let s = Selection::default();
         let p = paint();
         let mut c = cx(&d, &s, &p);
@@ -558,12 +617,66 @@ mod tests {
         assert!(near(resize(&neither, (60.0, 25.0), (97.0, 25.0), none), Rect::new(10.0, 10.0, 97.0, 40.0)));
         // A ruler guide at x = 98 takes the side dragged 1 px from it, over the rectangle's edge
         // 1 px the other way, with Smart Guides on or off.
-        d.guides.push(Guide::new(true, 98.0));
+        d.add_ruler_guide(&Guide::new(true, 98.0));
         for c in [cx(&d, &sel, &p), ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &p) }] {
             assert!(near(resize(&c, (60.0, 25.0), (99.0, 25.0), none), Rect::new(10.0, 10.0, 98.0, 40.0)));
         }
         // With Snap to Grid on, the guide takes the corner's x and the grid still takes its y.
         let grid = ToolContext { snap_to_grid: true, ..cx(&d, &sel, &p) };
         assert!(near(resize(&grid, (60.0, 40.0), (99.0, 46.0), none), Rect::new(10.0, 10.0, 98.0, 45.0)));
+    }
+
+    /// A drawn slice's corner and a resized slice's side land on a ruler guide until the guides are
+    /// hidden, before the press or during the drag. Locked, they still pull the drawn corner only.
+    #[test]
+    fn slices_leave_hidden_ruler_guides_alone() {
+        let (mut d, a, _) = doc_with_slices();
+        d.add_ruler_guide(&Guide::new(true, 78.0));
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let shown = cx(&d, &sel, &p);
+        let hidden = guides_hidden(&shown);
+        let locked = ToolContext { guides: false, ..cx(&d, &sel, &p) };
+        for (down, drag, corner, side) in [
+            (&shown, &shown, 78.0, 78.0),
+            (&shown, &locked, 78.0, 80.0),
+            (&locked, &locked, 78.0, 80.0),
+            (&shown, &hidden, 80.0, 80.0),
+            (&hidden, &hidden, 80.0, 80.0),
+        ] {
+            let mut t = SliceTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 30.0, 60.0));
+            let v = create_preview(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 75.0))).unwrap();
+            assert_eq!(v["width"], corner - 30.0, "{v}");
+            let mut t = SliceSelectionTool::default();
+            t.pointer(down, &ev(PointerKind::Down, 60.0, 25.0));
+            let r = set_rect(&t.pointer(drag, &ev(PointerKind::Drag, 80.0, 25.0)));
+            assert!(near(r, Rect::new(10.0, 10.0, side, 40.0)), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn slice_resize_readout_honors_transform_tools_guides() {
+        let (d, a, _) = doc_with_slices();
+        let p = paint();
+        let mut sel = Selection::default();
+        sel.set_slices([a]);
+        let measures = |t: &SliceSelectionTool, c: &ToolContext| t.overlays(c).iter().filter(|o| matches!(o, Overlay::Measure { .. })).count();
+        for on in [true, false] {
+            let c = ToolContext { transform_tools_guides: on, ..cx(&d, &sel, &p) };
+            let mut t = SliceSelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, 60.0, 40.0));
+            t.pointer(&c, &ev(PointerKind::Drag, 80.0, 50.0));
+            assert_eq!(measures(&t, &c), usize::from(on), "transform tools {on}");
+            t.pointer(&c, &ev(PointerKind::Up, 80.0, 50.0));
+        }
+        let move_labels = ToolContext { measurement_labels: true, transform_tools_guides: false, ..cx(&d, &sel, &p) };
+        let mut t = SliceSelectionTool::default();
+        t.pointer(&move_labels, &ev(PointerKind::Down, 20.0, 20.0));
+        t.pointer(&move_labels, &ev(PointerKind::Drag, 30.0, 25.0));
+        assert_eq!(measures(&t, &move_labels), 1);
+        let no_labels = ToolContext { measurement_labels: false, transform_tools_guides: true, ..cx(&d, &sel, &p) };
+        assert_eq!(measures(&t, &no_labels), 0, "move still follows measurement labels");
     }
 }

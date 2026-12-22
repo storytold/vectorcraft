@@ -14,16 +14,26 @@ use kurbo::{BezPath, Point};
 
 use super::find;
 use super::lex::number;
+use super::obj::Obj;
 
 /// The most text objects read.
 const MAX_OBJECTS: usize = 100_000;
 /// How far past `/AI11Text :` an object's `/Art` path may end (bytes).
 const MAX_OBJECT: usize = 256 << 10;
 const OBJECT: &[u8] = b"/AI11Text :";
+const ART: &[u8] = b"/Art :";
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`text_frames`] has scanned an editing copy on this thread.
+    pub(crate) static TEXT_FRAME_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// The `/Art` path of each text object of `data` (an editing copy's document text), in art space
 /// (y up), by its story and frame. Objects without a readable path are left out.
 pub(crate) fn text_frames(data: &[u8]) -> HashMap<(u32, usize), BezPath> {
+    #[cfg(test)]
+    TEXT_FRAME_SCANS.set(TEXT_FRAME_SCANS.get() + 1);
     let mut out = HashMap::new();
     let mut at = 0;
     while let Some(i) = data.get(at..).and_then(|d| find(d, OBJECT)) {
@@ -35,11 +45,7 @@ pub(crate) fn text_frames(data: &[u8]) -> HashMap<(u32, usize), BezPath> {
         let Some(seg) = data.get(start..(start + MAX_OBJECT).min(data.len())) else { break };
         // The object ends where the next one starts.
         let seg = seg.get(OBJECT.len()..).and_then(|rest| find(rest, OBJECT)).and_then(|j| seg.get(..j + OBJECT.len())).unwrap_or(seg);
-        let (Some(art), Some(end)) = (find(seg, b"/Art :"), find(seg, b"/ConfiningPath")) else { continue };
-        if end < art {
-            continue;
-        }
-        let Some(head) = seg.get(..art) else { continue };
+        let Some(head) = find(seg, ART).and_then(|art| seg.get(..art)) else { continue };
         // The type in a drawn look is a story of another text document (see `Reader::text_slot`).
         if number_before(head, b"/FreeUndo") == Some(1.0) {
             continue;
@@ -48,11 +54,26 @@ pub(crate) fn text_frames(data: &[u8]) -> HashMap<(u32, usize), BezPath> {
         if !(0.0..f64::from(u32::MAX)).contains(&story) || !(0.0..1e6).contains(&frame) {
             continue;
         }
-        if let Some(p) = seg.get(art + 6..end).and_then(path) {
+        if let Some(p) = object_path(seg) {
             out.entry((story as u32, frame as usize)).or_insert(p);
         }
     }
     out
+}
+
+/// The `/Art` path of the text object that holds `object` (its lines, up to [`MAX_OBJECT`] bytes of
+/// them), in the coordinates the file writes it in. `None` without one that can be read.
+pub(super) fn object_path(object: &[u8]) -> Option<BezPath> {
+    let object = object.get(..MAX_OBJECT).unwrap_or(object);
+    let (art, end) = (find(object, ART)?, find(object, b"/ConfiningPath")?);
+    object.get(art + ART.len()..end).and_then(path)
+}
+
+/// The frame a text object's slot keeps, from its dictionary and what [`object_path`] takes as its
+/// `object`: `None` for an object without an `/Art` dictionary, whatever its text holds, else its
+/// path, if that can be read.
+pub(super) fn object_frame(dictionary: &Obj, object: &[u8]) -> Option<Option<BezPath>> {
+    dictionary.items().any(|d| d.ty == "Art").then(|| object_path(object))
 }
 
 /// The words of `text`, without the `%_` that leads lines inside dictionaries.
@@ -66,8 +87,8 @@ fn number_before(head: &[u8], key: &[u8]) -> Option<f64> {
     number(words(head.get(..k)?).last()?)
 }
 
-/// A path in the format's path operators (`m`, `l`/`L`, `c`/`C`, `v`/`V`, `y`/`Y`; any other
-/// operator ends the numbers before it).
+/// A path in the format's path operators (`m`, `l`/`L`, `c`/`C`, `v`/`V`, `y`/`Y`, closed by `n`,
+/// `f`, `s`, `b` or `h`; any other operator ends the numbers before it).
 fn path(text: &[u8]) -> Option<BezPath> {
     let mut bp = BezPath::new();
     let mut nums: Vec<f64> = vec![];
@@ -106,6 +127,12 @@ fn path(text: &[u8]) -> Option<BezPath> {
                 bp.curve_to(p(n - 4)?, q, q);
                 cur = Some(q);
             }
+            // The painting operators that close the path first (lower case), and `h`: an area's frame
+            // is closed, its last point the first again.
+            b"n" | b"f" | b"s" | b"b" | b"h" if cur.is_some() => {
+                bp.close_path();
+                cur = None;
+            }
             _ => {}
         }
         nums.clear();
@@ -134,5 +161,18 @@ mod tests {
         let f = text_frames(format!("{look}{own}").as_bytes());
         assert_eq!(f[&(49, 0)].bounding_box(), kurbo::Rect::new(1.0, 2.0, 3.0, 4.0));
         assert!(text_frames(b"/AI11Text : garbage").is_empty());
+    }
+
+    /// An area's frame painted with `n` (as the format writes it, the last point the first again)
+    /// is a closed path of its corners; one painted with `N` stays open.
+    #[test]
+    fn a_frame_painted_closed_is_closed() {
+        let doc = b"/AI11Text :\r0 /FreeUndo ,\r0 /FrameIndex ,\r3 /StoryIndex ,\r/Art :\rX=\r40 130 m\r40 250 L\r240 250 L\r240 130 L\r40 130 L\rn\rX+\r; /ConfiningPath ,\r;\r\
+            /AI11Text :\r0 /FreeUndo ,\r0 /FrameIndex ,\r4 /StoryIndex ,\r/Art :\rX=\r40 130 m\r40 250 L\r240 250 L\rN\rX+\r; /ConfiningPath ,\r;\r";
+        let f = text_frames(doc);
+        let closed = craft_geom::PathData::from_bezpath(&f[&(3, 0)]);
+        assert!(closed.subpaths[0].closed);
+        assert_eq!(closed.subpaths[0].anchors.len(), 4, "the last point merges with the first");
+        assert!(!craft_geom::PathData::from_bezpath(&f[&(4, 0)]).subpaths[0].closed);
     }
 }

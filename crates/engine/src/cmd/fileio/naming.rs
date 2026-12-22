@@ -53,6 +53,12 @@ fn token(name: &str, p: &NameParts<'_>) -> Option<String> {
     })
 }
 
+/// Does `template` use the date or time when it names a file?
+pub fn uses_clock(template: &str) -> bool {
+    // The unbracketed date forms all start with `YYYY`, including the year on its own.
+    ["YYYY", "<date>", "<time>", "<MM>", "<DD>", "<hh>", "<mm>", "<ss>"].into_iter().any(|token| template.contains(token))
+}
+
 /// Does `template` place the row's suffix itself (so it isn't added at the end)?
 pub fn has_suffix_token(template: &str) -> bool {
     template.contains("<suffix>")
@@ -70,9 +76,11 @@ pub fn render(template: &str, p: &NameParts<'_>) -> String {
     let mut out = String::with_capacity(t.len() + 16);
     let mut rest = t;
     while let Some(c) = rest.chars().next() {
-        // Bracketed tokens; an unknown one stays as written, with `-` for its brackets.
+        // Bracketed tokens; an unknown one stays as written, with `-` for its brackets. A token's
+        // name has no `<`, so the search for its `>` stops at the next `<`: each part of the
+        // pattern is searched once, not once for every `<` before it.
         if c == '<'
-            && let Some(end) = rest.find('>')
+            && let Some(end) = rest.get(1..).and_then(|r| r.find(['<', '>'])).map(|i| i + 1).filter(|&i| rest.as_bytes().get(i) == Some(&b'>'))
             && let Some(value) = rest.get(1..end).and_then(|name| token(name, p))
         {
             out.push_str(&value);
@@ -100,13 +108,19 @@ pub fn render(template: &str, p: &NameParts<'_>) -> String {
 
 /// `YYYY-MM-DD` (or `YYYYMMDD`) as `[year, month, day, 0, 0, 0]`; `None` when it isn't a date.
 pub fn parse_date(s: &str) -> Option<[i64; 6]> {
-    let digits: String = s.trim().chars().filter(|c| *c != '-').collect();
+    let s = s.trim();
+    let digits: String = match s.len() {
+        8 => s.to_string(),
+        10 if s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' => s.chars().filter(|c| *c != '-').collect(),
+        _ => return None,
+    };
     if digits.len() != 8 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let num = |a: usize, b: usize| digits.get(a..b).and_then(|t| t.parse::<i64>().ok());
     let (y, m, d) = (num(0, 4)?, num(4, 6)?, num(6, 8)?);
-    ((1..=12).contains(&m) && (1..=31).contains(&d)).then_some([y, m, d, 0, 0, 0])
+    chrono::NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(m).ok()?, u32::try_from(d).ok()?)?;
+    Some([y, m, d, 0, 0, 0])
 }
 
 #[cfg(test)]
@@ -137,6 +151,15 @@ mod tests {
     }
 
     #[test]
+    fn only_date_and_time_tokens_use_the_clock() {
+        assert!(uses_clock("Proof-YYYY-MM-DD"));
+        assert!(uses_clock("Proof-<date>"));
+        assert!(uses_clock("Proof-<time>"));
+        assert!(uses_clock("Proof-<mm>"));
+        assert!(!uses_clock("<filename>-####"));
+    }
+
+    #[test]
     fn no_name_climbs_out_of_its_folder() {
         let p = NameParts { name: "../../etc", ..parts() };
         let n = render("a/b\\c:<name>", &p);
@@ -147,6 +170,24 @@ mod tests {
         // A long counter is padded, a short run is not cut.
         assert_eq!(render("########", &NameParts { counter: 123, ..parts() }), "00000123");
         assert_eq!(render("#", &NameParts { counter: 12345, ..parts() }), "12345");
+    }
+
+    /// Many `<` without a `>`, or before one far away, are each looked at once.
+    #[test]
+    fn unmatched_brackets_are_read_in_one_pass() {
+        let p = parts();
+        let n = 200_000;
+        assert_eq!(render(&"<".repeat(n), &p), "-".repeat(n));
+        assert_eq!(render(&format!("{}<name>", "<".repeat(n)), &p), format!("{}Dark", "-".repeat(n)));
+        assert_eq!(render("<a<name>>", &p), "-aDark-");
+    }
+
+    #[test]
+    fn dates_are_strict_about_hyphens_and_days() {
+        for bad in ["2026-1-011", "2-0-2-6-1-0-1-6", "2026--10--16", "2026-02-31", "2026-10-16-", "202610-16"] {
+            assert_eq!(parse_date(bad), None, "{bad}");
+        }
+        assert_eq!(parse_date("2024-02-29"), Some([2024, 2, 29, 0, 0, 0]));
     }
 
     #[test]

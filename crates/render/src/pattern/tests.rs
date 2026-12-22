@@ -1,0 +1,1113 @@
+use super::*;
+use craft_geom::shapes;
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::pattern::{PatternEdit, RepeatSpec, pattern_paint};
+use vectorcraft_doc::{Appearance, ColorMode, NodeId, NodeKind};
+
+thread_local! {
+    /// Report a fallback on the next tile rasterization, independently of the path union budget.
+    pub(super) static REPORT_LOBE_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A 20×20 tile with a red 10×10 square in its top-left corner.
+fn doc_with_pattern(tt: TileType) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let red = Node::path(
+        NodeId(900),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let mut def = PatternDef::new("Checks", vec![Arc::new(red)]);
+    def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+    def.tile_type = tt;
+    d.patterns.push(def);
+    let id = d.alloc_id();
+    let n = Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, n).unwrap();
+    d
+}
+
+fn render(d: &Document, scale: f64) -> Rendered {
+    let px = (200.0 * scale) as u32;
+    Renderer::new().render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
+}
+
+fn is_red(p: [u8; 4]) -> bool {
+    p[0] > 200 && p[1] < 60 && p[2] < 60
+}
+fn is_white(p: [u8; 4]) -> bool {
+    p[0] > 200 && p[1] > 200 && p[2] > 200
+}
+
+/// #1536: a raster effect drawn after a pattern fill is the same as without the pattern (the
+/// pattern's paint transform must not resample the effect's raster).
+#[test]
+fn effects_after_a_pattern_fill_keep_their_place_and_size() {
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    for effect in [
+        fx("blur.gaussian", serde_json::json!({"radius": 4.0})),
+        fx("stylize.dropShadow", serde_json::json!({"x": 6, "y": 6, "blur": 3, "opacity": 100})),
+    ] {
+        let make = |with_pattern: bool| {
+            let mut d = doc_with_pattern(TileType::Grid);
+            let l = d.layers[0].id;
+            let filled = d.children(Some(l)).unwrap()[0].id;
+            d.remove(filled).unwrap();
+            if with_pattern {
+                let id = d.alloc_id();
+                let n =
+                    Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0));
+                d.insert(Some(l), 0, n).unwrap();
+            }
+            let id = d.alloc_id();
+            let mut n = Node::path(
+                id,
+                shapes::ellipse(Rect::new(120.0, 110.0, 180.0, 170.0)),
+                Appearance::basic(Paint::solid(Color::rgb(0.5, 0.5, 0.5)), Paint::None, 0.0),
+            );
+            n.appearance.effects.push(effect.clone());
+            let at = d.children(Some(l)).map_or(0, Vec::len);
+            d.insert(Some(l), at, n).unwrap();
+            d
+        };
+        // Supersampled, as raster exports draw.
+        let one = |d: &Document| {
+            let mut r = Renderer::new();
+            r.render(
+                d,
+                200,
+                200,
+                Affine::IDENTITY,
+                &RenderOptions { background: Some([255, 255, 255, 255]), supersample: true, ..Default::default() },
+            )
+        };
+        let (with, without) = (one(&make(true)), one(&make(false)));
+        for (x, y) in [(150, 140), (125, 140), (176, 160), (150, 172), (184, 176)] {
+            assert_eq!(with.pixel(x, y), without.pixel(x, y), "{} at ({x}, {y})", effect.id);
+        }
+    }
+}
+
+fn doc_with_rasterized_pattern() -> Document {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let mut art = (*d.patterns[0].art[0]).clone();
+    art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    art.opacity = 0.4;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+    let params = serde_json::json!({"colorModel": "bitmap", "background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    d.patterns[0].art = vec![Arc::new(group)];
+    d
+}
+
+#[test]
+fn a_rasterize_image_drawn_in_bands_uses_the_export_mode_inside_pattern_tiles() {
+    use crate::encode::{RasterExportOptions, RasterFormat};
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let d = doc_with_rasterized_pattern();
+    let png = RasterExportOptions::default().render_options(RasterFormat::Png);
+    let export = RenderOptions { supersample: false, artboards: false, ..png };
+    let canvas = RenderOptions { rasterize_bands: false, ..export.clone() };
+    let interacting = RenderOptions { interacting: true, ..export.clone() };
+    let dragging = RenderOptions { dragging: true, ..export.clone() };
+    let mut r = Renderer::new();
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let drawn = DRAWN.get();
+    let samples = [&canvas, &export, &interacting, &dragging, &canvas, &export].map(|opts| r.render(&d, 40, 40, Affine::IDENTITY, opts).pixel(5, 5));
+    RASTERIZE_BUDGET.set(budget);
+
+    let [screen, png, live, drag, screen_again, png_again] = samples;
+    assert!(screen[3] > 0, "the canvas tile retains partially transparent black");
+    assert_eq!(png, [0; 4], "the PNG tile applies the Bitmap cutoff on its own grid");
+    assert_eq!([live, drag, screen_again], [screen; 3], "interacting and dragging use the canvas tile");
+    assert_eq!(png_again, png, "the cached export tile retains the cutoff");
+    assert_eq!(DRAWN.get() - drawn, 2, "only one tile is drawn for each effective mode");
+}
+
+/// A pattern tile drawn inside a Rasterize band draws its own large Rasterize image in bands, on
+/// the image's own grid.
+#[test]
+fn pattern_tiles_inside_a_rasterize_band_draw_large_images_on_their_own_grid() {
+    use crate::fx::RASTERIZE_BUDGET;
+
+    let mut d = doc_with_rasterized_pattern();
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(40_000.0);
+    let before = crate::rasterize_band_fallbacks();
+    let pixel = Renderer::new().render(&d, 200, 200, Affine::IDENTITY, &opts).pixel(5, 5);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(crate::rasterize_band_fallbacks() - before, 0, "both Rasterize images complete in bands");
+    assert_eq!(pixel, [0; 4], "the tile applies the Bitmap cutoff on its own grid");
+}
+
+/// A pattern tile whose Rasterize image follows the document resolution is drawn again when that
+/// resolution changes.
+#[test]
+fn pattern_tiles_redraw_when_document_raster_effects_ppi_changes() {
+    let mut d = doc_with_rasterized_pattern();
+    let art = Arc::make_mut(&mut d.patterns[0].art[0]);
+    art.appearance.effects[0].params["useDocumentResolution"] = serde_json::json!(true);
+    d.raster_effects_ppi = 72.0;
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    let drawn = DRAWN.get();
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert_eq!(DRAWN.get(), drawn, "the tile is reused at the same document resolution");
+
+    d.raster_effects_ppi = 144.0;
+    r.render(&d, 40, 40, Affine::IDENTITY, &opts);
+    assert!(DRAWN.get() > drawn, "the document resolution change redraws the tile");
+}
+
+/// The first band draws the tile, and later bands reuse it. Each use reports the tile's Rasterize
+/// fallbacks. The next render draws the tile again.
+#[test]
+fn a_pattern_tile_reuses_its_rasterize_fallback_across_bands_in_one_render() {
+    use crate::fx::RASTERIZE_BUDGET;
+    use crate::renderer::SYMBOL_START;
+    use vectorcraft_doc::{MAX_SYMBOL_NODES, Symbol};
+
+    let mut d = doc_with_rasterized_pattern();
+    let art = d.patterns[0].art[0].children().unwrap()[0].clone();
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    Arc::make_mut(&mut d.patterns[0].art[0]).children_mut().unwrap()[0] = Arc::new(instance);
+    let id = d.layers[0].children().unwrap()[0].id;
+    let params = serde_json::json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144});
+    d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    let budget = RASTERIZE_BUDGET.replace(80_000.0);
+    let start = SYMBOL_START.replace(MAX_SYMBOL_NODES);
+    let mut r = Renderer::new();
+    let drawn = DRAWN.get();
+    let hits = HITS.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    let fallback_draws = DRAWN.get() - drawn;
+    let tile_hits = HITS.get() - hits;
+    let fallbacks_per_draw = LAST_DRAW_FALLBACKS.get();
+    let fallback_warnings = crate::rasterize_band_fallbacks() - warnings;
+    SYMBOL_START.set(start);
+
+    let drawn = DRAWN.get();
+    let warnings = crate::rasterize_band_fallbacks();
+    r.render(&d, 200, 200, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(budget);
+
+    assert_eq!(fallback_draws, 1, "the tile tries bands once in the render");
+    assert!(tile_hits > 0, "later bands reuse the tile");
+    assert!(fallbacks_per_draw > 0, "the tile draw reports Rasterize fallbacks");
+    assert_eq!(fallback_warnings, (fallback_draws + tile_hits) * fallbacks_per_draw, "each tile use reports all of its fallbacks");
+    assert_eq!(DRAWN.get() - drawn, 1, "the next render draws the tile again");
+    assert_eq!(crate::rasterize_band_fallbacks() - warnings, 0, "the tile's bands complete with symbol work available");
+}
+
+#[test]
+fn pattern_fill_is_periodic() {
+    let d = doc_with_pattern(TileType::Grid);
+    let r = render(&d, 1.0);
+    for (x, y) in [(5, 5), (25, 5), (125, 145), (185, 65)] {
+        assert!(is_red(r.pixel(x, y)), "({x},{y}) {:?}", r.pixel(x, y));
+    }
+    for (x, y) in [(15, 5), (5, 15), (135, 135), (175, 195)] {
+        assert!(is_white(r.pixel(x, y)), "({x},{y}) {:?}", r.pixel(x, y));
+    }
+    // Periodic: pixel (x, y) equals (x + 20k, y + 20m).
+    for y in (1..20).step_by(3) {
+        for x in (1..20).step_by(3) {
+            if x == 10 || y == 10 {
+                continue;
+            }
+            assert_eq!(r.pixel(x, y), r.pixel(x + 60, y + 100));
+        }
+    }
+}
+
+#[test]
+fn pattern_fill_is_clipped_to_shape() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let id = d.layers[0].children().unwrap()[0].id;
+    *d.node_mut(id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0));
+    let r = render(&d, 1.0);
+    assert!(is_red(r.pixel(45, 45)));
+    assert!(is_white(r.pixel(65, 65)));
+}
+
+#[test]
+fn brick_pattern_shifts_rows() {
+    let d = doc_with_pattern(TileType::BrickByRow { offset: 0.5 });
+    let r = render(&d, 1.0);
+    assert!(is_red(r.pixel(5, 5)));
+    // Row 1 is shifted by half a tile.
+    assert!(is_white(r.pixel(5, 25)) && is_red(r.pixel(15, 25)), "{:?} {:?}", r.pixel(5, 25), r.pixel(15, 25));
+    assert!(is_red(r.pixel(5, 45)));
+}
+
+#[test]
+fn pattern_follows_zoom_and_paint_transform() {
+    let d = doc_with_pattern(TileType::Grid);
+    let r = render(&d, 2.0);
+    assert!(is_red(r.pixel(10, 10)) && is_white(r.pixel(30, 10)) && is_red(r.pixel(50, 10)));
+    let mut d2 = d.clone();
+    let id = d2.layers[0].children().unwrap()[0].id;
+    vectorcraft_doc::pattern::transform_pattern_paints(d2.node_mut(id).unwrap(), Affine::translate((10.0, 0.0)));
+    let r = render(&d2, 1.0);
+    assert!(is_white(r.pixel(5, 5)) && is_red(r.pixel(15, 5)));
+}
+
+/// `doc_with_pattern(TileType::Grid)` with a 40×40 square on top of its rectangle, filled with
+/// the same pattern scaled by `s`, as Transform Pattern Tiles leaves it.
+fn doc_with_two_scales(s: f64) -> Document {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let square = shapes::rectangle(Rect::new(120.0, 120.0, 160.0, 160.0));
+    let mut n = Node::path(d.alloc_id(), square, Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0));
+    vectorcraft_doc::pattern::transform_pattern_paints(&mut n, Affine::scale(s));
+    let l = d.layers[0].id;
+    d.insert(Some(l), 1, n).unwrap();
+    d
+}
+
+/// `d` drawn by `r` at `scale`.
+fn frame(r: &mut Renderer, d: &Document, scale: f64) -> Rendered {
+    let px = (200.0 * scale) as u32;
+    r.render(d, px, px, Affine::scale(scale), &RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() })
+}
+
+/// The tiles rasterized on this thread so far: the tile renderer counts a frame for each.
+fn tiles_rasterized() -> u64 {
+    CACHE.with(|c| c.borrow().renderer.as_ref().map_or(0, |r| r.stamp))
+}
+
+#[test]
+fn objects_at_two_pattern_scales_keep_their_tiles_between_frames() {
+    // At 100% the rectangle's tile is rasterized at scale 1, and the square's tile is
+    // rasterized at 0.25, or at 2 when its tiles are scaled to 101%.
+    for s in [0.25, 1.01] {
+        let d = doc_with_two_scales(s);
+        let mut r = Renderer::new();
+        let start = tiles_rasterized();
+        let first = frame(&mut r, &d, 1.0).pixels;
+        assert_eq!(tiles_rasterized() - start, 2, "tiles scaled by {s}: a tile for each object");
+        for _ in 0..3 {
+            assert!(frame(&mut r, &d, 1.0).pixels == first, "tiles scaled by {s}");
+        }
+        assert_eq!(tiles_rasterized() - start, 2, "tiles scaled by {s}: later frames draw both objects from their tiles");
+        // After a frame at 200%, the next frame at 100% draws from the tiles made at 100%.
+        frame(&mut r, &d, 2.0);
+        let zoomed = tiles_rasterized();
+        assert!(frame(&mut r, &d, 1.0).pixels == first, "tiles scaled by {s}");
+        assert_eq!(tiles_rasterized(), zoomed, "tiles scaled by {s}: back at 100%");
+    }
+}
+
+#[test]
+fn kept_tiles_draw_what_a_new_renderer_draws() {
+    // A new renderer on a thread of its own starts with no tiles.
+    let fresh = |d: &Document, zoom: f64| {
+        let d = d.clone();
+        std::thread::spawn(move || frame(&mut Renderer::new(), &d, zoom).pixels).join().unwrap()
+    };
+    let mut d = doc_with_two_scales(0.25);
+    let mut r = Renderer::new();
+    // Pixel (130, 130) is red in the square's tiles and clear in the rectangle's, (133, 133) is
+    // clear in both, and (103, 103), outside the square, is red in the rectangle's.
+    let first = frame(&mut r, &d, 1.0);
+    assert!(is_red(first.pixel(130, 130)) && is_white(first.pixel(133, 133)) && is_red(first.pixel(103, 103)));
+    for zoom in [1.0, 2.0, 1.0, 0.5, 2.0, 1.0] {
+        assert!(frame(&mut r, &d, zoom).pixels == fresh(&d, zoom), "zoom {zoom}");
+    }
+    // Change the tile type as Pattern Options does.
+    d.patterns[0].tile_type = TileType::BrickByRow { offset: 0.5 };
+    for zoom in [2.0, 1.0] {
+        assert!(frame(&mut r, &d, zoom).pixels == fresh(&d, zoom), "brick, zoom {zoom}");
+    }
+    // Replace the art as Done Editing Pattern does.
+    let blue = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    d.patterns[0].art = vec![Arc::new(Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), blue))];
+    for zoom in [1.0, 2.0] {
+        assert!(frame(&mut r, &d, zoom).pixels == fresh(&d, zoom), "new art, zoom {zoom}");
+    }
+}
+
+#[test]
+fn kept_tiles_stay_within_the_budget() {
+    // The rectangle's tile is 20 pixels a side per 100% of zoom, and the square's tile is 5
+    // pixels a side per 100% of zoom. The budget holds the rectangle's tile at 400% and both
+    // tiles at 200%; the tiles drawn from 100% to 400% need more.
+    let d = doc_with_two_scales(0.25);
+    let tile = |side: usize| size_of::<TileEntry>() + side * side * 4;
+    let budget = tile(80) + tile(40) + tile(10);
+    CACHE.with(|c| c.borrow_mut().tiles[Ink::Display.index()] = FrameCache::new(budget, usize::MAX));
+    let kept = || {
+        CACHE.with(|c| {
+            let c = c.borrow();
+            let tiles = &c.tiles[Ink::Display.index()];
+            (tiles.len(), tiles.bytes())
+        })
+    };
+    let mut r = Renderer::new();
+    for zoom in [1.0, 2.0, 4.0] {
+        frame(&mut r, &d, zoom);
+        let drawn = tiles_rasterized();
+        frame(&mut r, &d, zoom);
+        assert_eq!(tiles_rasterized(), drawn, "zoom {zoom}: the next frame draws from the tiles just made");
+        let (len, bytes) = kept();
+        assert!(len >= 2 && bytes <= budget, "zoom {zoom}: {len} tiles, {bytes} bytes");
+    }
+    // Tiles were rasterized at five scales (0.25, 0.5, 1, 2 and 4); the cache dropped the least
+    // recently used tiles first.
+    assert!(kept().0 < 5, "{:?}", kept());
+    let before = tiles_rasterized();
+    frame(&mut r, &d, 1.0);
+    assert!(tiles_rasterized() > before, "a tile of 100% was dropped");
+    assert!(kept().1 <= budget, "{:?}", kept());
+}
+
+/// A pattern whose art is an image that can't be decoded: every frame that draws the pattern
+/// counts the failure ([`crate::paint::decode_failures`]), from a new tile or from the
+/// tile kept.
+#[test]
+fn kept_tiles_count_the_images_they_could_not_decode() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    // A tile of art with an image is drawn again when the fonts change, and other tests add
+    // fonts, so the frames come from a run in which the fonts stayed the same. Each run draws a
+    // new document, whose first frame finds no tile kept from an earlier run.
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (failures, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        // A PNG signature with nothing after it.
+        d.images.insert("cut".into(), ImageBlob::new("image/png", b"\x89PNG\r\n\x1a\n".to_vec()));
+        let im =
+            ImageObject { key: "cut".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+        let mut r = Renderer::new();
+        let start = tiles_rasterized();
+        let failures = [0, 1, 2].map(|_| {
+            let before = crate::paint::decode_failures();
+            frame(&mut r, &d, 1.0);
+            crate::paint::decode_failures() > before
+        });
+        (failures, tiles_rasterized() - start)
+    });
+    for (n, failed) in failures.into_iter().enumerate() {
+        assert!(failed, "frame {n}");
+    }
+    assert_eq!(rasterized, 1, "the later frames draw from the tile kept");
+}
+
+/// A tile warmed outside a reporting scope still reports its stroke fallback when reused.
+#[test]
+fn kept_tiles_report_a_stroke_lobe_fallback() {
+    use crate::effects::stroke::with_trim_inner_lobes;
+
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    let (fallback, rasterized) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        with_trim_inner_lobes(true, || {
+            let d = doc_with_pattern(TileType::Grid);
+            let mut r = Renderer::new();
+            let start = tiles_rasterized();
+            REPORT_LOBE_FALLBACK.set(true);
+            frame(&mut r, &d, 1.0);
+            let (_, fallback) = with_lobe_fallback(|| frame(&mut r, &d, 1.0));
+            (fallback, tiles_rasterized() - start)
+        })
+    });
+    assert_eq!(rasterized, 1, "the second render reuses the tile");
+    assert!(fallback);
+}
+
+/// The images in a pattern's tile are drawn as the frame draws images (File Handling › Display
+/// Bitmaps as Anti-aliased Images, #10712): smoothed, a scaled-up 2×2 checker shows greys between
+/// its squares; not smoothed, every pixel is one of its own colors. Tiles drawn each way are kept
+/// apart.
+#[test]
+fn tiles_smooth_their_images_when_the_frame_does() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba(if (x + y) % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = doc_with_pattern(TileType::Grid);
+    d.images.insert("checker".into(), ImageBlob::new("image/png", png));
+    // The 2×2 image fills the 20×20 tile.
+    let im =
+        ImageObject { key: "checker".into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+    d.patterns[0].art = vec![Arc::new(Node::new(NodeId(901), NodeKind::Image(Box::new(im))))];
+    let mut r = Renderer::new();
+    let mut greys = |smooth_images: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), smooth_images, ..Default::default() };
+        let out = r.render(&d, 80, 80, Affine::scale(4.0), &opts);
+        // Across the first tile, 80 pixels wide at this zoom.
+        (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count()
+    };
+    assert_eq!(greys(false), 0, "not smoothed: black, then white");
+    assert!(greys(true) >= 4, "smoothed: a ramp from black to white");
+    assert_eq!(greys(false), 0, "not smoothed again: the smoothed tile is not shown");
+}
+
+/// A black-and-white colorized image (a 1-bit image mask) in a pattern's tile is drawn as the
+/// frame draws such images ([`RenderOptions::hard_image_masks`]): magnified, hard with the option
+/// on, smoothed with it off, as the import's page check draws it, the same as a plain RGBA image of
+/// the same pixels in the tile. Tiles drawn each way are kept apart.
+#[test]
+fn tiles_draw_image_masks_as_the_frame_does() {
+    use vectorcraft_doc::{Document, ImageBlob, ImageObject};
+    let black = |x: u32, y: u32| (x + y).is_multiple_of(2);
+    let png = |img: image::DynamicImage| {
+        let mut out = vec![];
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    };
+    let mask = png(image::GrayImage::from_fn(2, 2, |x, y| image::Luma([if black(x, y) { 0 } else { 255 }])).into());
+    let plain = png(image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([0, 0, 255, if black(x, y) { 255 } else { 0 }])).into());
+    // The 2×2 image fills the 20×20 tile: the mask colorized blue (blue where it's black, clear
+    // where white), or the same pixels as a plain RGBA image, which is always smoothed.
+    let tile_of = |key: &str, png: Vec<u8>, colorized: bool| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.images.insert(key.into(), ImageBlob::new("image/png", png));
+        let im =
+            ImageObject { key: key.into(), width: 2, height: 2, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+        let mut n = Node::new(NodeId(901), NodeKind::Image(Box::new(im)));
+        if colorized {
+            n.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))));
+        }
+        d.patterns[0].art = vec![Arc::new(n)];
+        d
+    };
+    let (d, reference) = (tile_of("mask", mask, true), tile_of("plain", plain, false));
+    let draw = |r: &mut Renderer, d: &Document, hard_image_masks: bool| {
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), hard_image_masks, ..Default::default() };
+        r.render(d, 80, 80, Affine::scale(4.0), &opts)
+    };
+    // Across the first tile, 80 pixels wide at this zoom: neither the blue nor the white.
+    let blended = |out: &Rendered| (2..78).filter(|x| (16..240).contains(&out.pixel(*x, 20)[0])).count();
+    let mut r = Renderer::new();
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard: blue, then white");
+    let smoothed = draw(&mut r, &reference, true);
+    assert!(blended(&smoothed) >= 4, "the plain image is smoothed");
+    let soft = draw(&mut r, &d, false);
+    assert_eq!(soft.pixels.len(), smoothed.pixels.len());
+    let apart = soft.pixels.iter().zip(&smoothed.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    assert!(apart <= 2, "hard image masks off: as the plain image draws, at most 2 apart, not {apart}");
+    assert_eq!(blended(&draw(&mut r, &d, true)), 0, "hard again: the smoothed tile is not shown");
+}
+
+/// The 3D effects in a pattern's tile draw at Low quality in a frame drawn with
+/// [`RenderOptions::three_d_draft`], and at their own quality in the frames before and after it.
+/// Tiles drawn each way are kept apart.
+#[test]
+fn tiles_draw_their_3d_effects_at_low_quality_in_a_draft() {
+    let at = |quality: &str| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut art = Node::path(
+            NodeId(901),
+            shapes::rectangle(Rect::new(2.0, 2.0, 16.0, 16.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0),
+        );
+        let extrude = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
+        art.appearance.effects = vec![vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params: extrude, visible: true }];
+        d.patterns[0].art = vec![Arc::new(art)];
+        d
+    };
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let view = Affine::scale(4.0);
+    let (low, high) = (at("low"), at("high"));
+    let low_frame = Renderer::new().render(&low, 160, 160, view, &still).pixels;
+    let high_frame = Renderer::new().render(&high, 160, 160, view, &still).pixels;
+    assert!(low_frame != high_frame, "High draws its own image");
+    let mut r = Renderer::new();
+    assert!(r.render(&high, 160, 160, view, &still).pixels == high_frame, "High before the draft");
+    assert!(r.render(&high, 160, 160, view, &draft).pixels == low_frame, "a draft draws the Low tile");
+    assert!(r.render(&high, 160, 160, view, &still).pixels == high_frame, "the frame after the draft draws the High tile again");
+    // A tile without 3D effects is drawn once and shown in both kinds of frame.
+    // Another test that installs a plug-in or changes the fonts between the two frames drops the
+    // kept tiles: the frames are drawn again until neither changed.
+    let kept_in_draft = |d: &Document| loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let mut r = Renderer::new();
+        let still_px = r.render(d, 160, 160, view, &still).pixels;
+        let start = tiles_rasterized();
+        let draft_px = r.render(d, 160, 160, view, &draft).pixels;
+        let drawn = tiles_rasterized() - start;
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            return (draft_px == still_px, drawn);
+        }
+    };
+    let plain = doc_with_pattern(TileType::Grid);
+    let (same, drawn) = kept_in_draft(&plain);
+    assert!(same, "a draft draws the plain tile as it is");
+    assert_eq!(drawn, 0, "a draft shows the plain tile kept for the still frame");
+    // So is a tile whose art is filled with a pattern without 3D effects.
+    let mut nested = doc_with_pattern(TileType::Grid);
+    let mut outer = PatternDef::new(
+        "Outer",
+        vec![Arc::new(Node::path(
+            NodeId(903),
+            shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)),
+            Appearance::basic(pattern_paint("Checks"), Paint::None, 0.0),
+        ))],
+    );
+    outer.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    nested.patterns.push(outer);
+    let filled = nested.layers[0].children().unwrap()[0].id;
+    nested.node_mut(filled).unwrap().appearance = Appearance::basic(pattern_paint("Outer"), Paint::None, 0.0).into();
+    let (same, drawn) = kept_in_draft(&nested);
+    assert!(same, "a draft draws the nested tiles as they are");
+    assert_eq!(drawn, 0, "a draft shows the nested tiles kept for the still frame");
+}
+
+/// A pattern nested too deep for its tile to be drawn shows the tile kept at stored quality in a
+/// draft, where Low-quality 3D could change it, instead of grey.
+#[test]
+fn a_draft_shows_the_kept_tile_of_a_pattern_nested_too_deep() {
+    // Another test that installs a plug-in or changes the fonts during the frames drops the kept
+    // tiles: the frames are drawn again, from new art, until neither changed.
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let (red, counts) = nested_too_deep_frames();
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(red[0], "a frame draws P4's kept tile inside P1");
+            assert!(red[1], "a draft draws P4's kept tile inside P1");
+            assert!(red[2], "the next draft draws P4's draft tile inside P1");
+            assert_eq!(counts.0, 3, "the next draft draws P1, P2 and P3 again");
+            assert_eq!(counts.1, 0, "the draft after that draws them from their tiles");
+            return;
+        }
+    }
+}
+
+/// [`a_draft_shows_the_kept_tile_of_a_pattern_nested_too_deep`]'s frames: how many tiles the
+/// second draft and the third draft drew, and whether the first three frames drew red at (5, 5).
+/// The caller checks the pixels only after it has checked that no plug-in or font changed.
+fn nested_too_deep_frames() -> ([bool; 3], (u64, u64)) {
+    let mut d = Document::new(200.0, 200.0);
+    let dot = Node::path(
+        NodeId(920),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let tile = |name: &str, art: Node| {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def
+    };
+    let filled = |id: u64, inner: &str| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(pattern_paint(inner), Paint::None, 0.0))
+    };
+    d.patterns.push(tile("P4", Node::new(NodeId(921), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+    d.patterns.push(tile("P3", filled(922, "P4")));
+    d.patterns.push(tile("P2", filled(923, "P3")));
+    d.patterns.push(tile("P1", filled(924, "P2")));
+    let l = d.layers[0].id;
+    // P4's tile is drawn at the top level first, in a copy of the document that shows P4 alone.
+    let top =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)), Appearance::basic(pattern_paint("P4"), Paint::None, 0.0));
+    d.insert(Some(l), 0, top).unwrap();
+    let alone = d.clone();
+    let deep =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 200.0)), Appearance::basic(pattern_paint("P1"), Paint::None, 0.0));
+    d.insert(Some(l), 0, deep).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let mut r = Renderer::new();
+    r.render(&alone, 200, 200, Affine::IDENTITY, &still);
+    let frame = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &still).pixel(5, 5));
+    let first_draft = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5));
+    // The tiles drawn around the kept tile are not kept: the next draft draws them again, around
+    // the draft tile of P4 the object filled with P4 drew, and keeps them.
+    let drawn = || DRAWN.with(std::cell::Cell::get);
+    let start = drawn();
+    let next_draft = is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5));
+    let second = drawn() - start;
+    let start = drawn();
+    r.render(&d, 200, 200, Affine::IDENTITY, &draft);
+    ([frame, first_draft, next_draft], (second, drawn() - start))
+}
+
+/// A draft that shows the kept tile of a pattern nested too deep inside an object with a Rasterize
+/// effect or a drop shadow does not keep the object's raster or shadow: the next draft draws the
+/// content again around the draft tiles.
+#[test]
+fn a_draft_keeps_no_raster_or_shadow_around_the_kept_tile_of_a_pattern_nested_too_deep() {
+    let rasterize = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72}));
+    let shadow = ("stylize.dropShadow", serde_json::json!({"mode": "normal", "opacity": 100, "x": 2, "y": 2, "blur": 1, "color": "#0000ff"}));
+    let rasterized = || crate::fx::RASTERIZED.with(std::cell::Cell::get);
+    for ((id, params), count) in [(rasterize, &rasterized as &dyn Fn() -> u64), (shadow, &crate::fx::silhouettes)] {
+        // Another test that installs a plug-in or changes the fonts during the frames drops the kept
+        // tiles: the frames are drawn again, from new art, until neither changed.
+        loop {
+            let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+            let effects = vec![vectorcraft_doc::Effect { id: id.into(), params: params.clone(), visible: true }];
+            let counts = filtered_nested_too_deep_frames(effects, count);
+            if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+                assert_eq!(counts[1], (1, 3), "{id}: the next draft draws the object's content again, with P1, P2 and P3");
+                assert_eq!(counts[2], (0, 0), "{id}: the draft after that draws what it kept");
+                break;
+            }
+        }
+    }
+}
+
+/// Transform copies share a Rasterize grid containing draft fallback pixels within a frame.
+/// The next draft draws the content again.
+#[test]
+fn draft_transform_copies_share_fallback_pixels_without_caching_them_for_later_frames() {
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let effects = vec![
+            vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"useDocumentResolution": false, "resolution": 72}),
+                visible: true,
+            },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20, "copies": 1}), visible: true },
+        ];
+        let counts = filtered_nested_too_deep_frames(effects, &|| crate::fx::RASTERIZED.with(std::cell::Cell::get));
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert_eq!(counts[0].0, 1, "the first draft's copies share one Rasterize grid containing fallback pixels");
+            assert_eq!(counts[1], (1, 3), "the next draft draws the content again, with P1, P2 and P3");
+            assert_eq!(counts[2], (0, 0), "the draft after that draws what it kept");
+            break;
+        }
+    }
+}
+
+/// A transform copy that reuses a Rasterize grid holding draft fallback pixels counts that grid's
+/// fallback again, as the copy that made it did.
+#[test]
+fn a_reused_rasterize_grid_counts_its_draft_fallback() {
+    let effects = |copies: u32| {
+        vec![
+            vectorcraft_doc::Effect {
+                id: "rasterize".into(),
+                params: serde_json::json!({"useDocumentResolution": false, "resolution": 72}),
+                visible: true,
+            },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20, "copies": copies}), visible: true },
+        ]
+    };
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let alone = filtered_nested_too_deep_frames(effects(0), &super::stills_in_draft);
+        let copied = filtered_nested_too_deep_frames(effects(1), &super::stills_in_draft);
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(alone[0].0 > 0, "the first draft shows a kept tile");
+            assert!(copied[0].0 > alone[0].0, "the copy that reuses the grid counts its fallback too");
+            break;
+        }
+    }
+}
+
+/// Vector Halftone art sampled from a draft that shows the kept tile of a pattern nested too deep
+/// is not kept: the next draft samples the object again around the draft tiles.
+#[test]
+fn a_draft_keeps_no_halftone_art_sampled_around_the_kept_tile_of_a_pattern_nested_too_deep() {
+    let sampled = || crate::addons::halftone::SAMPLED.with(std::cell::Cell::get) as u64;
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let effects = vec![vectorcraft_doc::Effect {
+            id: vectorcraft_effects::addons::halftone::HALFTONE.into(),
+            params: serde_json::json!({"frequency": 18}),
+            visible: true,
+        }];
+        let counts = filtered_nested_too_deep_frames(effects, &sampled);
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert_eq!(counts[1].0, 1, "the next draft samples the object again");
+            assert_eq!(counts[2], (0, 0), "the draft after that draws what it kept");
+            break;
+        }
+    }
+}
+
+/// Count content draws and pattern tiles for each of three drafts of an object with `effects`.
+fn filtered_nested_too_deep_frames(effects: Vec<vectorcraft_doc::Effect>, count: &dyn Fn() -> u64) -> [(u64, u64); 3] {
+    let mut d = Document::new(200.0, 200.0);
+    let dot = Node::path(
+        NodeId(940),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let tile = |name: &str, art: Node| {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def
+    };
+    let filled = |id: u64, inner: &str| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(pattern_paint(inner), Paint::None, 0.0))
+    };
+    d.patterns.push(tile("P4", Node::new(NodeId(941), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+    d.patterns.push(tile("P3", filled(942, "P4")));
+    d.patterns.push(tile("P2", filled(943, "P3")));
+    d.patterns.push(tile("P1", filled(944, "P2")));
+    let l = d.layers[0].id;
+    let top =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)), Appearance::basic(pattern_paint("P4"), Paint::None, 0.0));
+    d.insert(Some(l), 0, top).unwrap();
+    let alone = d.clone();
+    let mut deep =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 200.0)), Appearance::basic(pattern_paint("P1"), Paint::None, 0.0));
+    deep.appearance.effects = effects;
+    d.insert(Some(l), 0, deep).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let mut r = Renderer::new();
+    r.render(&alone, 200, 200, Affine::IDENTITY, &still);
+    r.render(&d, 200, 200, Affine::IDENTITY, &still);
+    let drawn = || (count(), DRAWN.with(std::cell::Cell::get));
+    let mut draft_counts = || {
+        let start = drawn();
+        r.render(&d, 200, 200, Affine::IDENTITY, &draft);
+        let end = drawn();
+        (end.0 - start.0, end.1 - start.1)
+    };
+    [draft_counts(), draft_counts(), draft_counts()]
+}
+
+/// A draft that draws grey for a pattern nested too deep, because no tile of it is kept, does not
+/// keep the tiles around it: once the pattern's tile is kept, the next draft draws it inside them.
+#[test]
+fn a_draft_keeps_no_tiles_around_the_grey_of_a_pattern_nested_too_deep() {
+    // Another test that installs a plug-in or changes the fonts during the frames drops the kept
+    // tiles: the frames are drawn again, from new art, until neither changed.
+    loop {
+        let inputs = (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let red = grey_then_kept_frames();
+        if (vectorcraft_text::layout_inputs(), crate::effects::plugin_revision()) == inputs {
+            assert!(red, "the draft after P4's tile is kept draws it inside P1");
+            return;
+        }
+    }
+}
+
+/// [`a_draft_keeps_no_tiles_around_the_grey_of_a_pattern_nested_too_deep`]'s frames: whether the
+/// last draft drew red at (5, 5).
+fn grey_then_kept_frames() -> bool {
+    let mut d = Document::new(200.0, 200.0);
+    let dot = Node::path(
+        NodeId(930),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+    let tile = |name: &str, art: Node| {
+        let mut def = PatternDef::new(name, vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        def
+    };
+    let filled = |id: u64, inner: &str| {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(pattern_paint(inner), Paint::None, 0.0))
+    };
+    d.patterns.push(tile("P4", Node::new(NodeId(931), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+    d.patterns.push(tile("P3", filled(932, "P4")));
+    d.patterns.push(tile("P2", filled(933, "P3")));
+    d.patterns.push(tile("P1", filled(934, "P2")));
+    let l = d.layers[0].id;
+    let mut alone = d.clone();
+    let top = Node::path(
+        alone.alloc_id(),
+        shapes::rectangle(Rect::new(100.0, 0.0, 200.0, 200.0)),
+        Appearance::basic(pattern_paint("P4"), Paint::None, 0.0),
+    );
+    alone.insert(Some(l), 0, top).unwrap();
+    let deep =
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 200.0)), Appearance::basic(pattern_paint("P1"), Paint::None, 0.0));
+    d.insert(Some(l), 0, deep).unwrap();
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let mut r = Renderer::new();
+    // P1 is kept at stored quality, and P4 has no tile yet: the draft draws P4 grey.
+    r.render(&d, 200, 200, Affine::IDENTITY, &still);
+    r.render(&d, 200, 200, Affine::IDENTITY, &draft);
+    // P4's tile is drawn and kept at the top level.
+    r.render(&alone, 200, 200, Affine::IDENTITY, &still);
+    is_red(r.render(&d, 200, 200, Affine::IDENTITY, &draft).pixel(5, 5))
+}
+
+/// Low-quality 3D can change a tile through a character fill or stroke with a pattern that holds a
+/// 3D effect and through opacity-mask art with a 3D effect; a pattern without one changes nothing.
+#[test]
+fn draft_can_change_finds_3d_effects_behind_type_paints_and_opacity_masks() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let rect =
+        |id: u64, fill: Paint| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let mut solid = rect(910, Paint::solid(Color::rgb(0.2, 0.5, 0.8)));
+    let extrude = serde_json::json!({"render": {"mode": "rendered", "quality": "high"}});
+    solid.appearance.effects = vec![vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params: extrude, visible: true }];
+    d.patterns.push(PatternDef::new("Solid", vec![Arc::new(solid.clone())]));
+    let text = |fill: Paint, stroke: Paint| {
+        let style = vectorcraft_doc::text::CharStyle { fill, stroke, ..Default::default() };
+        Arc::new(Node::new(NodeId(911), NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 10.0), "A", style)))))
+    };
+    let masked = |art: Node| Arc::new(rect(912, Paint::solid(Color::BLACK)).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)))));
+    assert!(draft_can_change(&d, &[text(pattern_paint("Solid"), Paint::None)]), "a character fill");
+    assert!(draft_can_change(&d, &[text(Paint::None, pattern_paint("Solid"))]), "a character stroke");
+    assert!(!draft_can_change(&d, &[text(pattern_paint("Checks"), Paint::None)]), "a character fill without 3D");
+    assert!(draft_can_change(&d, &[masked(solid)]), "opacity-mask art");
+    assert!(!draft_can_change(&d, &[masked(rect(913, pattern_paint("Checks")))]), "opacity-mask art without 3D");
+}
+
+/// A tile whose art carries a painted live-effect plug-in that fills its piece with another
+/// pattern draws that pattern's 3D effects at Low quality in a draft too.
+#[test]
+fn tiles_with_plugin_painted_patterns_draw_their_3d_effects_at_low_quality_in_a_draft() {
+    const ID: &str = "test.render.pattern.paints-inner";
+    let piece = json_piece();
+    let manifest = format!(r#"{{"id":"{ID}","name":"Test {ID}","version":"1","kind":"effect","api":3,"paintOutput":true,"params":{{}}}}"#);
+    let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &piece)).unwrap();
+    vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+    let at = |quality: &str| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        let mut solid = Node::path(
+            NodeId(902),
+            shapes::rectangle(Rect::new(2.0, 2.0, 16.0, 16.0)),
+            Appearance::basic(Paint::solid(Color::rgb(0.2, 0.5, 0.8)), Paint::None, 0.0),
+        );
+        let extrude = serde_json::json!({"render": {"mode": "rendered", "quality": quality}});
+        solid.appearance.effects = vec![vectorcraft_doc::Effect { id: vectorcraft_effects::EXTRUDE.into(), params: extrude, visible: true }];
+        let mut inner = PatternDef::new("Inner", vec![Arc::new(solid)]);
+        inner.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+        d.patterns.push(inner);
+        let mut ap = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+        ap.effects = vec![vectorcraft_doc::Effect { id: format!("plugin.{ID}"), params: serde_json::json!({}), visible: true }];
+        d.patterns[0].art = vec![Arc::new(Node::path(NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), ap))];
+        d
+    };
+    let still = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let draft = RenderOptions { three_d_draft: true, ..still.clone() };
+    let view = Affine::scale(4.0);
+    let (low, high) = (at("low"), at("high"));
+    let low_frame = Renderer::new().render(&low, 160, 160, view, &still).pixels;
+    let high_frame = Renderer::new().render(&high, 160, 160, view, &still).pixels;
+    assert!(low_frame != high_frame, "High draws its own image");
+    let mut r = Renderer::new();
+    assert!(r.render(&high, 160, 160, view, &still).pixels == high_frame, "High before the draft");
+    assert!(r.render(&high, 160, 160, view, &draft).pixels == low_frame, "a draft draws the inner pattern's Low image");
+}
+
+/// The output of a plug-in that returns one piece: the 20 × 20 tile filled with pattern `Inner`.
+fn json_piece() -> String {
+    let fill = serde_json::to_value(pattern_paint("Inner")).unwrap();
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    serde_json::json!({ "objects": [{"path": path, "fills": [fill]}] }).to_string()
+}
+
+#[test]
+fn missing_pattern_is_grey() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    d.patterns.clear();
+    let p = render(&d, 1.0).pixel(50, 50);
+    assert_eq!(p, [128, 128, 128, 255]);
+}
+
+#[test]
+fn swatch_thumbnail_renders() {
+    let d = doc_with_pattern(TileType::Grid);
+    let r = render_pattern_swatch(&d, "Checks", 20).unwrap();
+    assert!(is_red(r.pixel(3, 3)));
+    assert_eq!(r.pixel(15, 15)[3], 0);
+    assert!(render_pattern_swatch(&d, "Nope", 20).is_none());
+}
+
+/// Each swatch and tile ink pass starts with its own symbol allowance, while instances past
+/// that allowance stay absent on both planes. Reuse the persistent renderer across layouts.
+#[test]
+fn pattern_swatches_give_each_pass_a_fresh_symbol_budget() {
+    // Reset the injected starting count even if an assertion fails.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::renderer::SYMBOL_START.set(0);
+        }
+    }
+    let _reset = Reset;
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut d = Document::new_with_mode(40.0, 40.0, mode);
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 8.0, 8.0)),
+            Appearance::basic(Paint::solid(Color::cmyk(0.2, 0.3, 0.1, 0.8)), Paint::None, 0.0),
+        );
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Ink".into(), art: Arc::new(art) });
+        // Keep the instances' fallback bounds inside the tile, so neighboring tiles spend no allowance.
+        let instances = [12.0, 24.0]
+            .map(|x| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Ink".into(), xf: Affine::translate((x, 12.0)) })));
+        let mut def = PatternDef::new("Symbols", instances.into());
+        def.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        d.patterns.push(def);
+        crate::renderer::SYMBOL_START.set(0);
+        let full = render_pattern_swatch(&d, "Symbols", 40).unwrap();
+        assert!(full.pixel(16, 16)[3] > 0 && full.pixel(28, 16)[3] > 0, "both instances fit normally");
+        crate::renderer::SYMBOL_START.set(vectorcraft_doc::MAX_SYMBOL_NODES - 1);
+        for _ in 0..2 {
+            with_tile_renderer(|r| r.symbol_nodes = vectorcraft_doc::MAX_SYMBOL_NODES).unwrap();
+            let limited = render_pattern_swatch(&d, "Symbols", 40).unwrap();
+            assert_eq!(limited.pixel(16, 16), full.pixel(16, 16), "the fitting instance has every ink plane in {mode:?}");
+            assert_eq!(limited.pixel(28, 16), [0; 4], "the next instance exceeds the allowance on both planes");
+            let words = render_pattern_swatch_words(&d, "Symbols", 40).unwrap();
+            assert_eq!(bytemuck::cast_slice::<u32, u8>(&words.pixels), limited.pixels, "word swatches get a fresh allowance too");
+        }
+        assert!(render_pattern_swatch(&d, "Missing", 20).is_none());
+    }
+}
+
+/// A pattern swatch in a CMYK document shows a Gray and an RGB color as the page draws them
+/// through ink planes, in bytes and in words, and leaves the tile's empty part clear; in an RGB
+/// document the Gray swatch keeps its screen color.
+#[test]
+fn a_cmyk_pattern_swatch_shows_colors_as_the_page_does() {
+    let tile = |mode: ColorMode| {
+        let mut d = doc_with_pattern(TileType::Grid);
+        d.color_mode = mode;
+        let gray = Node::path(
+            NodeId(901),
+            shapes::rectangle(Rect::new(10.0, 0.0, 20.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+        );
+        d.patterns[0].art.push(Arc::new(gray));
+        d
+    };
+    let d = tile(ColorMode::Cmyk);
+    let page = render(&d, 1.0);
+    let swatch = render_pattern_swatch(&d, "Checks", 20).unwrap();
+    for (x, y) in [(5, 5), (15, 5)] {
+        let (got, want) = (swatch.pixel(x, y), page.pixel(x, y));
+        let off = (0..4).map(|i| got[i].abs_diff(want[i])).max();
+        assert!(off <= Some(1), "({x}, {y}): {got:?} vs the page's {want:?}");
+    }
+    assert_eq!(swatch.pixel(5, 15)[3], 0, "the tile's empty part stays clear");
+    let words = render_pattern_swatch_words(&d, "Checks", 20).unwrap();
+    assert!(bytemuck::cast_slice::<u32, u8>(&words.pixels) == swatch.pixels.as_slice(), "both pixel layouts draw the same");
+    // Screen colors draw the Gray fill darker than its black ink shows.
+    let rgb = render_pattern_swatch(&tile(ColorMode::Rgb), "Checks", 20).unwrap().pixel(15, 5);
+    assert_eq!(rgb, Color::gray(0.9).to_rgba8(1.0), "an RGB document's swatch keeps the screen color");
+    assert!(swatch.pixel(15, 5) != rgb, "the CMYK swatch shows the ink color instead");
+}
+
+#[test]
+fn edit_mode_draws_only_tile_layer_with_copies() {
+    let mut d = doc_with_pattern(TileType::Grid);
+    let l = d.add_layer(Some("Pattern Editing Mode"));
+    let art = d.patterns[0].art[0].clone();
+    d.insert(Some(l), 0, (*art).clone()).unwrap();
+    d.pattern_edit = Some(PatternEdit { pattern: "Checks".into(), layer: l, original: None });
+    d.patterns[0].dim_copies = 50.0;
+    d.patterns[0].show_tile_edge = false;
+    let r = render(&d, 1.0);
+    // The tile itself at full strength, copies dimmed, the filled document rect hidden.
+    assert!(is_red(r.pixel(5, 5)));
+    let c = r.pixel(25, 5);
+    assert!(c[0] > 200 && c[1] > 100 && c[1] < 160, "{c:?}");
+    assert!(is_white(r.pixel(15, 5)));
+    assert!(is_white(r.pixel(125, 125)), "outside the copies");
+}
+
+#[test]
+fn repeat_renders_instances() {
+    let mut d = Document::new(200.0, 200.0);
+    let sq =
+        Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let id = d.alloc_id();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, Node::new(id, NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(sq)], 10.0, 10.0)))).unwrap();
+    let r = render(&d, 1.0);
+    for (x, y) in [(5, 5), (25, 5), (45, 45)] {
+        assert_eq!(r.pixel(x, y), [0, 0, 0, 255], "({x},{y})");
+    }
+    assert!(is_white(r.pixel(15, 5)) && is_white(r.pixel(65, 5)));
+}
+
+#[test]
+fn raster_scale_is_power_of_two_and_capped() {
+    assert_eq!(raster_scale(1.0, (10.0, 10.0)), 1.0);
+    assert_eq!(raster_scale(1.5, (10.0, 10.0)), 2.0);
+    assert_eq!(raster_scale(3.0, (10.0, 10.0)), 4.0);
+    // A change within 2× keeps the raster.
+    assert_eq!(raster_scale(2.1, (10.0, 10.0)), raster_scale(3.9, (10.0, 10.0)));
+    assert!(raster_scale(64.0, (1000.0, 10.0)) * 1000.0 <= MAX_TILE_PX);
+}
+
+#[test]
+fn tile_renderer_depth_survives_caught_panics() {
+    for _ in 0..4 {
+        let r = std::panic::catch_unwind(|| with_tile_renderer(|_| panic!("tile boom")));
+        assert!(r.is_err());
+    }
+    assert!(with_tile_renderer(|_| ()).is_some(), "depth leaked after caught panics");
+}
+
+#[test]
+fn pattern_swatch_uses_the_brush_plate_in_each_color_mode() {
+    let mut doc = doc_with_pattern(TileType::Grid);
+    let art = Arc::unwrap_or_clone(doc.patterns[0].art[0].clone());
+    let brush = vectorcraft_brush::Brush {
+        name: "Swatch brush".into(),
+        kind: vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush {
+            art,
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        }),
+    };
+    vectorcraft_brush::store(&mut doc, &[brush]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    look.stroke_mut().unwrap().brush = Some("Swatch brush".into());
+    let line = craft_geom::SubPath::polyline(&[(2.0, 10.0).into(), (18.0, 10.0).into()], false);
+    let path = Node::path(NodeId(901), craft_geom::PathData::new(vec![line]), look);
+    doc.patterns[0].art = vec![Arc::new(path)];
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        doc.color_mode = mode;
+        let before = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(before[0] > before[1].saturating_add(60));
+        doc.brush_plate = Some(vectorcraft_doc::BrushPlate::new(
+            |piece| {
+                piece.appearance.set_fill(Paint::solid(Color::BLACK));
+            },
+            None,
+        ));
+        let after = render_pattern_swatch(&doc, "Checks", 40).unwrap().pixel(20, 20);
+        assert!(after[0] < 40 && after[1] < 40 && after[2] < 40 && after[3] > 224, "{mode:?}: {after:?}");
+        assert!(render_pattern_swatch(&doc, "Missing", 40).is_none());
+        doc.brush_plate = None;
+    }
+}
+
+#[test]
+fn pattern_tiles_replay_contour_fallbacks_when_cached() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+
+    for over_budget in [true, false] {
+        let mut doc = doc_with_pattern(TileType::Grid);
+        let def = &mut doc.patterns[0];
+        let mut path = shapes::rectangle(Rect::new(1.0, 1.0, 9.0, 9.0));
+        if over_budget {
+            for _ in 0..1000 {
+                path.subpaths.extend(shapes::rectangle(Rect::new(2.0, 2.0, 3.0, 3.0)).subpaths);
+            }
+        }
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+        def.art = vec![Arc::new(Node::path(NodeId(901), path, Appearance::basic(paint, Paint::None, 0.0)))];
+        let mut renderer = Renderer::new();
+        let draws = DRAWN.with(std::cell::Cell::get);
+        let first = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        let fallbacks = renderer.stats.contour_fallbacks;
+        let after = DRAWN.with(std::cell::Cell::get);
+        assert!(after > draws, "the tile was rasterized");
+        assert_eq!(fallbacks > 0, over_budget);
+        let second = renderer.render(&doc, 200, 200, Affine::IDENTITY, &Default::default());
+        assert_eq!(DRAWN.with(std::cell::Cell::get), after, "second draw used the cached tile");
+        assert_eq!(renderer.stats.contour_fallbacks, fallbacks);
+        assert!(first.pixels == second.pixels);
+    }
+}

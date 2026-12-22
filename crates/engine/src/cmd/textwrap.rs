@@ -4,12 +4,42 @@
 //! resolves, for each area text object, the outlines of the wrap objects above it into
 //! `TextObject::wrap` (text space); the layout engine subtracts them from each line's span.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextWrap, WrapShape};
-use vectorcraft_geom::{PathData, shapes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextWrap};
 
 use super::typecmd::refresh_bounds;
-use super::*;
+use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
+
+/// Share the copy budget for stored-art writeback and automatic layer reflow
+/// across all roots and passes of one edit.
+pub(crate) struct WrapRefreshBudget(usize);
+
+impl WrapRefreshBudget {
+    pub(crate) fn new() -> Self {
+        Self(2_000_000)
+    }
+
+    pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
+        let units = vectorcraft_doc::text::symbol_wrap_copy_units(art, group);
+        self.charge(units, "Text Wrap: stored artwork exceeds the wrap work limit")?;
+        Ok(vectorcraft_doc::text::resolve_symbol_wrap(art, group, refresh_bounds))
+    }
+
+    pub(crate) fn refresh_layers(&mut self, before: &Document, doc: &mut Document) -> Result<()> {
+        let changed = vectorcraft_doc::text::resolve_wrap_bounded(before, doc, &mut self.0)
+            .ok_or_else(|| EngineError::Other("Text Wrap: layer refresh exceeds the wrap work limit".into()))?;
+        refresh_layout_bounds(doc, changed);
+        Ok(())
+    }
+
+    fn charge(&mut self, units: usize, message: &str) -> Result<()> {
+        self.0 = self.0.checked_sub(units).ok_or_else(|| EngineError::Other(message.into()))?;
+        Ok(())
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -18,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them → {ids}",
+            "{offset?: pt (6), invert?: bool, ids?} area type below the selected objects (same layer) wraps around them; a selected type object with another selected object above it in its layer is the text to wrap, not a wrap object, and loses a wrap it had; offset -1000 to 1000 (a negative one lets the text that far into them); an offset outside that range or not a number, or an invert that is not true or false, is an error → {ids (the wrap objects), warning? (no area type lies below any of them)}",
             has_selection,
             make
         ),
@@ -28,31 +58,97 @@ pub fn specs() -> Vec<CommandSpec> {
             "Text Wrap Options…",
             ["Object", "Text Wrap"],
             None,
-            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects; no options → the current {offset, invert}",
+            "{offset?: pt, invert?: bool, ids?} set the options of the selected wrap objects, leaving out the type selected below them as Make does (offset -1000 to 1000; a negative one lets text into the objects); an offset outside that range or not a number, or an invert that is not true or false, is an error; no options → the current {offset, invert}",
             has_selection,
             options
         ),
     ]
 }
 
-fn wrap_param(p: &Value, base: TextWrap) -> TextWrap {
-    TextWrap { offset: f64_or(p, "offset", base.offset).clamp(-1000.0, 1000.0), invert: bool_or(p, "invert", base.invert) }
+/// The warning Make gives when no area type lies below any of its wrap objects in their layer.
+pub const NO_AREA_TYPE_BELOW: &str = "Text Wrap: no area type lies below these objects in their layer, so no text wraps around them. Move the objects above the area type with Object › Arrange › Bring to Front. Point type does not wrap.";
+
+/// The Offset a wrap object takes, in points.
+pub const TEXT_WRAP_OFFSET_RANGE: std::ops::RangeInclusive<f64> = -1000.0..=1000.0;
+
+/// The options `p` gives, with `base` for an omitted `offset` or `invert`. An `offset` that is
+/// not a number or lies outside [`TEXT_WRAP_OFFSET_RANGE`], or an `invert` that is not true or false,
+/// is an error. `base`'s offset is kept as it is.
+fn wrap_param(p: &Value, base: TextWrap, cmd: &str) -> Result<TextWrap> {
+    let key = "offset";
+    let given = p.get(key).is_some_and(|v| !v.is_null());
+    let offset = number_or(p, key, base.offset, cmd)?;
+    if given && !TEXT_WRAP_OFFSET_RANGE.contains(&offset) {
+        let (lo, hi) = (TEXT_WRAP_OFFSET_RANGE.start(), TEXT_WRAP_OFFSET_RANGE.end());
+        return Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}")));
+    }
+    Ok(TextWrap { offset, invert: switch_or(p, "invert", base.invert, cmd)? })
+}
+
+/// The type objects of `ids` that lie below another of `ids` in their layer: the text Make wraps
+/// when the wrap objects and the type are selected together. Make leaves them out of the wrap
+/// objects, and takes the wrap off any of them that has one.
+fn type_to_wrap(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    let wanted: HashSet<NodeId> = ids.iter().copied().collect();
+    // One pass in paint order: each selected type object with its layer and place, and the place of
+    // the topmost selected object other than a layer in each layer.
+    let mut texts = vec![];
+    let mut top: HashMap<usize, usize> = HashMap::new();
+    let mut at = 0usize;
+    for (layer, l) in d.layers.iter().enumerate() {
+        l.walk(&mut |n| {
+            if wanted.contains(&n.id) {
+                match n.kind {
+                    NodeKind::Layer { .. } => {}
+                    NodeKind::Text(_) => {
+                        texts.push((n.id, layer, at));
+                        top.insert(layer, at);
+                    }
+                    _ => {
+                        top.insert(layer, at);
+                    }
+                }
+            }
+            at += 1;
+        });
+    }
+    texts.into_iter().filter(|(_, layer, at)| top.get(layer).is_some_and(|t| t > at)).map(|(id, _, _)| id).collect()
 }
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.make")?;
-    let w = wrap_param(p, TextWrap::default());
-    s.edit("Make Text Wrap", |d, _| {
-        for id in &ids {
-            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
-            if matches!(n.kind, NodeKind::Layer { .. }) {
+    let w = wrap_param(p, TextWrap::default(), "object.textWrap.make")?;
+    let (objects, text, changed) = {
+        let d = &s.doc()?.doc;
+        let text = type_to_wrap(d, &ids);
+        let objects: Vec<NodeId> = ids.iter().copied().filter(|i| !text.contains(i)).collect();
+        for id in &objects {
+            if d.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. })) {
                 return Err(EngineError::Other("layers can't be wrap objects".into()));
             }
-            n.extras_mut().wrap = Some(w);
         }
-        Ok(())
-    })?;
-    Ok(json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() }))
+        let changed = objects.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap != Some(w)))
+            || text.iter().any(|i| d.node(*i).is_some_and(|n| n.extras().wrap.is_some()));
+        (objects, text, changed)
+    };
+    if changed {
+        s.edit("Make Text Wrap", |d, _| {
+            for id in &objects {
+                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = Some(w);
+            }
+            for id in &text {
+                d.node_mut(*id).ok_or(EngineError::NoNode(*id))?.extras_mut().wrap = None;
+            }
+            Ok(())
+        })?;
+    }
+    let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
+    let mut wraps = false;
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    if !wraps {
+        out["warning"] = json!(NO_AREA_TYPE_BELOW);
+    }
+    Ok(out)
 }
 
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
@@ -79,14 +175,25 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn options(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = checked_ids_or_selection(s, p, "object.textWrap.options")?;
-    let current = {
+    // The type selected below the wrap objects is the text they wrap, as in Make.
+    let (ids, current) = {
         let d = &s.doc()?.doc;
-        ids.iter().find_map(|i| d.node(*i).and_then(|n| n.extras().wrap)).unwrap_or_default()
+        let text = type_to_wrap(d, &ids);
+        let ids: Vec<NodeId> = ids.into_iter().filter(|i| !text.contains(i)).collect();
+        let current = ids.iter().find_map(|i| d.node(*i).and_then(|n| n.extras().wrap)).unwrap_or_default();
+        (ids, current)
     };
-    if p.get("offset").is_none() && p.get("invert").is_none() {
+    if ["offset", "invert"].iter().all(|k| super::given(p, k).is_none()) {
         return Ok(json!({ "offset": current.offset, "invert": current.invert }));
     }
-    let w = wrap_param(p, current);
+    let w = wrap_param(p, current, "object.textWrap.options")?;
+    let changed = {
+        let d = &s.doc()?.doc;
+        ids.iter().any(|i| d.node(*i).is_some_and(|n| !matches!(n.kind, NodeKind::Layer { .. }) && n.extras().wrap != Some(w)))
+    };
+    if !changed {
+        return Ok(json!({ "offset": w.offset, "invert": w.invert }));
+    }
     s.edit("Text Wrap Options", |d, _| {
         for id in &ids {
             if let Some(n) = d.node_mut(*id)
@@ -100,96 +207,45 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "offset": w.offset, "invert": w.invert }))
 }
 
-/// Outline of a wrap object in document coordinates: its paths, or its bounds for other art.
-fn outline(n: &Node, out: &mut PathData) {
-    match &n.kind {
-        NodeKind::Path { path, guide: false, .. } => {
-            out.subpaths.extend(path.subpaths.iter().filter(|sp| sp.closed || sp.anchors.len() > 2).cloned())
-        }
-        NodeKind::Compound { children, .. } | NodeKind::Group { children, clip: false } => {
-            for c in children.iter().filter(|c| c.visible) {
-                outline(c, out);
-            }
-        }
-        // A clip group wraps by its clipping path.
-        NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
-                outline(c, out);
-            }
-        }
-        _ => {
-            if let Some(b) = n.geometric_bounds() {
-                out.subpaths.extend(shapes::rectangle(b).subpaths);
-            }
-        }
-    }
-}
+/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects.
+pub(super) const MAX_WRAP_WORK: usize = 2_000_000;
 
-enum Item<'a> {
-    Wrap(&'a Node),
-    Text(NodeId),
-}
-
-fn collect<'a>(n: &'a Node, out: &mut Vec<Item<'a>>) {
-    if !n.visible {
-        return;
+/// A wrap object can contain type. Its saved outline may have been measured in a different
+/// font. Resolve it after the text and its inline graphics have their bounds for the first
+/// frame. Only a thread whose wrap changed should lose its saved split.
+pub(crate) fn refresh_after_measurement(doc: &mut Document) -> Option<&'static str> {
+    let units = vectorcraft_doc::text::wrap_copy_units(doc);
+    if units == 0 {
+        return None;
     }
-    if n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }) {
-        out.push(Item::Wrap(n));
-        return;
+    if units > MAX_WRAP_WORK {
+        return Some("Text Wrap kept its saved shapes because rebuilding them would copy too many outlines.");
     }
-    match &n.kind {
-        NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }) => out.push(Item::Text(n.id)),
-        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            for c in children {
-                collect(c, out);
-            }
+    let before = (!doc.text_threads.is_empty()).then(|| doc.clone());
+    let changed = vectorcraft_doc::text::resolve_wrap(None, doc);
+    if changed.is_empty() {
+        return None;
+    }
+    for id in changed {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            super::typecmd::refresh_bounds_for_first_frame(t);
         }
-        _ => {}
     }
-}
-
-fn any_wrap_state(n: &Node) -> bool {
-    n.extras().wrap.is_some()
-        || matches!(&n.kind, NodeKind::Text(t) if !t.wrap.is_empty())
-        || n.children().is_some_and(|ch| ch.iter().any(|c| any_wrap_state(c)))
+    if let Some(before) = before {
+        super::fileio::reflow_threads_keeping_file_fonts(&before, doc);
+    }
+    None
 }
 
 /// Re-resolve the wrap shapes of every area text object (called after each edit).
-pub(crate) fn refresh(doc: &mut Document) {
-    if !doc.layers.iter().any(|l| any_wrap_state(l)) {
-        return;
-    }
-    let mut updates: Vec<(NodeId, Vec<WrapShape>)> = vec![];
-    for layer in &doc.layers {
-        let mut items = vec![];
-        collect(layer, &mut items);
-        for (i, it) in items.iter().enumerate() {
-            let Item::Text(id) = it else { continue };
-            let Some(NodeKind::Text(t)) = doc.node(*id).map(|n| &n.kind) else { continue };
-            let inv = t.xf.inverse();
-            let shapes: Vec<WrapShape> = items[i + 1..]
-                .iter()
-                .filter_map(|w| match w {
-                    Item::Wrap(n) => {
-                        let mut pd = PathData::default();
-                        outline(n, &mut pd);
-                        (!pd.is_empty()).then(|| {
-                            pd.transform(inv);
-                            WrapShape { path: pd, wrap: n.extras().wrap.unwrap_or_default() }
-                        })
-                    }
-                    Item::Text(_) => None,
-                })
-                .collect();
-            if shapes != t.wrap {
-                updates.push((*id, shapes));
-            }
-        }
-    }
-    for (id, shapes) in updates {
+pub(crate) fn refresh(before: &Document, doc: &mut Document) {
+    let changed = vectorcraft_doc::text::resolve_wrap(Some(before), doc);
+    refresh_layout_bounds(doc, changed);
+}
+
+fn refresh_layout_bounds(doc: &mut Document, changed: Vec<NodeId>) {
+    for id in changed {
         if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
-            t.wrap = shapes;
             refresh_bounds(t);
         }
     }
@@ -271,6 +327,279 @@ mod tests {
         s.execute("object.textWrap.make", &json!({})).unwrap();
         s.execute("object.arrange.sendToBack", &json!({})).unwrap();
         assert_eq!(lines(&s, t), plain);
+    }
+
+    /// A negative offset from Text Wrap Options lets the lines beside a wrap object run that far
+    /// into it, the options report it, and one undo puts back the offset before it.
+    #[test]
+    fn text_wrap_options_negative_offset_reflows_and_round_trips() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = s
+            .execute("text.create", &json!({"x": 0, "y": 0, "text": "word ".repeat(200), "size": 12, "area": {"width": 400, "height": 400}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": -50, "y": 50, "width": 250, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [r]})).unwrap();
+        s.execute("object.textWrap.make", &json!({})).unwrap();
+        let beside = |s: &Session| lines(s, t).into_iter().filter(|l| l.0 > 1.0).map(|l| l.0).collect::<Vec<_>>();
+        assert!(!beside(&s).is_empty() && beside(&s).iter().all(|x| (x - 206.0).abs() < 1e-6), "{:?}", beside(&s));
+        assert_eq!(s.execute("object.textWrap.options", &json!({"offset": -20})).unwrap()["offset"], json!(-20.0));
+        assert!(!beside(&s).is_empty() && beside(&s).iter().all(|x| (x - 180.0).abs() < 1e-6), "{:?}", beside(&s));
+        assert_eq!(s.execute("object.textWrap.options", &json!({})).unwrap()["offset"], json!(-20.0));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.execute("object.textWrap.options", &json!({})).unwrap()["offset"], json!(6.0));
+        assert!(beside(&s).iter().all(|x| (x - 206.0).abs() < 1e-6), "{:?}", beside(&s));
+        // An offset of -1000 lets the text through the whole object.
+        assert_eq!(s.execute("object.textWrap.options", &json!({"offset": -1000})).unwrap()["offset"], json!(-1000.0));
+        assert!(lines(&s, t).iter().all(|l| l.0 < 1.0 && l.1 > 300.0));
+    }
+
+    /// An offset that is not a number or lies outside -1000 to 1000 pt, or an invert that is not
+    /// true or false, is an error for Make and Options, and leaves the options and the history as
+    /// they were. A null is refused the same way. Omitted values take the default, and the range's
+    /// ends are accepted.
+    #[test]
+    fn text_wrap_commands_refuse_bad_offsets_and_inverts_without_editing() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+        let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        let wrap = |s: &Session| s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().wrap;
+        let undo = |s: &Session| s.doc().unwrap().history.undo.len();
+        let refused = [
+            (json!({"offset": "12"}), "`offset` must be a number"),
+            (json!({"offset": true}), "`offset` must be a number"),
+            (json!({"offset": [12]}), "`offset` must be a number"),
+            (json!({"offset": {"pt": 12}}), "`offset` must be a number"),
+            (json!({"offset": 1000.5}), "`offset` must be from -1000 to 1000"),
+            (json!({"offset": -1000.5}), "`offset` must be from -1000 to 1000"),
+            (json!({"offset": 5000}), "`offset` must be from -1000 to 1000"),
+            (json!({"offset": 12, "invert": "true"}), "`invert` must be true or false"),
+            (json!({"offset": 12, "invert": 1}), "`invert` must be true or false"),
+            (json!({"offset": null}), "`offset` must be a number, not null"),
+            (json!({"offset": 12, "invert": null}), "`invert` must be true or false"),
+            (json!({"invert": "false"}), "`invert` must be true or false"),
+        ];
+        let start = undo(&s);
+        for (p, msg) in &refused {
+            let e = s.execute("object.textWrap.make", p).unwrap_err().to_string();
+            assert!(e.contains(msg), "make {p}: {e}");
+            assert!(wrap(&s).is_none(), "make {p} made a wrap");
+            assert_eq!(undo(&s), start, "make {p} added history");
+        }
+        // Omitted values: Make's 6 pt default.
+        s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(wrap(&s), Some(vectorcraft_doc::TextWrap { offset: 6.0, invert: false }));
+        s.execute("object.textWrap.options", &json!({"offset": 40, "invert": true})).unwrap();
+        let before = undo(&s);
+        for (p, msg) in &refused {
+            let e = s.execute("object.textWrap.options", p).unwrap_err().to_string();
+            assert!(e.contains(msg), "options {p}: {e}");
+            assert_eq!(wrap(&s), Some(vectorcraft_doc::TextWrap { offset: 40.0, invert: true }), "options {p}");
+            assert_eq!(undo(&s), before, "options {p} added history");
+        }
+        // No options read the current ones without an undo step; one left out keeps its value.
+        assert_eq!(s.execute("object.textWrap.options", &json!({})).unwrap(), json!({"offset": 40.0, "invert": true}));
+        assert_eq!(undo(&s), before);
+        assert_eq!(s.execute("object.textWrap.options", &json!({"invert": false})).unwrap(), json!({"offset": 40.0, "invert": false}));
+        // The range's ends are accepted by both commands.
+        for (command, offset) in
+            [("object.textWrap.options", 1000), ("object.textWrap.options", -1000), ("object.textWrap.make", 1000), ("object.textWrap.make", -1000)]
+        {
+            s.execute(command, &json!({ "offset": offset })).unwrap();
+            assert_eq!(wrap(&s).unwrap().offset, f64::from(offset), "{command} {offset}");
+        }
+        // A stored offset outside the range (from a file) is kept when only Invert Wrap changes.
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(NodeId(id)).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 5000.0, invert: false });
+        assert_eq!(s.execute("object.textWrap.options", &json!({"invert": true})).unwrap(), json!({"offset": 5000.0, "invert": true}));
+    }
+
+    fn wrap_of(s: &Session, id: u64) -> Option<vectorcraft_doc::TextWrap> {
+        s.doc().unwrap().doc.node(NodeId(id)).unwrap().extras().wrap
+    }
+
+    fn area_type(s: &mut Session) -> u64 {
+        s.execute("text.create", &json!({"x": 0, "y": 0, "text": "word ".repeat(300), "size": 12, "area": {"width": 400, "height": 400}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn releasing_one_wrap_reuses_the_other_shapes_when_a_rebuild_exceeds_the_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        staged.node_mut(NodeId(middle)).unwrap().extras_mut().wrap = None;
+        let mut rebuilt = staged.clone();
+        super::refresh(&before, &mut rebuilt);
+        // Three cached shapes each have one copied subpath and one shared anchor chunk.
+        let mut too_little = super::WrapRefreshBudget(8);
+        let unchanged = staged.clone();
+        assert!(too_little.refresh_layers(&before, &mut staged).is_err());
+        assert_eq!(staged.node(text), unchanged.node(text));
+        let mut budget = super::WrapRefreshBudget(9);
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(budget.0, 0);
+        assert_eq!(staged.node(text), rebuilt.node(text));
+        let NodeKind::Text(text) = &staged.node(text).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(text.wrap.len(), 2);
+    }
+
+    #[test]
+    fn releasing_wraps_can_reuse_one_layer_and_rebuild_another() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = NodeId(area_type(&mut s));
+        let first = s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 80, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        let middle = ellipse(&mut s);
+        let last = s.execute("shape.rectangle", &json!({"x": 240, "y": 150, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.textWrap.make", &json!({"ids":[first,middle,last]})).unwrap();
+        let other = NodeId(area_type(&mut s));
+        let extra = s.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 50, "height": 80})).unwrap()["id"].as_u64().unwrap();
+        s.edit("Create a separate wrap stack", |doc, _| {
+            let above = doc.add_layer(Some("Other"));
+            for id in [other, NodeId(extra)] {
+                let mut node = std::sync::Arc::unwrap_or_clone(doc.remove(id)?);
+                node.extras_mut().wrap = Some(vectorcraft_doc::TextWrap { offset: 0.0, invert: false });
+                doc.insert(Some(above), usize::MAX, node)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let mut staged = (*before).clone();
+        for id in [NodeId(middle), other] {
+            staged.node_mut(id).unwrap().extras_mut().wrap = None;
+        }
+        let mut expected = staged.clone();
+        super::refresh(&before, &mut expected);
+
+        // The first layer retains three cached records to remove one. The second
+        // rebuilds one four-anchor outline and copies it to its newly exposed frame.
+        let mut budget = super::WrapRefreshBudget(9 + 2 * (4 + 1 + 1));
+        assert!(vectorcraft_doc::text::changed_wrap_copy_units(&before, &staged) > budget.0);
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert!(frame.wrap.is_empty());
+        budget.refresh_layers(&before, &mut staged).unwrap();
+        assert_eq!(staged.node(text), expected.node(text));
+        assert_eq!(staged.node(other), expected.node(other));
+        let NodeKind::Text(frame) = &staged.node(other).unwrap().kind else { panic!("expected area type") };
+        assert_eq!(frame.wrap.len(), 1);
+        assert_eq!(budget.0, 0);
+    }
+
+    #[test]
+    fn text_only_edits_keep_cached_wrap_at_zero_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width":600,"height":600})).unwrap();
+        let frame = NodeId(area_type(&mut s));
+        let source = NodeId(ellipse(&mut s));
+        s.execute("object.textWrap.make", &json!({"ids":[source.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        for edit in ["text", "frame", "source", "cache"] {
+            let mut staged = (*before).clone();
+            let node = staged.node_mut(frame).unwrap();
+            let NodeKind::Text(text) = &mut node.kind else { panic!("expected area type") };
+            match edit {
+                "text" => text.runs[0].text.push_str(" edited"),
+                "frame" => text.xf *= craft_geom::Affine::translate((5.0, 0.0)),
+                "cache" => text.wrap.clear(),
+                _ => staged.node_mut(source).unwrap().extras_mut().wrap.as_mut().unwrap().offset += 1.0,
+            }
+            let snapshot = staged.clone();
+            let mut budget = super::WrapRefreshBudget(0);
+            assert_eq!(budget.refresh_layers(&before, &mut staged).is_ok(), edit == "text", "{edit}");
+            assert!(std::sync::Arc::ptr_eq(&staged.layers[0], &snapshot.layers[0]));
+        }
+    }
+
+    fn ellipse(s: &mut Session) -> u64 {
+        s.execute("shape.ellipse", &json!({"x": 150, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap()
+    }
+
+    /// Make with the wrap object and the area type below it selected together wraps the type: the
+    /// type is the text to wrap, not another wrap object (#3211).
+    #[test]
+    fn make_with_the_area_type_selected_wraps_it() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        let c = ellipse(&mut s);
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(r, json!({"ids": [c]}), "{r}");
+        assert!(wrap_of(&s, c).is_some());
+        assert!(wrap_of(&s, t).is_none(), "the area type became a wrap object");
+        assert_ne!(lines(&s, t), plain, "the area type did not wrap");
+        // Make again with the same options changes nothing and records no undo step.
+        let steps = s.doc().unwrap().history.undo.len();
+        assert_eq!(s.execute("object.textWrap.make", &json!({})).unwrap(), json!({"ids": [c]}));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        // Text Wrap Options with both still selected sets the wrap object's options only, and the
+        // type keeps wrapping; the same options again record no undo step.
+        let wrapped = lines(&s, t);
+        assert_eq!(s.execute("object.textWrap.options", &json!({"offset": 30})).unwrap()["offset"], json!(30.0));
+        assert_eq!(wrap_of(&s, c).map(|w| w.offset), Some(30.0));
+        assert!(wrap_of(&s, t).is_none(), "Options made the area type a wrap object");
+        assert_ne!(lines(&s, t), wrapped, "the type did not follow the new offset");
+        assert_ne!(lines(&s, t), plain);
+        let steps = s.doc().unwrap().history.undo.len();
+        s.execute("object.textWrap.options", &json!({"offset": 30})).unwrap();
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+        s.execute("edit.undo", &json!({})).unwrap();
+        // One undo takes the wrap off again.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(wrap_of(&s, c).is_none());
+        assert_eq!(lines(&s, t), plain);
+    }
+
+    /// Make with the object below the area type warns that no text wraps. After Bring to Front,
+    /// Make with both selected wraps the type, and the type that the first Make made a wrap object
+    /// is the text to wrap again (#3211).
+    #[test]
+    fn make_warns_when_the_object_is_below_the_type_and_wraps_after_bring_to_front() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let c = ellipse(&mut s);
+        let t = area_type(&mut s);
+        let plain = lines(&s, t);
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(r["warning"], json!(super::NO_AREA_TYPE_BELOW), "{r}");
+        assert_eq!(lines(&s, t), plain);
+        s.execute("select.set", &json!({"ids": [c]})).unwrap();
+        s.execute("object.arrange.bringToFront", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [c, t]})).unwrap();
+        let r = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert!(r.get("warning").is_none(), "{r}");
+        assert!(wrap_of(&s, t).is_none(), "the area type is still a wrap object");
+        assert_ne!(lines(&s, t), plain, "the area type did not wrap");
+    }
+
+    /// Point type below a wrap object does not wrap, so Make warns.
+    #[test]
+    fn make_warns_over_point_type() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let p = s.execute("text.create", &json!({"x": 0, "y": 100, "text": "point type", "size": 12})).unwrap()["id"].as_u64().unwrap();
+        let r = s.execute("shape.rectangle", &json!({"x": 0, "y": 80, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [r, p]})).unwrap();
+        let out = s.execute("object.textWrap.make", &json!({})).unwrap();
+        assert_eq!(out["warning"], json!(super::NO_AREA_TYPE_BELOW), "{out}");
+        assert!(wrap_of(&s, r).is_some());
+        assert!(wrap_of(&s, p).is_none(), "the point type became a wrap object");
     }
 
     #[test]

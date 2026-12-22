@@ -3,14 +3,14 @@
 //! (`print.tiling`), and where the tool put them ([`vectorcraft_pdf::TileOrigin`], saved with
 //! the print settings).
 
+use craft_geom::{Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_pdf::{TileOrigin, TilingPage};
 
 use super::fileio::pdf::pdf_error;
 use super::print::{settings, to_json};
-use super::*;
+use super::{CommandSpec, Result, Session, bad, bool_or, cmd, has_doc, index, switch_or};
 
 const SET: &str = "print.tiling.set";
 
@@ -48,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc_mut()?;
-    st.print_tiling = p.get("on").and_then(Value::as_bool).unwrap_or(!st.print_tiling);
+    st.print_tiling = switch_or(p, "on", !st.print_tiling, "view.printTiling")?;
     Ok(json!({ "on": st.print_tiling }))
 }
 
@@ -60,8 +60,9 @@ pub fn pages(doc: &Document) -> Result<Vec<TilingPage>> {
 
 fn pages_with(doc: &Document, p: &Value) -> Result<Vec<TilingPage>> {
     const C: &str = "print.tiling";
-    let set = settings(C, doc, p)?;
-    let pv = vectorcraft_pdf::preview(doc, &set).map_err(|e| pdf_error(C, e))?;
+    let (set, _) = super::print::laid_out(C, settings(C, doc, p)?)?;
+    let filled = doc.with_artboard_fills(0..doc.artboards.len());
+    let pv = vectorcraft_pdf::preview(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(C, e))?;
     Ok(vectorcraft_pdf::tiling(&pv, &set))
 }
 
@@ -93,7 +94,8 @@ fn set_origin(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let at = point(p, "origin").filter(|q| q.x.is_finite() && q.y.is_finite());
         let at = at.ok_or_else(|| bad(SET, "give origin: [x, y], or reset: true"))?;
-        let regions = vectorcraft_pdf::print_regions(doc, &set).map_err(|e| pdf_error(SET, e))?;
+        let filled = doc.with_artboard_fills(0..doc.artboards.len());
+        let regions = vectorcraft_pdf::print_regions(filled.as_ref().unwrap_or(doc), &set).map_err(|e| pdf_error(SET, e))?;
         let picked = match p.get("artboard").filter(|v| !v.is_null()) {
             Some(v) => {
                 let i = v.as_u64().map(index).ok_or_else(|| bad(SET, "artboard must be a 0-based index"))?;

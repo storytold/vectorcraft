@@ -2,6 +2,8 @@
 //! falls back to its default, the checks that refuse values out of range, and the inks of a
 //! separation ([`PrintInk`]).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 
@@ -314,6 +316,15 @@ choice! {
     } default Subset
 }
 
+/// The most printer driver options the settings keep ([`PrintSettings::printer_options`]).
+pub const MAX_PRINTER_OPTIONS: usize = 400;
+
+/// Whether `s` can be a printer driver's keyword (a PPD option or choice name): 1–64 visible
+/// ASCII characters without `/`, `:`, `=` or `"`, which the print spooler reads as separators.
+pub fn driver_keyword(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b':' | b'=' | b'"'))
+}
+
 /// File → Print settings (the dialog's sections; what [`vectorcraft_doc::Document::print_setup`]
 /// stores).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,7 +343,7 @@ pub struct PrintSettings {
     /// Leave out artboards with no art that prints.
     pub skip_blank: bool,
     pub media: Media,
-    /// Custom paper size (pt).
+    /// Custom paper size (pt), each side from [`MIN_PAPER_SIDE`] to [`MAX_PAPER_SIDE`].
     pub width: f64,
     pub height: f64,
     pub orientation: Orientation,
@@ -349,8 +360,20 @@ pub struct PrintSettings {
     pub overlap: f64,
     /// 1-based tiles to print (`"1-3, 5"`, numbered across then down); empty: every tile.
     pub tile_range: String,
+    /// Print as many copies of the artboard as fit the imageable area on each sheet, in a grid
+    /// (not when tiling).
+    pub copies_per_sheet: bool,
+    /// The space between copies on a sheet (pt).
+    pub gutter: f64,
     /// The device's unprintable margin around the paper (pt): the imageable area is inside it.
     pub margin: f64,
+    /// The unprintable edges a printer description gives the paper, `[left, top, right, bottom]`
+    /// (pt, the paper upright); `None`: [`PrintSettings::margin`] on every side. The app sets it
+    /// from [`PrintSettings::ppd`] before laying a job out; it isn't saved.
+    #[serde(skip)]
+    pub imageable: Option<[f64; 4]>,
+    /// The PostScript Printer Description (PPD) the paper and its imageable area come from.
+    pub ppd: PrintPpd,
     // Marks and Bleed.
     pub marks: MarkSettings,
     pub bleed: BleedSettings,
@@ -361,6 +384,11 @@ pub struct PrintSettings {
     pub tile_origin: TileOrigin,
     // Advanced.
     pub advanced: PrintAdvanced,
+    /// The printer driver's own job options, by keyword (`InputSlot` → `Tray2`): the paper tray,
+    /// the media type and the other options the printer's driver offers (CUPS: its PPD). They go
+    /// with the job as they are; a choice that is empty leaves the option to the printer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub printer_options: BTreeMap<String, String>,
 }
 
 impl Default for PrintSettings {
@@ -384,7 +412,11 @@ impl Default for PrintSettings {
             scale: PrintScale::default(),
             overlap: 0.0,
             tile_range: String::new(),
+            copies_per_sheet: false,
+            gutter: 0.0,
             margin: 0.0,
+            imageable: None,
+            ppd: PrintPpd::default(),
             marks: MarkSettings::default(),
             // The document's bleed (Document Setup) unless other values are given.
             bleed: BleedSettings { use_document: true, ..Default::default() },
@@ -393,8 +425,20 @@ impl Default for PrintSettings {
             color: PrintColor::default(),
             tile_origin: TileOrigin::default(),
             advanced: PrintAdvanced::default(),
+            printer_options: BTreeMap::new(),
         }
     }
+}
+
+/// The PPD a job prints with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PrintPpd {
+    /// The `.ppd` file; empty: none (the paper is [`PrintSettings::media`], the imageable area is
+    /// inside [`PrintSettings::margin`]).
+    pub path: String,
+    /// One of its `*PageSize` options (the keyword); empty: its `*DefaultPageSize`.
+    pub page_size: String,
 }
 
 /// Where the printed area (the artboard with its bleed and marks) sits on the paper.
@@ -413,11 +457,15 @@ pub struct Placement {
 pub struct PrintScale {
     pub width: f64,
     pub height: f64,
+    /// The link between the width and the height: on, both are the same percentage. On for new
+    /// settings; a saved scale without it reads as off, so its width and height stay as saved.
+    #[serde(default)]
+    pub linked: bool,
 }
 
 impl Default for PrintScale {
     fn default() -> Self {
-        Self { width: 100.0, height: 100.0 }
+        Self { width: 100.0, height: 100.0, linked: true }
     }
 }
 
@@ -430,6 +478,9 @@ pub struct PrintOutput {
     pub image: PrintImage,
     /// Separate spot colours into process inks: no spot plates.
     pub spots_to_process: bool,
+    /// Separations: solid 100% black fills and strokes overprint, the characters' too, in the
+    /// printed copy only ([`super::printed_document`]). Composite output leaves it unused.
+    pub overprint_black: bool,
     /// Per-ink options, by ink name; inks not listed print with their defaults.
     pub inks: Vec<InkSettings>,
 }
@@ -448,15 +499,21 @@ pub struct InkSettings {
     /// Halftone screen angle (degrees); `None`: the ink's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>,
+    /// A spot ink prints as process inks: no plate of its own, its color on the process plates.
+    /// Off by default. [`PrintOutput::spots_to_process`] converts every spot ink whatever this
+    /// says; process inks and Registration ignore it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub convert_to_process: bool,
 }
 
 impl Default for InkSettings {
     fn default() -> Self {
-        Self { name: String::new(), print: true, frequency: None, angle: None }
+        Self { name: String::new(), print: true, frequency: None, angle: None, convert_to_process: false }
     }
 }
 
-/// An ink of a separation, with its options resolved ([`super::inks`]).
+/// An ink of a separation, with its options resolved ([`super::print_inks`],
+/// [`super::document_inks`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrintInk {
@@ -465,6 +522,10 @@ pub struct PrintInk {
     pub print: bool,
     pub frequency: f64,
     pub angle: f64,
+    /// A spot ink printing as process inks (its own option or Convert All Spot Colors to
+    /// Process): it has no plate.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub convert_to_process: bool,
 }
 
 /// The default halftone screen ruling (lpi).
@@ -492,12 +553,40 @@ pub struct PrintGraphics {
     /// The flatness without it (device pixels, 0.2–100: higher is faster and coarser).
     pub flatness: f64,
     pub fonts: FontDownload,
+    /// The PostScript language level a PostScript file is written at.
+    pub postscript: PostScriptLevel,
+    /// How a PostScript file carries its image data.
+    pub data_format: PrintDataFormat,
 }
 
 impl Default for PrintGraphics {
     fn default() -> Self {
-        Self { auto_flatness: true, flatness: 1.0, fonts: FontDownload::Subset }
+        Self {
+            auto_flatness: true,
+            flatness: 1.0,
+            fonts: FontDownload::Subset,
+            postscript: PostScriptLevel::default(),
+            data_format: PrintDataFormat::default(),
+        }
     }
+}
+
+choice! {
+    /// The PostScript language level of a PostScript file.
+    PostScriptLevel {
+        Two = "2", "Language Level 2";
+        Three = "3", "Language Level 3";
+    } default Three
+}
+
+choice! {
+    /// How a PostScript file carries its image data.
+    PrintDataFormat {
+        /// ASCII85 text.
+        Ascii = "ascii", "ASCII";
+        /// The bytes as they are: smaller, for devices that read 8-bit data.
+        Binary = "binary", "Binary";
+    } default Ascii
 }
 
 /// The Color Management section.
@@ -536,9 +625,13 @@ choice! {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PrintAdvanced {
-    /// Composite pages print as one image each of the art, at the document's raster effects
-    /// resolution (the app renders them before printing).
+    /// Composite pages print as one image each of the art, at [`Self::bitmap_resolution`] (the
+    /// app renders them before printing).
     pub print_as_bitmap: bool,
+    /// The resolution Print as Bitmap renders at (ppi, 1–[`MAX_BITMAP_RESOLUTION`]); 0: the
+    /// document's raster effects resolution. Other output leaves it unused.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub bitmap_resolution: f64,
     pub overprints: PrintOverprints,
     /// The transparency flattener preset transparency is flattened with (a built-in or saved
     /// one, by name; the app flattens before printing). Empty: transparency prints live.
@@ -559,8 +652,24 @@ pub struct TileOrigin {
     pub y: f64,
 }
 
+/// Whether `v` is 0 (a field left at its default is not written).
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// Most copies of a job.
 pub const MAX_COPIES: u32 = 999;
+
+/// The highest [`PrintAdvanced::bitmap_resolution`] (ppi).
+pub const MAX_BITMAP_RESOLUTION: f64 = 9600.0;
+
+/// The shortest side a custom paper can have (pt): the smallest page side PDF allows (ISO
+/// 32000-1, Annex C.2).
+pub const MIN_PAPER_SIDE: f64 = 3.0;
+
+/// The longest side a custom paper can have (pt): 200 in, the largest page side PDF allows
+/// without a `UserUnit`.
+pub const MAX_PAPER_SIDE: f64 = 14_400.0;
 
 impl PrintSettings {
     /// Refuse values out of range (ranges and tile overlap are checked against the document when
@@ -568,23 +677,49 @@ impl PrintSettings {
     pub fn check(&self) -> Result<(), PdfError> {
         within("copies", self.copies as f64, 1.0, MAX_COPIES as f64, "")?;
         if self.media == Media::Custom {
-            within("width", self.width, 72.0, 14_400.0, " pt")?;
-            within("height", self.height, 72.0, 14_400.0, " pt")?;
+            within("width", self.width, MIN_PAPER_SIDE, MAX_PAPER_SIDE, " pt")?;
+            within("height", self.height, MIN_PAPER_SIDE, MAX_PAPER_SIDE, " pt")?;
         }
         within("placement.x", self.placement.x, -14_400.0, 14_400.0, " pt")?;
         within("placement.y", self.placement.y, -14_400.0, 14_400.0, " pt")?;
         within("scale.width", self.scale.width, 1.0, 1000.0, "%")?;
         within("scale.height", self.scale.height, 1.0, 1000.0, "%")?;
+        if self.scale.linked && self.scale.width != self.scale.height {
+            return Err(PdfError::BadSetting(format!(
+                "scale: width ({}%) and height ({}%) must be equal while scale.linked is on",
+                self.scale.width, self.scale.height
+            )));
+        }
         within("overlap", self.overlap, 0.0, 720.0, " pt")?;
+        within("gutter", self.gutter, 0.0, 720.0, " pt")?;
         within("margin", self.margin, 0.0, 144.0, " pt")?;
+        if let Some(edges) = self.imageable {
+            for (side, v) in ["left", "top", "right", "bottom"].iter().zip(edges) {
+                within(&format!("the PPD's {side} edge"), v, 0.0, 14_400.0, " pt")?;
+            }
+        }
         within("tileOrigin.x", self.tile_origin.x, -14_400.0, 14_400.0, " pt")?;
         within("tileOrigin.y", self.tile_origin.y, -14_400.0, 14_400.0, " pt")?;
         self.marks.check()?;
         self.bleed.check()?;
         within("graphics.flatness", self.graphics.flatness, 0.2, 100.0, "")?;
+        if self.advanced.bitmap_resolution != 0.0 {
+            within("advanced.bitmapResolution", self.advanced.bitmap_resolution, 1.0, MAX_BITMAP_RESOLUTION, " ppi")?;
+        }
         let profile = self.color.profile.trim();
         if !profile.is_empty() && cms::profile(profile).is_none_or(|p| p.kind == ProfileKind::Gray) {
             return Err(PdfError::BadSetting(format!("color.profile: no RGB or CMYK profile is called “{profile}”")));
+        }
+        if self.printer_options.len() > MAX_PRINTER_OPTIONS {
+            return Err(PdfError::BadSetting(format!("printerOptions: at most {MAX_PRINTER_OPTIONS} options")));
+        }
+        for (key, value) in &self.printer_options {
+            if !driver_keyword(key) {
+                return Err(PdfError::BadSetting(format!("printerOptions: `{key}` is not a printer option's keyword (such as InputSlot)")));
+            }
+            if !value.is_empty() && !driver_keyword(value) {
+                return Err(PdfError::BadSetting(format!("printerOptions.{key}: `{value}` is not a choice's keyword (such as Tray2)")));
+            }
         }
         for ink in &self.output.inks {
             if let Some(f) = ink.frequency {
@@ -600,5 +735,16 @@ impl PrintSettings {
     /// The paper size in points, portrait as chosen (before orientation).
     pub fn paper(&self) -> (f64, f64) {
         self.media.size().unwrap_or((self.width, self.height))
+    }
+
+    /// The unprintable edges of the paper, `[left, top, right, bottom]` (pt): the PPD's
+    /// ([`PrintSettings::imageable`]), else the margin on every side. A landscape paper is the
+    /// upright one turned a quarter turn clockwise, so its left edge was the bottom one.
+    pub fn insets(&self, landscape: bool) -> [f64; 4] {
+        match self.imageable {
+            None => [self.margin; 4],
+            Some([l, t, r, b]) if landscape => [b, l, t, r],
+            Some(edges) => edges,
+        }
     }
 }

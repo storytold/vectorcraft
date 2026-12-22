@@ -1,0 +1,398 @@
+use super::access::write_file;
+use super::{Encoded, EngineError, Result, Session, Value, json};
+
+/// File-name parts for artboards `boards` of `doc`: the artboard's name with unsafe characters as
+/// `-`, `Artboard-N` when unnamed, and `-2`, `-3`… after a name already used (compared without
+/// case: `Icon` and `icon` are one file on most desktop file systems).
+pub fn artboard_file_names(doc: &vectorcraft_doc::Document, boards: &[usize]) -> Vec<String> {
+    unique_file_names(artboard_names(doc, boards))
+}
+
+/// [`artboard_file_names`] with the dots of a name kept (`example.artboard`), for Export for Screens,
+/// which puts every stem through `safe_file_name` after this (trailing periods, device names).
+pub(crate) fn artboard_file_names_keeping_dots(doc: &vectorcraft_doc::Document, boards: &[usize]) -> Vec<String> {
+    unique_file_names_keeping_dots(artboard_names(doc, boards))
+}
+
+/// Each of `boards`' name, with the file name to use when it has none.
+fn artboard_names<'a>(doc: &'a vectorcraft_doc::Document, boards: &'a [usize]) -> impl Iterator<Item = (&'a str, String)> {
+    boards.iter().map(|&b| (doc.artboards.get(b).map_or("", |a| a.name.as_str()), format!("Artboard-{}", b + 1)))
+}
+
+/// File-name parts for `(name, fallback)` pairs (artboards, assets): the name with unsafe
+/// characters as `-`, the fallback when it is empty, and `-2`, `-3`… after a name already used
+/// (compared without case).
+fn unique_file_names<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> Vec<String> {
+    distinct_names(names.into_iter().map(|(name, fallback)| {
+        let base: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
+        if base.is_empty() { fallback } else { base }
+    }))
+}
+
+/// [`unique_file_names`] keeping `.` in a name (an artboard called `example.artboard` exports as
+/// `example.artboard.png`, #6143). A name of only dots (`.` and `..` name other folders) takes the
+/// fallback, and leading dots are dashes (`.draft` would be a hidden file); the caller still runs
+/// each stem through `safe_file_name`, which drops trailing periods and guards Windows device names.
+pub(crate) fn unique_file_names_keeping_dots<'a>(names: impl IntoIterator<Item = (&'a str, String)>) -> Vec<String> {
+    distinct_names(names.into_iter().map(|(name, fallback)| {
+        let base: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' }).collect();
+        if base.trim_matches('.').is_empty() {
+            return fallback;
+        }
+        // A leading dot would hide the file or folder on Unix-like systems: it is a dash, as before.
+        let rest = base.trim_start_matches('.');
+        format!("{}{rest}", "-".repeat(base.len() - rest.len()))
+    }))
+}
+
+/// `names` with `-2`, `-3`… after a name already used (compared without case, as
+/// [`super::screens::fold`] compares them).
+pub(super) fn distinct_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    distinct_names_by(names, super::screens::fold)
+}
+
+/// `names` with `-2`, `-3`… after a name already used, two names matching when `key` gives the same
+/// key for them.
+pub(super) fn distinct_names_by(names: impl IntoIterator<Item = String>, key: impl Fn(&str) -> String) -> Vec<String> {
+    let mut taken = std::collections::HashSet::new();
+    // The next number to try for each base: a name repeated many times doesn't search the numbers
+    // taken before it.
+    let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    names
+        .into_iter()
+        .map(|base| {
+            let mut name = base.clone();
+            while !taken.insert(key(&name)) {
+                let n = next.entry(key(&base)).or_insert(1);
+                *n += 1;
+                name = format!("{base}-{n}");
+            }
+            name
+        })
+        .collect()
+}
+
+/// Write an export's files for the destination `path` → `{path, bytes, files?, linked?, …extra}`
+/// (`files`: every file when there are several; `linked`: the images it links to); with no path
+/// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
+/// checked against the file access in force before the first file is written, so a path that
+/// check refuses writes none of them. A write that fails after that check leaves the files
+/// written before it.
+pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_doc::Document, enc: &Encoded, extra: Value) -> Result<Value> {
+    let files = enc.named(doc, path.unwrap_or(name));
+    let (main, linked) = files.split_at(enc.files.len());
+    let row = |(name, bytes): &(String, std::borrow::Cow<[u8]>)| match path {
+        Some(_) => json!(name),
+        None => json!({ "name": name, "dataBase64": vectorcraft_format::base64_encode(bytes) }),
+    };
+    if path.is_some() {
+        // An image an SVG links to is named after its bytes: a file by its name that holds them
+        // already is left as it is.
+        let linked_at = enc.files.len()..enc.files.len() + enc.linked.len();
+        let writes: Vec<_> =
+            files.iter().enumerate().filter(|(i, (p, bytes))| !(linked_at.contains(i) && holds_bytes(p, bytes))).map(|(_, f)| f).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        if files.len() > 1 {
+            for (p, _) in &writes {
+                super::access::may_write_file(p)?;
+                if std::fs::metadata(p).is_ok_and(|meta| meta.permissions().readonly()) {
+                    return Err(super::access::save_write_error(p, std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+                }
+            }
+            distinct_write_targets(files.iter().map(|(p, _)| p.as_str()))?;
+            portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
+        }
+        for (p, bytes) in writes {
+            write_file(p, bytes)?;
+        }
+    }
+    let Some((first, bytes)) = main.first() else { return Err(EngineError::Other("the export wrote no file".into())) };
+    let mut out = match path {
+        Some(_) => json!({ "path": first, "bytes": bytes.len() }),
+        None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
+    };
+    if main.len() > 1 {
+        out["files"] = main.iter().map(row).collect();
+    }
+    if !linked.is_empty() {
+        out["linked"] = linked.iter().map(row).collect();
+    }
+    Ok(merge(out, extra))
+}
+
+/// Whether the file at `path` holds `bytes` already: a plain file of their size that is not
+/// read-only (a read-only file is refused as a write target), which the file access in force lets
+/// this read, holding them. A file of another size is not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn holds_bytes(path: &str, bytes: &[u8]) -> bool {
+    let same_size =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.permissions().readonly() && meta.len() == bytes.len() as u64);
+    same_size && super::may_read(path).is_ok() && std::fs::read(path).is_ok_and(|held| held == bytes)
+}
+
+/// Whether the file at `path` holds `bytes` already: never on the web, which writes no files.
+#[cfg(target_arch = "wasm32")]
+pub(super) fn holds_bytes(_: &str, _: &[u8]) -> bool {
+    false
+}
+
+/// An error when two of `paths` are the same file. A link that leads nowhere is compared by the file
+/// its write creates; another path whose real path cannot be found (a folder that may not be read)
+/// is compared as written, and its write then reports its own error. Two names in one folder that
+/// differ only in letter case are treated as the same file on every volume.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn distinct_write_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    let mut targets = std::collections::HashSet::new();
+    for path in paths {
+        let real = crate::file_access::resolve(path)
+            .ok()
+            .or_else(|| dangling_target(path))
+            .or_else(|| std::path::absolute(path).ok())
+            .unwrap_or_else(|| std::path::PathBuf::from(path));
+        let key = match (real.parent(), real.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+            _ => real,
+        };
+        if !targets.insert(key) {
+            return Err(EngineError::Other("output destinations resolve to the same file".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a file in a folder of the document portal (`/run/user/<uid>/doc/<id>/<name>`
+/// or `/run/flatpak/doc/<id>/<name>`), where the save panel's answers point in a Flatpak sandbox.
+/// The portal puts only the name the panel answered into the folder picked in it: a file written
+/// there under another name is written without an error, and the folder gets only a hidden
+/// `.xdp-` file in its place. Empty and `.` components are ignored, so `/run/user/1000/doc/a1b2/./poster.png`
+/// is the same file as `/run/user/1000/doc/a1b2/poster.png`; a path that ends in `/` or `/.` names a folder,
+/// and a path with a `..` component anywhere, the document's folder or the file included, is not recognized.
+pub fn in_document_portal(path: &str) -> bool {
+    if path.ends_with('/') || path.ends_with("/.") || path.split('/').any(|c| c == "..") {
+        return false;
+    }
+    let path = without_dot_components(path);
+    let path = path.as_str();
+    let rest = path.strip_prefix("/run/flatpak/doc/").or_else(|| {
+        let (uid, rest) = path.strip_prefix("/run/user/")?.split_once('/')?;
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.strip_prefix("doc/")
+    });
+    rest.and_then(|r| r.split_once('/')).is_some_and(|(id, name)| !id.is_empty() && !name.is_empty() && !name.contains('/'))
+}
+
+/// `path` with its empty and `.` components left out (`/run//doc/./a` becomes `/run/doc/a`), which
+/// name the same file. `..` components are kept: a link before one changes the folder it leads to.
+fn without_dot_components(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    format!("{}{}", if path.starts_with('/') { "/" } else { "" }, parts.join("/"))
+}
+
+/// An error when `path`, the file an export was asked to write, is in a folder of the document
+/// portal ([`in_document_portal`]) and `paths`, the files the export writes for it, name another
+/// file there: the portal keeps none of those. A spelling of `path` with other empty or `.`
+/// components counts as `path`. Checked before any file is written.
+pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    if !in_document_portal(path) {
+        return Ok(());
+    }
+    let granted = without_dot_components(path);
+    let others = paths.into_iter().filter(|p| without_dot_components(p) != granted).count();
+    if others == 0 {
+        return Ok(());
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Err(EngineError::Other(format!(
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+         with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
+        s = if others == 1 { "" } else { "s" }
+    )))
+}
+
+/// Whether a file an export is about to write may not be replaced without asking
+/// ([`Session::replace_check`]); callable from any thread.
+pub type ReplaceCheck = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The files among `paths`, those an export is about to write, that `check` says to ask about. A
+/// path outside the automation roots in force is not one of them: writing it is refused.
+pub fn replaced<'a>(check: Option<&ReplaceCheck>, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let Some(check) = check else { return Vec::new() };
+    let may_write = |p: &str| crate::file_access::check_write_unrecorded(p).is_ok();
+    paths.into_iter().filter(|p| may_write(p) && check(p)).map(str::to_string).collect()
+}
+
+/// The reply of an export that writes nothing because it would replace `files`.
+pub(crate) fn replaces_reply(files: &[String]) -> Value {
+    json!({ "replaces": files })
+}
+
+/// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
+/// leads to a file that does not exist yet.
+#[cfg(not(target_arch = "wasm32"))]
+fn dangling_target(path: &str) -> Option<std::path::PathBuf> {
+    let mut at = std::path::PathBuf::from(path);
+    let mut followed = false;
+    for _ in 0..40 {
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            break;
+        }
+        let next = std::fs::read_link(&at).ok()?;
+        at = match at.parent() {
+            Some(parent) if next.is_relative() => parent.join(next),
+            _ => next,
+        };
+        followed = true;
+    }
+    if !followed {
+        return None;
+    }
+    // Resolved as the primary destination is; a name that is not UTF-8 keeps its bytes, with its
+    // folder's links followed.
+    match at.to_str() {
+        Some(text) => crate::file_access::resolve(text).ok(),
+        None => {
+            let folder = std::fs::canonicalize(at.parent()?).ok()?;
+            Some(folder.join(at.file_name()?))
+        }
+    }
+    .or_else(|| std::path::absolute(&at).ok())
+}
+
+/// `a` with the fields of `b`.
+pub(crate) fn merge(mut a: Value, b: Value) -> Value {
+    if let (Some(a), Value::Object(b)) = (a.as_object_mut(), b) {
+        a.extend(b);
+    }
+    a
+}
+
+/// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes RGB
+/// raster exports draw pure CMYK black as RGB black (`richBlack` on the encoder params).
+pub fn with_black_output(s: &Session, cmd: &str, p: &Value) -> Result<Value> {
+    let rich = crate::cmd::switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)?;
+    Ok(merge(p.clone(), json!({ "richBlack": rich })))
+}
+
+/// A file name for bytes handed back without a path: the document's title with `ext`.
+pub(crate) fn default_name(doc: &vectorcraft_doc::Document, ext: &str) -> String {
+    let stem = std::path::Path::new(&doc.title).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty());
+    format!("{}.{ext}", stem.as_deref().unwrap_or("Untitled"))
+}
+
+/// Write `bytes` to `path` → `{path, bytes, …extra}`; with no path → `{dataBase64, bytes, …extra}`.
+pub(crate) fn write_or_return(path: Option<&str>, bytes: &[u8], extra: Value) -> Result<Value> {
+    let out = match path {
+        Some(path) => {
+            write_file(path, bytes)?;
+            json!({ "path": path, "bytes": bytes.len() })
+        }
+        None => json!({ "dataBase64": vectorcraft_format::base64_encode(bytes), "bytes": bytes.len() }),
+    };
+    Ok(merge(out, extra))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    fn folder(tag: &str) -> std::io::Result<std::path::PathBuf> {
+        let d = std::env::temp_dir().join(format!("vc-export-names-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+
+    #[test]
+    fn names_differing_only_in_case_are_one_file() {
+        let d = folder("case").unwrap();
+        let s = |n: &str| d.join(n).to_str().unwrap().to_string();
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("A.svg").as_str()]).is_err());
+        assert!(distinct_write_targets([s("ας.svg").as_str(), s("ΑΣ.svg").as_str()]).is_err(), "a final sigma");
+        assert!(distinct_write_targets([s("S.svg").as_str(), s("ſ.svg").as_str()]).is_err(), "a long s");
+        assert_eq!(distinct_names(["ας".to_string(), "ασ".to_string()]), ["ας", "ασ-2"]);
+        assert!(distinct_write_targets([s("a.svg").as_str(), s("b.svg").as_str()]).is_ok());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_to_a_case_variant_of_another_destination_is_the_same_file() {
+        let d = folder("link").unwrap();
+        std::os::unix::fs::symlink("A.svg", d.join("side.svg")).unwrap();
+        let (a, side) = (d.join("a.svg"), d.join("side.svg"));
+        assert!(distinct_write_targets([a.to_str().unwrap(), side.to_str().unwrap()]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A destination compared by its resolved parent, including parents not yet created.
+/// File names follow export case folding; resolved parent identities keep their case.
+pub fn export_destination_key(path: &str) -> std::path::PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = crate::file_access::resolve(path)
+        .ok()
+        .or_else(|| dangling_target(path))
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    #[cfg(target_arch = "wasm32")]
+    let path = std::path::PathBuf::from(path);
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        _ => path,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod destination_tests {
+    use super::export_destination_key;
+
+    #[test]
+    fn destination_keys_keep_non_utf8_targets_distinct() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = vectorcraft_testkit::TempDir::new("export-target-bytes");
+        let key = |name: &str| export_destination_key(dir.join(name).to_str().unwrap());
+        for (name, byte) in [("picture.png", 0xff), ("model.obj", 0xfe)] {
+            let target = std::ffi::OsString::from_vec(vec![b'x', byte]);
+            std::fs::write(dir.join(&target), b"original").unwrap();
+            std::os::unix::fs::symlink(&target, dir.join(name)).unwrap();
+        }
+        assert_ne!(key("picture.png"), key("model.obj"));
+        std::os::unix::fs::symlink("picture.png", dir.join("alias.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+        std::fs::remove_file(dir.join("picture.png")).unwrap();
+        assert_eq!(key("picture.png"), key("alias.png"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destinations_keep_case_sensitive_parent_identity() {
+        let dir = vectorcraft_testkit::TempDir::new("export-parent-case");
+        for parent in ["A", "a"] {
+            std::fs::create_dir(dir.join(parent)).unwrap();
+        }
+        std::os::unix::fs::symlink("A/result", dir.join("picture.png")).unwrap();
+        std::os::unix::fs::symlink("a/result", dir.join("model.obj")).unwrap();
+        let key = |p: &str| export_destination_key(&dir.join(p).to_string_lossy());
+        assert_ne!(key("picture.png"), key("model.obj"));
+        assert_eq!(key("picture.png"), key("A/RESULT"));
+        std::os::unix::fs::symlink("A", dir.join("alias")).unwrap();
+        assert_eq!(key("alias/result"), key("A/result"));
+        assert_ne!(key("missing/result"), key("A/result"));
+    }
+
+    #[test]
+    fn destinations_resolve_aliases_above_missing_parents() {
+        let dir = vectorcraft_testkit::TempDir::new("export-destination");
+        std::os::unix::fs::symlink(".", dir.join("alias")).unwrap();
+        let key = |name: &str| export_destination_key(&dir.join(name).to_string_lossy());
+        assert_eq!(key("alias/new/nested/picture.png"), key("new/nested/picture.png"));
+        assert_ne!(key("alias/new/other.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
+        assert_ne!(key("dangling/picture.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("picture.png", dir.join("linked.png")).unwrap();
+        assert_eq!(key("linked.png"), key("picture.png"), "a file link is compared by the file its write creates");
+    }
+}

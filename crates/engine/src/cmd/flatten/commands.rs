@@ -1,0 +1,72 @@
+use super::options::flatten;
+use super::presets::{presets_delete, presets_export, presets_import, presets_list, presets_save};
+use super::report::preview;
+use super::{CommandSpec, always, cmd, has_doc};
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            "object.flattenTransparency",
+            "Flatten Transparency…",
+            ["Object"],
+            None,
+            "{preset?: \"high\"|\"medium\"|\"low\" or a saved preset's name (see flattener.presets.list; default medium), balance?: 0..100 (raster/vector balance; 0 rasterizes everything), lineArtPpi?: 1..2400, gradientPpi?: 1..2400 (areas only gradients and meshes reach; an image larger than 64 Mpx or 32,768 px a side is made at a lower resolution), textToOutlines? (type on a perspective plane is outlined as drawn on the plane; type in a clipping path clips by its flat glyph outlines alone, and what a clipping path of type paints becomes art of its group), strokesToOutlines?, clipComplexRegions? (clip images to the region outlines, else rectangles), antiAlias?, preserveAlpha? (composite over nothing instead of white; when placing Repeat sources, overlapping selected artwork on separate layers can retain alpha so each layer can still show independently), preserveOverprints? (areas showing one paint keep its colour and overprint, and a grayscale or 1-bit image whose pixels decode with none see-through, colorized with an overprinting solid color (not a white Discard White Overprint knocks out), visible, outside knockout and clip groups and reached by no other transparency (an opaque colorized image with see-through pixels included) and no other art outside template layers that can print on its plates, stays in that color, made opaque (the canvas still shows the art below its white pixels while Overprint Preview is off), unless preserveAlpha is on or it would be larger than PDF export writes (2 GiB, or 512 MiB in the web app, at one byte a pixel for each process and spot ink for a Registration color with at most 32 such inks, else four); false clears overprints), options?: {the same keys}, ids?|id?, trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} overlapping transparent objects become one group of flat-colour regions (CMYK colours composited ink by ink in CMYK documents), regions where one non-dithered linear or radial gradient is the only art without a flat color can stay gradient-filled (up to 256 stops within 1/255 at sample points, Normal/Multiply/Screen/Exclusion contributors only, no painted clipping groups or layers, differing hard endpoint padding or spread expansion exceeding output limits), plus an image where other gradients, meshes, patterns, images, masks or raster effects reach (only where a clip group's or clipping layer's clipping path shows them, over its fill; transparent objects such a path hides entirely are removed); placed documents without a visible fill or stroke of their own flatten as the art they show (image pixel alpha alone does not count); objects without transparency stay; when textToOutlines changes selected source text outside a clipping path in a Radial Repeat, Grid Repeat, or Repeater, the command replaces the Repeat with placed copies and outlines the selected text in each copy; if that Repeat contains a threaded frame, the command fails before changing the document; elsewhere, a threaded frame that is outlined or flattened leaves its thread with the text it shows; the command retries failed outlines without 0% opacity stroke rows if neither the rows nor the object has visible effects, no visible fill or stroke has a visible plug-in effect, and leaving the rows out keeps the stroke a visible fill's Outline Stroke effect outlines with. It ignores failed outlines during compositing when strokesToOutlines is off and the object is at 0% opacity with a parent that is not a knockout group, or an enclosing group or layer is at 0% opacity with a parent that is not a knockout group, also when only an object inside the group is selected. Otherwise, it fails and changes nothing if a stroke is too complex to outline in transparent or overlapping art it flattens, or in visible art it keeps as an object with strokesToOutlines on (a hidden object keeps its strokes if outlining fails) → {ids, rasterized: images made, vector: regions made, options, warning?: a stroke outline was too complex to trim, an image in the art couldn't be decoded, or a Rasterize image was made at the resolution of the drawing around it, as object.rasterize says, joined by \"; \", warningDetails?: the same warnings as separate strings}",
+            has_doc,
+            flatten
+        ),
+        cmd!(
+            query "flattener.presets.list",
+            "Transparency Flattener Presets",
+            [],
+            None,
+            "{} → {presets: [{name, builtIn, options}]} the built-in presets (High, Medium and Low Resolution), then the saved ones; any of these names works as `preset` wherever flattener options are taken",
+            always,
+            presets_list
+        ),
+        cmd!(
+            query "flattener.presets.save",
+            "Save Transparency Flattener Preset",
+            [],
+            None,
+            "{name?: (default: a new \"Flattener Preset N\"), newName?: rename it, preset?: the preset to start from (default: the saved preset `name`, else medium), …options (the flattener preset keys of object.flattenTransparency, at the top level or in `options`)} create or change a saved preset (built-in ones can't change) → {name, options, created}",
+            always,
+            presets_save
+        ),
+        cmd!(
+            query "flattener.presets.delete",
+            "Delete Transparency Flattener Preset",
+            [],
+            None,
+            "{name} delete a saved preset (built-in ones stay) → {deleted: name}",
+            always,
+            presets_delete
+        ),
+        cmd!(
+            query "flattener.presets.import",
+            "Import Transparency Flattener Presets",
+            [],
+            None,
+            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else the imported ones get a number)} add the presets of a .vcflattener file (as flattener.presets.export writes) to the saved ones → {imported: [names]}",
+            always,
+            presets_import
+        ),
+        cmd!(
+            query "flattener.presets.export",
+            "Export Transparency Flattener Presets",
+            [],
+            None,
+            "{names?: [preset names, built-in ones too] (default: every saved preset), path?} write the presets as a .vcflattener file (JSON) → {path, count}; without path → {data: the file's text, count}",
+            always,
+            presets_export
+        ),
+        cmd!(
+            query "flattener.preview",
+            "Flattener Preview",
+            [],
+            None,
+            "{highlight?: \"none\"|\"rasterizedRegions\" (areas the raster/vector balance rasterizes whole)|\"transparentObjects\"|\"allAffected\"|\"expandedPatterns\" (pattern art taking part)|\"outlinedStrokes\"|\"outlinedText\"|\"allRasterized\" (default none), overprints?: \"preserve\"|\"simulate\"|\"discard\" (simulate and discard flatten without preserveOverprints), preset?, …flattener preset options as object.flattenTransparency, ids?|id?: (default: the whole document), trimInnerStrokeLobes?: bool (default: the General preference)} what flattening would do, without changing anything → {highlight, regions: [{bounds: {x, y, width, height}, id?}] (the highlighted objects or areas; generated Repeat copies have bounds without an id), counts: {transparentObjects, allAffected, expandedPatterns, outlinedStrokes, outlinedText, rasterizedRegions, allRasterized, vectorRegions}, options, warning?: a stroke outline was too complex to trim}",
+            has_doc,
+            preview
+        ),
+    ]
+}

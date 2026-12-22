@@ -1,0 +1,1 @@
+Exports that crop to pages or artboards (PDF, HP-GL, EMF, WMF, the raster formats, and EPS and SVG of chosen artboards) warn when type's glyphs run over an artboard's edge and the part past it isn't drawn, naming the objects as the overflow warning does (#3784). Type wholly off the artboards, or cut only by its own clipping path, is left alone. Scores and estimates unchanged.

@@ -1,7 +1,16 @@
 # PDF backend
 
-PDF writing uses `craft-pdf` from `storytold/craft-libs`, pinned to
-`ca50d63b773c99f96e75c77ce5a1d21e7c9cda0d`. Its `write` feature supplies Krilla configuration,
+Current integration status (2026-12-22): the workspace
+[`Cargo.toml`](../Cargo.toml) declares `craft-pdf` with `interpret`
+and `write` and pins the shared PDF backend and patched PDF dependencies
+together. The committed [`Cargo.lock`](../Cargo.lock) gives the resolved
+versions. The earlier revision-specific details below document a subsequent
+integration snapshot. Consult the current manifest and lockfile for the
+dependency revision in a particular checkout or release.
+
+PDF writing uses `craft-pdf` from `storytold/craft-libs`. The original shared-writer integration used revision
+`c3487320b2d1de657b860b3c8abb44e1f2b32bd8` with `write`. A subsequent integration snapshot used
+`9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb`. The `write` feature supplies Krilla configuration,
 metadata construction, fallible font preparation and serialization, and native unwind guards.
 The dependency disables default features and enables `write` and `interpret`.
 The production writer retains Krilla’s raster-image support without its optional text shaper.
@@ -15,8 +24,9 @@ Editable import keeps its VectorCraft adapter, layer routing, colour policy and 
 Desktop printer submission remains in `craft-print`.
 
 The shared writer vendors Krilla 0.8.2 with an unwind-safe cleanup and poisoning patch.
-The root `[patch.crates-io]` selects that copy from the same immutable revision: Cargo does
-not inherit a dependency workspace's patches. A failed page or surface cleanup poisons the
+The root `[patch.crates-io]` selected that copy in the subsequent craft-libs snapshot at revision
+`9be9a63782298ab59cd9b7a42ee9cba4f42a5ccb`, which includes craft-libs#417 (CMYK, gray and spot
+colors keep their exact inks): Cargo does not inherit a dependency workspace's patches. A failed page or surface cleanup poisons the
 backend document, so serialization cannot return an incomplete PDF after unwinding.
 The shared crate's compile-time backend marker and `cargo xtask pdf-deps` (included in CI)
 check that the patched writer is used. Krilla retains its MIT OR Apache-2.0 licensing;
@@ -51,10 +61,10 @@ warnings also become errors before a document is returned. Whitespace and commen
 EOF remain valid. The typed iterator does not classify every malformed operator, so this
 is known-incomplete rejection rather than a general PDF validity certificate.
 
-The three patched Hayro crates and Krilla are selected in the root `[patch.crates-io]`
-from the same immutable revision as `craft-pdf`. `cargo xtask pdf-deps` rejects missing,
-duplicate, local-path, registry and mismatched revisions for those five packages.
-`craft-print` and `craft-ui` keep their existing independent revisions.
+The five patched Hayro crates are selected in the root `[patch.crates-io]` from the same
+immutable revision as `craft-pdf` and Krilla. The current manifest and lockfile identify the revision. `cargo xtask pdf-deps`
+rejects missing, duplicate, local-path, registry and mismatched revisions for those seven packages.
+`craft-print`, `craft-ui` and the other craft-libs crates use the same revision.
 
 Dependency asset hashes and sources are in `ASSETS.md`; redistributed license texts are
 in `licenses/pdf-backend`. Package staging carries those texts together with `NOTICE`

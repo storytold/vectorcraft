@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use vectorcraft_doc::text::INLINE_CHAR;
-use vectorcraft_doc::{CharStyle, TextRun};
+use vectorcraft_doc::{CharStyle, RubySpan, TextObject, TextRun, TypeFragment};
 
 /// Is `s` exactly one object replacement character (an inline graphic run's text)?
 pub fn is_inline_text(s: &str) -> bool {
@@ -49,24 +49,55 @@ pub fn style_at(runs: &[TextRun], byte: usize) -> CharStyle {
 }
 
 /// Style for text typed over `start..end` (Illustrator: the first replaced character's style, or
-/// the character before the caret).
+/// the character before the caret), without a glyph choice ([`CharStyle::glyph_alternate`]):
+/// typed characters take their default glyphs.
 pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle {
-    if end > start {
-        // The character at `start` (not the one before it).
-        let mut off = 0;
-        for r in runs {
-            if start < off + r.text.len() {
-                return r.style.clone();
+    let mut style = 'found: {
+        if end > start {
+            // The character at `start` (not the one before it).
+            let mut off = 0;
+            for r in runs {
+                if start < off + r.text.len() {
+                    break 'found r.style.clone();
+                }
+                off += r.text.len();
             }
-            off += r.text.len();
         }
+        style_at(runs, start)
+    };
+    style.glyph_alternate = None;
+    style
+}
+
+/// Set the font for inserted text and clear its glyph choice. Keep the version and variable font
+/// settings when the requested family and style name the same font.
+pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
+    style.glyph_alternate = None;
+    let named = family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style);
+    if named {
+        return style;
     }
-    style_at(runs, start)
+    let db = crate::FontDb::global();
+    // A composite font resolves to its base face, which is a different font.
+    let face = |family: &str, style: &str| match db.resolve(family, style) {
+        Some((face, crate::FontMatch::Exact)) if db.composite_font(family).is_none() => Some(face.id()),
+        _ => None,
+    };
+    if !face(&family, &face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id)) {
+        style.font_family = family;
+        style.font_style = face_style;
+        style.font_version = None;
+        style.font_postscript = None;
+        style.font_axes.clear();
+    }
+    style
 }
 
 /// Merge adjacent runs with equal styles and drop empty runs (keeping one run so the object
 /// remembers its style). Inline graphic runs never merge: each stays one [`INLINE_CHAR`]; one
-/// whose text is anything else (malformed input) becomes plain text.
+/// whose text is anything else (malformed input) becomes plain text. A run with a glyph choice
+/// ([`CharStyle::glyph_alternate`]) is not merged into the run before it, and loses the choice
+/// when its text does not start with the character the choice is for.
 pub fn normalize(runs: &mut Vec<TextRun>) {
     let first_style = runs.first().map(|r| r.style.clone());
     let mut out: Vec<TextRun> = Vec::with_capacity(runs.len());
@@ -77,8 +108,13 @@ pub fn normalize(runs: &mut Vec<TextRun>) {
         if r.inline.is_some() && !is_inline_text(&r.text) {
             r.inline = None;
         }
+        if r.style.glyph_alternate.as_ref().is_some_and(|c| !r.text.starts_with(c.ch)) {
+            r.style.glyph_alternate = None;
+        }
         match out.last_mut() {
-            Some(l) if l.style == r.style && l.inline.is_none() && r.inline.is_none() => l.text.push_str(&r.text),
+            Some(l) if l.style == r.style && l.inline.is_none() && r.inline.is_none() && r.style.glyph_alternate.is_none() => {
+                l.text.push_str(&r.text)
+            }
             _ => out.push(r),
         }
     }
@@ -100,7 +136,8 @@ fn split_at(runs: &mut Vec<TextRun>, byte: usize) -> usize {
         if byte < off + len {
             let at = floor_char(&runs[i].text, byte - off);
             let tail = runs[i].text.split_off(at);
-            let style = runs[i].style.clone();
+            // A glyph choice is for the run's first character, which stays in the head.
+            let style = CharStyle { glyph_alternate: None, ..runs[i].style.clone() };
             // An inline graphic is one character: a split lands before it (`at` == 0), the empty
             // head is dropped by `normalize` and the tail keeps the graphic.
             let inline = runs[i].inline.clone();
@@ -164,6 +201,22 @@ pub fn style_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: imp
     normalize(runs);
 }
 
+/// [`style_range`], leaving the runs as they were when `f` changes no style of the range. Splitting
+/// a run that holds a glyph choice leaves two runs [`normalize`] doesn't join, which is no change
+/// to the text.
+pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: impl FnMut(&mut CharStyle)) {
+    let before = runs.clone();
+    let mut changed = false;
+    style_range(runs, start, end, |st| {
+        let old = st.clone();
+        f(st);
+        changed |= *st != old;
+    });
+    if !changed {
+        *runs = before;
+    }
+}
+
 /// Styled copy of `start..end` (for copy/cut with formatting).
 pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
     let mut out = vec![];
@@ -177,11 +230,91 @@ pub fn slice_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
                 off = re;
                 continue;
             }
-            out.push(TextRun { text: t.to_string(), style: r.style.clone(), inline: r.inline.clone() });
+            let mut style = r.style.clone();
+            // A glyph choice is for the run's first character.
+            if floor_char(&r.text, a - rs) > 0 {
+                style.glyph_alternate = None;
+            }
+            out.push(TextRun { text: t.to_string(), style, inline: r.inline.clone() });
         }
         off = re;
     }
     out
+}
+
+/// Replace bytes `start..end` of `t`'s text with `insert`, or with `runs` when given. Its
+/// paragraph attributes and ruby follow the edit ([`TextObject::splice_paras`],
+/// [`TextObject::ruby_after_replace`]). Returns the caret after the insertion.
+pub fn replace_text(t: &mut TextObject, start: usize, end: usize, insert: &str, runs: Option<&[TextRun]>) -> usize {
+    let plain = t.plain_text();
+    let (start, end) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    let styled: Option<String> = runs.map(|r| r.iter().map(|r| r.text.as_str()).collect());
+    let inserted = styled.as_deref().unwrap_or(insert);
+    t.splice_paras(start, end, inserted);
+    let caret = match runs {
+        Some(r) => replace_range_styled(&mut t.runs, start, end, r),
+        None => replace_range(&mut t.runs, start, end, insert),
+    };
+    t.ruby_after_replace(start, end, inserted.len());
+    caret
+}
+
+/// Copy bytes `start..end` of `t`'s text with the attributes of the paragraphs they touch and the
+/// ruby whose base characters are all among them.
+pub fn copy_range(t: &TextObject, start: usize, end: usize) -> TypeFragment {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    TypeFragment {
+        runs: slice_runs(&t.runs, a, b),
+        paras: t.paragraphs_in(a, b).map(|i| t.para_at(i).clone()).collect(),
+        ruby: t
+            .ruby
+            .iter()
+            .filter(|r| a <= r.start && r.start < r.end && r.end <= b)
+            .map(|r| RubySpan { start: r.start - a, end: r.end - a, ..r.clone() })
+            .collect(),
+    }
+}
+
+/// Replace bytes `start..end` of `t`'s text with the copied `f`. A pasted paragraph keeps its own
+/// attributes unless it joins text of the paragraph it is pasted into, which keeps that
+/// paragraph's: the first pasted one when text stands before it, the last one when text stands
+/// after it (or, pasted after a paragraph, when it holds no text). `continues`: the last
+/// paragraph of `t` goes on in the next frame of its story. Pasted ruby replaces ruby over the
+/// same characters. Returns the caret after the paste.
+pub fn paste_range(t: &mut TextObject, start: usize, end: usize, f: &TypeFragment, continues: bool) -> usize {
+    let plain = t.plain_text();
+    let (a, b) = (floor_char(&plain, start.min(end)), floor_char(&plain, start.max(end)));
+    let joins_before = if a == 0 { t.first_para_continues } else { plain.as_bytes().get(a - 1) != Some(&b'\n') };
+    let joins_after = if b == plain.len() { continues } else { plain.as_bytes().get(b) != Some(&b'\n') };
+    // Text after a replaced range that reaches into a later paragraph keeps that paragraph's
+    // attributes, unless the paste joins it to text before the range.
+    let replaced = t.paragraphs_in(a, b);
+    let after = (replaced.len() > 1 && joins_after).then(|| t.para_at(replaced.end - 1).clone());
+    let pasted = f.text();
+    let caret = replace_text(t, a, b, "", Some(&f.runs));
+    // One entry per paragraph of the pasted text; any other number is not this text's.
+    let paragraphs = 1 + pasted.bytes().filter(|&c| c == b'\n').count();
+    if f.paras.len() == paragraphs {
+        let first = t.paragraphs_in(a, a).start;
+        let mut styles = t.paragraph_styles();
+        for (i, (own, copied)) in styles.iter_mut().skip(first).zip(&f.paras).enumerate() {
+            let last = i + 1 == paragraphs;
+            let joins = (i == 0 && joins_before) || (last && (joins_after || (i > 0 && pasted.ends_with('\n'))));
+            if !joins {
+                own.clone_from(copied);
+            } else if let Some(after) = after.as_ref().filter(|_| last && (i > 0 || !joins_before)) {
+                own.clone_from(after);
+            }
+        }
+        t.set_paragraph_styles(styles);
+    }
+    let ruby = f.ruby.iter().filter(|r| r.start < r.end && r.end <= pasted.len());
+    let ruby: Vec<RubySpan> = ruby.map(|r| RubySpan { start: r.start + a, end: r.end + a, ..r.clone() }).collect();
+    t.ruby.retain(|old| !ruby.iter().any(|new| new.start < old.end && old.start < new.end));
+    t.ruby.extend(ruby);
+    t.normalize_ruby();
+    caret
 }
 
 // ---------- navigation on plain text ----------
@@ -194,6 +327,28 @@ pub fn prev_char(s: &str, i: usize) -> usize {
 pub fn next_char(s: &str, i: usize) -> usize {
     let i = floor_char(s, i);
     s[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(s.len())
+}
+
+/// Does the character at byte `i` of `s` start a line by itself: the first character of the text,
+/// of a paragraph, or after a forced line break (U+2028)?
+pub fn starts_line(s: &str, i: usize) -> bool {
+    i == 0 || s.get(..i).is_some_and(|before| before.ends_with(['\n', '\u{2028}']))
+}
+
+/// The character whose kerning the Type tool's caret at byte `i` of `s` sets (the Kerning field,
+/// Alt+arrows, Reset Tracking and Kerning), and whether that kerning is the space before it
+/// ([`vectorcraft_doc::CharStyle::kerning_before`]) or after it
+/// ([`vectorcraft_doc::CharStyle::kerning`]). Inside a line it is the space after the character
+/// before the caret. At the start of a line ([`starts_line`]) no character on the line comes before
+/// the caret, so it is the space before the character after it (#5111). None at the start of an
+/// empty line, where no character follows either.
+pub fn caret_kerning_target(s: &str, i: usize) -> Option<(Range<usize>, bool)> {
+    let i = floor_char(s, i);
+    if !starts_line(s, i) {
+        return Some((prev_char(s, i)..i, false));
+    }
+    let c = s.get(i..)?.chars().next()?;
+    (c != '\n' && c != '\u{2028}').then(|| (i..i + c.len_utf8(), true))
 }
 
 /// The start of the grapheme cluster before `i` (Left arrow): a Thai consonant with its vowel and
