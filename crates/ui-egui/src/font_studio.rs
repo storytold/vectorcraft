@@ -28,6 +28,8 @@ use vectorcraft_engine::font_export::{
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
+mod master_view;
+
 /// The focused control the Create Font body is scrolling into view, and the body's last scroll to it.
 #[derive(Clone, Debug)]
 struct FocusReveal {
@@ -238,6 +240,8 @@ pub(crate) struct Studio {
     audit_announce: bool,
     #[serde(skip)]
     audit_page: usize,
+    #[serde(skip)]
+    master_view: master_view::State,
     #[serde(skip)]
     specimen_sizes: Option<Vec<f64>>,
     /// The number of the PDF specimen export whose sizes may still show. A later export or a settings change drops it,
@@ -770,6 +774,7 @@ impl Studio {
         self.mapped.clear();
         self.checked_format = None;
         self.audit = None;
+        self.master_view.clear();
         self.clear_specimen_notice();
         Ok(())
     }
@@ -918,10 +923,14 @@ impl Studio {
             }
             return Ok(());
         }
-        if ext == "audit" {
+        if matches!(ext, "audit" | "master-view") {
             self.audit = None;
             self.audit_announce = false;
-            let params = serde_json::json!({
+            let inspect_master = ext == "master-view";
+            if inspect_master {
+                self.master_view.clear();
+            }
+            let mut params = serde_json::json!({
                 "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800), "autoSpace": self.auto_space, "margin": self.margin,
                 "features": {
                     "weightMasters": self.features.weight_masters,
@@ -934,12 +943,21 @@ impl Studio {
                     "variationSequences": self.features.variation_sequences
                 }
             });
+            if inspect_master {
+                params["masterCharacter"] = serde_json::json!(self.master_view.character);
+                if let Some(source) = self.master_view.source.take() {
+                    params["masterSource"] = serde_json::json!(source);
+                }
+            }
             let result = app.session.execute("document.auditFontOutlines", &params).map_err(|e| match e {
                 vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
                 other => other.to_string(),
             })?;
             // The command lays the document out in the current fonts first, which can change its revision.
             let revision = app.session.active().map(|st| st.revision).unwrap_or_default();
+            if let Some(view) = result.get("masterCompatibility") {
+                self.master_view.set(revision, serde_json::from_value(view.clone()).map_err(|e| e.to_string())?);
+            }
             self.audit = Some((revision, serde_json::from_value(result).map_err(|e| e.to_string())?));
             self.audit_announce = true;
             self.audit_page = 0;
@@ -2060,6 +2078,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         if s.audit.as_ref().is_some_and(|(revision, _)| *revision != st.revision) {
             s.audit = None;
         }
+        s.master_view.invalidate(st.revision);
         s.clear_specimen_notice();
     }
     let lang = app.ui_language();
@@ -2439,6 +2458,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             });
             if changed {
                 s.audit = None;
+                s.master_view.clear();
             }
             (jump, add) = coverage_ui(ui, &mut s, &st.doc, lang);
             ui.collapsing(tr("OpenType features"), |ui| {
@@ -2522,6 +2542,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                 s.mapped.clear();
                 s.checked_format = None;
                 s.audit = None;
+                s.master_view.clear();
                 s.clear_specimen_notice();
             }
             ui.horizontal(|ui| {
@@ -2572,6 +2593,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             if let Some((_, audit)) = &s.audit {
                 jump = jump.or(show_outline_audit(ui, audit, &mut s.audit_page, &mut s.audit_announce, lang));
+            }
+            if !s.features.weight_masters.trim().is_empty() || !s.features.intermediate_masters.is_empty() {
+                let (inspect, master_jump) = s.master_view.show(ui, lang);
+                if inspect {
+                    action = Some("master-view");
+                }
+                jump = jump.or(master_jump);
             }
             if let Some(message) = s.specimen_sizes.as_deref().and_then(|sizes| specimen_size_notice(lang, sizes)) {
                 Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
@@ -5974,6 +6002,47 @@ mod tests {
         panel.frame();
         assert_eq!(panel.app().view().map(|view| view.artboard), Some(1));
         assert!(panel.shows("Active glyph artboard B"));
+    }
+
+    #[test]
+    fn master_compatibility_shows_the_selected_pair_and_expires_after_an_edit() {
+        use crate::tests::panel_harness::Panel;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut doc = Document::new(300., 500.);
+        doc.artboards[0].name = "A".into();
+        let mut board = doc.artboards[0].clone();
+        board.id = doc.next_artboard_id();
+        board.name = "B".into();
+        board.rect = Rect::new(340., 0., 640., 500.);
+        doc.artboards.push(board);
+        let layer = doc.layers[0].id;
+        for (index, rect) in [Rect::new(40., 60., 200., 300.), Rect::new(380., 50., 570., 320.)].into_iter().enumerate() {
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(rect), Appearance::default_art());
+            doc.insert(Some(layer), index, node).unwrap();
+        }
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.run("type.createFont", serde_json::json!({})).unwrap();
+        let revision = app.session.active().unwrap().revision;
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1600.)).frame();
+        {
+            let mut app = panel.app();
+            let mut studio = app.ui.font_studio.take().unwrap();
+            studio.features.weight_masters = "A=B".into();
+            studio.master_view.character = "A".into();
+            studio.perform_action(&mut app, "master-view");
+            app.ui.font_studio = Some(studio);
+        }
+        panel.frame();
+        assert!(panel.shows("Master Compatibility"));
+        assert!(panel.shows("Select a point to show its correspondence."));
+        assert_eq!(panel.app().session.active().unwrap().revision, revision, "the view does not edit the drawing");
+        panel.app().session.active_mut().unwrap().revision += 1;
+        panel.frame();
+        assert!(!panel.shows("Select a point to show its correspondence."), "the old comparison is no longer displayed");
     }
 
     /// The Create Font dialog on a document with one glyph that has no outline issues.
