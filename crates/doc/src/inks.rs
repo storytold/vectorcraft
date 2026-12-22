@@ -99,7 +99,13 @@ pub fn spot_color(doc: &Document, name: &str) -> Option<Color> {
     if process_plate(name).is_some() {
         return None;
     }
-    spot_swatch(doc, name)?.paint.color().map(|c| doc.linked_color(c, true))
+    swatch_ink(doc.swatch(name)?).map(|c| doc.linked_color(c, true))
+}
+
+/// The ink colour `swatch` stores when it is a spot swatch of a solid colour with a plate of its
+/// own; `None` for any other swatch and for one named like a process plate.
+pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
+    swatch.paint.color().filter(|_| swatch.spot && process_plate(&swatch.name).is_none())
 }
 
 /// A colour's swatch link and tint (`(swatch name, tint 0..1)`), as the colour visitors pass it.
@@ -178,15 +184,22 @@ impl SpotInks {
     /// The spot inks of `doc` among the stops of gradient `g`, side by side or not, so they still
     /// serve once the stops are moved; `None` when it has fewer than two.
     pub fn of(doc: &Document, g: &Gradient) -> Option<Self> {
+        Self::among(g, doc.color_mode == ColorMode::Cmyk, |name| spot_color(doc, name))
+    }
+
+    /// [`Self::of`] for a gradient whose swatches are not in a document: `spot_ink` gives the color
+    /// of the spot ink a swatch's name is, and `None` for any other swatch. `cmyk` tells whether the
+    /// inks overlap in CMYK, as a CMYK document draws them.
+    pub fn among(g: &Gradient, cmyk: bool, spot_ink: impl Fn(&str) -> Option<Color>) -> Option<Self> {
         let mut inks: Vec<(String, Color)> = Vec::new();
         for name in g.stops.iter().filter_map(|s| s.swatch.as_ref()) {
             if inks.iter().all(|(n, _)| n != name)
-                && let Some(color) = spot_color(doc, name)
+                && let Some(color) = spot_ink(name)
             {
                 inks.push((name.clone(), color));
             }
         }
-        (inks.len() > 1).then(|| Self { inks, cmyk: doc.color_mode == ColorMode::Cmyk })
+        (inks.len() > 1).then_some(Self { inks, cmyk })
     }
 
     /// Whether the document draws the mixed gradient in CMYK ink planes.
