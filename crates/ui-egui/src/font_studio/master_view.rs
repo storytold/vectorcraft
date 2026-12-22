@@ -2,6 +2,9 @@
 
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Politeness, Show as _, announce};
+use craft::ui::display::Text;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
 use craft::ui::text::TextField;
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use egui::Stroke;
@@ -169,7 +172,7 @@ impl State {
     /// Returns whether a new pair is requested and an optional artboard to open.
     pub(super) fn show(&mut self, ui: &mut egui::Ui, lang: crate::i18n::Lang) -> (bool, Option<usize>) {
         let tr = |text| crate::i18n::tr(lang, text);
-        ui.label(tr("Master Compatibility"));
+        Text::new(tr("Master Compatibility")).show(ui);
         let old = self.character.clone();
         let mut inspect = false;
         ui.horizontal_wrapped(|ui| {
@@ -183,7 +186,7 @@ impl State {
         let Some((_, view)) = &self.view else { return (inspect, None) };
         let mut choose = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Compare with"));
+            Text::new(tr("Compare with")).show(ui);
             for &source in &view.report.sources {
                 if super::glyph_button(ui, source, tr("Compare masters"), source != view.report.comparison.character).clicked() {
                     choose = Some(source);
@@ -193,16 +196,16 @@ impl State {
         let mut jump = None;
         for (label, outline) in [("Regular", &view.report.regular), ("Master", &view.report.comparison)] {
             ui.horizontal_wrapped(|ui| {
-                ui.label(tr(label));
+                Text::new(tr(label)).show(ui);
                 if super::glyph_button(ui, outline.character, tr("Go to glyph artboard"), outline.index.is_some()).clicked() {
                     jump = outline.index;
                 }
                 if outline.outline.is_none() {
-                    ui.label(tr("Outline unavailable"));
+                    Text::new(tr("Outline unavailable")).show(ui);
                 }
             });
         }
-        ui.label(tr("Select a point to show its correspondence."));
+        Text::new(tr("Select a point to show its correspondence.")).show(ui);
         let surface = paint_view(ui, view, &mut self.selected);
         if !view.keys.is_empty() {
             let index = self.selected.and_then(|key| view.keys.iter().position(|candidate| *candidate == key)).unwrap_or(0);
@@ -216,7 +219,7 @@ impl State {
             });
         }
         let description = self.selected.map_or_else(|| tr("No points available.").to_owned(), |key| point_description(view, key, lang));
-        ui.label(&description);
+        Text::new(description.clone()).show(ui);
         surface.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, true, tr("Master outline comparison")));
         ui.ctx().accesskit_node_builder(surface.id, |node| {
             node.set_role(egui::accesskit::Role::GraphicsObject);
@@ -271,9 +274,13 @@ fn paint_view(ui: &mut egui::Ui, view: &PreparedView, selected: &mut Option<Poin
         }
     }
     let painter = ui.painter_at(rect);
-    let ink = ui.visuals().text_color();
-    let accent = ui.visuals().hyperlink_color;
-    let connector = Stroke::new(1., ui.visuals().weak_text_color());
+    let env = Env::of(ui);
+    let style = StyleCx::of_env(ui.ctx(), &env);
+    let color = &env.tokens.color;
+    let ink = style.color(color.text.normal).egui();
+    let accent = style.color(color.accent.indicator).egui();
+    let unmatched = style.color(color.status.bad.text).egui();
+    let connector = Stroke::new(1., style.color(color.text.muted).egui());
     for point in view.drawings[0].points.iter().filter(|point| point.key.kind == PointKind::Start) {
         if let Some(other) = view.drawings[1].point(point.key) {
             painter.line_segment([position(0, point.position), position(1, other)], connector);
@@ -299,7 +306,7 @@ fn paint_view(ui: &mut egui::Ui, view: &PreparedView, selected: &mut Option<Poin
             } else if view.drawings[1 - slot].point(point.key).is_some() {
                 accent
             } else {
-                ui.visuals().error_fg_color
+                unmatched
             };
             if active || point.key.kind == PointKind::Start {
                 painter.circle_filled(at, if active { 4. } else { 3. }, color);
