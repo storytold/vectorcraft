@@ -312,6 +312,8 @@ impl Live<'_> {
             // The macOS menu bar is the system's, and Alt (Option) does not reach it.
             "altSelectsMenuBar" => !cfg!(target_os = "macos"),
             "monitorProfileDisplay" | "lowLatencyDrawing" => !cfg!(target_arch = "wasm32"),
+            // The web build reads no .zip archives.
+            "pluginZipArchives" => !cfg!(target_arch = "wasm32"),
             // The web saves by downloading: it makes no automatic saves.
             "saveToFileAutomatically" | "saveToFileInterval" => !cfg!(target_arch = "wasm32"),
             // Without the condensed tab-title face (web builds, builds without craft-fonts) tab titles already draw in

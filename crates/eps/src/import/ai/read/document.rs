@@ -985,8 +985,18 @@ impl<'a> Reader<'a> {
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
             if let Some(art) = &mask.art {
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
-                let value =
+                let mut value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
+                if self.symbols_own_size
+                    && self.large_canvas.is_none()
+                    && self.symbol.is_none()
+                    && self.pattern.is_none()
+                    && self.canvas_scale > 1.0
+                    && !value.linked
+                    && on(crate::ai_editing::COMPACT_UNLINKED_MASK)
+                {
+                    Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
+                }
                 if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
                     n.extras_mut().mask = Some(Box::new(value.clone()));
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
