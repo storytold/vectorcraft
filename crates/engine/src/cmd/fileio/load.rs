@@ -272,6 +272,35 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
     load_with(name, bytes, &LoadOptions::default())
 }
 
+/// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
+/// document read from the editing data too.
+struct PdfCmyk {
+    profile: Option<String>,
+    owners: vectorcraft_color::cms::ProfileOwners,
+    /// Why the profile couldn't be taken.
+    notes: Vec<String>,
+}
+
+impl PdfCmyk {
+    fn of(doc: &Document, warnings: &[String]) -> Self {
+        let notes = warnings.iter().filter(|w| vectorcraft_pdf::is_cmyk_profile_note(w)).cloned().collect();
+        Self { profile: doc.color_profiles.cmyk.clone(), owners: doc.profile_owners.clone(), notes }
+    }
+
+    /// Give `doc`, unless it has a CMYK profile of its own, the profile, and `warnings` the notes.
+    fn give(self, doc: &mut Document, warnings: &mut Vec<String>) {
+        if doc.color_profiles.cmyk.is_some() {
+            return;
+        }
+        (doc.color_profiles.cmyk, doc.profile_owners) = (self.profile, self.owners);
+        for note in self.notes {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
+    }
+}
+
 /// A PDF-compatible `.ai`, or a PDF saved with the editing data, read through the editor's own copy
 /// of its art, which it carries: its layers and hidden objects as they were, and the art outside
 /// its artboard (its PDF part has only what is on the artboards), as an EPS of the editor is read.
@@ -288,8 +317,7 @@ fn through_editing_data(
     let Some(layers) = layers else { return Ok((doc, warnings, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
-    // The CMYK profile the PDF part's colours carry is the editing data's too.
-    let cmyk_profile = (doc.color_profiles.cmyk.clone(), doc.profile_owners.clone());
+    let cmyk = PdfCmyk::of(&doc, &warnings);
     let (mut doc, mut warnings, read) =
         vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
@@ -297,9 +325,7 @@ fn through_editing_data(
     if !read {
         return Ok((doc, warnings, false));
     }
-    if doc.color_profiles.cmyk.is_none() {
-        (doc.color_profiles.cmyk, doc.profile_owners) = cmyk_profile;
-    }
+    cmyk.give(&mut doc, &mut warnings);
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
     // outlines are dropped.
@@ -990,14 +1016,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
                             Some((mut doc, mut warnings)) => {
-                                // The CMYK profile the PDF part's colours carry is the editing data's too,
-                                // and so are the notes on why it couldn't be taken.
-                                if doc.color_profiles.cmyk.is_none() {
-                                    doc.color_profiles.cmyk.clone_from(&r.document.color_profiles.cmyk);
-                                    doc.profile_owners.clone_from(&r.document.profile_owners);
-                                    let notes = r.warnings.iter().filter(|w| vectorcraft_pdf::is_cmyk_profile_note(w) && !warnings.contains(w));
-                                    warnings.extend(notes.cloned().collect::<Vec<_>>());
-                                }
+                                PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
                                 (doc, warnings, true)
                             }
                             None => {
