@@ -56,7 +56,7 @@ use missing::PendingEdit;
 #[cfg(test)]
 use plain::char_range_to_bytes;
 use plain::common_affixes;
-pub use plain::step_key;
+pub use plain::{step_key, surrounding_byte_ranges};
 pub use ports::{PORT_RISE_PX, PORTS_MAX, Port, PortMarks, PortState, port_centre, port_states, ported, ports_shown, push_port, thread_ports};
 pub(crate) use ports::{port_at, port_near};
 use side::PathSide;

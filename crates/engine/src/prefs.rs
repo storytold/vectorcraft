@@ -234,6 +234,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
+    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
+    /// default); off, Shift+Alt adds an anchor point like Alt.
+    pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
@@ -313,6 +317,7 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
     pub guide_color: String,
@@ -343,12 +348,17 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
+    /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
+    pub prefer_snap_targets_over_grid: bool,
     pub snapping_tolerance: f64,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
@@ -399,11 +409,6 @@ pub struct Prefs {
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
-    /// User Interface › Add Tool… Menu Beside the Toolbar: the Add Tool… menu of a toolbar made with New Toolbar opens
-    /// beside the toolbar, level with its + button, after it in reading order, or before it when it does not fit after it
-    /// and there is more room before; a menu that fits on neither side opens under or over the + button's row. Off by default,
-    /// the menu opens under the + button.
-    pub add_tool_menu_beside: bool,
     /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
     /// The menu lists the tools directly by default.
     pub add_tool_submenus: bool,
@@ -877,6 +882,7 @@ impl Default for Prefs {
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_tool_start_arrow: false,
             highlight_similar_objects: true,
@@ -919,6 +925,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
             guide_style: s("lines"),
@@ -939,13 +946,17 @@ impl Default for Prefs {
             type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_level_guides: false,
             snap_to_last_location: false,
             allow_snapping: true,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
             snap_tangent: true,
             snap_perpendicular: true,
@@ -970,7 +981,6 @@ impl Default for Prefs {
             swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
-            add_tool_menu_beside: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,

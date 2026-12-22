@@ -72,6 +72,8 @@ pub(crate) struct Open {
     pub kind: Export,
     /// Whether Export Selection opened it: OK then writes the selection alone.
     pub selection: bool,
+    /// The Export As run that opened it.
+    export_as_scope: Option<export_as::Scope>,
     /// What runs once the dialog has closed after an OK; empty for a dialog that was cancelled.
     pub after: After,
 }
@@ -134,7 +136,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, kind: Export, selection: bool, dial
     };
     let id = host::open_held_with(app, dialog, answer, options)?;
     app.export_dialogs.0.retain(|o| o.id != id);
-    app.export_dialogs.0.push(Open { id, document, kind, selection, after: None });
+    app.export_dialogs.0.push(Open { id, document, kind, selection, export_as_scope: app.export_as_scope, after: None });
     Some(id)
 }
 
@@ -152,8 +154,9 @@ fn answer(app: &mut VectorcraftApp, result: &ParamResult) -> Result<(), String> 
     let open = app.export_dialogs.find(result.id).ok_or("this export dialog is no longer open")?;
     open.check_source(app)?;
     let id = open.id;
-    let open = Open { id, document: open.document, kind: open.kind.clone(), selection: open.selection, after: None };
-    let after = confirm(app, &open, &result.fields)?;
+    let open =
+        Open { id, document: open.document, kind: open.kind.clone(), selection: open.selection, export_as_scope: open.export_as_scope, after: None };
+    let after = export_as::scoped(app, open.export_as_scope, |app| confirm(app, &open, &result.fields))?;
     if let Some(record) = app.export_dialogs.0.iter_mut().find(|o| o.id == id) {
         record.after = after;
     }
