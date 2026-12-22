@@ -34,8 +34,23 @@ pub(crate) struct LastExport {
     pub(crate) written: u64,
 }
 
+/// An Export As run: what the export remembers once its file is written.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Scope {
+    pub(crate) use_artboards: bool,
+    /// `UiState::svg_options_generation` when the choices were confirmed, kept through every question the export asks:
+    /// SVG Options confirmed directly since then stay the default.
+    pub(crate) svg_generation: u64,
+}
+
+impl Scope {
+    pub(crate) fn new(app: &VectorcraftApp, use_artboards: bool) -> Self {
+        Self { use_artboards, svg_generation: app.ui.svg_options_generation }
+    }
+}
+
 /// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
-pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
+pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<Scope>, run: impl FnOnce(&mut VectorcraftApp) -> T) -> T {
     let previous = std::mem::replace(&mut app.export_as_scope, scope);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(app)));
     app.export_as_scope = previous;
@@ -44,15 +59,15 @@ pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl
 
 /// Run `write`, and number it when it belongs to Export As (`scope`). The number is taken as the write starts, on the
 /// thread that writes, so the successful write that started last is the one [`remember`] keeps and no write waits for another.
-pub(crate) fn record_write<T, E>(scope: Option<bool>, write: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E> {
+pub(crate) fn record_write<T, E>(scope: Option<Scope>, write: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let sequence = scope.map(|_| NEXT.fetch_add(1, Ordering::Relaxed));
     write().map(|written| (written, sequence))
 }
 
-pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) {
-    if let Some(use_artboards) = scope
+pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<Scope>, format: &str, written: u64) {
+    if let Some(Scope { use_artboards, .. }) = scope
         && app.ui.export_as_last.as_ref().is_none_or(|last| last.written < written)
     {
         app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards, written });
@@ -127,8 +142,8 @@ fn summary(fields: &DialogFields) -> String {
     }
 }
 
-/// Open the dialog on `format` (an id or extension, default PNG); `p` may preset `useArtboards`
-/// and `range`.
+/// Open the dialog on `format` (an id or extension); `p` may preset `useArtboards` and `range`. A `format` or
+/// `useArtboards` left out starts as in the last Export As that wrote its file, else as PNG and off.
 pub fn open(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) {
     if let Err(e) = open_dialog(app, format, p) {
         app.status(e);
@@ -203,7 +218,8 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
         require_source(app, document)?;
         io::export_path(app, None, f, move |app, path| {
             require_source(app, document)?;
-            scoped(app, Some(use_artboards), |app| options_or_write(app, f, plugin, path, pages))
+            let scope = Scope::new(app, use_artboards);
+            scoped(app, Some(scope), |app| options_or_write(app, f, plugin, path, pages))
         })
     })))
 }

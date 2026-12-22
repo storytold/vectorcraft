@@ -72,7 +72,8 @@ pub(crate) struct Open {
     pub kind: Export,
     /// Whether Export Selection opened it: OK then writes the selection alone.
     pub selection: bool,
-    export_as_scope: Option<bool>,
+    /// The Export As run that opened it.
+    export_as_scope: Option<export_as::Scope>,
     /// What runs once the dialog has closed after an OK; empty for a dialog that was cancelled.
     pub after: After,
 }

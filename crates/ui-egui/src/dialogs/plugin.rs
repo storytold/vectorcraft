@@ -440,7 +440,7 @@ pub(crate) enum Opened {
     Export {
         plugin: String,
         export: Value,
-        export_as_scope: Option<bool>,
+        export_as_scope: Option<super::export_as::Scope>,
         /// The drawing the dialog opened on and its revert count then: Export writes that drawing.
         document: Option<(u64, u64)>,
         params: Arc<[Param]>,

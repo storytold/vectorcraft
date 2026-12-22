@@ -697,14 +697,47 @@ fn export_as_remembers_only_successful_choices_and_resets_the_numbered_range() {
 }
 
 #[test]
+fn export_as_refuses_artboard_choices_of_the_wrong_type() {
+    let (mut app, _) = app(3);
+    for (params, reason) in [
+        (json!({"useArtboards": "false"}), "`useArtboards` must be true or false"),
+        (json!({"useArtboards": true, "range": 2}), "`range` must be a string"),
+    ] {
+        assert_eq!(app.run("file.exportAs", params), Err(reason.into()));
+        assert_eq!(kind(&app), None);
+    }
+}
+
+/// An Export As that asked a question carries its scope through the answer: SVG Options confirmed meanwhile stay.
+#[test]
+fn an_export_confirmed_before_newer_svg_options_leaves_them_the_default() {
+    use super::export_as::{Scope, scoped};
+    let (mut app, written) = app(1);
+    let export = |app: &mut VectorcraftApp, scope| {
+        scoped(app, Some(scope), |app| app.run("file.export.svg", json!({"path": "/out/Art.svg", "svg": {"decimals": 1}}))).unwrap();
+        frame(app);
+    };
+    let before = Scope::new(&app, false);
+    app.ui.svg_options = json!({"decimals": 5});
+    app.ui.svg_options_generation += 1;
+    export(&mut app, before);
+    assert_eq!(written.borrow().len(), 1);
+    assert_eq!(app.ui.svg_options["decimals"], 5);
+    let after = Scope::new(&app, false);
+    export(&mut app, after);
+    assert_eq!(app.ui.svg_options["decimals"], 1);
+}
+
+#[test]
 fn an_export_started_while_another_writes_is_the_one_remembered() {
-    use super::export_as::{record_write, remember};
+    use super::export_as::{Scope, record_write, remember};
     let (mut app, _) = app(1);
+    let (slow, quick) = (Some(Scope::new(&app, true)), Some(Scope::new(&app, false)));
     // The second write runs to its end inside the first one, which it must not wait for.
-    let (inner, outer) = record_write(Some(true), || record_write(Some(false), || Ok::<_, String>(()))).unwrap();
+    let (inner, outer) = record_write(slow, || record_write(quick, || Ok::<_, String>(()))).unwrap();
     let (first, second) = (outer.unwrap(), inner.1.unwrap());
-    remember(&mut app, Some(false), "txt", second);
-    remember(&mut app, Some(true), "svg", first);
+    remember(&mut app, quick, "txt", second);
+    remember(&mut app, slow, "svg", first);
     let last = app.ui.export_as_last.as_ref().unwrap();
     assert_eq!((last.format.as_str(), last.use_artboards), ("txt", false));
 }

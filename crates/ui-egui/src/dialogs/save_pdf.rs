@@ -55,7 +55,8 @@ pub(crate) struct SavePdfJob {
     pub(crate) flattener: Option<FlattenOptions>,
     /// Opened from Export Selection: the page is the selection's crop.
     pub(crate) selection: bool,
-    pub(crate) export_as_scope: Option<bool>,
+    /// The Export As run that opened it.
+    pub(crate) export_as_scope: Option<super::export_as::Scope>,
     // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
 }
 
@@ -806,7 +807,8 @@ fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -
     }
     let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
     let p = Value::Object(p);
-    super::export_as::scoped(app, job.export_as_scope.map(|_| !art_bounds), |app| match job.save_mode.as_deref().and_then(SaveMode::of) {
+    let scope = job.export_as_scope.map(|_| super::export_as::Scope::new(app, !art_bounds));
+    super::export_as::scoped(app, scope, |app| match job.save_mode.as_deref().and_then(SaveMode::of) {
         Some(mode) => io::save_pdf_with(app, mode, p, job.suggested_from.as_deref()),
         None if art_bounds => export_art(app, p, job.selection),
         None => io::export_pdf(app, p),
