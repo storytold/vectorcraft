@@ -52,6 +52,7 @@ pub(crate) fn row(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, current: 
         let label = match choice {
             ChosenColor::Named(id) => id.parse::<u8>().ok().map(LayerColor::Preset),
             ChosenColor::Custom => current,
+            _ => return,
         };
         let indices = artboards::renamed_with(app, index);
         set(app, &indices, label);
