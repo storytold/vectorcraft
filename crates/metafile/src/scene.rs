@@ -130,7 +130,8 @@ fn q(v: f32) -> u8 {
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
-    /// leaves out objects outside the region ([`SymbolBoxes::quick`]).
+    /// leaves out objects outside the region ([`SymbolBoxes::quick`],
+    /// [`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     region: Rect,
     /// The format clips (EMF).
@@ -162,7 +163,7 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, region: Rect, clips: bool) -> Self {
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick(),
+            symbols: doc.symbol_boxes().quick().with_brush_art(),
             region,
             clips,
             outline_pen: false,
@@ -241,25 +242,35 @@ impl<'a> Scene<'a> {
         if !force && !n.visible {
             return;
         }
+        // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        let mut off = false;
         if !n.is_layer() && !self.whole_tiles {
-            // Off the region, an object is still written when its type can paint past its box onto the
-            // region.
-            let off = |b: Rect, reach: f64| !overlaps(b.inflate(reach, reach), self.region);
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if off(b, 0.0) && off(b, vectorcraft_effects::type_reach_within(&self.symbols, n)) => return,
+                Some(b) if !overlaps(b, self.region) => {
+                    // Off the region, an object is still written when its type, or the brush art along
+                    // its strokes or those of the objects in it, can paint past its box onto the region.
+                    let reach = vectorcraft_brush::reach_within(n).max(vectorcraft_effects::type_reach_within(&self.symbols, n));
+                    if !overlaps(b.inflate(reach, reach), self.region) {
+                        return;
+                    }
+                    off = true;
+                }
                 None if !n.is_container() => return,
                 _ => {}
             }
         }
-        stroke::note_baked_lobe_fallback(n);
-        self.note_losses(n);
+        if !off {
+            stroke::note_baked_lobe_fallback(n);
+            self.note_losses(n);
+        }
+        let first = self.ops.len();
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
-                    self.shape(n, &path.to_bezpath(), *rule);
+                    self.shape(n, &path.to_bezpath(), *rule, off);
                 }
             }
             NodeKind::Compound { children, rule } => {
@@ -270,7 +281,7 @@ impl<'a> Scene<'a> {
                         bp.extend(path.to_bezpath());
                     }
                 }
-                self.shape(n, &bp, *rule);
+                self.shape(n, &bp, *rule, off);
             }
             NodeKind::Text(_) => {
                 if let Some(o) = vectorcraft_effects::outline_text(n) {
@@ -328,6 +339,16 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        // Art near the region that painted nothing loses nothing.
+        if off && self.painted_since(first) {
+            stroke::note_baked_lobe_fallback(n);
+            self.note_losses(n);
+        }
+    }
+
+    /// Do the operations from the `first` on paint (clips alone do not)?
+    fn painted_since(&self, first: usize) -> bool {
+        self.ops.get(first..).unwrap_or_default().iter().any(|op| !matches!(op, Op::Clip { .. } | Op::Unclip))
     }
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
@@ -392,14 +413,23 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A path's fills and strokes, in paint order.
-    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
+    /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
+    /// them but brush art, is off the region, so only brush art is written.
+    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
         }
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             match item {
+                AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
+                    let first = self.ops.len();
+                    self.brush_stroke(bp, st);
+                    if st.blend != BlendMode::Normal && self.painted_since(first) {
+                        self.warn(BLENDING);
+                    }
+                }
+                _ if off => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if f.blend != BlendMode::Normal {
                         self.warn(BLENDING);
@@ -568,16 +598,7 @@ impl<'a> Scene<'a> {
         if st.blend != BlendMode::Normal {
             self.warn(BLENDING);
         }
-        if st.brush.is_some()
-            && self.nest < MAX_NEST
-            && let Some(art) = self.brush_art(bp, st)
-        {
-            let opacity = self.opacity;
-            self.opacity *= st.opacity.clamp(0.0, 1.0);
-            self.nest += 1;
-            art.iter().for_each(|piece| self.node(piece, true));
-            self.nest -= 1;
-            self.opacity = opacity;
+        if self.brush_stroke(bp, st) {
             return;
         }
         // A pen paints one colour along the path itself: anything else is the stroke's outline,
@@ -604,6 +625,22 @@ impl<'a> Scene<'a> {
             dash: st.dash.clone().filter(|d| d.is_dashed()),
         };
         self.ops.push(Op::Stroke { path: bp.clone(), pen });
+    }
+
+    /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
+    /// brush art (no brush the document has, art nested too deep).
+    fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
+        if st.brush.is_none() || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some(art) = self.brush_art(bp, st) else { return false };
+        let opacity = self.opacity;
+        self.opacity *= st.opacity.clamp(0.0, 1.0);
+        self.nest += 1;
+        art.iter().for_each(|piece| self.node(piece, true));
+        self.nest -= 1;
+        self.opacity = opacity;
+        true
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {

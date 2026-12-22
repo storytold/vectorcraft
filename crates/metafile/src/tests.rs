@@ -449,6 +449,62 @@ fn type_whose_miter_spike_reaches_the_region_is_written() {
     }
 }
 
+/// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
+/// onto the region, is written as that brush art, with clips (EMF) and without: alone, in a group,
+/// as a compound path and as a symbol's art. Its blue fill, which is off the region, is left out. So
+/// is the whole path without its brush, and where the nib stops short of the region. A path left
+/// out gives no note about its blending mode.
+#[test]
+fn a_path_whose_brush_art_reaches_the_region_is_written() {
+    let cases = [
+        ("path", -7.0, true, true),
+        ("group", -7.0, true, true),
+        ("compound path", -7.0, true, true),
+        ("symbol", -7.0, true, true),
+        ("unbrushed path", -7.0, false, false),
+        ("short path", -15.0, true, false),
+        ("short symbol", -15.0, true, false),
+    ];
+    for (what, right, brushed, written) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut n = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue(), red(), 1.0);
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        let n = match what {
+            "group" => Node::group(NodeId(0), vec![Arc::new(n)]),
+            "compound path" => {
+                let (blend, appearance) = (n.blend, n.appearance.clone());
+                let rule = craft_geom::FillRule::NonZero;
+                let mut c = Node::new(NodeId(0), NodeKind::Compound { children: vec![Arc::new(n)], rule });
+                (c.blend, c.appearance) = (blend, appearance);
+                c
+            }
+            "symbol" | "short symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
+            }
+            _ => n,
+        };
+        add(&mut d, n);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert_eq!(!fills.is_empty(), written, "{what}, clipping={clipping}: {ops:?}");
+            assert!(fills.iter().all(|(_, rgb)| *rgb == [255, 0, 0]), "{what}, clipping={clipping}: {fills:?}");
+            assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. })), "{what}, clipping={clipping}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), written, "{what}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `MoveToEx`
 /// per contour of the reading's glyphs in EMF, more polygons in WMF.
 #[test]

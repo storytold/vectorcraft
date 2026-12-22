@@ -1605,6 +1605,76 @@ fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
     }
 }
 
+/// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
+/// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
+/// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
+/// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
+/// brush art. A path left out gives no note about its blending mode.
+#[test]
+fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
+    let cases = [
+        ("path", -7.0, true, true),
+        ("group", -7.0, true, true),
+        ("compound path", -7.0, true, true),
+        ("symbol", -7.0, true, true),
+        ("unbrushed path", -7.0, false, false),
+        ("short path", -15.0, true, false),
+        ("short group", -15.0, true, false),
+        ("short symbol", -15.0, true, false),
+    ];
+    for (what, right, brushed, written) in cases {
+        let mut d = Document::new(200.0, 100.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let mut n = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue, red, 1.0);
+        n.blend = vectorcraft_color::BlendMode::Multiply;
+        if brushed {
+            n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        }
+        let n = match what {
+            "group" | "short group" => {
+                let blend = n.blend;
+                let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                g.blend = blend;
+                g
+            }
+            "compound path" => {
+                let (blend, appearance) = (n.blend, n.appearance.clone());
+                let rule = craft_geom::FillRule::NonZero;
+                let mut c = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(n)], rule });
+                (c.blend, c.appearance) = (blend, appearance);
+                c
+            }
+            "symbol" | "short symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
+            }
+            _ => n,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+
+        let out = export(&d, &DxfOptions { crop: true, ..opts(&d) }).unwrap();
+        let colors: std::collections::BTreeSet<String> = entities(&out).iter().filter_map(|e| get(e, 420).map(|c| c.trim().to_string())).collect();
+        assert_eq!(colors.iter().map(String::as_str).collect::<Vec<_>>(), if written { vec!["16711680"] } else { vec![] }, "{what}");
+        assert_eq!(!entities(&out).is_empty(), written, "{what}");
+        assert_eq!(out.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}: {:?}", out.warnings);
+
+        // A group written as a block is an INSERT, and one that writes nothing gives no note.
+        let blocks = export(&d, &DxfOptions { crop: true, group_blocks: true, ..opts(&d) }).unwrap();
+        assert_eq!(!entities(&blocks).is_empty(), written, "{what}, as a block");
+        assert_eq!(blocks.warnings.iter().any(|w| w.contains("blending modes")), written, "{what}, as a block: {:?}", blocks.warnings);
+
+        let editable = export(&d, &DxfOptions { crop: true, preserve: Preserve::Editability, ..opts(&d) }).unwrap();
+        assert!(entities(&editable).is_empty(), "{what}: {:?}", kinds(&editable));
+    }
+}
+
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
 #[test]
 fn a_stained_instance_is_written_in_its_stained_color() {

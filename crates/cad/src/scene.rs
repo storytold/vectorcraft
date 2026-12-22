@@ -529,7 +529,8 @@ struct LayerFlags {
 pub(crate) struct Scene<'a> {
     doc: &'a Document,
     /// The art boxes of `doc`'s symbols, which the walk measures symbol instances by when it
-    /// crops to the region ([`SymbolBoxes::quick`]).
+    /// crops to the region ([`SymbolBoxes::quick`]), with the brush art that is written
+    /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     o: &'a DxfOptions,
     /// Document space → drawing units (y up, origin at the region's bottom-left).
@@ -575,9 +576,10 @@ impl<'a> Scene<'a> {
     pub fn new(doc: &'a Document, o: &'a DxfOptions) -> Self {
         let k = o.scale / o.unit.points();
         let r = o.region;
+        let symbols = doc.symbol_boxes().quick();
         Self {
             doc,
-            symbols: doc.symbol_boxes().quick(),
+            symbols: if o.preserve == Preserve::Appearance { symbols.with_brush_art() } else { symbols },
             o,
             to_dxf: Affine::new([k, 0.0, 0.0, -k, -r.x0 * k, r.y1 * k]),
             k,
@@ -691,15 +693,25 @@ impl<'a> Scene<'a> {
         if !force && !n.visible && !layer {
             return;
         }
+        // Whether the visual box of `n` is off the region, so only what paints past it is written.
+        let mut off = false;
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) => return,
+                Some(b) if !overlaps(b, self.o.region) => {
+                    if !self.paints_past_onto_region(n, b) {
+                        return;
+                    }
+                    off = true;
+                }
                 None if !n.is_container() => return,
                 _ => {}
             }
         }
-        stroke::note_baked_lobe_fallback(n);
-        self.note_losses(n);
+        if !off {
+            stroke::note_baked_lobe_fallback(n);
+            self.note_losses(n);
+        }
+        let first = self.next;
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
@@ -715,7 +727,7 @@ impl<'a> Scene<'a> {
             NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {
-                    self.shape(n, &path.to_bezpath(), *rule);
+                    self.shape(n, &path.to_bezpath(), *rule, off);
                 }
             }
             NodeKind::Compound { children, rule } => {
@@ -726,7 +738,7 @@ impl<'a> Scene<'a> {
                         bp.extend(path.to_bezpath());
                     }
                 }
-                self.shape(n, &bp, *rule);
+                self.shape(n, &bp, *rule, off);
             }
             NodeKind::Text(t) => self.text(n, t),
             NodeKind::Image(im) => match vectorcraft_doc::image_quad::nearest_affine(n) {
@@ -793,20 +805,27 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        // Art near the region that wrote no entity loses nothing.
+        if off && self.next > first {
+            stroke::note_baked_lobe_fallback(n);
+            self.note_losses(n);
+        }
     }
 
-    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
-    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
-    /// again one by one. Type written as text entities counts its glyphs alone, as a text entity
-    /// has no stroke.
-    fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+    /// Can the type in `n` ([`vectorcraft_effects::type_reach_within`]) or the brush art along its
+    /// strokes ([`vectorcraft_brush::reach_within`]) paint onto the region past the visual box `b`
+    /// of `n`, which is off it? The pieces of outlined type and of brush art are tested again one by
+    /// one. Type written as text entities counts its glyphs alone, as a text entity has no stroke,
+    /// and brush art counts only where it is written ([`Preserve::Appearance`]).
+    fn paints_past_onto_region(&self, n: &Node, b: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && !self.outlines_type(t)
         {
             let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
             return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
         }
-        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        let brush = if self.o.preserve == Preserve::Appearance { vectorcraft_brush::reach_within(n) } else { 0.0 };
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n).max(brush);
         reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
     }
 
@@ -842,12 +861,18 @@ impl<'a> Scene<'a> {
     /// entities keep their coordinates. A group that writes no entity writes no block.
     fn group_block(&mut self, n: &Node, children: &[std::sync::Arc<Node>], clip: bool) {
         let (record, begin, end, insert) = (self.handle(), self.handle(), self.handle(), self.handle());
+        let after = self.next;
         let outer = std::mem::replace(&mut self.e, Codes::new(self.o.version.into()));
         let owner = std::mem::replace(&mut self.owner, record);
         self.children(children, clip);
         let entities = std::mem::replace(&mut self.e, outer).into_string();
         self.owner = owner;
         if entities.is_empty() {
+            // The block's handles are free again when nothing took one after them, so a group that
+            // writes nothing does not count as written ([`Self::node`]).
+            if self.next == after {
+                self.next = record.0;
+            }
             return;
         }
         let long = self.o.version.r2000();
@@ -984,13 +1009,18 @@ impl<'a> Scene<'a> {
         name
     }
 
-    /// A path's fills and strokes, in paint order.
-    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
+    /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
+    /// them but brush art, is off the region, so only brush art is written.
+    fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
         }
         for item in &n.appearance.items {
             match item {
+                AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
+                    self.brush_stroke(bp, st);
+                }
+                _ if off => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if let Some(rgb) = self.paint_rgb(&f.paint) {
                         let style = self.style(rgb, f.opacity, None, None);
@@ -1014,20 +1044,10 @@ impl<'a> Scene<'a> {
         st: &StrokeLayer,
         outline: impl FnOnce(&PathData, FillRule, &StrokeLayer) -> PathData,
     ) {
-        let appearance = self.o.preserve == Preserve::Appearance;
-        if appearance
-            && st.brush.is_some()
-            && self.nest < MAX_NEST
-            && let Some(art) = self.brush_art(bp, st)
-        {
-            let opacity = self.opacity;
-            self.opacity *= st.opacity.clamp(0.0, 1.0);
-            self.nest += 1;
-            art.iter().for_each(|piece| self.node(piece, true));
-            self.nest -= 1;
-            self.opacity = opacity;
+        if self.brush_stroke(bp, st) {
             return;
         }
+        let appearance = self.o.preserve == Preserve::Appearance;
         let Some(rgb) = self.paint_rgb(&st.paint) else { return };
         let plain = stroke::is_plain(st);
         // A linetype has no phase: dashes that start part way into their pattern need outlines. A
@@ -1071,6 +1091,22 @@ impl<'a> Scene<'a> {
         if stroke::centered_stroke_loses_inner_lobe(&line, &st, width) {
             self.warn(STROKE_TRIMMED_LOBES);
         }
+    }
+
+    /// Write stroke `st` along `bp` as its brush art, piece by piece. `false`: it is not written as
+    /// brush art (no brush the document has, [`Preserve::Editability`], art nested too deep).
+    fn brush_stroke(&mut self, bp: &BezPath, st: &StrokeLayer) -> bool {
+        if self.o.preserve != Preserve::Appearance || st.brush.is_none() || self.nest >= MAX_NEST {
+            return false;
+        }
+        let Some(art) = self.brush_art(bp, st) else { return false };
+        let opacity = self.opacity;
+        self.opacity *= st.opacity.clamp(0.0, 1.0);
+        self.nest += 1;
+        art.iter().for_each(|piece| self.node(piece, true));
+        self.nest -= 1;
+        self.opacity = opacity;
+        true
     }
 
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
