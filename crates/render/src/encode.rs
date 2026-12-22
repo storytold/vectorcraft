@@ -391,18 +391,20 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
     ) -> Option<Rect> {
         if art.clips() {
             let clip = art.children().and_then(|ch| ch.first());
-            // The clipping object's stroke and its effects paint outside the clip; a path's stroke
-            // without effects is already in each contour's bounds, and type's contours are its glyphs.
+            // The clipping object's stroke, a type frame's paint and their effects paint outside the
+            // clip; a path's stroke without effects is already in each contour's bounds, and type's
+            // contours are its glyphs.
             fn has_effects(c: &Node) -> bool {
                 c.appearance.effects.iter().any(|e| e.visible)
                     || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
                     || c.children().into_iter().flatten().any(|c| c.visible && has_effects(c))
             }
-            let painted = clip
-                .and_then(|c| c.clip_paint().stroke)
-                .filter(|c| has_effects(c) || crate::node_checks::holds_type(c))
-                .and_then(|c| fx::export_cull_bounds(symbols, &c))
-                .and_then(&mut *keep);
+            let paint = clip.map(|c| c.clip_paint()).unwrap_or_default();
+            let stroke = paint.stroke.filter(|c| has_effects(c) || crate::node_checks::holds_type(c));
+            let painted = [paint.background, stroke]
+                .iter()
+                .flatten()
+                .fold(None, |acc, c| craft_geom::union_opt(acc, fx::export_cull_bounds(symbols, c).and_then(&mut *keep)));
             // Art that clips draws only inside its clipping path: each contour of that path is tested on its own.
             let contours = match clip {
                 Some(clip) if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::effects::needs_bake(clip) => {
@@ -558,9 +560,12 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                         None => return members,
                     },
                 };
+                let mut measure = |p: &Node| {
+                    if fx::export_measures_letters(symbols, p) { fx::export_cull_bounds(symbols, p) } else { fx::cull_bounds(symbols, p) }
+                };
                 crate::bounds::container_result_pieces(n, &items)
                     .filter(|c| crate::bounds::result_piece_paints(c))
-                    .fold(members, |acc, c| craft_geom::union_opt(acc, piece_bounds(c, keep, &mut |p| fx::cull_bounds(symbols, p))))
+                    .fold(members, |acc, c| craft_geom::union_opt(acc, piece_bounds(c, keep, &mut measure)))
             }
             // The clip region and each object a clipping layer's Pathfinder result draws are tested
             // against `rect` on their own, measured as `drawn_bounds_with` measures the layer.

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, LineJoin, Node, NodeKind, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, LineJoin, Node, NodeKind, Symbol, TextKind, TextObject};
 
 use super::{Renderer, art_bounds, art_bounds_on};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
@@ -80,7 +80,7 @@ fn turned_and_stretched_type_is_measured_by_its_letters() {
     let mut d = page();
     let mut n = type_at(&mut d, 0.0, "HOME", letters(Some(LineJoin::Miter)));
     if let NodeKind::Text(t) = &mut n.kind {
-        t.xf = Affine::translate((80.0, 40.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(1.2, 0.7) * Affine::translate((0.0, -80.0));
+        t.xf = Affine::translate((80.0, 120.0)) * Affine::rotate(0.4) * Affine::scale_non_uniform(1.2, 0.7);
     }
     ends_with_the_paint(&holding(d, n), "turned and stretched");
 }
@@ -133,6 +133,9 @@ fn blank_type_adds_nothing_to_the_arts_bounds() {
     let blank = type_at(&mut d, 200.0, "   ", letters(Some(LineJoin::Miter)));
     let square = black_rect(&mut d, Rect::new(10.0, 10.0, 20.0, 20.0));
     assert_eq!(art_bounds(&holding(d.clone(), blank.clone())), None, "blank type alone draws nothing");
+    let mut widened = blank.clone();
+    widened.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200}), visible: true });
+    assert_eq!(art_bounds(&holding(d.clone(), widened)), None, "nor does it with a geometry effect");
     let alone = art_bounds(&holding(d.clone(), square.clone()));
     assert!(alone.is_some());
     assert_eq!(art_bounds(&holding(holding(d, square), blank)), alone);
@@ -173,6 +176,17 @@ fn culling_keeps_room_for_miters_after_an_export_measured_the_letters() {
     assert_eq!(art_bounds_on(&d, PAGE), Some(whole));
 }
 
+/// `d` with `clip` clipping its first layer, which has a Pathfinder effect.
+fn clipping_layer(d: Document, clip: Node) -> Document {
+    let mut d = holding(d, clip);
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    if let NodeKind::Layer { clip, .. } = &mut layer.kind {
+        *clip = true;
+    }
+    layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    d
+}
+
 /// A clipping layer with a Pathfinder effect is measured on an artboard by the letters its clipping
 /// type shows and by their strokes.
 #[test]
@@ -181,15 +195,30 @@ fn clipping_type_in_a_pathfinder_layer_counts_its_stroke_on_an_artboard() {
     let box_of = |stroke| {
         let mut d = page();
         let clip = type_at(&mut d, 60.0, "HOME", CharStyle { fill: Paint::None, ..letters(stroke) });
-        let mut d = holding(d, clip);
-        let layer = Arc::make_mut(&mut d.layers[0]);
-        if let NodeKind::Layer { clip, .. } = &mut layer.kind {
-            *clip = true;
-        }
-        layer.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
-        art_bounds_on(&d, PAGE).unwrap()
+        art_bounds_on(&clipping_layer(d, clip), PAGE).unwrap()
     };
     let (plain, stroked) = with_fonts_unchanged(|| (box_of(None), box_of(Some(LineJoin::Round))));
     let half = 5.0 - 1.0 / SCALE;
     assert!(stroked.inflate(-half, -half).contains_rect(plain), "the stroke reaches 5 pt past {plain:?}: {stroked:?}");
+}
+
+/// The painted frame of clipping area type draws outside the letters it clips to, also when the type
+/// is blank and clips everything away.
+#[test]
+fn the_painted_frame_of_clipping_type_counts() {
+    let _fonts = fonts_steady();
+    let frame = Rect::new(40.0, 40.0, 240.0, 160.0);
+    for text in ["HO", " "] {
+        let mut d = page();
+        let mut clip = type_at(&mut d, 60.0, text, CharStyle { fill: Paint::None, ..letters(None) });
+        if let NodeKind::Text(t) = &mut clip.kind {
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        }
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip.clone())], clip: true });
+        ends_with_the_paint(&holding(d.clone(), group), &format!("a clip group of {text:?}"));
+        let on = with_fonts_unchanged(|| art_bounds_on(&clipping_layer(d.clone(), clip.clone()), PAGE));
+        assert!(on.is_some_and(|b| b.contains_rect(frame)), "{text:?} on an artboard: {on:?}");
+    }
 }

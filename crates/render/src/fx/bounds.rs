@@ -1259,8 +1259,10 @@ fn object_cull_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, pain
             .fold(None, |acc, c| craft_geom::union_opt(acc, cull_bounds_in(symbols, c, after_reshape, false, painted_results, work))),
         Some(r) => r.visual_bounds_with(symbols),
         None => None,
-    }
-    .or_else(|| own_box(symbols, n))?;
+    };
+    // Blank type still paints nothing once its geometry effects ran.
+    let blank = work.letters.get() && reshaped.is_some() && matches!(n.kind, NodeKind::Text(_));
+    let b = if blank { b } else { b.or_else(|| own_box(symbols, n)) }?;
     let a = match &reshaped {
         Some(r) if after_reshape => reshaped_art_effects_reach(symbols, n, r),
         _ => art_effects_reach(symbols, n),
