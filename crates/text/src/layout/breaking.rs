@@ -711,7 +711,7 @@ pub(super) fn break_line_with_mojikumi<'k>(
             return settle(tabbed, checks(back), (cluster_end, false), &breaks);
         }
         // Only a legal boundary adds or removes spacing when this cluster ends the line.
-        let end_credit = if may_end_after(g, cluster_end, kinsoku) { line_end_credit(g, line_end, cluster_end) } else { 0.0 };
+        let end_credit = candidate_end_credit(g, line_end, cluster_end, kinsoku);
         // Once the line holds a tab and is measured as drawn, it reads on while the least it can be
         // drawn at fits, and where it ends is settled then. That least is its glyphs other than the
         // tabs and, while no glyph steps back, the stop its tabs reach: each tab then goes to a later
@@ -931,6 +931,10 @@ fn line_end_credit(g: &[SGlyph], line_end: &[f64], end: usize) -> f64 {
         (Some(&credit), Some(gl)) if credit.is_finite() => credit.min(gl.adv.max(0.0)),
         _ => 0.0,
     }
+}
+
+fn candidate_end_credit(g: &[SGlyph], line_end: &[f64], end: usize, kinsoku: KinsokuRules<'_>) -> f64 {
+    if may_end_after(g, end, kinsoku) { line_end_credit(g, line_end, end) } else { 0.0 }
 }
 
 fn ends_at_paragraph_or_return(g: &[SGlyph], end: usize) -> bool {
