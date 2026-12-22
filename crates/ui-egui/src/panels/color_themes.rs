@@ -589,7 +589,8 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
         TextField::search(tl!("Find"), Bind::bound(&mut find)).show(ui);
         app.ui.color_themes_panel.find = find;
     }
-    let rows: Vec<(String, Vec<Color>)> = shown_themes(app).map(|t| (t.name.clone(), t.colors.clone())).collect();
+    // Only the rows the list draws need owned thumbnail colours.
+    let rows: Vec<&ColorTheme> = shown_themes(app).collect();
     if app.session.prefs.color_themes.is_empty() {
         Notice::new(Tone::Neutral, tl!("No saved themes")).lines([tl!("Make a theme on Create and save it.")]).show(ui);
     } else if rows.is_empty() {
@@ -602,8 +603,8 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
             .select(craft::ui::contract::SelectMode::Single)
             .selection(Bind::given(selection))
             .row_menu()
-            .show_items(ui, &keyed(&rows, |(name, _)| name.clone()), &mut |name, icx| {
-                let colors = rows[icx.at].1.clone();
+            .show_items(ui, &keyed(&rows, |theme| theme.name.clone()), &mut |name, icx| {
+                let colors = rows[icx.at].colors.clone();
                 ListRow::new(name.clone()).thumb(ThumbSize::Small, move |cx, rect| {
                     let w = rect.width() / colors.len().max(1) as f32;
                     cx.data_shapes(colors.iter().enumerate().map(|(i, c)| {

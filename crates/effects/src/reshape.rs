@@ -1008,7 +1008,7 @@ fn filled_stroke<E>(piece: &Node, ap: &mut Appearance, reserve: &impl Fn(usize) 
     let AppearanceItem::Stroke(st) = ap.items.remove(i) else { return Ok(None) };
     let Some(path) = piece.stroke_path() else { return Ok(None) };
     let path = PathData::from_bezpath(&path);
-    let region = crate::stroke::outline_region(&path, FillRule::NonZero, &st);
+    let region = crate::geometry::live_outline_region(&path, FillRule::NonZero, &st);
     if region.is_empty() {
         return Ok(None);
     }
@@ -1331,10 +1331,11 @@ fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, 
     }
 }
 
-/// Type `t` in a clip group's clipping path as its outlines ([`outline_text`]) with its
-/// visibility, or with geometry effects as a path of the region they give it, which is what
-/// [`crate::clip_outline`] clips by.
-pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
+/// Type `t` in a clipping path as the outlines used by container geometry effects, with glyphs
+/// and bars together in each run path and frame paint excluded, projected onto its plane when it
+/// has one, with `t`'s visibility. When the type's own geometry effects apply, the result is
+/// instead the path of the region they give it. `None` when `t` is not type or has no outlines.
+pub fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }
@@ -1343,6 +1344,17 @@ pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
         project_leaves(&mut o, &h, None);
     }
     Some(Node { visible: t.visible, ..o })
+}
+
+/// The type's flat outlines before its own geometry effects reshape its clipping region.
+pub fn clipping_text_runs(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    if is_similarity(t.xf) {
+        return outline_text_with_frame(n, false);
+    }
+    let mut glyphs = n.clone();
+    clear_clipping_text_paint(&mut glyphs);
+    outline_text_with_frame(&glyphs, false)
 }
 
 /// Clipping path `clip` of a clip group as a clipping path of the region it clips to
@@ -1545,9 +1557,7 @@ pub(crate) fn knockout_inside(m: &mut Node, inner: &mut Node) {
     }
 }
 
-/// The inner glyph clip in a wrapper made by [`paint_type_clip`]: it keeps the container's id,
-/// while background frame artwork and character strokes keep the clipping text's id outside it.
-/// The inner region determines clipping geometry; the surrounding paint does not enlarge it.
+/// The inner glyph clip in a temporary wrapper whose pieces share IDs with their source.
 pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -1564,13 +1574,18 @@ pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
 /// outside the clip do not widen them.
 pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
     fn holds(n: &Node) -> bool {
-        painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
+        n.clip_paint_bounds().is_some() || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| holds(c))
     }
     fn unwrap(n: &mut Node) {
         if let Some(inner) = painted_clip_inner(n) {
             let mut inner = inner.clone();
             inner.visible = n.visible;
             *n = inner;
+        }
+        if let Some(bounds) = n.clip_paint_bounds().cloned()
+            && let Some(children) = n.children_mut()
+        {
+            children.retain(|child| !bounds.excludes(child.id));
         }
         for c in n.children_mut().into_iter().flatten() {
             if holds(c) {
@@ -1873,8 +1888,8 @@ fn as_art_opts(
     // Type and symbols in perspective: the art projected onto their plane.
     if let Some(h) = n.projection() {
         project_leaves(&mut art, &h, paint_doc);
-        if supplied_type {
-            project_instances(&mut art, &h);
+        if supplied_type || matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+            project_instances(&mut art, &h, &|_| {});
         }
     }
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
@@ -2083,13 +2098,20 @@ pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&D
     project_art(art, h, doc, false, None);
 }
 
-/// Draw the symbol instances in `n`, at any depth of its groups, through `h`.
-fn project_instances(n: &mut Node, h: &craft_geom::Homography) {
+/// Draw the symbol instances in `n` through `h` and call `projected` on each instance that moves.
+fn project_instances(n: &mut Node, h: &craft_geom::Homography, projected: &dyn Fn(&mut Node)) {
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-        n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(h.to_array()), ..Default::default() }));
-    } else if matches!(n.kind, NodeKind::Group { .. }) {
+        let projection = match n.projection() {
+            Some(existing) => h.checked_then_after(&existing).and_then(|map| craft_geom::Homography::from_array(map.to_array())),
+            None => Some(*h),
+        };
+        if let Some(projection) = projection {
+            n.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection.to_array()), ..Default::default() }));
+            projected(n);
+        }
+    } else if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         for c in n.children_mut().into_iter().flatten() {
-            project_instances(Arc::make_mut(c), h);
+            project_instances(Arc::make_mut(c), h, projected);
         }
     }
 }
@@ -2109,14 +2131,24 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
 }
 
 /// [`project_leaves`], the linked opacity mask of `art` itself included when `own`.
+/// In that case `art` is mask artwork, so its symbol instances follow the projection too.
 fn project_art(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, own: bool, reserve: Option<ReserveArtwork<'_>>) {
     project_paths(art, h);
+    let project_symbol_mask = |symbol: &mut Node| {
+        if reserve.is_none_or(|charge| charge(0)) {
+            project_placed_mask(symbol, h, doc, reserve);
+        }
+    };
+    if own {
+        project_instances(art, h, &project_symbol_mask);
+    }
     each_linked_mask_mut(art, own, 0, &mut |m| {
         if reserve.is_some_and(|charge| !charge(0)) {
             return;
         }
         *m = outlined_mask_art(doc, m, reserve);
         project_paths(m, h);
+        project_instances(m, h, &project_symbol_mask);
         project_image_masks(m, h, doc, reserve);
     });
     project_image_masks(art, h, doc, reserve);
@@ -2131,19 +2163,21 @@ fn project_image_masks(art: &mut Node, h: &craft_geom::Homography, doc: Option<&
         return;
     }
     match &mut art.kind {
-        NodeKind::Image(_) => {
-            if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
-                let a = Arc::make_mut(&mut m.art);
-                *a = outlined_mask_art(doc, a, reserve);
-                project_art(a, h, doc, true, reserve);
-            }
-        }
+        NodeKind::Image(_) => project_placed_mask(art, h, doc, reserve),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             for c in children.iter_mut() {
                 project_image_masks(Arc::make_mut(c), h, doc, reserve);
             }
         }
         _ => {}
+    }
+}
+
+fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>, reserve: Option<ReserveArtwork<'_>>) {
+    if let Some(m) = art.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| m.linked) {
+        let a = Arc::make_mut(&mut m.art);
+        *a = outlined_mask_art(doc, a, reserve);
+        project_art(a, h, doc, true, reserve);
     }
 }
 
@@ -3211,7 +3245,10 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     let Some(mut members) = art.children().cloned() else { return art_cost(art) };
     // A layer's ruler guides are not copied: they stay above the copies, once.
     let guides = members.split_off(Node::guide_run_start(&members));
-    let original = Node::group(art.id, members);
+    let mut original = Node::group(art.id, members);
+    if let Some(bounds) = art.clip_paint_bounds() {
+        original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
+    }
     let mut made = copy_cost(&original);
     let mut nodes = original.count_with_masks();
     if !vectorcraft_doc::live::reserve_placement_work(|| nodes) {
@@ -3250,6 +3287,9 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     placements.extend(guides);
     if let Some(children) = art.children_mut() {
         *children = placements;
+    }
+    if let Some(extras) = art.extras_if_any() {
+        extras.clip_paint_bounds = None;
     }
     made
 }
@@ -4394,6 +4434,7 @@ fn group_marks(
             // A clip group whose clipping type's strokes paint around it is measured as that clip
             // group: the strokes outside the clip do not widen it ([`clip_bounds`]).
             let inner = painted_clip_inner(n);
+            let stored = n.clip_paint_bounds();
             let clip_index = inner.and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner))).or((*clip).then_some(0));
             let skip = children.len().saturating_sub(n.editing_children().len());
             let (mut bounds, mut held) = (None, false);
@@ -4405,7 +4446,11 @@ fn group_marks(
                 }
                 at.pop();
                 // Only members measured in the bounds hold the group's gradients in place.
-                let counts = if let Some(index) = clip_index { i == index } else { i >= skip && (c.visible || !layer) };
+                let counts = if let Some(index) = clip_index {
+                    i == index
+                } else {
+                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes(c.id))
+                };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
                     held |= h;
@@ -5067,6 +5112,26 @@ mod review11_marks {
         assert!(actual.unwrap().width() < 200.0);
         let empty = Node::group(NodeId(4), vec![]);
         assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+
+        let mut frame = Node::group(NodeId(5), vec![shape(10, Rect::new(0.0, 0.0, 200.0, 100.0))]);
+        frame.set_clips(true);
+        let frame = Arc::new(frame);
+        let paint = Arc::new(Node::group(NodeId(11), vec![Arc::clone(&frame)]));
+        let glyphs = shape(6, Rect::new(20.0, 20.0, 40.0, 60.0));
+        let mut inner = Node::group(NodeId(7), vec![glyphs]);
+        inner.set_clips(true);
+        let later_art = shape(8, Rect::new(50.0, 10.0, 80.0, 25.0));
+        let mut wrapper = Node::group(NodeId(9), vec![paint, Arc::new(inner), later_art]);
+        wrapper.extras_mut().clip_paint_bounds = Some(Box::new(vectorcraft_doc::ClipPaintBounds { clip: NodeId(7), paint: vec![NodeId(11)] }));
+        let expected = Some(Rect::new(20.0, 10.0, 80.0, 60.0));
+        assert_eq!(clip_bounds(&wrapper), expected);
+        wrapper.children_mut().unwrap()[0] = frame;
+        wrapper.extras_mut().clip_paint_bounds.as_mut().unwrap().paint[0] = NodeId(5);
+        assert_eq!(clip_bounds(&wrapper), expected);
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        let shapes = crate::group::member_shapes(None, &wrapper);
+        assert_eq!(shapes.len(), 2);
+        assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
     }
 }
 
@@ -5110,6 +5175,23 @@ mod row_effect_transfer_tests {
                 assert!(result.is_ok() && inlines.get() == 1, "affordable runs reach the inline placement");
             }
         }
+    }
+
+    #[test]
+    fn projected_symbol_keeps_nested_instance_on_its_plane() {
+        let child = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "inner".into(), xf: Affine::IDENTITY });
+        let art = Node::group(NodeId(3), vec![Arc::new(child)]);
+        let mut outer = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "outer".into(), xf: Affine::IDENTITY });
+        let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+        outer.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(projection), ..Default::default() }));
+        let result = reshape(None, &outer, Some(&art)).unwrap();
+        let mut nested = Vec::new();
+        result.walk(&mut |node| {
+            if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+                nested.push(node.projection().map(|h| h.to_array()));
+            }
+        });
+        assert_eq!(nested, vec![Some(projection)]);
     }
 
     #[test]

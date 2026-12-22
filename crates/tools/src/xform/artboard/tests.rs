@@ -127,6 +127,14 @@ fn moving_snaps_to_other_artboards_with_smart_guides() {
     // Left edge 3 pt right of artboard 1's right edge (500) → lands on it.
     assert_eq!(drag_board2(&c, &mut t, -97.0, 0.0)["dx"], -100.0);
     assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { color, .. } if *color == crate::guides::MAGENTA)));
+    let drag = ev(PointerKind::Drag, 603.0, 100.0);
+    c.smart_guides = false;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -97.0);
+    let shift_drag = ev(PointerKind::Drag, 603.0, 100.0).with_mods(Mods { shift: true, ..Default::default() });
+    assert_eq!(preview_params(&t.pointer(&c, &shift_drag))["dx"], -97.0);
+    assert!(t.guides.is_empty());
+    c.smart_guides = true;
+    assert_eq!(preview_params(&t.pointer(&c, &drag))["dx"], -100.0);
     t.pointer(&c, &ev(PointerKind::Up, 603.0, 100.0));
     assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Line { .. })), "guides go away on release");
     c.smart_guides = false;
