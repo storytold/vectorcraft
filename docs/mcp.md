@@ -11046,7 +11046,7 @@ shapes keep their size and move as far as the center of the boundary's bounds mo
 and effects keep their size. Fixed Tile Count fits the steps to the new boundary. A stretch is refused and changes
 nothing if it would take a valid layout past the work limit or leave its boundary without usable area. Turns,
 skews and reflections transform the whole Repeater, as does any transform of another geometry or of a Template Repeater, and so do
-`artboard.setProps {scaleArt}` and the arrange commands that resize art.
+`artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
 An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
 With `objects: false` no boundary resizes,
 so `repeaterExtent` does not apply. The journal and Transform Again keep

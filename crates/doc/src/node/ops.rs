@@ -825,6 +825,23 @@ impl Node {
         }
     }
 
+    /// Scale this node's own strokes and effects by `k`, the mean scale of `a`, when `sc` scales strokes.
+    /// A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
+    /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
+    fn scale_strokes_and_effects(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
+        let Some(k) = k.filter(|_| sc.strokes) else { return };
+        if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
+            return;
+        }
+        self.appearance.scale_strokes(k);
+        if let Some(f) = sc.effects {
+            self.appearance.scale_effects(k, f);
+        }
+        if sc.symbol_art_strokes {
+            self.scale_art_strokes(k);
+        }
+    }
+
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_port_frame(a);
@@ -844,20 +861,7 @@ impl Node {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
-        // A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
-        // strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
-        if let Some(k) = k
-            && sc.strokes
-            && !(sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)))
-        {
-            self.appearance.scale_strokes(k);
-            if let Some(f) = sc.effects {
-                self.appearance.scale_effects(k, f);
-            }
-            if sc.symbol_art_strokes {
-                self.scale_art_strokes(k);
-            }
-        }
+        self.scale_strokes_and_effects(a, k, sc);
         // Only through `DerefMut` when there is something to change: the appearance is shared
         // copy-on-write (`Shared`), and a move must not copy what it leaves as it is.
         if self.appearance.drawing_gradients().next().is_some() {

@@ -2089,6 +2089,26 @@ fn reflected_preview_bounds_keep_the_same_fit_with_repeater_extent_on_or_off() {
     assert_eq!(off_copies, on_copies);
 }
 
+/// Set Length scales a Repeater whole with the copy count preference on, so its paths reach the length.
+#[test]
+fn set_length_scales_a_repeater_whole_with_the_copy_count_preference_on() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("prefs.set", &json!({"values": {"repeaterResizeChangesCount": true}})).unwrap();
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let length = s.selection_path_length().unwrap();
+    let (cell_w, cell_h, copies) = cells_and_copies(&mut s);
+
+    let reply = s.execute("object.setLength", &json!({"length": length * 2.0})).unwrap();
+
+    let reached = reply["length"].as_f64().unwrap();
+    assert!((reached - length * 2.0).abs() < 1e-3, "{length} became {reached}");
+    let (scaled_w, scaled_h, scaled_copies) = cells_and_copies(&mut s);
+    assert!((scaled_w - cell_w * 2.0).abs() < 1e-3 && (scaled_h - cell_h * 2.0).abs() < 1e-3, "{cell_w} by {cell_h} became {scaled_w} by {scaled_h}");
+    assert_eq!(scaled_copies, copies);
+    assert!(s.execute("object.setLength", &json!({"length": length, "repeaterExtent": true})).is_err());
+}
+
 #[test]
 fn proportional_set_bounds_shrinks_an_oversized_repeater_plateau() {
     for preview in [true, false] {
