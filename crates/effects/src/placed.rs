@@ -75,7 +75,8 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 /// opacity masks included, from `left`, up to the symbol art limit. Replacements stop when the
 /// budget refuses art. → `false` then: some of the masks still hold objects this leaves as they are.
 /// Objects at 0% opacity, and their masks, stay as they are and take nothing from `left` where they
-/// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one.
+/// draw nothing: outside a knockout group. `parent_knockout` is whether `n` is in one. The masks of
+/// paths without paint and effects, and of clipping paths without paint, stay as they are too.
 pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knockout: bool) -> bool {
     if !masks_change(n, Some(parent_knockout)) {
         return true;
@@ -90,14 +91,21 @@ pub fn draw_mask_art(doc: &Document, n: &mut Node, left: &mut u64, parent_knocko
 }
 
 /// Whether `n` can draw. `knockout` tells whether the group around it is a knockout group, where an
-/// object at 0% opacity removes the art below it. With `None` the opacity is not looked at.
+/// object at 0% opacity removes the art below it. A path needs paint or effects to draw. With `None`
+/// only the visibility counts.
 fn draws(n: &Node, knockout: Option<bool>) -> bool {
-    n.visible && (n.opacity > 0.0 || knockout != Some(false))
+    let effects = |fx: &[Effect]| fx.iter().any(|e| e.visible);
+    let paints = || {
+        !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            || effects(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| crate::paints(i) || crate::draws_effects(n, i) && effects(i.effects()))
+    };
+    n.visible && knockout.is_none_or(|knockout| (n.opacity > 0.0 || knockout) && paints())
 }
 
 /// The `knockout` of [`draws`] for the member of `n` at an index. It is `None` where a member at 0%
-/// opacity still gives shape or paint: in a clipping path, a compound path, a live object, and a
-/// group with effects.
+/// opacity or without paint still gives shape or paint: in a clipping path, a compound path, a live
+/// object, and a group with effects.
 fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
     let effects = |fx: &[Effect]| fx.iter().any(|e| e.visible);
     let plain = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
@@ -126,8 +134,9 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
             mask.art = art;
         }
     }
+    let clips = knockout.is_some() && n.clips();
     for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-        if masks_change(c, inside(i)) {
+        if masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c)) {
             masks_as_art(doc, Arc::make_mut(c), outline, nodes, (depth, inside(i)));
         }
     }
@@ -208,9 +217,18 @@ fn holds_instance(n: &Node) -> bool {
 /// instance or a geometry effect, which [`draw_mask_art`] replaces by what they draw.
 fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let inside = member_knockout(n, knockout);
+    let clips = knockout.is_some() && n.clips();
+    let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
     draws(n, knockout)
         && (n.extras().mask.as_ref().is_some_and(|m| !m.disabled && mask_art_changes(&m.art, knockout.map(|_| false)))
-            || n.children().into_iter().flatten().enumerate().any(|(i, c)| masks_change(c, inside(i))))
+            || n.children().into_iter().flatten().enumerate().any(member_changes))
+}
+
+/// Whether clipping path `n` paints something, which shows through its opacity mask. Without paint
+/// it gives only its region, and masks do not change that.
+fn paints_as_clip(n: &Node) -> bool {
+    let paint = n.clip_paint();
+    paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
 }
 
 fn mask_art_changes(n: &Node, knockout: Option<bool>) -> bool {

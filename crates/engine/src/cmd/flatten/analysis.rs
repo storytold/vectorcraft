@@ -480,7 +480,11 @@ impl Scratch {
                 {
                     // The count below takes the art of the masks from the budget with the rest.
                     let mut left = self.symbol_nodes_left;
-                    if !self.draw_mask_art(group, &mut left) {
+                    // The instance's own mask is drawn already.
+                    let own_mask = group.extras_mut().mask.take();
+                    let masks_fit = self.draw_mask_art(group, &mut left);
+                    group.extras_mut().mask = own_mask;
+                    if !masks_fit {
                         self.symbol_nodes_left = left;
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
@@ -2551,7 +2555,8 @@ mod tests {
 
     /// The art of a symbol in an opacity mask of a placed file, on an object of the file and in the
     /// art of a symbol there, is past the object limit while the art around the mask fits. At 0%
-    /// opacity the object and what its mask shows count only in a knockout group.
+    /// opacity the object and what its mask shows count only in a knockout group, and the mask of a
+    /// path counts only when the path paints.
     #[test]
     fn placed_files_report_opacity_masks_past_the_object_limit() {
         use crate::tests_links::{Folder, place, session, write};
@@ -2559,11 +2564,19 @@ mod tests {
         use vectorcraft_doc::{OpacityMask, Symbol};
 
         let dir = Folder::new("flatten-placed-mask-limit");
-        // The opacity of the object and of the instance in its mask, and whether the mask counts.
-        let cases =
-            [(1.0, 1.0, Knockout::Off, true), (0.0, 1.0, Knockout::Off, false), (0.0, 1.0, Knockout::On, true), (1.0, 0.0, Knockout::On, false)];
+        // The opacity of the object and of the instance in its mask, the group around the object,
+        // whether the object paints and whether it is a clipping path, and whether the mask counts.
+        let cases = [
+            (1.0, 1.0, Knockout::Off, true, false, true),
+            (0.0, 1.0, Knockout::Off, true, false, false),
+            (0.0, 1.0, Knockout::On, true, false, true),
+            (1.0, 0.0, Knockout::On, true, false, false),
+            (1.0, 1.0, Knockout::Off, false, false, false),
+            (1.0, 1.0, Knockout::Off, true, true, true),
+            (1.0, 1.0, Knockout::Off, false, true, false),
+        ];
         for (case, symbol) in (0..cases.len()).flat_map(|case| [(case, false), (case, true)]) {
-            let (opacity, in_mask, knockout, counts) = cases[case];
+            let (opacity, in_mask, knockout, paints, clips, counts) = cases[case];
             let mut source = Document::new(100.0, 50.0);
             let squares = (0..10).map(|i| Arc::new(black_square(&mut source, Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 1.0)))).collect();
             let many = Node::group(source.alloc_id(), squares);
@@ -2572,7 +2585,12 @@ mod tests {
             let mask = Node { opacity: in_mask, ..instance(&mut source, "Many") };
             art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
             art.opacity = opacity;
-            art = Node { knockout, ..Node::group(source.alloc_id(), vec![Arc::new(art)]) };
+            if !paints {
+                art.appearance.items.clear();
+            }
+            let beside = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
+            art = Node { knockout, ..Node::group(source.alloc_id(), vec![Arc::new(art), Arc::new(beside)]) };
+            art.set_clips(clips);
             if symbol {
                 source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
                 art = instance(&mut source, "Masked");
