@@ -650,6 +650,7 @@ pub const LAST: &str = "plugin.lastFilter";
 /// The error of Apply Last Filter and Last Filter… when no filter can run again: none ran in this
 /// session, or the one that ran last was removed or installed again, or its parameters no longer fit it.
 pub const NO_LAST_FILTER: &str = "no plug-in filter to repeat: run one from Object › Plug-ins first";
+const LAST_FILTER_DOCUMENT_CHANGED: &str = "Last Filter closed because the active document changed";
 
 /// The most filters whose last parameters [`LastFilters`] keeps.
 const MAX_REMEMBERED: usize = 64;
@@ -1148,6 +1149,9 @@ fn import_with(app: &mut VectorcraftApp, open: Value, bytes: Option<Arc<[u8]>>, 
 /// no document.
 fn confirm_filter(app: &mut VectorcraftApp, kind: &mut Opened, values: Map<String, Value>) -> Result<Value, String> {
     if kind.elsewhere(app) {
+        if matches!(kind, Opened::Filter { use_selection: true, .. }) {
+            return Err(LAST_FILTER_DOCUMENT_CHANGED.into());
+        }
         return Ok(Value::Null);
     }
     let Opened::Filter { plugin, command: own, preview, light, previewing, refused, ids, use_selection, .. } = kind else {
@@ -1207,7 +1211,11 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
         }
         // A command's dialog closes once its command is gone, or once another document is the
         // active one, whose edit in progress it leaves alone.
-        if open.kind.gone() || open.kind.elsewhere(app) {
+        let elsewhere = open.kind.elsewhere(app);
+        if open.kind.gone() || elsewhere {
+            if elsewhere && matches!(&open.kind, Opened::Filter { use_selection: true, .. }) {
+                app.status(LAST_FILTER_DOCUMENT_CHANGED.to_string());
+            }
             dialogs.with(|host| host.cancel_by_id(ctx, id));
             open.kind.roll_back(app);
             return;
