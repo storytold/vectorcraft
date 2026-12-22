@@ -1962,7 +1962,7 @@ fn deliver(i: &mut Interp, answer: Value) -> JsResult<Value> {
         if event == "close" {
             close_palette(i, win)?;
         } else {
-            let (desc, nodes, ..) = describe(i, win)?;
+            let (desc, nodes, ..) = describe_for_event(i, win, id.clone())?;
             // A getter read in the description may have closed the palette.
             if !still_takes(i, win, ev, None)? {
                 return Ok(Value::Undefined);
@@ -2518,16 +2518,46 @@ fn margins(i: &mut Interp, v: &Value) -> JsResult<Data> {
 /// a list item's text, or adds or removes a control, after it was read, the dialog is read again
 /// once; a dialog that changes again throws an `Error`.
 fn describe(i: &mut Interp, win: ObjId) -> JsResult<Described> {
-    let drawn = graphics::run_draws(i, win)?;
-    for _ in 0..2 {
-        let mark = i.temp_roots.len();
-        let r = describe_rooted(i, win, &drawn);
-        i.temp_roots.truncate(mark);
-        if let Some(d) = r? {
-            return Ok(d);
-        }
+    describe_window(i, win, None)
+}
+
+/// Report any errors in the event's temporary description without publishing its controls.
+fn describe_for_event(i: &mut Interp, win: ObjId, palette: Value) -> JsResult<Described> {
+    describe_window(i, win, Some(palette))
+}
+
+fn describe_window(i: &mut Interp, win: ObjId, palette: Option<Value>) -> JsResult<Described> {
+    let mark = i.temp_roots.len();
+    i.temp_roots.push(Value::Object(win));
+    let recording = i.script_ui.as_ref().map(|classes| classes.recording.clone());
+    let outer = recording.as_ref().and_then(|recording| recording.take());
+    if let Some(outer) = &outer {
+        i.temp_roots.push(Value::Object(outer.element));
     }
-    Err(error(i, "show: a list's items or a container's controls changed while the dialog was read"))
+    let result = (|| {
+        let drawn = graphics::run_draws(i, win)?;
+        for _ in 0..2 {
+            let mark = i.temp_roots.len();
+            let description = describe_rooted(i, win, &drawn);
+            i.temp_roots.truncate(mark);
+            if let Some(d) = description? {
+                if let Some(id) = &palette
+                    && drawn.values().any(|drawing| drawing.error.is_some())
+                {
+                    i.temp_roots.extend([d.0.clone(), Value::Object(d.1), Value::Object(d.4)]);
+                    let f = host_fn(i, "paletteUpdate")?;
+                    i.call(&f, &Value::Undefined, &[d.0.clone(), id.clone(), Value::Bool(true)])?;
+                }
+                return Ok(d);
+            }
+        }
+        Err(error(i, "show: a list's items or a container's controls changed while the dialog was read"))
+    })();
+    if let Some(recording) = recording {
+        recording.replace(outer);
+    }
+    i.temp_roots.truncate(mark);
+    result
 }
 
 /// A description, the elements in its order, the default and cancel elements, and the lists' items.

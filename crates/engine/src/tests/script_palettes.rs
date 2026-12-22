@@ -98,6 +98,31 @@ fn palette_draw_errors_reach_the_console_once_per_distinct_error() {
 }
 
 #[test]
+fn palette_draw_error_only_before_dispatch_reaches_the_console() {
+    let mut s = one_doc();
+    run(
+        &mut s,
+        "#targetengine drawing\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         b.onClick = function () { vc.log('clicked'); }; p.show();",
+    )
+    .unwrap();
+    run(
+        &mut s,
+        "#targetengine drawing\nvar drawsAfterArming = 0; b.onDraw = function () { \
+         if (++drawsAfterArming === 2) throw new Error('pre-dispatch only'); };",
+    )
+    .unwrap();
+
+    let id = only_palette(&s);
+    let report = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": "Go"})).unwrap();
+    assert_eq!(report["log"], json!(["clicked"]));
+    assert!(
+        report["console"]["lines"].as_array().unwrap().iter().any(|entry| entry.as_str().is_some_and(|line| line.contains("pre-dispatch only"))),
+        "{report}"
+    );
+}
+
+#[test]
 fn update_in_a_palette_s_handler_runs_and_the_palette_shows_the_last_value() {
     let mut s = one_doc();
     run(

@@ -2147,6 +2147,30 @@ fn on_draw_does_not_run_for_a_control_in_a_hidden_group() {
 }
 
 #[test]
+fn a_nested_palette_visibility_getter_cannot_draw_into_the_outer_recording() {
+    let (mut r, _) = palette_realm(Vec::new());
+    let result = r
+        .run(
+            "var inner = new Window('palette'); var outer = new Window('palette'); \
+             var child = inner.add('button', undefined, 'Child'); var outerGraphics; var result; \
+             inner.show(); \
+             Object.defineProperty(child, 'visible', { get: function () { \
+                 if (outerGraphics) { \
+                     try { outerGraphics.drawOSControl(); result = 'accepted'; } \
+                     catch (e) { result = e.name; } \
+                 } \
+                 return true; \
+             } }); \
+             outer.onDraw = function () { \
+                 outerGraphics = this.graphics; inner.add('button', undefined, 'Another'); \
+                 outerGraphics.drawOSControl(); outerGraphics = null; \
+             }; outer.show(); result",
+        )
+        .unwrap();
+    assert_eq!(result, JsValue::String("Error".into()));
+}
+
+#[test]
 fn drawing_outside_on_draw_or_past_the_limits_throws() {
     let (mut r, seen, _) = realm(vec![close()]);
     let source = format!(

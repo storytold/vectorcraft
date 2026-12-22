@@ -1298,7 +1298,8 @@ fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
     if let Some(id) = palette_id(args.get(1)) {
         let errors = dialog.draw_errors();
-        if host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
+        let errors_only = matches!(args.get(2), Some(Data::Bool(true)));
+        if errors_only || host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
             report_palette_draw_errors(host, id, &engine, errors);
         }
     }

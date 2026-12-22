@@ -6337,7 +6337,7 @@ The dialog and each control have a `graphics` object
 (https://extendscript.docsforadobe.dev/user-interface-tools/graphic-customization-objects/):
 
 - `newBrush(type, color)` and `newPen(type, color[, lineWidth])` make a brush or a pen. `type` is
-  `BrushType.SOLID_COLOR` or `BrushType.THEME_COLOR` (`PenType` for a pen; `ScriptUIGraphics.BrushType` and
+  `graphics.BrushType.SOLID_COLOR` or `graphics.BrushType.THEME_COLOR` (`graphics.PenType` for a pen; `ScriptUIGraphics.BrushType` and
   `ScriptUIGraphics.PenType` hold the same values). A solid color is an array of red, green, blue and an optional
   opacity, each from 0 to 1 (1 when the opacity is left out), and a theme color is a name. A theme brush paints with
   the dialog's background color and a theme pen with its text color (VectorCraft's own rule). `lineWidth` is 1 when

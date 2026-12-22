@@ -162,7 +162,7 @@ pub(crate) struct Recording {
 pub(crate) struct Drawn {
     ops: Vec<Data>,
     control_at: Option<usize>,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 /// The objects [`install`] makes: the prototype of `graphics` objects and the `graphics` getter.
@@ -926,7 +926,9 @@ fn elements(i: &mut Interp, win: ObjId) -> JsResult<Vec<ObjId>> {
             continue;
         }
         out.push(o);
-        for kid in kids_of(i, o)?.into_iter().rev() {
+        let children = kids_of(i, o)?;
+        i.temp_roots.extend(children.iter().cloned());
+        for kid in children.into_iter().rev() {
             stack.push((kid, depth + 1));
         }
     }
@@ -956,12 +958,11 @@ fn shown(i: &mut Interp, o: ObjId, win: ObjId) -> JsResult<bool> {
 
 /// Runs the `onDraw` of each visible element of the dialog `win` that has one. → what each drew,
 /// by element. An `onDraw` that throws gives its error; a limit or an internal fault ends the run.
+/// The caller roots the window, owns the traversal roots added here, and suspends any outer recording.
 pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, Drawn>> {
     let outer_budget = i.script_ui.as_mut().map(|c| (std::mem::take(&mut c.draw_ops), std::mem::take(&mut c.draw_points)));
-    let mark = i.temp_roots.len();
     let r = (|| {
         let all = elements(i, win)?;
-        i.temp_roots.extend(all.iter().map(|o| Value::Object(*o)));
         let mut drawn = HashMap::new();
         for o in all {
             let f = i.get_value(&Value::Object(o), &key("onDraw"))?;
@@ -1008,7 +1009,6 @@ pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, D
         }
         Ok(drawn)
     })();
-    i.temp_roots.truncate(mark);
     if let (Some(c), Some((ops, points))) = (i.script_ui.as_mut(), outer_budget) {
         c.draw_ops = ops;
         c.draw_points = points;
