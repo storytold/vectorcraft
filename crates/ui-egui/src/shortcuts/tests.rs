@@ -1835,7 +1835,12 @@ fn optional_grid_nudge_keeps_the_fine_grid_for_art_that_pixel_alignment_does_not
     app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
     let ctx = ready(&mut app);
     key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
-    assert!((sides(&app, id).0 - 10.1).abs() < 1e-9, "moves to the next gridline: {:?}", sides(&app, id));
+    let moved = sides(&app, id);
+    assert!((moved.0 - 10.1).abs() < 1e-9, "moves to the next gridline: {moved:?}");
+    for bad in [json!(null), json!([1]), json!("1")] {
+        assert!(app.session.execute("object.nudge", &json!({"dx": 1, "gridDelta": bad})).is_err(), "{bad} is no displacement");
+        assert_eq!(sides(&app, id), moved);
+    }
 }
 
 /// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one

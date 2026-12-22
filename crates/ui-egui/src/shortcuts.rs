@@ -459,9 +459,9 @@ fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Optio
         let bounds = app.selection_page_box()?;
         crate::panels::transform::panel_reference(app, &bounds).point
     };
-    // The displacement to the first gridline more than `least` points away.
-    let offset = |value: f64, sign: f32, least: f64| {
-        let grid = (value + f64::from(sign) * least) / step;
+    // The displacement to the next gridline, or `past` gridlines farther.
+    let offset = |value: f64, sign: f32, past: u32| {
+        let grid = value / step;
         let line = grid.round();
         let tolerance = (f64::EPSILON * grid.abs()).clamp(1e-9, 0.25);
         let on_line = (grid - line).abs() <= tolerance;
@@ -474,19 +474,43 @@ fn keyboard_grid_delta(app: &mut VectorcraftApp, direction: egui::Vec2) -> Optio
         } else {
             grid.floor()
         };
-        target * step - value
+        (target + f64::from(sign) * f64::from(past)) * step - value
     };
-    let past = |least: f64| craft_geom::Vec2::new(offset(point.x, direction.x, least), offset(point.y, direction.y, least));
-    // Pixel-aligned art goes back where it was after a move of less than half a point, so it takes the first gridline
-    // it can leave for. A move of exactly half a point reaches the next pixel in one direction only. Art that a blend
-    // draws turned, or that belongs to a symbol edited at a larger size, can need more. Art that stays put even then
-    // takes the keyboard increment.
-    [0.0, 0.5 - 1e-5, 0.5 + 1e-5]
-        .into_iter()
-        .chain((0..=14).map(|n| 2_f64.powi(n)))
-        .map(past)
-        .take_while(|delta| delta.x.is_finite() && delta.y.is_finite())
-        .find(|delta| !app.session.pixel_grid_holds_nudge(*delta))
+    let delta = |past: u32| craft_geom::Vec2::new(offset(point.x, direction.x, past), offset(point.y, direction.y, past));
+    let next = delta(0);
+    if !(next.x.is_finite() && next.y.is_finite()) {
+        return None;
+    }
+    let held = |past: u32| app.session.pixel_grid_holds_nudge(delta(past));
+    if !held(0) {
+        return Some(next);
+    }
+    // Pixel-aligned art goes back where it was after a short move, so it takes the first gridline it can leave for.
+    // That is about half a point away, or farther for art of a symbol edited at a larger size. Art that would not
+    // leave for a gridline within the canvas's 16384 points takes the keyboard increment.
+    let farthest = (16384.0 / step) as u32;
+    let mut stays = 0;
+    let mut leaves = (((0.5 - next.hypot()) / step).ceil() as u32).max(1).min(farthest);
+    let mut stride = 1_u32;
+    while held(leaves) {
+        if leaves == farthest {
+            return None;
+        }
+        stays = leaves;
+        leaves = leaves.saturating_add(stride).min(farthest);
+        stride = stride.saturating_mul(2);
+    }
+    // The gridline before the one found is usually too near; otherwise the first is between the two.
+    let mut middle = leaves.saturating_sub(1);
+    while leaves - stays > 1 {
+        if held(middle) {
+            stays = middle;
+        } else {
+            leaves = middle;
+        }
+        middle = stays + (leaves - stays) / 2;
+    }
+    Some(delta(leaves))
 }
 
 /// Whether the selection is only type, and then whether all of it is vertical.

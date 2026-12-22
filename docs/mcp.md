@@ -14985,7 +14985,7 @@ draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets
 the next gridline when Snap to Grid is on. Whole artwork uses the Transform panel's reference point,
 and selected anchors use the center of their bounds. An arrow moves only along its indicated axis.
 When Align to Pixel Grid would put the artwork back where it was, the arrow passes that gridline and moves toward the
-first one, half a point or more away, that lets it leave. The artwork then stops on the pixel grid, up to half a point from the gridline.
+first one that lets it leave, usually half a point or more away. The artwork then stops on the pixel nearest its new place, which can be off the gridline.
 Modified arrows, ruler guides, selected segments and a nonzero Constrain Angle keep their usual increment.
 Preferences › Guides & Grid › Grid › Force Snap to Grid (`forceSnapToGrid`, on by default; its category is Smart Guides) pulls to the nearest grid line
 at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.

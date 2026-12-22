@@ -242,8 +242,8 @@ fn pixel_aligned_art(st: &crate::DocState, paths: &HashMap<NodeId, Vec<usize>>) 
 
 impl Session {
     /// Whether the pixel grid would hold pixel-aligned art of the selection back when an arrow nudge moves it by
-    /// `delta` on the canvas: the snap after the move leaves an anchor or a symbol instance less than half as far
-    /// along as asked. The nudge is tried on a copy of the document, and only when the selection can snap.
+    /// `delta` on the canvas: the snap after the move leaves an anchor or a symbol instance no farther along than it
+    /// was. The nudge is tried on a copy of the document, and only when the selection can snap.
     pub fn pixel_grid_holds_nudge(&self, delta: Vec2) -> bool {
         self.nudge_held(delta).unwrap_or(false)
     }
@@ -319,11 +319,11 @@ impl Trial {
         }
     }
 
-    /// Whether a point of `from` went less than half of the move on its way to its counterpart in `to`. The pixel grid
-    /// either puts a coordinate back or takes it to a whole step, which is more than half of any move that reaches one.
+    /// Whether a point of `from` got nowhere along the move on its way to its counterpart in `to`, within a millionth of
+    /// a point. The pixel grid either puts a coordinate back or takes it to a pixel.
     fn held_back(&self, from: &[Point], to: &[Point]) -> bool {
         let gone = |a: &Point, b: &Point| (self.to * *b - self.from * *a).dot(self.by);
-        from.len() == to.len() && from.iter().zip(to).any(|(a, b)| gone(a, b) < self.by.hypot2() / 2.0)
+        from.len() == to.len() && from.iter().zip(to).any(|(a, b)| gone(a, b) <= 1e-6 * self.by.hypot())
     }
 }
 
