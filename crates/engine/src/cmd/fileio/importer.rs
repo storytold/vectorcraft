@@ -310,6 +310,8 @@ pub(crate) fn read_for_place(src: &PlaceSource<'_, '_>, plugin: &Plugin, p: &Val
     let base = crate::cmd::links::LinkBase::file(src.path);
     let links = crate::cmd::links::resolve(&mut doc, base, false, false);
     vectorcraft_doc::cancel::check()?;
+    // The relative paths belonged to the placed file. Saving rebases them to the destination.
+    doc.update_links_where(|link| link.relative.is_some(), |link| link.relative = None);
     warnings.extend(links.missing.iter().filter_map(|row| row["name"].as_str()).map(|name| format!("Linked image '{name}' shows its preview.")));
     Ok((format, doc, warnings))
 }

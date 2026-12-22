@@ -586,7 +586,10 @@ fn decode_image(v: &Value, at: &str) -> Result<OutImage> {
 fn linked_image_path(value: &Value, at: &str) -> Result<String> {
     let invalid = || out_err(at, "`linkedPath` must name a relative image file using forward slashes");
     let path = value.as_str().filter(|path| !path.is_empty() && path.len() <= 4096).ok_or_else(invalid)?;
-    if path.contains(['\\', ':']) || path.chars().any(char::is_control) || path.split('/').any(|part| part.is_empty() || matches!(part, "." | "..")) {
+    if path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| part.bytes().all(|byte| matches!(byte, b'.' | b' ')))
+    {
         return Err(invalid());
     }
     Ok(path.to_string())
@@ -817,6 +820,10 @@ mod tests {
         let ImportObject::Image(image) = &out.objects[1] else { panic!("expected the importer's image") };
         assert_eq!(image.linked_path.as_deref(), Some("images/mark.png"));
         assert_eq!(image.rgba.len(), 8);
+
+        for path in [".../mark.png", ".. /mark.png", "images/ /mark.png", "images//mark.png"] {
+            assert!(rich_with(|v| v["objects"][1]["linkedPath"] = json!(path)).is_err(), "{path}");
+        }
     }
 
     /// An importer listing every output kind returns type, an embedded image, paths, layers and
