@@ -21426,20 +21426,28 @@ schema, defaults). `plugin.list`'s `failed` lists the plug-in files that didn't 
 `plugin.retry {file?}` loads one of them, or all of them, again ([plugins.md](plugins.md#plug-ins-that-didnt-load)). An object filter may also be a JavaScript plug-in: a `.vcplugin` manifest with `"runtime": "js"` and
 `script`, the `.js` file beside it, which `plugin.install {path}`, `plugin.inspect {path}` and `plugin.reload` read
 together (`runtime` and `script` in its entry); it runs in an interpreter of its own with no file, command or clock
-access ([plugins.md](plugins.md#javascript-filters)). An object filter runs on the selected paths and compound paths with `plugin.run {id, params}` (one
-undo step; it may change, delete or add objects, and the result is selected; a run that changes no object and no kept
-data records no undo step and leaves the document unmodified) → `{plugin, ids, notice?, pluginName?}`.
+access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, ids?}` runs an object filter on paths and compound paths.
+When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
+unselected artwork. Pass explicit `ids` to limit the run to specific objects.
+With `params` present and `ids` omitted, set `useSelection: true` to run on the current selection.
+Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
+Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
+while it remains selected on a locked artboard. The default scope is the selection. A run is one
+undo step. It may change, delete or add objects, and the result is selected. A run that changes no object and no kept
+data records no undo step and leaves the document unmodified. The result is `{plugin, ids, notice?, pluginName?}`.
+If a background filter's targets become ineligible before it finishes, the app discards its result.
 `notice` is the text the filter's output reports in its `notice` key, escaped and cut at 200 characters
 ([plug-ins](plugins.md#output)); it is returned only when the output was applied, with `pluginName`, the manifest name
 of the plug-in that ran, and the desktop app shows it in the status bar after that name. A filter whose manifest lists `inputs`
 (`type`, `image`, `symbolInstance`; `inputs` in its `plugin.list` entry) also lists `doc.read` in its `permissions`, so
-installing it needs a person's approval. It is also given the selected objects of those kinds to read, in paint order from the
+installing it needs a person's approval. It is also given the objects of those kinds in the resolved scope to read, in paint order from the
 bottom, with at most 16 MiB of pixels and 16 MiB of type runs over one run (an object that doesn't fit what the objects
 before it left comes with `pixelsOmitted` or `truncated`; an image that reaches the decoder counts toward the pixels
 even when decoding fails). Every object counts toward the input's half of the plug-in's memory cap, ids, bounds,
 transforms and names included: pixels and runs that don't fit come the same way, and an object whose other fields don't
 fit makes `plugin.run` return a memory-budget error naming the object and its size, with nothing changed. A path or compound path that doesn't fit makes it return the
-memory-budget error `the selection is too large to hand over`, and more than 100,000 of these objects make it return
+memory-budget error `the selection is too large to hand over`, `the layer is too large to hand over`, or
+`the document is too large to hand over` for the resolved scope. More than 100,000 of these objects make it return
 an object-budget error. Its output returns
 each of them as `{"id": …}` or exactly as given (an image may leave out `opacity`), otherwise `plugin.run` returns an
 error naming the object and the field, and the document and undo history are unchanged. A filter at plug-in API level 3 whose manifest also lists some of
@@ -21635,10 +21643,10 @@ returning `{background: true, status}`, and `ui.installPlugin` returns `{pending
 bytes that no worker has checked yet ([plug-ins](plugins.md#the-web-build)). With a desktop app connected, `plugin.applyLastFilter {}` (Object › Plug-ins › Apply
 Last Filter) runs the object filter whose `plugin.run` last succeeded in the app's session again on the selection, with
 the same parameters and without a dialog, and returns `plugin.run`'s result, or `{background: true, status}` for a
-filter that runs in the background; `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
-instead. Both return an error with no document open, before a filter ran and once that filter was removed, installed
+filter that runs in the background. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
+and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
-parameters it last ran with. A plug-in's own commands and live effects don't change what they run. A plug-in that
+parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A plug-in's own commands and live effects don't change what they run. A plug-in that
 lists `settings` or `cache` keeps settings or a cache of its own in the `Plug-ins` folder
 (VectorCraft's own caps: 256 settings and 1 MiB, 512 MiB of cache): `plugin.list` and `plugin.info` give the cache's
 size as `cacheBytes`, `plugin.clearCache {id?}` empties the cache of one plug-in or of all of them and returns
@@ -21668,7 +21676,9 @@ be top-level keys) → `{plugin, command, ids, notice?, pluginName?}`, with `not
 returns them: the parameters are checked before the plug-in runs, a run is one undo step named after the
 command, and a run that traps or runs out of its instruction budget returns an error that starts with the plug-in's
 name and the command's label and leaves the document and the undo history as they were. For `plugin.run` and plug-in
-commands, `ids` left out or null means the selection, and an `ids` that is not a list of object ids is an error.
+commands, omit `ids` to use the declared scope in a direct call. Direct calls require an array when `ids` is present.
+Older saved steps without target IDs and saved steps with `ids: null` use the current selection.
+For a selection-scoped plug-in command, `ui.paramDialog` and `ui.menu.invoke` also accept `ids: null` when opening its dialog.
 
 Safe Mode starts VectorCraft without plug-ins: `vectorcraft --safe-mode`, `vectorcraft-cli --safe-mode <subcommand>`, or
 the choice the desktop app offers when the last launch stopped while a plug-in was loading (Disable and Continue, Start

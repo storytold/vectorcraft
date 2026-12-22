@@ -62,7 +62,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind};
-use vectorcraft_plugins::{Budget, Command, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
+use vectorcraft_plugins::{Budget, Command, InputScope, Kind, PanelEvent, Plugin, effect, export, objects, panel, registry, safe_mode};
 
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, cmd, has_doc, ids_param, str_param, switch_or};
 use crate::store::{PluginLoad, StoreTurn};
@@ -121,6 +121,9 @@ pub fn describe(p: &Plugin) -> Value {
     if !m.inputs.is_empty() {
         v["inputs"] = json!(m.inputs);
     }
+    if !m.input_scope.is_selection() {
+        v["inputScope"] = json!(m.input_scope);
+    }
     if !m.output_kinds.is_empty() {
         v["outputKinds"] = json!(m.output_kinds);
     }
@@ -154,6 +157,9 @@ pub fn describe(p: &Plugin) -> Value {
                 let run = m.for_command(c);
                 let mut entry = json!({"id": c.id, "command": command_id(&m.id, &c.id), "label": c.shown_label(), "params": run.params_doc(),
                        "paramsSchema": serde_json::to_value(&run).ok().and_then(|v| v.get("params").cloned())});
+                if let Some(scope) = c.input_scope {
+                    entry["inputScope"] = json!(scope);
+                }
                 if let Some(place) = &c.place {
                     let mut menu = json!({"path": place.path});
                     if let Some(after) = &place.after {
@@ -174,6 +180,10 @@ pub fn describe(p: &Plugin) -> Value {
     }
     v
 }
+
+/// The selection IDs of a completed background filter in the replay journal.
+pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
+const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.
@@ -208,12 +218,17 @@ pub struct FilterRun {
     params: Vec<u8>,
     /// The objects the plug-in is given, and the container new objects go in.
     inputs: Vec<NodeId>,
+    /// Objects whose editability depends on retaining newly drawn art on locked artboards.
+    locked_new_art: Vec<NodeId>,
     /// The type, images and symbol instances among them (a filter that asks for them): its output
     /// must return each one as `input` gives it. These are their places in `input`.
     read_only: objects::ReadOnlySpans,
     parent: Option<NodeId>,
     /// The document it was made from, and that document's revision then.
     document: (u64, u64),
+    scope: InputScope,
+    active_layer: Option<NodeId>,
+    isolation: Option<NodeId>,
     /// The plug-in's limits with the Plug-in Instruction Budget in force when it was made.
     limits: vectorcraft_plugins::Limits,
 }
@@ -304,19 +319,80 @@ impl FilterRun {
         let mut params = Value::Object(resolved.map_err(|e| bad(c, e.to_string()))?);
         let may = m.permissions();
         let st = s.doc()?;
-        // While an object of a dynamic symbol instance's art is selected, the selection is refused,
-        // as `selected_roots` refuses it.
-        let selected = match ids_param(p, "ids", c)? {
-            Some(ids) => ids,
-            None => {
-                super::edit::refuse_symbol_part(s)?;
-                st.selection.objects.clone()
-            }
+        let saved_null_ids = s.replaying() && p.get("ids").is_some_and(Value::is_null);
+        let ids = if saved_null_ids { None } else { ids_param(p, "ids", c)? };
+        let declared = command.as_ref().and_then(|cmd| cmd.input_scope).unwrap_or(m.input_scope);
+        let use_selection = match p.get("useSelection").filter(|_| command.is_none()) {
+            Some(value) if p.get("params").is_some() => value.as_bool().ok_or_else(|| bad(c, "useSelection must be a boolean"))?,
+            Some(_) if !m.params.iter().any(|(name, _)| name == "useSelection") => return Err(bad(c, "useSelection requires params")),
+            _ => false,
         };
-        // Without `doc.read` a filter is given no objects: it can only add new ones. Type, images
-        // and symbol instances only when its manifest asks for them (`inputs`).
+        let saved_selection = s.replaying() && (saved_null_ids || p.get(RECORDED_DECLARED_SCOPE).and_then(Value::as_bool) != Some(true));
+        let scope = if ids.is_some() || use_selection || saved_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
-        let inputs = if may.contains(&Permission::DocRead) { objects::filter_targets_with(&st.doc, &selected, &kinds) } else { Vec::new() };
+        let inputs = if scope.is_selection() {
+            let selected = match ids {
+                Some(ids) => ids,
+                None => {
+                    validate_filter_selection(s)?;
+                    st.selection.objects.clone()
+                }
+            };
+            if may.contains(&Permission::DocRead) {
+                let editable = st.doc.editable();
+                objects::filter_targets_with(&st.doc, &selected, &kinds).into_iter().filter(|id| editable(*id)).collect()
+            } else {
+                Vec::new()
+            }
+        } else if may.contains(&Permission::DocRead) {
+            let doc = &st.doc;
+            let isolation = st.isolation.and_then(|id| doc.node(id));
+            let active_layer = st.current_layer();
+            let locks = doc.locked_artboards();
+            let editable =
+                |id| doc.is_editable_with(&locks, id) && (locks.is_empty() || !doc.layer_object(id).is_some_and(|node| locks.overlaps(node)));
+            if let Some(node) = isolation
+                && let Some(ancestors) = doc.ancestry(node.id)
+                && let Some(compound) =
+                    ancestors.iter().copied().find(|id| doc.node(*id).is_some_and(|node| matches!(node.kind, NodeKind::Compound { .. })))
+                && (scope == InputScope::Document || active_layer.is_some_and(|layer| ancestors.contains(&layer)))
+                && editable(compound)
+                && !objects::filter_targets_within(doc, &[compound], &kinds).is_empty()
+                && !super::select::selectable(doc, st.isolation).is_empty()
+            {
+                return Err(bad(c, "Scoped input cannot read isolated compound path members"));
+            }
+            let roots = match (scope, st.isolation) {
+                (InputScope::ActiveLayer, Some(isolated)) => active_layer
+                    .and_then(|layer| {
+                        if layer == isolated || super::layer::in_isolation(doc, Some(isolated), layer) {
+                            Some(layer)
+                        } else {
+                            super::layer::in_isolation(doc, Some(layer), isolated).then_some(isolated)
+                        }
+                    })
+                    .into_iter()
+                    .collect(),
+                (InputScope::ActiveLayer, None) => active_layer.into_iter().collect(),
+                (InputScope::Document, Some(isolated)) => vec![isolated],
+                (InputScope::Document, None) => doc.layers.iter().map(|node| node.id).collect(),
+                (InputScope::Selection, _) => Vec::new(),
+            };
+            objects::filter_targets_within(doc, &roots, &kinds).into_iter().filter(|&id| editable(id)).collect()
+        } else {
+            Vec::new()
+        };
+        let locked_new_art = if scope.is_selection() && !st.selection.new_art.is_empty() {
+            let locks = st.doc.locked_artboards();
+            inputs
+                .iter()
+                .filter_map(|&id| st.doc.layer_object(id))
+                .filter(|node| st.selection.new_art.contains(&node.id) && locks.overlaps(node))
+                .map(|node| node.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let parent = st.insertion_parent();
         let bounds = st.doc.bounds_of(&inputs, false);
         let board = bounds.and_then(|b| st.doc.artboard_at(b.center())).and_then(|i| st.doc.artboards.get(i)).or(st.doc.artboards.first());
@@ -324,6 +400,9 @@ impl FilterRun {
         // What the plug-in keeps with the document, as it last wrote it.
         let data = st.doc.plugin_data(&m.id).filter(|_| may.contains(&Permission::State)).cloned().unwrap_or(Value::Null);
         params["_context"] = json!({"mode": "filter", "bounds": bounds.map(rect), "artboard": board.map(|a| rect(a.rect)), "documentData": data});
+        if !declared.is_selection() {
+            params["_context"]["inputScope"] = json!(scope.name());
+        }
         // A command run says which command it is.
         if let Some(cmd) = &command {
             params["_context"]["mode"] = json!("command");
@@ -341,14 +420,36 @@ impl FilterRun {
         let params = serde_json::to_vec(&params).map_err(|e| bad(c, e.to_string()))?;
         // The input and the parameters may use half the plug-in's memory together.
         let capacity = (plugin.limits().max_memory_bytes / 2).min(i32::MAX as usize).saturating_sub(params.len());
-        let (input, read_only) = objects::encode_input_with(&st.doc, &inputs, &kinds, capacity).map_err(err)?;
+        let (input, read_only) = objects::encode_input_with(&st.doc, &inputs, &kinds, capacity).map_err(|error| match error {
+            vectorcraft_plugins::Error::Limit(ref message) if message == InputScope::Selection.too_large() => {
+                err(vectorcraft_plugins::Error::Limit(scope.too_large().into()))
+            }
+            other => err(other),
+        })?;
+        if !scope.is_selection() && !plugin.takes(input.len().saturating_add(params.len())) {
+            return Err(err(vectorcraft_plugins::Error::Limit(scope.too_large().into())));
+        }
         let document = (st.uid, st.revision);
         let mut limits = match s.prefs.plugin_instruction_budget {
             crate::PluginBudget::Normal => plugin.limits().clone(),
             crate::PluginBudget::Large => plugin.large_limits(),
         };
         limits.fuel_base = limits.fuel_base.saturating_sub(charged);
-        Ok(FilterRun { plugin, command, input, params, inputs, read_only, parent, document, limits })
+        Ok(FilterRun {
+            plugin,
+            command,
+            input,
+            params,
+            inputs,
+            locked_new_art,
+            read_only,
+            parent,
+            document,
+            scope,
+            active_layer: st.current_layer(),
+            isolation: st.isolation,
+            limits,
+        })
     }
 
     /// The plug-in, for its name and budget.
@@ -361,6 +462,11 @@ impl FilterRun {
         &self.inputs
     }
 
+    /// Whether replay should reevaluate the manifest's scope instead of freezing explicit IDs.
+    pub fn has_scoped_input(&self) -> bool {
+        !self.scope.is_selection()
+    }
+
     /// The document it was made from (`DocState::uid`).
     pub fn document(&self) -> u64 {
         self.document.0
@@ -370,7 +476,13 @@ impl FilterRun {
     /// the plug-in still installed as it was?
     pub fn current(&self, s: &Session) -> bool {
         let installed = registry::get(self.plugin.id()).is_some_and(|p| p.serial() == self.plugin.serial());
-        installed && s.active().is_some_and(|st| (st.uid, st.revision) == self.document)
+        installed
+            && s.active().is_some_and(|st| {
+                (st.uid, st.revision) == self.document
+                    && (!self.has_scoped_input() || (st.isolation == self.isolation && st.insertion_parent() == self.parent))
+                    && (self.scope != InputScope::ActiveLayer || st.current_layer() == self.active_layer)
+                    && self.locked_new_art.iter().all(|id| st.selection.new_art.contains(id))
+            })
     }
 
     /// Runs the plug-in → its output, or why it failed or stopped. It touches no document, so it
@@ -565,6 +677,9 @@ impl FilterRun {
                 Ok(())
             })?;
         }
+        if !self.scope.is_selection() {
+            s.note_journal(RECORDED_DECLARED_SCOPE, json!(true));
+        }
         let mut out = json!({"plugin": m.id, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
         if let Some(cmd) = &self.command {
             out["command"] = json!(cmd.id);
@@ -619,6 +734,19 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(r) = end_held(s, "plugin.run", p, &mut handed) {
         return r;
     }
+    let mut resolved_params;
+    let p = if (handed.is_some() || super::SAVED_STEP.get())
+        && p.get("ids").is_none()
+        && p.get("params").is_some()
+        && p.get("useSelection").and_then(Value::as_bool) == Some(true)
+        && let Some(ids) = p.get(RESOLVED_SELECTION_IDS)
+    {
+        resolved_params = p.clone();
+        resolved_params["ids"] = ids.clone();
+        &resolved_params
+    } else {
+        p
+    };
     let r = FilterRun::prepare(s, p)?;
     // One that calls commands runs here, where it can make them, on the document with any edit in
     // progress committed.
@@ -1144,6 +1272,16 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
 /// capped, and followed by the plug-in's name when it is listed in another menu), its menu
 /// ([`placed_menu`], else Object › Plug-ins › the plug-in's name, or Effect › Plug-ins › it for a
 /// live effect) and its params description.
+/// Check whether the selection can serve as the input for a filter.
+pub fn validate_filter_selection(s: &Session) -> Result<()> {
+    super::edit::refuse_symbol_part(s)
+}
+
+/// Check explicit filter target IDs before opening a parameter dialog.
+pub fn validate_filter_ids(params: &Value, command: &str) -> Result<()> {
+    ids_param(params, "ids", command).map(|_| ())
+}
+
 fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let m = p.manifest();
     let id = command_id(&m.id, &c.id);
@@ -1153,14 +1291,18 @@ fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let name = permissions::display_text(m.name.trim(), permissions::MAX_SHOWN_NAME);
     let submenu = [top, "Plug-ins", name.as_str()];
     let path: &[&str] = placed.unwrap_or(&submenu);
-    let mut fields = String::from("ids?: [object id] (left out: the selection), params?: {…} (its parameters; or give them as top-level keys)");
-    let doc = m.for_command(c).params_doc();
+    let command = m.for_command(c);
+    let scope = command.input_scope.name();
+    let mut fields = format!(
+        "ids?: [object id] (left out: {scope}; null in a saved step: current selection), params?: {{…}} (its parameters; or give them as top-level keys)"
+    );
+    let doc = command.params_doc();
     if let Some(own) = doc.strip_prefix('{').and_then(|d| d.strip_suffix('}')).filter(|d| !d.is_empty()) {
         fields.push_str(", ");
         fields.push_str(own);
     }
     let params = format!(
-        "{{{fields}}} run “{label}”, a command of plug-in {}, on the selected paths and compound paths as plugin.run runs a filter, with _context.command {:?}: one undo step, none when the run changes nothing → {{plugin, command, ids, notice?, pluginName?}} (pluginName, the plug-in's name, comes with notice)",
+        "{{{fields}}} run “{label}”, a command of plug-in {}, on the paths and compound paths within the resolved input scope, with _context.command {:?}: one undo step, none when the run changes nothing → {{plugin, command, ids, notice?, pluginName?}} (pluginName, the plug-in's name, comes with notice)",
         m.id, c.id
     );
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2680,7 +2822,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 6), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 7), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -2698,7 +2840,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Plug-in",
             [],
             None,
-            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the selection), …the plug-in's parameters as top-level keys} run an object filter on the selected paths and compound paths (inside selected groups and layers too; hidden, locked, guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the selected objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with the memory-budget error for a selection too large to hand over), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. With nothing selected it gets no objects (generators add theirs to the current layer). A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
+            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out; artwork on locked artboards is also excluded, except that selection runs, including explicit IDs, can include newly drawn artwork while it remains selected): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
         ),

@@ -126,6 +126,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
                 return;
             }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
+                m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
+            }
             if id == "select.all"
                 && let Some(editing) = m.get_mut("editing")
                 && !editing.is_null()
