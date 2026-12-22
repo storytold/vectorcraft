@@ -24357,7 +24357,9 @@ Swatch choice lists the document's global and spot swatches.
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
 an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
 of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
-attribute to restore full opacity. The marked element must show the object's native opacity. Restoring the draft to
+attribute to restore full opacity. The element that holds it must show the object's native opacity: the
+object's own element, or, for an object whose shadows, glows, blurs, feathers or SVG filter are written as filters, the
+outermost filter's group, marked `data-vc-source-opacity` with the object's node ID. Restoring the draft to
 the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
 If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns
