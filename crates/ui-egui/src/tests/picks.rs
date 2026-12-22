@@ -346,6 +346,7 @@ fn click(app: &mut VectorcraftApp, label: &str, draw: impl Fn(&mut VectorcraftAp
 
 /// The open dialogs, drawn as the shell draws them, then the app's pump over their answers.
 pub(crate) fn dialogs(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    crate::dialogs::color_picker::follow_owners(app);
     if let Some(host) = app.dialogs() {
         host.with(|h| h.run(ui));
     }
