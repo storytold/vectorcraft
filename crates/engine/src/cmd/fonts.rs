@@ -1140,9 +1140,10 @@ fn drawn_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> (Vec<&TextRu
 /// What an export that draws type (as outlines, embedded fonts or pixels) says when `d` uses font
 /// families that aren't available (their type is drawn in the fallback font, not the font it
 /// names) or styles that its family doesn't have (the closest style is drawn). Type drawn in a
-/// font its file carried isn't substituted.
+/// font its file carried isn't substituted. The type of template layers, which exports leave out,
+/// doesn't count.
 pub(super) fn substitution_warning(d: &Document) -> Option<String> {
-    substitution_warning_of(fonts_of(d, &[], true))
+    substitution_warning_of(fonts_of(&d.without_template_layers(), &[], true))
 }
 
 /// The families and styles of the runs of `t` drawn in a font its file carried

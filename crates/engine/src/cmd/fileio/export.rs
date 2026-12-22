@@ -625,7 +625,8 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::effect_bounds`];
 /// symbol instances are measured by their art), with what the layers and groups that hold them
 /// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
-/// them ([`Document::without_template_sublayers`]), `None` when they have none.
+/// them ([`Document::without_template_sublayers`]), `None` when they have none. An instance of a symbol
+/// whose only art is in template layers has none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
@@ -637,6 +638,7 @@ fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft
     let layers = enclosed(doc, &keep, true);
     let mut drawn = layers.clone();
     Document::empty_template_sublayers(&mut drawn);
+    doc.without_template_layers().empty_artless_objects(&mut drawn);
     let filtered = doc.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
     let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));

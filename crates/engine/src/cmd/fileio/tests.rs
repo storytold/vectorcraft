@@ -783,7 +783,7 @@ fn template_sublayers_are_left_out_too() {
 }
 
 /// What the sublayer of [`dressed_layer`] is.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Sublayer {
     /// An ordinary layer that holds a blue square.
     Art,
@@ -1139,6 +1139,67 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(crop);
         assert_eq!(template, empty, "{look}: template art leaves the crop unchanged");
         assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// An instance of a symbol whose only art is in a template sublayer has no crop, with and without an
+/// appearance that reads the sublayer, so it can't be exported alone.
+#[test]
+fn an_instance_of_template_art_alone_has_no_crop() {
+    for dressed in [true, false] {
+        for (sublayer, exported) in [(Sublayer::Art, true), (Sublayer::Template, false), (Sublayer::EmptyTemplate, false)] {
+            let (mut doc, id, _) = dressed_instance("fill", sublayer);
+            let art = std::sync::Arc::make_mut(&mut doc.symbols[0].art);
+            art.children_mut().unwrap().remove(0);
+            if !dressed {
+                art.appearance = Default::default();
+            }
+            assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{sublayer:?}, with a fill: {dressed}");
+        }
+    }
+}
+
+/// The bleed check measures symbol art without its template sublayers: art that ends at the trim edge
+/// is short of the bleed although template art reaches past it, and symbol art that is all template
+/// art draws nothing.
+#[test]
+fn the_bleed_check_measures_symbol_art_as_the_page_draws_it() {
+    let short = |doc: &vectorcraft_doc::Document| super::pdf::short_of_bleed(doc, [9.0; 4], None, false);
+    for (sublayer, count) in [(Sublayer::Art, 0), (Sublayer::Template, 1), (Sublayer::EmptyTemplate, 1)] {
+        let mut doc = dressed_instance("fill", sublayer).0;
+        // The green square ends at the right edge, and the blue one is past the bleed.
+        doc.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 30.0, 80.0);
+        assert_eq!(short(&doc), count, "{sublayer:?}");
+    }
+    let mut doc = dressed_instance("fill", Sublayer::Template).0;
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().remove(0);
+    // The right edge is at the side of the square that measures an instance without art.
+    doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
+    assert_eq!(short(&doc), 0, "symbol art that is all template art");
+}
+
+/// Type in a missing font on a template sublayer, which no page draws, gives no substitution warning.
+#[test]
+fn template_type_in_a_missing_font_gives_no_substitution_warning() {
+    use vectorcraft_doc::{CharStyle, Node, TextObject};
+
+    for look in ["none", "fill"] {
+        for (sublayer, warned) in [(Sublayer::Art, true), (Sublayer::Template, false)] {
+            let (mut doc, layer, blue) = dressed_layer("fill", sublayer);
+            if look == "none" {
+                doc.node_mut(layer).unwrap().appearance = Default::default();
+            }
+            let style = CharStyle { font_family: "No Such Font Family".into(), ..Default::default() };
+            let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
+            *doc.node_mut(blue).unwrap() = Node::new(blue, NodeKind::Text(Box::new(text)));
+            let named = |warnings: &[String]| warnings.iter().any(|w| w.contains("No Such Font Family"));
+            for (format, params) in [("png", json!({})), ("pdf", json!({"preserveEditing": false})), ("eps", json!({}))] {
+                let (_, warnings) = super::encode::encode_with_warnings(&doc, format, &params).unwrap();
+                assert_eq!(named(&warnings), warned, "{format}, {sublayer:?}, look {look}: {warnings:?}");
+            }
+            let (_, warnings) = crate::cmd::rasterfx::with_png_export_warnings(&doc, 0, |_| ());
+            assert_eq!(named(&warnings), warned, "a picture, {sublayer:?}, look {look}: {warnings:?}");
+        }
     }
 }
 

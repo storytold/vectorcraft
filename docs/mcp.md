@@ -13111,8 +13111,8 @@ visible layers (a group counts as one) by its visual bounds, strokes included. I
 layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
 itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
 measure objects with brushed strokes or an opacity mask, area type, type on a path, or groups that hold one of them.
-It leaves out template layers, layers with an opacity mask, and layers that don't print unless `includeNonPrinting` is
-on. The export writes the art and the page boxes unchanged. A page of the
+It leaves out template layers (those in groups and symbol art too), layers with an opacity mask, and layers that don't
+print unless `includeNonPrinting` is on. The export writes the art and the page boxes unchanged. A page of the
 art's bounds (`useArtboards: false`) does not warn. Export for Screens warns for a PDF row of an artboard, with or
 without Include Bleed. With Include Bleed the page's trim is the artboard and the bleed lies around it. It does not
 warn for a page of assets, layers or a selection. `.ai` saves do not warn. When OK in File ›
