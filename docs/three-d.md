@@ -32,7 +32,7 @@ The modern Extrude & Bevel, Revolve, Inflate and Rotate effects, the three Class
 
 The editable document material library and local User Library support open-format PBR texture exchange (#12918). Asset Export avoids repeated scans for the default 3D format and collects 3D asset IDs when the format changes (#13266, #13465). These are implementation changes. No new performance measurements or depth estimates are available.
 
-Open PR #13072 adds optional AmbientCG CC0 catalogue browsing and material downloads. Open PR #11910 exposes the panel's named rotation presets through CLI and MCP. The existing panel presets and material library remain available independently. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
+The Materials panel supports optional AmbientCG CC0 catalogue browsing and material downloads (#13072), as described under [AmbientCG material source](#ambientcg-material-source). Named rotation presets are available in the panel. CLI and MCP access to them remains in open PR #11910. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
 
 ## 3D and Materials panel
 
