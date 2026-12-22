@@ -75,9 +75,9 @@ fn tones(fields: &DialogFields) -> Vec<Value> {
 /// The rows of the Duotone dialog: the tones, the curve of one of them and the option.
 pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let swatches = cx.swatches.clone();
-    let effect = cx.clone();
+    let profiles = cx.profiles.clone();
     vec![
-        Param::custom("tones", tl!("Tones"), move |ui, fields, cx| tones_row(ui, fields, &swatches, cx, effect.profiles().as_deref())).full_width(),
+        Param::custom("tones", tl!("Tones"), move |ui, fields, cx| profiles.scoped(|| tones_row(ui, fields, &swatches, cx))).full_width(),
         Param::section(tl!("Curve")),
         Param::custom(TONE, tl!("Curve"), |ui, fields, _| curve_rows(ui, fields)).companions(["tones"]).full_width(),
         Param::new("skipSpot", tl!("Skip Objects with Spot Colors"), ParamKind::bool(false)),
@@ -85,13 +85,7 @@ pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
 }
 
 /// A row of cells per tone, so each control stands under the one above it; an edit writes the tones back.
-fn tones_row(
-    ui: &mut Ui,
-    fields: &mut DialogFields,
-    swatches: &[(String, Color, bool)],
-    cx: &CustomContext,
-    profiles: Option<&vectorcraft_color::cms::Cms>,
-) -> Response {
+fn tones_row(ui: &mut Ui, fields: &mut DialogFields, swatches: &[(String, Color, bool)], cx: &CustomContext) -> Response {
     let mut tones = tones(fields);
     let labels = tone_labels();
     // The first entry is a process colour, the rest are the document's swatches.
@@ -100,7 +94,7 @@ fn tones_row(
     let mut changed = false;
     let shown = Grid::new(&TONE_COLUMNS).show(ui, |ui, _| {
         for (i, tone) in tones.iter_mut().enumerate().take(MAX_TONES) {
-            changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries, cx, profiles);
+            changed |= tone_row(ui, (i, labels.get(i).copied().unwrap_or_default()), tone, swatches, &entries, cx);
         }
     });
     if changed {
@@ -118,7 +112,6 @@ fn tone_row(
     swatches: &[(String, Color, bool)],
     entries: &[Entry<usize>],
     cx: &CustomContext,
-    profiles: Option<&vectorcraft_color::cms::Cms>,
 ) -> bool {
     let color = tone_color(tone);
     let active = tone.get("active").and_then(Value::as_bool).unwrap_or(true);
@@ -126,13 +119,7 @@ fn tone_row(
     let selected = swatch.and_then(|s| swatches.iter().enumerate().find(|(_, (name, _, _))| name == s));
     let picked = selected.map_or(0, |(k, _)| k + 1);
     let spot = selected.is_some_and(|(_, (_, _, spot))| *spot);
-    let shown = profiles.map_or_else(
-        || srgba(&color),
-        |profiles| {
-            let [r, g, b] = profiles.display_rgb(&color);
-            craft::theme::Srgba::rgb(r, g, b)
-        },
-    );
+    let shown = srgba(&color);
     let chip = if !spot && matches!(color, Color::Rgb { .. } | Color::Lab { .. }) {
         egui::Color32::from(cx.drawn_color(shown))
     } else {
@@ -150,7 +137,7 @@ fn tone_row(
     if picked == 0 {
         Field::new(name).side(HexField::hash_label()).id_salt(("tone-hex", i)).show(ui, |ui, _| {
             if let Some(c) = HexField::hex(name, Bind::given(hex)).id_salt(("tone-hex-digits", i)).show(ui).value() {
-                set_hex = Some(c.to_hex());
+                set_hex = Some(*c);
             }
         });
     } else {
@@ -172,11 +159,19 @@ fn tone_row(
             }
         }
     }
-    if let Some(c) = set_hex.and_then(|hex| Color::from_hex(&hex)) {
-        t.insert("color".into(), json!(c.to_hex()));
+    if let Some(Rgba([r, g, b, _])) = set_hex {
+        t.insert("color".into(), typed_color([r, g, b]));
         t.remove("swatch");
     }
     changed
+}
+
+/// The `color` of a tone whose hex field holds `rgb`, a display color as the field shows it: its hex code when the
+/// document's RGB space gives those numbers that color, else the color in that space.
+fn typed_color(rgb: [u8; 3]) -> Value {
+    let color = Color::from_display_rgb(rgb.map(|v| f32::from(v) / 255.0));
+    let [r, g, b] = rgb;
+    if color == Color::rgb8(r, g, b) { json!(format!("#{r:02x}{g:02x}{b:02x}")) } else { json!(color) }
 }
 
 /// The picked tone's curve: which tone, the graph with its points as text, and Reset to Linear or to
@@ -227,7 +222,8 @@ mod tests {
     use vectorcraft_doc::NodeId;
     use vectorcraft_effects::addons::duotone::DUOTONE;
 
-    fn panel(color: Value, mode: &str) -> (Panel, NodeId) {
+    /// An app with a rectangle in a `mode` document, its Duotone effect's first tone on `color`.
+    fn tones_app(color: Value, mode: &str) -> (VectorcraftApp, NodeId) {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
         app.run("file.new", json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
         let id = NodeId(app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 80, "height": 50})).unwrap()["id"].as_u64().unwrap());
@@ -240,6 +236,11 @@ mod tests {
             ]}}),
         )
         .unwrap();
+        (app, id)
+    }
+
+    fn panel(color: Value, mode: &str) -> (Panel, NodeId) {
+        let (app, id) = tones_app(color, mode);
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         panel.room(egui::vec2(900.0, 900.0));
         (panel, id)
@@ -309,6 +310,77 @@ mod tests {
         assert_eq!(fields(&app)["tones"][0]["color"], hex);
         let effect = &app.session.active().unwrap().doc.node(id).unwrap().appearance.effects[0];
         assert_eq!(effect.params["tones"][0]["color"], hex);
+    }
+
+    /// With another drawing in front, a tone's chip and hex field keep showing its color through its own drawing's
+    /// profile.
+    #[test]
+    fn tones_show_through_their_own_drawings_profile() {
+        use crate::tests::panel_harness::{behind_an_srgb_drawing, previews_of, shows_hex};
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::duotone::tests::tones_show_through_their_own_drawings_profile") {
+            return;
+        }
+        let tone = "#2a7b9d";
+        let (mut panel, _) = panel(json!(tone), "rgb");
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        open(&mut panel);
+        let [own, front] = behind_an_srgb_drawing(&mut panel.app(), Color::from_hex(tone).unwrap());
+        panel.frame();
+        panel.frame();
+        assert_eq!([own, front].map(|color| previews_of(&mut panel, color)), [1, 0], "the tone's chip");
+        assert_eq!([own, front].map(|color| shows_hex(&panel, color)), [true, false], "the tone's hex field");
+    }
+
+    /// A hex code typed in the window's first frame after another drawing came in front is read through the tone's own
+    /// drawing.
+    #[test]
+    fn a_tone_typed_right_after_a_switch_reads_through_its_own_drawing() {
+        use crate::tests::panel_harness::behind_an_srgb_drawing;
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::duotone::tests::a_tone_typed_right_after_a_switch_reads_through_its_own_drawing") {
+            return;
+        }
+        let mut panel = Panel::new(tones_app(json!("#123456"), "rgb").0, |app, ui| app.ui(ui));
+        panel.room(egui::vec2(1440.0, 900.0));
+        panel.app().run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        open(&mut panel);
+        let own = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+        panel.click_role("Tone 1", Role::TEXT_INPUT);
+        panel.key(Key::A, Modifiers::COMMAND);
+        let typed = Color::from_hex("#2a7b9d").unwrap();
+        behind_an_srgb_drawing(&mut panel.app(), typed);
+        panel.frame_with(vec![egui::Event::Text("2a7b9d".into())]);
+        let tone = tone_color(&fields(&panel.app())["tones"][0]);
+        assert_eq!(cms::with_active(own, || tone.to_hex()), "#2a7b9d");
+    }
+
+    /// A hex code typed for a tone is the color the field and the chip then show, also where the document's RGB space
+    /// gives those numbers another color.
+    #[test]
+    fn a_typed_tone_is_the_color_it_shows() {
+        use vectorcraft_color::cms;
+
+        if !crate::testing::in_own_process("dialogs::duotone::tests::a_typed_tone_is_the_color_it_shows") {
+            return;
+        }
+        for profile in [cms::SRGB, cms::DISPLAY_P3] {
+            let (mut panel, id) = panel(json!("#123456"), "rgb");
+            panel.app().run("edit.assignProfile", json!({"rgb": profile})).unwrap();
+            open(&mut panel);
+            panel.click_role("Tone 1", Role::TEXT_INPUT);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("2a7b9d");
+            panel.key(Key::Tab, Modifiers::NONE);
+            assert_eq!(tone_color(&fields(&panel.app())["tones"][0]).to_hex(), "#2a7b9d", "{profile}: in the dialog");
+            panel.click("OK");
+            panel.frame();
+            let app = panel.app();
+            let effect = &app.session.active().unwrap().doc.node(id).unwrap().appearance.effects[0];
+            assert_eq!(tone_color(&effect.params["tones"][0]).to_hex(), "#2a7b9d", "{profile}: in the effect");
+        }
     }
 
     #[test]

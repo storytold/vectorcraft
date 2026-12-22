@@ -304,7 +304,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui, kind: Kind) {
         highlighted(app, kind, &listed);
     }
     let panel = app.ui.text_styles.of(kind);
-    let reveal = panel.reveal.take();
+    let reveal = super::take_request(ui, &mut panel.reveal);
     let scope = (panel.document, panel.scope_generation);
     let mut sel = Selection::new(
         panel.highlight.iter().filter_map(|n| id_of(n)).collect(),

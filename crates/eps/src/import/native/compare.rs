@@ -8,8 +8,10 @@ use super::plan::{FlowedPathMatches, FlowedRegion, measure_thread};
 use super::slots::{MAX_PAIRS, OUTLINE_REACH, drawn_box};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, Rect};
 
-/// `doc` with its layers that don't print hidden, when it has any.
-fn as_printed(doc: &Document) -> Option<Document> {
+/// `doc` with its layers that don't print hidden, when it has any. On the heap: drawing the layers
+/// can read the files placed in them, which are drawn and compared in turn.
+#[inline(never)]
+fn as_printed(doc: &Document) -> Option<Box<Document>> {
     fn hide(nodes: &mut [Arc<Node>]) -> bool {
         let mut any = false;
         for n in nodes {
@@ -24,7 +26,7 @@ fn as_printed(doc: &Document) -> Option<Document> {
         }
         any
     }
-    let mut d = doc.clone();
+    let mut d = Box::new(doc.clone());
     hide(&mut d.layers).then_some(d)
 }
 
@@ -548,7 +550,7 @@ impl PageView {
     }
 
     /// The layers visible in the document the page represents.
-    fn page_layers(&self, doc: &Document) -> Option<Document> {
+    fn page_layers(&self, doc: &Document) -> Option<Box<Document>> {
         if self.include_non_printing { None } else { as_printed(doc) }
     }
 
@@ -630,7 +632,7 @@ impl PageView {
         }
         // Use the layers the page was written with.
         let printed = self.page_layers(b);
-        for (i, pixels) in self.draw(printed.as_ref().unwrap_or(b), &missing) {
+        for (i, pixels) in self.draw(printed.as_deref().unwrap_or(b), &missing) {
             if let Some(slot) = self.drawn.last_mut().and_then(|d| d.pages.get_mut(i)) {
                 *slot = Some(Layered { pixels, laid: None, reflowed: None, colour: None });
             }
@@ -643,7 +645,7 @@ impl PageView {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
         let printed = self.page_layers(b);
-        let printed = printed.as_ref().unwrap_or(b);
+        let printed = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(printed, reflow);
         let mut out = vec![];
         for i in all {
@@ -699,7 +701,7 @@ impl PageView {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
         let printed = self.page_layers(b);
-        let b = printed.as_ref().unwrap_or(b);
+        let b = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let (mut diff, mut regions) = (Difference { any: 0.0, art: 0.0, solid: 0.0, typed: 0.0 }, vec![]);
         for (page, layered) in self.pages.iter().zip(&self.drawn.last()?.pages) {
@@ -725,7 +727,7 @@ impl PageView {
     pub(super) fn weigh_without(&mut self, doc: &Document, without: &Document, on: &[usize]) -> Vec<(usize, f64, f64)> {
         self.layered(doc, on);
         let printed = self.page_layers(without);
-        let drawn = self.draw(printed.as_ref().unwrap_or(without), on);
+        let drawn = self.draw(printed.as_deref().unwrap_or(without), on);
         let mut shares = vec![];
         self.without.clear();
         for (i, pixels) in drawn {
@@ -771,7 +773,7 @@ impl PageView {
     pub(super) fn differing_in(&mut self, b: &Document, i: usize, marks: &[bool], reflow: bool) -> Option<(usize, usize)> {
         self.layered(b, &[i]);
         let printed = self.page_layers(b);
-        let b = printed.as_ref().unwrap_or(b);
+        let b = printed.as_deref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let page = self.pages.get(i)?;
         let layered = self.drawn.last()?.pages.get(i)?.as_ref()?;
@@ -871,6 +873,7 @@ fn colour_share(x: &vectorcraft_render::Rendered, y: &vectorcraft_render::Render
 
 /// How `a` on `ra` and `b` on `rb` (rectangles of the same size) draw differently ([`compared`]),
 /// for a region other than the page's ([`PageView`] draws that one once).
+#[inline(never)]
 fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
     let scale = compare_scale(ra);
     // A renderer each: the two documents' images can share their keys and not their pixels.
@@ -894,7 +897,7 @@ pub(super) struct PageComparison<'a> {
 
 impl<'a> PageComparison<'a> {
     pub(super) fn new(visible: &Document, page: Rect, layers: &'a Document) -> Self {
-        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), Cow::Owned);
+        let layers = as_printed(layers).map_or(Cow::Borrowed(layers), |printed| Cow::Owned(*printed));
         let scale = compare_scale(page);
         let samples = comparison_samples(visible);
         #[cfg(test)]
@@ -1216,7 +1219,7 @@ pub(super) const PAST_THE_PAGE: f64 = 1.0;
 pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document, type_reflow: bool) -> Result<Vec<String>, String> {
     let mut diff = view.difference_on_every_page(layered, frame.rect, type_reflow);
     let page_layers = frame.whole.then(|| view.page_layers(layered)).flatten();
-    let page_layers = page_layers.as_ref().unwrap_or(layered);
+    let page_layers = page_layers.as_deref().unwrap_or(layered);
     if frame.whole
         && let Some(art) =
             vectorcraft_render::encode::art_bounds(page_layers).filter(|a| !frame.rect.inflate(PAST_THE_PAGE, PAST_THE_PAGE).contains_rect(*a))
@@ -1290,7 +1293,7 @@ mod tests {
         let mut comparison = PageComparison::new(&visible, page[0], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
             let printed = as_printed(&layers);
-            let fresh = difference(&visible, page[0], printed.as_ref().unwrap_or(&layers), board).any;
+            let fresh = difference(&visible, page[0], printed.as_deref().unwrap_or(&layers), board).any;
             let reused = comparison.difference(board);
             assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
         }

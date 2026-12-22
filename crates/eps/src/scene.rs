@@ -266,6 +266,9 @@ pub(crate) struct Scene<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     o: &'a EpsOptions,
+    /// The region objects off it are left out by, in the space being drawn in: [`EpsOptions::region`],
+    /// or its box in text space while a type object's characters are drawn ([`Self::text`]).
+    region: Rect,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -333,6 +336,7 @@ impl<'a> Scene<'a> {
             doc,
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
+            region: o.region,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -621,7 +625,7 @@ impl<'a> Scene<'a> {
         }
         // Off the region, an object is still written when brush art painted along its brushed
         // strokes, or those of the objects in it, can reach the region.
-        let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.o.region);
+        let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, vectorcraft_brush::reach_within(n)) => return,
             None if !n.is_container() => return,
@@ -1131,6 +1135,9 @@ impl<'a> Scene<'a> {
         }
         self.line("q");
         let _ = writeln!(self.body, "{} cm", ps::matrix(t.xf));
+        // Color glyphs' art and the tiles of character patterns are placed in text space.
+        let region = self.region;
+        self.region = t.xf.inverse().transform_rect_bbox(region);
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         for (i, run) in t.runs.iter().enumerate() {
@@ -1181,6 +1188,7 @@ impl<'a> Scene<'a> {
                 self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
             }
         }
+        self.region = region;
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);
