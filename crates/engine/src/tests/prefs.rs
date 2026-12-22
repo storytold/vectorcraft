@@ -1294,9 +1294,9 @@ fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
     s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
     let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
     s.select_tool("selection", on).unwrap();
-    // The right edge, dragged to 257, is 3 pt left of the slice.
+    // Grabbed by its center, clear of the corner widgets. The right edge, dragged to 257, is 3 pt left of the slice.
     let moved = |s: &mut Session, v: ViewInfo| {
-        gesture(s, v, &[(Down, 115.0, 310.0), (Drag, 180.0, 310.0), (Drag, 222.0, 310.0), (Up, 222.0, 310.0)]);
+        gesture(s, v, &[(Down, 125.0, 325.0), (Drag, 190.0, 325.0), (Drag, 232.0, 325.0), (Up, 232.0, 325.0)]);
         let x = top_left(s, id).0;
         s.execute("edit.undo", &json!({})).unwrap();
         x
