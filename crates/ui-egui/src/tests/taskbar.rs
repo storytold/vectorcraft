@@ -1857,6 +1857,50 @@ fn the_task_bar_follows_the_active_document() {
     assert!(!locked(&app, rect), "the button doesn't lock the shape");
 }
 
+/// A newly visible bar stays below the floating windows in the order the user left them.
+#[test]
+fn dialogs_keep_their_order_when_the_task_bar_appears() {
+    let first = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("First"));
+    let second = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Second"));
+    let bar = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("Task Bar"));
+    let visible = Rc::new(std::cell::Cell::new(false));
+    let show_bar = visible.clone();
+    let mut was_visible = false;
+    let mut panel = crate::tests::panel_harness::Panel::showing(app(), move |_, ui| {
+        if show_bar.get() {
+            let shown = egui::Area::new(bar.id).order(bar.order).fixed_pos(egui::pos2(250., 200.)).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(vec2(300., 80.), egui::Sense::click());
+            });
+            canvas::task_bar::keep_windows_above(ui.ctx(), shown.response.layer_id, !was_visible);
+        }
+        was_visible = show_bar.get();
+        for (name, layer, at) in [("First", first, egui::pos2(50., 50.)), ("Second", second, egui::pos2(150., 100.))] {
+            egui::Window::new(name).id(layer.id).fixed_pos(at).fixed_size(vec2(250., 180.)).show(ui.ctx(), |ui| {
+                ui.label(format!("{name} body"));
+            });
+        }
+    });
+    panel.room(CANVAS_ROOM).frame();
+    panel.frame();
+    let order = |panel: &crate::tests::panel_harness::Panel| -> Vec<egui::LayerId> {
+        panel.ctx().memory(|m| m.layer_ids().filter(|layer| [first, second, bar].contains(layer)).collect())
+    };
+    assert_eq!(order(&panel), vec![first, second]);
+    // Press the exposed part of the first window to bring it above the second.
+    panel.click_at(egui::pos2(80., 80.));
+    panel.frame();
+    assert_eq!(order(&panel), vec![second, first]);
+    visible.set(true);
+    panel.frame();
+    panel.frame();
+    panel.frame();
+    assert_eq!(order(&panel), vec![bar, second, first]);
+    // A later press on the exposed part of the bar brings it to the front.
+    panel.click_at(egui::pos2(500., 240.));
+    panel.frame();
+    assert_eq!(order(&panel), vec![second, first, bar]);
+}
+
 /// Draw (Pencil) switches to the Pencil tool; Place Image is offered beside it.
 #[test]
 fn the_blank_canvas_bar_draws_with_the_pencil_and_places_an_image() {

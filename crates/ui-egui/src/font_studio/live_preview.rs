@@ -1,0 +1,282 @@
+//! The Create Font preview, drawn from the settings shown on a job of its own shortly after they change.
+
+use std::sync::Arc;
+
+use super::Studio;
+use crate::VectorcraftApp;
+
+/// The seconds without a change before the preview is drawn again.
+const DELAY: f64 = 0.3;
+
+/// The family name the preview is built with while the Family field is empty.
+const UNNAMED: &str = "Preview";
+
+/// A drawn preview: a picture for each line of the sample, and the line it shows.
+#[derive(Clone, Debug)]
+pub(super) struct Picture {
+    pub(super) rows: Vec<Arc<egui::ColorImage>>,
+    pub(super) lines: Vec<String>,
+}
+
+/// A preview job that has not reported.
+#[derive(Clone, Debug)]
+struct Running {
+    ticket: Arc<()>,
+    /// The revision of the drawing the job reads.
+    revision: u64,
+    /// The settings changed after the job started, so its result is dropped.
+    stale: bool,
+}
+
+/// The state of the live preview of one drawing's font.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LivePreview {
+    /// The settings shown were drawn, or could not be.
+    settled: bool,
+    /// When the next job starts, on the clock of egui's input.
+    due: Option<f64>,
+    running: Option<Running>,
+    /// The color settings and the state of the color profiles the picture was last asked for with.
+    colors: Option<(vectorcraft_color::cms::ColorSettings, u64)>,
+    /// Why the settings shown could not be drawn, in English.
+    pub(super) error: Option<String>,
+    /// The last picture that could be drawn. It stays while the settings change and when they cannot be drawn.
+    pub(super) shown: Option<Picture>,
+}
+
+impl LivePreview {
+    /// Has the settings drawn again, `DELAY` after the last change.
+    pub(super) fn restart(&mut self) {
+        self.settled = false;
+        self.due = None;
+        if let Some(running) = &mut self.running {
+            running.stale = true;
+        }
+    }
+
+    /// Takes what the settings shown gave: the picture, or why there is none.
+    pub(super) fn settle(&mut self, drawn: Result<Picture, String>) {
+        self.settled = true;
+        self.due = None;
+        self.running = None;
+        match drawn {
+            Ok(picture) => {
+                self.shown = Some(picture);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    /// Forgets the job in progress. The drawing it belongs to is no longer active.
+    pub(super) fn leave(&mut self) {
+        self.restart();
+        self.running = None;
+    }
+}
+
+impl Studio {
+    /// The settings the preview reads, for a job.
+    fn preview_settings(&self) -> Studio {
+        let family = if self.family.trim().is_empty() { UNNAMED.to_owned() } else { self.family.clone() };
+        Studio {
+            family,
+            features: self.features.clone(),
+            sequence: self.sequence.clone(),
+            pairs: self.pairs.clone(),
+            sample: self.sample.clone(),
+            baseline: self.baseline,
+            auto_space: self.auto_space,
+            margin: self.margin,
+            ..Default::default()
+        }
+    }
+
+    /// The preview of these settings for `doc`.
+    fn draw_preview(&mut self, doc: &vectorcraft_doc::Document) -> Result<Picture, String> {
+        let letters = self.compile_letters(doc, "")?;
+        Ok(self.proof_picture(&letters)?.1)
+    }
+}
+
+/// Starts a job for the settings `studio` shows once they have not changed for [`DELAY`], one job at a time.
+pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context) {
+    // Color layers and gradients show in the color settings of the last drawing.
+    let colors = Some((vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation()));
+    if studio.live.colors != colors {
+        studio.live.colors = colors;
+        studio.live.restart();
+    }
+    if studio.live.settled || studio.live.running.is_some() {
+        return;
+    }
+    let Some(state) = app.session.active() else { return };
+    // The end of the edit changes the document's revision, which starts the wait again.
+    if app.session.tool_editing() {
+        studio.live.due = None;
+        return;
+    }
+    let now = ctx.input(|input| input.time);
+    let due = *studio.live.due.get_or_insert(now + DELAY);
+    if now < due {
+        ctx.request_repaint_after_secs((due - now) as f32);
+        return;
+    }
+    let (uid, revision, doc) = (state.uid, state.revision, state.doc.clone());
+    let ticket = Arc::new(());
+    studio.live.running = Some(Running { ticket: ticket.clone(), revision, stale: false });
+    let colors = vectorcraft_color::cms::active();
+    let mut settings = studio.preview_settings();
+    let lost_ticket = ticket.clone();
+    let lost = Box::new(move |app: &mut VectorcraftApp| {
+        finish(app, uid, &lost_ticket, Err(tl_later!("The font preview could not be drawn.").into()));
+    });
+    crate::background::look_up(app, "vectorcraft-font-preview", lost, move || {
+        let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+        let drawn = vectorcraft_color::cms::with_active(colors, || settings.draw_preview(&doc));
+        Box::new(move |app: &mut VectorcraftApp| finish(app, uid, &ticket, drawn))
+    });
+    ctx.request_repaint();
+}
+
+/// Shows what the job `ticket` drew for drawing `uid`, unless the drawing is no longer active, or it or its settings
+/// changed after the job started. Then [`update`] starts another job.
+fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<Picture, String>) {
+    let revision = app.session.active().filter(|state| state.uid == uid).map(|state| state.revision);
+    let Some(studio) = app.ui.font_studio.as_mut().filter(|studio| studio.uid == Some(uid)) else { return };
+    let Some(running) = studio.live.running.take_if(|running| Arc::ptr_eq(&running.ticket, ticket)) else { return };
+    // Results arrive before the window's next frame, so it may not have seen the drawing's last change.
+    if running.stale || revision != Some(running.revision) {
+        return;
+    }
+    if let Ok(picture) = &drawn {
+        studio.preview = Some(picture.rows.clone());
+    }
+    studio.live.settle(drawn);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{settle_preview as draw, studio_with_a_clean_glyph};
+    use crate::tests::panel_harness::Panel;
+
+    const PICTURE: &str = "Font preview A";
+
+    fn edit(panel: &mut Panel, edit: impl FnOnce(&mut super::Studio)) {
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            edit(studio);
+            studio.drop_preview();
+        }
+    }
+
+    fn error(panel: &Panel) -> Option<String> {
+        panel.app().ui.font_studio.as_ref().and_then(|studio| studio.live.error.clone())
+    }
+
+    /// The preview shows without a button, also while the font has no family name.
+    #[test]
+    fn the_preview_is_drawn_after_the_window_opens() {
+        let mut panel = studio_with_a_clean_glyph();
+        edit(&mut panel, |studio| studio.family.clear());
+        assert!(!panel.shows(PICTURE), "nothing is drawn before the job ends");
+        draw(&mut panel);
+        assert_eq!(error(&panel), None);
+        assert!(panel.shows(PICTURE));
+    }
+
+    /// Settings that build no font keep the last picture and say what is wrong. Correct settings clear the message.
+    #[test]
+    fn an_error_shows_beside_the_last_picture() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        edit(&mut panel, |studio| studio.pairs = "AV".into());
+        draw(&mut panel);
+        let message = error(&panel);
+        assert!(message.is_some(), "the unfinished pair is reported");
+        let shown = super::super::error_text(crate::i18n::Lang::EN, &message.unwrap_or_default());
+        assert!(panel.shows(&shown), "{shown}");
+        assert!(panel.is_live(&shown), "the error is a live region: {shown}");
+        assert!(panel.shows(PICTURE), "the last picture stays");
+        edit(&mut panel, |studio| studio.pairs.clear());
+        draw(&mut panel);
+        assert_eq!(error(&panel), None);
+        assert!(panel.shows(PICTURE));
+    }
+
+    /// A change made while a job runs drops the job's result, and the changed settings are drawn next.
+    #[test]
+    fn a_change_during_a_job_drops_its_result() {
+        let mut panel = studio_with_a_clean_glyph();
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(panel.app().background.looking_up(), "the job started");
+        edit(&mut panel, |studio| studio.sample = "AA".into());
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(!panel.shows(PICTURE), "the result for the earlier sample is dropped");
+        draw(&mut panel);
+        assert!(panel.shows("Font preview AA"));
+    }
+
+    /// A change to the drawing while a job runs drops the job's result, though no frame has shown the change yet.
+    #[test]
+    fn a_changed_drawing_drops_the_running_jobs_result() {
+        let mut panel = studio_with_a_clean_glyph();
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(panel.app().background.looking_up(), "the job started");
+        panel.app().run("shape.rectangle", serde_json::json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+        crate::background::wait_lookups(&mut panel.app());
+        assert!(panel.app().ui.font_studio.as_ref().is_some_and(|studio| studio.live.shown.is_none()));
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE), "the changed drawing is drawn next");
+    }
+
+    /// Changed color settings have the preview drawn again.
+    #[test]
+    fn changed_color_settings_draw_the_preview_again() {
+        use vectorcraft_color::cms;
+
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        assert!(!panel.app().background.looking_up());
+        let changed = cms::ColorSettings { bpc: !cms::working_settings().bpc, ..cms::working_settings() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&changed).unwrap()), || {
+            for _ in 0..3 {
+                panel.advance(1.);
+                panel.frame();
+            }
+        });
+        assert!(panel.app().background.looking_up());
+    }
+
+    /// A closed window draws no preview.
+    #[test]
+    fn a_closed_window_starts_no_job() {
+        let mut panel = studio_with_a_clean_glyph();
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.open = false;
+        }
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(!panel.app().background.looking_up());
+    }
+
+    /// Unchanged settings are drawn once.
+    #[test]
+    fn a_drawn_preview_starts_no_other_job() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        for _ in 0..3 {
+            panel.advance(1.);
+            panel.frame();
+        }
+        assert!(!panel.app().background.looking_up());
+    }
+}

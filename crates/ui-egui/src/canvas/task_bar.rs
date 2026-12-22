@@ -486,18 +486,37 @@ pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'sta
         .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
 }
 
+/// Keeps the open windows above a newly visible bar without changing their relative order.
+pub(crate) fn keep_windows_above(ctx: &egui::Context, bar: egui::LayerId, appeared: bool) {
+    let id = egui::Id::unique(("vectorcraft-task-bar-appeared", ctx.viewport_id()));
+    let frame = ctx.cumulative_frame_nr();
+    if appeared {
+        ctx.data_mut(|data| data.insert_temp(id, frame));
+        ctx.request_repaint();
+    }
+    // The new bar also moves to the top in its first frame, so raise the windows again in the next one.
+    if ctx.data(|data| data.get_temp::<u64>(id)).is_none_or(|at| frame > at + 1) {
+        return;
+    }
+    let layers: Vec<_> =
+        ctx.memory(|m| m.layer_ids().filter(|&layer| layer != bar && layer.order == bar.order && m.areas().visible_last_frame(&layer)).collect());
+    for layer in layers {
+        ctx.move_to_top(layer);
+    }
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
 /// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
-pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
-    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space, appeared))
 }
 
 /// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
-fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, appeared: bool) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -514,6 +533,8 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
     let members = members::Shown::of(app, ui.ctx(), &offer, paints);
     let mut picked: Vec<Picked> = Vec::new();
     let area = super::bar_area(app, ui, space.view.rect);
+    // The body can run to measure before it paints. Keep the layer from its last run.
+    let mut layer = None;
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
@@ -521,8 +542,12 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
         .show(ui, area, |ui, _| {
+            layer = Some(ui.layer_id());
             members::show(app, ui, &offer, &members, &mut picked);
         });
+    if let Some(layer) = layer {
+        keep_windows_above(ui.ctx(), layer, appeared);
+    }
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     // Whether Alt was held for the click that set `run`.
     let mut alt = false;

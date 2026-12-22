@@ -1,0 +1,1035 @@
+//! What the Create Font window shows: the sample and its preview, the settings on tabs, and the check and export row.
+
+use craft::theme::variant::Variant;
+use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
+use serde_json::Value;
+
+use super::*;
+
+/// The tabs of the Create Font settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Tab {
+    #[default]
+    Glyphs,
+    Spacing,
+    Kerning,
+    Style,
+    Features,
+    Info,
+}
+
+/// The tabs with their English names, in the order shown.
+const TABS: [(Tab, &str); 6] = [
+    (Tab::Glyphs, tl_later!("Glyphs")),
+    (Tab::Spacing, tl_later!("Spacing")),
+    (Tab::Kerning, tl_later!("Kerning")),
+    (Tab::Style, tl_later!("Style")),
+    (Tab::Features, tl_later!("Features")),
+    (Tab::Info, tl_later!("Info")),
+];
+
+/// The formats of the Export format menu, in the order shown.
+const EXPORTS: [&str; 11] = ["ttf", "otf", "woff", "woff2", "svg", "ufoz", "png", "pdf", "web", "ttc", "otc"];
+
+/// The size of a line of the preview at its full width.
+const PREVIEW_LINE: egui::Vec2 = egui::vec2(420., 90.);
+
+/// The preview lines that show without scrolling.
+const PREVIEW_LINES: usize = 2;
+
+/// What the Create Font window shows while the app runs. Each drawing keeps its own settings; the tab stays when the
+/// active drawing changes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct View {
+    pub(crate) tab: Tab,
+    /// Whether the last frame showed a choice for a font being imported.
+    choosing: bool,
+}
+
+impl View {
+    /// Shows the tab with the import choices when one starts to wait for an answer.
+    pub(super) fn follow_import(&mut self, choosing: bool) {
+        if choosing && !std::mem::replace(&mut self.choosing, choosing) {
+            self.tab = Tab::Glyphs;
+        }
+        self.choosing = choosing;
+    }
+}
+
+/// The heights of the parts of the window in its last frame; zero before the first one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Parts {
+    /// The sample, the preview and the tabs.
+    header: f32,
+    /// The settings on the tab shown.
+    content: f32,
+    /// The results of the last action, and the check and export row.
+    footer: f32,
+}
+
+impl Parts {
+    /// Whether all parts scroll together in a window that shows `room` points of them, with `gap` points between two
+    /// parts: the header and the footer would leave the settings less than half of it. Otherwise the header and the
+    /// footer stay in place.
+    fn scroll_together(self, room: f32, gap: f32) -> bool {
+        let pinned = self.header + self.footer + 2. * gap;
+        self.footer <= 0. || (pinned + self.content > room + 1. && 2. * pinned > room)
+    }
+}
+
+/// What the scrolling part of the window measured.
+pub(super) struct Scrolled {
+    /// The size of everything in it.
+    pub(super) content: egui::Vec2,
+    /// The part of it that shows.
+    pub(super) inner: egui::Rect,
+}
+
+/// What the user asked for in a frame. The window does it once its layout ends.
+#[derive(Default)]
+pub(super) struct Asked {
+    pub(super) action: Option<&'static str>,
+    pub(super) collection: Option<bool>,
+    pub(super) coverage: Option<bool>,
+    /// The index of an artboard to go to.
+    pub(super) jump: Option<usize>,
+    /// A character to add an artboard for.
+    pub(super) add: Option<char>,
+    pub(super) assign: bool,
+}
+
+/// The Create Font window's contents for one frame.
+pub(super) struct Contents<'a> {
+    pub(super) s: &'a mut Studio,
+    pub(super) state: &'a mut crate::state::UiState,
+    pub(super) st: Option<&'a vectorcraft_engine::DocState>,
+    /// How many artboards the Artboard tool has selected.
+    pub(super) picked: usize,
+    /// The view's active artboard.
+    pub(super) active_board: Option<&'a vectorcraft_doc::Artboard>,
+    pub(super) lang: crate::i18n::Lang,
+    pub(super) asked: Asked,
+}
+
+/// A text row with its label in the labels' column. → whether the text changed.
+fn text_row(ui: &mut egui::Ui, label: &'static str, value: &mut String) -> bool {
+    let before = value.clone();
+    Field::new(label).show(ui, |ui, _| {
+        TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
+    });
+    *value != before
+}
+
+/// A slider row for a whole number with its label in the labels' column. → whether the number changed.
+fn slider_row(ui: &mut egui::Ui, label: &'static str, value: &mut u16, max: u16) -> bool {
+    let mut number = f64::from(*value);
+    Field::new(label).show(ui, |ui, _| {
+        SliderField::new(label, Bind::bound(&mut number), 0.0..=f64::from(max)).step(1.0).layout(SliderFieldLayout::Inline).show(ui);
+    });
+    let number = number.round().clamp(0., f64::from(max)) as u16;
+    std::mem::replace(value, number) != number
+}
+
+impl Contents<'_> {
+    /// Lays the window out: the header and the footer stay in place while the settings scroll between them, or
+    /// everything scrolls together where the window is too short for that ([`Parts::scroll_together`]).
+    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Scrolled {
+        // The view ends where the dialog shows its body, so a control scrolled into the view is in sight.
+        let bottom = ui.clip_rect().bottom();
+        let room = (bottom - ui.max_rect().top()).max(0.);
+        let gap = ui.spacing().item_spacing.y;
+        let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let mut parts = Parts::default();
+        let scroll = egui::ScrollArea::vertical();
+        let scrolled = if self.st.is_none() {
+            let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
+            let shown = scroll.show(ui, |ui| {
+                self.region(ui, "import", Self::no_drawing);
+                reveal_focused(ui, &mut self.s.reveal);
+            });
+            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+        } else if !painted || self.s.parts.scroll_together(room, gap) {
+            let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
+            let shown = scroll.show(ui, |ui| {
+                parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
+                parts.content = self.tab(ui);
+                parts.footer = self.region(ui, "footer", Self::footer);
+                reveal_focused(ui, &mut self.s.reveal);
+            });
+            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+        } else {
+            parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, false));
+            let room = (bottom - ui.cursor().top() - self.s.parts.footer - gap).max(0.);
+            // The view keeps its height where the settings are shorter, so the footer stays at the window's bottom.
+            let scroll = scroll.id_salt(("create-font-settings", self.tab_name())).auto_shrink([true, false]);
+            let shown = scroll.max_height(room).min_scrolled_height(room.min(64.)).show(ui, |ui| {
+                parts.content = self.tab(ui);
+                reveal_focused(ui, &mut self.s.reveal);
+            });
+            parts.footer = self.region(ui, "footer", Self::footer);
+            Scrolled { content: shown.content_size, inner: shown.inner_rect }
+        };
+        if painted && parts != self.s.parts {
+            self.s.parts = parts;
+            ui.ctx().request_repaint();
+        }
+        scrolled
+    }
+
+    /// Shows `add` with ids that depend only on the drawing and `name`, so a control keeps its state and the focus
+    /// when its part of the window moves in or out of the scrolling view. → its height.
+    fn region(&mut self, ui: &mut egui::Ui, name: &'static str, add: impl FnOnce(&mut Self, &mut egui::Ui)) -> f32 {
+        let id = egui::Id::unique(("create-font", self.st.map(|st| st.uid), name));
+        ui.scope_builder(egui::UiBuilder::new().scope_id(id), |ui| add(self, ui)).response.rect.height()
+    }
+
+    fn tr(&self, text: &'static str) -> &'static str {
+        crate::i18n::tr(self.lang, text)
+    }
+
+    /// The English name of the tab shown.
+    fn tab_name(&self) -> &'static str {
+        TABS.iter().find(|(tab, _)| *tab == self.state.font_studio_view.tab).map_or("", |(_, name)| *name)
+    }
+
+    /// Create Font without a drawing: how to start, and the import of a font's outlines.
+    fn no_drawing(&mut self, ui: &mut egui::Ui) {
+        ui.label(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
+        self.import(ui);
+        self.panel_error(ui, true);
+        self.messages(ui);
+    }
+
+    /// The part above the settings: an import or export error, the sample with its preview, and the tabs.
+    fn header(&mut self, ui: &mut egui::Ui, scrolls: bool) {
+        self.panel_error(ui, scrolls);
+        let label = self.tr("Sample");
+        let hint = self.tr("The preview shows up to 80 characters per line and clips text at the right edge.");
+        let before = self.s.sample.clone();
+        Field::new(label).show(ui, |ui, _| {
+            let sample = TextField::new(label, Bind::bound(&mut self.s.sample)).lines(2).tab_inserts(false).escape_keeps().limit(None);
+            sample.tooltip(hint).show(ui);
+        });
+        if self.s.sample != before {
+            self.s.settings_changed();
+        }
+        self.preview(ui);
+        self.tabs(ui);
+    }
+
+    /// The error of a font's import, or of an export that could not be saved.
+    fn panel_error(&mut self, ui: &mut egui::Ui, scrolls: bool) {
+        let scroll_to_error = std::mem::take(&mut self.state.scroll_to_font_import_error);
+        let Some(error) = &self.state.font_import_error else { return };
+        let response = show_error_text(ui, panel_error_text(self.lang, self.state.font_import_error_export, error));
+        if scroll_to_error && scrolls {
+            response.scroll_to_me(None);
+        }
+    }
+
+    /// The last picture of the sample, in a view whose height stays while the picture is drawn again, and why the
+    /// settings shown build no font.
+    fn preview(&self, ui: &mut egui::Ui) {
+        let line = PREVIEW_LINE * (ui.available_width() / PREVIEW_LINE.x).clamp(0., 1.);
+        let live = &self.s.live;
+        let error = |ui: &mut egui::Ui| {
+            if let Some(error) = &live.error {
+                let notice = Notice::new(Tone::Neutral, error_text(self.lang, error)).layout(NoticeLayout::Inline);
+                notice.announce(Politeness::Polite).show(ui);
+            }
+        };
+        let gaps = (PREVIEW_LINES - 1) as f32 * ui.spacing().item_spacing.y;
+        let height = PREVIEW_LINES as f32 * line.y + gaps;
+        egui::ScrollArea::vertical().id_salt("font-preview").max_height(height).min_scrolled_height(line.y).show(ui, |ui| {
+            ui.set_min_height(line.y);
+            let Some(picture) = &live.shown else { return error(ui) };
+            for (index, (image, text)) in picture.rows.iter().zip(&picture.lines).enumerate() {
+                let id = egui::Id::unique(("font-proof", index));
+                let texture = ui.ctx().load_texture_cached("font-proof", id, image.clone(), egui::TextureOptions::LINEAR);
+                ui.add(egui::Image::new((texture.id(), line)).alt_text(format!("{} {text}", self.tr("Font preview"))));
+            }
+        });
+        if live.shown.is_some() {
+            error(ui);
+        }
+    }
+
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        let keys: [usize; TABS.len()] = std::array::from_fn(|index| index);
+        let source = keyed(&keys, |key: &usize| *key);
+        let shown = TABS.iter().position(|(tab, _)| *tab == self.state.font_studio_view.tab).unwrap_or(0);
+        let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Panel).shown(shown);
+        let out = strip.show_items(ui, &source, &mut |key, _| TabItem::new(self.tr(TABS[*key].1)));
+        if let Some((tab, _)) = crate::panels::learn::picked(out.response.events).and_then(|index| TABS.get(index)) {
+            self.state.font_studio_view.tab = *tab;
+        }
+    }
+
+    /// The settings on the tab shown, then the results of a check or a spacing proof. → their height.
+    fn tab(&mut self, ui: &mut egui::Ui) -> f32 {
+        let tab = self.state.font_studio_view.tab;
+        self.region(ui, self.tab_name(), |contents, ui| {
+            let Some(st) = contents.st else { return };
+            let changed = match tab {
+                Tab::Glyphs => contents.glyphs(ui, st),
+                Tab::Spacing => contents.spacing(ui, st),
+                Tab::Kerning => contents.kerning(ui, st),
+                Tab::Style => contents.style(ui, st),
+                Tab::Features => contents.features(ui, st),
+                Tab::Info => contents.info(ui),
+            };
+            if changed {
+                contents.s.settings_changed();
+            }
+            contents.results(ui);
+        })
+    }
+
+    /// The Glyphs tab: the family, and the characters its artboards draw. → whether a setting changed.
+    fn glyphs(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
+        ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
+        let mut changed = false;
+        let s = &mut *self.s;
+        FieldGroup::new(tr("Glyphs")).show(ui, |ui, _| {
+            changed |= text_row(ui, tr("Family"), &mut s.family);
+            changed |= text_row(ui, tr("Characters"), &mut s.sequence);
+        });
+        self.assign_artboards(ui, st);
+        if changed {
+            self.s.settings_changed();
+        }
+        let (jump, add) = coverage_ui(ui, self.s, &st.doc, &FrameGlyphMapping::new(), lang);
+        self.asked.jump = self.asked.jump.or(jump);
+        self.asked.add = self.asked.add.or(add);
+        self.import(ui);
+        let mut changed = false;
+        ui.collapsing(tr("Glyph components and anchors"), |ui| {
+            for (caption, value) in [
+                ("Components (Á=A+´@300:720)", &mut self.s.features.components),
+                ("Base anchors (A=top:300:700)", &mut self.s.features.base_anchors),
+                ("Mark anchors (choose top or bottom)", &mut self.s.features.mark_anchors),
+            ] {
+                let label = tr(caption);
+                ui.label(label);
+                let before = value.clone();
+                TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                changed |= *value != before;
+            }
+            ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
+            ui.label(tr("Composed glyphs use the first component's advance and metrics."));
+        });
+        changed
+    }
+
+    /// The import of a font's outlines, with the face or character choice a picked font waits for.
+    fn import(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        egui::CollapsingHeader::new(tr("Import font outlines")).default_open(self.st.is_none()).show(ui, |ui| {
+            let label = tr("Characters to import");
+            ui.label(label);
+            let choosing = self.state.font_import_collection.is_some() || self.state.font_import_coverage.is_some();
+            TextField::new(label, Bind::bound(&mut self.s.import_characters)).enabled(!choosing).show(ui);
+            if Button::new(tr("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC")).enabled(!choosing).show(ui).clicked() {
+                self.asked.action = Some("import");
+            }
+            if Button::new(tr("Browse font characters")).enabled(!choosing).show(ui).clicked() {
+                self.asked.action = Some("browse");
+            }
+        });
+        if let Some(pending) = self.state.font_import_collection.as_mut() {
+            self.asked.collection = choose_collection_face(ui, pending, lang);
+        }
+        if let Some(pending) = self.state.font_import_coverage.as_mut() {
+            self.asked.coverage = choose_font_characters(ui, pending, lang);
+        }
+    }
+
+    fn assign_artboards(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let saved = st.doc.unknown.get(KEY);
+        let picked = self.picked;
+        let s = &mut *self.s;
+        let assign = &mut self.asked.assign;
+        ui.collapsing(tr("Assign glyph artboards"), |ui| {
+            ui.label(tr("Select artboards with the Artboard tool. Enter one character per artboard in document order."));
+            let label = tr("Characters to assign");
+            ui.label(label);
+            TextField::new(label, Bind::bound(&mut s.assign_characters)).show(ui);
+            let saved_sequence = saved.and_then(|settings| settings.get("sequence")).and_then(Value::as_str).unwrap_or("");
+            if !saved_sequence.is_empty() {
+                Checkbox::new(Bind::bound(&mut s.assign_use_names)).label(tr("Convert the saved character sequence to artboard names")).show(ui);
+            }
+            let draft_sequence = !s.sequence.is_empty() && s.sequence != saved_sequence;
+            if draft_sequence {
+                ui.label(tr("Clear or save the character sequence before assigning glyphs."));
+            }
+            let saved_fitted = saved.map(|settings| settings.get("autoSpace").and_then(Value::as_bool).unwrap_or(false));
+            if saved_fitted.is_some_and(|fitted| fitted != s.auto_space) {
+                let note = if s.auto_space {
+                    tr("Changing the glyph mapping saves fitted spacing with the saved margin.")
+                } else {
+                    tr("Changing the glyph mapping saves fixed spacing.")
+                };
+                Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            let saved_number = |key: &str, default: u64| saved.and_then(|settings| settings.get(key)).and_then(Value::as_u64).unwrap_or(default);
+            let draft_metrics =
+                saved_number("margin", 50) != u64::from(s.margin) || saved_number("baseline", 800) != u64::from(s.baseline.unwrap_or(800));
+            if s.auto_space && draft_metrics {
+                let note = if saved.is_some() {
+                    tr("Assigning checks fitted advances with the saved margin and baseline. Save Settings to check with the values shown.")
+                } else {
+                    tr("Assigning checks fitted advances with the default margin of 50 and baseline of 800 until settings are saved.")
+                };
+                Notice::new(Tone::Neutral, note).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            }
+            let matches = picked > 0 && picked == s.assign_characters.chars().count();
+            let names_active = !draft_sequence && (saved_sequence.is_empty() || s.assign_use_names);
+            *assign = Button::new(tr("Assign characters")).enabled(names_active && matches).show(ui).clicked();
+            if let Some((revision, count, unchecked)) = &s.assigned_artboards
+                && *revision == st.revision
+            {
+                let mut message = format!("{} {count}", tr("Glyph artboards renamed"));
+                let mut tone = Tone::Good;
+                if !unchecked.is_empty() {
+                    message = format!("{message}\n{} {unchecked}", tr("Check the fitted advances for unfinished glyphs after drawing."));
+                    tone = Tone::Neutral;
+                }
+                // As with the character set notice, each assignment is announced once by the pass that shows it.
+                if s.assigned_announce && !craft::ui::runtime::measure::active(ui.ctx()) {
+                    s.assigned_announce = false;
+                    announce(ui.ctx(), message.clone(), Politeness::Polite);
+                }
+                Notice::new(tone, message).layout(NoticeLayout::Inline).show(ui);
+            }
+        });
+    }
+
+    /// The Spacing tab: the baseline, the margins, and the metrics of the font and of its glyphs. → whether a setting
+    /// changed.
+    fn spacing(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &mut *self.s;
+        let mut changed = false;
+        FieldGroup::new(tr("Spacing")).show(ui, |ui, _| {
+            changed |= slider_row(ui, tr("Baseline from top (1,000 units)"), s.baseline.get_or_insert(800), 1000);
+            let fitted = s.auto_space;
+            Checkbox::new(Bind::bound(&mut s.auto_space)).label(tr("Fit margins to visible outlines")).show(ui);
+            changed |= s.auto_space != fitted;
+            if s.auto_space {
+                changed |= slider_row(ui, tr("Margin on each side"), &mut s.margin, 500);
+            }
+        });
+        if s.auto_space && !s.features.glyph_metrics.is_empty() {
+            ui.label(tr("Custom glyph metrics override margin fitting. Reset a glyph's metrics to use the fitted margins."));
+        }
+        ui.collapsing(tr("Font metrics"), |ui| {
+            let baseline = s.baseline.unwrap_or(800) as i16;
+            let metrics = &mut s.features.font_metrics;
+            for (caption, field, initial, range) in [
+                ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
+                ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
+                ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
+                ("X-height", &mut metrics.x_height, 500, 1..=16000),
+            ] {
+                ui.horizontal(|ui| {
+                    let mut enabled = field.is_some();
+                    let toggle = ui.checkbox(&mut enabled, tr(caption));
+                    if toggle.changed() {
+                        *field = enabled.then_some(initial.clamp(*range.start(), *range.end()));
+                        changed = true;
+                    }
+                    if let Some(value) = field {
+                        changed |= ui.add(egui::DragValue::new(value).range(range)).labelled_by(toggle.id).changed();
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Line gap"));
+                changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Space advance"));
+                changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
+            });
+            let line_height =
+                i32::from(metrics.ascent.unwrap_or(baseline)) - i32::from(metrics.descent.unwrap_or(baseline - 1000)) + i32::from(metrics.line_gap);
+            Notice::new(Tone::Neutral, format!("{} {line_height}", tr("Line height in font units")))
+                .layout(NoticeLayout::Inline)
+                .announce(Politeness::Polite)
+                .show(ui);
+        });
+        ui.collapsing(tr("Glyph metrics"), |ui| {
+            let label = tr("Character for custom metrics");
+            ui.label(label);
+            let character = TextField::new(label, Bind::bound(&mut s.metric_character)).limit(None).escape_keeps().show(ui).response.id;
+            if ui.button(tr("Set custom metrics")).clicked() {
+                match s.set_custom_metrics(&st.doc) {
+                    Ok(()) => changed = true,
+                    Err(error) => s.error = error,
+                }
+            }
+            let mut remove = None;
+            egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
+                for (ch, metrics) in &mut s.features.glyph_metrics {
+                    ui.push_id(*ch, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(ch.to_string());
+                            let advance = ui.label(format!("{} {ch}", tr("Advance")));
+                            let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
+                            if advance.gained_focus() {
+                                advance.scroll_to_me(None);
+                            }
+                            changed |= advance.changed();
+
+                            let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
+                            let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
+                            if bearing.gained_focus() {
+                                bearing.scroll_to_me(None);
+                            }
+                            changed |= bearing.changed();
+
+                            let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
+                            if reset.gained_focus() {
+                                reset.scroll_to_me(None);
+                            }
+                            if reset.clicked() {
+                                remove = Some((*ch, reset.has_focus()));
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some((ch, had_focus)) = remove {
+                s.features.glyph_metric_links.remove(&ch);
+                s.features.glyph_metrics.remove(&ch);
+                if had_focus {
+                    focus::request(ui.ctx(), FocusTarget::Id(character));
+                }
+                changed = true;
+            }
+        });
+        changed | linked_metrics_ui(ui, s, &mut self.asked.action, lang)
+    }
+
+    /// The Kerning tab: the list of pairs, suggestions for it, and its editors. → whether a setting changed.
+    fn kerning(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &mut *self.s;
+        let action = &mut self.asked.action;
+        let mut changed = false;
+        FieldGroup::new(tr("Kerning")).show(ui, |ui, _| {
+            changed |= text_row(ui, tr("Kerning (AV -60, To -30)"), &mut s.pairs);
+            slider_row(ui, tr("Target gap"), s.gap.get_or_insert(50), 500);
+        });
+        if Button::new(tr("Suggest Kerning")).show(ui).clicked() {
+            *action = Some("kern");
+        }
+        ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
+        changed |= kerning_ui(ui, s, &st.doc, &FrameGlyphMapping::new(), lang);
+        ui.collapsing(tr("Apply kerning to groups"), |ui| {
+            let left = ui.label(tr("Left characters"));
+            ui.text_edit_singleline(&mut s.kern_left).labelled_by(left.id);
+            let right = ui.label(tr("Right characters"));
+            ui.text_edit_singleline(&mut s.kern_right).labelled_by(right.id);
+            let amount = ui.label(tr("Kerning adjustment in font units"));
+            ui.add(egui::DragValue::new(&mut s.kern_delta)).labelled_by(amount.id);
+            if ui.button(tr("Set all combinations")).clicked() {
+                *action = Some("kern-group");
+            }
+        });
+        changed
+    }
+
+    /// The Style tab: the family style, the masters, instances and axes, and the color layers. → whether a setting
+    /// changed.
+    fn style(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &mut *self.s;
+        let mut changed = false;
+        egui::CollapsingHeader::new(tr("Family style")).default_open(true).show(ui, |ui| {
+            let entries = [Style::Regular, Style::Italic, Style::Bold, Style::BoldItalic].map(|style| Entry::new(style, tr(style.label())));
+            let style =
+                Select::new(tr("Style"), Bind::given(s.features.style), &entries).show(ui).events.committed().copied().unwrap_or(s.features.style);
+            if style != s.features.style {
+                s.features.style = style;
+                if matches!(style, Style::Regular | Style::Bold) {
+                    s.features.italic_angle = 0;
+                } else {
+                    s.features.slant_axis = false;
+                }
+                changed = true;
+            }
+            if matches!(style, Style::Italic | Style::BoldItalic) {
+                ui.horizontal(|ui| {
+                    let label = ui.label(tr("Italic angle in degrees"));
+                    changed |= ui.add(egui::DragValue::new(&mut s.features.italic_angle).range(-45..=45)).labelled_by(label.id).changed();
+                });
+            }
+            if !s.features.weight_masters.is_empty() || !s.features.intermediate_masters.is_empty() {
+                ui.label(tr("Named weight instances"));
+                let weight = s.instance_weight.get_or_insert(700);
+                ui.horizontal(|ui| {
+                    let weight_label = ui.label(tr("Weight"));
+                    ui.add(egui::DragValue::new(weight).range(401..=900)).labelled_by(weight_label.id);
+                    let name_label = ui.label(tr("Style name"));
+                    ui.push_id((s.uid, "instance-name"), |ui| {
+                        ui.text_edit_singleline(&mut s.instance_name).labelled_by(name_label.id);
+                    });
+                    if ui.add_enabled(!s.instance_name.trim().is_empty(), egui::Button::new(tr("Set instance"))).clicked() {
+                        s.features.weight_instances.insert(*weight, s.instance_name.trim().to_owned());
+                        changed = true;
+                    }
+                });
+                if (401..900).contains(weight) {
+                    let mut rules = s.features.intermediate_masters.get(weight).cloned().unwrap_or_default();
+                    let label = ui.label(tr("Intermediate master rules at this weight (A=B)"));
+                    let editor = ui.push_id((s.uid, *weight), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                    if editor.inner.changed() {
+                        if rules.trim().is_empty() {
+                            s.features.intermediate_masters.remove(weight);
+                        } else {
+                            s.features.intermediate_masters.insert(*weight, rules);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            let mut remove = None;
+            for (weight, name) in &s.features.weight_instances {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{weight} {name}"));
+                    if ui.button(format!("{} {weight} {name}", tr("Remove instance"))).clicked() {
+                        remove = Some(*weight);
+                    }
+                });
+            }
+            if let Some(weight) = remove {
+                s.features.weight_instances.remove(&weight);
+                changed = true;
+            }
+            let mut remove_master = None;
+            for (weight, rules) in &s.features.intermediate_masters {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{weight} {rules}"));
+                    if ui.button(format!("{} {weight}", tr("Remove master"))).clicked() {
+                        remove_master = Some(*weight);
+                    }
+                });
+            }
+            if let Some(weight) = remove_master {
+                s.features.intermediate_masters.remove(&weight);
+                changed = true;
+            }
+            changed |= ui.checkbox(&mut s.features.width_axis, tr("Width axis")).changed();
+            if s.features.width_axis {
+                changed |= ui.add(egui::Slider::new(&mut s.features.preview_width, 75..=100).text(tr("Preview width (%)"))).changed();
+            }
+            let upright = matches!(s.features.style, Style::Regular | Style::Bold);
+            changed |= ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
+            if !upright {
+                ui.label(tr("The slant axis requires upright base outlines."));
+            }
+            if s.features.slant_axis {
+                changed |= ui.add(egui::Slider::new(&mut s.features.preview_slant, -12..=0).text(tr("Preview slant (degrees)"))).changed();
+            }
+        });
+        let layers = format!("{} · C@gradient", tr("Color layers (A=B#FF0000+C#0066FF)"));
+        let f = &mut s.features;
+        let label = ui.label(tr("Weight masters (A=B)"));
+        changed |= ui.text_edit_singleline(&mut f.weight_masters).labelled_by(label.id).changed();
+        if !f.weight_masters.is_empty() {
+            ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, OTF, WOFF or WOFF2."));
+            changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
+        }
+        let label = ui.label(layers);
+        changed |= ui.text_edit_singleline(&mut f.layers).labelled_by(label.id).changed();
+        changed | edit_palettes(ui, s, &st.doc, lang)
+    }
+
+    /// The Features tab: the OpenType substitutions, and the feature file that exchanges them. → whether a setting
+    /// changed.
+    fn features(&mut self, ui: &mut egui::Ui, st: &vectorcraft_engine::DocState) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &mut *self.s;
+        let action = &mut self.asked.action;
+        let mut changed = false;
+        egui::CollapsingHeader::new(tr("OpenType features")).default_open(true).show(ui, |ui| {
+            ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+            ui.horizontal(|ui| {
+                if ui.button(tr("Import Feature File…")).clicked() {
+                    *action = Some("fea-import");
+                }
+                if ui.button(tr("Export Feature File…")).clicked() {
+                    *action = Some("fea-export");
+                }
+            });
+            let f = &mut s.features;
+            for (title, field) in [
+                ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                ("Ligature carets in font units (ﬃ=200+400)", &mut f.ligature_carets),
+                ("Alternates (A=BC)", &mut f.alternates),
+            ] {
+                let label = ui.label(tr(title));
+                changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
+            }
+            if !f.alternates.is_empty() {
+                changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
+            }
+            ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
+                for (caption, rules) in [
+                    ("Small caps (a=ᴀ)", &mut f.small_caps),
+                    ("Fractions (1/2=½)", &mut f.fractions),
+                    ("Contextual alternates (ABA=C)", &mut f.contextual),
+                ] {
+                    let label = ui.label(tr(caption));
+                    changed |= ui.text_edit_singleline(rules).labelled_by(label.id).changed();
+                }
+                let number = s.editing_set.get_or_insert(1);
+                let label = ui.label(tr("Stylistic set"));
+                ui.add(egui::DragValue::new(number).range(1..=20)).labelled_by(label.id);
+                let mut rules = f.stylistic_sets.get(number).cloned().unwrap_or_default();
+                let label = ui.label(tr("Replacements (A=B)"));
+                let editor = ui.push_id((s.uid, *number), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                if editor.inner.changed() {
+                    if rules.trim().is_empty() {
+                        f.stylistic_sets.remove(number);
+                    } else {
+                        f.stylistic_sets.insert(*number, rules);
+                    }
+                    changed = true;
+                }
+                let mut tags =
+                    vec![("smcp".to_owned(), tr("Preview small caps").to_owned()), ("frac".to_owned(), tr("Preview fractions").to_owned())];
+                tags.push((format!("ss{number:02}"), tr("Preview this stylistic set").to_owned()));
+                for (tag, label) in tags {
+                    let mut active = f.preview_features.contains(&tag);
+                    if ui.checkbox(&mut active, label).changed() {
+                        if active {
+                            f.preview_features.push(tag);
+                        } else {
+                            f.preview_features.retain(|value| value != &tag);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+            changed |= variation_sequences_ui(ui, s, &st.doc, lang);
+        });
+        changed
+    }
+
+    /// The Info tab: the names and texts stored in the font. → whether one changed.
+    fn info(&mut self, ui: &mut egui::Ui) -> bool {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let metadata = &mut self.s.features.metadata;
+        let mut changed = false;
+        egui::CollapsingHeader::new(tr("Font metadata")).default_open(true).show(ui, |ui| {
+            for (caption, value) in [
+                ("Version (for example 1.025)", &mut metadata.version),
+                ("Designer", &mut metadata.designer),
+                ("Designer website", &mut metadata.designer_url),
+                ("Manufacturer", &mut metadata.manufacturer),
+                ("Manufacturer website", &mut metadata.vendor_url),
+                ("Trademark", &mut metadata.trademark),
+                ("License website", &mut metadata.license_url),
+            ] {
+                let label = tr(caption);
+                ui.label(label);
+                let before = value.clone();
+                TextField::new(label, Bind::bound(&mut *value)).limit(None).escape_keeps().show(ui);
+                changed |= *value != before;
+            }
+            for (caption, value) in
+                [("Copyright", &mut metadata.copyright), ("Description", &mut metadata.description), ("License text", &mut metadata.license)]
+            {
+                let label = tr(caption);
+                ui.label(label);
+                let before = value.clone();
+                TextField::new(label, Bind::bound(&mut *value)).lines(2).tab_inserts(false).escape_keeps().show(ui);
+                changed |= *value != before;
+            }
+        });
+        changed
+    }
+
+    /// The report of the last outline check and the last spacing proof, scrolled into view when they are new.
+    fn results(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &mut *self.s;
+        let shown = ui.scope(|ui| {
+            if let Some((_, audit)) = &s.audit {
+                let jump = show_outline_audit(ui, audit, &mut s.audit_page, &mut s.audit_announce, lang);
+                self.asked.jump = self.asked.jump.or(jump);
+            }
+            if let Some(rows) = &s.spacing {
+                Notice::new(Tone::Good, tr("Spacing proof ready.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                show_spacing_table(ui, rows, lang);
+                if Button::new(tr("Save spacing CSV")).show(ui).clicked() {
+                    self.asked.action = Some("csv");
+                }
+            }
+        });
+        if s.show_results && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            s.show_results = false;
+            if s.audit.is_some() || s.spacing.is_some() {
+                shown.response.scroll_to_me(Some(egui::Align::Min));
+            }
+        }
+    }
+
+    /// The part below the settings: what the last action did, and the buttons that save, check and export.
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        self.messages(ui);
+        let s = &mut *self.s;
+        let action = &mut self.asked.action;
+        let format = s.export_format.unwrap_or(EXPORTS[0]);
+        let entries = EXPORTS.map(|ext| Entry::new(ext, tr(export_name(ext))));
+        Row::new().wrap(true).show(ui, |ui, _| {
+            if Button::new(tr("Save Settings")).show(ui).clicked() {
+                *action = Some("settings");
+            }
+            if Button::new(tr("Check")).tooltip(tr("Check every glyph's outlines and whether the font can be built.")).show(ui).clicked() {
+                *action = Some("check");
+            }
+            if Button::new(tr("Spacing proof")).show(ui).clicked() {
+                *action = Some("spacing");
+            }
+            if let Some(picked) = Select::new(tr("Export format"), Bind::given(format), &entries).show(ui).events.committed() {
+                s.export_format = Some(*picked);
+            }
+            if Button::new(tr("Export")).variant(Variant::PRIMARY).show(ui).clicked() {
+                *action = Some(format);
+            }
+        });
+    }
+
+    /// What the last check, export or suggestion did, and what went wrong.
+    fn messages(&self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        let tr = |text: &'static str| crate::i18n::tr(lang, text);
+        let s = &*self.s;
+        let notice = |ui: &mut egui::Ui, tone: Tone, message: String| {
+            Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        };
+        if let Some(format) = s.checked_format {
+            notice(ui, Tone::Good, format!("{format} {}", tr("export is ready.")));
+        }
+        if let Some(message) = s.specimen_sizes.as_deref().and_then(|sizes| specimen_size_notice(lang, sizes)) {
+            notice(ui, Tone::Good, message);
+        }
+        if !s.mapped.is_empty() {
+            ui.label(&s.mapped);
+        }
+        if let Some((added, missing, full)) = &s.suggestion {
+            let status = if *full {
+                tr("The list contains the maximum of 10,920 kerning pairs.")
+            } else if *added {
+                tr("The editor added kerning pairs.")
+            } else {
+                tr("The editor found no new kerning pairs.")
+            };
+            let message =
+                if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
+            notice(ui, Tone::Good, message);
+        }
+        if let Some(board) = self.active_board.filter(|board| Some(board.id) == s.opened_glyph) {
+            notice(ui, Tone::Good, format!("{} {}", tr("Active glyph artboard"), board.name));
+        }
+        if !s.error.is_empty() {
+            show_error(ui, lang, &s.error);
+        }
+        if let Some(warnings) = self.st.and_then(|st| self.state.font_export_warnings.get(&st.uid)) {
+            let warnings: Vec<_> = warnings.iter().map(|warning| crate::i18n::tr(lang, warning)).collect();
+            notice(ui, Tone::Warn, warnings.join(" "));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::ui::contract::Role;
+
+    use super::super::tests::{open_tab, studio_with_a_clean_glyph};
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    fn dialog(panel: &Panel) -> egui::Rect {
+        panel.rect_role("Create Font", Role::DIALOG)
+    }
+
+    /// Each tab shows its own settings, and the sample and the export row show on every one.
+    #[test]
+    fn each_tab_shows_its_settings_between_the_sample_and_the_export_row() {
+        let mut panel = studio_with_a_clean_glyph();
+        let own = [
+            ("Glyphs", "Glyph coverage"),
+            ("Spacing", "Font metrics"),
+            ("Kerning", "Suggest Kerning"),
+            ("Style", "Family style"),
+            ("Features", "OpenType features"),
+            ("Info", "Font metadata"),
+        ];
+        for (tab, control) in own {
+            open_tab(&mut panel, tab);
+            for (other, setting) in own {
+                assert_eq!(panel.shows(setting), other == tab, "{setting} on the {tab} tab");
+            }
+            let (sample, setting, export) = (panel.rect("Sample"), panel.rect(control), panel.rect("Export"));
+            assert!(sample.bottom() <= setting.top() && setting.bottom() <= export.top(), "{tab}: {sample:?}, {setting:?}, {export:?}");
+        }
+    }
+
+    /// The tab stays when another drawing becomes active.
+    #[test]
+    fn the_tab_stays_when_the_drawing_changes() {
+        let mut panel = studio_with_a_clean_glyph();
+        open_tab(&mut panel, "Info");
+        panel.app().session.add_document(vectorcraft_doc::Document::new(300., 500.), None);
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows("Font metadata"));
+    }
+
+    /// The settings scroll under a sample and an export row that stay in place.
+    #[test]
+    fn the_sample_and_the_export_row_stay_while_the_settings_scroll() {
+        let mut panel = studio_with_a_clean_glyph();
+        open_tab(&mut panel, "Info");
+        panel.exact_window(egui::vec2(800., 700.)).frame();
+        panel.advance(1.);
+        panel.frame();
+        let at = |panel: &Panel| (panel.rect("Sample"), panel.rect("Export"), panel.rect("Designer").top());
+        let (sample, export, setting) = at(&panel);
+        assert!(dialog(&panel).contains_rect(sample) && dialog(&panel).contains_rect(export));
+        panel.scroll_at(egui::pos2(sample.center().x, (panel.rect("Font metadata").bottom() + export.top()) / 2.), -200.);
+        panel.advance(1.);
+        panel.frame();
+        let (sample_after, export_after, setting_after) = at(&panel);
+        assert!(setting_after < setting, "the settings scroll");
+        assert_eq!((sample_after, export_after), (sample, export));
+    }
+
+    /// The header and the footer keep their places only where that leaves half of the window to the settings, or where
+    /// everything fits.
+    #[test]
+    fn a_short_window_scrolls_all_parts_together() {
+        let parts = Parts { header: 100., content: 400., footer: 40. };
+        assert!(Parts::default().scroll_together(1000., 0.), "nothing is measured before the first frame");
+        assert!(!parts.scroll_together(600., 0.));
+        assert!(!parts.scroll_together(300., 0.));
+        assert!(parts.scroll_together(270., 0.));
+        assert!(!Parts { content: 50., ..parts }.scroll_together(200., 0.), "everything fits");
+    }
+
+    /// Export saves the format chosen in the menu, and TTF before one is chosen.
+    #[test]
+    fn export_saves_the_chosen_format() {
+        let mut panel = studio_with_a_clean_glyph();
+        let picker = crate::tests::picks::scripted(&mut panel.app());
+        panel.click("Export");
+        assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.ttf"));
+        picker.cancel();
+        file_asks::poll(&mut panel.app());
+        panel.click_role("Export format", Role::COMBO_BOX);
+        panel.click("WOFF2 font");
+        panel.click("Export");
+        assert_eq!(picker.requests().last().and_then(|request| request.file_name.clone()).as_deref(), Some("Proof-Regular.woff2"));
+    }
+
+    /// Check reports the outlines and whether the font builds, with one button.
+    #[test]
+    fn check_reports_the_outlines_and_the_font() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.click("Check");
+        panel.frame();
+        assert!(panel.shows("No outline issues found."));
+        assert!(panel.shows("TTF export is ready."));
+        if let Some(studio) = panel.app().ui.font_studio.as_mut() {
+            studio.family.clear();
+            studio.settings_changed();
+        }
+        panel.click("Check");
+        panel.frame();
+        assert!(panel.shows("No outline issues found."), "the outline report stays beside the font's error");
+        assert!(!panel.shows("TTF export is ready."));
+        assert!(panel.app().ui.font_studio.as_ref().is_some_and(|studio| !studio.error.is_empty()));
+    }
+
+    /// Without a drawing, the window shows the font import and what to do, and no tab, sample or export.
+    #[test]
+    fn without_a_drawing_the_window_offers_the_import() {
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        let mut panel = Panel::showing(app, show);
+        panel.room(egui::vec2(800., 1000.)).frame();
+        assert!(panel.shows("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
+        assert!(panel.shows("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"), "the import is open");
+        assert!(!panel.shows_role("Glyphs", Role::TAB));
+        assert!(!panel.shows("Sample") && !panel.shows("Export"));
+    }
+
+    /// Selecting art shows the Contextual Task Bar below Create Font in the window order, though the bar opens later.
+    #[test]
+    fn the_task_bar_appears_below_create_font() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Document, Node};
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut doc = Document::new(300., 500.);
+        let layer = doc.layers[0].id;
+        let art = doc.alloc_id();
+        let node = Node::path(art, shapes::rectangle(craft_geom::Rect::new(40., 60., 200., 300.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).unwrap();
+        let mut session = vectorcraft_engine::Session::new();
+        session.add_document(doc, None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        app.select_tool("selection");
+        let mut window = Panel::new(app, |app, ui| app.ui(ui));
+        window.room(egui::vec2(1400., 900.)).frame();
+        // The bar for the empty canvas gives way while it is off, so the selection's bar appears anew.
+        window.app().ui.task_bar = false;
+        window.app().ui.font_studio = Some(Studio { open: true, ..Default::default() });
+        window.frame();
+        window.frame();
+        let create_font = window.ctx().layer_id_at(dialog(&window).center()).unwrap();
+        window.app().run("select.set", serde_json::json!({"ids": [art.0]})).unwrap();
+        window.app().ui.task_bar = true;
+        window.frame();
+        window.frame();
+        window.frame();
+        assert!(window.shows(crate::tests::taskbar::BAR), "the selection shows the bar");
+        let top = window.ctx().memory(|memory| memory.areas().top_layer_id(create_font.order));
+        assert_eq!(top, Some(create_font));
+    }
+
+    /// A font that waits for a choice brings the user to the tab that shows it once, and leaves the tabs free after.
+    #[test]
+    fn an_import_choice_opens_its_tab_once() {
+        let mut view = View { tab: Tab::Info, ..Default::default() };
+        view.follow_import(false);
+        assert_eq!(view.tab, Tab::Info);
+        view.follow_import(true);
+        assert_eq!(view.tab, Tab::Glyphs);
+        view.tab = Tab::Style;
+        view.follow_import(true);
+        assert_eq!(view.tab, Tab::Style, "the same choice does not open the tab again");
+        view.follow_import(false);
+        view.follow_import(true);
+        assert_eq!(view.tab, Tab::Glyphs, "a later choice does");
+    }
+}

@@ -89,6 +89,9 @@ Choose TTF, OTF, TTC, or OTC files to add their faces for the current browser se
 ## Create a font from artboards
 
 In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
+The window shows the sample text and its preview above the settings, which are on
+the **Glyphs**, **Spacing**, **Kerning**, **Style**, **Features** and **Info** tabs.
+Below them, **Export format** chooses what **Export** saves.
 Use `document.exportFont` to export without opening the editor. For example,
 `{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
 returns the font in `dataBase64` for a two-artboard document. Include `path`
@@ -119,7 +122,7 @@ and glyph positions, including spacing between glyphs. The line width ends at
 the rightmost outline or drawn glyph position. Export skips defaults that do not fit
 the sample and fails if no default fits the sample, if any explicit size fails to
 fit the sample, or if the axis comparisons need a size and none of the sample sizes fit them. In
-**Create Font**, click **PDF Specimen** under **Export**. While an action records,
+**Create Font**, choose **PDF specimen** in **Export format** and click **Export**. While an action records,
 a `document.exportFont` or `document.exportFontSpecimen` call that writes a file
 at `path` is a step of the action; a call that returns `dataBase64`, or that
 fails, is not. While a dialog shows a preview, a call with `path` writes the
@@ -134,7 +137,7 @@ metrics to the outline width rounded up to a whole unit plus `margin` on
 each side. The margin accepts integers from 0 to 500 and defaults to 50.
 The original artwork stays in place.
 
-In **Create Font**, open **OpenType features** and choose **Import Feature File**
+In **Create Font**, open the **Features** tab and choose **Import Feature File**
 or **Export Feature File** to exchange `.fea` files of up to 2 MiB. The supported
 blocks are `liga`, `salt`, `smcp`, `calt`, `kern`, and `ss01` through `ss20`.
 Each block in an import replaces that block's draft rules; omitted blocks and
@@ -209,22 +212,26 @@ filled area after rounding to font units.
    visible outlines** is enabled.
    TrueType metrics include curve control points, so the reported side
    bearings can differ from the visible margins in TTF, WOFF and WOFF2.
-4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
-   and click **Preview** to see the compiled outlines and pair adjustments.
+4. Enter optional kerning pairs such as `AV -60, To -30` on the **Kerning** tab.
+   Enter sample text to see the compiled outlines and pair adjustments. The
+   preview follows each change of the settings and the drawing after a short
+   wait. When the font cannot be built, the preview keeps the last picture and
+   shows the error.
    **Suggest Kerning** estimates adjustments for adjacent glyphs in the first
    80 sample characters using **Target gap**. Suggestions require a
    left-to-right sample. An empty sample uses the mapped
    characters in Unicode order. The editor keeps existing pairs. Remove a pair
    before requesting a new suggestion for it.
 5. Click **Save Settings**, then save the native document to keep the settings
-   with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
-   **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
-   **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
+   with the artwork. In **Export format**, choose **TTF font** for TrueType
+   outlines, **OTF font** for cubic CFF outlines, **WOFF font** or
+   **WOFF2 font** for web fonts, **SVG font** for a legacy SVG font or
+   **UFOZ font source** for an editable UFO 3 archive. Then click **Export**.
    The editor adds a space with a 300-unit advance by default.
 
 ### Font metrics
 
-Open **Font metrics** to set the ascender, descender, line gap, cap height,
+Open **Font metrics** on the **Spacing** tab to set the ascender, descender, line gap, cap height,
 x-height, and space advance. Ascender and descender start at the artboard
 baseline and the remaining artboard height. These settings change the font
 metrics while the baseline places the outlines. The line height equals the
@@ -248,7 +255,7 @@ The PNG proof scales each line so that the ascender, the descender and the outli
 SVG stores ascender, descender, cap height, x-height, and space advance.
 Set line gap to zero before exporting SVG.
 
-Open **Glyph coverage** to search by character or Unicode code point and
+Open **Glyph coverage** on the **Glyphs** tab to search by character or Unicode code point and
 go to its artboard. Enter a set of required characters or leave the field
 empty to check the sample text. When glyphs are mapped by artboard name,
 select a missing character to add and open its artboard. To switch from a
@@ -278,7 +285,8 @@ during font export, including sources that would cause an export error.
 Placement also avoids the painted bounds of visible groups and layers with
 effects that extend their bounds.
 
-Click **Check Outlines** to check every glyph artboard at once. A problem is
+Click **Check** to check every glyph artboard at once and whether the font builds
+as TrueType. A problem is
 something that makes TrueType export fail, leaves artwork out of a glyph, or
 crosses an artboard's edge. The checks use the outlines that export builds. The
 report has one row per glyph with its problems: open paths, artwork that is not
@@ -376,7 +384,7 @@ saved character sequence, choose to convert it to artboard names.
 If its length differs from the number of artboards, assign all artboards at once.
 The assignment checks for duplicate characters and verifies that saved
 kerning and feature rules still refer to mapped characters. The change
-uses one undo step. Use **Validate TTF** to check weight master outlines.
+uses one undo step. Use **Check** to check weight master outlines.
 With fixed spacing, the assignment checks the advances of artboards whose
 names or mapped characters change. Glyphs with custom metrics keep their
 saved advances and skip these advance checks. An assignment that would map
@@ -405,26 +413,26 @@ Saved ligature carets must lie inside the advance of each ligature glyph
 under the spacing mode the drawing keeps: the artboard advance with fixed
 spacing, or the custom advance where one is saved. With fitted spacing and
 no custom advance, the assignment checks carets against the largest fitted
-advance, and **Validate TTF** checks them against the measured advance. A change to
+advance, and **Check** checks them against the measured advance. A change to
 the mapping first applies text that is still being typed, so the checks
 read the typed artwork.
-Use **Validate TTF** to check the resulting outlines and fitted advances.
+Use **Check** to check the resulting outlines and fitted advances.
 The command returns the indices it renamed, whether the drawing changed, and the characters whose fitted advances it skipped in `uncheckedGlyphs`.
 
-Open **Edit kerning pairs** to adjust a pair from the sample or from the
+Open **Edit kerning pairs** on the **Kerning** tab to adjust a pair from the sample or from the
 existing kerning list. Use **Apply kerning to groups** to set an adjustment
 for every combination of up to 64 mapped characters on each side. The
 editor adds or replaces those pairs in the list. The headless
 `document.groupKerning` command accepts `left`, `right`,
 `adjustment`, and optional `pairs` and `sequence`. It returns the resulting
-pair list without changing the drawing. **Validate TTF** checks the current drawing and
-settings without writing a file. Use **PNG Proof** to save the same sample
+pair list without changing the drawing. **Check** checks the current drawing and
+settings without writing a file. Export a **PNG proof** to save the same sample
 as the preview. Enter multiple lines to make a proof sheet with up to
 20 lines of up to 80 characters each. Text that runs past the right edge
 of a line is clipped.
 
-Open **Spacing proof** to see the shaped glyphs in visual order beside the
-sample preview. Each table row shows the glyph's draw origin, advance before
+Click **Spacing proof** to see the shaped glyphs in visual order in a table below
+the settings. Each table row shows the glyph's draw origin, advance before
 and after shaping, and left and right bearings in font units. Monochrome
 glyphs use TrueType metrics, including off-curve points, so their bearings
 can differ from the fitted visible margins. Color glyphs use the combined
@@ -440,7 +448,7 @@ sample cluster. Text fields that resemble spreadsheet formulas have a
 leading apostrophe. When the fill of a color layer cannot be resolved,
 the table marks its estimated bearings with a tilde and the CSV marks the row.
 
-Click **Web font package** to save a ZIP archive for a website. The archive
+Export a **Web font package** to save a ZIP archive for a website. The archive
 holds the WOFF2 and WOFF fonts, a CSS file with an `@font-face` rule that
 lists the WOFF2 file first and the WOFF file as its fallback, and an HTML
 specimen that sets the sample text in the font. The files are named after
@@ -548,7 +556,7 @@ rounded outward to a whole font unit.
 
 For an alternate glyph without a nominal Unicode character, name its artboard
 `glyph:A.alt` and draw the alternate outline. Use artboard-name mapping with an
-empty character sequence. In Font Studio, expand **OpenType features** and then
+empty character sequence. In Font Studio, open the **Features** tab and then
 **Unicode variation sequences**. Enter the base character or its U+ code, the
 variation selector's U+ code, and the alternate glyph name. Leave the name empty
 to select the nominal glyph for a default variation sequence. Select **Set
@@ -560,7 +568,7 @@ Named glyphs retain their separate outlines and advances and may be used by more
 than one sequence. Export TTF, OTF, WOFF or WOFF2 to preserve the Unicode variation
 mappings. The nominal character map remains separate; a named alternate is
 accessible through the declared sequence.
-**Check Outlines** also lists issues on named artboards and variation rules. The
+**Check** also lists issues on named artboards and variation rules. The
 `document.auditFontOutlines` result includes `namedIssues` and `variationError`
 when applicable.
 
@@ -618,7 +626,7 @@ that is active when it plays.
 
 ### Font metadata
 
-Open **Font metadata** in **Create Font** to set the version, designer,
+Open the **Info** tab in **Create Font** to set the version, designer,
 manufacturer, description, copyright, trademark, and license text or URL.
 The drawing saves these fields with its font settings. Binary fonts store
 the supplied fields as OpenType names. UFOZ writes them to `fontinfo.plist`
@@ -680,7 +688,7 @@ Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
 plus glyph. Kerning suggestions calculate component placements for the sample
-and its component sources. Use Validate TTF to check all placements. When the font positions marks,
+and its component sources. Use **Check** to check all placements. When the font positions marks,
 suggestions skip mapped nonspacing marks that are not bases. Manual
 kerning pairs require glyphs outside that mark class.
 SVG and UFOZ can export the combined outlines
@@ -688,7 +696,7 @@ when the font uses no mark positioning.
 
 ### OpenType features
 
-Open **OpenType features** in **Create Font** or pass a `features` object to
+Open the **Features** tab in **Create Font** or pass a `features` object to
 `document.setFontSettings` or `document.exportFont`. An explicit object replaces
 the saved rules for the operation. Use `{}` to export without the features
 and use the artboard widths or fitted margins. Copy `glyphMetrics` and
