@@ -148,7 +148,7 @@ dialog rows such as Character Style Options › Tsume) use the shared reader (st
 
 ## Not done in any language
 
-Locale-aware number and date display formats remain incomplete. Learn and Discover tutorial localization remains outstanding on main. Pending #13529 provides the localization support and Spanish catalog; remaining language translations and the current hosted checks are still outstanding. The tool and command search labels already use the interface catalog. Full per-surface right-to-left layout verification and Traditional Chinese web font coverage remain open. Track CJK coverage with #2689. Native review requirements remain as recorded for each language.
+Locale-aware number and date display formats remain incomplete on main. Pending #13536 adopts the shared formatting region for the status-bar date and time while retaining desktop local time and web UTC. Pending #13539 applies regional number formatting to status-bar coordinates, timings, FPS and Undo/Redo counts, preserving document units, precision and readout width samples. Formatting coverage for other display surfaces remains outstanding. Learn and Discover tutorial localization remains outstanding on main. Pending #13529 provides the localization support and Spanish catalog; remaining language translations and the current hosted checks are still outstanding. The tool and command search labels already use the interface catalog. Full per-surface right-to-left layout verification and Traditional Chinese web font coverage remain open. Track CJK coverage with #2689. Native review requirements remain as recorded for each language.
 
 ## Revision history
 
