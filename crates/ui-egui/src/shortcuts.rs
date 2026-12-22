@@ -158,10 +158,30 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
-    // While the Home screen covers the document, a key that acts on the document does nothing.
+    // While the Home screen covers the document, a key that acts on the document does nothing, and neither does the
+    // command that would run in its place.
     if crate::menus::hidden_by_home(app, &command.id) {
         return;
     }
+    // A key on a command that needs values a key press doesn't give runs the command that asks for them, as the
+    // command's menu item does, or runs nothing and says why ([`crate::shortcut_editor::key_press_target`]).
+    let asks;
+    let command = match key_press_target(fired.source, command) {
+        Some(Ok(stand_in)) => {
+            // It runs only where its own menu item does, whatever the engine's check of the key's command says.
+            if let Some(why) = crate::palette::refusal(app, &stand_in) {
+                app.status(why);
+                return;
+            }
+            asks = stand_in;
+            &asks
+        }
+        Some(Err(why)) => {
+            app.status(why);
+            return;
+        }
+        None => command,
+    };
     if command.id == "select.all" && crate::panels::artboards::selects_all(app, ctx) {
         // With the Artboard tool, Select All's keys after a click on an Artboards panel row select every artboard
         // instead of the art.
@@ -425,6 +445,16 @@ fn selected_type_is_vertical(app: &VectorcraftApp) -> Option<bool> {
         all_vertical &= t.vertical;
     }
     Some(all_vertical)
+}
+
+/// What a key press of `c`, fired from `source`, runs in its place when `c` has no params
+/// ([`crate::shortcut_editor::key_press_target`]). `None` for a command fired from anywhere else, and for one with
+/// params.
+fn key_press_target(source: FireSource, c: &CommandRef) -> Option<Result<CommandRef, String>> {
+    if source != FireSource::Key || !c.params.as_object().is_none_or(serde_json::Map::is_empty) {
+        return None;
+    }
+    crate::shortcut_editor::key_press_target(&c.id)
 }
 
 /// What a shortcut without params runs when its command's menu bar item gives params

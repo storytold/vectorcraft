@@ -1461,21 +1461,22 @@ fn effect(f: &Filter, under: Under) -> Option<Effect> {
         return Some(Effect { id: id.into(), params, visible: f.visible });
     }
     let param = |k: &str| f.params.get(k).copied().filter(|v| v.is_finite());
-    let flag = |k: &str| param(k).is_some_and(|v| v != 0.0);
     let (id, params) = match f.name.as_str() {
         // Effect › Warp: `DeformStyle` numbers the styles from 1 as the dialog lists them, `Rotate`
         // is Vertical, and the bend and distortions are fractions.
         DEFORM => {
-            let style = param("DeformStyle").map_or(1, |v| v as i64);
-            let id = WARPS.get(usize::try_from(style - 1).ok()?)?;
-            let pct = |k: &str| (param(k).unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+            let style = entry(f, "DeformStyle", Kind::Int).ok()?.unwrap_or(1.0);
+            let style = (style as i64).checked_sub(1)?;
+            let id = WARPS.get(usize::try_from(style).ok()?)?;
+            let pct = |key| real(f, key, 0.0, -1.0..=1.0).map(|v| v * 100.0);
+            let vertical = switch(f, "Rotate", Kind::Bool).ok()?.unwrap_or(false);
             (
                 *id,
                 json!({
-                    "bend": pct("DeformValue"),
-                    "horizontal": pct("DeformHoriz"),
-                    "vertical": pct("DeformVert"),
-                    "orientation": if flag("Rotate") { "vertical" } else { "horizontal" },
+                    "bend": pct("DeformValue")?,
+                    "horizontal": pct("DeformHoriz")?,
+                    "vertical": pct("DeformVert")?,
+                    "orientation": if vertical { "vertical" } else { "horizontal" },
                     "version": vectorcraft_doc::live::WARP_NET,
                 }),
             )

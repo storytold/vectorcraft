@@ -217,6 +217,7 @@ pub(super) fn color(c: &Color) -> krilla::color::Color {
 
 /// Fill the page (with a margin) with a grey level (0 = black, 255 = white) at `opacity`: mask
 /// backdrops.
+#[inline(never)]
 pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
     let Some(p) = to_path(s, &page.inflate(1.0, 1.0).to_path(0.1)) else { return };
     s.set_stroke(None);
