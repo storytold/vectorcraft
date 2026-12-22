@@ -19,7 +19,7 @@ pub(crate) struct WrapRefreshBudget(usize);
 
 impl WrapRefreshBudget {
     pub(crate) fn new() -> Self {
-        Self(2_000_000)
+        Self(MAX_WRAP_WORK)
     }
 
     pub(crate) fn resolve(&mut self, art: &Arc<Node>, group: bool) -> Result<Option<Arc<Node>>> {
@@ -151,13 +151,10 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut out = json!({ "ids": objects.iter().map(|i| i.0).collect::<Vec<_>>() });
     let mut wraps = false;
-    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
+    vectorcraft_doc::text::wrap_source_objects(&s.doc()?.doc, &objects, |_, sources| wraps |= sources.iter().any(|n| objects.contains(&n.id)));
     if !wraps {
-        out["warning"] = json!(if vectorcraft_doc::text::has_area_type_below(&s.doc()?.doc, &objects) {
-            NO_WRAP_AREA
-        } else {
-            NO_AREA_TYPE_BELOW
-        });
+        let text_below = vectorcraft_doc::text::has_area_type_below(&s.doc()?.doc, &objects);
+        out["warning"] = json!(if text_below { NO_WRAP_AREA } else { NO_AREA_TYPE_BELOW });
     }
     Ok(out)
 }
@@ -218,8 +215,9 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "offset": w.offset, "invert": w.invert }))
 }
 
-/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects.
-pub(super) const MAX_WRAP_WORK: usize = 2_000_000;
+/// Limit the anchors, subpaths and shapes copied into area type from a file's wrap objects, with the
+/// work of finding where the members of clipping paths overlap.
+pub(super) const MAX_WRAP_WORK: usize = vectorcraft_doc::text::MAX_WRAP_WORK;
 
 /// A wrap object can contain type. Its saved outline may have been measured in a different
 /// font. Resolve it after the text and its inline graphics have their bounds for the first
