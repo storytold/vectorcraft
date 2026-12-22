@@ -4401,6 +4401,7 @@ theme	Appearance	Utseende
 @msgplural	Packaged {n} file ({note}) in {folder}|Packaged {n} files ({note}) in {folder}	Pakketert {n} fil ({note}) i {folder}|Pakketert {n} filer ({note}) i {folder}
 @msgplural	Packaged {n} file in {folder}|Packaged {n} files in {folder}	Pakketert {n} fil i {folder}|Pakketert {n} filer i {folder}
 @msgplural	Packaged {n} file {note}|Packaged {n} files {note}	Pakketert {n} fil {note}|Pakketert {n} filer {note}
+@msgplural	{n} linked file not found|{n} linked files not found	{n} koblet fil ikke funnet|{n} koblede filer ikke funnet
 @msgplural	({n} linked file not found)|({n} linked files not found)	({n} koblet fil ikke funnet)|({n} koblede filer ikke funnet)
 @msg	variables that aren't text were left out: {kinds}	variabler som ikke er tekst ble utelatt: {kinds}
 @msg	a new document won't read these variables back with their kind: {names}	et nytt dokument leser ikke tilbake disse variablene med sin type: {names}
