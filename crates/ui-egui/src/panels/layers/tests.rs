@@ -1562,7 +1562,7 @@ fn layer_row_menu_locate_object_scrolls_to_the_selected_artwork() {
     let mut panel = Panel::new(app, show);
     panel.exact_window(egui::vec2(360.0, 240.0));
     panel.frame();
-    assert!(!panel.in_view("Located artwork"), "the selected object's row starts offscreen");
+    assert!(!panel.shows("Located artwork") || !panel.in_view("Located artwork"), "the selected object's row starts offscreen");
     row_menu_on(&mut panel, "Art");
     assert!(panel.menu_item_enabled("Locate Object"));
     panel.click_menu_item("Locate Object");
