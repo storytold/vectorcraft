@@ -1380,20 +1380,23 @@ fn isometric_presets_keep_their_exact_tilt_and_their_name() {
 
 /// The reset dot is pointer-only, so click the mark beside the actual Intensity caption.
 fn reset_intensity(h: &mut ThreeD) {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::pointer::part_rect_of_node;
+
     let shapes = h.fixture.frame_shapes();
-    let texts = h.fixture.texts();
-    let label = texts.iter().find(|run| run.text.trim().trim_end_matches(':').trim_end() == "Intensity").expect("the light's Intensity caption");
-    let reset = shapes
-        .iter()
-        .filter_map(|shape| match shape {
-            egui::Shape::Circle(mark) if label.rect.y_range().contains(mark.center.y) && mark.center.x > label.rect.right() && mark.fill.a() > 0 => {
-                Some(mark.center)
-            }
-            _ => None,
-        })
-        .min_by(|a, b| a.x.total_cmp(&b.x))
-        .expect("the filled Intensity reset dot");
-    h.fixture.click_at(reset).settle();
+    let tree = h.fixture.tree();
+    let label = h
+        .fixture
+        .by_role(Role::LABEL)
+        .into_iter()
+        .find(|target| tree.name_of(target.node) == Some("Intensity"))
+        .expect("the light's Intensity caption");
+    let reset = part_rect_of_node(h.fixture.ctx(), label.node.into(), craft::behavior::PartKey::new("reset")).expect("the Intensity reset part");
+    assert!(
+        shapes.iter().any(|shape| matches!(shape, egui::Shape::Circle(mark) if reset.contains(mark.center) && mark.fill.a() > 0)),
+        "the Intensity reset part paints a filled dot"
+    );
+    h.fixture.click_at(reset.center()).settle();
 }
 
 #[test]
@@ -1402,6 +1405,7 @@ fn intensity_reset_restores_the_selected_lights_effect_default() {
         let mut h = drawn(SQUARE, effect);
         h.set("__page", json!("lighting"));
         h.set("lightIntensity", json!(35.0));
+        assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(35.0), "the selected light was edited");
         reset_intensity(&mut h);
         assert_eq!(super::selected_light(&h.fields()).number("lightIntensity"), Some(single_light), "the effect's single-light default");
         assert!(h.json("lights").is_null());
