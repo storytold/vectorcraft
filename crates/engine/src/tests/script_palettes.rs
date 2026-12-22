@@ -103,13 +103,14 @@ fn palette_draw_error_only_before_dispatch_reaches_the_console() {
     run(
         &mut s,
         "#targetengine drawing\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
-         b.onClick = function () { vc.log('clicked'); }; p.show();",
+         var slider = p.add('slider', undefined, 0, 0, 100); \
+         b.onClick = function () { slider.minvalue = 0; vc.log('clicked'); }; p.show();",
     )
     .unwrap();
     run(
         &mut s,
         "#targetengine drawing\nvar drawsAfterArming = 0; b.onDraw = function () { \
-         if (++drawsAfterArming === 2) throw new Error('pre-dispatch only'); };",
+         if (++drawsAfterArming === 2) { slider.minvalue = 200; throw new Error('pre-dispatch only'); } };",
     )
     .unwrap();
 

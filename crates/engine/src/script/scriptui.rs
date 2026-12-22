@@ -1292,14 +1292,45 @@ fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     Ok(Data::Number(id as f64))
 }
 
+/// Extracts onDraw exceptions from a temporary palette description without validating or laying out controls.
+fn palette_description_errors(description: &Data) -> Vec<String> {
+    let Data::Object(root) = description else { return Vec::new() };
+    let Data::Array(nodes) = field(root, "nodes") else { return Vec::new() };
+    nodes
+        .iter()
+        .take(MAX_CONTROLS + 1)
+        .filter_map(|node| {
+            let Data::Object(node) = node else { return None };
+            let drawing = field_object(field_object(node, "graphics"), "drawing");
+            let Data::String(error) = field(drawing, "error") else { return None };
+            let label = match field(node, "name") {
+                Data::String(name) if !name.is_empty() => name.as_str(),
+                _ => match field(node, "text") {
+                    Data::String(text) => text.as_str(),
+                    _ => "",
+                },
+            };
+            let label = super::dialogs::cut_to(label, 64);
+            let error = super::dialogs::cut_to(error, MAX_DRAW_ERROR_BYTES);
+            Some(format!("onDraw of {label:?}: {error}"))
+        })
+        .collect()
+}
+
 /// The palette `id`'s controls as a handler, `add()` or `update()` left them.
 fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let engine = palette_engine(host)?.to_string();
+    if matches!(args.get(2), Some(Data::Bool(true))) {
+        host.charge_call(args.iter().map(super::data_size).sum())?;
+        if let (Some(description), Some(id)) = (args.first(), palette_id(args.get(1))) {
+            report_palette_draw_errors(host, id, &engine, palette_description_errors(description));
+        }
+        return Ok(Data::Undefined);
+    }
     let dialog = described(host, args)?;
     if let Some(id) = palette_id(args.get(1)) {
         let errors = dialog.draw_errors();
-        let errors_only = matches!(args.get(2), Some(Data::Bool(true)));
-        if errors_only || host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
+        if host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
             report_palette_draw_errors(host, id, &engine, errors);
         }
     }

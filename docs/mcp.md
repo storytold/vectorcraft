@@ -6341,8 +6341,8 @@ The dialog and each control have a `graphics` object
   `ScriptUIGraphics.PenType` hold the same values). A solid color is an array of red, green, blue and an optional
   opacity, each from 0 to 1 (1 when the opacity is left out), and a theme color is a name. A theme brush paints with
   the dialog's background color and a theme pen with its text color (VectorCraft's own rule). `lineWidth` is 1 when
-  left out. Another type throws an `Error`, a color that is not an array or holds a value that is not a number throws
-  a `TypeError`, and a color with fewer than three or more than four values, a value outside 0 to 1, an empty theme
+  left out. An unknown brush or pen type throws an `Error`. A solid color that is not an array of numbers throws a
+  `TypeError`. An array with fewer than three or more than four values, a channel outside 0 to 1, an empty theme
   name or a negative width throws a `RangeError`.
 - `backgroundColor` and `disabledBackgroundColor` take brushes. `foregroundColor` and `disabledForegroundColor` take
   pens. `null` resets either, and `font` takes a font. A value of another kind throws a `TypeError`. The background
@@ -6366,7 +6366,7 @@ The dialog and each control have a `graphics` object
   adds nothing), `fillPath(brush[, path])` fills it by the
   nonzero rule, `strokePath(pen[, path])` strokes it, `drawString(text, pen, x, y[, font])` draws a string with its
   top left corner at `x`, `y` (an empty string draws nothing), and `drawOSControl()` draws the control's own look
-  over what was drawn before it. `currentPath` and `currentPoint` give the path and its last point. `lineto` without
+  over what was drawn before the first call. Later calls do not change the order. `currentPath` and `currentPoint` give the path and its last point. `lineto` without
   a point to start from and a negative width or height throw an `Error` or `RangeError`. A button, check box, radio
   button, static text or panel whose `onDraw` does not call `drawOSControl()` shows only its drawing; screen readers
   read the strings the drawing shows, or else its text, and a button, check box or radio button still takes clicks and the keyboard focus; the
