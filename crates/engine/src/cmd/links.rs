@@ -2663,7 +2663,9 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
 }
 
-/// The art and resources an SVG writes, from a document with its placed files already mounted.
+/// The art and resources an SVG writes, from a document with its placed files already mounted. A
+/// symbol's art is written whatever the visibility of its root
+/// ([`vectorcraft_doc::symbol_overrides::root_shown`]).
 pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
     let mut out = super::clipboard::Clipboard::gather(d, art);
@@ -2672,7 +2674,7 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
     };
     for s in &mut out.symbols {
-        s.art = written(&s.art);
+        s.art = written(&vectorcraft_doc::symbol_overrides::root_shown(&s.art));
     }
     for g in &mut out.graph_designs {
         g.art = written(&g.art);

@@ -3293,6 +3293,33 @@ fn confined_svg_output_leaves_hidden_symbol_art_unchecked() {
     }
 }
 
+/// A confined caller's SVG of an instance whose symbol art has a hidden root, with a linked image
+/// outside the read roots in it: the file writes the art and names the image's file, so it is
+/// refused, with hidden layers left out too.
+#[test]
+fn confined_svg_output_checks_symbol_art_whose_root_is_hidden() {
+    use crate::file_access::{AutomationRoots, confine};
+
+    let away = Folder::new("svg-symbol-root-away");
+    let home = Folder::new("svg-symbol-root-home");
+    let photo = away.file("photo.png");
+    write(&photo, &png(60, 30, RED));
+    let mut s = session();
+    let r = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap()["id"].clone();
+    let a = place(&mut s, &photo);
+    s.execute("select.set", &json!({"ids": [r, a.0]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Mixed"})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+    let roots = AutomationRoots::new(&[home.0.as_path()], &[home.0.as_path()]).unwrap();
+    for format in ["svg", "svgz"] {
+        let p = json!({"format": format, "images": "link"});
+        assert!(svg_text(&s.execute("document.serialize", &p).unwrap()).contains(&photo), "{p}");
+        let e = confine(roots.as_ref(), || s.execute("document.serialize", &p)).unwrap_err().to_string();
+        assert!(e.contains("a linked image file is outside the read roots"), "{p}: {e}");
+    }
+}
+
 /// A confined caller's SVG Tiny 1.2 of an object whose opacity mask is a linked image outside the
 /// read roots: the Tiny file leaves the mask out and is written; SVG 1.1 writes the mask and is
 /// refused.
