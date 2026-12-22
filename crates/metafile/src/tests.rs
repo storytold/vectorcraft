@@ -495,6 +495,41 @@ fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
     }
 }
 
+/// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
+/// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
+/// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
+/// short of it, clips a rectangle that crosses the region and is left out.
+#[test]
+fn a_clip_group_off_the_region_reports_baked_lobes_only_when_it_writes_clipped_art() {
+    let mut t = TextObject::point(Point::new(10.0, 50.0), "Plan A", CharStyle { size: 20.0, fill: Paint::None, ..CharStyle::default() });
+    t.xf = Affine::IDENTITY;
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+    t.para.left_indent = -60.0;
+    t.cached_bounds = None;
+    let text = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+    let mut brushed = path(shapes::rectangle(Rect::new(-35.0, 40.0, -15.0, 60.0)), blue(), red(), 1.0);
+    brushed.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let cases = [
+        ("type over the rectangle", &text, Rect::new(150.0, 10.0, 290.0, 60.0), true),
+        ("type beside the rectangle", &text, Rect::new(220.0, 10.0, 290.0, 60.0), false),
+        ("a brushed path", &brushed, Rect::new(-35.0, 40.0, 150.0, 60.0), false),
+    ];
+    for (what, clip, member, written) in cases {
+        for baked in [true, false] {
+            let mut clip = clip.clone();
+            clip.extras_mut().baked_stroke_lobes = baked;
+            let member = path(shapes::rectangle(member), red(), Paint::None, 0.0);
+            let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+            let d = doc_with(200.0, 100.0, vec![group]);
+            let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+            assert_eq!(!fills(&ops).is_empty(), written, "{what}: {ops:?}");
+            let out = export_regions_with(&d, &[d.artboards[0].rect], Kind::Emf, |_| None, write_region).unwrap().remove(0);
+            let reported = out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES);
+            assert_eq!(reported, baked && written, "{what}, baked={baked}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
 /// both alone and as a symbol's art. Where the nib stops short of the region it is left out, without
 /// the note that type is written as outlines.
