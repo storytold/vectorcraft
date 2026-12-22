@@ -25,6 +25,16 @@ fn regions(s: &Session, ids: &serde_json::Value) -> Regions {
     ids.as_array().unwrap().iter().flat_map(|id| doc.node(NodeId(id.as_u64().unwrap())).unwrap().clip_shapes(None)).collect()
 }
 
+/// The regions in straight pieces: the winding of a quadratic curve stored as a cubic can be wrong near the curve.
+fn flat(regions: &Regions) -> Regions {
+    let flatten = |path: &BezPath| {
+        let mut out = BezPath::new();
+        craft_geom::kurbo::flatten(path.elements().iter().copied(), 1e-3, |el| out.push(el));
+        out
+    };
+    regions.iter().map(|(path, rule)| (flatten(path), *rule)).collect()
+}
+
 fn painted(regions: &Regions, p: Point) -> bool {
     regions.iter().any(|(path, rule)| craft_geom::hit::fill_contains(path, *rule, p))
 }
@@ -34,6 +44,7 @@ fn strays(source: &Regions, ink: &Regions, by: f64) -> Vec<Point> {
     let mut strays = vec![];
     let mut probes = 0;
     let segments: Vec<_> = source.iter().flat_map(|(path, _)| path.segments()).collect();
+    let (source, ink) = (flat(source), flat(ink));
     for segment in segments.iter().map(|s| s.to_cubic()) {
         for k in 0..12 {
             let u = (f64::from(k) + 0.5) / 12.0;
@@ -45,7 +56,7 @@ fn strays(source: &Regions, ink: &Regions, by: f64) -> Vec<Point> {
                     continue;
                 }
                 probes += 1;
-                if painted(ink, p) != painted(source, p) {
+                if painted(&ink, p) != painted(&source, p) {
                     strays.push(p);
                 }
             }
