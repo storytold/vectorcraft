@@ -41,17 +41,13 @@ pub(crate) fn raster_pixel_limit(memory: Option<u64>, peak_bytes: u64) -> u64 {
 /// `peak_bytes` per pixel, what this computer's memory allows ([`raster_pixel_limit`]).
 pub(crate) fn check_raster_size(w: u32, h: u32, peak_bytes: u64) -> Result<(), String> {
     static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
-    // Every computer allows the base, so most checks don't read the memory.
-    let limit = if u64::from(w) * u64::from(h) <= BASE_RASTER_PIXELS {
-        BASE_RASTER_PIXELS
-    } else {
-        raster_pixel_limit(*MEMORY.get_or_init(crate::installed_memory), peak_bytes)
-    };
-    check_raster_limit(w, h, limit)
+    check_raster_memory(w, h, peak_bytes, *MEMORY.get_or_init(crate::installed_memory))
 }
 
-/// An error when `w` × `h` pixels exceed [`MAX_RASTER_SIDE`] per side or `limit` in total.
-pub(crate) fn check_raster_limit(w: u32, h: u32, limit: u64) -> Result<(), String> {
+/// [`check_raster_size`] on a computer with `memory` bytes. The error names that computer's limit,
+/// whether a side or the total is too large.
+pub(crate) fn check_raster_memory(w: u32, h: u32, peak_bytes: u64, memory: Option<u64>) -> Result<(), String> {
+    let limit = raster_pixel_limit(memory, peak_bytes);
     if w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE && u64::from(w) * u64::from(h) <= limit {
         return Ok(());
     }

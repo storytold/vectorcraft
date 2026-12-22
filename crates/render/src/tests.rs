@@ -87,8 +87,8 @@ fn raster_size_limits() {
 #[test]
 #[cfg(target_pointer_width = "64")]
 fn a_raster_that_does_not_fit_the_memory_is_refused() {
-    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_limit, raster_pixel_limit};
-    let check = |(w, h), gib: Option<u64>, peak| check_raster_limit(w, h, raster_pixel_limit(gib.map(|g| g << 30), peak));
+    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_memory};
+    let check = |(w, h), gib: Option<u64>, peak| check_raster_memory(w, h, peak, gib.map(|g| g << 30));
     // A 60 inch print at 300 ppi, 452 megapixels.
     let print = (25_106, 18_000);
     assert!(check(print, Some(8), EXPORT_PEAK_BYTES).unwrap_err().contains("megapixels"));
@@ -99,6 +99,11 @@ fn a_raster_that_does_not_fit_the_memory_is_refused() {
     // No memory lifts the ceiling, and what every computer could export before still passes.
     assert!(check((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024), EXPORT_PEAK_BYTES).is_err());
     assert_eq!(check((16_384, 16_384), Some(2), PSD_PEAK_BYTES), Ok(()));
+    // A side too long is refused with the computer's limit, as a total too large is.
+    let limit = |size, gib| check(size, gib, EXPORT_PEAK_BYTES).unwrap_err().rsplit_once(" and ").map(|(_, limit)| limit.to_owned());
+    let long = (MAX_RASTER_SIDE + 1, 1);
+    assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
+    assert_ne!(limit(long, Some(1024)), limit(long, None));
 }
 
 #[test]
