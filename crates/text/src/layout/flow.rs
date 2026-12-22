@@ -157,8 +157,7 @@ fn compose_para(
     let tolerances: &[f64] = if balance { &[f64::INFINITY] } else { &[1.0, f64::INFINITY] };
     // A line's last character is set narrower, as the line loop sets it.
     let end_credit = |end: usize| end.checked_sub(1).and_then(|k| line_end.get(k)).copied().unwrap_or(0.0);
-    let capacity = custom_pairs.map(|pairs| {
-        let set = para.mojikumi_set.as_ref().expect("custom pairs have a set");
+    let capacity = custom_pairs.zip(para.mojikumi_set.as_ref()).map(|(pairs, set)| {
         let mut values = Vec::with_capacity(sg.len());
         for (j, glyph) in sg.iter().enumerate() {
             let pair = pairs.get(j).copied().flatten();

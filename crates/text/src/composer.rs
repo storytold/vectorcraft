@@ -191,6 +191,41 @@ pub(crate) fn compose(
     compose_with(g, &mut ByLine { width, uniform_from: p.uniform_from }, start_credit, end_credit, cands, (flex, custom), p)
 }
 
+/// Apply boundary ranges to the prefix-summed internal capacities of a candidate.
+fn candidate_capacity(
+    custom: &[CustomSpacing],
+    flex: &[Flex],
+    range: std::ops::Range<usize>,
+    (mut stretch, mut shrink, ordinary): (f64, f64, f64),
+    has_word_space: bool,
+    hyphen: bool,
+) -> (f64, f64) {
+    if custom.is_empty() {
+        return (stretch, shrink + ordinary);
+    }
+    if range.is_empty() {
+        return (stretch, shrink);
+    }
+    let edge = custom[range.end - 1];
+    if let Some((grow, close)) = edge.pair {
+        stretch -= grow;
+        shrink -= close;
+        let original = flex.get(range.end - 1).copied().unwrap_or_default();
+        stretch += original.word.0 + original.letter.0;
+        if has_word_space {
+            shrink += original.word.1 + original.letter.1;
+        }
+    }
+    let first = custom[range.start].start;
+    let end = if hyphen { (0.0, 0.0) } else { edge.end };
+    stretch += first.0 + end.0;
+    shrink += first.1 + end.1;
+    if has_word_space {
+        shrink += ordinary;
+    }
+    (stretch, shrink)
+}
+
 /// [`compose`] with each line's width from `measure`, which follows where the lines above it went.
 pub(crate) fn compose_with<M: Measure>(
     g: &[SGlyph],
@@ -272,30 +307,8 @@ pub(crate) fn compose_with<M: Measure>(
             let mut stretch = st[t] - st[a.pos];
             let mut shrink = sh[t] - sh[a.pos];
             let ordinary = ordinary_shrink[t] - ordinary_shrink[a.pos];
-            // A controlled inter-character gap belongs to the line only when both characters
-            // are drawn on it. Boundary ranges replace that gap and ordinary shrink needs
-            // a word space, just as placement does.
-            if custom.is_empty() {
-                shrink += ordinary;
-            } else if t > a.pos {
-                let edge = custom[t - 1];
-                if let Some((grow, close)) = edge.pair {
-                    stretch -= grow;
-                    shrink -= close;
-                    let original = flex.get(t - 1).copied().unwrap_or_default();
-                    stretch += original.word.0 + original.letter.0;
-                    if uncontrolled_spaces[t] > uncontrolled_spaces[a.pos] {
-                        shrink += original.word.1 + original.letter.1;
-                    }
-                }
-                let first = custom[a.pos].start;
-                let end = if hyphen { (0.0, 0.0) } else { edge.end };
-                stretch += first.0 + end.0;
-                shrink += first.1 + end.1;
-                if uncontrolled_spaces[t] > uncontrolled_spaces[a.pos] {
-                    shrink += ordinary;
-                }
-            }
+            (stretch, shrink) =
+                candidate_capacity(custom, flex, a.pos..t, (stretch, shrink, ordinary), uncontrolled_spaces[t] > uncontrolled_spaces[a.pos], hyphen);
             let ratio = adjustment_ratio(natural, lw, stretch, shrink, last, p);
             let Some(ratio) = ratio.filter(|&r| r >= -1.0 || r.is_nan()) else {
                 // A future break can drop its final advance entirely. Added boundary space

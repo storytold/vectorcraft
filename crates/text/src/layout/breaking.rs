@@ -724,12 +724,7 @@ pub(super) fn break_line_with_mojikumi<'k>(
         // A boundary can add width which disappears when the following glyph stays on this line.
         // Keep looking while the unadjusted width still fits, but never save this boundary.
         let boundary_fits = measured - end_credit <= width + EPS;
-        if j > first
-            && !gl.is_space()
-            && !boundary_fits
-            && (measured > width + EPS
-                || g.get(cluster_end..).is_none_or(|rest| rest.iter().find(|g| !g.is_space()).is_none_or(|g| g.ch == '\u{2028}')))
-        {
+        if j > first && !gl.is_space() && !boundary_fits && (measured > width + EPS || ends_at_paragraph_or_return(g, cluster_end)) {
             // It ends the line with the spaces after it, when it hangs alone: not with the rest of a
             // No Break run or an inseparable sequence it starts, and only as one glyph, the one the
             // line's geometry hangs. Once the line holds a tab and is measured as drawn, the mark
@@ -936,6 +931,10 @@ fn line_end_credit(g: &[SGlyph], line_end: &[f64], end: usize) -> f64 {
         (Some(&credit), Some(gl)) if credit.is_finite() => credit.min(gl.adv.max(0.0)),
         _ => 0.0,
     }
+}
+
+fn ends_at_paragraph_or_return(g: &[SGlyph], end: usize) -> bool {
+    g.get(end..).and_then(|rest| rest.iter().find(|glyph| !glyph.is_space())).is_none_or(|glyph| glyph.ch == '\u{2028}')
 }
 
 /// May [`break_line_with_mojikumi`] end a line after glyph `end - 1` (and the spaces after it)? At the paragraph's
