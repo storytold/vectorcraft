@@ -186,6 +186,27 @@ fn weight_name(weight: u16) -> Option<&'static str> {
     })
 }
 
+/// The plain style that a PostScript name gives a file of the plain `family`, from the name's parts before and after the
+/// hyphen. A slant or weight after the family belongs to the style: `AlbertSansItalic-Regular` is Italic,
+/// `AlbertSansItalic-Bold` is Bold Italic and `FiraSansLight-Italic` is Light Italic.
+fn suffix_style(family: &str, prefix: &str, suffix: &str) -> String {
+    let (prefix, suffix) = (plain(prefix), plain(suffix));
+    let qualifier = prefix.strip_prefix(family).unwrap_or_default();
+    // `RobotoSerifNormalItalic-Bold` is Bold Italic.
+    let qualifier = ["normal", "regular", "roman"].iter().find_map(|upright| qualifier.strip_prefix(upright)).unwrap_or(qualifier);
+    let Some((weight, italic)) = parse_style(qualifier) else { return suffix };
+    let names_weight = weight_name(weight).is_some_and(|name| name != "regular");
+    if !(italic || names_weight) || suffix.is_empty() || suffix.contains(qualifier) {
+        suffix
+    } else if suffix == "regular" {
+        qualifier.to_string()
+    } else if italic {
+        format!("{suffix}{qualifier}")
+    } else {
+        format!("{qualifier}{suffix}")
+    }
+}
+
 /// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
 /// style suffix, matches the conventional style name for the file's weight and italic flag.
 fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
@@ -203,10 +224,10 @@ fn names_style(family: &Family, file: &FontFile, style: &str) -> bool {
         let split = name
             .match_indices('-')
             .find(|(i, _)| plain(&name[..*i]) == family)
-            .map(|(i, _)| &name[i + 1..])
-            .or_else(|| name.split_once('-').map(|(_, suffix)| suffix));
-        let Some(suffix) = split else { continue };
-        let suffix = plain(suffix);
+            .map(|(i, _)| (&name[..i], &name[i + 1..]))
+            .or_else(|| name.split_once('-'));
+        let Some((prefix, suffix)) = split else { continue };
+        let suffix = suffix_style(&family, prefix, suffix);
         if suffix == wanted {
             return true;
         }

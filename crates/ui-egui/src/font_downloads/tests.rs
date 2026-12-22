@@ -68,6 +68,13 @@ fn test_index() -> Index {
               "files": [file("ofl/sharedone/One.ttf", 13, "normal", 400, &["ZzShared-Regular"])] },
             { "family": "Zz Shared Two", "license": "OFL", "license_path": null,
               "files": [file("ofl/sharedtwo/Two.ttf", 13, "normal", 400, &["ZzShared-Regular"])] },
+            { "family": "Zz Slant", "license": "OFL", "license_path": null, "files": [
+                file("ofl/slant/Slant-LightItalic.ttf", 25, "italic", 300, &["ZzSlantLight-Italic"]),
+                file("ofl/slant/Slant-BoldItalic.ttf", 26, "italic", 700, &["ZzSlantNormalItalic-Bold"]),
+                file("ofl/slant/Slant-Italic.ttf", 27, "italic", 400, &["ZzSlantItalic-Regular"]),
+                file("ofl/slant/Slant-Medium.ttf", 28, "normal", 500, &["ZzSlantMedium-Regular"]),
+                file("ofl/slant/Slant.ttf", 29, "normal", 400, &["ZzSlantRoman-Regular"]),
+            ] },
             { "family": "Zz Static", "license": "APACHE2", "license_path": null, "files": [
                 file("apache/static/Static-Bold.ttf", 10, "normal", 700, &["ZzStatic-Bold"]),
                 file("apache/static/Static-Italic.ttf", 11, "italic", 400, &["ZzStatic-Italic"]),
@@ -242,6 +249,23 @@ fn only_the_exact_family_and_style_is_offered() {
     ] {
         assert_eq!(path(family, style), None, "{family} {style}: {why}");
     }
+}
+
+#[test]
+fn a_slant_or_weight_before_the_hyphen_is_part_of_the_style() {
+    let list = FontList::new(test_index());
+    let path = |style: &str| find(&list, &font("Zz Slant", style)).map(|face| face.file.path.clone());
+    for (style, file) in [
+        ("Regular", "ofl/slant/Slant.ttf"),
+        ("Medium", "ofl/slant/Slant-Medium.ttf"),
+        ("Italic", "ofl/slant/Slant-Italic.ttf"),
+        ("Bold Italic", "ofl/slant/Slant-BoldItalic.ttf"),
+        ("Light Italic", "ofl/slant/Slant-LightItalic.ttf"),
+    ] {
+        assert_eq!(path(style).as_deref(), Some(file), "{style}");
+    }
+    assert_eq!(path("Bold"), None, "only the italic file is bold");
+    assert_eq!(path("Bold Normal Italic"), None, "Normal is not part of the style");
 }
 
 #[test]

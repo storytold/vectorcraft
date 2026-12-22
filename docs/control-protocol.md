@@ -942,8 +942,9 @@ command reply.
 `download` and `stopDownload` read `false` when unset. Setting one to request an action clears the other.
 A refused confirm clears `download` and `stopDownload`.
 `ui.dialog.set {field: "download", value}` then `ui.dialog.confirm` requests every font in `downloadable`
-(`value: true`) or the named fonts (`value: [{family, style}]`). Setting `download` to `true` with no downloadable fonts
-or naming a font outside `downloadable` returns an error.
+(`value: true`) or the named fonts (`value: [{family, style}]`). Both are strings and required; a font listed without a
+style name takes `style: ""`. Setting `download` to `true` with no downloadable fonts or naming a font outside
+`downloadable` returns an error.
 The dialog stays open while a download runs. `ui.dialog.set {field: "stopDownload", value: true}` then
 `ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
 returns an error. When a download ends with at least one font installed, `text.rescanFonts` lays out the open

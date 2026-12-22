@@ -179,7 +179,7 @@ impl Part {
             }
             ("download", Value::Array(fonts)) if !fonts.is_empty() => {
                 let named = |font: &Value| {
-                    let keys = font.as_object().is_some_and(|o| o.len() == 2 && o.values().all(Value::is_string));
+                    let keys = font.as_object().is_some_and(|o| o.len() == 2) && font["family"].is_string() && font["style"].is_string();
                     let font = font_of(font);
                     (keys && self.offer(&font).is_some()).then_some(font)
                 };
