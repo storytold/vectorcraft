@@ -1753,10 +1753,7 @@ mod tests {
                 copy.extras_mut().graph_design_art = true;
                 let mut graph = Node::group(NodeId(2), vec![Arc::new(copy)]);
                 graph.extras_mut().graph = in_graph.then(Default::default);
-                for (how, out) in [
-                    ("bent", bend(t, &graph, b, along, 2.0)),
-                    ("widened", bend_widened(t, &graph, b, along, 2.0, &|_| 0.5, &[])),
-                ] {
+                for (how, out) in [("bent", bend(t, &graph, b, along, 2.0)), ("widened", bend_widened(t, &graph, b, along, 2.0, &|_| 0.5, &[]))] {
                     let out = out.expect("the graph is drawn");
                     let copy = &out.children().expect("a group")[0];
                     let mask = copy.extras().mask.as_ref().expect("the mask is kept");

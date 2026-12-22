@@ -1486,6 +1486,24 @@ fn a_groups_transform_with_scaled_strokes_moves_masks_of_members_with_their_own_
     }
 }
 
+/// A Transform with Scale Strokes & Effects moves the linked mask of type in the group with the
+/// type, whose outlines have its id.
+#[test]
+fn a_groups_transform_with_scaled_strokes_moves_the_linked_mask_of_type() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let text = masked_by(type_h(), white_square(4), true);
+    let mut g = Node::group(NodeId(10), vec![Arc::new(text), sq(1, 20.0, Color::BLACK)]);
+    g.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30, "strokes": true})));
+    let art = evaluate_container(None, &g).unwrap();
+    let outlines = &art.children().unwrap()[0];
+    assert!(outlines.children().unwrap().iter().any(|c| c.id == outlines.id), "the outlines have the id of the type");
+    let mask = outlines.extras().mask.as_deref().unwrap();
+    assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)));
+    assert!(mask.linked);
+}
+
 /// In generated art, whose objects share one id, only the unlinked masks of a graph's copies of its
 /// designs take the effect with the linked ones. Every mask keeps its Link setting and every object
 /// its id.
@@ -1497,11 +1515,7 @@ fn masks_of_graph_designs_are_told_apart_in_art_that_shares_ids() {
         copy.extras_mut().graph_design_art = true;
         let mut graph = Node::group(NodeId(0), vec![Arc::new(copy)]);
         graph.extras_mut().graph = Some(Default::default());
-        let members = [
-            graph,
-            masked_by(white_square(0), white_square(0), true),
-            masked_by(white_square(0), white_square(0), false),
-        ];
+        let members = [graph, masked_by(white_square(0), white_square(0), true), masked_by(white_square(0), white_square(0), false)];
         let mut n = Node::group(NodeId(10), members.into_iter().map(Arc::new).collect());
         n.appearance.effects.push(e.clone());
         let art = evaluate_container(None, &n).unwrap();
