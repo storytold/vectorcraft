@@ -31,7 +31,7 @@ The summary estimates above are historical and have not been recalculated. The f
 
 - PR #13462 adds Retype favorites and a favorites filter. PRs #13443 and #13449 add remembered font-dropdown size and sample-text choices. Character and Properties sample integration follows those changes.
 - PR #13020 proposes variable OpenType fonts with CFF2 outlines. It is open and depends on validation of the shared font-library API.
-- PRs #5089, #3458 and #9924 remain open for native font names, Ruby panel behavior and bidirectional caret behavior, respectively. The checklist retains the outstanding custom Mojikumi settings (#8593) and Retype matching gaps (#4934). The reported Arabic Retype failure (#10380) still needs confirmation against current main.
+- PRs #5089, #3458 and #9924 remain open for native font names, Ruby panel behavior and bidirectional caret behavior, respectively. The checklist retains the outstanding custom Mojikumi settings (#8593) and Retype matching gaps (#4934). The isolated right-to-left point-type placement fix is merged (#10454). Joined Arabic forms and ligature reconstruction remain outstanding under #10380.
 
 ## Checklist
 
