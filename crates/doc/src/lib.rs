@@ -9,6 +9,7 @@
 pub mod appearance;
 pub mod arrow;
 mod art_bounds;
+pub mod stroke_geometry;
 pub use art_bounds::KeptArtBounds;
 #[cfg(any(test, feature = "visual-box-count"))]
 #[doc(hidden)]

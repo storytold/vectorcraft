@@ -1,10 +1,10 @@
 //! A stroke paints the union of its parts: where a path turns back on a piece shorter than the
 //! stroke is wide, the bands of the pieces, the joins and the caps add up and never cancel.
 
+use crate::{Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 use craft_geom::{FillRule, PathData, SubPath};
 use kurbo::{Affine, BezPath, CubicBez, ParamCurve, ParamCurveDeriv, PathSeg, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign, StrokeLayer, WidthProfile};
 
 use super::*;
 
@@ -255,7 +255,7 @@ fn a_huge_width_profile_takes_a_bounded_number_of_points() {
 fn a_dash_over_a_short_turn_back_leaves_no_hole() {
     for path in both_ways(round_hook(0.5)) {
         let mut st = stroke(LineJoin::Miter, LineCap::Butt);
-        let pattern = vectorcraft_doc::Dash { pattern: vec![30.0, 10.0, 400.0, 10.0], offset: 0.0, align_corners: false };
+        let pattern = crate::Dash { pattern: vec![30.0, 10.0, 400.0, 10.0], offset: 0.0, align_corners: false };
         let dashes = dash(&path, &pattern).unwrap().path;
         st.dash = Some(pattern);
         let outline = line_outline(&path, &st, WIDTH, TOL);
@@ -340,7 +340,7 @@ fn a_profile_stroke_too_complex_to_unite_is_written_with_its_line() {
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
     st.profile = one_width();
     for (path, head, align) in [(open, true, StrokeAlign::Center), (closed, false, StrokeAlign::Inside)] {
-        st.end_arrow = head.then_some(vectorcraft_doc::Arrowhead::Triangle);
+        st.end_arrow = head.then_some(crate::Arrowhead::Triangle);
         st.align = align;
         let width = aligned_width(&st, align != StrokeAlign::Center);
         let body = line_outline(&stroke_pieces(&path, &st).line, &st, width, OUTLINE_TOL);
@@ -362,7 +362,7 @@ fn a_sliver_line_is_written_with_its_arrowhead() {
     path.move_to(Point::ZERO);
     path.line_to((200.0, 0.0));
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 0.005);
-    st.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
+    st.end_arrow = Some(crate::Arrowhead::Triangle);
     let body = line_outline(&stroke_pieces(&path, &st).line, &st, st.width, OUTLINE_TOL);
     assert!(!body.elements().is_empty() && craft_pathops::stroke_region(&[body]).is_empty(), "the line is a sliver");
     let region = outline_region(&PathData::from_bezpath(&path), FillRule::NonZero, &st);
@@ -400,8 +400,8 @@ fn a_complex_stroke_with_an_arrowhead_keeps_its_body() {
         path.curve_to((x - 1.5, 20.0), (x - 0.5, -20.0), (x, 0.0));
     }
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
-    st.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
-    st.arrow_align = vectorcraft_doc::ArrowAlign::Extend;
+    st.end_arrow = Some(crate::Arrowhead::Triangle);
+    st.arrow_align = crate::ArrowAlign::Extend;
     let region = outline_region(&PathData::from_bezpath(&path), FillRule::NonZero, &st).to_bezpath();
     let bounds = region.bounding_box();
     assert!(bounds.x0 < 2.0 && bounds.x1 >= 60_000.0, "the body spans the path: {bounds:?}");
@@ -416,8 +416,8 @@ fn a_heavily_scalloped_ring_with_an_arrowhead_keeps_its_body() {
     let path = scallops(DENSE_SCALLOPS, 50.0, false);
     let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 20.0);
     assert_needs_pieces(&path, &st);
-    st.end_arrow = Some(vectorcraft_doc::Arrowhead::Triangle);
-    st.arrow_align = vectorcraft_doc::ArrowAlign::Extend;
+    st.end_arrow = Some(crate::Arrowhead::Triangle);
+    st.arrow_align = crate::ArrowAlign::Extend;
     let path_data = PathData::from_bezpath(&path);
     let path = path_data.to_bezpath();
     let pieces = stroke_pieces(&path, &st);
