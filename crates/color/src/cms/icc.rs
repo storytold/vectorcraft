@@ -180,7 +180,9 @@ fn stages_fit(lut: &Lut) -> bool {
             Stage::Curves(curves) | Stage::InvCurves(curves) if curves.iter().all(rises) => curves.len(),
             Stage::Curves(_) | Stage::InvCurves(_) => return None,
             Stage::Matrix { cols, .. } => *cols,
-            Stage::Clut(table) => table.inputs(),
+            // One point along a channel, where ICC asks for two, would leave the channel out.
+            Stage::Clut(table) if table.grid().iter().all(|points| *points > 1) => table.inputs(),
+            Stage::Clut(_) => return None,
             _ => channels,
         };
         (takes == channels).then(|| stage.outputs(channels))
@@ -456,7 +458,11 @@ impl IccProfile {
     /// told: a malformed table gives values that aren't numbers, which aren't limited to 0 here.
     fn black_device(&self) -> Option<Vec<f32>> {
         let mut dst = vec![0.0f32; self.channels()];
-        eval(self.inverse_xf(Intent::RelativeColorimetric)?.as_ref(), &[0.0; 3], &mut dst)?;
+        // Exactly: sampled curves limit what isn't a number as well.
+        let options = TransformOptions { intent: CmsIntent::RelativeColorimetric, bpc: false, precise_float: false };
+        let measured = self.inverse_xf(Intent::RelativeColorimetric).is_some();
+        let xf = measured.then(|| Transform::exact_with_options(Builtin::Srgb.profile(), &self.profile, options).ok())??;
+        eval(&xf, &[0.0; 3], &mut dst)?;
         dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
     }
 

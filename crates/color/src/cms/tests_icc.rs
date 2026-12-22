@@ -996,6 +996,9 @@ fn a_table_with_another_number_of_channels_has_no_transform() {
 #[test]
 fn black_that_is_not_a_number_is_not_a_measurement() {
     let mut p = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
+    // Saturation darkens, so that it is told from relative colorimetric.
+    let darker = craft_cms::pipeline::Stage::Curves(vec![craft_cms::Curve::Gamma(0.5); 4]);
+    p.a2b[2].as_mut().unwrap().stages.insert(0, darker);
     let lut = p.b2a[1].as_mut().unwrap();
     let no_number = craft_cms::Curve::Table(vec![f32::NAN; 2]);
     lut.stages.push(craft_cms::pipeline::Stage::Curves(vec![no_number; 4]));
@@ -1010,6 +1013,7 @@ fn black_that_is_not_a_number_is_not_a_measurement() {
     let rgb = |bpc| press.to_rgb_of(&source, &[0.1, 0.2, 0.3, 0.4], Intent::Saturation, bpc);
     assert!(rgb(true).is_some());
     assert_eq!(rgb(true), rgb(false));
+    assert_ne!(rgb(true), press.to_rgb_of(&source, &[0.1, 0.2, 0.3, 0.4], Intent::RelativeColorimetric, false));
 }
 
 /// A press table whose matrix, for three channels, comes before the table of its four inks is
@@ -1018,7 +1022,7 @@ fn black_that_is_not_a_number_is_not_a_measurement() {
 fn a_table_whose_parts_do_not_fit_is_refused() {
     // Unchanged ink curves, then the matrix with its curves, then a 2⁴ table: white, or black
     // where there is black ink.
-    let read = |matrix: bool| {
+    let read = |matrix: bool, points: u8| {
         let line = b"curv\0\0\0\0\0\0\0\0";
         let at = |v: u32| v.to_be_bytes();
         let (matrix_at, curves_at) = if matrix { (80, 128) } else { (0, 0) };
@@ -1028,17 +1032,19 @@ fn a_table_whose_parts_do_not_fit_is_refused() {
             lut.extend((v << 16).to_be_bytes());
         }
         lut.extend(line.repeat(4));
-        lut.extend([2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+        lut.extend([2, 2, 2, points, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
         lut.extend([[255, 128, 128], [0, 128, 128]].concat().repeat(8));
         lut.extend(line.repeat(3));
         let mut icc = icc_bytes(SRGB).unwrap().to_vec();
         icc[12..24].copy_from_slice(b"prtrCMYKLab ");
         IccProfile::from_bytes(None, &with_tag(&icc, b"A2B1", &lut))
     };
-    let black = read(false).unwrap().to_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::RelativeColorimetric).unwrap();
+    let black = read(false, 2).unwrap().to_srgb(&[0.0, 0.0, 0.0, 1.0], Intent::RelativeColorimetric).unwrap();
     assert_eq!(black.map(|v| v < 0.01), [true; 3], "{black:?}");
-    let error = read(true).unwrap_err();
-    assert!(error.to_string().contains("don't fit together"), "{error}");
+    // As is one with a single point for the black ink, which it would then ignore.
+    for error in [read(true, 2).unwrap_err(), read(false, 1).unwrap_err()] {
+        assert!(error.to_string().contains("don't fit together"), "{error}");
+    }
 }
 
 /// A tone curve with a negative gamma makes black infinite: its profile is refused.
@@ -1061,4 +1067,17 @@ fn a_tone_curve_without_a_positive_gamma_is_refused() {
             assert!(error.to_string().contains("gamma isn't positive"), "{error}");
         }
     }
+}
+
+/// A tone curve whose inverse is infinite at black measures no black, though it is straight over the
+/// values a device has.
+#[test]
+fn an_infinite_inverse_of_black_is_not_a_measurement() {
+    let mut p = parse(&icc_bytes(SRGB).unwrap());
+    let curve = craft_cms::Curve::Parametric { kind: 4, p: [1.0 / 2048.0, 1.0, 0.0, 1.0, 2.0, -2.0, 0.0] };
+    p.trc = Some([curve.clone(), curve.clone(), curve]);
+    let source = IccProfile::from_profile(None, p).unwrap();
+    let press = IccProfile::from_bytes(None, &icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let separate = |bpc| source.to_cmyk_of_with_status(&press, &[0.75; 3], Intent::RelativeColorimetric, bpc).unwrap();
+    assert_eq!(separate(true), (separate(false).0, true));
 }
