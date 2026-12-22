@@ -1857,63 +1857,78 @@ fn read_archive(path: &str) -> std::result::Result<Vec<u8>, String> {
     registry::read_regular_file(std::path::Path::new(path), MAX_ARCHIVE_BYTES, &opened).map_err(|e| e.to_string())
 }
 
-/// For each entry of the `.zip` archive `bytes`, in the central directory's order, whether its Unix
-/// mode names a special file: a symbolic link, a device, a named pipe or a socket. It is listed by
-/// index because the reader behind it decodes some names differently from [`craft_zip::Archive`].
+/// The error of a `.zip` archive with two entries of one name, as stored or as decoded.
 #[cfg(not(target_arch = "wasm32"))]
-fn special_archive_entries(bytes: &[u8]) -> std::result::Result<Vec<bool>, String> {
-    let archive = craft_zip::lenient::parse(bytes, MAX_ARCHIVE_ENTRIES as usize).map_err(|error| error.to_string())?;
-    Ok(archive.entries.iter().map(|entry| entry.special_kind().is_some()).collect())
-}
+const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
 
-/// The plug-ins the `.zip` archive `archive` holds: the names of its `.wasm` and `.vcplugin` file
-/// entries, in the archive's order. `special` is [`special_archive_entries`] of the same archive. An
-/// archive with duplicate raw or decoded entry names, or a plug-in entry that is not a regular file,
-/// is refused. Entries whose names climb out of the archive (`..`, an absolute path, a drive),
-/// contain backslashes, or hold AppleDouble metadata are left out. Archive names use `/`: a
-/// `__MACOSX` component or a file name starting with `._` marks AppleDouble metadata.
+/// The entries of the `.zip` archive `bytes`, in the central directory's order, without those whose
+/// stored names contain backslashes. The names, the file types and the bytes of an install all come
+/// from this one listing, so an archive with several end records is checked and read through the
+/// same central directory. An archive that declares more than [`MAX_ARCHIVE_ENTRIES`] entries, or
+/// other than the number its directory holds, or that stores one name twice, is refused.
 #[cfg(not(target_arch = "wasm32"))]
-fn plugin_entries(archive: &mut craft_zip::Archive<'_>, special: &[bool]) -> std::result::Result<Vec<String>, String> {
-    const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
-    if archive.has_duplicate_names() {
+fn archive_entries(bytes: &[u8]) -> std::result::Result<Vec<craft_zip::lenient::ZipEntry>, String> {
+    const DAMAGED: &str = "the .zip archive's list of entries is damaged";
+    let show_error = |e: craft_zip::lenient::ZipError| permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+    let max = MAX_ARCHIVE_ENTRIES as usize;
+    let archive = craft_zip::lenient::parse(bytes, max).map_err(show_error)?;
+    if archive.declared_entries > MAX_ARCHIVE_ENTRIES {
+        return Err(format!("the .zip archive declares {} entries, more than {MAX_ARCHIVE_ENTRIES}", archive.declared_entries));
+    }
+    if archive.declared_entries != archive.entries.len() as u64 {
+        return Err(DAMAGED.into());
+    }
+    // The names as stored: the listing decodes them and replaces their backslashes.
+    let stored = craft_zip::lenient::file::directory_record_names(&mut std::io::Cursor::new(bytes), bytes.len() as u64, max).map_err(show_error)?;
+    if stored.len() != archive.entries.len() || stored.last().is_some_and(|last| record_follows(bytes, last.offset)) {
+        return Err(DAMAGED.into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !stored.iter().all(|record| seen.insert(record.name.as_slice())) {
         return Err(DUPLICATE_NAME.into());
     }
-    if special.len() != archive.len() {
-        return Err("the .zip archive's list of entries is damaged".into());
-    }
-    let show_error = |e: craft_zip::Error| permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+    Ok(archive.entries.into_iter().zip(&stored).filter(|(_, record)| !record.name.contains(&b'\\')).map(|(entry, _)| entry).collect())
+}
+
+/// Does another central directory record follow the one at `offset` of the `.zip` archive `bytes`?
+#[cfg(not(target_arch = "wasm32"))]
+fn record_follows(bytes: &[u8], offset: u64) -> bool {
+    let Some(record) = usize::try_from(offset).ok().and_then(|at| bytes.get(at..)) else { return false };
+    // The record's fixed part is 46 bytes, with the lengths of its name, extra field and comment.
+    let length = |at: usize| record.get(at..).and_then(|b| b.first_chunk::<2>()).map_or(0, |b| usize::from(u16::from_le_bytes(*b)));
+    record.get(46 + length(28) + length(30) + length(32)..).is_some_and(|next| next.starts_with(b"PK\x01\x02"))
+}
+
+/// The plug-ins among an archive's `entries` ([`archive_entries`]): the names of its `.wasm` and
+/// `.vcplugin` file entries, in the archive's order. An archive with two entries of one decoded
+/// name, or a plug-in entry that is not a regular file, is refused. Entries whose names climb out of
+/// the archive (`..`, an absolute path, a drive) or hold AppleDouble metadata (a `__MACOSX`
+/// component or a file name starting with `._`) are left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_entries(entries: &[craft_zip::lenient::ZipEntry]) -> std::result::Result<Vec<String>, String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
-    for index in 0..archive.len() {
-        let Some(name) = archive.entry_name(index).map_err(show_error)? else { continue };
-        if !seen.insert(name.clone()) {
+    for entry in entries {
+        let name = entry.name.as_str();
+        if !seen.insert(name) {
             return Err(DUPLICATE_NAME.into());
         }
         let mut parts = name.rsplit('/');
         let file = parts.next().unwrap_or_default();
-        if name.contains('\\') || file.starts_with("._") || file == "__MACOSX" || parts.any(|part| part == "__MACOSX") {
+        let metadata = file.starts_with("._") || file == "__MACOSX" || parts.any(|part| part == "__MACOSX");
+        if metadata || entry.is_dir || craft_zip::has_traversal_component(name) {
             continue;
         }
-        let is_plugin = file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e)));
-        if !is_plugin || archive.entry_is_dir(index).map_err(show_error)? != Some(false) {
+        if !file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))) {
             continue;
         }
-        if special.get(index) != Some(&false) || archive.entry_is_symlink(index).map_err(show_error)? != Some(false) {
-            let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
+        if entry.special_kind().is_some() {
+            let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             return Err(format!("the .zip archive's entry {shown} is not a regular file"));
         }
-        out.push(name);
+        out.push(name.to_string());
     }
     Ok(out)
-}
-
-/// The archive `bytes` opened with [`MAX_ARCHIVE_ENTRIES`] and, for what its entries expand to, the
-/// module limit and the largest manifest and script together.
-#[cfg(not(target_arch = "wasm32"))]
-fn open_archive(bytes: &[u8]) -> std::result::Result<craft_zip::Archive<'_>, String> {
-    let total = (vectorcraft_plugins::Limits::default().max_module_bytes + vectorcraft_plugins::js::MAX_SCRIPT_BYTES) as u64
-        + vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES as u64;
-    craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: MAX_ARCHIVE_ENTRIES, max_total_bytes: total }).map_err(|e| e.to_string())
 }
 
 /// The plug-ins the `.zip` archive at `path` holds, as `plugin.install`'s `entry` names them: its
@@ -1923,7 +1938,7 @@ fn open_archive(bytes: &[u8]) -> std::result::Result<craft_zip::Archive<'_>, Str
 #[cfg(not(target_arch = "wasm32"))]
 pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String), String> {
     let bytes = read_archive(path)?;
-    Ok((plugin_entries(&mut open_archive(&bytes)?, &special_archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
+    Ok((plugin_entries(&archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
 }
 
 /// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
@@ -1931,8 +1946,8 @@ pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String),
 /// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
 /// the slash-separated entry name. Without `entry`, the archive must hold one plug-in
 /// ([`plugin_entries`]). With `archive_hash`, an archive whose SHA-256 differs is refused. Each
-/// entry is found by its decoded name, checked to be a regular file, and read at that same index
-/// up to its limit (the module limit, [`vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES`],
+/// entry is found by its name in one listing ([`archive_entries`]), checked to be a regular file,
+/// and read up to its limit (the module limit, [`vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES`],
 /// [`vectorcraft_plugins::js::MAX_SCRIPT_BYTES`]). Its source is shown as the archive's path and
 /// the entry's name.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1942,11 +1957,10 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
     if archive_hash.is_some_and(|h| h != permissions::sha256_hex(&bytes)) {
         return Err(fail("the archive doesn't have the SHA-256 `archiveHash` gives: nothing was read from it".into()));
     }
-    let mut archive = open_archive(&bytes).map_err(fail)?;
-    let special = special_archive_entries(&bytes).map_err(fail)?;
-    let entries = plugin_entries(&mut archive, &special).map_err(fail)?;
-    let name = match (entry, entries.as_slice()) {
-        (Some(e), _) if entries.iter().any(|n| n == e) => e.to_string(),
+    let entries = archive_entries(&bytes).map_err(fail)?;
+    let plugins = plugin_entries(&entries).map_err(fail)?;
+    let name = match (entry, plugins.as_slice()) {
+        (Some(e), _) if plugins.iter().any(|n| n == e) => e.to_string(),
         (Some(e), _) => {
             let shown = permissions::display_text(e, permissions::MAX_SHOWN_FIELD);
             return Err(fail(format!("the archive holds no .wasm or .vcplugin entry {shown}")));
@@ -1964,21 +1978,17 @@ fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&
         }
     };
     let limits = vectorcraft_plugins::Limits::default();
-    let mut read = |name: &str, max: usize| -> vectorcraft_plugins::Result<Vec<u8>> {
+    let read = |name: &str, max: usize| -> vectorcraft_plugins::Result<Vec<u8>> {
         let io = |e: String| vectorcraft_plugins::Error::Io(e);
         let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
-        let show_error = |e: craft_zip::Error| {
-            let detail = permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
-            io(format!("{shown}: {detail}"))
-        };
-        let index = (0..archive.len()).find(|&i| archive.entry_name(i).ok().flatten().as_deref() == Some(name));
-        let index = index.ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
-        let symlink = archive.entry_is_symlink(index).map_err(show_error)?;
-        let dir = archive.entry_is_dir(index).map_err(show_error)?;
-        if symlink != Some(false) || dir != Some(false) || special.get(index) != Some(&false) {
+        let entry = entries.iter().find(|e| e.name == name).ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
+        if entry.is_dir || entry.special_kind().is_some() {
             return Err(io(format!("the archive's entry {shown} is not a regular file")));
         }
-        archive.read_index(index, max as u64).map_err(show_error)?.ok_or_else(|| io(format!("the archive holds no entry {shown}")))
+        craft_zip::lenient::read_entry(&bytes, entry, max as u64).map_err(|e| {
+            let detail = permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+            io(format!("{shown}: {detail}"))
+        })
     };
     let is_js_package = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(vectorcraft_plugins::js::PACKAGE_EXT));
     let module = if is_js_package {

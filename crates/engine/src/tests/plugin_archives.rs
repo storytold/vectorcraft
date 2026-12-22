@@ -284,6 +284,72 @@ fn entries_with_backslashes_are_not_plugins() {
     assert!(e.contains("no .wasm or .vcplugin entry"), "{e}");
 }
 
+/// An archive whose comment is a second archive has two end records, and ZIP readers differ in which one they use. The
+/// file type that is checked and the bytes that are read come from the same one: here the first archive's entry, a
+/// regular file, and not the second archive's entry of that name, a named pipe.
+#[test]
+fn an_archive_with_two_end_records_is_checked_and_read_through_one_of_them() {
+    let (checked, hidden) = ("test.engine.zip.checked", "test.engine.zip.hidden");
+    let mut bytes = zip(&[("filter.wasm", &module(checked))]);
+    let second = with_unix_mode(zip(&[("filter.wasm", &module(hidden))]), "filter.wasm", 0o010_644);
+    let comment_len = bytes.len() - 2;
+    bytes[comment_len..].copy_from_slice(&u16::try_from(second.len()).unwrap().to_le_bytes());
+    bytes.extend_from_slice(&second);
+    let path = file("two-directories.zip", &bytes);
+    let listed = archive_plugins(&path);
+    let inspected = session(true).execute("plugin.inspect", &json!({ "path": path }));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(listed.unwrap().0, ["filter.wasm"]);
+    assert_eq!(inspected.unwrap()["id"], checked, "the module of the entry whose file type was checked");
+}
+
+/// An archive that declares more or fewer entries than its directory holds is refused.
+#[test]
+fn an_archive_whose_entry_count_does_not_match_its_directory_is_refused() {
+    let whole = zip(&[("a.wasm", b"first"), ("b.wasm", b"second")]);
+    let mut more = whole.clone();
+    let second = (0..whole.len()).rev().find(|&i| whole[i..].starts_with(&[0x50, 0x4b, 0x01, 0x02])).expect("the second entry's record");
+    more[second] = 0;
+    let mut fewer = whole;
+    // The end record holds the count twice: the entries on its disk and in all.
+    let end = fewer.len() - 22;
+    fewer[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
+    for (what, bytes) in [("more", more), ("fewer", fewer)] {
+        let path = file("entry-count.zip", &bytes);
+        let listed = archive_plugins(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(listed.unwrap_err(), "the .zip archive's list of entries is damaged", "{what}");
+    }
+}
+
+/// Two entries stored under one name are refused when an extra field of the second gives it another name.
+#[test]
+fn entries_stored_under_one_name_are_refused_when_an_extra_field_renames_one() {
+    let mut bytes = zip(&[("a.txt", b"first"), ("b.txt", b"second"), ("filter.wasm", b"module")]);
+    let names: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i..].starts_with(b"b.txt")).collect();
+    let [local, central] = names[..] else { panic!("the local header and the central directory name the entry: {names:?}") };
+    bytes[local] = b'a';
+    bytes[central] = b'a';
+    // A Unicode Path field: its version, the CRC-32 of the stored name, and the name to use.
+    let mut extra = vec![0x75, 0x70, 10, 0, 1];
+    extra.extend_from_slice(&craft_zip::lenient::crc32(b"a.txt").to_le_bytes());
+    extra.extend_from_slice(b"b.txt");
+    let record = central - 46;
+    // The field counts only for a name without the UTF-8 flag.
+    bytes[local - 30 + 7] &= !0x08;
+    bytes[record + 9] &= !0x08;
+    assert_eq!(bytes[record + 30..record + 32], [0, 0], "the record has no extra field yet");
+    bytes[record + 30] = u8::try_from(extra.len()).unwrap();
+    let size = bytes.len() - 22 + 12;
+    let directory = u32::from_le_bytes(bytes[size..size + 4].try_into().unwrap()) + u32::try_from(extra.len()).unwrap();
+    bytes[size..size + 4].copy_from_slice(&directory.to_le_bytes());
+    bytes.splice(central + 5..central + 5, extra);
+    let path = file("renamed.zip", &bytes);
+    let listed = archive_plugins(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(listed.unwrap_err(), "the .zip archive holds two entries with one name");
+}
+
 /// A `.zip` path that names a named pipe is refused before it is read, without waiting for a writer.
 #[cfg(unix)]
 #[test]
