@@ -53,7 +53,7 @@ fn test_index() -> Index {
             { "family": "Zz Shared One", "license": "OFL", "license_path": null,
               "files": [file("ofl/sharedone/One.ttf", 13, "normal", 400, &["ZzShared-Regular"])] },
             { "family": "Zz Shared Two", "license": "OFL", "license_path": null,
-              "files": [file("ofl/sharedtwo/Two.ttf", 14, "normal", 400, &["ZzShared-Regular"])] },
+              "files": [file("ofl/sharedtwo/Two.ttf", 13, "normal", 400, &["ZzShared-Regular"])] },
             { "family": "Zz Static", "license": "APACHE2", "license_path": null, "files": [
                 file("apache/static/Static-Bold.ttf", 10, "normal", 700, &["ZzStatic-Bold"]),
                 file("apache/static/Static-Italic.ttf", 11, "italic", 400, &["ZzStatic-Italic"]),
@@ -315,6 +315,36 @@ fn stopping_keeps_what_was_installed_and_tries_no_more() {
     let end = ended(&mut runtime);
     assert_eq!((end.id, end.fonts, end.stopped), (id, vec![(font("Zz Static", "Bold"), Ok(()))], true));
     assert_eq!(store.installs(), vec![("Zz Static".to_string(), Caller::User)]);
+}
+
+#[test]
+fn a_canceled_install_has_no_result_and_stops_later_installs() {
+    let store = Fake::new(Access::On);
+    store.fail("Zz Variable", Error::Cancelled);
+    let mut runtime = runtime(&store);
+    let first = font("Zz Static", "Bold");
+    let fonts = vec![first.clone(), font("Zz Variable", "Bold"), font("Zz Plain", "Regular")];
+    start(&mut runtime, Caller::User, fonts).unwrap();
+
+    let end = ended(&mut runtime);
+    assert!(end.stopped);
+    assert_eq!(end.fonts, vec![(first, Ok(()))]);
+    assert_eq!(store.installs(), vec![("Zz Static".to_string(), Caller::User)]);
+}
+
+#[test]
+fn families_with_the_same_digest_are_both_installed() {
+    let store = Fake::new(Access::On);
+    let mut runtime = runtime(&store);
+    let one = font("Zz Shared One", "Regular");
+    let two = font("Zz Shared Two", "Regular");
+    start(&mut runtime, Caller::User, vec![one.clone(), two.clone()]).unwrap();
+    assert_eq!(runtime.progress().unwrap().total, 2000);
+
+    let end = ended(&mut runtime);
+    assert!(!end.stopped);
+    assert_eq!(end.fonts, vec![(one, Ok(())), (two, Ok(()))]);
+    assert_eq!(store.installs(), vec![("Zz Shared One".to_string(), Caller::User), ("Zz Shared Two".to_string(), Caller::User)]);
 }
 
 #[test]

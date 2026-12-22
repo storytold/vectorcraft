@@ -3,11 +3,12 @@
 //! dialog requests nothing before Download is pressed. Closing the dialog stops its download.
 //!
 //! Fields: `downloadable` (`{family, style, source, license, size}` of each font that can be downloaded),
-//! `downloadAccess` (`on`, `notChosen`, `off`, or empty where nothing can be downloaded), `downloadState` (empty,
+//! `downloadAccess` (`on`, `notChosen`, `off`, or empty where there is no font store), `downloadState` (empty,
 //! `reading`, `downloading` or `stopping`), `downloadProgress` (`{done, total}` in bytes, while it runs),
 //! `downloadErrors` (`{family, style, error}` of each font the last download failed for), `downloadError` (why the last
-//! one did not start), `download` (set it and confirm to download: `true` for every font that can be, or an array of
-//! `{family, style}`) and `stopDownload` (set it and confirm to stop the download).
+//! one did not start or why the font list can't be read), `download` (set it and confirm to download: `true` for
+//! every font that can be, or an array of `{family, style}`) and `stopDownload` (set it and confirm to stop the
+//! download). Both action fields read `false` when unset.
 
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
@@ -28,12 +29,13 @@ use crate::font_downloads::{self, Access, Caller, End, Font, Offer, Progress};
 const MAX_NAME: usize = 80;
 
 const OUTSIDE_ROOTS: &str = "Font downloads are written into the font store the Craft apps share, outside the automation roots";
+const NO_DOWNLOAD_RUNNING: &str = "No download is running";
 const STYLE_NOT_FOUND: &str = "the file was downloaded, but this style still isn't available";
 
 /// What the dialog shows and edits about downloads.
 #[derive(Clone, Default)]
 pub(super) struct Part {
-    /// Whether downloads are allowed; `None` where there are none.
+    /// Whether downloads are allowed. `None` where there is no font store.
     access: Option<Access>,
     /// The window's focus on the last pass through `follow`.
     last_focused: Option<bool>,
@@ -108,11 +110,14 @@ impl Part {
     }
 
     pub(super) fn check_confirm(&self, app: &VectorcraftApp) -> Result<(), String> {
-        if let Some(Ask::Download(caller)) = self.asked() {
-            check_roots(app, caller)?;
-            app.font_downloads.check_start(caller, self.access)?;
+        match self.asked() {
+            Some(Ask::Download(caller)) => {
+                check_roots(app, caller)?;
+                app.font_downloads.check_start(caller, self.access)
+            }
+            Some(Ask::Stop) if !self.running() => Err(NO_DOWNLOAD_RUNNING.to_string()),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Adds the fields automation sees to `fields`.
@@ -145,12 +150,9 @@ impl Part {
         if let Some(error) = self.refusal.as_ref().or(self.list_error.as_ref()) {
             fields["downloadError"] = json!(error);
         }
-        if !self.wanted.is_empty() {
-            fields["download"] = self.wanted.iter().map(named).collect();
-        }
-        if self.stop {
-            fields["stopDownload"] = json!(true);
-        }
+        // A rejected batch restores these values from its snapshot.
+        fields["download"] = if self.wanted.is_empty() { json!(false) } else { self.wanted.iter().map(named).collect() };
+        fields["stopDownload"] = json!(self.stop);
     }
 
     /// Sets `download` or `stopDownload`; `None` for a field that isn't one of them.
@@ -159,6 +161,9 @@ impl Part {
         Some(match (field, value) {
             ("stopDownload", Value::Bool(on)) => {
                 self.stop = *on;
+                if *on {
+                    self.wanted.clear();
+                }
                 Ok(())
             }
             ("download", Value::Bool(false)) => {
@@ -167,6 +172,7 @@ impl Part {
             }
             ("download", Value::Bool(true)) if !self.offers.is_empty() => {
                 self.wanted = self.offers.iter().map(|(font, _)| font.clone()).collect();
+                self.stop = false;
                 Ok(())
             }
             ("download", Value::Array(fonts)) if !fonts.is_empty() => {
@@ -178,6 +184,7 @@ impl Part {
                 match fonts.iter().map(named).collect::<Option<Vec<Font>>>() {
                     Some(fonts) => {
                         self.wanted = fonts;
+                        self.stop = false;
                         Ok(())
                     }
                     None => rejected(),
@@ -388,8 +395,8 @@ fn own_id() -> DialogId {
     dialog_id(KIND)
 }
 
-/// The status line of an ended download. `None` when the rescan's `warning`, which the status bar already shows, is all
-/// there is to say beside the fonts that were downloaded.
+/// The status line of an ended download. Returns `None` when every font was downloaded and the rescan left a warning.
+/// The status bar already shows that warning.
 fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>) -> Option<String> {
     let status = match (errors.first(), stopped) {
         (None, false) if warning.is_some() => return None,

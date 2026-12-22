@@ -932,17 +932,20 @@ In the desktop app the dialog also downloads missing fonts into the font store t
 VectorCraft's own. It looks each missing font up in the font list built into the app, by its exact family and style or
 its PostScript name, and offers no similar family. The lookup makes no request; only a download does. Fields:
 `downloadable` (`[{family, style, source, license, size}]`, `size` in bytes), `downloadAccess` (`on`, `notChosen` until
-the person has chosen, `off`, or empty where nothing can be downloaded), `downloadState` (empty, `reading` while the
+the person has chosen, `off`, or empty where there is no font store), `downloadState` (empty, `reading` while the
 font list is read, `downloading` or `stopping`), `downloadProgress` (`{done, total}` in bytes, while a download runs),
 `downloadErrors` (`[{family, style, error}]`, the fonts the last download failed for) and `downloadError` (why the last
-one did not start). `ui.dialog.set {field: "download", value}` then `ui.dialog.confirm` downloads every font in
-`downloadable` (`value: true`) or the ones named (`value: [{family, style}]`; a font that isn't in `downloadable` is an
-error), and keeps the dialog open. `ui.dialog.set {field: "stopDownload", value: true}` then `ui.dialog.confirm` stops
-the download; the fonts it installed stay. When a download ends, every open document is laid out again
-(`text.rescanFonts`) with no undo step, and the dialog lists the fonts still missing or closes when there are none. Only
-the person using a Craft app turns font downloads on, with their own click on Download or Turn On Font Downloads: no
-field and no injected click does. The confirm of a download replies with an error, and downloads nothing, until they are
-on, while another download runs, and under automation roots, since the font store is outside them.
+one did not start or why the font list can't be read). `download` and `stopDownload` read `false` when unset. Setting
+one to request an action clears the other. `ui.dialog.set {field: "download", value}` then `ui.dialog.confirm` downloads
+every font in `downloadable` (`value: true`) or the named fonts (`value: [{family, style}]`) and keeps the dialog open.
+Naming a font outside `downloadable` returns an error. `ui.dialog.set {field: "stopDownload", value: true}` then
+`ui.dialog.confirm` stops the download and keeps the fonts it installed. Confirming a stop when no download is running
+returns an error. When a download ends with at least one font installed, every open document is laid out again
+(`text.rescanFonts`) with no undo step. The dialog lists the fonts still missing or closes when there are none.
+
+Only the person using a Craft app can turn font downloads on by clicking Download or Turn On Font Downloads.
+Confirming a download returns an error until the person has turned downloads on, or while another download is
+running. It also returns an error under automation roots because the font store is outside them.
 `ui.missingFontsDialog {folder?}` opens the dialog for the active document, searching `folder` when given.
 `ui.findFontsInFolder {folder?}` (Find in Folder… in Type › Find Font…, shown when the document misses fonts) asks for a
 folder, then opens the dialog searching it. The web shows a status line instead of the dialog, and both commands are

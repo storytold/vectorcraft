@@ -7,7 +7,7 @@
 //! [`Runtime::turn_on`] turns them on again. An agent, a script or a plug-in ([`Caller::Agent`]) downloads once they
 //! are on, and never turns them on.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -476,17 +476,17 @@ impl Runtime {
         if fonts.is_empty() {
             return Err(NOTHING_ASKED.to_string());
         }
-        // Styles of one variable font share a file: it is counted, and downloaded, once.
-        let mut files: Vec<(&str, u64)> = Vec::new();
+        // Styles in one family can share a file. The store installs a copy for each family.
+        let mut files = HashSet::new();
+        let mut total = 0;
         for font in &fonts {
             let Some(face) = find(&list, font) else {
                 return Err(crate::i18n::fmt("{family} {style} can't be downloaded", &[("family", &font.family), ("style", &font.style)]));
             };
-            if !files.iter().any(|(sha256, _)| *sha256 == face.file.sha256) {
-                files.push((&face.file.sha256, face.file.size));
+            if files.insert(file_key(face)) {
+                total += face.file.size;
             }
         }
-        let total: u64 = files.iter().map(|(_, size)| size).sum();
         if Self::check_access(store.access(), caller, shown)? {
             self.turn_on(caller)?;
         }
@@ -552,7 +552,12 @@ impl Drop for Runtime {
     }
 }
 
-/// Attempts each file once and records its outcome for each requested font in order.
+/// Identifies a file as installed in the store, where each family has its own copy.
+fn file_key(face: Face<'_>) -> (&str, &str) {
+    (face.family.family.as_str(), face.file.sha256.as_str())
+}
+
+/// Attempts each family's file once and records its outcome for each requested font in order.
 fn download(store: &dyn Store, caller: Caller, list: &FontList, fonts: &[Font], cancel: &Cancel, shared: &Mutex<Shared>) {
     let mut before = 0;
     let mut files = HashMap::new();
@@ -565,7 +570,7 @@ fn download(store: &dyn Store, caller: Caller, list: &FontList, fonts: &[Font], 
             continue;
         };
         let file = face.file;
-        let result = match files.entry(file.sha256.as_str()) {
+        let result = match files.entry(file_key(face)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let result = store.install(caller, &list.index, face, cancel, &mut |done| {

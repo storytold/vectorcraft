@@ -103,6 +103,56 @@ fn automation_confirms_report_that_only_the_person_can_allow_downloads() {
 }
 
 #[test]
+fn automation_confirms_report_that_no_download_is_running() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("idle-stop"), &store);
+    dialog_on(&mut app, &["Zz Static"]);
+    let ctx = app.ui_ctx.clone().unwrap();
+
+    for (method, params) in
+        [("ui.dialog.set", json!({"field": "stopDownload", "value": true, "action": "confirm"})), ("ui.dialog.confirm", json!({}))]
+    {
+        let (request, _reply) = craft::automation::ControlRequest::new(method, params);
+        let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("{method} answered later") };
+        assert_eq!(reply, json!({"ok": false, "error": "No download is running"}), "{method}");
+        assert!(is_open::<MissingFontsDialog>(&app), "{method} leaves the dialog open");
+    }
+}
+
+#[test]
+fn a_refused_batch_restores_the_unset_download_fields() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("download-batch"), &store);
+    dialog_on(&mut app, &["Zz Static"]);
+    let ctx = app.ui_ctx.clone().unwrap();
+
+    for action in ["download", "stopDownload"] {
+        let params = json!({"fields": [{"field": action, "value": true}, {"field": "chosen", "value": true}]});
+        let (request, _reply) = craft::automation::ControlRequest::new("ui.dialog.set", params);
+        let craft::automation::Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &request) else { panic!("set answered later") };
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains("chosen"), "{reply}");
+        assert_eq!(field(&app, action), false);
+    }
+}
+
+#[test]
+fn the_last_download_action_set_is_the_one_confirmed() {
+    let store = Fake::new(Access::On);
+    let mut app = app_with(&folder("last-download-action"), &store);
+    dialog_on(&mut app, &["Zz Static"]);
+
+    set_field(&app, "download", json!(true)).unwrap();
+    set_field(&app, "stopDownload", json!(true)).unwrap();
+    assert_eq!(field(&app, "download"), false);
+    set_field(&app, "download", json!([{"family": "Zz Static", "style": "Regular"}])).unwrap();
+    assert_eq!(field(&app, "stopDownload"), false);
+    assert!(answer_ok(&mut app));
+    downloaded(&mut app);
+    assert_eq!(installed(&store), ["Zz Static"]);
+}
+
+#[test]
 fn downloads_turned_off_stay_off_until_the_person_turns_them_on() {
     let store = Fake::new(Access::Off);
     let mut app = app_with(&folder("off"), &store);

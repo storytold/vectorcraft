@@ -11,14 +11,17 @@
 //! `fontsNextToDocument` (or empty), `state` (empty, `searching`, `done`, `stopped` or `failed`),
 //! `search` (the search's `id`), `folder`, `found` (`text.findFontFiles`'s `fonts`, with the files
 //! found), `searched`, `skipped`, `unreadable`, `stopped`, `error`, `chosen` (the files to add; a
-//! font's first file is chosen when it is found), `searchFolder` (set it and confirm to search that
-//! folder), `discard` (set it and confirm for Find Fonts; confirming without either adds the
-//! chosen files) and `pdfOutlines` (read only: the document is a PDF whose text opened as type, and
+//! font's first file is chosen when it is found), `searchFolder` (the folder to search),
+//! `discard` (asks for Find Fonts) and `pdfOutlines` (read only: the document is a PDF whose text opened as type, and
 //! a line says that it can open with its text as outlines, which keep the shapes of the fonts it
 //! embeds, and where the Import PDF Text As preference is).
 //!
 //! On the desktop, Download gets the fonts that the built-in font list has under the same names from
 //! the internet; the module `download` has its fields.
+//!
+//! Confirming runs Find Fonts if `discard` is set. Otherwise it acts on `download` or `stopDownload` when requested,
+//! or searches `searchFolder` when set. With none of those requests, confirming adds the chosen files when Add Fonts
+//! is enabled. A download, stop, or search keeps the dialog open.
 //!
 //! The dialog has no app, so what needs one (a search, a download, Find Font, adding the files) is
 //! the answer it finishes with; [`open_next`] runs it, and opens the dialog again when it stays open.
