@@ -643,7 +643,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
 
 fn trace(app: &mut VectorcraftApp, st: &mut TraceUi) {
     // A group the active document does not have traces with All, as the panel shows.
-    if !st.params["colorGroup"].is_null() && color_group(app, &st.params).is_none() {
+    if color_group(app, &st.params).is_none() && !st.params["colorGroup"].is_null() {
         st.params["colorGroup"] = Value::Null;
     }
     // The settings are complete, so with a preset that no longer exists (a deleted saved one) they
