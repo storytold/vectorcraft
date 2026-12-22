@@ -1,5 +1,5 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
-//! profile list with labelled thumbnails, rows that drag to a new
+//! profile list with a small thumbnail and the name of each built-in and saved profile, rows that drag to a new
 //! place below Uniform, a right-click Rename… (in place) and Delete Profile on saved rows, and a
 //! footer bar with Add to Profiles…, Delete Profile, and Reset Profiles.
 
@@ -15,8 +15,8 @@ use craft::behavior::{
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
-    LeadOnOpen, LeadSource, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
-    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
+    LeadOnOpen, LeadSource, LeastWidth, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup,
+    PopupHandle, Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
@@ -419,6 +419,8 @@ impl Component for ProfileSelect {
             .fit(OverlayFit::Content)
             .min_width(MinWidth::None)
             .min_size(Vec2::new(DROPDOWN_MIN_WIDTH, 0.0))
+            // A longer saved name ends in an ellipsis, and its row's tooltip shows it whole.
+            .most_width(LeastWidth::Popover)
             .body_scroll(false)
             .list(list_id);
         overlay.dismiss.on_activate = false;
