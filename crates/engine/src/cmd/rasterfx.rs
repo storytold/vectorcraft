@@ -216,23 +216,41 @@ pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str
     (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
 }
 
-/// What `draw` returns when it draws `doc`'s artboard rectangle `region` as a PNG export does, with
-/// that export's notes in its order. `draw` is given `doc` with its linked images and placed
-/// documents read from their files (`place::document::full_documents`). The notes are type
-/// on `region` that doesn't fit its frame, then a stroke outline drawn with its inner lobes
+/// What a PNG export of `s`'s document on `background` renders with when it is given no other
+/// options: [`RasterExportOptions`]' own, with pure CMYK black as Appearance of Black › Printing /
+/// Exporting sets it.
+///
+/// [`RasterExportOptions`]: vectorcraft_render::encode::RasterExportOptions
+pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOptions {
+    use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
+
+    let rich_black = s.prefs.black_output == "rich";
+    RasterExportOptions { background: Some(background), rich_black, ..Default::default() }.render_options(RasterFormat::Png)
+}
+
+/// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
+/// with that export's notes in its order. `draw` is given `doc` with its linked images and placed
+/// documents read from their files (`place::document::full_documents`), without the opacity-mask or
+/// symbol editing layer ([`Document::without_edit_modes`]) and with the artboard's background color
+/// behind its art ([`Document::with_artboard_fills`]). The notes are type on the artboard that
+/// doesn't fit its frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
 /// no notes.
-pub fn with_png_export_warnings<R>(doc: &Document, region: Rect, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
+pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl FnOnce(&Document) -> R) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
-    let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(&full)));
+    let art = full.without_edit_modes();
+    let filled = art.with_artboard_fills([artboard]);
+    let shown = filled.as_ref().unwrap_or(&art);
+    let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(shown)));
     if vectorcraft_doc::cancel::is_cancelled() {
         return (drawn, Vec::new());
     }
-    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(&full, &full.layers, Some(&[region])).into_iter().collect();
+    let regions: Vec<Rect> = shown.artboards.get(artboard).map(|a| a.rect).into_iter().collect();
+    let mut warnings: Vec<String> = super::fonts::export_overflow_warning(shown, &shown.layers, Some(&regions)).into_iter().collect();
     if lobes {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }

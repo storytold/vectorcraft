@@ -210,7 +210,7 @@ impl Layout {
                 let line = HitShape::polyline_within(ends.to_vec(), false, mirror::REACH);
                 self.item(Widget::Mirror, HitShape::excluding(line, boxes.to_vec()), tool_cursor(vectorcraft_tools::Cursor::Move), 0);
                 for (end, doc_end) in ends.iter().zip(axis.ends) {
-                    if let Some(c) = mirror::cursor(cx, doc_end) {
+                    if let Some(c) = axis.cursor_at(cx, doc_end) {
                         self.item(Widget::Mirror, HitShape::circle(*end, mirror::END_REACH), tool_cursor(c), 1);
                     }
                 }

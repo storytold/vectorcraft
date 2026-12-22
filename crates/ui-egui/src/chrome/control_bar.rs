@@ -769,7 +769,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::transform(app),
             SnapChecks::of(app),
             inputs::selection(app, ctx),
-            (inputs::stroke_profiles(app), session.fill_active),
+            (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),
