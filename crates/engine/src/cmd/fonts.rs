@@ -632,6 +632,21 @@ pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect],
     report
 }
 
+/// Which images in art draw their pixels.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ImagePixels {
+    All,
+    /// Those of the patterns that paint it: a 3D face draws its symbol's fills and strokes alone.
+    InPatterns,
+    /// None: a hidden clipping path draws outlines.
+    None,
+}
+
+/// What the walk of a resource's art depends on besides the art: whether it paints, whether it
+/// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
+/// and which images draw their pixels.
+type WalkState = (bool, bool, bool, bool, ImagePixels);
+
 /// The walk of [`printed_art`].
 struct Printed<'a> {
     d: &'a Document,
@@ -646,10 +661,11 @@ struct Printed<'a> {
     /// The visible objects whose Ruby readings exceeded the layout work bound.
     ruby_omitted: BTreeSet<NodeId>,
     /// The symbols and patterns whose art was walked.
-    symbols: BTreeSet<(String, bool, bool, bool, bool)>,
-    patterns: BTreeSet<(String, bool, bool, bool, bool)>,
-    /// The symbols walked as the instances with overrides draw them, with those overrides.
-    overridden: BTreeSet<(String, String, bool, bool, bool)>,
+    symbols: BTreeSet<(String, WalkState)>,
+    patterns: BTreeSet<(String, WalkState)>,
+    /// The symbols walked as the instances with overrides draw them, with those overrides and the
+    /// color a Repeater gives the instance.
+    overridden: BTreeSet<(String, String, WalkState)>,
     preflight: Option<PreflightType>,
     check_ruby: bool,
     fallbacks: Option<PrintedFallbacks>,
@@ -666,6 +682,8 @@ struct Printed<'a> {
     /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
     /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
     force_pattern_roots: bool,
+    /// Which images in the art being walked draw their pixels, for [`Printed::images`].
+    pixels: ImagePixels,
     painting: bool,
     knockout: bool,
     mask_only: bool,
@@ -845,6 +863,7 @@ impl<'a> Printed<'a> {
             missing_image: false,
             in_effect: false,
             force_pattern_roots: false,
+            pixels: ImagePixels::All,
             painting: true,
             knockout: d.page_knockout,
             mask_only: false,
@@ -853,6 +872,10 @@ impl<'a> Printed<'a> {
             owner: None,
             hidden: HiddenArtwork::Omitted,
         }
+    }
+
+    fn state(&self) -> WalkState {
+        (self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some(), self.pixels)
     }
 
     /// Adds the fonts of `n` and its descendants that print, and the ids of those that don't fit
@@ -1054,8 +1077,8 @@ impl<'a> Printed<'a> {
             // An instance whose overrides change its symbol's art draws that changed art.
             NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => {
                 // Each set of overrides of a symbol is walked once, so nested instances stay bounded.
-                let overrides = format!("{:?}", n.extras().symbol_overrides);
-                if self.overridden.insert((symbol.clone(), overrides, self.painting, self.mask_only, self.in_effect))
+                let overrides = format!("{:?} {:?}", n.extras().symbol_overrides, n.extras().repeater_color);
+                if self.overridden.insert((symbol.clone(), overrides, self.state()))
                     && let Some(s) = self.boxes.symbol(symbol)
                 {
                     let art = vectorcraft_doc::symbol_overrides::instance_art(&s.art, n);
@@ -1212,6 +1235,7 @@ impl<'a> Printed<'a> {
             inputs.insert(im.key.clone());
         }
         if self.painting
+            && self.pixels == ImagePixels::All
             && let Some(images) = &mut self.images
         {
             if let Some(blob) = blob.filter(|_| !skipped) {
@@ -1257,8 +1281,12 @@ impl<'a> Printed<'a> {
             self.own = own;
         }
         let d = self.d;
+        let pixels = self.pixels;
+        if pixels == ImagePixels::InPatterns {
+            self.pixels = ImagePixels::All;
+        }
         for &name in patterns {
-            if self.patterns.insert((name.to_string(), self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some()))
+            if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {
                 let own = std::mem::replace(&mut self.own, false);
@@ -1268,6 +1296,7 @@ impl<'a> Printed<'a> {
                 self.own = own;
             }
         }
+        self.pixels = pixels;
         // The pieces its brushes draw along the path (art and pattern brushes leave type out).
         if brushed {
             for piece in vectorcraft_brush::node_pieces(d, n).unwrap_or_default() {
@@ -1276,9 +1305,11 @@ impl<'a> Printed<'a> {
         }
         // The symbols its 3D effects draw on their faces. The PDF writer omits none of their images.
         let overprints = self.skip_overprints.take();
+        self.pixels = pixels.max(ImagePixels::InPatterns);
         for name in graphics {
             self.symbol(name);
         }
+        self.pixels = pixels;
         self.skip_overprints = overprints;
     }
 
@@ -1301,7 +1332,9 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
                 let own = std::mem::replace(&mut self.own, false);
+                let pixels = std::mem::replace(&mut self.pixels, ImagePixels::None);
                 self.node_contents(n, None, true);
+                self.pixels = pixels;
                 self.own = own;
             }
             _ => {}
@@ -1328,7 +1361,7 @@ impl<'a> Printed<'a> {
 
     /// Adds the fonts of symbol `name`'s art, the first time it is shown.
     fn symbol(&mut self, name: &str) {
-        if self.symbols.insert((name.to_string(), self.painting, self.mask_only, self.in_effect, self.skip_overprints.is_some()))
+        if self.symbols.insert((name.to_string(), self.state()))
             && let Some(s) = self.boxes.symbol(name)
         {
             let own = std::mem::replace(&mut self.own, false);
