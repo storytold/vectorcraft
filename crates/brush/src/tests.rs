@@ -624,6 +624,26 @@ fn pattern_corner_tiles_are_square_to_the_sides() {
     }
 }
 
+#[test]
+fn asymmetric_profile_keeps_custom_corner_art_joined_to_both_runs() {
+    let doc = Document::new(100.0, 100.0);
+    let mut path = line(0.0, 0.0, 50.0, 0.0);
+    path.line_to((50.0, 50.0));
+    let mut brush = pattern_brush(PatternFit::Stretch, true);
+    let BrushKind::Pattern(p) = &mut brush.kind else { panic!("expected a pattern brush") };
+    p.outer_corner = Some(rect_art(4.0, 4.0));
+    p.inner_corner = p.outer_corner.clone();
+    let mut st = stroke(1.0);
+    st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+
+    let pieces = stroke_pieces(&doc, &brush, &path, &st);
+    let [corner, sides @ ..] = pieces.as_slice() else { panic!("expected corner and side artwork") };
+    let corner = corner.geometric_bounds().unwrap();
+    let incoming = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.x0 < 45.0).map(|r| r.x1).reduce(f64::max).unwrap();
+    let outgoing = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.y1 > 5.0).map(|r| r.y0).reduce(f64::min).unwrap();
+    assert!(near(incoming, corner.x0, 1e-6) && near(outgoing, corner.y1, 1e-6), "{incoming}, {outgoing}, {corner:?}");
+}
+
 /// At a corner that is not a right angle, a corner tile splits the difference between the two
 /// sides: its marker lies on the line that halves the angle, outside the turn, for sharp and
 /// shallow turns either way. Near a hairpin the marker moves smoothly towards the line the path

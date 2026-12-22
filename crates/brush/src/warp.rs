@@ -1447,7 +1447,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     let scale_at = |p: f64| pattern_scale_at(pb, weight, p);
     let profile = active_profile(stroke);
     let (k, varies) = if profile.is_some() { (weight * pb.scale.max(1.0) / 100.0, false) } else { pattern_scale(pb, weight, stroke) };
-    let corner_trim = |half| (varies || profile.is_some()).then_some(half);
+    let trim_individual_corners = varies || profile.is_some();
     let outer = oriented_pattern_corner(pb, true);
     let inner = oriented_pattern_corner(pb, false);
     let start = pb.start.as_ref().and_then(|n| orient(n, pb.start_frame));
@@ -1490,7 +1490,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
         // Corner tiles, centred on the corner and turned to the bisector. The path on each side of
         // a corner is shortened by `trims` (`None`: half the widest corner tile art).
         let mut corner_half = 0.0_f64;
-        let mut trims: Vec<Option<f64>> = Vec::with_capacity(corners.len());
+        let mut trims: Vec<Option<(f64, f64)>> = Vec::with_capacity(corners.len());
         // The path a tile made at corner `ci` may cover on each side: up to the ends of an open
         // track, and half the way to the next corner.
         for (ci, &(i, at)) in corners.iter().enumerate() {
@@ -1512,18 +1512,16 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
                     for n in pieces {
                         out.take(Some(n));
                     }
-                    trims.push(Some(trim));
+                    trims.push(Some((trim, trim)));
                     continue;
                 }
                 None => {
-                    trims.push(Some(0.0));
+                    trims.push(Some((0.0, 0.0)));
                     continue;
                 }
             };
-            // With a scale that varies, each corner's tile is its own size, so the path beside it
-            // is shortened by half of that tile.
-            trims.push(corner_trim(bb.width() * kc / 2.0));
-            corner_half = corner_half.max(bb.width() * kc / 2.0);
+            let half = bb.width() * kc / 2.0;
+            corner_half = corner_half.max(half);
             let sides = b - a;
             let angle = sides.y.atan2(sides.x) - arm_angle;
             // The center of the offset side bands is the intersection of their offset lines.
@@ -1531,6 +1529,9 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             let bisector = crate::track::normal(a + b);
             let shift = side.1.height() * base_scale * (right - left) / 4.0;
             let corner_offset = bisector * (shift / (1.0 + a.dot(b)).max(1e-3));
+            // Incoming distances point toward the corner, and outgoing distances point away.
+            // Move both seams along their own run with the shifted tile.
+            trims.push(trim_individual_corners.then_some(((half - corner_offset.dot(a)).max(0.0), (half + corner_offset.dot(b)).max(0.0))));
             let xf = Affine::translate(t.verts[i].to_vec2() + corner_offset)
                 * Affine::rotate(angle)
                 * Affine::scale(kc)
@@ -1539,7 +1540,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             n.transform(xf, true);
             out.take(Some(n));
         }
-        let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or(0.0, |t| t.unwrap_or(corner_half));
+        let trim = |c: Option<usize>| c.and_then(|c| trims.get(c).copied()).map_or((0.0, 0.0), |t| t.unwrap_or((corner_half, corner_half)));
         // Runs between corners (closed tracks wrap past the end), with the corners they start and
         // end at.
         let mut bounds: Vec<f64> = corners.iter().map(|c| c.1).collect();
@@ -1561,8 +1562,8 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             if out.full() {
                 break;
             }
-            a += trim(ca);
-            b -= trim(cb);
+            a += trim(ca).1;
+            b -= trim(cb).0;
             let ends = (!t.closed, ri == 0, ri + 1 == nruns);
             if let (true, true, Some(st)) = (ends.0, ends.1, &start) {
                 a += place_end_tile(&mut out, st, (a, b), true, &ks, marks.as_deref(), |tile_art, from, to| tile(tile_art, from, to, k));

@@ -562,12 +562,14 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         for (i, it) in n.appearance.items.iter().enumerate() {
             let AppearanceItem::Stroke(st) = it else { continue };
             if let Some(b) = st.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name)) {
-                strokes.push((*id, i, b, &st.brush_options, st.brush_uses_width_profile));
+                strokes.push((*id, i, b, &st.brush_options, st.brush_uses_width_profile, st.profile.is_some()));
             }
         }
     }
-    let Some(&(_, _, first, _, first_profile_source)) = strokes.first() else { return Err(bad(C, "no path painted with a brush is selected")) };
-    if strokes.iter().any(|(_, _, b, _, _)| b.kind.type_id() != first.kind.type_id()) {
+    let Some(&(_, _, first, _, first_profile_source, first_has_profile)) = strokes.first() else {
+        return Err(bad(C, "no path painted with a brush is selected"));
+    };
+    if strokes.iter().any(|(_, _, b, ..)| b.kind.type_id() != first.kind.type_id()) {
         return Err(bad(C, "the selected paths are painted with brushes of different types"));
     }
     // Only a bristle brush has none.
@@ -578,18 +580,24 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
     if profile_source.is_some() && !takes_profile {
         return Err(bad(C, "this brush does not take width profiles"));
     }
+    let can_use_profile = takes_profile && strokes.iter().all(|(_, _, _, _, _, has_profile)| *has_profile);
+    if profile_source == Some(true) && !can_use_profile {
+        return Err(bad(C, "each selected brush stroke needs a width profile"));
+    }
     let out: Vec<NodeId> = ids.iter().copied().filter(|id| strokes.iter().any(|(s, ..)| s == id)).collect();
     // Without params or reset the settings are only given: nothing is normalized or changed.
     if !reset && params.is_empty() && profile_source.is_none() {
         let keys = first.kind.stroke_option_keys();
         let own: serde_json::Map<String, Value> =
             strokes[0].3.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-        return Ok(json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_profile_source }));
+        return Ok(
+            json!({ "ids": ids_json(&out), "changed": [], "options": own, "useWidthProfile": takes_profile && first_has_profile && first_profile_source, "canUseWidthProfile": can_use_profile }),
+        );
     }
     let mut changes = vec![];
     let mut options = None;
     let mut first_use_profile = first_profile_source;
-    for (id, i, b, own, uses_profile) in &strokes {
+    for (id, i, b, own, uses_profile, _) in &strokes {
         let next = if reset {
             serde_json::Map::new()
         } else {
@@ -641,7 +649,8 @@ pub(super) fn brush_object_options(s: &mut Session, p: &Value) -> Result<Value> 
         "ids": ids_json(&out),
         "changed": ids_json(&changed),
         "options": options.unwrap_or_default(),
-        "useWidthProfile": takes_profile && first_use_profile,
+        "useWidthProfile": takes_profile && first_has_profile && first_use_profile,
+        "canUseWidthProfile": can_use_profile,
     }))
 }
 

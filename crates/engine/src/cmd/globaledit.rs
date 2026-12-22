@@ -1039,7 +1039,9 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
     // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
     if a.brush != b.brush {
         n.brush_options = brush_options.clone();
-        n.brush_uses_width_profile = *brush_uses_width_profile;
+    }
+    if a.brush != b.brush || a.profile != b.profile || a.profile_start != b.profile_start {
+        n.brush_uses_width_profile = n.profile.is_some() && *brush_uses_width_profile;
     }
 }
 
@@ -1844,6 +1846,21 @@ mod tests {
         let mut children = [Arc::new(blend)];
         renumber(&mut children, &[], &mut doc);
         assert_eq!(blend_middle(&children[0]), expected);
+    }
+
+    #[test]
+    fn global_edit_width_points_take_the_models_size_source() {
+        let mut before = StrokeLayer::new(crate::Paint::solid(crate::Color::BLACK), 1.0);
+        before.brush = Some("Band".into());
+        let width = |left| vectorcraft_doc::WidthProfile { points: vec![(0.0, left, 1.0), (1.0, 1.0, 1.0)] };
+        before.set_width_profile(Some(width(1.5)));
+        let mut after = before.clone();
+        after.set_width_profile(Some(width(2.0)));
+        let mut peer = before.clone();
+        peer.brush_uses_width_profile = false;
+        give_stroke(&before, &after, &after, &mut peer);
+        assert_eq!(peer.profile, after.profile);
+        assert!(peer.brush_uses_width_profile, "a peer following the points uses them");
     }
 
     /// Global Edit's support as it was decided by building the form.

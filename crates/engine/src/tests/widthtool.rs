@@ -1113,6 +1113,8 @@ fn art_brush_size_source_follows_an_explicit_width_edit() {
     let brush_art = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 5})).unwrap()["id"].clone();
     s.execute("brush.new", &json!({"type": "art", "name": "Band", "ids": [brush_art]})).unwrap();
     s.execute("brush.apply", &json!({"ids": [c.0], "name": "Band"})).unwrap();
+    let absent = s.execute("brush.objectOptions", &json!({"ids": [c.0], "useWidthProfile": true})).unwrap_err();
+    assert!(absent.to_string().contains("needs a width profile"), "{absent}");
     s.execute("stroke.set", &json!({"ids": [c.0], "profile": "lens"})).unwrap();
     let options = s.execute("brush.objectOptions", &json!({"ids": [c.0]})).unwrap();
     assert_eq!(options["useWidthProfile"], true);
