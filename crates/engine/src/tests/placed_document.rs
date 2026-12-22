@@ -3378,6 +3378,86 @@ fn symbols_that_depend_on_the_placement_are_given_as_their_art_in_live_art() {
     }
 }
 
+/// The effects on the path of type, and on that path's fill, take the scale of the placement.
+#[test]
+fn type_path_effects_follow_the_placement_in_live_art() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-type-path");
+    for row in [false, true] {
+        let mut d = Document::new(100.0, 50.0);
+        let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), ..Default::default() };
+        let mut text = TextObject::point(craft_geom::Point::ZERO, "H", style);
+        text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)) };
+        let mut ap = look(RED);
+        let shadow = vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: json!({"x": 5, "y": 10, "blur": 5}), visible: true };
+        if row {
+            ap.items[0].effects_mut().push(shadow);
+            ap.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "rotate": 30}), visible: true });
+        } else {
+            ap.effects.push(shadow);
+        }
+        text.type_path_paint = Some(Box::new(ap));
+        let art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let src = dir.file(&format!("frame-{row}.vectorcraft"));
+        write_with_effect(&src, d, art, "path");
+        let shown = live_art_placed_by(&src, craft_geom::Affine::scale(1.6));
+        let mut found = vec![];
+        shown.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                let ap = t.type_path_paint.as_deref().unwrap();
+                for e in ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())) {
+                    if e.id == "stylize.dropShadow" {
+                        found.push(["x", "y", "blur"].map(|k| e.params[k].as_f64().unwrap()));
+                    } else if e.id == "distort.transform" {
+                        assert!((e.params["moveH"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+                    }
+                }
+            }
+        });
+        assert!(found.len() == 1 && found[0].iter().zip([8.0, 16.0, 8.0]).all(|(got, want)| (got - want).abs() < 1e-6), "{found:?}");
+    }
+}
+
+/// A pattern that an instance of a dynamic symbol puts on the symbol's art takes the scale of the
+/// placement, and another instance keeps the fill of the symbol.
+#[test]
+fn pattern_overrides_on_symbols_follow_the_placement_in_live_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-pattern-override");
+    for nested in [false, true] {
+        let mut d = Document::new(100.0, 50.0);
+        let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(BLUE));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Dynamic".into(), art: Arc::new(art) });
+        let mut inst = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dynamic".into(), xf: craft_geom::Affine::IDENTITY });
+        inst.extras_mut().symbol_overrides.push(vectorcraft_doc::SymbolOverride {
+            fill: Some(Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::IDENTITY }),
+            ..Default::default()
+        });
+        let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dynamic".into(), xf: craft_geom::Affine::IDENTITY });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(inst), Arc::new(plain)]);
+        let src = dir.file(&format!("override-{nested}.vectorcraft"));
+        write_with_effect(&src, d, art, if nested { "symbol" } else { "path" });
+        let shown = live_art_placed_by(&src, craft_geom::Affine::scale(1.6));
+        let mut found = vec![];
+        let mut solid = false;
+        shown.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }));
+            if let Some(Paint::Pattern { xf, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                found.push(xf.as_coeffs()[0]);
+            }
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                solid |= n.appearance.fill_paint() == look(RED).fill_paint();
+            }
+        });
+        assert!(found.len() == 1 && (found[0] - 1.6).abs() < 1e-6, "{found:?}");
+        assert!(solid);
+    }
+}
+
 /// A symbol instance in an opacity mask of a placed file, on an object or in a symbol's art, masks
 /// flattened art as it does the canvas: a 10 pt stroke in its art shows 16 pt at 160%.
 #[test]

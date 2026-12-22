@@ -9,7 +9,7 @@ use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
-use vectorcraft_doc::{Document, Effect, Node, NodeId, NodeKind, Scaling, SymbolBoxes, symbol_overrides};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId, NodeKind, Scaling, SymbolBoxes, symbol_overrides};
 
 use crate::OutlineHook;
 use crate::reshape::{SymbolNodes, instance_as_art};
@@ -108,22 +108,26 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
 
 /// The symbols of `doc` that `art` shows, in the art of other symbols too, whose art depends on
 /// more of a placement than its instances carry: their art or that of symbols within them has
-/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances.
+/// pattern paints, unlinked opacity masks, or, when `resized`, effects that have distances. So do
+/// the symbols with an instance that puts a pattern paint of its own on their art.
 fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool) -> HashSet<&'d str> {
-    fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>) {
+    fn shown<'d>(n: &'d Node, out: &mut Vec<&'d str>, found: &mut HashSet<&'d str>) {
         walk_with_masks(n, &mut |n| {
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
                 out.push(symbol);
+                if override_paints(n).any(|p| matches!(p, Paint::Pattern { .. })) {
+                    found.insert(symbol);
+                }
             }
         });
     }
     let mut left = vec![];
-    shown(art, &mut left);
+    let mut found = HashSet::new();
+    shown(art, &mut left, &mut found);
     if left.is_empty() {
         return HashSet::new();
     }
     let symbols: HashMap<&str, &Node> = doc.symbols.iter().map(|s| (s.name.as_str(), &*s.art)).collect();
-    let mut found = HashSet::new();
     let mut shows: HashMap<&str, Vec<&str>> = HashMap::new();
     while let Some(name) = left.pop() {
         let Some(art) = symbols.get(name).filter(|_| !shows.contains_key(name)) else { continue };
@@ -136,7 +140,7 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool) -> Hash
             found.insert(name);
         }
         let mut inside = vec![];
-        shown(art, &mut inside);
+        shown(art, &mut inside, &mut found);
         left.extend(&inside);
         shows.insert(name, inside);
     }
@@ -394,17 +398,14 @@ fn follow_placement(n: &mut Node, a: Affine, up: Later) {
     if !holds_sized_effect(n) {
         return;
     }
-    let step = |n: &Node| crate::raster::contents_step(&n.appearance.effects).unwrap_or(Affine::IDENTITY);
-    let file = step(n);
     // The appearance is shared until it changes.
-    if !n.appearance.effects.is_empty() {
-        follow_effects(&mut n.appearance.effects, a, up);
-    }
-    let below = up.after(Later { file, placed: step(n) });
-    if n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
-        for item in &mut n.appearance.items {
-            follow_effects(item.effects_mut(), a, below);
-        }
+    let has_effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
+    let below = if has_effects { follow_look(&mut n.appearance, a, up) } else { up };
+    // The type path of type is drawn with its own effects before those of the type.
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(path) = t.type_path_paint.as_deref_mut()
+    {
+        follow_look(path, a, below);
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
         follow_placement(Arc::make_mut(&mut mask.art), a, Later::NONE);
@@ -412,6 +413,19 @@ fn follow_placement(n: &mut Node, a: Affine, up: Later) {
     for c in n.children_mut().into_iter().flatten() {
         follow_placement(Arc::make_mut(c), a, below);
     }
+}
+
+/// Makes the effects of `look` and of its fills and strokes follow `a` ([`follow_effects`]), and
+/// gives what its Transform effects and `up` do to the effects of what is inside the object.
+fn follow_look(look: &mut Appearance, a: Affine, up: Later) -> Later {
+    let step = |fx: &[Effect]| crate::raster::contents_step(fx).unwrap_or(Affine::IDENTITY);
+    let file = step(&look.effects);
+    follow_effects(&mut look.effects, a, up);
+    let below = up.after(Later { file, placed: step(&look.effects) });
+    for item in &mut look.items {
+        follow_effects(item.effects_mut(), a, below);
+    }
+    below
 }
 
 /// Whether the placement does more than move the file's art.
@@ -553,6 +567,10 @@ fn holds_geometry(n: &Node) -> bool {
 fn holds_sized_effect(n: &Node) -> bool {
     let sized = |fx: &[Effect]| fx.iter().any(|e| e.visible && !crate::is_pathfinder(&e.id) && !crate::is_adjustment(&e.id));
     let mut found = false;
-    walk_with_masks(n, &mut |n| found |= sized(&n.appearance.effects) || n.appearance.items.iter().any(|i| sized(i.effects())));
+    let appearance_sized = |ap: &Appearance| sized(&ap.effects) || ap.items.iter().any(|i| sized(i.effects()));
+    walk_with_masks(n, &mut |n| {
+        found |=
+            appearance_sized(&n.appearance) || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(appearance_sized));
+    });
     found
 }
