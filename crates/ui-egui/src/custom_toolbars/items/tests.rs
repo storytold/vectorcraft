@@ -537,6 +537,13 @@ fn the_icons_are_the_apps() {
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
     assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    for by in ["lines", "words", "glyphs", "paragraphs"] {
+        let id = format!(r#"addon.cleanup.breakText {{"by":"{by}"}}"#);
+        let drawing = format!("dc-break-text-{by}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some(drawing.as_str()), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
     for item in &menu_bar_items().items {
         for tools in [ToolIcons::Current, ToolIcons::Classic] {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
