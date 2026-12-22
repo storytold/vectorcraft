@@ -368,6 +368,9 @@ pub struct Renderer {
     banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
+    /// Knockout elements drawn once per pass that hold what is being drawn (see
+    /// [`Self::draw_knockout`]).
+    knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
