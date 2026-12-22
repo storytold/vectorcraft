@@ -267,11 +267,12 @@ const MAX_PROFILES: usize = 8;
 /// Make the profiles a file carries available (those not installed here), named as in the file →
 /// a warning per profile that can't be used. A profile the document's own file carried
 /// ([`cms::register_document_icc`], named with its digest) is registered as the document's again
-/// and kept with `doc`.
+/// and kept with `doc`, as is a carried profile `doc` is tagged with that another open document
+/// has.
 pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
     let cannot = |name: &str, e: cms::CmsError| format!("the colour profile “{name}” the file carries can't be used: {e}");
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
-    profiles
+    let warnings = profiles
         .into_iter()
         .take(MAX_PROFILES)
         .filter_map(|(name, icc)| {
@@ -289,7 +290,13 @@ pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Ve
             }
             cms::register_icc(&icc, Some(name.clone())).err().map(|e| cannot(&name, e))
         })
-        .collect()
+        .collect();
+    // A file saved without its profiles may be tagged with one that only another open document
+    // carries. The name holds the digest of the bytes, so it is the same profile.
+    let tags = [doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref()];
+    let owners = super::super::colormgmt::carried_owners(tags);
+    doc.profile_owners.extend(owners);
+    warnings
 }
 
 /// Check AI options even when chosen PDF pages omit the native editing attachment.

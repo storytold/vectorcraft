@@ -217,6 +217,39 @@ fn a_cmyk_profile_assigned_from_another_documents_file_stays_after_that_document
 }
 
 #[test]
+fn a_file_saved_without_its_profile_keeps_the_one_an_open_document_carries() {
+    // GUARDS: a file saved with embedProfiles off, opened while another document carries the
+    // profile it is tagged with, holds that profile itself: it still resolves and a native save
+    // embeds it once the other document closes.
+    if !super::in_own_process("tests::saveoptions::a_file_saved_without_its_profile_keeps_the_one_an_open_document_carries") {
+        return;
+    }
+    use vectorcraft_testkit::pdf::{PdfPage, cmyk_profile_object, first_extra, made_up_cmyk_profile, pdf_with};
+    let icc = made_up_cmyk_profile("Left Out");
+    let page = PdfPage {
+        resources: format!("/ColorSpace << /CS0 [/ICCBased {} 0 R] >>", first_extra(1)),
+        ..PdfPage::new(100.0, 100.0, "/CS0 cs 0.15 0.85 0.35 0.05 scn 10 10 50 50 re f")
+    };
+    let pdf = pdf_with(&[page], &[&cmyk_profile_object(&icc)], None);
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"name": "tagged.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)})).unwrap();
+    let name = s.doc().unwrap().doc.color_profiles.cmyk.clone().expect("tagged with the file's CMYK profile");
+    // Without drawing it: the drawing caches keep the profiles they last used alive for a while.
+    let undrawn = json!({"compress": false, "preview": false, "pdfCompatible": false, "embedProfiles": false});
+    let bare = s.execute("file.saveCopy", &undrawn).unwrap()["dataBase64"].clone();
+    assert!(vectorcraft_format::load_file(&bytes_of(&bare)).unwrap().profiles.is_empty(), "saved without the profile");
+    s.execute("document.open", &json!({"name": "bare.vectorcraft", "dataBase64": bare})).unwrap();
+    s.execute("file.close", &json!({"index": 0})).unwrap();
+    // Another document in front lets go of what drawing the reopened one held.
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.color_profiles.cmyk.as_deref(), Some(name.as_str()));
+    assert!(cms::icc_bytes(&name).is_ok_and(|b| *b == *icc), "the profile still resolves");
+    let file = bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"]);
+    assert!(vectorcraft_format::load_file(&file).unwrap().profiles.get(&name) == Some(&icc), "the save embeds the profile");
+}
+
+#[test]
 fn a_profile_an_open_document_carries_is_not_a_working_space() {
     // GUARDS: Color Settings are saved by name for the next start, so they don't take a profile
     // only an open document's file has; the settings chosen with it stay as they were.

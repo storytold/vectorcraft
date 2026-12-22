@@ -408,7 +408,7 @@ pub fn doc_cms(d: &vectorcraft_doc::Document) -> Arc<cms::Cms> {
 
 /// Handles on the carried profiles among `names`, so a document assigned a profile another
 /// document brought in keeps its bytes after that document closes.
-fn carried_owners<'a>(names: impl IntoIterator<Item = Option<&'a str>>) -> Vec<cms::DocumentProfile> {
+pub(super) fn carried_owners<'a>(names: impl IntoIterator<Item = Option<&'a str>>) -> Vec<cms::DocumentProfile> {
     names.into_iter().flatten().filter(|n| cms::profile_is_document_scoped(n)).filter_map(cms::carried_profile).collect()
 }
 
