@@ -516,7 +516,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
         return;
     };
-    let sel = selected(app);
+    let has_selected_style = doc.graphic_styles.iter().any(|g| app.ui.graphic_styles_panel.selection.contains(&g.name));
     // The panel's state is out of the app while the browser writes it and the thumbnails read the app.
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
@@ -540,7 +540,7 @@ fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str, column
             .pressed(library_panel::any_open::<GraphicStyleLibraries>(&app.ui)),
         FooterAction::new(svg("link-2-off"), tl!("Break Link to Graphic Style")).enabled(linked),
         FooterAction::new(svg("trash-2"), tl!("Delete Graphic Style (Alt-click: without asking)"))
-            .enabled(!sel.is_empty())
+            .enabled(has_selected_style)
             .takes_drops_disabled(true)
             .accepts_drops(ours),
         // A style dropped here is duplicated with or without art selected.
