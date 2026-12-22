@@ -15,11 +15,11 @@
 //!
 //! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
 //! the output or status of a `Command`, in an `if` that reads the variable or argument the child is
-//! given, or in its `else`) and returns in the shared one is left out, and so is an ignored one.
-//! Two tests that hold the lock of one mutex from before they name the folder, and two that never
-//! build for the same target, may share a folder; a mutex name that the file declares twice counts
-//! as two mutexes unless the path names the module (`a::TURN`). Changed-lines mode checks every
-//! line of the test, and of the function that makes its folder.
+//! given under the same name, or in its `else`) and returns in the shared one is left out, and so
+//! is an ignored one. Two tests that hold the lock of one mutex from before they name the folder,
+//! and two that never build for the same target, may share a folder; a mutex name that the file
+//! declares twice counts as two mutexes unless the path names the module (`a::TURN`). Changed-lines
+//! mode checks every line of the test, and of the function that makes its folder.
 
 use std::collections::BTreeSet;
 
@@ -76,31 +76,43 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
     };
     // The block that starts the test binary again, reads how it went and returns. It is a branch
     // of an `if` (or its `else`) that reads, and nothing else, a variable or an argument that the
-    // child is given.
+    // child is given under the same name.
     let marked = |open: usize, close: usize| {
         let head = m[..open].trim_ascii_end();
-        let then_open = match head.strip_suffix(b"else").filter(|h| !h.last().is_some_and(|&c| is_ident(c))) {
-            // `if marker { … } else { … }`: the `else` reads the same condition.
-            Some(h) => {
-                let Some(then_close) = h.trim_ascii_end().len().checked_sub(1).filter(|&c| m[c] == b'}') else { return false };
-                let mut then = words(m, b"if", t.open, then_close)
-                    .into_iter()
-                    .filter_map(|iff| find(m, b"{", iff))
-                    .filter(|&o| matching(m, o) == Some(then_close));
-                let Some(then_open) = then.next_back() else { return false };
-                then_open
-            }
-            None => open,
+        // The end of the `if` block: the branch itself, or the one its `else` follows.
+        let then_close = match head.strip_suffix(b"else").filter(|h| !h.last().is_some_and(|&c| is_ident(c))) {
+            Some(h) => h.trim_ascii_end().len().checked_sub(1).filter(|&c| m[c] == b'}'),
+            None => Some(close),
         };
-        let Some(iff) = words(m, b"if", t.open, then_open).pop() else { return false };
-        let condition = (iff + 2, then_open);
-        !m[condition.0..condition.1].iter().any(|c| matches!(c, b';' | b'{' | b'}'))
-            && !norm(&m[condition.0..condition.1]).contains("&&")
-            && !norm(&m[condition.0..condition.1]).contains("||")
-            && any(&["var", "var_os", "args"], condition)
-            && ["env", "envs", "arg", "args"]
-                .iter()
-                .any(|name| words(m, name.as_bytes(), open, close).into_iter().any(|at| m[..at].trim_ascii_end().ends_with(b".")))
+        let condition = words(m, b"if", t.open, open)
+            .into_iter()
+            .rev()
+            .filter_map(|iff| if_block(m, iff).map(|then_open| (iff + 2, then_open)))
+            .find(|&(_, then_open)| then_close.is_some() && matching(m, then_open) == then_close);
+        let Some((from, to)) = condition else { return false };
+        let text = norm(&m[from..to]);
+        // The arguments of each call of `call`: the first one, or all of them.
+        let given = |call: &str, (from, to): Span, first: bool| -> BTreeSet<String> {
+            words(m, call.as_bytes(), from, to)
+                .into_iter()
+                .filter_map(|at| {
+                    let list = skip_ws(m, at + call.len());
+                    let end = matching(m, list).filter(|_| m[list] == b'(')?;
+                    if first { split_args(m, list + 1, end).first().copied() } else { Some((list + 1, end)) }
+                })
+                .flat_map(|span| names(file, span))
+                .collect()
+        };
+        let both = |a: &[BTreeSet<String>], b: &[BTreeSet<String>]| a.iter().any(|a| b.iter().any(|b| !a.is_disjoint(b)));
+        let branch = (open, close);
+        let variables = [given("var", (from, to), true), given("var_os", (from, to), true)];
+        // `std::env::args().any(|a| a == NAME)` compares after the call.
+        let arguments: Vec<_> = words(m, b"args", from, to).into_iter().map(|at| names(file, (at, to))).collect();
+        // The comparison decides alone: a closure's block holds nothing else.
+        !["&&", "||", ";"].iter().any(|other| text.contains(other))
+            && !any(&["if", "match"], (from, to))
+            && (both(&variables, &[given("env", branch, true), given("envs", branch, false)])
+                || both(&arguments, &[given("arg", branch, false), given("args", branch, false)]))
     };
     let starts_child = |exe: usize| {
         enclosing_brace(m, exe).is_some_and(|open| {
@@ -113,6 +125,52 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
     let built = |guard: &usize| !cfgs.iter().any(|cfg| cfg.span.0 <= *guard && *guard <= cfg.span.1 && cfg.span.1 < at);
     let mut guards = ["in_own_process", "in_own_process_without_env"].iter().flat_map(|name| words(m, name.as_bytes(), t.open, at));
     guards.any(|guard| built(&guard) && guarded(guard)) || words(m, b"current_exe", t.open, at).into_iter().filter(built).any(starts_child)
+}
+
+/// The `{` of the block of the `if` at `iff`: the first one that is not inside the brackets of its
+/// condition, where a closure can have a block of its own.
+fn if_block(m: &[u8], iff: usize) -> Option<usize> {
+    let mut at = iff + 2;
+    loop {
+        match m.get(at)? {
+            b'{' => return Some(at),
+            b'(' | b'[' => at = matching(m, at)? + 1,
+            b';' | b'}' | b')' | b']' => return None,
+            _ => at += 1,
+        }
+    }
+}
+
+/// The string literals, with a `"` before their text, and the constants in a span, the names it
+/// compares with `==` or `!=`, and the name that is the whole span.
+fn names(file: &File, (from, to): Span) -> BTreeSet<String> {
+    let m = &file.m;
+    let mut out = BTreeSet::new();
+    let whole = norm(&m[from..to]);
+    let whole = whole.trim_start_matches('&');
+    if !whole.is_empty() && whole.bytes().all(is_ident) {
+        out.insert(whole.to_owned());
+    }
+    let mut at = from;
+    while at < to {
+        if let Some((text, end)) = literal(file, at) {
+            out.insert(format!("\"{text}"));
+            at = end;
+            continue;
+        }
+        let word = &m[at..at + m[at..to].iter().take_while(|&&c| is_ident(c)).count()];
+        let constant = word.iter().any(u8::is_ascii_uppercase) && !word.iter().any(u8::is_ascii_lowercase);
+        let before = norm(&m[from..at]);
+        let before = before.trim_end_matches(['&', '*']);
+        let after = norm(&m[at + word.len()..to]);
+        let compared = !word.is_empty()
+            && (["==", "!="].iter().any(|op| before.ends_with(op)) || !before.ends_with('.') && ["==", "!="].iter().any(|op| after.starts_with(op)));
+        if constant || compared {
+            out.insert(String::from_utf8_lossy(word).into_owned());
+        }
+        at += word.len().max(1);
+    }
+    out
 }
 
 /// The `{` of the innermost block that holds `at`.
@@ -708,6 +766,26 @@ mod tests {
         assert_eq!(unmarked("if std::env::var_os(CHILD).is_none() && skipped()", child), 1, "another condition decides");
         let args = child.replace("std::env::var_os(CHILD).is_none()", "!std::env::args().any(|a| a == NAME)").replace(".env(CHILD, \"1\")", "");
         assert!(colors(&assigning(&args)).is_empty(), "an argument marks the child");
+        let braced = args.replace("|a| a == NAME", "|a| { a == NAME }");
+        assert!(colors(&assigning(&braced)).is_empty(), "a closure with a block of its own");
+        let braced_else = braced.replace("if !std", "if std").replace("NAME }) {\n", "NAME }) {\n        run();\n    } else {\n");
+        assert!(braced_else.contains("} else {") && colors(&assigning(&braced_else)).is_empty(), "the `else` after such a closure");
+        assert_eq!(colors(&assigning(&braced.replace("NAME })", "NAME || skipped() })"))).len(), 1, "another condition in the closure");
+        for body in ["if cfg!(windows) { true } else { a == NAME }", "let _ = a == NAME; true", "match a { _ => a == NAME }"] {
+            assert_eq!(colors(&assigning(&braced.replace("a == NAME", body))).len(), 1, "the comparison does not decide alone: {body}");
+        }
+        assert!(colors(&assigning(&args.replace("NAME", "marker"))).is_empty(), "an argument bound by `let`");
+        assert_eq!(colors(&assigning(&args.replace("== NAME", "== marker"))).len(), 1, "another argument");
+        for (from, to) in [("a == NAME", "a == \"--child\""), ("a == NAME", "a == OTHER"), (".arg(NAME)", ".arg(\"tests::t\")")] {
+            assert_eq!(colors(&assigning(&args.replace(from, to))).len(), 1, "the child is not given the argument: {to}");
+        }
+        let literal = args.replace("a == NAME", "a == \"--child\"").replace(".arg(NAME)", ".args([\"--exact\", \"--child\"])");
+        assert!(colors(&assigning(&literal)).is_empty(), "one of a list of arguments");
+        assert_eq!(colors(&assigning(&child.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the child is given another variable");
+        let value = child.replace("var_os(CHILD).is_none()", "var(CHILD).as_deref() != Ok(\"1\")");
+        assert!(colors(&assigning(&value)).is_empty(), "the value of the variable");
+        assert_eq!(colors(&assigning(&value.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the same value of another variable");
+        assert!(colors(&assigning(&child.replace("CHILD", "marker"))).is_empty(), "a name bound by `let`");
         let otherwise = child.replace("is_none() {\n", "is_some() {\n        run();\n    } else {\n");
         assert!(colors(&assigning(&otherwise)).is_empty(), "the child starts in the `else`");
         assert_eq!(
