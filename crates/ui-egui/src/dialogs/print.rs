@@ -2480,19 +2480,25 @@ mod plate_cache_tests {
         layout["warnings"].to_string().contains("couldn't be decoded")
     }
 
-    /// Whether one of the next three frames announces the image warning in a live region.
-    fn announces_image_warning(app: &mut VectorcraftApp) -> bool {
+    /// How many times the next three frames announce the image warning in a live region. The frames are a second
+    /// apart, longer than the live region holds an announcement, so each announcement counts once.
+    fn image_warning_announcements(app: &mut VectorcraftApp) -> usize {
         use egui::accesskit::{Live, Role};
 
         let ctx = app.ui_ctx.clone().unwrap();
         let start = ctx.input(|i| i.time);
-        (0..3).any(|frame| {
-            let raw = egui::RawInput { time: Some(start + f64::from(frame)), ..Default::default() };
-            let update = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.unwrap();
-            update.nodes.iter().any(|(_, node)| {
-                node.role() == Role::Status && node.live() == Some(Live::Polite) && node.label().is_some_and(|label| label.contains(image_warning()))
+        (0..3)
+            .map(|frame| {
+                let raw = egui::RawInput { time: Some(start + f64::from(frame)), ..Default::default() };
+                let update = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.unwrap();
+                let announces = |node: &egui::accesskit::Node| {
+                    node.role() == Role::Status
+                        && node.live() == Some(Live::Polite)
+                        && node.label().is_some_and(|label| label.contains(image_warning()))
+                };
+                update.nodes.iter().filter(|(_, node)| announces(node)).count()
             })
-        })
+            .sum()
     }
 
     /// Done checks the settings without decoding the images that nothing has tried to decode.
@@ -2534,7 +2540,7 @@ mod plate_cache_tests {
         assert!(open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(), "one check at a time");
         check();
         app.print_dialog.open = Some(open);
-        assert!(announces_image_warning(&mut app), "the finding enters the live region");
+        assert_eq!(image_warning_announcements(&mut app), 1, "the finding enters the live region once");
         let mut open = app.print_dialog.open.take().unwrap();
         assert!(named(dialog_preview(&mut app, &mut open, &settings)));
         assert!(
@@ -2580,7 +2586,7 @@ mod plate_cache_tests {
         assert!(is_open(&app));
         let open = app.print_dialog.open.as_ref().unwrap();
         assert!(names_undecoded(&open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0));
-        assert!(announces_image_warning(&mut app), "the warning held back by Print is announced");
+        assert_eq!(image_warning_announcements(&mut app), 1, "the warning held back by Print is announced once");
     }
 
     #[test]
