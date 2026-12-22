@@ -1836,7 +1836,7 @@ impl Renderer {
                     self.draw_contour(ctx, f, g, ig, rule, true);
                 } else if paint::set_paint(ctx, &fl.paint, ib, f, &mut self.stats.contour_fallbacks) {
                     ctx.set_fill_rule(fill_rule(rule));
-                    ctx.fill_path(ig);
+                    Self::fill_effect_path(ctx, f, ig);
                 }
                 if layered {
                     ctx.pop_layer();
