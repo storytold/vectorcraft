@@ -1685,6 +1685,7 @@ fn crop_keeps_area_type_whose_brush_art_reaches_the_region() {
 
 /// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
 /// onto the region, is written as that brush art: alone, in a group, as a compound path and as a
+/// symbol's art. So is a path 40 pt left of the region whose nib is 100 pt wide, alone and as a
 /// symbol's art. Its blue fill, which is off the region, is left out. So is the whole path without
 /// its brush, where the nib stops short of the region, and with Maximize Editability, which writes no
 /// brush art. As the clipping path of a clip group it is written the same way, without the art it
@@ -1698,6 +1699,8 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         ("compound path", -7.0, true, true),
         ("symbol", -7.0, true, true),
         ("clip group", -7.0, true, true),
+        ("wide path", -40.0, true, true),
+        ("wide symbol", -40.0, true, true),
         ("unbrushed path", -7.0, false, false),
         ("short path", -15.0, true, false),
         ("short group", -15.0, true, false),
@@ -1713,7 +1716,7 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
             panic!("the 3 pt. Round brush")
         };
-        c.size = 20.0;
+        c.size = if what.starts_with("wide") { 100.0 } else { 20.0 };
         vectorcraft_brush::store(&mut d, &lib);
         let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
         let mut n = path(&mut d, shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue, red, 1.0);
@@ -1735,7 +1738,7 @@ fn crop_keeps_a_path_whose_brush_art_reaches_the_region() {
                 (c.blend, c.appearance) = (blend, appearance);
                 c
             }
-            "symbol" | "short symbol" => {
+            "symbol" | "wide symbol" | "short symbol" => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
                 Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
             }

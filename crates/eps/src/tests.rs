@@ -2695,7 +2695,8 @@ fn an_instance_whose_brush_art_reaches_the_region_is_written() {
 fn a_path_whose_brush_art_reaches_the_region_is_written() {
     // A line from (-5, 40) to (-5, 60) with a 1 pt red stroke painted by a 20 pt round nib lies
     // left of the artboard, and the nib paints 10 pt either side of it, onto the artboard: alone, in
-    // a group and as a compound path. Without its brush, or 100 pt left of the artboard, where the
+    // a group and as a compound path. A 100 pt nib ("wide path") paints onto the artboard from 40 pt
+    // left of it. Without its brush, or 100 pt left of the artboard, where the
     // nib does not reach it, the line is left out.
     let red = |x: f64, brushed: bool| {
         let mut n = Node::path(
@@ -2708,8 +2709,9 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         }
         n
     };
-    let cases: [(&str, f64, bool, bool); 5] = [
+    let cases: [(&str, f64, bool, bool); 6] = [
         ("path", -5.0, true, true),
+        ("wide path", -40.0, true, true),
         ("group", -5.0, true, true),
         ("compound path", -5.0, true, true),
         ("unbrushed path", -5.0, false, false),
@@ -2721,7 +2723,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
             panic!("the 3 pt. Round brush")
         };
-        c.size = 20.0;
+        c.size = if what == "wide path" { 100.0 } else { 20.0 };
         vectorcraft_brush::store(&mut d, &lib);
         let line = red(x, brushed);
         let mut n = match what {

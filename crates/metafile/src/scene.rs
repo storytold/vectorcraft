@@ -170,7 +170,7 @@ impl<'a> Scene<'a> {
         Self {
             doc,
             symbols: doc.symbol_boxes().quick(),
-            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(),
+            brushed_symbols: doc.symbol_boxes().quick().with_brush_art(vectorcraft_brush::instance_reach),
             region,
             clips,
             outline_pen: false,
@@ -359,7 +359,7 @@ impl<'a> Scene<'a> {
     /// outside a type area it reaches that much past the type's own reach. Its pieces are tested
     /// again one by one.
     fn brush_art_reaches_region(&self, n: &Node) -> bool {
-        let reach = vectorcraft_brush::reach_within(n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
+        let reach = vectorcraft_brush::reach_within(&self.brushed_symbols, n) + vectorcraft_effects::type_reach_within(&self.brushed_symbols, n);
         n.visual_bounds_with(&self.brushed_symbols).is_some_and(|b| overlaps(b.inflate(reach, reach), self.region))
     }
 

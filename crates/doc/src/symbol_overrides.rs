@@ -756,7 +756,7 @@ mod tests {
         d.symbols[0].art = Arc::new(Node::group(NodeId(60), vec![Arc::new(square)]));
         let mut scaled = plain.clone();
         scaled.scale_art_strokes(4.0);
-        let visual = |n: &Node| n.visual_bounds_with(&d.symbol_boxes().with_brush_art()).unwrap();
+        let visual = |n: &Node| n.visual_bounds_with(&d.symbol_boxes().with_brush_art(crate::symbols::least_brush_reach)).unwrap();
         // 16 × the 2 pt stroke + 8 on each side, and 16 × 8 pt + 8 when the strokes scale by 4.
         let grown = visual(&scaled).width() - visual(&plain).width();
         assert!(grown >= 2.0 * 16.0 * 6.0, "{grown}");

@@ -467,7 +467,7 @@ impl<'a> Painters<'a> {
             spots,
             converts,
             converted_spots,
-            symbols: d.symbol_boxes().with_brush_art(),
+            symbols: d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach),
         };
         for layer in &d.layers {
             out.add(layer, transparent, None);
@@ -478,20 +478,11 @@ impl<'a> Painters<'a> {
     }
 
     /// Where `n` can paint ([`reach`]), grown by as far as the art of its brushed strokes can
-    /// paint past them (`16 × max(width, 1) + 8`, as the renderer culls a brushed path), and for
+    /// paint past them ([`vectorcraft_brush::reach`], as the renderer culls a brushed path), and for
     /// art drawn from elsewhere (symbol instances and the like) or with effects, where the renderer
     /// draws it, geometry effects included.
     fn reach(&self, n: &Node, drawn_elsewhere: bool) -> Option<Rect> {
-        let brush_pad = n
-            .appearance
-            .items
-            .iter()
-            .filter(|i| i.visible())
-            .filter_map(|i| match i {
-                AppearanceItem::Stroke(s) if s.brush.is_some() => Some(16.0 * s.width.max(1.0) + 8.0),
-                _ => None,
-            })
-            .fold(0.0_f64, f64::max);
+        let brush_pad = vectorcraft_brush::reach(&self.symbols, n);
         let own = reach(n).map(|r| r.inflate(brush_pad, brush_pad));
         let effects = !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty());
         if !drawn_elsewhere && !effects {

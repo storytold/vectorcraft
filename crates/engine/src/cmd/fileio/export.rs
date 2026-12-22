@@ -562,7 +562,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         n.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
         // Measured in boxes of its own, which find symbols through the same index.
         let painted = || holds_instance && vectorcraft_render::painted_bounds_with(&symbols.unmeasured(), n).is_some_and(over);
-        let reach = vectorcraft_brush::reach_within(n);
+        let reach = vectorcraft_brush::reach_within(symbols, n);
         let brushed = |b: craft_geom::Rect| over(if reach > 0.0 { b.inflate(reach, reach) } else { b });
         let prepared = || match crop {
             ArtboardCrop::BeforeRasterEffects { raster_symbols } => {
@@ -573,7 +573,7 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
         (n.visual_bounds_with(symbols).is_none_or(brushed) || renderer.effect_bounds(symbols, n).is_some_and(brushed) || painted() || prepared())
             .then(|| n.clone())
     }
-    let symbols = doc.symbol_boxes().with_brush_art();
+    let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();
     d.layers = without_lobe_fallback(|| doc.layers.iter().filter_map(|l| kept(l, &symbols, regions, renderer, crop)).collect());
     d

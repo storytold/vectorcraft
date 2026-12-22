@@ -1150,8 +1150,8 @@ impl Writer<'_> {
 
     /// How far what `n` paints reaches past its visual box `b`: the reach of its own raster effects
     /// and of those of its fills and strokes (measured as [`Self::open_filters`] measures them),
-    /// how far brush art can paint past its brushed strokes (`16 × w + 8` for the widest brushed
-    /// stroke `w`, as the canvas allows for it), and the most that one of its members or its
+    /// how far brush art can paint past its brushed strokes ([`vectorcraft_brush::reach`], as the
+    /// canvas allows for it), and the most that one of its members or its
     /// symbol's art reaches past its own box, spread by its own effects. `art_reach` keeps each
     /// symbol's art reach by name once measured, so art used many times is measured once. An
     /// instance that enlarges its art strokes grows that reach by its stroke scale. A live
@@ -1180,13 +1180,7 @@ impl Writer<'_> {
                 .sum()
         };
         let items = n.appearance.items.iter().map(|i| reach(i.effects())).fold(0.0, f64::max);
-        let brush = if vectorcraft_brush::has_brush(n) {
-            let w =
-                n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
-            16.0 * w + 8.0
-        } else {
-            0.0
-        };
+        let brush = vectorcraft_brush::reach(symbols, n);
         let own = reach(&n.appearance.effects) + items + brush;
         if vectorcraft_doc::live::is_live(n) {
             if depth >= MAX_REACH_DEPTH {

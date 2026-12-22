@@ -459,7 +459,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
     // path are its frame or path, not its glyphs.
     let frame_bounds = matches!(&n.kind, NodeKind::Text(t) if !matches!(t.kind, vectorcraft_doc::TextKind::Point));
-    if vectorcraft_brush::reach(n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
+    if vectorcraft_brush::reach(symbols, n) > 0.0 || n.extras().mask.is_some() || frame_bounds {
         return Drawn::Unknown;
     }
     let members = |children: &[Arc<Node>]| {
@@ -488,7 +488,7 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
-        _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
+        _ if vectorcraft_brush::reach_within(symbols, n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
     measured.map_or(Drawn::Nothing, Drawn::Bounds)

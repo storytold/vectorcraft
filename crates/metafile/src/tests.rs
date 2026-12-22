@@ -543,7 +543,8 @@ fn area_type_whose_brush_art_reaches_the_region_is_written() {
 
 /// A path left of the region whose 20 pt round nib paints 10 pt either side of its 1 pt red stroke,
 /// onto the region, is written as that brush art, with clips (EMF) and without: alone, in a group,
-/// as a compound path and as a symbol's art. Its blue fill, which is off the region, is left out. So
+/// as a compound path and as a symbol's art. So is a path 40 pt left of the region whose nib is
+/// 100 pt wide, alone and as a symbol's art. Its blue fill, which is off the region, is left out. So
 /// is the whole path without its brush, and where the nib stops short of the region. As the clipping
 /// path of a clip group it is written the same way, without the art it clips, which shows inside it
 /// alone, off the region. An image with that stroke, which paints no brush art on it, is left out.
@@ -556,6 +557,8 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         ("compound path", -7.0, true, true),
         ("symbol", -7.0, true, true),
         ("clip group", -7.0, true, true),
+        ("wide path", -40.0, true, true),
+        ("wide symbol", -40.0, true, true),
         ("unbrushed path", -7.0, false, false),
         ("short path", -15.0, true, false),
         ("short group", -15.0, true, false),
@@ -571,7 +574,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
         let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
             panic!("the 3 pt. Round brush")
         };
-        c.size = 20.0;
+        c.size = if what.starts_with("wide") { 100.0 } else { 20.0 };
         vectorcraft_brush::store(&mut d, &lib);
         let mut n = path(shapes::rectangle(Rect::new(right - 20.0, 40.0, right, 60.0)), blue(), red(), 1.0);
         n.blend = vectorcraft_color::BlendMode::Multiply;
@@ -592,7 +595,7 @@ fn a_path_whose_brush_art_reaches_the_region_is_written() {
                 (c.blend, c.appearance) = (blend, appearance);
                 c
             }
-            "symbol" | "short symbol" => {
+            "symbol" | "wide symbol" | "short symbol" => {
                 d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
                 Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY })
             }

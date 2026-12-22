@@ -338,32 +338,44 @@ pub(crate) fn painted_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Opt
 
 /// The widest stroke of the pieces with a visible brushed stroke that live-effect plug-ins paint
 /// ([`painted_art`]) for the paths in the art of the symbol named `symbol`, and in the art of the
-/// symbols the instances in it show, each symbol measured once for `symbols`
-/// ([`SymbolBoxes::measured_width`]). `None` when no such piece has one; symbols whose art has no
+/// symbols the instances in it show, with the room their brushes take
+/// ([`vectorcraft_brush::room`]), each symbol measured once for `symbols`
+/// ([`SymbolBoxes::kept`]). `None` when no such piece has one; symbols whose art has no
 /// visible effect ([`SymbolBoxes::has_effects`]) are not looked at.
-pub(crate) fn painted_brush_width(symbols: &SymbolBoxes, symbol: &str) -> Option<f64> {
-    symbols.measured_width("painted brush", symbol, || {
+pub(crate) fn painted_brush(symbols: &SymbolBoxes, symbol: &str) -> Option<(f64, vectorcraft_brush::Room)> {
+    let measured = symbols.kept("painted brush", symbol, || {
         if !symbols.has_effects(symbol) {
             return None;
         }
-        let mut width: Option<f64> = None;
+        let mut most: Option<(f64, vectorcraft_brush::Room)> = None;
+        let mut add = |width: f64, room: vectorcraft_brush::Room| {
+            let (w, r) = most.unwrap_or_default();
+            most = Some((w.max(width), r.max(room)));
+        };
         symbols.measure_art(symbol, |art| {
             art.walk(&mut |n| {
-                let nested = match &n.kind {
-                    NodeKind::SymbolInstance { symbol, .. } => painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale()),
-                    _ => None,
-                };
-                width = width.into_iter().chain(nested).reduce(f64::max);
+                if let Some((w, room)) = instance_painted_brush(symbols, n) {
+                    add(w, room);
+                }
                 if let Some(pieces) = painted_art(symbols, n) {
                     each_brushed_piece(&pieces, &mut |p| {
                         let widths = p.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None });
-                        width = Some(widths.fold(width.unwrap_or(0.0), f64::max));
+                        add(widths.fold(0.0, f64::max), vectorcraft_brush::room(symbols, p));
                     });
                 }
             })
         });
-        width
-    })
+        most
+    });
+    *measured
+}
+
+/// [`painted_brush`] of the art symbol instance `n` shows, at the size it draws those pieces'
+/// strokes and paths; `None` for any other object.
+pub(crate) fn instance_painted_brush(symbols: &SymbolBoxes, n: &Node) -> Option<(f64, vectorcraft_brush::Room)> {
+    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+    let (width, room) = painted_brush(symbols, symbol)?;
+    Some((width * n.art_stroke_scale(), room.placed_by(symbols, n, symbol)))
 }
 
 /// Does `item` paint (as [`Renderer::paint_items`] draws it)?

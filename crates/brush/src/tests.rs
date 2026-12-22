@@ -3811,6 +3811,147 @@ fn hue_shift_turns_the_shown_hue_under_a_wide_working_space() {
     });
 }
 
+/// A document whose only brush is `brush`, named "Reach", and a path along `bp` with a 1 pt stroke it
+/// paints.
+fn reach_scene(mut brush: Brush, bp: &BezPath) -> (Document, Node) {
+    brush.name = "Reach".into();
+    let mut d = Document::new(100.0, 100.0);
+    store(&mut d, &[brush]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Reach".into());
+    (d, Node::path(NodeId(7), craft_geom::PathData::from_bezpath(bp), appearance))
+}
+
+/// How far the brush art of `n`'s stroke paints past the box of its path.
+fn painted_past(d: &Document, n: &Node) -> f64 {
+    let art = stroke_pieces(d, &library(d)[0], &node_bezpath(n).unwrap(), n.appearance.stroke().unwrap());
+    let (art, path) = (pieces_bounds(&art).unwrap(), n.geometric_bounds().unwrap());
+    [path.x0 - art.x0, path.y0 - art.y0, art.x1 - path.x1, art.y1 - path.y1].into_iter().fold(0.0, f64::max)
+}
+
+/// The room left for brush art holds what each kind of brush paints past a path with a 1 pt stroke,
+/// farther than the 24 pt every brush is given.
+#[test]
+fn reach_holds_the_art_a_wide_brush_paints() {
+    let straight = line(0.0, 0.0, 200.0, 0.0);
+    let mut varied = calli(0.0, 100.0, 100.0);
+    let BrushKind::Calligraphic(c) = &mut varied.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 20.0];
+    let mut scattered = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut scattered.kind else { panic!("scatter brush") };
+    s.scatter = (1000.0, 1000.0);
+    let mut pattern = pattern_brush(PatternFit::Stretch, false);
+    let BrushKind::Pattern(p) = &mut pattern.kind else { panic!("pattern brush") };
+    p.side = rect_art(10.0, 100.0);
+    let mut corners = pattern_brush(PatternFit::Stretch, true);
+    let BrushKind::Pattern(p) = &mut corners.kind else { panic!("pattern brush") };
+    p.outer_corner = Some(rect_art(100.0, 100.0));
+    p.inner_corner = Some(rect_art(100.0, 100.0));
+    let mut bend = line(0.0, 0.0, 200.0, 0.0);
+    bend.line_to((200.0, 200.0));
+    let bristle = Bristle { size: 100.0, density: 100.0, ..Default::default() };
+    let cases = [
+        ("a 100 pt nib", calli(0.0, 100.0, 100.0), &straight),
+        ("a nib of 80 to 120 pt", varied, &straight),
+        ("art 100 pt high", art_brush(rect_art(10.0, 100.0), ArtScale::Stretch), &straight),
+        ("art stretched 20 times in proportion", art_brush(rect_art(10.0, 4.0), ArtScale::Proportional), &straight),
+        ("copies 40 pt off the path", scattered, &straight),
+        ("a side tile 100 pt high", pattern, &straight),
+        ("corner tiles 100 pt wide", corners, &bend),
+        ("a 100 pt bristle brush", Brush { name: "b".into(), kind: BrushKind::Bristle(bristle) }, &straight),
+    ];
+    for (what, brush, bp) in cases {
+        let (d, n) = reach_scene(brush, bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(painted > 24.0, "{what}: the art is {painted} pt past the path");
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        assert!(room < 1000.0, "{what}: {room} pt of room");
+    }
+}
+
+/// Automatic corner tiles run to the diagonal of a sharp corner, inside the room left for them.
+#[test]
+fn reach_holds_automatic_corners_at_a_sharp_turn() {
+    let mut bp = line(0.0, 0.0, 300.0, 0.0);
+    bp.line_to((0.0, 60.0));
+    for source in AUTO {
+        let (d, n) = reach_scene(auto_corner_brush(Some(source), Some(source)), &bp);
+        let (painted, room) = (painted_past(&d, &n), reach(&d.symbol_boxes(), &n));
+        assert!(room >= painted, "{source:?}: {room} pt of room, {painted} pt painted");
+    }
+}
+
+/// A stroke that sets its brush's size for itself is given the room that size takes.
+#[test]
+fn reach_follows_the_strokes_own_brush_settings() {
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 3.0), &line(0.0, 0.0, 200.0, 0.0));
+    assert_eq!(reach(&d.symbol_boxes(), &n), 24.0, "16 × the 1 pt stroke + 8");
+    n.appearance.stroke_mut().unwrap().brush_options.insert("size".into(), json!(100.0));
+    let room = reach(&d.symbol_boxes(), &n);
+    assert!(painted_past(&d, &n) > 24.0);
+    assert!((50.0..100.0).contains(&room), "{room}");
+}
+
+/// A small brush, and one the document lacks, are given the least room; a stroke without a paint
+/// draws no brush art and is given none.
+#[test]
+fn reach_leaves_the_least_room_for_a_small_or_missing_brush() {
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 3.0), &line(0.0, 0.0, 200.0, 0.0));
+    let boxes = d.symbol_boxes();
+    n.appearance.stroke_mut().unwrap().width = 4.0;
+    assert_eq!(reach(&boxes, &n), 72.0, "16 × the 4 pt stroke + 8");
+    n.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+    assert_eq!(reach(&boxes, &n), 72.0);
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    assert_eq!(reach(&boxes, &n), 0.0);
+}
+
+/// A brush of any size is given no more room than a standard canvas is wide.
+#[test]
+fn reach_is_bounded_for_a_brush_of_any_size() {
+    // Kept in proportion along 200 pt, art 0.001 pt long and 100 pt high reaches 10 million pt.
+    let (d, n) = reach_scene(art_brush(rect_art(1e-3, 100.0), ArtScale::Proportional), &line(0.0, 0.0, 200.0, 0.0));
+    assert_eq!(reach(&d.symbol_boxes(), &n), vectorcraft_doc::MAX_COORD);
+    // A definition that says 1e300 pt is read as the largest nib there is.
+    let (d, mut n) = reach_scene(calli(0.0, 100.0, 1e300), &line(0.0, 0.0, 200.0, 0.0));
+    let room = reach(&d.symbol_boxes(), &n);
+    assert!((648.0..700.0).contains(&room), "{room}");
+    n.appearance.stroke_mut().unwrap().width = 1e300;
+    assert_eq!(reach(&d.symbol_boxes(), &n), vectorcraft_doc::MAX_COORD, "a stroke of any width");
+}
+
+/// An instance is given the room of the brushes in its symbol's art, and more when it scales the
+/// strokes in it. The visual box that the exports cull by grows by it.
+#[test]
+fn an_instance_is_given_the_room_of_the_brushes_in_its_art() {
+    let (mut d, n) = reach_scene(calli(0.0, 100.0, 100.0), &line(0.0, 0.0, 200.0, 0.0));
+    let own = reach(&d.symbol_boxes(), &n);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+    let plain = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+    let mut scaled = plain.clone();
+    scaled.scale_art_strokes(3.0);
+    let boxes = d.symbol_boxes().with_brush_art(instance_reach);
+    assert_eq!(instance_reach(&boxes, &plain, "Nib"), own);
+    let room = instance_reach(&boxes, &scaled, "Nib");
+    assert!((150.0..200.0).contains(&room), "the 100 pt nib at 3 times its size: {room}");
+    let grown = plain.visual_bounds_with(&boxes).unwrap();
+    assert!(grown.y0 <= -own && grown.y1 >= own, "{grown:?}");
+}
+
+/// An instance that paints a brushed stroke its symbol's art leaves unpainted is given the room of
+/// that stroke's brush.
+#[test]
+fn an_instance_that_paints_a_brushed_stroke_is_given_its_room() {
+    let (mut d, mut n) = reach_scene(calli(0.0, 100.0, 100.0), &line(0.0, 0.0, 200.0, 0.0));
+    let own = reach(&d.symbol_boxes(), &n);
+    n.appearance.stroke_mut().unwrap().paint = Paint::None;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Nib".into(), art: Arc::new(Node::group(NodeId(9), vec![Arc::new(n)])) });
+    let mut painted = Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+    painted.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+    assert_eq!(instance_reach(&d.symbol_boxes(), &painted, "Nib"), own);
+}
+
 #[test]
 fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     let d = Document::new(100.0, 100.0);
