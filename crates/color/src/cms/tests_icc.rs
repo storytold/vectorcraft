@@ -954,3 +954,56 @@ fn a_builtin_space_file_of_an_earlier_version_is_that_space() {
     now.to_srgb_pixels(&v, &mut b, Intent::RelativeColorimetric).unwrap();
     assert_eq!(a, b);
 }
+
+/// An image in a press's inks matches a fill of the same inks, also where a channel is near 0 and
+/// a table over the whole conversion would be several steps off.
+#[test]
+fn cmyk_pixels_match_the_same_inks_as_a_color() {
+    let press = IccProfile::from_bytes(None, &craft_cms::Builtin::CoatedFogra39.profile().to_bytes()).unwrap();
+    let inks = [201.0, 0.0, 178.0, 0.0].map(|v: f32| v / 255.0);
+    let mut pixel = [0.0; 3];
+    press.to_srgb_pixels(&inks, &mut pixel, Intent::RelativeColorimetric).unwrap();
+    let color = press.to_srgb(&inks, Intent::RelativeColorimetric).unwrap();
+    assert_eq!(pixel, color);
+    assert!((color[0] * 255.0 - 2.4).abs() < 0.5, "{color:?}");
+}
+
+/// A tone curve with more samples than craft-cms's own tables keeps its steps.
+#[test]
+fn a_finely_sampled_tone_curve_converts_exactly() {
+    let mut p = parse(&icc_bytes(SRGB).unwrap());
+    let step = craft_cms::Curve::Table((0..8193).map(|i| if i > 256 { 1.0 } else { 0.0 }).collect());
+    p.trc = Some([step.clone(), step.clone(), step]);
+    let p = IccProfile::from_profile(None, p).unwrap();
+    // The position is 257.004 of 8,192: past the step.
+    let white = p.to_srgb(&[8.0 / 255.0; 3], Intent::RelativeColorimetric).unwrap();
+    assert_eq!(white.map(|v| v > 0.999), [true; 3], "{white:?}");
+}
+
+/// A press table that gives three inks is refused rather than read as one without black.
+#[test]
+fn a_table_with_another_number_of_channels_has_no_transform() {
+    let mut p = parse(&icc_bytes(GENERIC_CMYK).unwrap());
+    let table = craft_cms::Clut::sample(vec![2; 3], 3, |_, o| o.fill(0.0)).unwrap();
+    p.b2a[1].as_mut().unwrap().stages = vec![craft_cms::pipeline::Stage::Clut(table)];
+    let p = IccProfile::from_profile(None, p).unwrap();
+    assert_eq!(p.from_srgb([0.0; 3], Intent::RelativeColorimetric), None);
+    assert!(!p.usable());
+}
+
+/// Black that a malformed table gives no number for can't be measured: colors separate without
+/// compensation, and the status says so.
+#[test]
+fn black_that_is_not_a_number_is_not_a_measurement() {
+    let mut p = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
+    let lut = p.b2a[1].as_mut().unwrap();
+    let no_number = craft_cms::Curve::Table(vec![f32::NAN; 2]);
+    lut.stages.push(craft_cms::pipeline::Stage::Curves(vec![no_number; 4]));
+    p.description = "Malformed".into();
+    let press = IccProfile::from_profile(None, p).unwrap();
+    let source = IccProfile::from_bytes(None, &icc_bytes(DISPLAY_P3).unwrap()).unwrap();
+    let color = [0.2, 0.5, 0.7];
+    let (inks, skipped) = source.to_cmyk_of_with_status(&press, &color, Intent::Saturation, true).unwrap();
+    assert!(skipped);
+    assert_eq!(Some(inks), source.to_cmyk_of(&press, &color, Intent::Saturation, false));
+}

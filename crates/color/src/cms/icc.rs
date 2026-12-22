@@ -29,7 +29,7 @@ fn intent_index(i: Intent) -> usize {
 type Xf = Option<Arc<Transform>>;
 
 /// The transform from `src` to `dst` without black-point compensation, which this module applies
-/// itself. Matrix profiles convert through their sampled curves, which lose nothing visible. Tables
+/// itself. Matrix profiles convert through sampled curves, unless theirs are sampled finer. Tables
 /// are evaluated exactly: a lookup table over the whole transform gives neighbouring shadows the
 /// same result next to a linear-light connection space, and is off by several 8-bit steps where a
 /// channel is near 0. `None` when either profile has no table for `intent`, where craft-cms would use the
@@ -40,10 +40,13 @@ fn transform(src: &Profile, dst: &Profile, intent: Intent) -> Xf {
         return None;
     }
     let options = TransformOptions { intent, bpc: false, precise_float: false };
-    let matrix = |p: &Profile| p.is_matrix_shaper() && p.b2a.iter().all(Option::is_none);
-    if matrix(src) && matrix(dst) { Transform::with_options(src, dst, options) } else { Transform::exact_with_options(src, dst, options) }
-        .ok()
-        .map(Arc::new)
+    // craft-cms samples curves at 4,096 steps.
+    let coarse = |curve: &Curve| !matches!(curve, Curve::Table(samples) if samples.len() > 4097);
+    let matrix = |p: &Profile| p.is_matrix_shaper() && p.b2a.iter().all(Option::is_none) && p.trc.iter().flatten().chain(&p.gray_trc).all(coarse);
+    let xf = if matrix(src) && matrix(dst) { Transform::with_options(src, dst, options) } else { Transform::exact_with_options(src, dst, options) }
+        .ok()?;
+    // A malformed table can give another number of channels than its profile has.
+    (xf.inputs() == src.channels() && xf.outputs() == dst.channels()).then(|| Arc::new(xf))
 }
 
 /// A direct transform's cache key: destination [`IccProfile::id`], [`profiles_generation`] it was
@@ -151,7 +154,7 @@ const EARLIER_FILES: [(&str, &str); 5] = [
 ];
 
 /// The present file of the built-in space that ICC `bytes`, written by an earlier version, are of.
-/// Read as that, an image tagged with one keeps its numbers in the same space.
+/// Read as that, they convert as the space does now: an image tagged sRGB is in sRGB.
 fn present_file(bytes: &[u8]) -> Option<Arc<[u8]>> {
     // They take under 700 bytes: a larger file is not digested.
     if bytes.len() >= 1024 {
@@ -418,6 +421,14 @@ impl IccProfile {
         Some(dst.into_iter().map(unit).collect())
     }
 
+    /// The device values of black, to measure the profile's black with. `None` when they can't be
+    /// told: a malformed table gives values that aren't numbers, which aren't limited to 0 here.
+    fn black_device(&self) -> Option<Vec<f32>> {
+        let mut dst = vec![0.0f32; self.channels()];
+        eval(self.inverse_xf(Intent::RelativeColorimetric)?.as_ref(), &[0.0; 3], &mut dst)?;
+        dst.iter().all(|v| v.is_finite()).then(|| dst.into_iter().map(unit).collect())
+    }
+
     /// sRGB → device values with black-point compensation when `bpc` asks for it and the intent is
     /// not absolute. Uses the same ProPhoto connection and black-point remap as the other ICC paths,
     /// so an RGB colour separates into an output profile as LittleCMS/Illustrator does.
@@ -514,7 +525,7 @@ impl IccProfile {
         // The source black: the darkest colour the profile reproduces, found as lcms does for an
         // output profile (black sent into the profile and read back), made neutral.
         let black = if bpc && self.kind == ProfileKind::Cmyk {
-            let inks = self.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
+            let inks = self.black_device()?;
             black_luminance(&inks, &linear, &to_linear)?
         } else {
             0.0
@@ -594,14 +605,14 @@ impl IccProfile {
             // The generated table expects zero at the source endpoint. Keep the source normalization.
             return Some([source_black, 0.0]);
         }
-        let dest_black = dest.from_srgb([0.0; 3], Intent::RelativeColorimetric)?;
+        let dest_black = dest.black_device()?;
         let back = transform(&dest.profile, linear, intent)?;
         Some([source_black, black_luminance(&dest_black, linear, back.as_ref())?])
     }
 
     fn source_black_luminance(&self, linear: &Profile, into: &Transform) -> Option<f32> {
         let rel = Intent::RelativeColorimetric;
-        let source_black = self.from_srgb([0.0; 3], rel);
+        let source_black = self.black_device();
         let zero = [0.0; 3];
         let values = match source_black.as_deref() {
             Some(values) => values,

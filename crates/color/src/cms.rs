@@ -786,7 +786,7 @@ impl Cms {
         })
     }
 
-    /// Whether two contexts retain the same source bytes for one color model.
+    /// Whether two contexts retain the same source profile for one color model.
     pub fn same_source_profile(&self, other: &Self, kind: ProfileKind) -> bool {
         let same = |a: &Arc<IccProfile>, b: &Arc<IccProfile>| Arc::ptr_eq(a, b) || a.identity() == b.identity();
         match kind {
