@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Graphic Style",
             ["Window", "Graphic Styles"],
             None,
-            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked) → {name}",
+            "{name, to} (Graphic Style Options; names are unique and linked objects stay linked; the name the style has changes nothing) → {name}",
             has_doc,
             style_rename
         ),
@@ -610,9 +610,13 @@ fn style_rename(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "graphicStyle.rename";
     let name = str_param(p, "name").ok_or_else(|| bad(cmd, "missing name"))?.to_string();
     let to = str_param(p, "to").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| bad(cmd, "missing `to`"))?.to_string();
+    if to == name {
+        style_index(&s.doc()?.doc, &name)?;
+        return Ok(json!({ "name": to }));
+    }
     s.edit("Graphic Style Options", |d, _| {
         let i = style_index(d, &name)?;
-        if to != name && d.graphic_style(&to).is_some() {
+        if d.graphic_style(&to).is_some() {
             return Err(EngineError::Other(format!("a graphic style named `{to}` already exists")));
         }
         d.graphic_styles[i].name = to.clone();

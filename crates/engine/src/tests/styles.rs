@@ -152,6 +152,22 @@ fn style_names_are_unique() {
 }
 
 #[test]
+fn renaming_a_style_to_its_own_name_records_no_undo_step() {
+    let mut s = session();
+    rect(&mut s, 10.0);
+    run(&mut s, "graphicStyle.new", json!({"name": "X"}));
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    for to in ["X", " X "] {
+        assert_eq!(run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": to}))["name"], "X");
+        assert_eq!(steps(&s), before, "{to:?}");
+    }
+    assert!(s.execute("graphicStyle.rename", &json!({"name": "Z", "to": "Z"})).is_err());
+    run(&mut s, "graphicStyle.rename", json!({"name": "X", "to": "Y"}));
+    assert_eq!(steps(&s), before + 1);
+}
+
+#[test]
 fn duplicate_puts_the_copy_at_the_end_of_the_list_in_one_undo_step() {
     let mut s = session();
     let a = rect(&mut s, 10.0);
