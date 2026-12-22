@@ -121,11 +121,8 @@ impl Exporter<'_> {
             && n.extras().colorize.is_none()
             && !n.is_distorted_image()
             && self.piece_image.is_none();
-        let opaque = || {
-            let (_, _, alpha) = self.doc.image_blob(&self.doc.shown_image(n, im))?.alpha()?;
-            alpha.iter().all(|a| *a == 255).then_some(())
-        };
-        if plain { opaque().and_then(|()| n.geometric_bounds()) } else { None }
+        let opaque = plain && self.doc.image_blob(&self.doc.shown_image(n, im)).is_some_and(|b| b.is_opaque());
+        if opaque { n.geometric_bounds() } else { None }
     }
 }
 

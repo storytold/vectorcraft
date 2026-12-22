@@ -2882,8 +2882,9 @@ and `flattener` options over it (the preset fields of `object.flattenTransparenc
 General preference. Images with see-through pixels count as
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). In every PDF, an opaque image alone in a clipping path whose outline is longer than
-125,000 pt where the page shows it is written once for each of several shorter parts of the path, which overlap (at most
-128; a path that needs more stays whole); the file holds the image once. Layers the file leaves out (non-printing ones, unless
+125,000 pt where the page shows it is written once for each of several shorter parts of the path, which overlap; the file holds the image once.
+The path stays whole when it has a fill, when the image has opacity, a blend mode, an effect, an opacity mask, a color or
+a distortion, and when it needs more than 128 parts or its detail is too dense to divide. Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
 export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
 shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops

@@ -141,7 +141,7 @@ pub fn unpremultiply(px: &mut [u8], alpha: &[u8]) {
 }
 
 /// Does `img` have no alpha channel, or is every pixel of it opaque?
-fn opaque(img: &DynamicImage) -> bool {
+pub(crate) fn opaque(img: &DynamicImage) -> bool {
     match img {
         DynamicImage::ImageRgba8(b) => b.pixels().all(|p| p[3] == u8::MAX),
         DynamicImage::ImageLumaA8(b) => b.pixels().all(|p| p[1] == u8::MAX),
