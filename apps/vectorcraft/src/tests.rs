@@ -160,6 +160,49 @@ fn windows_editor_paste_reads_text_published_by_a_preceding_copy_or_cut() {
     }
 }
 
+/// Ctrl+X and then Ctrl+V or Ctrl+Alt+V (Paste without Formatting) in one batch with a drawing tool's value box open: the
+/// paste reads the text the Cut published, also when a click earlier in the batch opens the box. With no box open, the
+/// paste keeps the clipboard its key saw.
+#[test]
+fn windows_value_box_paste_reads_text_published_by_a_preceding_cut() {
+    use std::sync::Arc;
+
+    use egui::{Event, Key, Modifiers, ViewportId};
+
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let press = |key, modifiers| Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers };
+    let stamp = |sequence| clipboard::ClipboardStamp { sequence, owner: Some(1), formats: Some(vec![1]) };
+    let plain = Modifiers { alt: true, ..ctrl };
+    let click = Event::PointerButton { pos: egui::pos2(10.0, 10.0), button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl };
+    let cases = [(true, ctrl, 11), (true, plain, 11), (false, ctrl, 10), (false, plain, 10)];
+    for (value_box, modifiers, sequence, clicked) in cases.into_iter().flat_map(|(b, m, s)| [(b, m, s, false), (b, m, s, true)]) {
+        let ctx = egui::Context::default();
+        let show = |open: bool| ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.has-keys"), open));
+        show(value_box && !clicked);
+        let mut route = host_services::WindowsClipboardKeys::default();
+        let mut raw = egui::RawInput { events: vec![press(Key::X, ctrl), press(Key::V, modifiers)], ..Default::default() };
+        if clicked {
+            raw.events.insert(0, click.clone());
+        }
+        route.route(&ctx, &mut raw, |_| false, || Some(Arc::new(stamp(10))), |_| panic!("canvas must not read text"));
+        if clicked {
+            assert_eq!(raw.events, std::slice::from_ref(&click));
+            ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+            show(value_box);
+            raw = egui::RawInput::default();
+            route.route(&ctx, &mut raw, |_| false, || panic!("the presses were seen"), |_| panic!("canvas must not read text"));
+        }
+        assert_eq!(raw.events, [Event::Cut]);
+        ctx.run_ui(raw, |_| {}).drop_without_applying_deltas();
+        route.publication_finished(ViewportId::ROOT, Some(stamp(11)));
+
+        let mut raw = egui::RawInput::default();
+        let offer = route.route(&ctx, &mut raw, |_| false, || panic!("the press was seen"), |_| panic!("canvas must not read text"));
+        assert_eq!(offer.map(|offer| offer.sequence), Some(sequence), "value box open: {value_box}, {modifiers:?}, clicked: {clicked}");
+        assert_eq!(raw.events, [press(Key::V, modifiers)]);
+    }
+}
+
 #[test]
 fn windows_paste_replayed_after_a_runtime_click_uses_canvas_focus() {
     use craft::behavior::{Input, Sense};
@@ -312,7 +355,7 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         }],
         ..Default::default()
     };
-    let mut reported = None;
+    let mut asked = false;
     host_services::WindowsClipboardKeys::default().route(
         &ctx,
         &mut raw,
@@ -320,13 +363,13 @@ fn windows_editor_busy_paste_reports_the_error_without_inserting() {
         || None,
         |offer| {
             assert!(offer.is_none());
-            let result = Err(craft::platform::clipboard::ClipboardError::Busy);
-            reported = result.as_ref().err().map(ToString::to_string);
-            result
+            asked = true;
+            Err(craft::platform::clipboard::ClipboardError::Busy)
         },
     );
-    assert_eq!(reported.as_deref(), Some(craft::platform::clipboard::ClipboardError::Busy.to_string().as_str()));
-    assert_eq!(ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error"))), reported);
+    assert!(asked, "the paste asked for the clipboard's text");
+    let reported = ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique("vectorcraft.clipboard.key_error")));
+    assert_eq!(reported.as_deref(), Some("another app is using the clipboard. Try pasting again."));
     assert!(raw.events.is_empty());
 }
 
@@ -1184,6 +1227,19 @@ const LINUX_TYPES: &[(&str, &str)] = &[
     ("af", "application/x-affinity"),
     ("afdesign", "application/x-affinity"),
     ("afpub", "application/x-affinity"),
+    ("fh", "application/x-freehand"),
+    ("fh3", "application/x-freehand"),
+    ("fh4", "application/x-freehand"),
+    ("fh5", "application/x-freehand"),
+    ("fh7", "application/x-freehand"),
+    ("fh8", "application/x-freehand"),
+    ("fh9", "application/x-freehand"),
+    ("fh10", "application/x-freehand"),
+    ("fh11", "application/x-freehand"),
+    ("ft8", "application/x-freehand"),
+    ("ft9", "application/x-freehand"),
+    ("ft10", "application/x-freehand"),
+    ("ft11", "application/x-freehand"),
     ("dwg", "image/vnd.dwg"),
     ("dws", "image/x-dwg-standards"),
     ("dwt", "image/x-dwg-template"),
@@ -1313,4 +1369,76 @@ fn the_linux_desktop_entry_opens_every_readable_format() {
             assert!(LINUX_TYPES.contains(&(*g, *t)), "{t}'s *.{g} isn't a file the app opens as {t}");
         }
     }
+}
+
+/// `prefix` + a byte (Unix) or an unpaired surrogate (Windows) that is not valid Unicode + `.svg`.
+#[cfg(any(unix, windows))]
+fn not_unicode_arg(prefix: &str) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        std::ffi::OsString::from_vec([prefix.as_bytes(), b"\xff.svg"].concat())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        let wide: Vec<u16> = prefix.encode_utf16().chain([0xD800]).chain(".svg".encode_utf16()).collect();
+        std::ffi::OsString::from_wide(&wide)
+    }
+}
+
+/// `read_command_line` over `args`, with no roots from the environment.
+fn read_args(args: Vec<std::ffi::OsString>) -> (Result<CommandLine, std::process::ExitCode>, automation_args::AutomationArgs) {
+    let mut control = automation_args::ControlArg::default();
+    let mut roots = automation_args::AutomationArgs::new(None, None);
+    let mut presentation = presentation::Overrides::default();
+    (read_command_line(args.into_iter(), &mut control, &mut roots, &mut presentation), roots)
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_file_name_that_is_not_unicode_is_set_aside_and_the_other_files_still_open() {
+    let args = vec!["a.svg".into(), not_unicode_arg("b"), "--".into(), not_unicode_arg("-c"), "-d.svg".into()];
+    let Ok(command_line) = read_args(args).0 else { panic!("the command line was refused") };
+    assert_eq!(command_line.files, ["a.svg", "-d.svg"]);
+    assert_eq!(command_line.not_unicode, ["b\u{FFFD}.svg", "-c\u{FFFD}.svg"]);
+}
+
+#[test]
+fn a_file_name_with_a_replacement_character_is_an_ordinary_file() {
+    let Ok(command_line) = read_args(vec!["b\u{FFFD}.svg".into()]).0 else { panic!("the command line was refused") };
+    assert_eq!(command_line.files, ["b\u{FFFD}.svg"]);
+    assert!(command_line.not_unicode.is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn an_option_or_option_value_that_is_not_unicode_is_refused() {
+    assert!(read_args(vec!["--automation-read-root".into(), not_unicode_arg("/r")]).0.is_err(), "a root that is not Unicode was accepted");
+    let mut inline = std::ffi::OsString::from("--automation-read-root=");
+    inline.push(not_unicode_arg("/r"));
+    assert!(read_args(vec![inline]).0.is_err(), "an inline root that is not Unicode was accepted");
+    assert!(read_args(vec!["--control-token".into(), not_unicode_arg("t")]).0.is_err(), "a token that is not Unicode was accepted");
+    assert!(read_args(vec![not_unicode_arg("-x")]).0.is_err(), "an option that is not Unicode was taken as a file");
+    // The same root in Unicode is accepted, so the refusals above come from the encoding.
+    let (result, roots) = read_args(vec!["--automation-read-root".into(), "/r.svg".into()]);
+    assert!(result.is_ok());
+    assert_eq!(roots.read_roots, [std::path::PathBuf::from("/r.svg")]);
+}
+
+#[test]
+fn paths_that_are_not_unicode_are_reported_as_one_failed_open() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), vectorcraft_ui_egui::Services::default());
+    // The status text includes the full path when the folder name contains invalid Unicode.
+    report_not_unicode(&mut app, &["/folder\u{FFFD}/b.svg".to_owned()]);
+    assert!(app.ui.status.contains("/folder\u{FFFD}/b.svg") && app.ui.status.contains(NOT_UNICODE), "{}", app.ui.status);
+
+    let first = "/c\u{FFFD}.svg";
+    let second = "/d\u{FFFD}.svg";
+    report_not_unicode(&mut app, &[first.to_owned(), second.to_owned()]);
+    assert!(app.ui.status.contains(first) && app.ui.status.contains(second), "{}", app.ui.status);
+
+    let status = app.ui.status.clone();
+    report_not_unicode(&mut app, &[]);
+    assert_eq!(app.ui.status, status);
 }

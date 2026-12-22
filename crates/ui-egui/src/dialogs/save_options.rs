@@ -25,7 +25,7 @@
 //! legacy file's `outlineText`) are held as the text of their value and read back by [`typed`].
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
@@ -205,8 +205,10 @@ struct Menus {
     choices: BTreeMap<&'static str, Choices>,
     /// The artboards' names.
     names: Vec<String>,
-    /// The artboards' thumbnails (empty unless a legacy `.ai` save can pick artboards).
-    thumbs: Vec<Option<egui::TextureHandle>>,
+    /// The saved document's uid and revision.
+    drawing: (u64, u64),
+    /// The artboard thumbnails of the opening document, refreshed when stroke trimming changes.
+    thumbs: Mutex<Option<crate::caches::ArtboardThumbsCache>>,
     /// The document, for the file each checked artboard is saved to; it cannot go stale while the
     /// modal dialog is open.
     doc: Option<Arc<Document>>,
@@ -432,13 +434,18 @@ fn boards_picker(ui: &mut egui::Ui, fields: &mut DialogFields, menus: &Menus) ->
             }
             // PLAN: assumed TileGrid::show_items(ui, &source, &mut |key, _| tile) as the framework's stories call it;
             // the checks arrive as `CollectionEvent::Item(key, TilePartEvent::Check { .. })` in `response.events`.
+            let ctx = ui.ctx().clone();
             let grid = TileGrid::new(tl!("Artboards")).checks(true).max_rows(BOARD_ROWS).show_items(ui, &Boards(n), &mut |i, _| {
                 let on = boards.get(*i).copied().unwrap_or(false);
                 let mut tile = Tile::new(menus.names.get(*i).cloned().unwrap_or_default()).check(if on { ToggleState::On } else { ToggleState::Off });
                 if let Some(file) = files.get(*i).cloned().flatten() {
                     tile = tile.detail(file);
                 }
-                match menus.thumbs.get(*i).cloned().flatten() {
+                let thumb = menus.doc.as_deref().and_then(|doc| {
+                    let mut cache = menus.thumbs.lock().ok()?;
+                    export_for_screens::cached_artboard_thumb(doc, menus.drawing, &ctx, *i, &mut cache)
+                });
+                match thumb {
                     Some(tex) => {
                         let size = tex.size_vec2();
                         // The thumbnail's pixel size is at most a few hundred: it fits `u16`.
@@ -491,10 +498,11 @@ impl craft::behavior::ItemSource<usize> for Boards {
 
 /// The native versions VectorCraft writes, newest first, each with the first release that reads
 /// it (the format version each release tag writes: 2 in 0.1, 3 from 0.2, 4 from 0.8, 5 from the
-/// release after 0.25.2).
-const NATIVE_VERSIONS: [(u32, &str); 5] = [(5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
+/// release after 0.25.2, 6 from the release after 0.27).
+const NATIVE_VERSIONS: [(u32, &str); 6] = [(6, "0.28"), (5, "0.25.3"), (4, "0.8"), (3, "0.2"), (2, "0.1"), (1, "0.1")];
 
-/// The native version the dialog will write (the current one unless chosen).
+/// The native version the dialog will write: the one chosen, which starts at the version
+/// `file.formatOptions` gives for the document (5, or 6 on an infinite canvas).
 fn native_version_of(fields: &DialogFields) -> u32 {
     let chosen = fields.int("version").or_else(|| fields.text("version").and_then(|t| t.trim().parse().ok()));
     chosen.and_then(|v| u32::try_from(v).ok()).unwrap_or(vectorcraft_format::VERSION)
@@ -596,9 +604,13 @@ fn open_with(app: &mut VectorcraftApp, action: &str, f: &'static Format, path: &
     if let Some(st) = app.session.active() {
         menus.names = st.doc.artboards.iter().map(|a| a.name.clone()).collect();
         menus.doc = Some(st.doc.clone());
+        menus.drawing = (st.uid, st.revision);
     }
     if menus.names.len() > 1 && listed.iter().any(|g| g.id == "ai") {
-        menus.thumbs = (0..menus.names.len()).map(|i| export_for_screens::artboard_thumb(app, &ctx, i)).collect();
+        for i in 0..menus.names.len() {
+            let _ = export_for_screens::artboard_thumb(app, &ctx, i);
+        }
+        menus.thumbs = Mutex::new(app.canvas.artboard_thumbs.clone());
     }
     let mut values = menus.values.get(f.id).cloned().unwrap_or_default();
     values.insert("__pick".into(), json!(pick));
@@ -658,6 +670,13 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
         .filter(|o| fileio::file_reads(f, legacy, o.name))
         .filter_map(|o| d.get(o.name).filter(|v| !v.is_null() && v.as_str() != Some("")).map(|v| (o.name.to_string(), typed(o, v.clone()))))
         .collect();
+    // The native Preview checkbox shares its key with the dialogs' live-preview switch, which
+    // `form::json_of` leaves out.
+    if fileio::file_reads(f, legacy, "preview")
+        && let Some(preview) = flag(fields, "preview")
+    {
+        options.insert("preview".into(), json!(preview));
+    }
     if uncompressed(fields) {
         // Use Compression shows off there, whatever it held before.
         options.remove("compress");

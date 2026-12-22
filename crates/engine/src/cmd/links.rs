@@ -2660,8 +2660,13 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     // The writer draws placed documents' art with the pixels their files hold.
     let placed = d.with_placed_art();
     let d = &*placed;
+    names_hidden_image(&svg_written_art(d, hidden, tiny).to_document(), base, link)
+}
+
+/// The art and resources an SVG writes, from a document with its placed files already mounted.
+pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::clipboard::Clipboard {
     let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let mut out = super::clipboard::Clipboard::gather(d, art).to_document();
+    let mut out = super::clipboard::Clipboard::gather(d, art);
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
@@ -2675,7 +2680,7 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     for p in &mut out.patterns {
         p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
     }
-    names_hidden_image(&out, base, link)
+    out
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
@@ -2806,6 +2811,29 @@ impl Resolved {
     pub fn to_json(&self) -> Value {
         json!({ "missingLinks": self.missing, "modifiedLinks": self.modified, "updatedLinks": self.updated })
     }
+}
+
+/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
+pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+    let view = with_brush_art(d);
+    let mut shows_placeholder = false;
+    let mut shows_preview = false;
+    view.visit_stored(|n, _| {
+        if !(shows_placeholder && shows_preview)
+            && let Some((_, key, placed)) = linked(n)
+            && let Some(blob) = view.images.get(key)
+            && blob.is_proxy()
+        {
+            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows_placeholder = true;
+            } else {
+                shows_preview = true;
+            }
+        }
+    });
+    (shows_placeholder, shows_preview)
 }
 
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are
@@ -3702,7 +3730,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
             let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     // A file there that automation may not read isn't taken for the same file.
     let same = |to: &Path, m: &std::fs::Metadata| {
@@ -4437,7 +4465,7 @@ fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
         crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), create, |_, _| false) {
         Ok(Some(fileio::Placed::Copied(to) | fileio::Placed::Kept(to))) => Ok(to.to_string_lossy().into_owned()),
@@ -4587,6 +4615,15 @@ fn info_with_plates(s: &mut Session, p: &Value, scanned: Option<&BTreeSet<NodeId
 }
 
 impl Session {
+    /// Checks the stored path used by Edit Original within the caller's file access scope.
+    pub fn edit_original_file_exists(&self, path: &str) -> bool {
+        let Some(st) = self.active() else { return false };
+        let roots = crate::file_access::current().or_else(|| st.opened_by.clone());
+        crate::file_access::confine(roots.as_ref(), || {
+            fileio::document_path(path, LinkBase::of(st).doc).is_ok() && fileio::read_file_head(path, 1).is_ok()
+        })
+    }
+
     /// List links for a desktop view using the worker’s DCS content checks.
     pub fn links_view_list(&mut self, p: &Value) -> Result<Value> {
         self.plate_scan_requested = true;

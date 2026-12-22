@@ -258,6 +258,58 @@ fn attaching_an_object_already_on_the_held_plane_releases_view_state_without_an_
     }
 }
 
+/// A held session with a new rectangle off the planes, the plane held again at the anchor → the
+/// session, the rectangle, the anchor and the journal length.
+fn held_with_a_loose_rectangle() -> (Session, NodeId, Point, usize) {
+    let (mut s, anchor_id, _) = held_session();
+    let start = s.journal.len();
+    let r = s.execute("shape.rectangle", &json!({"x": 420, "y": 400, "width": 40, "height": 30})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let (anchor, _) = top_anchor(&s, anchor_id);
+    s.execute("perspective.plane.infer", &json!({"at": [anchor.x, anchor.y], "tolerance": 0.01})).unwrap();
+    assert!(grid(&s).inferred.is_some());
+    (s, id, anchor, start)
+}
+
+#[test]
+fn a_hold_begun_again_during_an_attach_preview_is_kept_on_commit_and_on_replay() {
+    let infer = |anchor: Point| json!({"at": [anchor.x, anchor.y], "tolerance": 0.01});
+    let (mut alone, id, anchor, _) = held_with_a_loose_rectangle();
+    let held = grid(&alone).inferred;
+    alone.execute("perspective.attach", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(grid(&alone).inferred, None);
+    alone.execute("perspective.plane.infer", &json!({"clear": true})).unwrap();
+    alone.execute("perspective.plane.infer", &infer(anchor)).unwrap();
+    let expected = grid(&alone);
+    assert_eq!(expected.inferred, held);
+
+    // With a clear first, and with the point found again while it is still held.
+    for clear in [true, false] {
+        let (mut s, panel_id, _, start) = held_with_a_loose_rectangle();
+        assert_eq!(panel_id, id);
+        s.begin_interaction("Attach to Active Plane").unwrap();
+        s.preview("perspective.attach", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(grid(&s).inferred, held);
+        if clear {
+            s.execute("perspective.plane.infer", &json!({"clear": true})).unwrap();
+            assert_eq!(grid(&s).inferred, None);
+        }
+        s.execute("perspective.plane.infer", &infer(anchor)).unwrap();
+        assert_eq!(grid(&s).inferred, held);
+        assert!(s.in_interaction(), "clear {clear}");
+        s.commit_interaction().unwrap();
+        assert_eq!(grid(&s), expected, "clear {clear}");
+        assert_eq!(attached(&s, id), attached(&alone, id), "clear {clear}");
+
+        let (mut replayed, _, _) = held_session();
+        for (cmd, p) in s.journal.iter().skip(start) {
+            replayed.replay(cmd, p).unwrap();
+        }
+        assert_eq!(grid(&replayed), expected, "clear {clear}");
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "clear {clear}");
+    }
+}
+
 #[test]
 fn attaching_an_object_ends_it_and_the_object_sits_where_the_plane_was_held() {
     let (mut s, _, height) = held_session();

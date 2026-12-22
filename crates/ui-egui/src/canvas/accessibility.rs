@@ -1,9 +1,12 @@
 //! The document canvas's screen reader description of its current artwork selection.
 //! Artwork with selected anchors, segments or members is described as partially selected.
 
+use std::borrow::Cow;
+
 use craft::ui::runtime::access::{Politeness, announce};
 use craft_geom::{Affine, Point, Rect};
 use egui::Response;
+use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::{NodeId, Selection, Unit};
 use vectorcraft_effects::preview::{Measure, bounds_in_with};
 use vectorcraft_engine::DocState;
@@ -19,6 +22,8 @@ struct SelectionKey {
     xml_names: bool,
     measure: Measure,
     plugin_revision: Option<u64>,
+    /// The stroke trimming key when measuring preview bounds.
+    trim: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,6 +113,7 @@ pub(super) fn describe_canvas(app: &mut VectorcraftApp, window: doc_windows::Win
         xml_names: app.session.prefs.identify_objects_by == "xmlId",
         measure,
         plugin_revision: measure.preview.then(vectorcraft_effects::plugin_revision),
+        trim: measure.preview.then(vectorcraft_render::effects::stroke::trim_key),
     };
     let selection = &st.selection.objects;
     // Only the displayed artwork's scope matters here, not which individual points are selected.
@@ -185,7 +191,12 @@ fn measure_objects(app: &VectorcraftApp, st: &DocState, key: &SelectionKey, scop
                 let name: String = name.chars().take(80).collect();
                 format!("{kind}, {name}")
             };
-            let bounds = bounds_in_with(&symbols, node, Affine::IDENTITY, key.measure).filter(|b| b.is_finite());
+            let frame = drawn_transform(&st.doc, *id);
+            let mut shown = Cow::Borrowed(node);
+            if frame != Affine::IDENTITY {
+                shown.to_mut().transform(frame, false);
+            }
+            let bounds = bounds_in_with(&symbols, &shown, Affine::IDENTITY, key.measure).filter(|b| b.is_finite());
             Some(DescribedObject { label, bounds, scope: partial })
         })
         .collect()

@@ -519,6 +519,35 @@ fn hidden_and_offboard_art_is_left_out() {
     assert!(export(&d, Rect::new(0.0, 0.0, 0.0, 10.0), Kind::Emf).is_err(), "an empty region");
 }
 
+/// PICT outlines the pen at write time and keeps only the trimmed band.
+#[test]
+fn pict_keeps_the_pen_for_a_trimmed_stroke() {
+    use crate::scene::Op;
+    use vectorcraft_effects::stroke::with_trim_inner_lobes;
+
+    let center = Point::new(150.0, 150.0);
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to(center + (30.0, 0.0));
+    kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let d = doc_with(300.0, 300.0, vec![path(PathData::from_bezpath(&arc), Paint::None, red(), 150.0)]);
+    let region = d.artboards[0].rect;
+    with_trim_inner_lobes(true, || {
+        let (pict, _) = scene_for(&d, region, Kind::Pict).run();
+        let (wmf, _) = scene_for(&d, region, Kind::Wmf).run();
+        assert!(matches!(pict.as_slice(), [Op::Stroke { .. }]), "{pict:?}");
+        assert!(matches!(wmf.as_slice(), [Op::Fill { .. }]), "{wmf:?}");
+    });
+
+    let lobe = (174.0, 126.0);
+    let band = (150.0, 210.0);
+    for trim in [false, true] {
+        let out = with_trim_inner_lobes(trim, || export(&d, region, Kind::Pict)).unwrap();
+        let pic = pict_export::read(&out);
+        assert_eq!(pict_export::painted(&pic, lobe), !trim);
+        assert!(pict_export::painted(&pic, band));
+    }
+}
+
 /// One metafile of `doc` over `region`, applying the live effects for this region alone: what
 /// [`export`] did for each region before [`export_regions`] applied them once for all regions.
 fn export_baking_each_region(doc: &Document, region: Rect, kind: Kind) -> Result<Output, String> {
@@ -590,6 +619,43 @@ fn export_regions_writes_what_each_region_writes_alone() {
             }
         }
         regions.reverse();
+    }
+}
+
+/// Baked and writer fallbacks appear once, on the pictures that use the affected artwork.
+#[test]
+fn export_regions_report_lobe_fallbacks_per_file() {
+    use vectorcraft_effects::stroke::{note_lobe_fallback, with_trim_inner_lobes};
+
+    let regions = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 200.0, 100.0), Rect::new(200.0, 0.0, 300.0, 100.0)];
+    let d = doc_with(300.0, 100.0, vec![path(shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), red(), Paint::None, 0.0)]);
+    for bake_fallback in [false, true] {
+        let outputs = with_trim_inner_lobes(true, || {
+            export_regions_with(
+                &d,
+                &regions,
+                Kind::Emf,
+                |doc| {
+                    let mut baked = doc.clone();
+                    let children = std::sync::Arc::make_mut(&mut baked.layers[0]).children_mut().unwrap();
+                    std::sync::Arc::make_mut(&mut children[0]).extras_mut().baked_stroke_lobes = bake_fallback;
+                    Some(baked)
+                },
+                |doc, region, kind| {
+                    if region == regions[1] {
+                        note_lobe_fallback();
+                        note_lobe_fallback();
+                    }
+                    write_region(doc, region, kind)
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(outputs.len(), regions.len());
+        for (i, out) in outputs.iter().enumerate() {
+            let count = out.warnings.iter().filter(|w| w.as_str() == STROKE_OUTLINE_LOBES).count();
+            assert_eq!(count, usize::from((bake_fallback && i == 0) || i == 1), "region {i}, baking fallback {bake_fallback}");
+        }
     }
 }
 
@@ -865,6 +931,42 @@ fn pattern_tiles_written_again_drop_the_warnings_of_the_discarded_pass() {
     assert!(!warnings.iter().any(|w| w.contains("64,000,000 pixels") || w.contains("average of their stops")), "{warnings:?}");
 }
 
+/// A distorted Repeater that stays live in a pattern's tiles is reported while the tiles are written,
+/// and not once the tiles are used up and the pattern is one color. An envelope that bends the tiles
+/// makes them part of its own art, which is written either way.
+#[test]
+fn a_distorted_repeater_in_tiles_is_reported_only_where_the_tiles_are_written() {
+    use vectorcraft_doc::{EnvelopeKind, RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+    /// More tiles than the page shows.
+    const MANY: usize = 10_000;
+    let square = |side: f64, fill| path(shapes::rectangle(Rect::new(0.0, 0.0, side, side)), fill, Paint::None, 0.0);
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(square(2.0, red()))], Arc::new(square(8.0, Paint::None)));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+    let mut def = PatternDef::new("Copies", vec![Arc::new(Node::new(NodeId(0), NodeKind::Repeat(spec)))]);
+    def.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let tiled = || Arc::new(square(20.0, pattern("Copies")));
+    let repeat = || Node::new(NodeId(0), NodeKind::Repeat(RepeatSpec::grid(vec![tiled()], 0.0, 0.0)));
+    let bent = || {
+        let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+        let options = vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let frame = Box::new(Affine::IDENTITY);
+        Node::new(NodeId(0), NodeKind::Envelope { content: vec![tiled()], kind: Box::new(kind), frame, options, fidelity: 50.0, editing: false })
+    };
+    for (what, art, tiles, warned) in [
+        ("a Grid Repeat with tiles left", repeat(), MANY, true),
+        ("a Grid Repeat with no tiles left", repeat(), 0, false),
+        ("an envelope that bends the tiles, with no tiles left", bent(), 0, true),
+    ] {
+        let mut d = doc_with(100.0, 100.0, vec![art]);
+        d.patterns.push(def.clone());
+        let (_, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).with_tiles(tiles).run();
+        assert_eq!(warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED), warned, "{what}: {warnings:?}");
+    }
+}
+
 /// An image in a pattern's tiles that can't be decoded still has its warning after the tiles are
 /// written a second time, when the image comes from the cache of the first pass.
 #[test]
@@ -928,4 +1030,43 @@ fn review10_clip_frame_background_precedes_glyph_clip() {
             );
         }
     }
+}
+
+#[test]
+fn pattern_merge_reports_lobe_fallbacks_only_from_retained_art() {
+    use vectorcraft_effects::stroke::{record_raster_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let fill = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let mut d = doc_with(200.0, 100.0, vec![path(shapes::rectangle(fill), pattern("images"), Paint::None, 0.0)]);
+    let ordinary = image_node(&mut d, png(4, 4, [0, 0, 0, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+    let tracked = image_node(&mut d, png(4, 4, [255, 0, 0, 255]), 4, 4, Affine::translate((150.0, 20.0)));
+    let NodeKind::Image(im) = &tracked.kind else { panic!("expected an image") };
+    let bytes = d.image_blob(im).unwrap().bytes.clone();
+    let mut def = PatternDef::new("images", vec![Arc::new(ordinary.clone()), Arc::new(tracked)]);
+    def.tile = fill;
+    d.patterns.push(def);
+    let left = Rect::new(0.0, 0.0, 100.0, 100.0);
+    with_raster_lobe_fallbacks(|| {
+        record_raster_lobe_fallback(&bytes);
+        let outputs = export_regions(&d, &[left, fill], Kind::Emf).unwrap();
+        for (out, expected) in outputs.iter().zip([false, true]) {
+            assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), expected, "{:?}", out.warnings);
+        }
+    });
+
+    let mut kept = path(shapes::rectangle(Rect::new(20.0, 30.0, 25.0, 35.0)), red(), Paint::None, 0.0);
+    kept.extras_mut().baked_stroke_lobes = true;
+    d.patterns[0].art = vec![Arc::new(kept.clone())];
+    let out = export(&d, left, Kind::Emf).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("one shape for each part of the tile")), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
+
+    // A report from earlier artwork survives a rejected trial.
+    d.patterns[0].art = vec![Arc::new(ordinary)];
+    kept.id = d.alloc_id();
+    d.insert(Some(d.layers[0].id), 0, kept).unwrap();
+    let out = export(&d, left, Kind::Emf).unwrap();
+    assert!(out.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", out.warnings);
+    assert!(out.warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES), "{:?}", out.warnings);
 }

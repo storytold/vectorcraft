@@ -230,10 +230,14 @@ fn listed_nodes(tree: &DocLayers<'_>, filter: &LayerFilter) -> Vec<NodeId> {
         let mut any = false;
         for row in tree.children(parent) {
             let at = out.len();
+            if let RowId::Node(id) = &row {
+                out.push(*id);
+            }
             let inner = if filtered || tree.is_open(&row) { walk(tree, filter, Some(&row), out) } else { false };
             let keep = !filtered || inner || tree.listed(&row, filter);
-            if keep && let RowId::Node(id) = row {
-                out.insert(at, id);
+            if !keep {
+                // No descendant was kept either. Discard the provisional row without shifting any retained children.
+                out.truncate(at);
             }
             any |= keep;
         }
@@ -261,12 +265,12 @@ pub(super) fn target_marks(targeted: bool, styled: bool) -> (Option<f32>, Option
     (targeted.then_some(TARGET_RING), styled.then_some(mark))
 }
 
-/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group or layer:
-/// it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
+/// Whether an object's target circle shows its appearance mark: its appearance is not basic (a group, layer or
+/// blend: it has fills, strokes or effects of its own) or its transparency (opacity, blend mode,
 /// isolation, knockout or an opacity mask) is not the default.
 pub(super) fn has_styled_target(n: &Node) -> bool {
     !n.appearance.is_basic()
-        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.appearance.items.is_empty())
+        || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.appearance.items.is_empty())
         || !n.has_default_transparency()
 }
 
@@ -314,11 +318,13 @@ fn commands(app: &VectorcraftApp, st: &DocState, event: LayersEvent<RowId>) -> V
         LayersEvent::HostDrop { payload, target: RowId::Node(target), position, copy, .. } => {
             art_drop(st, &payload, target, position, copy).into_iter().collect()
         }
-        LayersEvent::Rename { layer: RowId::Node(id), text, .. } => vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))],
+        LayersEvent::Rename { row: LayerRowKey::Layer(RowId::Node(id)), text, .. } => {
+            vec![("layer.setProps".into(), json!({"ids": [id.0], "name": text}))]
+        }
         LayersEvent::Activate { row: LayerRowKey::Layer(RowId::Node(id)), on: ActivateOn::Row | ActivateOn::Thumbnail(_), .. } => {
             vec![("ui.layerOptions".into(), json!({"ids": [id.0]}))]
         }
-        LayersEvent::Delete(rows) => delete_command(&rows).into_iter().collect(),
+        LayersEvent::Delete(rows) => delete_command(&rows, isolated(st)).into_iter().collect(),
         LayersEvent::Menu { command, .. } => CommandRef::parse_key(&command).map(|c| (c.id, c.params)).into_iter().collect(),
         LayersEvent::LabelColor { rows, color, .. } => label_color_command(&st.doc, &rows, color).into_iter().collect(),
         _ => vec![],
@@ -598,14 +604,25 @@ fn art_drop(st: &DocState, payload: &DropPayload, target: NodeId, position: Laye
     Some(("layer.move".into(), json!({"ids": ids, "target": target.0, "place": place(position), "copy": copy})))
 }
 
-/// Delete or Backspace in the rows: the layer, group and object rows (`ui.layerDelete`, which asks
-/// first when a layer among them holds art), else the ruler guides.
-fn delete_command(rows: &[LayerRowKey<RowId>]) -> Option<(String, Value)> {
+/// Delete or Backspace in the rows: the layer, group and object rows and the blends of spine rows
+/// (`ui.layerDelete`, which asks first when a layer among them holds art), else the ruler guides.
+/// Spine rows with guide rows and no other row are the selected blends and guides, which go
+/// together in one undo step (`edit.clear` with their ids and the guides, so other selected art
+/// stays), outside isolation mode: there guides are not deleted from the rows, so the blends alone
+/// go, and guide rows alone do nothing.
+fn delete_command(rows: &[LayerRowKey<RowId>], isolated: bool) -> Option<(String, Value)> {
     let row_of = |key: &LayerRowKey<RowId>| if let LayerRowKey::Layer(row) = key { Some(*row) } else { None };
-    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Node(id) = r { Some(id.0) } else { None }).collect();
+    let kinds = |f: fn(&RowId) -> bool| rows.iter().filter_map(row_of).any(|r| f(&r));
+    if !isolated && kinds(|r| matches!(r, RowId::Spine(_))) && kinds(|r| matches!(r, RowId::Guide(_))) && !kinds(|r| matches!(r, RowId::Node(_))) {
+        let spines: Vec<u64> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Spine(id) = r { Some(id.0) } else { None }).collect();
+        return Some(("edit.clear".into(), json!({"ids": spines, "guides": true})));
+    }
+    let node = |r: RowId| if let RowId::Node(id) | RowId::Spine(id) = r { Some(id.0) } else { None };
+    let ids: Vec<u64> = rows.iter().filter_map(row_of).filter_map(node).collect();
     if !ids.is_empty() {
         return Some(("ui.layerDelete".into(), json!({"ids": ids})));
     }
     let guides: Vec<usize> = rows.iter().filter_map(row_of).filter_map(|r| if let RowId::Guide(i) = r { Some(i) } else { None }).collect();
-    (!guides.is_empty()).then(|| ("guide.remove".into(), json!({"indexes": guides})))
+    // In isolation mode guides aren't deleted from the rows, as Delete Selection refuses them there.
+    (!isolated && !guides.is_empty()).then(|| ("guide.remove".into(), json!({"indexes": guides})))
 }

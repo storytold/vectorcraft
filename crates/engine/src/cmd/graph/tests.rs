@@ -471,6 +471,73 @@ fn design_art() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     (s, id, copy.id, art[0], mark.id)
 }
 
+/// A generated area-text design cannot be restored as an editable frame by a recorded gradient replay.
+#[test]
+fn gradient_replay_refuses_generated_area_text_without_changing_defaults_or_history() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let frame = NodeId(
+        s.execute("text.create", &json!({"x": 600, "y": 600, "text": "Frame", "size": 20, "area": {"width": 120, "height": 40}})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.set", &json!({"ids": [frame.0]})).unwrap();
+    s.execute("graph.design", &json!({"new": "Frame"})).unwrap();
+    let id = graph(&mut s, "column");
+    s.execute("graph.column", &json!({"id": id.0, "seriesIndexes": [0], "design": "Frame"})).unwrap();
+    let generated = {
+        let n = s.doc().unwrap().doc.node(id).unwrap().clone();
+        let mut found = None;
+        series(&n, 0).walk(&mut |node| {
+            if matches!(&node.kind, NodeKind::Text(t) if t.type_path_outline().is_some()) {
+                found = Some(node.id);
+            }
+        });
+        found.expect("the generated design copy retains its area-text frame")
+    };
+    assert!(s.doc().unwrap().doc.is_graph_design_art(generated));
+    s.execute("select.typePath", &json!({"ids": [generated.0]})).unwrap();
+
+    let defaults = format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors));
+    let appearance = s.doc().unwrap().doc.node(generated).unwrap().appearance.clone();
+    let history = s.doc().unwrap().history.undo.len();
+    let err = s.execute("paint.editGradient", &json!({"typePath": true, "kind": "linear"})).unwrap_err().to_string();
+    assert!(err.contains("exactly one selected text frame"), "{err}");
+    assert_eq!(format!("{:?}", (&s.paint, s.last_solid, &s.last_gradient, &s.recent_colors)), defaults);
+    assert_eq!(s.doc().unwrap().doc.node(generated).unwrap().appearance, appearance);
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn aligned_overprint_keeps_a_graph_designs_row_as_the_explicit_anchor() {
+    let (mut s, _, _, art, _) = design_art();
+    let original = s.doc().unwrap().doc.node(art).unwrap().appearance.clone();
+    let mut different = original.clone();
+    let blue = Paint::solid(vectorcraft_color::Color::rgb8(1, 2, 200));
+    assert_ne!(different.fill_at(Some(0)).unwrap().paint, blue, "the fixture's two rows must differ");
+    different.fill_at_mut(Some(0)).unwrap().paint = blue;
+    let make = |s: &mut Session, x| {
+        NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": 600, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap())
+    };
+    let (a, b) = (make(&mut s, 600), make(&mut s, 620));
+    s.edit("Arrange appearance rows", |doc, _| {
+        doc.node_mut(a).unwrap().appearance = different.clone();
+        let mut both = original.clone();
+        both.items.insert(1, different.items[0].clone());
+        doc.node_mut(b).unwrap().appearance = both;
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"ids": [art.0, a.0, b.0], "item": 0, "aligned": true, "fill": true});
+    s.execute("object.setOverprint", &params).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(art).unwrap().appearance, original, "the graph design remains protected");
+    assert_eq!(doc.node(a).unwrap().appearance, different, "an unmatched row must remain unchanged");
+    let result = &doc.node(b).unwrap().appearance;
+    assert!(result.fill_at(Some(0)).unwrap().overprint, "the row matching the original anchor changes");
+    assert!(!result.fill_at(Some(1)).unwrap().overprint, "filtering graph art must not replace the row anchor");
+}
+
 /// `cmd` with `p` is refused as an edit of graph design art, and the document keeps its undo history.
 fn refused_on_design_art(s: &mut Session, cmd: &str, p: serde_json::Value) {
     let steps = s.doc().unwrap().history.undo.len();
@@ -788,6 +855,27 @@ fn an_active_row_of_a_graph_designs_art_is_not_applied_to_other_objects() {
     assert!(s.doc().unwrap().doc.node(art).unwrap().appearance.effects.is_empty());
 }
 
+#[test]
+fn an_enclosing_groups_active_row_accepts_an_effect_when_a_selected_child_is_graph_art() {
+    let (mut s, graph, _, art, _) = design_art();
+    s.execute("select.set", &json!({"ids": [graph.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("appearance.addFill", &json!({"id": group.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    s.execute("select.add", &json!({"ids": [group.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[art, group]);
+    assert_eq!(s.first_appearance_subject().map(|node| node.id), Some(group));
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let art_was = look(&s, art);
+
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+
+    let owner = s.doc().unwrap().doc.node(group).unwrap();
+    assert_eq!(owner.appearance.items[0].effects().len(), 1);
+    assert!(owner.appearance.effects.is_empty());
+    assert_eq!(look(&s, art), art_was);
+}
+
 /// Expand Appearance leaves the art of a graph design in a series as the design draws it.
 #[test]
 fn expand_appearance_leaves_a_graph_designs_art() {
@@ -1019,6 +1107,11 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
     let green = Paint::solid(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
     let (mut s, _, art, mark) = aligned_design_art();
+    s.execute("select.set", &json!({"ids": [art.0]})).unwrap();
+    assert!(!s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": [art.0, mark.0]})).unwrap();
+    assert!(s.can_edit_aligned_appearance_rows());
+    s.execute("select.set", &json!({"ids": []})).unwrap();
     let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
     s.execute("appearance.removeItem", &json!({"ids": [art.0, mark.0], "index": 1, "aligned": true})).unwrap();
     assert_eq!(rows(&s, art), art_was);
@@ -1062,6 +1155,56 @@ fn aligned_rows_of_a_graph_designs_art_edit_the_equal_rows_of_the_other_objects(
     s.execute("appearance.removeItem", &json!({"ids": [art.0, mark.0], "index": 0, "aligned": true})).unwrap();
     assert_eq!((rows(&s, art), rows(&s, mark)), (art_was, mark_was));
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
+}
+
+/// An aligned row past the end of the graph design art's stack is an error, also with a valid row beside it.
+#[test]
+fn aligned_rows_outside_a_graph_designs_art_are_an_error() {
+    let rows = |s: &Session, id: NodeId| (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone();
+    let (mut s, _, art, mark) = aligned_design_art();
+    let (art_was, mark_was) = (rows(&s, art), rows(&s, mark));
+    let steps = s.doc().unwrap().history.undo.len();
+    for (cmd, p) in [
+        ("appearance.removeItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true})),
+        ("appearance.setItem", json!({"ids": [art.0, mark.0], "index": 3, "aligned": true, "color": "#00ff00"})),
+        ("appearance.duplicateItem", json!({"ids": [art.0, mark.0], "indices": [1, 3], "aligned": true})),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(e.to_string().contains("no appearance item 3"), "{cmd}: {e}");
+    }
+    assert_eq!((rows(&s, art), rows(&s, mark)), (art_was, mark_was));
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no undo step is recorded");
+}
+
+#[test]
+fn aligned_isolation_accepts_a_design_art_row_beyond_the_marks_stack() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    s.edit("Rows", |d, _| {
+        let ap = &mut d.node_mut(art).unwrap().appearance;
+        let red = ap.items[0].clone();
+        ap.items.insert(0, red);
+        Ok(())
+    })
+    .unwrap();
+
+    s.execute("transparency.set", &json!({"ids": [art.0, mark.0], "item": 2, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+}
+
+#[test]
+fn aligned_isolation_checks_the_design_art_index_without_matching_mark_rows() {
+    let (mut s, _, art, mark) = aligned_design_art();
+    let ids = [art.0, mark.0];
+    let rows = s.doc().unwrap().doc.node(mark).unwrap().appearance.clone();
+    s.execute("transparency.set", &json!({"ids": ids, "item": 0, "aligned": true, "isolate": true})).unwrap();
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
+    assert_eq!(s.doc().unwrap().doc.node(mark).unwrap().appearance, rows);
+    assert!(!s.doc().unwrap().doc.node(art).unwrap().isolate);
+
+    let index = s.doc().unwrap().doc.node(art).unwrap().appearance.items.len();
+    let err = s.execute("transparency.set", &json!({"ids": ids, "item": index, "aligned": true, "isolate": false})).unwrap_err();
+    assert!(err.to_string().contains(&format!("no appearance item {index}")), "{err}");
+    assert!(s.doc().unwrap().doc.node(mark).unwrap().isolate);
 }
 
 /// Aligned effects given with the art of a graph design in a series first go on, and come off, the rows equal to the art's
@@ -4087,6 +4230,93 @@ fn a_paint_command_on_several_marks_of_a_series_stores_the_frontmost_ones_paint(
     assert_eq!(spec(&s, id).series_paints[0].stroke, Some(Paint::None));
 }
 
+#[test]
+fn an_aligned_fill_in_a_graph_document_uses_the_first_given_id() {
+    let (mut s, _, _, _) = column_marks();
+    let mut rect = |x| {
+        let r = s.execute("shape.rectangle", &json!({"x": x, "y": 600, "width": 10, "height": 10})).unwrap();
+        NodeId(r["id"].as_u64().unwrap())
+    };
+    let (earlier, later) = (rect(600), rect(620));
+    assert!(later.0 > earlier.0);
+    let index = top_row(&s, later, true);
+    s.execute("appearance.duplicateItem", &json!({"id": earlier.0, "index": index})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": earlier.0, "index": index, "color": "#ff0000"})).unwrap();
+
+    s.execute("paint.setFill", &json!({"ids": [later.0, earlier.0], "item": index, "aligned": true, "color": "#0000ff"})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let fill = |id, at| d.node(id).unwrap().appearance.fill_at(Some(at)).unwrap().paint.color().unwrap().to_hex();
+    assert_eq!(fill(later, index), "#0000ff");
+    assert_eq!(fill(earlier, index + 1), "#0000ff");
+    assert_eq!(fill(earlier, index), "#ff0000");
+}
+
+/// An aligned row of two marks of a series is a row of the first selected one, and the frontmost mark still sets what the
+/// graph stores, whichever mark was selected first.
+#[test]
+fn an_aligned_row_of_several_marks_stores_the_frontmost_ones_paint() {
+    let params = [("appearance.setItem", json!({"visible": false, "aligned": true})), ("appearance.removeItem", json!({"aligned": true}))];
+    every_case([[0, 1], [1, 0]].into_iter().flat_map(|order| params.clone().map(|p| (order, p))), |case| {
+        let (order, (command, mut params)) = case.clone();
+        let (mut s, id, _, marks) = column_marks();
+        // Different fills under one that both marks have.
+        for (mark, hex) in [(marks[0], "#ff0000"), (marks[1], "#00ff00")] {
+            s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, true), "color": hex})).unwrap();
+            s.execute("appearance.addFill", &json!({"ids": [mark.0]})).unwrap();
+            s.execute("appearance.setItem", &json!({"ids": [mark.0], "index": top_row(&s, mark, true), "color": "#0000ff"})).unwrap();
+        }
+        let below = s.doc().unwrap().doc.node(marks[1]).unwrap().appearance.items.iter().find_map(|it| {
+            let fill = it.paint().color()?.to_hex();
+            (it.is_fill() && fill == "#00ff00").then(|| it.paint().clone())
+        });
+        assert!(below.is_some(), "the front mark keeps its own fill under the shared one");
+        s.execute("select.set", &json!({"ids": order.map(|i| marks[i].0)})).unwrap();
+        params["index"] = json!(top_row(&s, marks[order[0]], true));
+        s.execute(command, &params).unwrap();
+        assert_eq!(spec(&s, id).series_paints[0].fill, below, "{order:?} {command}");
+    });
+}
+
+#[test]
+fn an_aligned_row_uses_the_first_selected_mark_when_its_series_group_is_also_selected() {
+    let (mut s, id, _, marks) = column_marks();
+    let d = &s.doc().unwrap().doc;
+    let series = series(d.node(id).unwrap(), 0);
+    assert!(series.appearance.items.is_empty());
+    let group = series.id;
+    let mark = marks[1];
+    let index = top_row(&s, mark, true);
+    s.execute("select.set", &json!({"ids": [mark.0, group.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.subjects(), &[mark, group]);
+
+    s.execute("appearance.setItem", &json!({"index": index, "aligned": true, "opacity": 40})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    for mark in marks {
+        assert_eq!(d.node(mark).unwrap().appearance.fill_at(Some(index)).unwrap().opacity, 0.4);
+    }
+}
+
+#[test]
+fn transparency_uses_the_active_row_of_a_mark_selected_with_its_series_group() {
+    let (mut s, id, _, marks) = column_marks();
+    let (back, selected) = (marks[0], marks[1]);
+    let group = series(s.doc().unwrap().doc.node(id).unwrap(), 0).id;
+    let index = top_row(&s, selected, true);
+    s.execute("appearance.duplicateItem", &json!({"id": back.0, "index": index})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": back.0, "index": index, "color": "#ff0000"})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected.0, group.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": index})).unwrap();
+
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    let opacity = |id, at| d.node(id).unwrap().appearance.fill_at(Some(at)).unwrap().opacity;
+    assert_eq!(opacity(selected, index), 0.4);
+    assert_eq!(opacity(back, index + 1), 0.4);
+    assert_eq!(opacity(back, index), 1.0);
+}
+
 /// Apply Fill to Stroke on two marks whose strokes already have their fills, while the series stores the front mark's
 /// stroke: the back mark's stroke is taken first and the front mark's after it, so the graph ends up storing what it
 /// stored before. The document and its undo history stay as they are.
@@ -6494,6 +6724,238 @@ fn a_symbol_pasted_twice_with_a_graph_the_document_draws_again_is_added_once() {
     let names: Vec<&str> = d.symbols.iter().map(|x| x.name.as_str()).filter(|n| n.starts_with("Chart")).collect();
     assert_eq!(names, ["Chart"]);
     assert_eq!(columns(&s), [2, 2, 2, 2], "drawn with the document's Coin");
+}
+
+/// The same with an object linked to a graphic style beside the graph: the link names the style by
+/// its id in each document, so it does not make the symbols differ.
+#[test]
+fn a_redrawn_symbol_with_a_graphic_style_pasted_twice_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let square = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Linked", "id": square})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0, square]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let mut styled = false;
+    s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| styled |= n.extras().graphic_style.is_some());
+    assert!(styled, "the pasted symbol keeps its style link");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Chart"]);
+}
+
+/// A document's symbol that holds the copied art as it was drawn before is not the pasted symbol,
+/// whose graph the paste draws with the document's design.
+#[test]
+fn a_pasted_symbol_the_document_draws_again_is_not_one_that_shows_the_copied_design() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The other document's design took another fill since its symbol was drawn.
+    s.execute("document.open", &json!({"name": "other.vectorcraft", "dataBase64": saved})).unwrap();
+    let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut d.graph_designs[0].art).appearance.set_fill(red.clone());
+    let is_red = |s: &Session, name: &str| {
+        let mut found = false;
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == name).unwrap().art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
+        found
+    };
+    for _ in 0..2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["Chart", "Chart 2"]);
+        assert!(!is_red(&s, "Chart") && is_red(&s, "Chart 2"), "only the pasted symbol is drawn with the document's design");
+    }
+}
+
+/// The same after the document is saved and opened again, which gives the symbol's objects new ids,
+/// with an Objects on Path group, which names its objects by id, beside the graph.
+#[test]
+fn a_redrawn_symbol_of_objects_on_a_path_pasted_again_after_reopening_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let square =
+        |s: &mut Session, x: u32| s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let (path, a, b) = (square(&mut s, 10), square(&mut s, 40), square(&mut s, 70));
+    let on_path = s.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0, on_path]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    // The document's "Coin" is other art, and its own squares hold the ids of the symbol's objects.
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_design(&mut s, "Coin");
+    while square(&mut s, 10) <= instance {}
+    s.execute("edit.paste", &json!({})).unwrap();
+    let on_path_ids = |s: &Session| {
+        let mut found = None;
+        s.doc().unwrap().doc.symbols.iter().find(|x| x.name == "Chart").unwrap().art.walk(&mut |n| {
+            found = found.or(n.extras().objects_on_path.as_ref().map(|o| o.path));
+        });
+        found.unwrap()
+    };
+    let before = on_path_ids(&s);
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    s.execute("document.open", &json!({"name": "again.vectorcraft", "dataBase64": saved})).unwrap();
+    assert_ne!(on_path_ids(&s), before, "opening the file gives the symbol's objects new ids");
+    s.execute("edit.paste", &json!({})).unwrap();
+    let names: Vec<&str> = s.doc().unwrap().doc.symbols.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Chart"]);
+}
+
+/// The design the first paste added is the copied one, whatever ids its art took, so the second
+/// paste keeps the graph's art as it was copied too.
+#[test]
+fn a_graph_pasted_twice_with_the_design_it_brings_keeps_its_art() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    // An edit of the graph's art that drawing the graph again would not keep.
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    s.edit("Name", |d, _| {
+        if let Some(n) = d.node_mut(mark) {
+            n.name = Some("Mine".into());
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    for paste in ["first", "second"] {
+        s.execute("edit.paste", &json!({})).unwrap();
+        let st = s.doc().unwrap();
+        let pasted = st.selection.objects.to_vec()[0];
+        let name = series(st.doc.node(pasted).unwrap(), 0).children().unwrap()[0].name.clone();
+        assert_eq!(name.as_deref(), Some("Mine"), "the {paste} paste does not draw the graph again");
+    }
+}
+
+#[test]
+fn a_pasted_symbol_keeps_edited_graph_art_when_the_design_has_other_ids() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&s.doc().unwrap().doc));
+    let mark = series(s.doc().unwrap().doc.node(id).unwrap(), 0).children().unwrap()[0].id;
+    s.edit("Name", |d, _| {
+        d.node_mut(mark).unwrap().name = Some("Mine".into());
+        Ok(())
+    })
+    .unwrap();
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("document.open", &json!({"name": "unedited.vectorcraft", "dataBase64": saved})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = d.graph_designs[0].art.clone();
+    let reid = d.reid(&art);
+    d.graph_designs[0].art = std::sync::Arc::new(reid);
+    assert_ne!(d.graph_designs[0].art.id, art.id);
+    s.execute("edit.paste", &json!({})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let marks: Vec<_> = d
+        .symbols
+        .iter()
+        .filter(|x| x.name.starts_with("Chart"))
+        .map(|x| {
+            let graph = graphs_in(&x.art).remove(0);
+            series(&graph, 0).children().unwrap()[0].name.clone()
+        })
+        .collect();
+    assert_eq!(marks.len(), 2);
+    assert_ne!(marks[0].as_deref(), Some("Mine"));
+    assert_eq!(marks[1].as_deref(), Some("Mine"));
+}
+
+#[test]
+fn a_symbol_pasted_twice_with_a_pattern_used_only_by_its_graph_design_is_added_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let tile = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.pattern.make", &json!({"name": "Dots", "edit": false, "ids": [tile]})).unwrap();
+    save_coin_design(&mut s);
+    let id = graph(&mut s, "column");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    // The design's fill changed since the graph was drawn, so only the design uses Dots.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    std::sync::Arc::make_mut(&mut d.graph_designs[0].art).appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots"));
+    let uses_pattern = |n: &vectorcraft_doc::Node, name: &str| {
+        let mut found = false;
+        n.walk(&mut |m| found |= vectorcraft_doc::pattern::uses_pattern(m, Some(name)));
+        found
+    };
+    assert!(!uses_pattern(d.node(id).unwrap(), "Dots"));
+    let design = d.graph_designs[0].art.clone();
+    let saved = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(d));
+    let instance = s.execute("symbol.new", &json!({"name": "Chart", "ids": [id.0]})).unwrap()["id"].as_u64().unwrap();
+    // The rectangle brings Dots along even when the destination keeps its own Coin design.
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [rect], "swatch": "Dots"})).unwrap();
+    s.execute("select.set", &json!({"ids": [instance, rect]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    let check_paste = |s: &Session, pattern: &str| {
+        let st = s.doc().unwrap();
+        let selected = st.selection.objects.to_vec();
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|id| matches!(&st.doc.node(*id).unwrap().kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Chart")));
+        assert!(selected.iter().any(|id| {
+            let n = st.doc.node(*id).unwrap();
+            matches!(n.kind, NodeKind::Path { .. }) && uses_pattern(n, pattern)
+        }));
+    };
+    check_paste(&s, "Dots");
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.symbols.len(), 1);
+    assert!(d.pattern("Dots 2").is_none());
+    assert!(!uses_pattern(&d.symbols[0].art, "Dots"), "pasting into the source keeps the graph's art");
+    s.execute("document.open", &json!({"name": "other.vectorcraft", "dataBase64": saved})).unwrap();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    assert!(crate::cmd::clipboard::resources::same_but_ids(std::slice::from_ref(&design), std::slice::from_ref(&d.graph_designs[0].art)));
+    let pattern = d.patterns.iter_mut().find(|p| p.name == "Dots").unwrap();
+    std::sync::Arc::make_mut(&mut pattern.art[0]).appearance.set_fill(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)));
+    assert!(d.pattern("Dots 2").is_none());
+    for _ in 0..2 {
+        s.execute("edit.paste", &json!({})).unwrap();
+        check_paste(&s, "Dots 2");
+        let d = &s.doc().unwrap().doc;
+        assert!(d.pattern("Dots 2").is_some());
+        assert_eq!(d.patterns.iter().filter(|p| p.name.starts_with("Dots")).count(), 2);
+        assert_eq!(d.graph_designs.len(), 1);
+        assert!(uses_pattern(&d.graph_designs[0].art, "Dots"));
+        let charts: Vec<_> = d.symbols.iter().filter(|x| x.name.starts_with("Chart")).collect();
+        assert_eq!(charts.len(), 1);
+        assert!(uses_pattern(&charts[0].art, "Dots"), "the graph was drawn with the document's design");
+        assert!(!uses_pattern(&charts[0].art, "Dots 2"));
+    }
 }
 
 #[test]

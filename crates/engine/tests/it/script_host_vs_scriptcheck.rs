@@ -64,11 +64,13 @@ const OUTSIDE: &[(&str, &str, &str)] = &[
 /// and the matrix functions return new records. `app.copy` and `app.cut` fill VectorCraft's
 /// clipboard, which the desktop app offers to other apps after the run as Edit › Copy does.
 const INSIDE: &[(&str, &str)] = &[
-    ("", "$ %vcPaletteEvent File Folder UnitValue Window alert confirm localize prompt toSource"),
+    ("", "$ %vcPaletteEvent File Folder ScriptUI ScriptUIGraphics UnitValue Window alert confirm localize prompt toSource"),
     ("Window.", "__vcPaletteEvent alert confirm length prompt prototype"),
     ("%vcPaletteEvent.", "length"),
-    ("Window.prototype.", "add addEventListener center close constructor findElement hide remove removeEventListener show update"),
+    ("Window.prototype.", "add addEventListener center close constructor findElement graphics hide remove removeEventListener show update"),
     ("Object.prototype.", "reflect toSource"),
+    ("ScriptUI.", "FontStyle newFont"),
+    ("ScriptUIGraphics.", "BrushType PenType"),
     ("UnitValue.", "baseUnit baseUnit= length prototype"),
     ("UnitValue.prototype.", "as baseUnit baseUnit= constructor convert toString type type= value value="),
     ("localize.", "length"),

@@ -4,7 +4,7 @@
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft::behavior::{CanvasView, Input, Metrics, Sense};
@@ -242,7 +242,8 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         if crate::print::ppd_retry_due(app.canvas.print_tiling_failed, now) {
             app.canvas.print_tiling = None;
         }
-        let pages = cached(&mut app.canvas.print_tiling, (key, stamp), || {
+        let trim = vectorcraft_render::effects::stroke::trim_key();
+        let pages = cached(&mut app.canvas.print_tiling, (key, stamp, trim), || {
             let result = vectorcraft_engine::cmd::printtiling::pages(&st.doc);
             app.canvas.print_tiling_failed = (ppd.is_some() && result.is_err()).then_some(now);
             result.unwrap_or_default()
@@ -260,6 +261,16 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     }
     if slices_gate {
         let layout = cached(&mut app.canvas.slices, key, || st.doc.slice_layout());
+        // A single explicit slice needs only one membership check. For multiple slices, index the
+        // selection once rather than scanning it separately for each slice (auto slices have no id).
+        let selected = layout
+            .iter()
+            .filter_map(|a| a.id)
+            .nth(1)
+            .is_some()
+            .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
+        let is_selected =
+            |id| selected.as_ref().map_or_else(|| st.selection.slices.contains(&id) || st.selection.objects.contains(&id), |ids| ids.contains(&id));
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -271,7 +282,7 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(|id| st.selection.slices.contains(&id) || st.selection.objects.contains(&id)) {
+            if a.id.is_some_and(is_selected) {
                 m.slice_selected.push(a.number);
             }
         }
@@ -283,12 +294,18 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
 /// is the active document's ([`super::plugin_overlays`]); kept in [`crate::CanvasCache::plugin_overlays`].
 fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
     let uid = app.session.active().map(|st| st.uid as usize);
-    let frame = app.canvas.shown.as_ref().filter(|_| uid.is_some() && app.canvas.key.as_ref().map(|k| k.doc) == uid);
-    let Some((doc, opts)) = frame else {
+    let key = app.canvas.key.as_ref().filter(|key| Some(key.doc) == uid);
+    let Some(((doc, opts), key)) = app.canvas.shown.as_ref().zip(key) else {
         app.canvas.plugin_overlays = None;
         return Vec::new();
     };
-    let o = super::plugin_overlays::PluginOverlays::of_frame(app.canvas.plugin_overlays.take(), doc, opts, OVERLAY_MAX_ANCHORS);
+    let o = super::plugin_overlays::PluginOverlays::of_frame(
+        app.canvas.plugin_overlays.take(),
+        doc,
+        opts,
+        key.trim_inner_stroke_lobes,
+        OVERLAY_MAX_ANCHORS,
+    );
     let shown = o.overlays().cloned().collect();
     app.canvas.plugin_overlays = Some(o);
     shown

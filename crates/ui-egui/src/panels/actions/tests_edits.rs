@@ -158,7 +158,7 @@ fn create_new_set_names_a_set_that_recordings_go_into() {
 }
 
 /// `ui.action.rename` renames the action at its set and action indexes and refuses a missing
-/// index or a name with nothing but spaces, renaming nothing.
+/// index, a name with nothing but spaces or the name of an action in any set, renaming nothing.
 #[test]
 fn rename_action_renames_one_action_and_refuses_bad_params() {
     let mut app = app_with_sets();
@@ -175,7 +175,15 @@ fn rename_action_renames_one_action_and_refuses_bad_params() {
     }
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "   "})).unwrap_err(), "name is empty");
     assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0})).unwrap_err(), "name is empty");
+    let other_set = action_names(&app, 0).remove(0);
+    for name in ["Nudge Again", " Nudge Again ", &other_set] {
+        for command in [RENAME_ACTION, ACTION_OPTIONS] {
+            let error = app.run(command, json!({"set": 1, "action": 0, "name": name})).unwrap_err();
+            assert_eq!(error, "an action with this name already exists", "{command} {name}");
+        }
+    }
     assert_eq!(action_names(&app, 1), ["Push", "Nudge Again"], "a refused rename renames nothing");
+    assert_eq!(app.run(RENAME_ACTION, json!({"set": 1, "action": 0, "name": "Push"})).unwrap(), json!({"name": "Push"}), "its own name");
 }
 
 /// OK in Action Options or Set Options whose `set` or `action` field `ui.dialog.set` changed to
@@ -430,6 +438,8 @@ fn reset_append_adds_the_built_in_set_with_a_free_number_and_keeps_the_rest() {
     assert_eq!(app.run(RESET, json!({"mode": "append"})).unwrap(), json!({"changed": true, "mode": "append", "set": 3}));
     assert_eq!(set_names(&app), ["Default Actions", "Mine", "Default Actions 3", "Default Actions 2"]);
     assert_eq!(counts(&app), [5, 2, 0, 6], "the sets there were stay as they were, the built-in actions are added");
+    let names: Vec<&str> = app.ui.actions.actions().iter().map(|action| action.name.as_str()).collect();
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len(), "every action has a name of its own: {names:?}");
     assert_eq!(current_set(&app), None, "still no current set");
     select_set(&mut app, "Mine");
     crate::dialogs::action_batch::open(&mut app, 1, 0).unwrap();
@@ -898,6 +908,47 @@ fn collect_for_export_menu_items_insert_engine_steps() {
     }
 }
 
+/// An inserted Ungroup step holds `includeClipGroups` as Ungroup Keeps Clipping Masks sets it at insertion, and
+/// plays that way whatever the preference is at playback.
+#[test]
+fn an_inserted_ungroup_step_holds_the_ungroup_keeps_clipping_masks_setting() {
+    for on in [false, true] {
+        let (mut app, _, ids) = app_with_two_rectangles();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.ungroup"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.ungroup".to_string(), json!({"includeClipGroups": !on}))]);
+        app.run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": !on})).unwrap();
+        let clip = app.run("object.clippingMask.make", json!({"ids": ids})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [clip]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let kept = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(clip)).is_some();
+        assert_eq!(kept, on, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
+/// An inserted Object › Repeat › Release step holds `selectShapesOnly` as Select Only the Shapes When Releasing a
+/// Repeater sets it at insertion, and selects that way whatever the preference is at playback.
+#[test]
+fn an_inserted_repeat_release_step_holds_the_select_only_the_shapes_setting() {
+    for on in [false, true] {
+        let (mut app, _) = app_with_three_moves();
+        let shape = app.session.active().unwrap().selection.objects[0].0;
+        let boundary = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 200, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        clear_steps(&mut app, 0, 0);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": on})).unwrap();
+        app.run(INSERT_MENU_ITEM, json!({"set": 0, "action": 0, "command": "object.repeat.release"})).unwrap();
+        assert_eq!(steps(&app, 0, 0), [("object.repeat.release".to_string(), json!({"selectShapesOnly": on}))]);
+        app.run("prefs.set", json!({"key": "repeaterReleaseSelectsShapes", "value": !on})).unwrap();
+        let repeater = app.run("object.repeater.make", json!({"ids": [shape, boundary], "boundary": boundary})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [repeater]})).unwrap();
+        play(&mut app, 0, 0).unwrap();
+        let selected: BTreeSet<u64> = app.session.active().unwrap().selection.objects.iter().map(|id| id.0).collect();
+        let want = if on { BTreeSet::from([shape]) } else { BTreeSet::from([shape, boundary]) };
+        assert_eq!(selected, want, "inserted with the preference {}", if on { "on" } else { "off" });
+    }
+}
+
 /// Batch… refuses an action with an included View menu step, which acts on a document window,
 /// and plays one whose View menu step is excluded.
 #[test]
@@ -968,8 +1019,8 @@ fn insert_menu_item_refuses_what_no_menu_item_runs_and_changes_nothing() {
 /// A listed menu item runs from the menu what its step runs in playback: the click opens no
 /// dialog, and it journals the item's own command with the params its step holds. An Object ›
 /// Align item's step holds the Align To choice that the click sends, an Effect › Pathfinder
-/// item's step holds the Pathfinder Options that the click applies, and the app adds the active
-/// artboard to both.
+/// item's step holds the Pathfinder Options that the click applies, and a command that journals
+/// stroke trimming holds that setting. The app adds the active artboard to both.
 #[test]
 fn every_listed_menu_item_runs_from_the_menu_what_its_step_holds() {
     // The View menu's proof items change the whole process's proof view.
@@ -1008,6 +1059,23 @@ fn an_inserted_align_item_keeps_the_align_to_of_its_insertion() {
     let steps = steps(&app, 0, 0);
     assert_eq!(steps[3], ("object.align".to_string(), json!({"horizontal": "left", "to": "artboard"})));
     assert_eq!(steps[4], ("object.align".to_string(), json!({"horizontal": "left", "to": "selection"})));
+}
+
+/// Each inserted Outline Stroke item keeps the trimming setting in force when it was inserted.
+#[test]
+fn an_inserted_outline_stroke_item_keeps_the_trimming_of_its_insertion() {
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let (mut app, _) = app_with_three_moves();
+    let command = "object.path.outlineStroke";
+    let item = json!({"set": 0, "action": 0, "command": command});
+    with_trim_inner_lobes(true, || app.run(INSERT_MENU_ITEM, item.clone()).unwrap());
+    with_trim_inner_lobes(false, || {
+        app.run(INSERT_MENU_ITEM, item).unwrap();
+        let steps = steps(&app, 0, 0);
+        assert_eq!(steps[3], (command.to_string(), json!({"trimInnerStrokeLobes": true})));
+        assert_eq!(steps[4], (command.to_string(), json!({"trimInnerStrokeLobes": false})));
+    });
 }
 
 /// An Effect › Pathfinder item's step holds the Pathfinder Options in force at insertion, as the

@@ -1,7 +1,7 @@
 use super::output::{xml_attr_escape, xml_text};
 use super::{
     Affine, AppearanceItem, Arc, BTreeSet, BezPath, BlendMode, CharStyle, FillRule, FontDb, FontFace, GradientKind, HashMap, Justify, Node, NodeId,
-    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
+    NodeKind, Paint, PathData, Props, Rect, StrokeAlign, StrokeSpace, Styling, TextKind, TextObject, Writer, base64_encode, css, css_string, fmt_num,
     font_descriptor, xml_escape,
 };
 
@@ -55,6 +55,9 @@ impl Writer<'_> {
         // An inside or outside stroke is drawn on the glyph outlines instead
         // ([`Self::aligned_char_strokes`]): SVG strokes text centred only.
         if st.has_stroke() && !aligned(st) {
+            if vectorcraft_effects::stroke::trims_inner_lobes() {
+                self.warn("Strokes on type kept as text are written without trimming their inner lobes. Outlining the type keeps the trimmed look.");
+            }
             // Weight, cap, join, miter limit and dashes as for object strokes; a gradient spans
             // the text grown by half the weight, as on the canvas.
             let layer = st.stroke_layer();
@@ -103,16 +106,29 @@ impl Writer<'_> {
         if contour_text && !self.opts.outline_text {
             self.warn("type with contour gradient character paint is exported as outlines and images");
         }
+        let db = FontDb::global();
+        let lay = vectorcraft_text::layout(db, t);
+        let has_overrides = !self.opts.outline_text
+            && t.file_fonts.is_some()
+            && lay.glyphs.iter().any(|g| {
+                db.is_file_font(g.font_id) && t.runs.get(g.run).is_some_and(|r| vectorcraft_text::OtFeatures::has_file_ligature_override(&r.style))
+            });
+        let retained_boundaries = has_overrides && uses_retained_boundaries(db, t, &lay);
+        if retained_boundaries {
+            self.warn("type with retained PDF glyph boundaries is exported as outlines");
+        }
         let outlined = self.opts.outline_text
             || t.vertical
             || !t.ruby.is_empty()
             || t.stacks_warichu()
             || (inline && matches!(t.kind, TextKind::OnPath { .. }))
             || contour_text
-            || unwritable;
+            || unwritable
+            || retained_boundaries;
         // Every writer below draws this one layout of the type.
-        let db = vectorcraft_text::FontDb::global();
-        let lay = vectorcraft_text::layout(db, t);
+        if lay.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let chars = |w: &mut Self, n: &Node| if outlined { w.text_outlines(n, t, &lay) } else { w.text(n, t, &lay) };
         let painted = n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none());
         // Live type with an inside or outside character stroke writes that stroke apart from the
@@ -469,9 +485,12 @@ impl Writer<'_> {
     fn glyphs_path(&mut self, path: &BezPath, appearance: vectorcraft_doc::Appearance, bounds: Rect, scale: Option<StrokeScale>) {
         // The text group, rather than any individual piece, owns the object identity.
         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
+        // Character strokes are outlined in text space before the instance transforms them.
+        let saved_stroke_space = std::mem::replace(&mut self.stroke_space, StrokeSpace::Text);
         let path = PathData::from_bezpath(path);
         let glyphs = Node::path(NodeId(u64::MAX), path.clone(), appearance);
         self.glyph_shape(&glyphs, &path, bounds, scale.and_then(|s| s.outline_scale));
+        self.stroke_space = saved_stroke_space;
         self.suppress_identity = suppressed;
     }
 
@@ -699,6 +718,17 @@ impl Writer<'_> {
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }
+}
+
+fn uses_retained_boundaries(db: &FontDb, text: &TextObject, layout: &vectorcraft_text::TextLayout) -> bool {
+    use vectorcraft_text::{FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE};
+    let mut svg_text = text.clone();
+    for run in &mut svg_text.runs {
+        run.style.features.retain(|tag| !matches!(tag.as_str(), FILE_LIGATURE | FILE_NO_LIGATURE | FILE_DISCRETIONARY_LIGATURE));
+    }
+    let svg = vectorcraft_text::layout(db, &svg_text);
+    let geometry = |g: &vectorcraft_text::PositionedGlyph| (g.font_id, g.gid, g.byte, g.len, g.origin, g.advance);
+    !layout.glyphs.iter().map(geometry).eq(svg.glyphs.iter().map(geometry))
 }
 
 /// Does a character style stroke inside or outside its glyphs (not centred)?

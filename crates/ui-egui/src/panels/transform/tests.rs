@@ -141,7 +141,7 @@ fn rotate_bounding_box_menu_item_turns_the_box_by_the_dialog_angle() {
 }
 
 /// A live rectangle's Rectangle Properties show one Corner menu for all four corners while Corner
-/// Radius is linked, blank when the corners' kinds differ, and one per corner when it is unlinked.
+/// Radius is linked, mixed when the corners' kinds differ, and one per corner when it is unlinked.
 #[test]
 fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     let mut app = new_app();
@@ -149,11 +149,12 @@ fn a_rectangle_shows_linked_and_unlinked_corner_types() {
     set_pref(&mut app, "singleCornerRadius", true);
     let mut p = panel(app);
     assert!(p.shows("Corner") && !p.shows("Top Left Corner"));
-    assert_eq!(p.value("Corner").map(|s| s.is_empty()), Some(false), "one kind: the menu reads it");
-    // Kinds that differ leave the linked menu blank.
+    assert!(p.value("Corner").is_some_and(|s| !s.is_empty() && s != "Mixed"), "one kind: the menu reads it");
+    // Kinds that differ leave the linked menu with no kind: it reads as mixed.
     p.app().run("object.setLiveShape", json!({"kind": "chamfer", "corners": [2]})).unwrap();
     p.frame();
-    assert!(p.shows("Corner") && blank(p.value("Corner")));
+    assert!(p.shows("Corner"));
+    assert_eq!(p.value("Corner").as_deref(), Some("Mixed"));
     set_pref(&mut p.app(), "singleCornerRadius", false);
     p.frame();
     assert!(!p.shows("Corner") && p.shows("Top Left Corner") && p.shows("Bottom Left Corner"));
@@ -690,6 +691,33 @@ fn a_selected_guide_uses_the_final_angle_in_one_frame() {
     let [g] = &st.doc.ruler_guides()[..] else { panic!("the guide stays one ruler guide") };
     assert!(g.slant().is_some_and(|a| (a - 2.0).abs() < 0.01), "the guide runs at 2°: {g:?}");
     assert_eq!(undo_depth(&app), depth + 1, "one undo step for both increments");
+}
+
+#[test]
+fn a_selected_guide_shows_and_sets_its_absolute_angle() {
+    for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
+        let mut app = new_app();
+        app.run("guide.add", json!({"vertical": true, "pos": 100})).unwrap();
+        app.run("guide.select", json!({"indexes": [0]})).unwrap();
+        let mut p = Panel::new(app, draw);
+        assert_eq!(degrees(&p, "Angle"), Some(90.0), "{name}: an upright guide is at 90° from horizontal");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: Rotate remains a relative increment");
+        let depth = undo_depth(&p.app());
+        p.type_into("Angle", "30");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(30.0), "{name}: the field reads the new orientation");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: setting an orientation is one undo step");
+        p.type_into("Angle", "210");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: the same undirected line needs no edit");
+        p.type_into("Angle", "-15");
+        p.frame();
+        assert_eq!(degrees(&p, "Angle"), Some(-15.0), "{name}: the new value is absolute, not incremental");
+        p.app().run("guide.add", json!({"pos": 200, "vertical": false})).unwrap();
+        p.app().run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        p.frame();
+        assert!(!p.enabled("Angle"), "{name}: multiple guides have no single angle property");
+        assert!(p.enabled("Rotate"), "{name}: relative rotation of several guides is still available");
+    }
 }
 
 /// Escape in a guide Rotate field drops its typed angle and leaves another interaction's preview running.

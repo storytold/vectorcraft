@@ -8,7 +8,8 @@
 //!   a PDF, without the editing data.
 //! - Object `n` is the data dictionary: `<< /LastModified (D:…) /Private m 0 R >>`.
 //! - Object `m` holds `AIMetaData` (a stream of the data's header comments), `AIPrivateData1` …
-//!   `AIPrivateDataN` (the data in streams of [`PRIVATE_CHUNK`] bytes, the last one shorter),
+//!   `AIPrivateDataN` (`AIPDFPrivateData1` … `AIPDFPrivateDataN` for editable PDFs),
+//!   in streams of [`PRIVATE_CHUNK`] bytes, the last one shorter,
 //!   `ContainerVersion`, `CreatorVersion`, `NumBlock` (N), `RoundtripStreamType` and
 //!   `RoundtripVersion`. Every stream has a `/Length` and no filter: the data comes compressed.
 
@@ -35,6 +36,8 @@ pub struct PrivateData {
     pub creator_version: u32,
     pub roundtrip_version: u32,
     pub roundtrip_stream_type: u32,
+    /// Use the stream keys for an editable PDF. The .ai keys imply AI-specific page import.
+    pub editable_pdf: bool,
 }
 
 /// `pdf` with `p` in every page's `PieceInfo`, dated `modified` (Unix seconds, UTC).
@@ -50,8 +53,9 @@ pub(crate) fn add(pdf: Vec<u8>, p: &PrivateData, modified: i64) -> Result<Vec<u8
     let metadata = patch.add_object(stream(&p.metadata));
     let blocks: Vec<u32> = p.data.chunks(PRIVATE_CHUNK).map(|c| patch.add_object(stream(c))).collect();
     let mut private = format!("<< /AIMetaData {metadata} 0 R");
+    let key = if p.editable_pdf { "AIPDFPrivateData" } else { "AIPrivateData" };
     for (i, n) in blocks.iter().enumerate() {
-        let _ = write!(private, " /AIPrivateData{} {n} 0 R", i + 1);
+        let _ = write!(private, " /{key}{} {n} 0 R", i + 1);
     }
     let _ = write!(
         private,
@@ -100,6 +104,7 @@ mod tests {
             creator_version: 30,
             roundtrip_version: 24,
             roundtrip_stream_type: 2,
+            editable_pdf: false,
         }
     }
 
@@ -117,6 +122,24 @@ mod tests {
         assert!(!text.contains("/AIPrivateData4"));
         assert_eq!(text.matches("/LastModified (D:").count(), 2, "the page's and the data dictionary's");
         assert!(text.contains(&format!("<< /Length {PRIVATE_CHUNK} >>")) && text.contains("<< /Length 10 >>"));
+    }
+
+    #[test]
+    fn editable_pdf_streams_return_the_complete_payload_in_order() {
+        let private = PrivateData { editable_pdf: true, ..data(PRIVATE_CHUNK * 2 + 10) };
+        let expected = private.data.clone();
+        let opts = PdfOptions { private_data: Some(private), ..PdfOptions::uncompressed() };
+        let pdf = export(&Document::new(200.0, 100.0), &opts).unwrap();
+        assert!(String::from_utf8_lossy(&pdf).contains("/AIPDFPrivateData3 "));
+        let opened = crate::open_pdf(&pdf, None).unwrap();
+        let actual = opened
+            .read_illustrator_data(|reader| {
+                let mut data = Vec::new();
+                reader.read_to_end(&mut data).unwrap();
+                data
+            })
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

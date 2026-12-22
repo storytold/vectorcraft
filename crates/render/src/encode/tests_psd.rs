@@ -595,6 +595,32 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     assert!(records.iter().all(|r| r.type_tool.is_none()));
 }
 
+/// All Caps type is a type layer when its font has the capitals it is drawn in, whether or not the
+/// font has the letters as typed; with a capital from another font it stays pixels.
+#[test]
+fn all_caps_type_is_a_type_layer_when_its_font_has_the_capitals() {
+    let style = vectorcraft_doc::CharStyle::default();
+    let face = vectorcraft_text::FontDb::global().face(&style.font_family, &style.font_style).unwrap();
+    let find = |typed: bool, capital: bool| {
+        (0x80..0x3000u32)
+            .filter_map(char::from_u32)
+            .find(|&c| {
+                let mut up = c.to_uppercase();
+                up.len() == 1 && face.covers(c) == typed && up.next().is_some_and(|u| u != c && face.covers(u) == capital)
+            })
+            .unwrap_or_else(|| panic!("no letter with typed {typed} and capital {capital} in {}", face.family))
+    };
+    for (c, all_caps, editable) in
+        [(find(false, true), true, true), (find(false, true), false, false), (find(true, false), true, false), (find(true, false), false, true)]
+    {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let t = type_node(&mut b, (20.0, 40.0), &c.to_string(), |t| t.runs[0].style.all_caps = all_caps);
+        b.add(t);
+        let file = export(&b.build(), &opts(PsdOptions { preserve_text: true, ..PsdOptions::default() }));
+        assert_eq!(parse(&file).records.iter().any(|r| r.type_tool.is_some()), editable, "{c:?}, All Caps {all_caps}");
+    }
+}
+
 #[test]
 fn vertical_type_and_maximum_editability() {
     let mut b = DocBuilder::new(100.0, 60.0);

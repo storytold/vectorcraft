@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -151,6 +187,28 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 /// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
 #[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
+#[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
     let (first, second) = (group_at(&mut app, 20.0), group_at(&mut app, 160.0));
@@ -195,6 +253,26 @@ fn one_group_offers_ungroup_and_isolate_group() {
     assert!(!panel.shows("Unite") && !panel.shows("Make Clipping Mask"), "one group");
 }
 
+/// A clip group offers Ungroup while Ungroup Keeps Clipping Masks is off, and not while it is on; a plain group
+/// selected with it still offers Ungroup.
+#[test]
+fn ungroup_keeps_clipping_masks_hides_ungroup_for_a_clip_group() {
+    let mut app = new_app();
+    let (art, mask) = (rect(&mut app, 20.0, 20.0, 80.0, 80.0), rect(&mut app, 30.0, 30.0, 40.0, 40.0));
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+
+    let mut panel = Panel::new(app, quick_action_buttons);
+    assert!(panel.shows("Ungroup"), "off: a clip group offers Ungroup");
+    panel.app().run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Ungroup"), "on: a clip group does not offer Ungroup");
+    let plain = group_at(&mut panel.app(), 200.0);
+    panel.app().run("select.set", json!({"ids": [clip, plain]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Ungroup"), "on: a plain group selected with it still offers Ungroup");
+}
+
 /// Several paths, or a compound path with another path, offer Group, Make Clipping Mask and Unite.
 /// Unite joins them in one undo step. A path selected with type does not offer Unite.
 #[test]
@@ -225,6 +303,80 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     panel.app().run("select.set", json!({"ids": [c, text]})).unwrap();
     panel.frame();
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
+}
+
+/// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
+/// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
+/// a compound shape take Add.
+#[test]
+fn the_unite_quick_action_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = new_app();
+        let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        Panel::new(app, quick_action_buttons)
+    };
+    let top = |panel: &Panel| {
+        let app = panel.app();
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut panel = two_squares();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 0), "a click unites into one path");
+
+    let mut panel = two_squares();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let members: Vec<_> = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().children().unwrap().iter().map(|n| n.id.0).collect()
+    };
+    panel.app().run("select.set", json!({"ids": members})).unwrap();
+    panel.app().run("object.compoundShape.setMode", json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    panel.frame();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&panel.app().session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 0), "with the setting on, Alt-click is permanent");
+
+    // Removed from the row, Unite in the More Quick Actions menu follows the setting too.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Unite"));
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Unite");
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "with the setting on, the menu's Unite makes a compound shape");
+
+    // The menu's Unite reads Alt from the click: an Alt released in the same frame, after the click, still counts.
+    let mut panel = two_squares();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    panel.click("More Quick Actions");
+    let at = panel.menu_item_center("Unite");
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true), button(false)]);
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "Alt-click on the menu's Unite makes a compound shape when Alt is up by the frame's end");
 }
 
 /// One selected clip group has Edit Clipping Path and Edit Contents at the top of the panel,
@@ -732,6 +884,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     let black = vectorcraft_color::Color::BLACK;
     assert_eq!(colors(&panel), [Some(black), None, Some(black)]);
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+}
+
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
 }
 
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
@@ -1273,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1504,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
@@ -2472,6 +2654,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     assert!(!panel.shows("Guides") && panel.shows("Width"));
 }
 
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
+}
+
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),
 /// with the group selected → the group.
 fn objects_on_path(app: &mut VectorcraftApp, y: f64, rotate: f64) -> Value {
@@ -3322,6 +3532,49 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
 }
 
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
+}
+
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
@@ -3755,6 +4008,97 @@ fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
     }
 }
 
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
+        }
+    }
+}
+
 #[test]
 fn canvas_press_uses_explicit_intensity_even_when_the_display_is_unchanged() {
     for (clear, expected) in [(false, 0.3), (true, 0.304)] {
@@ -3877,6 +4221,35 @@ fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
     assert!(panel.shows("Twirl Rate") && !panel.shows("Complexity"));
     panel.type_into("Twirl Rate", "-90");
     assert_eq!(panel.app().session.tool_options_of("twirl")["rate"].as_f64(), Some(-90.0));
+}
+
+#[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
 }
 
 #[test]

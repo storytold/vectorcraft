@@ -72,7 +72,7 @@ pub(crate) struct PasteAsk {
     /// The drawing and content generation the question was asked in.
     drawing: Option<(u64, u64)>,
     /// For a drop, the source drawing and content generation its node IDs came from.
-    drop_source: Option<(u64, u64)>,
+    drop_source: Option<(u64, u64, u64)>,
     /// The chain of a deferred paste (one that waits for its clipboard), which placing answers.
     deferred: Option<u64>,
 }
@@ -303,7 +303,7 @@ fn open_paste(app: &mut VectorcraftApp, command: &str, params: &Value, mismatche
     let drawing = app.session.active().map(|st| (st.uid, st.reverts));
     let drop_source = if command == DROP {
         let source_uid = params["sourceDocument"].as_u64();
-        app.session.documents().iter().find(|st| Some(st.uid) == source_uid).map(|st| (st.uid, st.reverts))
+        app.session.documents().iter().find(|st| Some(st.uid) == source_uid).map(|st| (st.uid, st.reverts, st.history_restores))
     } else {
         None
     };
@@ -425,16 +425,22 @@ fn pump_paste(app: &mut VectorcraftApp) {
 }
 
 /// OK: run the paste with the choice; any Swatch Conflict question comes next. An immediate paste
-/// is canceled if its destination is inactive or reverted, or if its drop source was reverted.
+/// is canceled if its destination is inactive or reverted, or if its drop source was reverted or
+/// restored through Undo or Redo, which can put different artwork under the same node IDs.
 /// When the profiles it would bring have changed since it asked, it asks about the new ones.
 fn paste_confirm(app: &mut VectorcraftApp, ask: PasteAsk, choice: Value) -> Result<Value, String> {
     if ask.deferred.is_none() && ask.drawing != app.session.active().map(|st| (st.uid, st.reverts)) {
         return Ok(json!({}));
     }
-    if let Some((uid, reverts)) = ask.drop_source
-        && app.session.documents().iter().any(|st| st.uid == uid && st.reverts != reverts)
+    if let Some((uid, reverts, history_restores)) = ask.drop_source
+        && let Some(source) = app.session.documents().iter().find(|st| st.uid == uid)
     {
-        return Err(tl!("The drawing dragged from was reverted.").into());
+        if source.reverts != reverts {
+            return Err(tl!("The drawing dragged from was reverted.").into());
+        }
+        if source.history_restores != history_restores {
+            return Err(tl!("The drawing dragged from changed through Undo or Redo.").into());
+        }
     }
     let params = with_choice(&ask.params, choice);
     // Without the answer, the paste asks again about what it brings now.
