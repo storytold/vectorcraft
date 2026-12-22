@@ -270,6 +270,40 @@ fn options_change_the_layout_as_one_step_and_nothing_changed_is_no_step() {
 }
 
 #[test]
+fn copy_rotation_turns_the_copies_as_one_step_and_refuses_more_than_a_turn() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(0.0), "off by default");
+    let copies = info(&mut s)["copies"].clone();
+    let before = undo_steps(&s);
+    let doc = s.doc().unwrap().doc.clone();
+    for bad in [json!(361), json!(-360.5), json!("30")] {
+        assert!(s.execute("object.repeater.options", &json!({"copyRotation": bad})).unwrap_err().to_string().contains("copyRotation"), "{bad}");
+    }
+    assert_eq!(s.doc().unwrap().doc, doc, "a refused value changes nothing");
+    assert_eq!(undo_steps(&s), before, "a refused value records no step");
+    let v = s.execute("object.repeater.options", &json!({"copyRotation": 45})).unwrap();
+    assert_eq!(v["changed"], 1);
+    assert_eq!(undo_steps(&s), before + 1);
+    let i = info(&mut s);
+    assert_eq!((i["copyRotation"].clone(), i["copies"].clone()), (json!(45.0), copies), "the option is set and the copy count stays the same");
+    assert_eq!(s.execute("object.repeater.options", &json!({"copyRotation": 45})).unwrap()["changed"], 0);
+    assert_eq!(undo_steps(&s), before + 1, "no change, no step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(0.0));
+    let (b, sq) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 0.0, 0.0, 10.0, 10.0));
+    select(&mut s, &[b, sq]);
+    let doc = s.doc().unwrap().doc.clone();
+    let before = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &json!({"copyRotation": 400})).unwrap_err().to_string().contains("copyRotation"));
+    assert_eq!(s.doc().unwrap().doc, doc, "a refused make changes nothing");
+    assert_eq!(undo_steps(&s), before, "a refused make records no step");
+    s.execute("object.repeater.make", &json!({"copyRotation": 15})).unwrap();
+    assert_eq!(info(&mut s)["copyRotation"], json!(15.0));
+}
+
+#[test]
 fn options_name_only_repeaters() {
     let mut s = session();
     let (boundary, _) = shapes(&mut s);

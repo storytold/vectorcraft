@@ -1,8 +1,8 @@
 use super::align::choice;
 use super::{
     Affine, Arc, Document, EngineError, LastTransform, Node, NodeId, NodeKind, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad,
-    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
-    selected_roots_to_transform,
+    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, outermost_once,
+    point_param, selected_roots_to_transform,
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use vectorcraft_doc::AngledGuides;
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
+use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -187,6 +188,79 @@ pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: boo
         vectorcraft_doc::pattern::transform_patterns_only(n, xf);
     }
     false
+}
+
+/// Transform Patterns without Transform Objects for characters: each object of `moves` has the
+/// pattern tiles on the characters of the type in it, and in the art of the opacity masks that move
+/// with it ([`MaskScope`]), moved by its transform on the canvas. [`transform_node`] with `objects`
+/// off moves the other tiles. A blend that turns a key turns the tiles on its characters too, so
+/// they take the transform where the key is stored.
+pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affine)]) {
+    /// Whether `n`, in the scope `outer`, has something to move on its characters or in its mask.
+    fn holds(n: &Node, outer: MaskScope) -> bool {
+        let scope = outer.at(n);
+        characters_use_pattern(n, None) || n.extras().mask.as_deref().is_some_and(|m| scope.moves(m) && holds_any(&m.art, scope.mask_art()))
+    }
+    fn holds_any(n: &Node, outer: MaskScope) -> bool {
+        holds(n, outer) || n.children().into_iter().flatten().any(|c| holds_any(c, outer.at(n)))
+    }
+    /// The objects at and under `n` with something to move, each with the scope around it.
+    fn holders(n: &Node, outer: MaskScope, found: &mut Vec<(NodeId, MaskScope)>) {
+        if holds(n, outer) {
+            found.push((n.id, outer));
+        }
+        for c in n.children().into_iter().flatten() {
+            holders(c, outer.at(n), found);
+        }
+    }
+    /// The same for the last of `lineage`, in mask art: each with its index path from the first and
+    /// how the blends in between place it.
+    fn find(lineage: &mut Vec<&Node>, path: &mut Vec<usize>, outer: MaskScope, found: &mut Vec<(Vec<usize>, Affine, MaskScope)>) {
+        let Some(n) = lineage.last().copied() else { return };
+        if holds(n, outer) {
+            found.push((path.clone(), vectorcraft_doc::hit::lineage_transform(lineage), outer));
+        }
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            lineage.push(c);
+            path.push(i);
+            find(lineage, path, outer.at(n), found);
+            path.pop();
+            lineage.pop();
+        }
+    }
+    fn shift(n: &mut Node, m: Affine, outer: MaskScope) {
+        transform_character_patterns(n, m);
+        let scope = outer.at(n);
+        let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|mask| scope.moves(mask)) else { return };
+        let mut found = vec![];
+        find(&mut vec![&*mask.art], &mut vec![], scope.mask_art(), &mut found);
+        for (path, frame, outer) in found {
+            let held = path.iter().try_fold(Arc::make_mut(&mut mask.art), |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
+            if let Some(held) = held {
+                shift(held, stored_transform_in(frame, m), outer);
+            }
+        }
+    }
+    let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
+    let mut typed = vec![];
+    for (id, m) in moves {
+        if let Some(n) = paths.get(id).and_then(|p| d.node_at(p)) {
+            let mut found = vec![];
+            holders(n, MaskScope::default(), &mut found);
+            typed.extend(found.into_iter().map(|(id, scope)| (id, *m, scope)));
+        }
+    }
+    if typed.is_empty() {
+        return;
+    }
+    let ids = || typed.iter().map(|(id, ..)| *id);
+    let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, ids()).into_iter().collect();
+    let paths = d.index_paths(ids());
+    for (id, m, scope) in &typed {
+        if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
+            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope);
+        }
+    }
 }
 
 pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
@@ -436,6 +510,10 @@ fn apply_transform_moving_guides(
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                 }
             }
+            if !objects && sc.patterns {
+                let moves: Vec<(NodeId, Affine)> = targets.iter().map(|id| (*id, xf)).collect();
+                transform_character_tiles(d, &moves);
+            }
             copied_keys.of_copies(&copies).hold(d);
             // Holding them makes any later change to them copy them first, which `moved_by` sees.
             if from.is_some() {
@@ -646,7 +724,9 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         return Ok(json!({ "warning": crate::cmd::brushsym::part_only().to_string() }));
     }
     let (ids, anchors) = match ids_param(p, "ids", "object.transform")? {
-        Some(v) => (outermost(&s.doc()?.doc, v), false),
+        // An object listed twice is copied twice, and without `copy` transforms once.
+        Some(v) if bool_or(p, "copy", false) => (outermost(&s.doc()?.doc, v), false),
+        Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
@@ -713,6 +793,16 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
     let (gx, gy) = (dx, dy);
     let (dx, dy) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
+    // The canvas records its resolved grid displacement so actions replay the move independently
+    // of the current snapping preference and Transform panel reference point.
+    let (dx, dy) = if crate::cmd::given(p, "gridDelta").is_some() {
+        let delta = point_param(p, "gridDelta")
+            .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
+            .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
+        (delta.x, delta.y)
+    } else {
+        (dx, dy)
+    };
     let objects = transforms_objects(p);
     if objects && !s.doc()?.selection.anchors.is_empty() {
         // When the anchors move by 0, the document and its undo history stay as they are.

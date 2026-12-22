@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::freeform::Freeform;
 use crate::{Color, ContourGradient};
 
+mod spot;
+pub use spot::SpotMix;
 mod spread;
 pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
 
@@ -294,6 +296,9 @@ fn lenient_repeats<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Err
 /// How far (display RGB, 0..1) the straight line between a Perceptual gradient's neighbouring
 /// expanded stops may stray from the perceptual mix: under half a colour level.
 const PERCEPTUAL_TOLERANCE: f32 = 0.4 / 255.0;
+/// How far (0..1) rounding an expanded stop's offset may change its mix position before
+/// [`curve_stops`] places it by the rounded offset.
+const ROUNDED_MIX: f32 = 1e-4;
 /// Most times each half of a Perceptual gradient's segment (either side of its midpoint) is
 /// halved to keep within [`PERCEPTUAL_TOLERANCE`].
 const PERCEPTUAL_DEPTH: u32 = 10;
@@ -309,59 +314,105 @@ const MAX_INK_TINTS: usize = 4096;
 /// at, to tell whether it moves steadily from one stop's lightness to the other's.
 const INK_MIX_STEPS: u32 = 64;
 
-/// The mix positions (0..1, after `v0`, before `v1`) between which display RGB mixed linearly
-/// stays within [`PERCEPTUAL_TOLERANCE`] of `method`'s mix of `a` and `b` (Perceptual, or around
-/// the hue wheel): the span halved where a straight line strays, at most [`PERCEPTUAL_DEPTH`]
-/// times, in order. A Perceptual mix is followed both as it shows and before conversion to the
-/// working RGB space, which the ink curves ([`Gradient::ink_tints`], [`Gradient::ink_mixes`]) take.
-fn perceptual_steps(method: GradientMethod, a: &Color, b: &Color, (v0, v1): (f32, f32), depth: u32, out: &mut Vec<f32>) {
-    let converted = method == GradientMethod::Perceptual && !crate::cms::rgb_is_srgb();
-    let at = |v: f32| {
-        let shown = method.mix(a, b, v).to_rgb();
-        [shown, if converted { perceptual_mix_display(a, b, v) } else { shown }]
-    };
+/// The mix positions (0..1, after `v0`, before `v1`) between which a straight line stays within
+/// [`PERCEPTUAL_TOLERANCE`] of the mix `at` gives, in each of its channels: the span halved where a
+/// straight line strays, until `depth` (1 for the first span) is `most`, in order.
+fn curve_steps<const N: usize>(at: &impl Fn(f32) -> [f32; N], (v0, v1): (f32, f32), depth: u32, most: u32, out: &mut Vec<f32>) {
     let (c0, c1) = (at(v0), at(v1));
     let stray = [0.25, 0.5, 0.75]
         .into_iter()
         .flat_map(|u: f32| {
             let c = at(v0 + (v1 - v0) * u);
-            (0..6).map(move |i| {
-                let (curve, k) = (i / 3, i % 3);
-                (c0[curve][k] + (c1[curve][k] - c0[curve][k]) * u - c[curve][k]).abs()
-            })
+            (0..N).map(move |i| (c0[i] + (c1[i] - c0[i]) * u - c[i]).abs())
         })
         .fold(0.0, f32::max);
-    if depth < PERCEPTUAL_DEPTH && stray > PERCEPTUAL_TOLERANCE {
+    if depth < most && stray > PERCEPTUAL_TOLERANCE {
         let m = (v0 + v1) / 2.0;
-        perceptual_steps(method, a, b, (v0, m), depth + 1, out);
+        curve_steps(at, (v0, m), depth + 1, most, out);
         out.push(m);
-        perceptual_steps(method, a, b, (m, v1), depth + 1, out);
+        curve_steps(at, (m, v1), depth + 1, most, out);
     }
 }
 
-/// The mix positions (`v`, 0..1) of the stops the curve of a gradient mixed by `method`
-/// (Perceptual, or around the hue wheel) has between stops `a` and `b`, in order:
-/// [`perceptual_steps`] on either side of the midpoint, and the midpoint (½).
-fn perceptual_mixes(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> Vec<f32> {
+/// The mix positions (`v`, 0..1) of the stops the mix `at` has between two stops, in order:
+/// [`curve_steps`] on either side of the midpoint, and the midpoint (½).
+fn curve_mixes<const N: usize>(at: &impl Fn(f32) -> [f32; N], most: u32) -> Vec<f32> {
     let mut vs = Vec::new();
-    perceptual_steps(method, &a.color, &b.color, (0.0, 0.5), 1, &mut vs);
+    curve_steps(at, (0.0, 0.5), 1, most, &mut vs);
     vs.push(0.5);
-    perceptual_steps(method, &a.color, &b.color, (0.5, 1.0), 1, &mut vs);
+    curve_steps(at, (0.5, 1.0), 1, most, &mut vs);
     vs
+}
+
+/// [`curve_mixes`] of a gradient mixed by `method` (Perceptual, or around the hue wheel) between
+/// stops `a` and `b`. A Perceptual mix is followed both as it shows and before conversion to the
+/// working RGB space, which the ink curves ([`Gradient::ink_tints`], [`Gradient::ink_mixes`]) take.
+fn perceptual_mixes(method: GradientMethod, a: &GradientStop, b: &GradientStop) -> Vec<f32> {
+    let converted = method == GradientMethod::Perceptual && !crate::cms::rgb_is_srgb();
+    let at = |v: f32| {
+        let shown = method.mix(&a.color, &b.color, v).to_rgb();
+        let [r, g, bl] = if converted { perceptual_mix_display(&a.color, &b.color, v) } else { shown };
+        [shown[0], shown[1], shown[2], r, g, bl]
+    };
+    curve_mixes(&at, PERCEPTUAL_DEPTH)
 }
 
 /// The offset of mix position `v` between stops `a` and `b`, placed through `a`'s midpoint
 /// (`v` = ½ at the midpoint) as [`Gradient::sample`] maps it.
 fn curve_offset(a: &GradientStop, b: &GradientStop, v: f32) -> f32 {
     let m = a.midpoint.clamp(0.01, 0.99);
-    let u = if v == 0.5 {
-        a.midpoint
-    } else if v < 0.5 {
-        2.0 * v * m
-    } else {
-        m + (v - 0.5) * 2.0 * (1.0 - m)
-    };
+    let u = if v < 0.5 { 2.0 * v * m } else { m + (v - 0.5) * 2.0 * (1.0 - m) };
     a.offset + (b.offset - a.offset) * u
+}
+
+/// Whether a stop added at `t` between stops `a` and `b` leaves both stops their own offsets.
+/// Between stops a few float steps apart, [`curve_offset`] can round to one of theirs, and
+/// [`Gradient::sample`] would give the added stop's color there. Stops that share an offset or run
+/// backwards have no room between them, so any `t` does.
+fn apart_from_ends(a: &GradientStop, b: &GradientStop, t: f32) -> bool {
+    a.offset >= b.offset || (a.offset < t && t < b.offset)
+}
+
+/// The stops at mix positions `mixes` (in order) between stops `a` and `b`: the offset, the mix
+/// position there and whether the stop stands for the midpoint (½). Between stops so close that
+/// rounding an offset changes its mix position by more than [`ROUNDED_MIX`], a position gives the
+/// offsets on either side of it, each with the mix position [`Gradient::sample`] has there, so
+/// straight lines between the stops follow the curve at every offset. The midpoint alone gives one
+/// stop when it is centered or `a` and `b` have the same color and opacity: the mix is one
+/// straight line then. No two stops share an offset or have one of `a`'s or `b`'s
+/// ([`apart_from_ends`]).
+fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32, f32, bool)> {
+    if a.offset >= b.offset {
+        return mixes.into_iter().map(|v| (curve_offset(a, b, v), v, v == 0.5)).collect();
+    }
+    let one = mixes.len() == 1 && (a.midpoint == 0.5 || (a.color == b.color && a.opacity == b.opacity));
+    let mut stops: Vec<(f32, f32, bool)> = Vec::with_capacity(mixes.len());
+    let mut add = |t: f32, v: f32, mid: bool| {
+        if !apart_from_ends(a, b, t) {
+            return;
+        }
+        if stops.last().is_none_or(|s| s.0 < t) {
+            stops.push((t, v, mid));
+        } else if mid && let Some(s) = stops.iter_mut().rev().find(|s| s.0 == t) {
+            s.2 = true;
+        }
+    };
+    for v in mixes {
+        let (t, mid) = (curve_offset(a, b, v), v == 0.5);
+        let there = mix_position(a, b, t);
+        if (there - v).abs() <= ROUNDED_MIX {
+            add(t, v, mid);
+        } else if one {
+            add(t, there, mid);
+        } else if there < v {
+            add(t, there, mid);
+            add(t.next_up(), mix_position(a, b, t.next_up()), false);
+        } else {
+            add(t.next_down(), mix_position(a, b, t.next_down()), false);
+            add(t, there, mid);
+        }
+    }
+    stops
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -404,14 +455,19 @@ impl GradientStop {
     }
 }
 
-/// The colour and opacity at `t` between stops `a` and `b`, through `a`'s midpoint (`u` = midpoint
-/// maps to `v` = ½), mixed by `mix`.
-fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+/// The mix position (`v`, 0..1) at `t` between stops `a` and `b`, through `a`'s midpoint (`u` =
+/// midpoint maps to `v` = ½).
+fn mix_position(a: &GradientStop, b: &GradientStop, t: f32) -> f32 {
     let span = b.offset - a.offset;
     let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
     let m = a.midpoint.clamp(0.01, 0.99);
-    let v = if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) };
+    if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+}
+
+/// The colour and opacity at `t` between stops `a` and `b` ([`mix_position`]), mixed by `mix`.
+fn between(a: &GradientStop, b: &GradientStop, t: f32, mix: &impl Fn(&Color, &Color, f32) -> Color) -> (Color, f32) {
+    let v = mix_position(a, b, t);
     (mix(&a.color, &b.color, v), a.opacity + (b.opacity - a.opacity) * v)
 }
 
@@ -727,9 +783,7 @@ impl Gradient {
             // stray from it, the midpoint (v = ½) among them, placed through the midpoint as
             // [`Self::sample`] maps them.
             let perceptual = next.filter(|_| !self.method.is_classic()).map(|n| {
-                perceptual_mixes(self.method, s, n).into_iter().map(move |v| {
-                    let mid = v == 0.5;
-                    let t = curve_offset(s, n, v);
+                curve_stops(s, n, perceptual_mixes(self.method, s, n)).into_iter().map(move |(t, v, mid)| {
                     let o = s.opacity + (n.opacity - s.opacity) * v;
                     (t, mix(&s.color, &n.color, v), o, (mid && off_centre).then_some(s.midpoint), None, Some((i, v)))
                 })
@@ -824,7 +878,7 @@ impl Gradient {
                     monotonic
                 })
             };
-            for v in perceptual_mixes(self.method, s, n) {
+            for (t, v, _) in curve_stops(s, n, perceptual_mixes(self.method, s, n)) {
                 let weight = if by_position {
                     v
                 } else {
@@ -841,7 +895,7 @@ impl Gradient {
                     }
                     (lo + hi) / 2.0
                 };
-                out.push((curve_offset(s, n, v), i, weight, s.opacity + (n.opacity - s.opacity) * v));
+                out.push((t, i, weight, s.opacity + (n.opacity - s.opacity) * v));
             }
         }
         Some(out)
@@ -911,8 +965,22 @@ impl Gradient {
     /// of its own running 0 → 1: the same colours (midpoints become stops, as in
     /// [`Self::expanded_stops`]). One colour throughout when `from == to`.
     pub fn span(&self, from: f32, to: f32) -> Gradient {
+        self.span_mixed(from, to, &|a, b, v| self.method.mix(a, b, v))
+    }
+    /// [`Self::span`] for ink planes: where an end is between two CMYK or two gray stops of a
+    /// Classic gradient, its color keeps the amounts of ink the gradient has there.
+    pub fn span_in_inks(&self, from: f32, to: f32) -> Gradient {
+        self.span_mixed(from, to, &|a, b, v| match (a, b) {
+            (Color::Cmyk { .. }, Color::Cmyk { .. }) | (Color::Gray { .. }, Color::Gray { .. }) if self.method.is_classic() => {
+                a.lerp_keep_model(b, v)
+            }
+            _ => self.method.mix(a, b, v),
+        })
+    }
+    /// [`Self::span`], with `mix` giving the colors at its ends that are between two stops.
+    fn span_mixed(&self, from: f32, to: f32, mix: &dyn Fn(&Color, &Color, f32) -> Color) -> Gradient {
         if to < from {
-            let mut g = self.span(to, from);
+            let mut g = self.span_mixed(to, from, mix);
             g.reverse();
             return g;
         }
@@ -925,7 +993,7 @@ impl Gradient {
             )
         };
         let stop = |offset: f32, t: f32| {
-            let (color, opacity) = self.sample(t);
+            let (color, opacity) = self.sample_with(t, mix);
             let source = match self.stops.iter().enumerate().find(|(_, s)| t <= s.offset) {
                 Some((i, s)) if i == 0 || t == s.offset => Some(i),
                 Some(_) => None,
@@ -968,11 +1036,15 @@ fn place_stop(stops: &mut Vec<GradientStop>, s: GradientStop) -> usize {
     i
 }
 
-/// Insert a stop at `offset`, coloured by sampling the gradient there. Returns the new stops and
-/// the new stop's index.
-pub fn insert_stop(g: &Gradient, offset: f32) -> (Vec<GradientStop>, usize) {
+/// Insert a stop into `g` at `offset`, sampling color and opacity from `shown` when supplied
+/// or from `g` otherwise. The `cmyk` flag selects ink mixing for a shown gradient in a CMYK document.
+/// Returns the new stops and the new stop's index.
+pub fn insert_stop(g: &Gradient, offset: f32, shown: Option<&Gradient>, cmyk: bool) -> (Vec<GradientStop>, usize) {
     let offset = offset.clamp(0.0, 1.0);
-    let (color, opacity) = g.sample(offset);
+    let (color, opacity) = match shown {
+        Some(shown) if cmyk => shown.sample_keep_model(offset),
+        _ => shown.unwrap_or(g).sample(offset),
+    };
     let mut stops = g.stops.clone();
     let i = place_stop(&mut stops, GradientStop { opacity, ..GradientStop::new(offset, color) });
     (stops, i)
