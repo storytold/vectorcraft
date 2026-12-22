@@ -720,7 +720,7 @@ impl Renderer {
             return true;
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
-        let Some(mask) = self.mask_values(&sub, m, r.w, r.h) else { return true };
+        let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
         self.group(ctx, f, Composite { mask: Some(mask), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
@@ -748,9 +748,11 @@ impl Renderer {
         if f.reject_patch() {
             return None;
         }
+        self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // and its luminance is that of its screen colours.
+        // shares no masks with it, and its luminance is that of its screen colours.
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -794,13 +796,16 @@ impl Renderer {
             editor_probe: None,
             ..*f
         };
+        self.mask_art_depth += 1;
         self.draw_kept_node(&mut mctx, &frame, &m.art);
+        self.mask_art_depth -= 1;
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        self.shared_masks = shared_masks;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1082,11 +1087,10 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                if let Some(clip) = children.first() {
-                    let (background, _, _) = self.clip_paint_of(clip);
-                    if let Some(background) = &background {
-                        self.draw_arc(ctx, f, background);
-                    }
+                let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
+                if let Some(background) = &background {
+                    self.draw_clip_part(ctx, f, background, &mut shared);
                 }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
@@ -1094,8 +1098,6 @@ impl Renderer {
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (_, fill, stroke) = self.clip_paint_of(clip);
-
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
@@ -1115,12 +1117,12 @@ impl Renderer {
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
-                            r.draw_arc(c, fr, fill);
+                            r.draw_clip_part(c, fr, fill, &mut shared);
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
                     if let Some(stroke) = &stroke {
-                        self.draw_arc(ctx, f, stroke);
+                        self.draw_clip_part(ctx, f, stroke, &mut shared);
                     }
                 }
             }

@@ -3708,6 +3708,37 @@ fn dragged_anchors_snap_to_points_segments_and_smart_guides() {
     assert_eq!(drag(&mut t, &c, (300.0, 300.0), (201.0, 199.0), none).0, json!({"dx": -99.0, "dy": -101.0}));
 }
 
+/// The end of an open path dragged to beside its own other end, or beside an end of another open
+/// path, lands on that end and not on the path there, which passes nearer the pointer.
+#[test]
+fn a_dragged_path_end_lands_on_its_own_other_end_or_another_paths() {
+    use craft_geom::{PathData, SubPath};
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let mut add = |points: &[Point]| {
+        let id = d.alloc_id();
+        let path = PathData::single(SubPath::polyline(points, false));
+        d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (first, last) = (Point::new(300.0, 400.0), Point::new(340.0, 450.0));
+    let id = add(&[first, Point::new(380.0, 340.0), last]);
+    let other = Point::new(260.0, 230.0);
+    add(&[other, Point::new(340.0, 290.0)]);
+    let p = paint();
+    let end = anchors_of(id, &[(0, 2)]);
+    let c = cx(&d, &end, &p);
+    let off = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &end, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    // Each pointer place is 2 pt along the path from the end and 2 pt off to its side.
+    for (want, to) in [(first, first + Vec2::new(2.8, 0.4)), (other, other + Vec2::new(0.4, 2.8))] {
+        let (v, labels) = drag(&mut t, &c, (last.x, last.y), (to.x, to.y), Mods::default());
+        assert_eq!((v, labels), (json!({"dx": want.x - last.x, "dy": want.y - last.y}), vec!["anchor".to_string()]));
+        let (v, labels) = drag(&mut t, &off, (last.x, last.y), (to.x, to.y), Mods::default());
+        assert_eq!((v, labels), (json!({"dx": to.x - last.x, "dy": to.y - last.y}), vec![]), "nothing snaps");
+    }
+}
+
 /// #2120: the end of a slanted straight line, dragged roughly along it, stays on its direction
 /// (Line Extension) and the guide runs along it from the other end.
 #[test]

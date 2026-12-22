@@ -38,13 +38,14 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::gradient::MIDPOINT_RANGE;
 use vectorcraft_color::{Color, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::inks::{SpotInks, shown_gradient_paint};
 
 use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
 use crate::paint_preview::gradient_mesh;
 use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, picked_color, working_rgb};
-use crate::panels::gradient::{app_stops, editor_stops};
+use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
 
 /// The dialog kind of Swatch Options.
 pub const KIND: &str = "swatchOptions";
@@ -398,12 +399,12 @@ pub fn open(app: &mut VectorcraftApp, name: &str) -> Result<Value, String> {
 
 /// The preview of a gradient swatch in a thin frame: the mesh of the Swatches panel's chip ([`gradient_mesh`]), which
 /// follows the gradient's kind, angle and color mixing, in the colors of `profiles`. The checkerboard shows where the
-/// gradient is see-through.
-fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<cms::Cms>) -> egui::Response {
+/// gradient is see-through. Two spot inks of `owner` side by side print over each other.
+fn gradient_picture(ui: &mut egui::Ui, gradient: &GradientPaint, profiles: &Arc<cms::Cms>, owner: &vectorcraft_doc::Document) -> egui::Response {
     Picture::painter(tl!("Gradient preview"), ThumbAspect::new(16, 9), |cx, rect| {
         let inner = cx.plot_frame(rect);
         cx.checker(inner);
-        cms::with_active(profiles.clone(), || gradient_mesh(cx, inner, gradient));
+        cms::with_active(profiles.clone(), || gradient_mesh(cx, inner, &shown_gradient_paint(owner, gradient)));
     })
     .extent(PictureSize::Sample(ThumbSize::Medium))
     .show(ui)
@@ -533,7 +534,7 @@ fn edit_gradient(
     // editor controls in one column so the ramp cannot push the swatch/tint fields off the dialog.
     let mut response = ui
         .vertical(|ui| {
-            let response = gradient_picture(ui, &draft, profiles);
+            let response = gradient_picture(ui, &draft, profiles, owner);
             if draft.gradient.kind == GradientKind::Freeform && draft.has_freeform_points() {
                 edit_freeform_swatch(ui, &mut draft, owner.coord_limit(), state, response)
             } else {
@@ -627,10 +628,11 @@ fn edit_ramp_swatch(
 ) -> egui::Response {
     let original_stops = editor_stops(&draft.gradient.stops);
     let source = draft.gradient.clone();
-    let sampler = move |stops: &GradientStops, at| {
-        let mut gradient = source.clone();
-        gradient.stops = app_stops(&source, &source.stops, stops);
-        let (color, opacity) = gradient.sample(at);
+    let base = source.stops.clone();
+    let spots = SpotInks::of(owner, &source);
+    let ramp = ramp_sampler(source, &draft.gradient.stops, base, spots.clone());
+    let sampler = move |stops: &GradientStops, at: f32| {
+        let (color, opacity) = ramp(stops, at);
         let shown = srgba(&color);
         Srgba::new(shown.r, shown.g, shown.b, opacity)
     };
@@ -647,7 +649,7 @@ fn edit_ramp_swatch(
             .iter()
             .map(|stop| usize::try_from(stop.tag).ok().and_then(|tag| tag.checked_sub(1)).and_then(|i| origins.get(i).copied().flatten()))
             .collect();
-        draft.gradient.stops = app_stops(&draft.gradient, &draft.gradient.stops, stops);
+        draft.gradient.stops = app_stops(&draft.gradient, &draft.gradient.stops, stops, spots.as_ref());
         state.color = None;
     }
     if let Some(StopRef::Color(index)) = editor.selected

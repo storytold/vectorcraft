@@ -59,6 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    pub fn takes_width_profile(&self) -> bool {
+        matches!(self, Self::Art(_) | Self::Pattern(_))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             BrushKind::Calligraphic(_) => "Calligraphic",
@@ -1747,8 +1751,8 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.
 type Named<'a> = (bool, &'a str);
 
-/// What [`draws_brushed`] found of each symbol and pattern so far.
-type Known = HashMap<(bool, String), bool>;
+/// What [`draws_brushed`] found of each symbol and pattern of the same document so far.
+pub type Known = HashMap<(bool, String), bool>;
 
 /// The symbol an instance draws and the patterns that paint `n` (not its children).
 fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
@@ -1763,9 +1767,10 @@ fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
     symbol.into_iter().chain(patterns)
 }
 
-/// Does drawing the symbol or pattern `def` of `doc` draw a brushed stroke: in its art, or in
-/// the art of the symbols and patterns that uses (and so on)? `known`: the answers so far.
-fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
+/// Whether drawing the named symbol (`false`) or pattern (`true`) of `doc` draws a brushed stroke
+/// in its art or in the art it draws by name. Brush expansion omits such instances and paints.
+/// Reuse `known` for queries of the same document.
+pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bool {
     let key = (def.0, def.1.to_string());
     if let Some(&answer) = known.get(&key) {
         return answer;
@@ -1899,12 +1904,9 @@ pub fn has_brush(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
 }
 
-/// Does `stroke` draw with a brush of `lib` (the document's [`library`])? [`stroke_pieces`] sizes
-/// brush art from the brush and the stroke weight and does not read the stroke's width profile, so
-/// the profile does not change what such a stroke draws. A stroke without a brush, or one that
-/// names a brush `lib` lacks, draws a plain stroke, which follows the profile.
+/// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
-    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
+    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
 }
 
 /// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
@@ -1919,7 +1921,15 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
+    let w = items()
+        .filter_map(|i| {
+            if let AppearanceItem::Stroke(s) = i {
+                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
+            } else {
+                None
+            }
+        })
+        .fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 
