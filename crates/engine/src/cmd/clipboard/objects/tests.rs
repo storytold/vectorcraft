@@ -1089,6 +1089,9 @@ fn a_file_link_keeps_a_windows_path_on_every_platform() {
     }
     assert_eq!(file_path(&file_uri(r"\\?\C:\a\b.png")).as_deref(), Some(r"C:\a\b.png"));
     assert_eq!(file_path("file:////%3F/C:/").as_deref(), Some(r"C:\"));
+    assert_eq!(file_path("file:////%3F/C:%5Ca.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3f/C:%2fa.png").as_deref(), Some(r"C:\a.png"));
+    assert_eq!(file_path("file:////%3F/C|%5Ca.png"), None);
     assert_eq!(file_path(&file_uri(r"\\?\UNC\server\share\b.png")).as_deref(), Some(r"\\server\share\b.png"));
 }
 

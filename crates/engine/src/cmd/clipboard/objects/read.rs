@@ -409,7 +409,7 @@ pub(super) fn file_path(uri: &str) -> Option<String> {
     if uri.chars().any(char::is_control) {
         return None;
     }
-    let path = craft_docpath::read_file_url(uri).ok().or_else(|| read_escaped_unc_tail(uri))?;
+    let path = craft_docpath::read_file_url(uri).ok().or_else(|| read_escaped_windows_tail(uri))?;
     // Require an absolute spelling before passing the decoded text to resolve(), which
     // also accepts stored URLs. An encoded second file: scheme must never re-enter it.
     if !rooted(&path) {
@@ -435,10 +435,9 @@ pub(super) fn file_path(uri: &str) -> Option<String> {
     rooted(&path).then_some(path)
 }
 
-/// Some producers escape the separators after an explicit server name. Decode them
-/// as separators only after the first literal separator ending that name; an escape
-/// in the server itself must never create a server/share boundary.
-fn read_escaped_unc_tail(uri: &str) -> Option<String> {
+/// Some producers escape path separators after a literal boundary. Keep the original
+/// server component intact, and also accept an escaped separator after a verbatim drive.
+fn read_escaped_windows_tail(uri: &str) -> Option<String> {
     let (scheme, rest) = uri.split_once(':')?;
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
@@ -447,11 +446,16 @@ fn read_escaped_unc_tail(uri: &str) -> Option<String> {
     let host_and_path = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
     let boundary = host_and_path.find(['/', '\\'])?;
     let (host, tail) = host_and_path.split_at(boundary);
-    if host.is_empty() || !craft_docpath::read_file_url(&format!("file://{host}/share")).is_ok_and(|path| path.starts_with(r"\\")) {
-        return None;
-    }
     let expanded = tail.replace("%5C", "/").replace("%5c", "/").replace("%2F", "/").replace("%2f", "/");
     if expanded == tail {
+        return None;
+    }
+    if rest.starts_with("////") && host.eq_ignore_ascii_case("%3F") {
+        let path = craft_docpath::read_file_url(&format!("file:////{host}{expanded}")).ok()?;
+        let drive = path.strip_prefix(r"\\?\")?;
+        return matches!(drive.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()).then_some(path);
+    }
+    if host.is_empty() || !craft_docpath::read_file_url(&format!("file://{host}/share")).is_ok_and(|path| path.starts_with(r"\\")) {
         return None;
     }
     craft_docpath::read_file_url(&format!("file://{host}{expanded}")).ok()
