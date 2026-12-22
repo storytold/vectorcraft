@@ -741,6 +741,80 @@ fn an_exported_outer_glow_round_faint_art_draws_as_the_canvas_does() {
     assert_similar(&render_artboard(&d), &resvg_render(&svg, 200, 120), 40.0, 0.02);
 }
 
+/// A blue square of `opacity` and `blend` with `effects`, over a yellow square as large as it when
+/// `backdrop`.
+fn faded_square(opacity: f32, blend: BlendMode, effects: &[Effect], backdrop: bool) -> Document {
+    let mut d = Document::new(200.0, 120.0);
+    let l = d.layers[0].id;
+    let mut square = |color: Color| {
+        let shape = shapes::rectangle(Rect::new(70.0, 30.0, 130.0, 90.0));
+        Node::path(d.alloc_id(), shape, Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+    };
+    let mut nodes = vec![];
+    if backdrop {
+        nodes.push(square(Color::rgb(1.0, 1.0, 0.0)));
+    }
+    let mut n = square(Color::rgb(0.0, 0.0, 1.0));
+    n.opacity = opacity;
+    n.blend = blend;
+    n.appearance.effects = effects.to_vec();
+    nodes.push(n);
+    for (i, n) in nodes.into_iter().enumerate() {
+        d.insert(Some(l), i, n).unwrap();
+    }
+    d
+}
+
+/// An object's opacity and blend mode apply to it together with its shadows, glows, blurs and
+/// feathers: the outermost filter's group has them, not the art inside it.
+#[test]
+fn exported_effects_fade_and_blend_with_their_object() {
+    let fx = |id: &str, p: serde_json::Value| Effect { id: id.into(), params: p, visible: true };
+    let glow = fx("stylize.outerGlow", json!({"blur": 8.0, "color": "#ffff00", "opacity": 100.0, "mode": "normal"}));
+    let shadow = fx("stylize.dropShadow", json!({"x": 5.0, "y": 5.0, "blur": 2.0, "color": "#ff0000", "opacity": 100.0, "mode": "normal"}));
+    let blur = fx("blur.gaussian", json!({"radius": 2.0}));
+    let feather = fx("stylize.feather", json!({"radius": 4.0}));
+    // A full turn of hue keeps the color.
+    let turn = r#"<filter id="m" x="-1" y="-1" width="3" height="3"><feOffset dx="10"/><feColorMatrix type="hueRotate" values="360"/></filter>"#;
+    let own = fx("svg.filter", json!({ "xml": turn }));
+    // Half the square's blue over white: neither the glow nor the shadow shows through the square.
+    for effects in [vec![glow.clone()], vec![shadow.clone()], vec![blur, glow], vec![feather], vec![own]] {
+        let d = faded_square(0.5, BlendMode::Normal, &effects, false);
+        let out = export(&d, &ExportOptions::default());
+        assert_eq!(out.matches(" opacity=\"0.5\"").count(), 1, "{effects:?}: {out}");
+        assert_eq!(out.matches("<g filter=\"url(#").count(), effects.len(), "{effects:?}: {out}");
+        let first = out.lines().find(|l| l.contains("<g filter=\"url(#")).unwrap();
+        assert!(first.contains(" opacity=\"0.5\""), "{effects:?}: {out}");
+        let (canvas, exported) = (render_artboard(&d), resvg_render(&out, 200, 120));
+        for img in [&canvas, &exported] {
+            let [r, g, b] = img.over_white(100, 60);
+            assert!(r.abs_diff(128) <= 3 && g.abs_diff(128) <= 3 && b >= 252, "{effects:?}: {:?}", [r, g, b]);
+        }
+        assert_similar(&canvas, &exported, 40.0, 0.02);
+        let (back, w) = import_with_report(&out).unwrap();
+        assert!(w.is_empty(), "{effects:?}: {w:?}");
+        let a = art(&back);
+        assert_eq!(a.len(), 1, "{effects:?}: {a:?}");
+        assert_eq!((a[0].opacity, a[0].blend, a[0].appearance.effects.len()), (0.5, BlendMode::Normal, effects.len()), "{effects:?}");
+    }
+    // Blue multiplied by the yellow behind it is black, although the filter is a group of its own.
+    let d = faded_square(1.0, BlendMode::Multiply, std::slice::from_ref(&shadow), true);
+    let out = export(&d, &ExportOptions::default());
+    for img in [&render_artboard(&d), &resvg_render(&out, 200, 120)] {
+        let c = img.over_white(100, 60);
+        assert!(c.iter().all(|v| *v <= 3), "{c:?}: {out}");
+    }
+    let (back, _) = import_with_report(&out).unwrap();
+    let a = art(&back);
+    assert_eq!(a.len(), 2, "{a:?}");
+    let blended: Vec<_> = a.iter().filter(|n| n.blend == BlendMode::Multiply).collect();
+    assert!(matches!(blended.as_slice(), [n] if n.appearance.effects.len() == 1), "{a:?}");
+    // SVG Tiny has no filters: the object keeps its opacity.
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..Default::default() };
+    let out = export(&faded_square(0.5, BlendMode::Normal, &[shadow], false), &tiny);
+    assert!(!out.contains("<g filter") && out.matches(" opacity=\"0.5\"").count() == 1, "{out}");
+}
+
 /// A document with one red rectangle whose only effect is the SVG filter `xml`.
 fn filtered_rect(xml: &str) -> Document {
     let mut d = Document::new(200.0, 120.0);

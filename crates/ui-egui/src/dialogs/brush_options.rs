@@ -171,9 +171,11 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let object = object_keys.is_some();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let profiles = OwnerProfiles::of_active(app);
+    let can_use_profile = f.get("__canUseWidthProfile").and_then(Value::as_bool).unwrap_or(false);
+    let size_source = f.get("sizeSource").and_then(Value::as_str).map(|source| (source, can_use_profile));
     // Modal: no edit changes the art while the dialog is open, so the previews read this snapshot. A command can still
     // assign the drawing other profiles, which they follow through `profiles`.
-    let rows = rows(ty, object, Some(source.doc.clone()), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
+    let rows = rows(ty, object, size_source, Some(source.doc.clone()), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
     let title = Label::from(title(ty, object));
     let mut initial = form::fields_of(&rows, f);
     // The hidden values the rows read whole stay JSON: an untagged read makes an array a list of values.
@@ -183,6 +185,9 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
         }
     }
     if let Some(keys) = object_keys {
+        if let Some(source) = f.get("__openedSizeSource").and_then(Value::as_str) {
+            initial.set("__openedSizeSource", source.to_string());
+        }
         let opened = object_params(&initial, keys);
         initial.set(OPENED, FieldValue::Json(Value::Object(opened)));
         initial.set(KEYS, FieldValue::Json(json!(keys)));
@@ -328,6 +333,18 @@ pub fn open_object(app: &mut VectorcraftApp) -> Result<Value, String> {
     let def = serde_json::to_value(&edited).map_err(|e| e.to_string())?;
     let mut f = fields(&edited, def)?;
     f.insert("__brush".into(), json!(b.name));
+    if r["canUseWidthProfile"] == true || r["canStopUsingWidthProfile"] == true {
+        f.insert("__canUseWidthProfile".into(), r["canUseWidthProfile"].clone());
+        let source = if r["mixedWidthProfileSource"] == true {
+            "mixed"
+        } else if r["useWidthProfile"] == true {
+            "profile"
+        } else {
+            "brush"
+        };
+        f.insert("sizeSource".into(), json!(source));
+        f.insert("__openedSizeSource".into(), json!(source));
+    }
     f.insert(OBJECT.into(), json!(true));
     f.insert(TARGETS.into(), targets);
     f.insert(DOC.into(), json!(doc));
@@ -369,7 +386,13 @@ fn confirm_object(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), Stri
     let changed: Map<String, Value> =
         object_params(d, &keys).into_iter().filter_map(|(k, v)| changed_part(opened.get(&k), v).map(|v| (k, v))).collect();
     let targets = json(d, TARGETS).cloned().unwrap_or_default();
-    app.run("brush.objectOptions", json!({ "ids": targets, "params": changed })).map(|_| ())
+    let source = string(d, "sizeSource");
+    let opened_source = string(d, "__openedSizeSource");
+    let mut request = json!({ "ids": targets, "params": changed });
+    if !opened_source.is_empty() && source != opened_source && matches!(source.as_str(), "brush" | "profile") {
+        request["useWidthProfile"] = json!(source == "profile");
+    }
+    app.run("brush.objectOptions", request).map(|_| ())
 }
 
 /// Open the Brush Options of a new brush of type `ty` (`calligraphic` | `scatter` | `art` |
@@ -502,10 +525,27 @@ fn params(d: &DialogFields) -> Value {
 /// The rows of Brush Options for brush type `ty`: the Name (not for Options of Selected Object, which
 /// sets a path's settings, not the brush) and the type's own rows. `doc` gives the previews the
 /// resources (patterns, symbols…) the art uses, and `profiles` shows its colors.
-fn rows(ty: &str, object: bool, doc: Option<Arc<Document>>, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
+fn rows(
+    ty: &str,
+    object: bool,
+    size_source: Option<(&str, bool)>,
+    doc: Option<Arc<Document>>,
+    profiles: &OwnerProfiles,
+    unit: UnitKind,
+) -> Vec<Param> {
     let mut rows = Vec::new();
     if !object {
         rows.push(Param::new("name", tl!("Name:"), ParamKind::text("")));
+    }
+    if let Some((source, can_use_profile)) = size_source {
+        let mut choices = vec![("brush".into(), Label::from(tl!("Brush Settings")))];
+        if can_use_profile {
+            choices.push(("profile".into(), Label::from(tl!("Width Points/Profile"))));
+        }
+        if source == "mixed" {
+            choices.push(("mixed".into(), Label::from(tl!("Mixed"))));
+        }
+        rows.push(Param::new("sizeSource", tl!("Size Source"), ParamKind::choice(choices, Some(source.into()))));
     }
     match ty {
         "bristle" => rows.extend(bristle_rows(doc, profiles, unit)),
@@ -754,7 +794,12 @@ fn nib_preview(cx: &ContentPainterCx, r: Rect, c: &Calligraphic) {
 /// is too long, keeps the dialog open.
 fn confirm(app: &mut VectorcraftApp, d: &DialogFields) -> Result<(), String> {
     let name = string(d, "name").trim().to_string();
-    app.run("brush.options", json!({ "name": string(d, "__brush"), "newName": name, "params": params(d) })).map(|_| ())
+    let from = string(d, "__brush");
+    let out = app.run("brush.options", json!({ "name": from, "newName": name, "params": params(d) }))?;
+    if let Some(name) = out["name"].as_str() {
+        crate::panels::brushes::renamed(app, &from, name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
