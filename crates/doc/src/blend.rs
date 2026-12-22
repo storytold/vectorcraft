@@ -3049,8 +3049,12 @@ impl KeyOutline {
         *work = work.checked_sub(other.path.elements().len())?;
         for line in other.lines() {
             *work = work.checked_sub(elements)?;
+            // `intersect_line` skips two lines whose cross product is below a fixed 1e-9, so both
+            // are enlarged until `line` is at least 1000 long. The place along the line stays the same.
+            let scale = Affine::scale((1e3 / line.p0.distance(line.p1)).max(1.0));
+            let probe = scale * *line;
             let mut cuts = vec![0.0, 1.0];
-            cuts.extend(self.path.segments().flat_map(|segment| segment.intersect_line(*line)).map(|hit| hit.line_t));
+            cuts.extend(self.path.segments().flat_map(|segment| (scale * segment).intersect_line(probe)).map(|hit| hit.line_t));
             cuts.sort_by(f64::total_cmp);
             for piece in cuts.windows(2).filter(|piece| piece[1] - piece[0] > 1e-9) {
                 *work = work.checked_sub(elements)?;
@@ -8893,6 +8897,22 @@ mod tests {
         assert_eq!(outline(&spiked).holds(&square, &mut 1_000_000), Some(false), "the notch cuts into the square beside the spike");
         let split_side = [(30.0, 30.0), (45.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)];
         assert_eq!(outline(&split_side).holds(&square, &mut 1_000_000), Some(true), "the same square with a side in two segments");
+    }
+
+    /// An outline does not hold a square that its notch cuts into, and holds a box that shares two
+    /// edges with it, at any size of the art. The notch misses the middle of each side of the square.
+    #[test]
+    fn an_outline_finds_where_a_notch_cuts_a_tiny_contour() {
+        for size in [1.0, 2e-7] {
+            let outline = |points: &[(f64, f64)]| {
+                KeyOutline::of(&SubPath::new(points.iter().map(|&(x, y)| Anchor::corner(Point::new(x * size, y * size))).collect(), true))
+            };
+            let notched = outline(&[(20.0, 20.0), (52.0, 20.0), (52.0, 60.0), (56.0, 60.0), (56.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0)]);
+            let cut = outline(&[(30.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)]);
+            assert_eq!(notched.holds(&cut, &mut 1_000_000), Some(false), "the notch cuts into the square at size {size}");
+            let sharing = outline(&[(20.0, 30.0), (52.0, 30.0), (52.0, 50.0), (20.0, 50.0)]);
+            assert_eq!(notched.holds(&sharing, &mut 1_000_000), Some(true), "the box shares two edges at size {size}");
+        }
     }
 
     /// A small matched contour with a notch does not hold a contour that the notch cuts into, but
