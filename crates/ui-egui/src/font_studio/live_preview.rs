@@ -98,10 +98,10 @@ impl Studio {
         }
     }
 
-    /// The preview of these settings for `doc`.
-    fn draw_preview(&mut self, doc: &vectorcraft_doc::Document) -> Result<Picture, String> {
+    /// The preview and mapped characters of these settings for `doc`.
+    fn draw_preview(mut self, doc: &vectorcraft_doc::Document) -> Result<(Picture, String), String> {
         let letters = self.compile_letters(doc, "")?;
-        Ok(self.proof_picture(&letters)?.1)
+        Ok((self.proof_picture(&letters)?.1, self.mapped))
     }
 }
 
@@ -132,7 +132,7 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
     let ticket = Arc::new(());
     studio.live.running = Some(Running { ticket: ticket.clone(), revision, stale: false });
     let colors = vectorcraft_color::cms::active();
-    let mut settings = studio.preview_settings();
+    let settings = studio.preview_settings();
     let lost_ticket = ticket.clone();
     let lost = Box::new(move |app: &mut VectorcraftApp| {
         finish(app, uid, &lost_ticket, Err(tl_later!("The font preview could not be drawn.").into()));
@@ -147,7 +147,7 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
 
 /// Shows what the job `ticket` drew for drawing `uid`, unless the drawing is no longer active, or it or its settings
 /// changed after the job started. Then [`update`] starts another job.
-fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<Picture, String>) {
+fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<(Picture, String), String>) {
     let revision = app.session.active().filter(|state| state.uid == uid).map(|state| state.revision);
     let Some(studio) = app.ui.font_studio.as_mut().filter(|studio| studio.uid == Some(uid)) else { return };
     let Some(running) = studio.live.running.take_if(|running| Arc::ptr_eq(&running.ticket, ticket)) else { return };
@@ -155,9 +155,11 @@ fn finish(app: &mut VectorcraftApp, uid: u64, ticket: &Arc<()>, drawn: Result<Pi
     if running.stale || revision != Some(running.revision) {
         return;
     }
-    if let Ok(picture) = &drawn {
+    let drawn = drawn.map(|(picture, mapped)| {
         studio.preview = Some(picture.rows.clone());
-    }
+        studio.mapped = mapped;
+        picture
+    });
     studio.live.settle(drawn);
 }
 
@@ -188,6 +190,23 @@ mod tests {
         draw(&mut panel);
         assert_eq!(error(&panel), None);
         assert!(panel.shows(PICTURE));
+    }
+
+    /// The mapped characters return when the changed settings are drawn.
+    #[test]
+    fn the_preview_shows_the_mapped_characters() {
+        let mut panel = studio_with_a_clean_glyph();
+        draw(&mut panel);
+        {
+            let mut app = panel.app();
+            let studio = app.ui.font_studio.as_mut().unwrap();
+            assert_eq!(studio.mapped, "A");
+            studio.family = "Changed".into();
+            studio.settings_changed();
+            assert!(studio.mapped.is_empty());
+        }
+        draw(&mut panel);
+        assert_eq!(panel.app().ui.font_studio.as_ref().unwrap().mapped, "A");
     }
 
     /// A change starts no job until the wait after it ends.
