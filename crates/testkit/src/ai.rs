@@ -314,6 +314,20 @@ pub fn eps(data: &[u8], page: &str) -> Vec<u8> {
     out
 }
 
+/// An EPS file that includes another placed EPS file, `depth` levels deep.
+pub fn nested_included_eps(depth: usize) -> String {
+    let prolog = "/Lb {10 {pop} repeat} def /Ln {pop} def /LB {} def /A {pop} def /` {gsave 5 {pop} repeat concat} def /~ {grestore} def";
+    let mut eps = format!("{PS_HEADER} EPSF-3.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n1 0 0 setrgbcolor\n10 20 40 30 rectfill\n%%EOF\n");
+    for _ in 0..depth {
+        eps = format!(
+            "{PS_HEADER} EPSF-3.0\n%%Creator: VectorCraft\n%AI5_FileFormat 4.0\n%%BoundingBox: 10 20 50 50\n%%EndComments\n\
+             %%BeginProlog\n{prolog}\n%%EndProlog\n%AI5_BeginLayer\n1 1 1 1 0 0 0 79 128 255 Lb\n(Back) Ln\n0 A\n\
+             [1 0 0 1 0 0] 10 20 50 50 (art.eps) `\n%%BeginDocument: art.eps\n{eps}%%EndDocument\n~\nLB\n%AI5_EndLayer--\nshowpage\n%%EOF\n"
+        );
+    }
+    eps
+}
+
 /// An Illustrator `.ai` file: a 200 × 100 pt PDF page drawing `page` (PDF content), carrying
 /// `private` (the private data streams' contents, such as `%AI12_CompressedData` and zlib data) in
 /// two streams.
