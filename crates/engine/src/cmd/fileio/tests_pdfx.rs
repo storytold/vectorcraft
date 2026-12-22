@@ -329,6 +329,218 @@ fn art_that_reaches_the_trim_edge_but_stops_short_of_the_bleed_warns() {
     assert_eq!(short_of_bleed(&mut s), ["1 object reaches the trim edge but stops short of the bleed"]);
 }
 
+/// A cut line on the trim edge shows where the die cuts the page, so the bleed check leaves out a
+/// path whose top stroke carries a fold line role and that paints no fill: a background that fills
+/// the bleed and its cut line don't warn. The same line without the role, or with a fill, counts.
+#[test]
+fn a_fold_line_on_the_trim_edge_is_not_art_short_of_the_bleed() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "a stroke without a role is art");
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty());
+    s.execute("paint.setFill", &json!({"ids": [line], "color": "#ff0000"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "a fold line that fills is art");
+}
+
+/// A fold line is left out only when it paints nothing more than its role's stroke: a stroke under
+/// that one and a group's own fill over its members still count where they reach the trim edge but
+/// not the bleed. A compound clipping path that is a cut line counts by its fill alone, so one whose
+/// fill stays inside the trim doesn't warn ([`a_wide_fold_line_does_not_hide_art_short_of_the_bleed`]
+/// has one whose fill reaches the trim edge).
+#[test]
+fn a_fold_line_with_more_paint_still_counts() {
+    // A stroke without a role under the cut line's stroke.
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    s.execute("appearance.addStroke", &json!({"ids": [line]})).unwrap();
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "the stroke under the cut line is art");
+
+    // A group whose only member is a cut line, with a fill of its own.
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    let group = s.execute("object.group", &json!({"ids": [line]})).unwrap()["id"].clone();
+    assert!(short_of_bleed(&mut s).is_empty(), "a group of a cut line alone");
+    s.execute("appearance.addFill", &json!({"ids": [group]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [group], "item": 0, "color": "#ff0000"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "the group's own fill is art");
+
+    // A compound clipping path 5 pt inside the trim with a 10 pt cut line stroke: its stroke reaches
+    // the trim edge, its fill doesn't, and the stroke is the fold line.
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let inner = plain_rect(&mut s, [20.0, 20.0, 60.0, 60.0]);
+    let edge = plain_rect(&mut s, [5.0, 5.0, 195.0, 95.0]);
+    let clip = s.execute("object.compoundPath.make", &json!({"ids": [edge]})).unwrap()["id"].clone();
+    s.execute("object.clippingMask.make", &json!({"ids": [inner, clip]})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [clip], "color": "#ff00ff"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [clip], "weight": 10})).unwrap();
+    s.execute("addon.packaging.setRole", &json!({"ids": [clip], "role": "cut"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "a clipping path that is a cut line alone");
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": "#ff0000"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "a cut line's fill inside the trim");
+}
+
+/// The rest of a fold line's paint is measured without its role's stroke: a 20 pt cut line stroke
+/// on the trim edge reaches past a 9 pt bleed, and still the 1 pt stroke under it, or the fill of a
+/// compound clipping path that is that cut line, warns where it stops at the trim edge.
+#[test]
+fn a_wide_fold_line_does_not_hide_art_short_of_the_bleed() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    s.execute("appearance.addStroke", &json!({"ids": [line]})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [line], "weight": 20})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "without a role the wide stroke reaches the bleed");
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "the narrow stroke under the wide cut line is art");
+
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let inner = plain_rect(&mut s, [20.0, 20.0, 60.0, 60.0]);
+    let edge = plain_rect(&mut s, [0.0, 0.0, 200.0, 100.0]);
+    let clip = s.execute("object.compoundPath.make", &json!({"ids": [edge]})).unwrap()["id"].clone();
+    s.execute("object.clippingMask.make", &json!({"ids": [inner, clip]})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [clip], "color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [clip], "color": "#ff00ff"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [clip], "weight": 20})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "without a role the clipping path's stroke reaches the bleed");
+    s.execute("addon.packaging.setRole", &json!({"ids": [clip], "role": "cut"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "the fill of a wide cut line clipping path is art");
+}
+
+/// A rectangle from (x0, y0) to (x1, y1) with a stroke and no fill, given the Cut role.
+fn cut_line(s: &mut Session, rect: [f64; 4]) -> Value {
+    let id = plain_rect(s, rect);
+    s.execute("paint.setFill", &json!({"ids": [id], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [id], "color": "#ff00ff"})).unwrap();
+    s.execute("addon.packaging.setRole", &json!({"ids": [id], "role": "cut"})).unwrap();
+    id
+}
+
+/// The own fill of a clip group paints the region it clips to, so a group that holds nothing but a
+/// cut line counts where that region stops at the trim edge, whichever size the cut line has, and
+/// doesn't where the region fills the bleed. Clipping layers and layers with a fill go by the same rule.
+#[test]
+fn a_clip_groups_own_paint_counts_around_a_fold_line() {
+    const TRIM: [f64; 4] = [0.0, 0.0, 200.0, 100.0];
+    const BLEED: [f64; 4] = [-9.0, -9.0, 209.0, 109.0];
+    for (region, line, warned) in [(TRIM, TRIM, 1), (TRIM, [20.0, 20.0, 60.0, 60.0], 1), (BLEED, TRIM, 0)] {
+        let mut s = bleed_session(json!(9));
+        plain_rect(&mut s, BLEED);
+        let line = cut_line(&mut s, line);
+        let clip = plain_rect(&mut s, region);
+        let group = s.execute("object.clippingMask.make", &json!({"ids": [line, clip]})).unwrap()["id"].clone();
+        assert!(short_of_bleed(&mut s).is_empty(), "a clipped cut line alone");
+        s.execute("appearance.addFill", &json!({"ids": [group]})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [group], "item": 0, "color": "#ff0000"})).unwrap();
+        assert_eq!(short_of_bleed(&mut s).len(), warned, "clip region {region:?}");
+    }
+    // A layer's fill paints the cut line's outline, and a clipping layer's the region it clips to.
+    for clips in [false, true] {
+        let mut s = bleed_session(json!(9));
+        cut_line(&mut s, TRIM);
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        if clips {
+            plain_rect(&mut s, TRIM);
+            s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+        }
+        assert!(short_of_bleed(&mut s).is_empty(), "a cut line alone on its layer, clipping {clips}");
+        s.execute("appearance.addFill", &json!({"ids": [layer]})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [layer], "item": 0, "color": "#ff0000"})).unwrap();
+        assert_eq!(short_of_bleed(&mut s).len(), 1, "the layer's own fill, clipping {clips}");
+    }
+}
+
+/// A 20 pt cut line stroke on the trim edge reaches past a 9 pt bleed, and still the fill of the
+/// group or layer that holds the line warns where it stops at the trim edge.
+#[test]
+fn a_wide_fold_line_does_not_hide_the_fill_of_what_holds_it() {
+    const TRIM: [f64; 4] = [0.0, 0.0, 200.0, 100.0];
+    let mut silent = Vec::new();
+    for container in ["group", "group of a clip group", "clip group", "layer", "clipping layer"] {
+        let mut s = bleed_session(json!(9));
+        // The outer group's fill paints the region of the clip group in it, not the smaller cut line.
+        let line = cut_line(&mut s, if container == "group of a clip group" { [20.0, 20.0, 60.0, 60.0] } else { TRIM });
+        s.execute("stroke.set", &json!({"ids": [line], "weight": 20})).unwrap();
+        let layer = json!(s.doc().unwrap().doc.layers[0].id.0);
+        let clip = container.contains("clip").then(|| plain_rect(&mut s, TRIM));
+        let mut filled = match container {
+            "group" => s.execute("object.group", &json!({"ids": [line]})).unwrap()["id"].clone(),
+            "layer" | "clipping layer" => layer.clone(),
+            _ => s.execute("object.clippingMask.make", &json!({"ids": [line, clip]})).unwrap()["id"].clone(),
+        };
+        if container == "group of a clip group" {
+            filled = s.execute("object.group", &json!({"ids": [filled]})).unwrap()["id"].clone();
+        }
+        if container == "clipping layer" {
+            s.execute("layer.clippingMask.toggle", &json!({"id": layer})).unwrap();
+        }
+        assert!(short_of_bleed(&mut s).is_empty(), "{container}: the cut line alone");
+        s.execute("appearance.addFill", &json!({"ids": [filled]})).unwrap();
+        s.execute("paint.setFill", &json!({"ids": [filled], "item": 0, "color": "#ff0000"})).unwrap();
+        if short_of_bleed(&mut s).len() != 1 {
+            silent.push(container);
+        }
+    }
+    assert!(silent.is_empty(), "no warning for the fill of: {silent:?}");
+}
+
+/// The art of another artboard is looked for in a page's bleed by the same rule: a cut line there
+/// doesn't warn, the same line without a role or with a fill does.
+#[test]
+fn a_fold_line_of_a_neighbouring_artboard_in_the_bleed_is_not_art() {
+    let mut s = bleed_session(json!(9));
+    s.execute("artboard.new", &json!({"x": 0, "y": 120, "width": 200, "height": 100})).unwrap();
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let line = plain_rect(&mut s, [20.0, 105.0, 90.0, 155.0]);
+    s.execute("paint.setFill", &json!({"ids": [line], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [line], "color": "#ff00ff"})).unwrap();
+    let warns = |s: &mut Session| pdf(s, json!({"bleed": {"useDocument": true}})).1.iter().any(|w| w == super::pdf::NEIGHBOURING_BLEED);
+    assert!(warns(&mut s), "a stroke without a role is art");
+    s.execute("addon.packaging.setRole", &json!({"ids": [line], "role": "cut"})).unwrap();
+    assert!(!warns(&mut s), "a cut line is not");
+    s.execute("paint.setFill", &json!({"ids": [line], "color": "#ff0000"})).unwrap();
+    assert!(warns(&mut s), "with a fill it is");
+}
+
+/// A compound path is one cut line for all its outlines (several labels, a punched hole), by its
+/// own appearance. Its fill makes it art only when it shows: none, hidden or at 0% opacity it
+/// doesn't, and an opaque white one does, since it covers what is under it.
+#[test]
+fn a_compound_fold_line_counts_only_with_a_fill_that_shows() {
+    let mut s = bleed_session(json!(9));
+    plain_rect(&mut s, [-9.0, -9.0, 209.0, 109.0]);
+    let outlines = [[0.0, 0.0, 95.0, 100.0], [105.0, 0.0, 200.0, 100.0], [40.0, 40.0, 60.0, 60.0]].map(|r| plain_rect(&mut s, r));
+    let cut = s.execute("object.compoundPath.make", &json!({"ids": outlines})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"ids": [cut], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [cut], "color": "#ff00ff"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "without a role it is art");
+    s.execute("addon.packaging.setRole", &json!({"ids": [cut], "role": "cut"})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "no fill");
+    s.execute("paint.setFill", &json!({"ids": [cut], "color": "#ffffff"})).unwrap();
+    assert_eq!(short_of_bleed(&mut s).len(), 1, "an opaque white fill");
+    let fill =
+        s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(cut.as_u64().unwrap())).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    s.execute("appearance.setItem", &json!({"ids": [cut], "index": fill, "opacity": 0})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "a fill at 0% opacity");
+    s.execute("appearance.setItem", &json!({"ids": [cut], "index": fill, "opacity": 100, "visible": false})).unwrap();
+    assert!(short_of_bleed(&mut s).is_empty(), "a hidden fill");
+}
+
 /// No warning for art that already fills the bleed, art inside the trim, a document without a
 /// bleed, art on hidden, non-printing or template layers, a side without a bleed, area type, a
 /// masked object, or a `.ai` save.
