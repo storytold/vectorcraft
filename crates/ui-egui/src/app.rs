@@ -1043,6 +1043,7 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
+        dialogs::color_picker::follow_owners(self);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
         // had there.

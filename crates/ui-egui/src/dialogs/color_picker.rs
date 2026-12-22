@@ -39,6 +39,7 @@ use vectorcraft_engine::script::DialogAnswer;
 use vectorcraft_engine::swatch_state::SwatchEdit;
 use vectorcraft_tools::params::stops_json;
 
+use super::color_context::OwnerProfiles;
 use super::preview::LivePreview;
 use crate::panels::color::{DocumentRgb, PRINTED_ROWS, WorkingRgb, gamut, gamut_of, model_values, picked_color};
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries};
@@ -262,9 +263,33 @@ pub(crate) struct ColorDialogs {
     pub saturate: Option<super::saturate::Open>,
     pub recolor: Option<super::recolor::Open>,
     pub pickers: Vec<Open>,
+    /// The dialogs that show stored colors of the drawing they opened on, besides the effect dialogs ([`ColorDialogs::bind`]).
+    bound: Vec<Bound>,
     /// The opening, owner, owner activity, deciding color mode and assigned profiles, and active and working color
     /// settings of each dialog's last mapping.
     drawn_rows: Vec<DrawnRowsKey>,
+}
+
+/// An open dialog that shows colors of the drawing `owner` (its uid) through `profiles`.
+struct Bound {
+    id: DialogId,
+    owner: u64,
+    profiles: OwnerProfiles,
+}
+
+impl ColorDialogs {
+    /// Binds the open dialog `id` to the drawing `owner`: its rows show colors through `profiles`, which follows that
+    /// drawing until the dialog closes, and its color requests open pickers for that drawing. A dialog that reuses an
+    /// id takes the earlier one's place.
+    pub(super) fn bind(&mut self, id: DialogId, owner: u64, profiles: OwnerProfiles) {
+        self.bound.retain(|bound| bound.id != id);
+        self.bound.push(Bound { id, owner, profiles });
+    }
+
+    /// The drawing (its uid) that dialog `id` is bound to.
+    pub(super) fn bound_to(&self, id: DialogId) -> Option<u64> {
+        self.bound.iter().find(|bound| bound.id == id).map(|bound| bound.owner)
+    }
 }
 
 /// Identifies a dialog's drawing, its assigned profiles, and the color settings used to build its mapping.
@@ -865,7 +890,21 @@ fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs
     .into_iter()
     .flatten()
     .chain(app.export_dialogs.raster_owners())
+    .chain(app.color_dialogs.bound.iter().map(|bound| (bound.id, bound.owner)))
     .collect()
+}
+
+/// Gives the effect dialog and the [`ColorDialogs::bind`] ones the profiles of the drawing they opened on.
+/// It runs just before the window shows its dialogs, so a color typed in the pass in which another drawing came in front
+/// is read through the dialog's own drawing, and in [`pump`].
+pub(crate) fn follow_owners(app: &VectorcraftApp) {
+    let front = app.session.active().map(|st| st.uid);
+    let effect = app.effect_dialogs.effect.as_ref().and_then(|open| Some((open.owner()?.1, &open.cx.profiles)));
+    let bound = app.color_dialogs.bound.iter().map(|bound| (bound.owner, &bound.profiles));
+    for (uid, profiles) in effect.into_iter().chain(bound) {
+        let owner = app.session.documents().iter().find(|st| st.uid == uid);
+        profiles.follow(owner.map(|st| st.doc.as_ref()), front == Some(uid));
+    }
 }
 
 /// Draws each dialog's printed color rows in the nearest printable colors of its owning document.
@@ -874,6 +913,7 @@ fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs
 /// deciding color modes or assigned profiles, or active or working color settings change.
 fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs, ctx: &egui::Context) {
     let openings = dialogs.with(|h| h.openings());
+    app.color_dialogs.bound.retain(|bound| openings.iter().any(|opening| opening.id == bound.id));
     if openings.is_empty() {
         app.color_dialogs.drawn_rows.clear();
         return;
@@ -903,11 +943,6 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
             return None;
         }
         for (dialog, key) in h.open_dialogs().into_iter().zip(&keys) {
-            if let Some(effect) = app.effect_dialogs.effect.as_ref().filter(|open| open.id == dialog.id)
-                && let Some(state) = key.owner.and_then(find_owner).or(active)
-            {
-                effect.cx.refresh_profiles(&state.doc);
-            }
             let printed = key.export_cmyk.unwrap_or_else(|| key.cmyk && !screen_dialog(dialog_kind(h, &dialog)));
             let drawn = if !printed {
                 None
@@ -941,6 +976,7 @@ fn draw_rows_in_print(app: &mut VectorcraftApp, dialogs: &craft::ui::shell::Wind
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
+    follow_owners(app);
     draw_rows_in_print(app, &dialogs, ctx);
     while let Some((parent, mut request)) = dialogs.with(|h| h.take_color_request()) {
         let key = request.key.clone();
@@ -949,19 +985,22 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let owner = owners.iter().find(|(id, _)| *id == parent).and_then(|(_, uid)| app.session.documents().iter().find(|st| st.uid == *uid));
         let cmyk = owner.or(active).is_some_and(|st| st.doc.color_mode == ColorMode::Cmyk);
         let inks = owner.map(|st| super::color_context::ColorContext::new(&st.doc).profiles);
-        // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
-        // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
-        let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
-            let converter = fields_cmyk(&color, cmyk, inks.as_ref());
-            request.color = Some(opening_srgba(&color, converter.as_ref(), inks.as_ref()));
-            (color, converter)
-        });
-        let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
-        let over_recolor = super::recolor::is_recolor(&dialogs, parent);
         let background = owner
             .filter(|owner| active.is_none_or(|front| front.uid != owner.uid))
             .zip(inks.as_deref())
             .map(|(st, profiles)| (st.doc.as_ref(), profiles));
+        let picker_inks = inks.as_ref().filter(|_| background.is_some());
+        // A Recolor Artwork row's color opens in its own model, as the picker opened on its own does: a CMYK row shows
+        // its inks in the CMYK fields, and a CMYK document's row converts through the document's CMYK profile.
+        let own = super::recolor::row_color(&dialogs, parent, &key).map(|color| {
+            let converter = fields_cmyk(&color, cmyk, picker_inks);
+            // Over another drawing the picker's RGB fields read the owner's RGB profile, so the color opens through it.
+            let opening = || opening_srgba(&color, converter.as_ref(), picker_inks);
+            request.color = Some(picker_inks.map_or_else(opening, |profiles| cms::with_active(profiles.clone(), opening)));
+            (color, converter)
+        });
+        let library = super::recolor::limit_to(&dialogs, parent).and_then(|limit| library_index(app, &limit));
+        let over_recolor = super::recolor::is_recolor(&dialogs, parent);
         let (swatches, listed) = swatch_view_of(app, background, over_recolor);
         let (printed, export) = dialogs.with(|h| {
             let open = h.open_dialogs();
@@ -971,7 +1010,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
             (printed, export_cmyk(h, parent).is_some())
         });
-        let picker_inks = inks.as_ref().filter(|_| background.is_some());
         let mut child = ColorPickerDialog::from_request(request)
             .eyedropper(true)
             .add_to_swatches(false)

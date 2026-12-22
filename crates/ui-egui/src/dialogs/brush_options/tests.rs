@@ -737,8 +737,7 @@ fn brush_key_color_eyedropper_updates_the_open_dialog() {
     let view = app.view_info();
     crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 80.0, 70.0), view);
     frame(&mut app, vec![]);
-    let [r, g, b] = fields_of(&app).color("keyColor").expect("the sample answers the dialog's Key Color");
-    assert_eq!(vectorcraft_color::Color::rgb(r, g, b).to_hex(), "#336699");
+    assert_eq!(preview_key_color(&fields_of(&app)).to_hex(), "#336699");
     assert_eq!(app.session.tool_id(), back);
     assert!(app.ui.brush_key_color_pick.is_none());
     assert_ne!(fields_of(&app).bool("keyColorPick"), Some(true), "the pick is over");
@@ -837,6 +836,76 @@ fn sampling_the_brush_preview_preserves_the_document_rgb_profile() {
     }
 }
 
+/// With another drawing in front, the Key Color swatches keep the names and colors that the profile of the drawing the
+/// dialog opened on gives them.
+#[test]
+fn key_color_swatches_show_through_their_own_drawings_profile() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing, previews_of};
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::key_color_swatches_show_through_their_own_drawings_profile") {
+        return;
+    }
+    let mut app = app();
+    app.run("paint.setFill", json!({"color": "#2a7b9d"})).unwrap();
+    app.run("paint.setStroke", json!({"none": true})).unwrap();
+    let shape = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 70, "height": 20})).unwrap()["id"].clone();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("brush.new", json!({"name": "Wide blue", "type": "art", "ids": [shape]})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(vec2(1200.0, 1200.0));
+    open(&mut panel.app(), "Wide blue");
+    set(&mut panel.app(), json!({"colorization": "hueShift"}));
+    let [own, front] = behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#2a7b9d").unwrap());
+    panel.frame();
+    panel.frame();
+    assert!(panel.shows(&own.to_hex()), "the swatch is named by the color it shows");
+    assert_eq!([own, front].map(|color| previews_of(&mut panel, color)), [1, 0]);
+}
+
+/// The Key Color sampled from the canvas is the color of the art under the pointer, also one outside sRGB in a document
+/// with a wider RGB space.
+#[test]
+fn the_sampled_key_color_is_the_arts_color_in_a_wide_rgb_space() {
+    use vectorcraft_color::cms;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::the_sampled_key_color_is_the_arts_color_in_a_wide_rgb_space") {
+        return;
+    }
+    let mut app = app();
+    app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+    app.run("paint.setFill", json!({"color": {"model": "rgb", "r": 0.0, "g": 1.0, "b": 0.0}})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    open(&mut app, "Confetti");
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    frame(&mut app, vec![]);
+    let view = app.view_info();
+    crate::canvas::dispatch(&mut app, &PointerEvent::new(PointerKind::Down, 80.0, 70.0), view);
+    frame(&mut app, vec![]);
+    let fill = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.fill_paint().color().unwrap();
+    assert_eq!(preview_key_color(&fields_of(&app)), fill);
+}
+
+/// The Key Color eyedropper samples the drawing the dialog opened on: it does not start while another one is in front.
+#[test]
+fn key_color_pick_cannot_start_on_another_drawing() {
+    let mut app = app();
+    open(&mut app, "Confetti");
+    frame(&mut app, vec![]);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let tool = app.session.tool_id().to_string();
+    set(&mut app, json!({"colorization": "hueShift", "keyColorPick": true}));
+    assert_eq!(fields_of(&app).bool("keyColorPick"), Some(true));
+    for _ in 0..2 {
+        frame(&mut app, vec![]);
+        assert_eq!(app.session.tool_id(), tool);
+        assert!(app.ui.brush_key_color_pick.is_none());
+        assert_eq!(fields_of(&app).bool("keyColorPick"), None);
+    }
+    assert_eq!(app.ui.status, "Return to the original drawing to edit its brush");
+}
+
 /// #8024: the first Escape ends the Key Color pick and returns to the tool that armed it, leaving
 /// Brush Options open with its Key Color. The dialog half (Escape ends a sampling row before it
 /// cancels the dialog) is the framework's; this is the app half.
@@ -933,6 +1002,61 @@ fn pattern_options_tiles_open_empty_and_show_the_brushs_own_tile() {
     assert!(brush_art_options::original_available(&d, "outer_corner"));
     d.set("outerCornerTile", "original");
     assert_eq!(brush_art_options::tile_choice(&d, "outerCornerTile"), "original");
+}
+
+/// The pictures of a Pattern brush's tiles keep the colors of the drawing the dialog opened on while another one is in
+/// front, and are drawn again when that drawing's profile changes.
+#[test]
+fn pattern_tiles_follow_their_own_drawings_profile() {
+    use crate::tests::panel_harness::{Panel, behind_an_srgb_drawing};
+    use vectorcraft_color::{Color, cms};
+
+    if !crate::testing::in_own_process("dialogs::brush_options::tests::pattern_tiles_follow_their_own_drawings_profile") {
+        return;
+    }
+    const FILL: &str = "#2a7b9d";
+
+    fn pattern_panel() -> Panel {
+        let mut app = app();
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        app.run("paint.setFill", json!({"color": FILL})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap();
+        let side = serde_json::to_value(app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap()).unwrap();
+        app.run("brush.new", json!({"type": "pattern", "name": "Blue Tiles", "params": {"side": side}})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(vec2(1200.0, 1200.0));
+        open(&mut panel.app(), "Blue Tiles");
+        panel
+    }
+
+    fn uploaded_pixels(panel: &mut Panel, [r, g, b, _]: [u8; 4]) -> usize {
+        let mut count = 0;
+        for _ in 0..3 {
+            let (_, uploads) = panel.paint_at(1.0);
+            for (_, delta) in uploads {
+                let egui::ImageData::Color(image) = delta.image;
+                count += image
+                    .pixels
+                    .iter()
+                    .filter(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
+                    .count();
+            }
+        }
+        count
+    }
+
+    let stored = Color::from_hex(FILL).unwrap();
+    let mut panel = pattern_panel();
+    let own = stored.to_rgba8(1.0);
+    assert!(uploaded_pixels(&mut panel, own) > 0, "the side tile uploads in Display P3");
+    let [_, front] = behind_an_srgb_drawing(&mut panel.app(), stored);
+    assert_eq!(uploaded_pixels(&mut panel, front.to_rgba8(1.0)), 0, "the front drawing's profile does not recolor the tile");
+
+    let mut panel = pattern_panel();
+    assert!(uploaded_pixels(&mut panel, own) > 0, "the side tile starts in Display P3");
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    assert!(uploaded_pixels(&mut panel, stored.to_rgba8(1.0)) > 0, "assigning sRGB refreshes the side tile");
 }
 
 #[test]
@@ -1212,7 +1336,7 @@ fn select(app: &mut VectorcraftApp, ids: &[u64]) {
 
 /// The keys of the rows Options of Selected Object shows for brush type `ty`.
 fn object_keys(ty: &str) -> Vec<String> {
-    brush_art_options::rows(ty, true).into_iter().map(|row| row.key).collect()
+    brush_art_options::rows(ty, true, &OwnerProfiles::default()).into_iter().map(|row| row.key).collect()
 }
 
 #[test]
