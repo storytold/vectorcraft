@@ -2872,9 +2872,9 @@ fn clear_transparency(n: &mut Node) {
     n.appearance = Appearance::default().into();
 }
 
-/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern, a stroke with a
-/// brush that can paint see-through art ([`can_paint_see_through`]), or transparency of its own
-/// ([`baked_art_shows_transparency`]).
+/// Whether what clipping path `clip` paints ([`Node::clip_paint`]) has a pattern in its appearance
+/// items or characters' fills or strokes, a stroke with a brush that can paint see-through art
+/// ([`can_paint_see_through`]), or transparency of its own ([`baked_art_shows_transparency`]).
 fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes: &BrushLookup) -> bool {
     let may = |item: &AppearanceItem| {
         item.visible()
@@ -2887,7 +2887,15 @@ fn clip_paint_may_flatten(d: &Document, clip: &Node, o: &FlattenOptions, brushes
     let paint = clip.clip_paint();
     [paint.background, paint.fill, paint.stroke].iter().flatten().any(|part| {
         let mut found = false;
-        part.walk(&mut |n| found = found || (n.visible && n.appearance.items.iter().any(may)));
+        part.walk(&mut |n| {
+            found = found
+                || (n.visible
+                    && (n.appearance.items.iter().any(may)
+                        || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+                            matches!(r.style.fill, Paint::Pattern { .. })
+                                || (r.style.stroke_width > 0.0 && matches!(r.style.stroke, Paint::Pattern { .. }))
+                        }))));
+        });
         found || baked_art_shows_transparency(d, part, o)
     })
 }

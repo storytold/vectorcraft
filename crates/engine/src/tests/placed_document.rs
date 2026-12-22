@@ -5406,6 +5406,43 @@ fn flattening_a_clipping_layer_includes_the_see_through_paint_of_its_clipping_pa
     }
 }
 
+/// The Flattener Preview counts a clipping layer whose clipping type has characters filled with a
+/// see-through pattern, and leaves out one whose pattern is opaque.
+#[test]
+fn flattening_a_clipping_layer_counts_patterned_type_clipping_paint() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for pale in [true, false] {
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut tile = Node::path(d.alloc_id(), shapes::rectangle(rect), look(RED));
+        tile.opacity = if pale { 0.5 } else { 1.0 };
+        let mut pattern = vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]);
+        pattern.tile = rect;
+        d.patterns.push(pattern);
+        let style = CharStyle {
+            font_family: vectorcraft_text::FALLBACK_FAMILY.into(),
+            size: 60.0,
+            fill: Paint::Pattern { pattern: "Tile".into(), xf: Default::default() },
+            ..Default::default()
+        };
+        let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point((100.0, 150.0).into(), "H", style))));
+        clip.set_clipping_path(true);
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        let l = Arc::make_mut(&mut d.layers[0]);
+        let layer = l.id;
+        *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+        l.set_clips(true);
+
+        let preview = s.execute("flattener.preview", &json!({"ids": [layer.0], "highlight": "transparentObjects"})).unwrap();
+        assert_eq!(preview["counts"]["transparentObjects"], u64::from(pale), "see-through {pale}: {preview}");
+        let ids: Vec<Option<u64>> = preview["regions"].as_array().unwrap().iter().map(|r| r["id"].as_u64()).collect();
+        assert_eq!(ids, if pale { vec![Some(layer.0)] } else { vec![] }, "see-through {pale}: {preview}");
+    }
+}
+
 /// A clipping layer flattened with the paint of its clipping path keeps its ruler guides and its
 /// hidden objects, those of its sublayers and groups too. Shown again, the hidden objects are
 /// clipped as they were.
