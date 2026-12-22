@@ -158,7 +158,8 @@ impl Writer {
         // readers (CoreGraphics) drop most of a page in a non-isolated group (#2156).
         let doc = ex.doc;
         let page_group = fits && !self.pdf13 && (doc.page_isolate || doc.page_knockout);
-        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency();
+        let cmyk_page_group = fits && !self.pdf13 && self.cmyk && !page_group && ex.shows_transparency(r);
+        let isolated = page_group || (cmyk_page_group && !ex.blends_with_paper(r));
         // Each copy draws within an equal share of the symbol objects the export has left
         // ([`vectorcraft_doc::MAX_SYMBOL_NODES`]), so every copy leaves out the same instances.
         let limit = ex.symbol_limit;
@@ -174,7 +175,7 @@ impl Writer {
             if let Some(clip) = &clip {
                 s.push_clip_path(clip, &krilla::paint::FillRule::NonZero);
             }
-            if page_group || (cmyk_page_group && !ex.blends_with_paper()) {
+            if isolated {
                 s.push_isolated();
             } else if cmyk_page_group {
                 let all = constant_mask(&mut s, r, 1.0);
