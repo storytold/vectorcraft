@@ -1,5 +1,5 @@
 use super::document::slot_of;
-use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text};
+use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
 use super::{
@@ -33,6 +33,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            legacy_apart: self.legacy_apart,
             mesh_ended: self.mesh_ended,
             gs: self.gs.clone(),
             pending_unread_fill: self.pending_unread_fill,
@@ -632,7 +633,22 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        let Frame { kind, children, clips, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
+        let Frame {
+            kind,
+            children,
+            clips,
+            base,
+            start,
+            hidden,
+            gs,
+            pending_unread_fill,
+            pending_unread_stroke,
+            after,
+            legacy_apart,
+            mesh_ended,
+            state,
+            ..
+        } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
@@ -646,6 +662,7 @@ impl<'a> Reader<'a> {
             self.keep_state(state);
         }
         self.after_object = after;
+        self.legacy_apart = legacy_apart;
         self.mesh_ended = mesh_ended;
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
@@ -1005,8 +1022,10 @@ impl<'a> Reader<'a> {
         let record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
-        let n = f.children.len();
-        let (Some(at), Some(drawn)) = (n.checked_sub(2), n.checked_sub(1)) else { return };
+        // Text of an older format version with no art is neither: it leaves the document.
+        let before = |end: usize| f.children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
+        let Some(drawn) = before(f.children.len()) else { return };
+        let Some(at) = before(drawn) else { return };
         let part_of_blend = |node: &Node| node.children().is_some_and(|c| c.iter().any(|k| roles.contains_key(&k.id)));
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return };
         if !part_of_blend(edit) {
@@ -1022,8 +1041,8 @@ impl<'a> Reader<'a> {
         let mut budget = self.blend_budget;
         let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
         self.blend_budget = budget;
-        let Some(mut steps) = f.children.pop() else { return };
-        let Some(_edit) = f.children.pop() else { return };
+        let mut steps = f.children.remove(drawn);
+        f.children.remove(at);
         match live {
             Some(kind) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
@@ -1060,13 +1079,16 @@ impl<'a> Reader<'a> {
         let Some(p) = self.envelopes.pop() else { return };
         let scale = self.space_scale();
         let pages = self.pages_in_doc();
-        let drawn = self.frames.last().filter(|f| f.children.len() == p.siblings + 1).and_then(|f| f.children.last());
-        let Some(drawn) = drawn else {
+        let drawn = self.frames.last().and_then(|f| {
+            let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
+            Some((at, f.children.get(at)?))
+        });
+        let Some((at, drawn)) = drawn else {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
         if p.typed {
-            self.wait_for_type(p);
+            self.wait_for_type(p, at);
             return;
         }
         let live = (self.envelope_checks > 0).then(|| crate::import::ai::envelope::live(&p.obj, p.before, p.inner, scale)).flatten();
@@ -1126,7 +1148,7 @@ impl<'a> Reader<'a> {
         }
         forget(&envelope, &mut self.hidden_ids);
         if let Some(f) = self.frames.last_mut()
-            && let Some(slot) = f.children.last_mut()
+            && let Some(slot) = f.children.get_mut(at)
         {
             let id = envelope.id;
             let drawn = std::mem::replace(slot, envelope);
@@ -1136,12 +1158,12 @@ impl<'a> Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// An envelope of type `p` whose drawn art was just read (the last object of this container):
+    /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its
     /// drawn art and its type, hidden.
-    fn wait_for_type(&mut self, p: PendingEnvelope) {
-        let Some(drawn) = self.frames.last().and_then(|f| f.children.last()) else { return };
+    fn wait_for_type(&mut self, p: PendingEnvelope, at: usize) {
+        let Some(drawn) = self.frames.last().and_then(|f| f.children.get(at)) else { return };
         let mut ids = HashSet::new();
         fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
             ids.insert(n.id);

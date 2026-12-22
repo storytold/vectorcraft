@@ -3,6 +3,7 @@
 //! (`/AI11Text`) included. The art takes the object's place; `/Data` isn't read.
 
 use super::document::slot_of;
+use super::ops::section_marker;
 use super::types::{Frame, Kind, MAX_NODES};
 use super::{Arc, BlendMode, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Reader};
 
@@ -14,6 +15,25 @@ pub(crate) const LEGACY_TEXT_LEFT_OUT: &str = "text of an older format version t
 
 /// What such text is, in the list of what was left out of art that doesn't show.
 const LEGACY_TEXT_KIND: &str = "text of an older format version";
+
+/// The note for the opacity mask of such text whose art stays as several objects.
+pub(crate) const LEGACY_MASK_LEFT_OUT: &str =
+    "the opacity mask of text of an older format version that clips the art around it was left out: the text came in without it";
+
+/// What such a mask is, in the list of what was left out of art that doesn't show.
+const LEGACY_MASK_KIND: &str = "opacity masks of text of an older format version";
+
+#[cfg(test)]
+thread_local! {
+    /// The lines [`legacy_data_end`] has looked at on this thread: its work.
+    static DATA_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`DATA_LINES`] of this thread.
+#[cfg(test)]
+pub(crate) fn legacy_data_lines() -> usize {
+    DATA_LINES.get()
+}
 
 /// Is `f` such text's dictionary, or its art?
 pub(super) fn is_legacy_text(f: &Frame) -> bool {
@@ -28,11 +48,18 @@ pub(super) fn is_legacy_text(f: &Frame) -> bool {
 /// split across two. Data with no `~>` stops where its comment lines do, or at the `%_` line with the
 /// dictionary's art, its end or another `/Data`. The encoder wraps data at a fixed width, so only
 /// the last data line can be short enough to read as one of those, with `%~` starting the next line.
-pub(super) fn legacy_data_end(rest: &[u8]) -> usize {
+/// The comment with a marker of `section`, the section being scanned, ends the data as well, as in
+/// [`super::ops::data_end`].
+pub(super) fn legacy_data_end(rest: &[u8], section: Option<(&str, &str)>) -> usize {
     let mut at = 0;
     for line in rest.split(|b| matches!(b, b'\r' | b'\n')) {
+        #[cfg(test)]
+        DATA_LINES.set(DATA_LINES.get() + 1);
         // The first line is what is left of the key's line.
         if at > 0 && !line.is_empty() {
+            if section_marker(line, section) {
+                return at;
+            }
             let after = rest.get(at + line.len()..).unwrap_or_default().trim_ascii_start();
             let art =
                 line.strip_prefix(b"%_").is_some_and(|tokens| matches!(tokens.trim_ascii(), b"X=" | b";" | b"/Data ,")) && !after.starts_with(b"%~");
@@ -48,6 +75,18 @@ pub(super) fn legacy_data_end(rest: &[u8]) -> usize {
         at += line.len() + 1;
     }
     rest.len()
+}
+
+/// The index of the last of `children` that isn't art left out ([`Reader::legacy_left_out`]).
+pub(super) fn last_kept(children: &[Node], left_out: &HashSet<NodeId>) -> Option<usize> {
+    children.iter().rposition(|n| !left_out.contains(&n.id))
+}
+
+/// The index of the one object among `children` from `start` on, those left out not counted;
+/// `None` when there are more, or none.
+pub(super) fn only_kept(children: &[Node], start: usize, left_out: &HashSet<NodeId>) -> Option<usize> {
+    let at = last_kept(children, left_out).filter(|at| *at >= start)?;
+    last_kept(children.get(..at)?, left_out).is_none_or(|before| before < start).then_some(at)
 }
 
 impl Reader<'_> {
@@ -97,8 +136,9 @@ impl Reader<'_> {
     /// Other art, and none, goes into a group, so that the name, the opacity mask and the transparency
     /// written after the dictionary are those of the whole and not of what is before it. The group of
     /// an object with no art goes when the container around it closes ([`Self::pop_frame`]). Clipping
-    /// paths stay where they clip what is around the object. When more than one node stays in place,
-    /// a name, mask or transparency after the object is not kept.
+    /// paths stay where they clip what is around the object. A lone clipping path is the object
+    /// itself too. When more than one node stays in place, a name, mask or transparency after the
+    /// object is not kept.
     pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
         let hidden = self.obj_hidden;
         let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id));
@@ -125,13 +165,38 @@ impl Reader<'_> {
             art = vec![group];
         }
         if left_out {
-            self.legacy_left_out.extend(art.iter().map(|n| n.id));
+            // Its members' ids too, which XML ids can name.
+            for n in &art {
+                n.walk(&mut |c| {
+                    self.legacy_left_out.insert(c.id);
+                });
+            }
+        }
+        // Which of its objects leave the document is known once the outermost such text ends.
+        if !self.frames.iter().any(is_legacy_text) {
+            for (uid, id) in std::mem::take(&mut self.legacy_xml_ids) {
+                if !self.legacy_left_out.contains(&id) {
+                    super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+                }
+            }
         }
         for n in &mut art {
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }
+        // What follows is looked for by these ids ([`Self::transparency`], [`Self::art_dictionary`]).
+        self.legacy_clip = match art.as_slice() {
+            // One with a transparency of its own keeps it. A path's knockout group setting draws nothing.
+            [n] if !clips.is_empty() && matches!(n.kind, NodeKind::Path { .. }) && n.opacity == 1.0 && n.blend == BlendMode::Normal => Some(n.id),
+            _ => None,
+        };
+        self.legacy_apart = art.last().filter(|_| art.len() > 1).map(|n| n.id);
         let Some(parent) = self.frames.last_mut() else { return Err("it has art outside its layers".into()) };
+        // One left out right before takes no place of its own, so looking past those left out
+        // ([`last_kept`]) stays a short step.
+        if left_out && parent.children.last().is_some_and(|n| self.legacy_left_out.contains(&n.id)) {
+            parent.children.pop();
+        }
         let at = parent.children.len();
         self.group_ended = clips.is_empty() && matches!(art.as_slice(), [n] if matches!(n.kind, NodeKind::Group { .. }));
         parent.clips.extend(clips.into_iter().map(|c| at + c));
@@ -141,6 +206,23 @@ impl Reader<'_> {
         self.layer_state = None;
         (self.mesh_undo, self.container_undo) = (None, None);
         Ok(())
+    }
+
+    /// An enabled opacity mask written after such text: when the text's art stayed as several
+    /// objects, none of them is the mask's, so it is left out with a note → whether it was. In art
+    /// that is used only when it is whole, it is unread, as other art left out there.
+    pub(super) fn legacy_mask_left_out(&mut self) -> bool {
+        let last = self.frames.last().and_then(|f| f.children.last()).filter(|n| self.legacy_apart == Some(n.id));
+        let Some(hidden) = last.map(|n| !n.visible || self.hidden_ids.contains(&n.id)) else { return false };
+        if self.definition_art_left_out(LEGACY_MASK_KIND, hidden) {
+            return true;
+        }
+        if hidden || !self.shown() {
+            self.hidden_unread.insert(LEGACY_MASK_KIND.into());
+        } else {
+            self.warn(LEGACY_MASK_LEFT_OUT);
+        }
+        true
     }
 
     /// Take the innermost frame off, without the groups that stood for such text with no art: what

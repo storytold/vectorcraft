@@ -1,7 +1,7 @@
 use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
-use super::legacy_object::name_legacy_slots;
+use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
 use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
@@ -984,7 +984,10 @@ impl<'a> Reader<'a> {
             return;
         }
         if let Some(mask) = o.obj("AI9_Mask").or_else(|| o.obj("Mask")) {
-            if let Some(art) = &mask.art {
+            let enabled = mask.nums("Disabled").first().copied() != Some(1.0);
+            if enabled && self.legacy_mask_left_out() {
+                // It had no object to go to, and what it doesn't read matters to none.
+            } else if let Some(art) = &mask.art {
                 let on = |key: &str| mask.nums(key).first().copied() == Some(1.0);
                 let value =
                     OpacityMask { art: art.clone(), clip: on("Clipping"), invert: on("Inverted"), disabled: on("Disabled"), linked: on("Linked") };
@@ -1004,7 +1007,7 @@ impl<'a> Reader<'a> {
                         self.unreadable(what, false);
                     }
                 }
-            } else if mask.nums("Disabled").first().copied() != Some(1.0) {
+            } else if enabled {
                 self.unreadable("opacity masks without readable art", false);
             }
         }
@@ -1015,11 +1018,18 @@ impl<'a> Reader<'a> {
             n.extras_mut().wrap = Some(wrap);
             self.each_linked_frame(|n| n.extras_mut().wrap = Some(wrap));
         }
-        // The object's XML id, which the variable library's bindings name it by.
+        // The object's XML id, which the variable library's bindings name it by. One of an object that
+        // leaves the document names nothing, and stays free for another object.
         if let Some(uid) = o.obj("AI10_ArtUID").and_then(Obj::content_text).filter(|u| !u.is_empty())
             && let Some(id) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })).map(|n| n.id)
+            && !self.legacy_left_out.contains(&id)
         {
-            super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            if self.frames.iter().any(is_legacy_text) {
+                // The object may leave the document with the text it is in ([`Self::legacy_text`]).
+                self.legacy_xml_ids.push((uid, id));
+            } else {
+                super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, id);
+            }
         }
         let name = match self.names.entry(o, "AIArtName") {
             Some(name) => name,

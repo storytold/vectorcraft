@@ -5346,6 +5346,116 @@ fn a_name_after_text_with_several_clipping_group_members_is_left_out() {
     assert!(group.name.is_none() && children.iter().all(|n| n.name.is_none()), "{group:#?}");
 }
 
+/// An opacity mask there is left out with a note, on none of the objects, and the file still opens.
+#[test]
+fn an_opacity_mask_after_text_with_several_clipping_group_members_is_noted() {
+    let square = |x: f64| format!("{RED}{}f\n", rect_path(x, 0.0, x + 10.0, 10.0));
+    let block = never_updated(&format!("{}h W n\n{}", rect_path(2.0, 2.0, 28.0, 8.0), square(20.0)));
+    let mask = |disabled: u32| {
+        on_hidden_lines(&format!(
+            "/ArtDictionary :\n/Mask :\n1 /Bool (Linked) ,\n{disabled} /Bool (Disabled) ,\nX=\n{}X+\n (Art) ,\n; (AI9_Mask) ,\n;\n",
+            square(0.0)
+        ))
+    };
+    for (disabled, notes) in [(0, vec![read::LEGACY_MASK_LEFT_OUT]), (1, vec![])] {
+        let r = read_ok(&layer(&format!("q\n{}{block}{}Q\n", square(0.0), mask(disabled))));
+        assert_eq!(r.warnings, notes);
+        assert!(r.unread.is_empty(), "{:?}", r.unread);
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{a:#?}") };
+        let children = group.children().unwrap();
+        assert_eq!(children.len(), 3);
+        assert!(group.extras().mask.is_none() && children.iter().all(|n| n.extras().mask.is_none()), "{group:#?}");
+    }
+}
+
+/// The transparency after such text whose art is one clipping path is the path's, not the next object's.
+#[test]
+fn the_transparency_after_text_that_is_one_clipping_path_is_its() {
+    let clipper = format!("{RED}{}h W f\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let after = "0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n0 1 0 0 0 Xy\n";
+    // Its own transparency, when it has one, stays.
+    for (own, opacity) in [("0 1 0 0 0 Xy\n", 0.5), ("0 0.25 0 0 0 Xy\n", 0.25)] {
+        let block = never_updated(&format!("{own}{clipper}"));
+        let a = art(&read_ok(&layer(&format!("q\n{block}{after}{square}Q\n"))).doc);
+        let [group] = a.as_slice() else { panic!("{a:#?}") };
+        let states: Vec<_> = group.children().unwrap().iter().map(|n| (matches!(n.kind, NodeKind::Path { clipping: true, .. }), n.opacity)).collect();
+        assert_eq!(states, [(true, opacity), (false, 1.0)], "{group:#?}");
+    }
+}
+
+/// The XML id of such text with no art names nothing, and another object with the id keeps it.
+#[test]
+fn the_xml_id_of_text_that_was_never_updated_with_no_art_names_nothing() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let id = vectorcraft_testkit::ai::named("heading");
+    for none in [never_updated("") + &id, never_updated(&format!("u\nU\n{id}"))] {
+        let r = read_ok(&layer(&format!("{none}{square}")));
+        assert_eq!(r.xml_ids.get("heading"), None, "{none}");
+    }
+    for body in [format!("{}{id}{square}{id}", never_updated("")), format!("{square}{id}{}", never_updated(&format!("u\nU\n{id}")))] {
+        let r = read_ok(&layer(&body));
+        assert_eq!(r.xml_ids.get("heading"), Some(&Some(art(&r.doc)[0].id)), "{body}");
+    }
+    // That of art that stays names it, as outside such text.
+    let r = read_ok(&layer(&never_updated(&format!("{square}{id}"))));
+    let a = art(&r.doc);
+    assert_eq!(r.xml_ids.get("heading"), Some(&Some(a[0].children().unwrap()[0].id)));
+}
+
+/// Such text with no art isn't the drawn art of an envelope, a blend or a graph, nor the object of a
+/// style's marker: what is around it reads as it does without it.
+#[test]
+fn text_that_was_never_updated_with_no_art_is_not_what_the_art_around_it_reads() {
+    use vectorcraft_doc::live::EnvelopeKind;
+    let none = never_updated("");
+    let with = |body: &str, before: &str| {
+        assert_eq!(body.matches(before).count(), 1, "{before}");
+        body.replace(before, &format!("{none}{before}"))
+    };
+    let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: WARP_NET };
+    let envelope = envelope_of(&straight_mesh(1, 1, (120.0, 60.0)), &warp_keys(1, 0.5, 0.0, 0.0, 0), &envelope_content(), 1, &drawn_content(&warp));
+    for before in ["u\n0 1 1 0 1 0 0 Xa\n", "(Adobe Deform Plugin)"] {
+        let r = read_ok(&layer(&with(&envelope, before)));
+        let a = art(&r.doc);
+        let [n] = a.as_slice() else { panic!("{before}: {a:#?}") };
+        assert_eq!(live_envelope(n).1, &warp, "{before}");
+        assert_eq!(r.warnings, [read::LEGACY_TEXT_LEFT_OUT], "{before}");
+    }
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    for before in ["u\n0 0 0 0 1 0 0 Xa\n", "(Adobe Path Blends)"] {
+        let r = read_ok(&layer(&with(&blend, before)));
+        let a = art(&r.doc);
+        assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Blend { .. })), "{before}: {a:#?}");
+    }
+    let r = read(stream7(&layer7("Graph", &with(&live_graph(), "%_GS\n"))).as_bytes()).unwrap();
+    assert_eq!((live_graphs(&r.doc).0.len(), art(&r.doc).len()), (1, 1), "{:?}", r.warnings);
+    // The drawn group before it isn't its look, which its style would paint anew.
+    let styles = styles_and_list(&[shadow_style("Shadow")], &["Shadow"]);
+    let look = format!("0 Ae\nu\n{RED}{}f\nU\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let r = read_ok(&format!("{styles}{}", layer(&format!("{look}{}1 (Shadow) XW\n", on_hidden_lines(&none)))));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let [path] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    assert_eq!(fill(path).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+}
+
+/// Such text with no end to its data, in many sections, takes work that grows with the file: the data
+/// of each is looked at up to its section's end, not up to the end of the file.
+#[test]
+fn unended_data_in_many_sections_is_not_read_again_for_each() {
+    let sections = 400;
+    let section = "%AI11_BeginTextDocument\n%_/ArtLegacyText : /Data ,\n%,u@!!/MSk8\n%_(]<[%\n%AI11_EndTextDocument\n";
+    let body = section.repeat(sections);
+    let before = read::legacy_data_lines();
+    let _ = read(stream(&format!("{body}{}", layer(""))).as_bytes());
+    let looked_at = read::legacy_data_lines() - before;
+    assert!(looked_at > 0, "the data isn't scanned");
+    let lines = body.lines().count();
+    assert!(looked_at <= 8 * lines, "{looked_at} of {lines} lines");
+}
+
 /// A text object's painted frame keeps its paint there, as it does outside such text.
 #[test]
 fn the_painted_frame_of_a_text_object_in_text_that_was_never_updated_keeps_its_paint() {

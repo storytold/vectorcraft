@@ -173,7 +173,7 @@ pub use document::{
 pub(crate) use document::{slot_frame, slot_of};
 use graph::Graph;
 #[cfg(test)]
-pub(crate) use legacy_object::LEGACY_TEXT_LEFT_OUT;
+pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
 #[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
@@ -767,8 +767,16 @@ struct Reader<'a> {
     /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
     legacy_slot_ids: HashMap<NodeId, NodeId>,
     /// The empty groups that stand for legacy text with no art until the container they are in closes
-    /// ([`Reader::pop_frame`]).
+    /// ([`Reader::pop_frame`]), and the empty groups in them.
     legacy_left_out: HashSet<NodeId>,
+    /// The lone clipping path that is the whole art of the legacy text read last: the transparency
+    /// written after the text is its.
+    legacy_clip: Option<NodeId>,
+    /// The last object of the legacy text read last, when its art stayed as several objects and no
+    /// other started since.
+    legacy_apart: Option<NodeId>,
+    /// The XML ids of the objects in the legacy text being read, remembered when it ends.
+    legacy_xml_ids: Vec<(String, NodeId)>,
     /// [`Structure::xml_ids`].
     xml_ids: HashMap<String, Option<NodeId>>,
     /// The bytes of the ids in `xml_ids`.
@@ -1021,6 +1029,9 @@ impl<'a> Reader<'a> {
             legacy_slot_groups: HashSet::new(),
             legacy_slot_ids: HashMap::new(),
             legacy_left_out: HashSet::new(),
+            legacy_clip: None,
+            legacy_apart: None,
+            legacy_xml_ids: Vec::new(),
             xml_ids: HashMap::new(),
             xml_id_bytes: 0,
             story_slots: HashMap::new(),

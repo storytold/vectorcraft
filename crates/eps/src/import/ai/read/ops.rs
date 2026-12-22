@@ -63,7 +63,7 @@ impl<'a> Reader<'a> {
             // a string that swallows the rest of the layer.
             let key = o.entries.last().and_then(|(k, _)| k.as_deref());
             if o.ty == LEGACY_TEXT && ascii85_follows(&o.ty, key) {
-                self.lex.seek(self.lex.offset() + legacy_data_end(self.lex.rest()));
+                self.lex.seek(self.lex.offset() + legacy_data_end(self.lex.rest(), None));
             } else if ascii85_follows(&o.ty, key) {
                 // The end may be split across two lines: skip past its first copy, as it is written.
                 let rest = self.lex.rest();
@@ -660,6 +660,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.after_object = false;
+        self.legacy_apart = None;
         if !matches!(w, "J" | "j" | "w" | "M" | "d" | "XR") {
             self.layer_state = None;
             self.mesh_undo = None;
@@ -689,8 +690,10 @@ impl<'a> Reader<'a> {
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return };
-        let Some(n) =
-            children.last_mut().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::SymbolInstance { .. }))
+        let clip = self.legacy_clip;
+        let Some(n) = children
+            .last_mut()
+            .filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::SymbolInstance { .. }) || clip == Some(n.id))
         else {
             return;
         };
@@ -698,9 +701,10 @@ impl<'a> Reader<'a> {
         self.layer_state = Some(state);
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end or a symbol instance, theirs
-    /// too, and right after a gradient mesh's `/End X!` or a blend's record (before their `Xd` and
-    /// `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's (see `end_layer`).
+    /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
+    /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
+    /// right after a gradient mesh's `/End X!` or a blend's record (before their `Xd` and `6 () XW`),
+    /// theirs, unless the layer's `LB` follows: then it is the layer's (see `end_layer`).
     fn transparency(&mut self, vals: &[V], mesh_ended: bool) {
         let n = Self::nums(vals);
         let [mode, opacity, rest @ ..] = n.as_slice() else { return };
@@ -716,6 +720,7 @@ impl<'a> Reader<'a> {
         gs.knockout_shape = rest.get(2).is_some_and(|v| *v != 0.0);
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
+        let clip = self.legacy_clip;
         if let Some(n) =
             self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }))
         {
@@ -730,8 +735,8 @@ impl<'a> Reader<'a> {
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
             self.container_undo = in_layer.then_some(before);
             self.layer_state = None;
-        } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })) {
-            // A symbol instance's, as a group's.
+        } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
+            // A symbol instance's or such text's, as a group's.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             self.container_undo = in_layer.then_some(before);
@@ -849,6 +854,10 @@ impl<'a> Reader<'a> {
         let (Some(object), Some(look)) = (n.checked_sub(1).and_then(|i| f.children.get(i)), n.checked_sub(2).and_then(|i| f.children.get(i))) else {
             return;
         };
+        // Text of an older format version with no art is neither: it leaves the document.
+        if self.legacy_left_out.contains(&object.id) || self.legacy_left_out.contains(&look.id) {
+            return;
+        }
         // The look is a group of paths, or one image where an effect (a blur, a shadow) rasterizes it.
         if !self.hidden_ids.contains(&object.id)
             || self.hidden_ids.contains(&look.id) != hidden
@@ -2007,6 +2016,15 @@ pub(super) struct Dictionaries<'s> {
     no_end: Vec<Option<String>>,
 }
 
+/// Is `line` a comment with a marker of `section`, the begin and end markers of the section being
+/// scanned (no begin marker when it's empty)?
+pub(super) fn section_marker(line: &[u8], section: Option<(&str, &str)>) -> bool {
+    let Some((comment, (begin, end))) = line.strip_prefix(b"%").zip(section) else { return false };
+    let comment = String::from_utf8_lossy(comment);
+    let marker = super::marker(&comment);
+    marker == end || (!begin.is_empty() && marker == begin)
+}
+
 /// Where the ASCII85 data at the start of `rest` stops: just past its `~>` (on one line or split
 /// across two, [`crate::import::lex::ascii85_end`]), or at the comment that
 /// comes first with a marker of `section`, the begin and end markers of the section being scanned
@@ -2016,14 +2034,8 @@ fn data_end(rest: &[u8], section: Option<(&str, &str)>) -> Option<usize> {
     let mut at = 0;
     for line in rest.split(|b| matches!(b, b'\r' | b'\n')) {
         // The first line is what is left of the key's line, where a `%` starts no marker.
-        if at > 0
-            && let Some((comment, (begin, end))) = line.strip_prefix(b"%").zip(section)
-        {
-            let comment = String::from_utf8_lossy(comment);
-            let marker = super::marker(&comment);
-            if marker == end || (!begin.is_empty() && marker == begin) {
-                return Some(at);
-            }
+        if at > 0 && section_marker(line, section) {
+            return Some(at);
         }
         // The `~>` may be split: `~` ends this line and the next starts with `%>`.
         let window = rest.get(at..(at + line.len() + 4).min(rest.len())).unwrap_or_default();
@@ -2044,11 +2056,7 @@ impl<'s> Dictionaries<'s> {
         let end = section.map(|(_, end)| end);
         let follows = self.data_follows(tok);
         if follows && self.types.last().is_some_and(|ty| *ty == LEGACY_TEXT.as_bytes()) {
-            // The section's marker comes first where the data has no end of its own.
-            let rest = lex.rest();
-            let stop = legacy_data_end(rest);
-            let stop = rest.get(..stop).and_then(|data| data_end(data, section)).unwrap_or(stop);
-            lex.seek(lex.offset() + stop);
+            lex.seek(lex.offset() + legacy_data_end(lex.rest(), section));
         } else if follows && !self.no_end.iter().any(|e| e.as_deref() == end) {
             match data_end(lex.rest(), section) {
                 Some(stop) => lex.seek(lex.offset() + stop),
@@ -2327,6 +2335,18 @@ mod tests {
         assert_eq!(data_end(b"%AI11_EndTextDocument\n%_(a\n", section), None);
         assert_eq!(data_end(b"\n%\n", Some(("", "EndPalette"))), None);
         assert_eq!(data_end(b"\n%AI11_EndTextDocument\n", None), None);
+    }
+
+    #[test]
+    fn data_of_text_that_was_never_updated_stops_at_a_marker_of_the_section_too() {
+        let section = Some(("BeginTextDocument", "EndTextDocument"));
+        assert_eq!(legacy_data_end(b"\n%_(a\n%AI11_EndTextDocument\n%b\n", section), 6);
+        assert_eq!(legacy_data_end(b"\n%_(a\n%AI11_BeginTextDocument\n%b\n", section), 6);
+        // Its own end and the art come first.
+        assert_eq!(legacy_data_end(b"\n%_(a~>\n%AI11_EndTextDocument\n", section), 7);
+        assert_eq!(legacy_data_end(b"\n%_(a\n%_X=\n%AI11_EndTextDocument\n", section), 6);
+        // Outside a section no comment is its marker.
+        assert_eq!(legacy_data_end(b"\n%_(a\n%AI11_EndTextDocument\nb\n", None), 28);
     }
 
     #[test]

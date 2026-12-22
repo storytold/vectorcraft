@@ -202,6 +202,8 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::legacy_apart`] when it opened.
+    pub(super) legacy_apart: Option<NodeId>,
     /// [`Reader::mesh_ended`] when it opened.
     pub(super) mesh_ended: bool,
     /// The state when it opened (a container's lock and visibility; a dictionary's state to go
