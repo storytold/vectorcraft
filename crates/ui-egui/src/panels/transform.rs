@@ -241,8 +241,7 @@ fn gesture_origin(app: &mut VectorcraftApp) -> Value {
 }
 
 /// Where the registration point of the one selected symbol instance is on the page, while Use
-/// Registration Point for Symbol is on: the point of the symbol's art box on the 9-point grid,
-/// placed by the instance's transform.
+/// Registration Point for Symbol is on ([`vectorcraft_doc::Document::instance_registration_point`]).
 fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
     if !app.session.prefs.use_registration_point_for_symbol {
         return None;
@@ -250,10 +249,7 @@ fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let shown = drawn_object(&st.doc, *id)?;
-    let NodeKind::SymbolInstance { symbol, xf } = &shown.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
-    let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    st.doc.instance_registration_point(&shown, &st.doc.symbol_boxes())
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the

@@ -35,6 +35,59 @@ fn scene() -> (VectorcraftApp, NodeId) {
     (app, curve)
 }
 
+/// All visible ordinary instances in Outline, and the ones on a layer with Preview off in Preview.
+#[test]
+fn outline_registration_points_follow_each_layers_preview() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let first = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    let first_layer = app.session.active().unwrap().doc.parent_of(first).unwrap();
+    app.run("layer.new", json!({"name": "Other"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let second = id_of(&app.run("symbol.place", json!({"name": "Corner", "x": 220, "y": 120})).unwrap());
+    app.run("select.none", json!({})).unwrap();
+    let mut doc = (*app.session.active().unwrap().doc).clone();
+    assert_ne!(doc.parent_of(second), Some(first_layer));
+    let points = |doc: &Document, outline| outline_registrations(doc, outline).into_iter().map(|mark| mark.at).collect::<Vec<_>>();
+    let corner = Point::new(100.0, 50.0);
+    let both = points(&doc, true);
+    assert_eq!(both.len(), 2);
+    assert!(both.contains(&corner));
+    assert!(both.contains(&Point::new(220.0, 120.0)));
+    assert!(points(&doc, false).is_empty());
+    let NodeKind::Layer { preview, .. } = &mut doc.node_mut(first_layer).unwrap().kind else { panic!("layer fixture") };
+    *preview = false;
+    assert_eq!(points(&doc, false), [corner]);
+    doc.node_mut(first_layer).unwrap().visible = false;
+    assert!(points(&doc, false).is_empty());
+    assert_eq!(points(&doc, true), [Point::new(220.0, 120.0)]);
+}
+
+#[test]
+fn selected_symbols_keep_their_registration_mark_in_preview() {
+    let mut app = blank();
+    app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+    let id = id_of(&app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let marks = dots(&app, app.session.active().unwrap());
+    assert_eq!(marks.registrations, [(Point::new(100.0, 50.0), Color32::BLACK)]);
+    app.run("select.none", json!({})).unwrap();
+    assert!(dots(&app, app.session.active().unwrap()).registrations.is_empty());
+}
+
+#[test]
+fn registration_marks_are_upright_and_use_screen_point_sizes() {
+    let center = egui::pos2(60.0, 20.0);
+    for arm in [2.0, 4.0] {
+        let [horizontal, vertical] = registration_shapes(center, arm, Color32::BLACK);
+        for (shape, delta) in [(horizontal, vec2(arm, 0.0)), (vertical, vec2(0.0, arm))] {
+            let Shape::LineSegment { points, stroke } = shape else { panic!("registration arm") };
+            assert_eq!(points, [center - delta, center + delta]);
+            assert_eq!(stroke, Stroke::new(1.0, Color32::BLACK));
+        }
+    }
+}
+
 /// The outlines as (colour, path boxes, key box, revision), for comparing before and after a change.
 type Seen = Vec<(Color32, Vec<craft_geom::Rect>, Option<craft_geom::Rect>, u64)>;
 
@@ -2127,7 +2180,7 @@ fn points_of(outlines: &[Outlined], anchors: &Anchors, dots: &Dots) -> Vec<Point
     for knot in anchors.paths.iter().chain(&anchors.plain).flat_map(|p| &p.subpaths).flat_map(|sp| &sp.knots) {
         out.extend([knot.anchor, knot.in_ctrl, knot.out_ctrl]);
     }
-    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.key_anchor).map(|(at, _)| *at));
+    out.extend(dots.origins.iter().chain(&dots.centers).chain(&dots.registrations).chain(&dots.key_anchor).map(|(at, _)| *at));
     out
 }
 
