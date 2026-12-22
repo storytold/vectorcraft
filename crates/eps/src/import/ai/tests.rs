@@ -11082,14 +11082,14 @@ fn assert_plugin_group(n: &Node, what: &str) {
 
 /// The state block after a plug-in group's `XP` is the group's: an envelope or warp keeps its
 /// opacity, blending mode and knockout, live or as its drawn art, and the object after it keeps its
-/// own. `9 () XW` there says the group has none, so the next object's `Xy` isn't the group's
-/// (#13837).
+/// own. `9 () XW` there says the group has none, so the next object's `Xy` isn't the group's, and
+/// its knockout is neutral, as any group's without a state of its own (#13837).
 #[test]
 fn a_plugin_group_takes_the_state_after_its_xp() {
     let next = format!("0 0.8 0 0 0 Xy\n{RED}{}f\n", rect_path(170.0, 40.0, 190.0, 60.0));
     for (state, want) in [
-        ("1 0.5 1 2 1 Xy\n0 0 Xd\n6 () XW\n", (0.5, BlendMode::Multiply, true, Knockout::Neutral, true)),
-        ("9 () XW\n", (1.0, BlendMode::Normal, false, Knockout::Off, false)),
+        ("1 0.5 1 1 1 Xy\n0 0 Xd\n6 () XW\n", (0.5, BlendMode::Multiply, true, Knockout::On, true)),
+        ("9 () XW\n", (1.0, BlendMode::Normal, false, Knockout::Neutral, false)),
     ] {
         for (what, group) in plugin_groups("") {
             let a = art(&read_ok(&layer(&format!("{group}{state}{next}"))).doc);
