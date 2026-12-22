@@ -7,8 +7,8 @@
 use serde_json::{Map, Value, json};
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, str_param, switch_or, text_param};
-use crate::Prefs;
 use crate::units::Measure;
+use crate::{ConfinedFolder, Prefs};
 use vectorcraft_doc::{GridPrefs, Unit};
 
 /// What kind of value a preference holds.
@@ -777,6 +777,26 @@ impl Prefs {
         refused
     }
 
+    /// Record in `next`, which replaces these preferences, whether a confined caller chose its fonts
+    /// and plug-ins folders. A new folder set under automation roots is recorded; one set without
+    /// roots is not, unless `next` holds the record saved with it (the preferences read at startup).
+    /// A folder kept as it was keeps its record, whoever sets the preferences.
+    fn note_confined_folders(&self, next: &mut Prefs) {
+        let note = |old: &str, old_record: &Option<ConfinedFolder>, new: &str, record: &mut Option<ConfinedFolder>| {
+            let folder = new.trim();
+            if folder == old.trim() {
+                record.clone_from(old_record);
+            } else if crate::file_access::current().is_some() {
+                *record = Some(ConfinedFolder::chosen(folder));
+            }
+            if folder.is_empty() || record.as_ref().is_some_and(|r| !r.is_for(folder)) {
+                *record = None;
+            }
+        };
+        note(&self.fonts_folder, &self.fonts_folder_confined, &next.fonts_folder, &mut next.fonts_folder_confined);
+        note(&self.plugins_folder, &self.plugins_folder_confined, &next.plugins_folder, &mut next.plugins_folder_confined);
+    }
+
     /// The [`folder_check`] of each folder preference in `values`. An empty value (the default
     /// folder) and a folder the preference already holds are not checked. The web has no folders to
     /// check.
@@ -846,6 +866,7 @@ impl Session {
         for e in self.prefs.keep_folders(&mut p) {
             log::warn!("{e}");
         }
+        self.prefs.note_confined_folders(&mut p);
         // Tool settings saved by an earlier version are updated once.
         p.migrate_tool_settings();
         // Saved gradient presets get names no built-in preset or other saved one has.
@@ -911,9 +932,15 @@ impl Session {
         }
         if fonts_folder_changed {
             let folder = self.prefs.fonts_folder.trim();
-            // A folder an automation caller chose is read without following its links out of it.
-            let confined = crate::file_access::current().is_some();
-            vectorcraft_text::set_user_font_dirs_confined(if folder.is_empty() { vec![] } else { vec![folder.into()] }, confined);
+            // A folder an automation caller chose is read without following its links out of it, in
+            // later sessions too. It isn't read at all when it is now a link to another folder.
+            let confined = self.prefs.fonts_folder_confined.as_ref();
+            let moved = confined.and_then(|c| c.roots().check(folder, crate::file_access::Access::Read).err());
+            if let Some(e) = &moved {
+                log::warn!("the Additional Fonts Folder is not read: {e}");
+            }
+            let dirs = if folder.is_empty() || moved.is_some() { vec![] } else { vec![folder.into()] };
+            vectorcraft_text::set_user_font_dirs_confined(dirs, confined.is_some());
             // Once the fonts were scanned, scan again now: the folder's fonts appear (or go) in the
             // font menus, and type in them lays out again. The first scan reads it anyway.
             if vectorcraft_text::FontDb::global().installed_fonts_changed() {
@@ -1000,6 +1027,10 @@ const MAX_PREFS_FILE_BYTES: usize = 1 << 20;
 /// Folder preferences, which name folders on one computer: a preferences file leaves them out, and
 /// under automation read roots one outside them is not shown.
 pub const FOLDER_PREFS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPrimary", "scratchSecondary", "recoveryFolder", "templatesFolder"];
+
+/// The records, saved with the preferences, of the folders a confined caller chose
+/// ([`ConfinedFolder`]). They name folders, and no request is shown them.
+pub const CONFINED_FOLDERS: [&str; 2] = ["fontsFolderConfined", "pluginsFolderConfined"];
 
 /// Preferences that earlier versions had. Their files name these keys, and `prefs.import` skips them.
 const REMOVED_PREFS: [&str; 1] = ["addToolMenuBeside"];
@@ -1115,9 +1146,13 @@ pub(crate) fn import_for_build(s: &mut Session, p: &Value, face_embedded: bool, 
 /// request being served. Under automation read roots, a folder preference ([`FOLDER_PREFS`]) outside
 /// them is `null`, as `ui.inspect` leaves it out, and an export preset's `folder` outside them is
 /// left out. An empty value (the default folder) and a scratch
-/// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are.
+/// disk choice ([`SCRATCH_CHOICES`]) are shown. Without roots the preferences are shown as they are,
+/// without the records of who chose a folder ([`CONFINED_FOLDERS`]).
 fn shown_prefs(prefs: &Prefs) -> Value {
     let mut all = prefs.to_json();
+    if let Some(all) = all.as_object_mut() {
+        all.retain(|key, _| !CONFINED_FOLDERS.contains(&key.as_str()));
+    }
     if crate::file_access::current().is_none() {
         return all;
     }

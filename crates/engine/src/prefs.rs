@@ -383,8 +383,16 @@ pub struct Prefs {
     /// Type › Options › Additional Fonts Folder: a folder (read with its subfolders) whose fonts
     /// are listed and used as if installed (#683); empty for none.
     pub fonts_folder: String,
+    /// Set while the folder in `fonts_folder` was chosen by a caller confined to automation roots.
+    /// Not a preference a caller sets or sees: [`Session::apply_prefs`](crate::Session::apply_prefs)
+    /// keeps it with the folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fonts_folder_confined: Option<ConfinedFolder>,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
+    /// `fonts_folder_confined` for `plugins_folder`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugins_folder_confined: Option<ConfinedFolder>,
     /// Look Inside ZIP Archives: Install Plug-in… also offers `.zip` files, and `plugin.install`
     /// and `plugin.inspect` read the `.wasm` or `.vcplugin` plug-in an archive holds. Off by default.
     pub plugin_zip_archives: bool,
@@ -724,6 +732,37 @@ pub struct Prefs {
     pub script_preferences: std::collections::BTreeMap<String, ScriptPreference>,
 }
 
+/// A folder preference's value chosen by a caller confined to automation roots, saved with the
+/// preferences: after a restart too, the app reads only what is inside the folder, not what links
+/// in it lead to elsewhere.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConfinedFolder {
+    /// The preference's value, trimmed: with another value, this says nothing about it.
+    folder: String,
+    /// Where the folder was when it was chosen, its links followed. Empty when that is not known.
+    real: String,
+}
+
+impl ConfinedFolder {
+    /// `folder`, trimmed, as a confined caller chooses it now.
+    pub(crate) fn chosen(folder: &str) -> Self {
+        let real = crate::file_access::resolve(folder).ok().and_then(|p| p.to_str().map(str::to_string)).unwrap_or_default();
+        Self { folder: folder.to_string(), real }
+    }
+
+    /// Whether this is about the preference value `folder`, trimmed.
+    pub(crate) fn is_for(&self, folder: &str) -> bool {
+        std::path::Path::new(&self.folder) == std::path::Path::new(folder)
+    }
+
+    /// The roots to read the folder with: they refuse the folder itself once a link leads it
+    /// elsewhere.
+    pub(crate) fn roots(&self) -> std::sync::Arc<crate::file_access::AutomationRoots> {
+        crate::file_access::AutomationRoots::reading(std::path::Path::new(&self.real))
+    }
+}
+
 /// A value a script stored with `app.preferences`, with the type it was stored as. Two real
 /// values are equal when their bits are, so 0 and -0 differ.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -982,7 +1021,9 @@ impl Default for Prefs {
             hyphenation_language: s("en-US"),
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
+            fonts_folder_confined: None,
             plugins_folder: String::new(),
+            plugins_folder_confined: None,
             plugin_zip_archives: false,
             show_centerline_command: false,
             plugin_instruction_budget: PluginBudget::Normal,

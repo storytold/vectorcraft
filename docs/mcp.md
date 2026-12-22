@@ -1208,7 +1208,10 @@ the suite) keep the agent to the folders you give it:
   `a file or folder outside the read roots` when it has none, and keeps the roots and the reason, for example
   `automation path rejected: outside the write root /work/project/out: poster.vectorcraft`.
 - The preferences that move folders the app reads or writes on its own (`fontsFolder`,
-  `pluginsFolder`, `recoveryFolder`, `templatesFolder`) can only be set inside the roots. The app's own folders
+  `pluginsFolder`, `recoveryFolder`, `templatesFolder`) can only be set inside the roots. A `fontsFolder`
+  or `pluginsFolder` set under roots stays confined after a restart of the desktop app: only fonts and plug-ins inside
+  the folder are read, not ones that links in it lead to elsewhere, and nothing is read when the preferences load and the
+  folder's path leads outside where it was set. Clearing the preference and setting it again without roots lifts this. The app's own folders
   (preferences, Data Recovery, the User Defined library folders, VectorCraft's Fonts folder) are not
   confined. These commands that act on a file there are confined: `stroke.arrowheads.edit` and
   `stroke.arrowheads.reload` refuse an arrowheads file outside the read roots, and `stroke.arrowheads.list` gives its

@@ -301,7 +301,8 @@ the web build installs from bytes). On the desktop, Browse… beside the field p
 picked or typed folder whose contents can't be listed, and `prefs.set` refuses such a folder too. A folder load reads at
 most 1,000 `.wasm` files, the first ones by file name (VectorCraft's own limit); its report counts the files left out
 (`leftOut`). An entry that is not a regular file, such as a subfolder or a named pipe with a `.wasm` name, is listed in
-the report and skipped, and the load does not wait on a named pipe.
+the report and skipped, and the load does not wait on a named pipe. When an automation client confined to folders set the
+preference, a file that is a link out of the folder is refused, in later sessions too.
 
 **Loading.** On the desktop, the plug-ins in the `Plug-ins` folder and the Additional Plug-ins Folder load on up to four
 worker threads and install in file-name order, whatever order their loads finish in; at most eight loaded modules wait

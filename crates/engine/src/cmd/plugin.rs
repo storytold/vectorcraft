@@ -2351,8 +2351,25 @@ fn start_folder(s: &Session, folder: &str, record: Option<u64>) -> FolderPending
 
 /// [`start_folder`] for the one file `only` of `folder` when it is given, without listing the
 /// folder ([`registry::FolderLoad::list_file`]).
+///
+/// The Additional Plug-ins Folder, when a caller confined to automation roots chose it, loads only
+/// the files inside it, whoever loads it: at startup, when the person loads it again, and under
+/// roots that hold more than the folder.
 #[cfg(not(target_arch = "wasm32"))]
 fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
+    let chosen = s.prefs.plugins_folder_confined.as_ref().filter(|c| c.is_for(folder)).map(crate::ConfinedFolder::roots);
+    let roots = match (chosen, crate::file_access::current()) {
+        // Roots that refuse the folder itself refuse it in their own words.
+        (Some(_), Some(here)) if here.check(folder, crate::file_access::Access::Read).is_err() => None,
+        (Some(chosen), Some(here)) => Some(chosen.intersect(&here)),
+        (chosen, _) => chosen,
+    };
+    crate::file_access::confine(roots.as_ref(), || start_folder_files_here(s, folder, only, record))
+}
+
+/// [`start_folder_files`] in the scope in force on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
     let pending =
         |load| FolderPending { folder: folder.to_string(), store: s.plugin_dir.clone(), record, reload: false, load: Some(load), canceled: false };
     if let Err(e) = crate::file_access::check_read(folder) {

@@ -99,6 +99,17 @@ impl AutomationRoots {
         Arc::new(Self { read: Vec::new(), write: Vec::new() })
     }
 
+    /// Roots that grant reading inside `real`, a folder's path with its links followed already. It
+    /// is not looked up again, so a link put in its place since leads outside it. A path that isn't
+    /// absolute grants nothing.
+    pub(crate) fn reading(real: &Path) -> Arc<Self> {
+        if !real.is_absolute() {
+            return Self::none();
+        }
+        let root = Root { resolved: real.to_path_buf(), shown: crate::cmd::findfiles::plain(real.to_path_buf()) };
+        Arc::new(Self { read: vec![root], write: Vec::new() })
+    }
+
     /// May the file or folder at `path` be read (or written)? It must lie inside one of the roots
     /// of that kind. `Err` says why not.
     pub fn check(&self, path: &str, access: Access) -> Result<(), String> {
