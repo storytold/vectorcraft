@@ -346,10 +346,20 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
     // The objects are taken in paint order, and one in a compound path or compound shape, at any
     // depth, as that compound, which does not draw instances inside it. Layers are left out before
     // the objects on them are looked at.
-    let listed = named_ids(p)?.map_or_else(|| selected_roots(s), Ok)?;
+    let named = named_ids(p)?;
+    let explicit = named.is_some();
+    let listed = named.map_or_else(|| selected_roots(s), Ok)?;
     let d = &s.doc()?.doc;
     let objects = listed.iter().filter_map(|id| d.node(*id)).filter(|n| !n.is_layer());
-    let owners: Vec<NodeId> = objects.map(|n| appearance_owner(d, n).id).collect();
+    let editable = explicit.then(|| d.editable());
+    let mut owners = Vec::new();
+    for node in objects {
+        let owner = appearance_owner(d, node);
+        if editable.as_ref().is_some_and(|editable| !editable(node.id) || (owner.id != node.id && !editable(owner.id))) {
+            return Err(bad(C, "the object is hidden or locked"));
+        }
+        owners.push(owner.id);
+    }
     let ids = roots_in_paint_order(d, &owners);
     let offset = Vec2::new(number_or(p, "dx", s.prefs.paste_offset, C)?, number_or(p, "dy", s.prefs.paste_offset, C)?);
     let st = s.doc()?;
@@ -1657,6 +1667,29 @@ mod tests {
         assert!(lefts[0] < lefts[1], "the back object stays behind the front one: {lefts:?}");
         let place = |id| d.position(id).unwrap().1;
         assert!(place(between) < place(original) && place(original) < place(above));
+    }
+
+    #[test]
+    fn linked_duplicate_refuses_explicit_locked_art_without_an_edit() {
+        for lock_layer in [false, true] {
+            let mut session = Session::new();
+            session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let ids = [50, 60].map(|x| {
+                session.execute("shape.rectangle", &json!({"x": x, "y": 40, "width": 30, "height": 30})).unwrap();
+                session.doc().unwrap().selection.objects[0]
+            });
+            let st = session.doc_mut().unwrap();
+            let d = Arc::make_mut(&mut st.doc);
+            let locked = if lock_layer { d.layers[0].id } else { ids[0] };
+            d.node_mut(locked).unwrap().locked = true;
+            let before = (st.doc.clone(), st.selection.objects.clone(), st.history.undo.len());
+            let params = if lock_layer { json!({"id": ids[0].0}) } else { json!({"ids": [ids[1].0, ids[0].0]}) };
+            let error = session.execute("symbol.duplicateLinked", &params).unwrap_err().to_string();
+            assert!(error.contains("hidden or locked"), "{error}");
+            let st = session.doc().unwrap();
+            assert!(Arc::ptr_eq(&before.0, &st.doc), "no symbol or art was changed");
+            assert_eq!((&st.selection.objects, st.history.undo.len()), (&before.1, before.2));
+        }
     }
 
     /// A listed path in a compound path nested in another stands for the outer one, so the instance
