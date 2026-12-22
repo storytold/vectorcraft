@@ -454,13 +454,13 @@ impl EffectGalleryDialog {
         self.texturing = texturing;
     }
 
-    /// Reads the `#rrggbb` text of a color parameter of `effect` as the color its row shows, which is the same color.
-    /// Other text stays as it is.
+    /// Reads the text of a color parameter of `effect` (`#rrggbb`, `#rgb` or a name) as the color its row shows. Hex text
+    /// with alpha, which a row cannot hold, and text that names no color stay as they are.
     fn type_colors(&self, effect: &mut EffectLayer) {
         let Some(filter) = self.index.filter(&effect.filter) else { return };
         for param in filter.params.iter().filter(|param| matches!(param.kind, ParamKind::Color { .. })) {
-            let hex = effect.fields.text(&param.key).filter(|text| text.starts_with('#') && text.len() == 7);
-            if let Some(color) = hex.and_then(|hex| color_numbers(&json!(hex))) {
+            let text = effect.fields.text(&param.key).filter(|text| text.trim().trim_start_matches('#').len() != 8);
+            if let Some(color) = text.and_then(|text| color_numbers(&json!(text))) {
                 effect.fields.set(param.key.clone(), FieldValue::Color(color));
             }
         }
@@ -1481,14 +1481,14 @@ mod tests {
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
     }
 
-    /// A stack set whole with `#rrggbb` colors opens the picker at the layer's color. Other text stays as it is.
+    /// A stack set whole with color text opens the picker at the layer's color. Hex text with alpha stays as it is.
     #[test]
     fn a_hex_color_in_a_replaced_stack_opens_the_picker_at_that_color() {
         let (mut panel, _) = two_neon_glows();
         let layer = |color: &str| json!({"filter": "artistic.neonGlow", "visible": true, "params": {"color": color}});
-        set_in(&mut panel, "effects", json!([layer("#204060"), layer("#20406080")]));
+        set_in(&mut panel, "effects", json!([layer("#204060"), layer("#20406080"), layer("#246")]));
         set_in(&mut panel, "select", json!(0));
-        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), None]);
+        assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), None, Some("#224466".to_owned())]);
 
         let picker = press_swatch(&mut panel);
         let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
