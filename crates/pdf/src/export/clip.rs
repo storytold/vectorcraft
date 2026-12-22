@@ -89,10 +89,10 @@ impl Exporter<'_> {
     /// clipping paths, so the gaps the inner one leaves stay open.
     pub(super) fn clipped_in_parts(&mut self, s: &mut Surface, clip: &(BezPath, FillRule), rest: &[Arc<Node>], page: Rect) -> bool {
         let Some(limits) = Limits::on_page(Affine::scale(self.page_unit) * ctm(s)) else { return false };
-        if !limits.may_be_passed_by(&clip.0) {
+        let inner = inner_clip(rest);
+        if inner.is_none() && !limits.may_be_passed_by(&clip.0) {
             return false;
         }
-        let inner = inner_clip(rest);
         let art = inner.map_or(rest, |(_, art)| art);
         let Some(image) = self.one_image(art) else { return false };
         let inner = match inner {
@@ -105,13 +105,22 @@ impl Exporter<'_> {
         };
         let clips: Vec<&(BezPath, FillRule)> = std::iter::once(clip).chain(&inner).collect();
         let outlines: Vec<&BezPath> = clips.iter().map(|c| &c.0).collect();
+        if !outlines.iter().any(|path| limits.may_be_passed_by(path)) {
+            return false;
+        }
         let on_page = page.inflate(1.0, 1.0);
         let shown = outlines.iter().fold(on_page.intersect(image), |shown, path| shown.intersect(path.control_box()));
         let Some(parts) = parts(&outlines, on_page, shown, limits) else { return false };
         // The lines between parts are at fractions of a point, which PDF 1.3, PDF 1.4 and PDF/A files
         // hold only so far from the origin.
         let limited = !self.sixteen_bit || !self.sweeps;
-        let far = |b: Rect| [b.x0, b.y0, b.x1, b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL);
+        let to_sheet = ctm(s);
+        // The file counts up from the bottom of the paper.
+        let bottom = to_sheet.transform_rect_bbox(self.paper).y1;
+        let far = |b: Rect| {
+            let b = to_sheet.transform_rect_bbox(b);
+            [b.x0, b.x1, b.y0, b.y1, bottom - b.y0, bottom - b.y1].iter().any(|v| v.abs() > MAX_PDF14_REAL)
+        };
         if limited && parts.iter().any(|p| far(p.area) || p.paths.iter().any(|path| far(path.control_box()))) {
             return false;
         }

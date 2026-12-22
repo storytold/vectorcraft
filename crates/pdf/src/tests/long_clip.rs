@@ -143,6 +143,18 @@ fn an_opaque_image_in_two_clipping_paths_is_drawn_part_by_part_in_both() {
     }
 }
 
+/// Two paths are divided together: an inner one that needs too many parts for the page is in few enough
+/// where a short outer one shows it.
+#[test]
+fn a_dense_inner_path_is_divided_where_the_outer_path_shows_it() {
+    // One square over a quarter of the document, around 20,000 bars.
+    let mut d = squares(1, 255, |_, _| {});
+    in_bars(&mut d, 0.03, |_, _| {});
+    let pdf = pdf(&d);
+    assert!(clip_outlines(&pdf).iter().all(|l| *l <= LONGEST));
+    assert!(draws(&pdf) > 1);
+}
+
 /// An inner clip group that does more than clip is drawn as it is.
 #[test]
 fn an_inner_clip_group_that_paints_or_shows_through_keeps_the_long_clipping_path_whole() {
@@ -235,17 +247,26 @@ fn the_parts_on_a_page_in_larger_units_are_as_short_in_points() {
 /// the page stays whole, and the file is written.
 #[test]
 fn a_long_clipping_path_far_along_a_page_stays_whole_in_early_files() {
-    let along = Affine::translate((39_000.0, 0.0));
-    let mut d = squares(300, 255, |clip, image| {
-        let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&mut clip.kind, &mut image.kind) else { panic!("not a path and an image") };
-        *path = path.transformed(along);
-        im.xf = along * im.xf;
-    });
-    d.artboards[0].rect = Rect::new(0.0, 0.0, 40_000.0, 600.0);
-    for (version, whole) in [("1.4", 1), ("1.7", 0)] {
-        let settings = json!({"compatibility": version, "longPagesInPoints": true, "compression": {"compressText": false}});
-        let outlines = clip_outlines(&pdf_with(&d, settings));
-        assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), whole, "{version}: {outlines:?}");
+    // The squares are 39,000 pt along the page, with the artboard at the document's origin or before
+    // it, or that far up it.
+    let artboards = [
+        (39_000.0, Rect::new(0.0, 0.0, 40_000.0, 600.0)),
+        (0.0, Rect::new(-39_000.0, 0.0, 1000.0, 600.0)),
+        (0.0, Rect::new(0.0, 0.0, 600.0, 40_000.0)),
+    ];
+    for (x, artboard) in artboards {
+        let along = Affine::translate((x, 0.0));
+        let mut d = squares(300, 255, |clip, image| {
+            let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&mut clip.kind, &mut image.kind) else { panic!("not a path and an image") };
+            *path = path.transformed(along);
+            im.xf = along * im.xf;
+        });
+        d.artboards[0].rect = artboard;
+        for (version, whole) in [("1.4", 1), ("1.7", 0)] {
+            let settings = json!({"compatibility": version, "longPagesInPoints": true, "compression": {"compressText": false}});
+            let outlines = clip_outlines(&pdf_with(&d, settings));
+            assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), whole, "{artboard:?}, {version}: {outlines:?}");
+        }
     }
 }
 
