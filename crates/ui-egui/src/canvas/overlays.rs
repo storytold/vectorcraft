@@ -114,6 +114,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::SharedPath { dash: Some(_), .. }
         | Overlay::Band { .. }
         | Overlay::Line { .. }
+        | Overlay::TextCaret { .. }
         | Overlay::Anchor { .. }
         | Overlay::CurvePoint { .. }
         | Overlay::Handle { .. }
@@ -199,6 +200,7 @@ pub struct ToolMarksStyle {
     dark: StyleColor,
     /// Text on the pill.
     ink: StyleColor,
+    caret: StyleColor,
     /// The selection ring of a stop chip.
     accent: StyleColor,
     /// Around a measure's text.
@@ -237,6 +239,7 @@ impl Component for ToolMarks<'_> {
             metrics: Metrics::new(),
             dark: cx.color(tokens.color.overlay.halo),
             ink: cx.color(tokens.color.text.on_picture),
+            caret: cx.color(tokens.color.overlay.caret),
             accent: cx.color(tokens.color.accent.indicator),
             pad: Vec2::new(tokens.space.pad.control, tokens.space.gap.tight),
             radius: UiTokens::corner(tokens.shape.radius.control),
@@ -270,6 +273,7 @@ impl Component for ToolMarks<'_> {
 /// of their own and paint nothing here.
 // PLAN: contract cv.S14 gives `paint(draw, view, overlays, options)`; the pill, ink and ring colours come from the theme, so the style goes too.
 fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &PathOptionsSettings, style: &ToolMarksStyle) {
+    let mut carets = Vec::new();
     for o in overlays {
         match o {
             Overlay::Path { path, color, width, dashed } => {
@@ -286,6 +290,21 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             }
             Overlay::Line { a, b, color, dashed: false } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data(*color));
+            }
+            Overlay::TextCaret { a, b, dashed } => {
+                if *dashed {
+                    let pattern = draw.dashes();
+                    let margin = pattern.dash + pattern.gap + draw.width(StrokeWidth::Thick);
+                    if let Some((run, from)) = visible_run(view, *a, *b, view.rect.expand(margin)) {
+                        let pattern = dashes_from(pattern, from);
+                        draw.dashed(&run, pattern, StrokeWidth::Thick, style.dark);
+                        carets.push((run, Some(pattern)));
+                    }
+                } else {
+                    let run = [view.to_screen(*a), view.to_screen(*b)];
+                    draw.stroke_path(run.to_vec(), StrokeWidth::Thick, style.dark);
+                    carets.push((run, None));
+                }
             }
             Overlay::GridLine { a, b, color } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
@@ -341,6 +360,13 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             | Overlay::Distance { .. }
             | Overlay::ValueBox { .. }
             | Overlay::HoverText { .. } => {}
+        }
+    }
+    for (run, pattern) in carets {
+        if let Some(pattern) = pattern {
+            draw.dashed(&run, pattern, StrokeWidth::Thin, style.caret);
+        } else {
+            draw.stroke_path(run.to_vec(), StrokeWidth::Thin, style.caret);
         }
     }
 }

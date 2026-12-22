@@ -78,6 +78,11 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
+    /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
+    /// plain path.
+    pub keep_ellipse_anchors_live: bool,
     /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
@@ -211,6 +216,11 @@ pub struct Prefs {
     /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
     /// `center`), and the instance count and radius stay the same.
     pub radial_repeat_center_handle: bool,
+    /// General › Repeat › Select Only the Shapes When Releasing a Repeater (VectorCraft's own, off
+    /// by default): the default of `object.repeat.release`'s `selectShapesOnly` param. On, Release
+    /// selects each Repeater's shapes and leaves its boundary unselected. Off, it selects the
+    /// shapes and the boundary, or the group that keeps the Repeater's effects or transparency.
+    pub repeater_release_selects_shapes: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -319,6 +329,8 @@ pub struct Prefs {
     pub grids_in_back: bool,
     pub show_pixel_grid: bool,
     // Smart Guides
+    /// Allow View snapping during tool gestures without changing individual modes.
+    pub allow_snapping: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -377,12 +389,24 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
+    /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
+    pub swatch_group_folders: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
+    /// User Interface › Add Tool… Menu Beside the Toolbar: the Add Tool… menu of a toolbar made with New Toolbar opens
+    /// beside the toolbar, level with its + button, after it in reading order, or before it when it does not fit after it
+    /// and there is more room before; a menu that fits on neither side opens under or over the + button's row. Off by default,
+    /// the menu opens under the + button.
+    pub add_tool_menu_beside: bool,
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
+    /// The menu lists the tools directly by default.
+    pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -391,6 +415,8 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
+    /// Use fixed labels with checkmarks for menu rows that toggle a state.
+    pub menu_toggle_checkmarks: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -483,11 +509,14 @@ pub struct Prefs {
     pub update_links: String,
     /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
     /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
-    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
-    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// outlines the file draws). The app sends it as `textAsDefault`, which applies to PDF pages
+    /// imported from `.ai` files only when `pdf_text_as_for_ai` is enabled, never to `.ait` files,
+    /// to a PDF saved with an editor's copy of its art or with Preserve Editing, or
     /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
     /// picked there.
     pub pdf_text_as: String,
+    /// Apply the PDF text choice to .ai files when their artwork is imported from PDF pages.
+    pub pdf_text_as_for_ai: bool,
     // Clipboard Handling
     pub copy_as_svg: bool,
     /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
@@ -792,6 +821,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeat_preview_radial_mirror: false,
@@ -840,6 +870,7 @@ impl Default for Prefs {
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             radial_repeat_center_handle: false,
+            repeater_release_selects_shapes: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
@@ -913,6 +944,7 @@ impl Default for Prefs {
             distance_guides: true,
             rotation_angle_ticks: false,
             snap_to_last_location: false,
+            allow_snapping: true,
             force_snap_to_grid: true,
             snapping_tolerance: 4.0,
             snap_tangent: true,
@@ -935,12 +967,16 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
+            add_tool_menu_beside: false,
+            add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
+            menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
@@ -974,6 +1010,7 @@ impl Default for Prefs {
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
+            pdf_text_as_for_ai: false,
             copy_as_svg: true,
             copy_as_pdf: true,
             copy_aicb: false,

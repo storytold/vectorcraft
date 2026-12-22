@@ -426,7 +426,7 @@ fn by_key<K: Copy + Eq + Hash, V>(listed: impl IntoIterator<Item = (K, Vec<V>)>)
 /// Cmd is held, the selection tool a press borrows.
 pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, zoom: f64, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
+    if !still || !prefs.allow_snapping || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview {
         return None;
     }
     if app.session.tool_busy() || !matches!(tool, "selection" | "directSelection" | "groupSelection") {
@@ -505,7 +505,14 @@ fn type_hover(app: &mut VectorcraftApp, at: Point, mods: Mods) -> Option<(Hovere
 /// click on it still acts on it. None under the conditions [`hover`] names.
 pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, still: bool) -> Option<Hovered> {
     let (view, prefs) = (&app.ui.view, &app.session.prefs);
-    if !still || !view.smart_guides || !prefs.object_highlighting || view.snap_to_grid || view.pixel_preview || app.session.tool_busy() {
+    if !still
+        || !prefs.allow_snapping
+        || !view.smart_guides
+        || !prefs.object_highlighting
+        || view.snap_to_grid
+        || view.pixel_preview
+        || app.session.tool_busy()
+    {
         return None;
     }
     let info = app.view_info();

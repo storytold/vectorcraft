@@ -19,7 +19,7 @@ pub fn dynamic_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
 type Flip = (&'static str, &'static str, &'static str, fn(&VectorcraftApp) -> bool);
 
 /// The View and Type menu items whose label flips between Hide and Show (Outline and Preview, Lock and Unlock
-/// Guides, …). Their label shows the state, so their menu rows carry no check mark.
+/// Guides, …). In checkmark mode, their off-state label stays visible and the check shows the state.
 const FLIPS: &[Flip] = &[
     ("view.outline", "Preview", "Outline", |app| app.outline_view()),
     ("view.edges", "Hide Edges", "Show Edges", |app| app.ui.view.edges),
@@ -45,6 +45,9 @@ const FLIPS: &[Flip] = &[
     ("view.guides.lock", "Unlock Guides", "Lock Guides", |app| app.session.guides_locked()),
     ("view.slices.hide", "Show Slices", "Hide Slices", |app| app.session.slices_hidden()),
     ("view.printTiling", "Hide Print Tiling", "Show Print Tiling", |app| app.session.active().is_some_and(|d| d.print_tiling)),
+    ("perspective.grid.show", "Hide Grid", "Show Grid", |app| perspective_grid(app).is_some_and(|g| g.visible)),
+    ("perspective.grid.rulers", "Hide Rulers", "Show Rulers", |app| perspective_grid(app).is_some_and(|g| g.rulers)),
+    ("perspective.grid.lock", "Unlock Grid", "Lock Grid", |app| perspective_grid(app).is_some_and(|g| g.locked)),
 ];
 
 /// The [`FLIPS`] entry of item `id`.
@@ -52,8 +55,7 @@ fn flip(id: &str) -> Option<&'static Flip> {
     FLIPS.iter().find(|f| f.0 == id)
 }
 
-/// Whether item `id`'s label names what choosing it does ([`FLIPS`]): it shows its state in its label alone, so it
-/// carries no check mark.
+/// Whether item `id` belongs to the show/hide-style toggles ([`FLIPS`]).
 pub(super) fn flips_label(id: &str) -> bool {
     flip(id).is_some()
 }
@@ -66,7 +68,20 @@ pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
 
 /// The label item `id` of [`FLIPS`] shows now.
 fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
-    flip(id).map(|&(_, on, off, state)| if state(app) { on } else { off }.to_string())
+    flip(id).map(|&(_, on, off, state)| {
+        if app.session.prefs.menu_toggle_checkmarks {
+            match id {
+                "view.slices.hide" => on,
+                "view.globalRulers" => "Global Rulers",
+                _ => off,
+            }
+        } else if state(app) {
+            on
+        } else {
+            off
+        }
+        .to_string()
+    })
 }
 
 /// The menu slots that show a name: recent fonts, saved views and selections, recent files, libraries and presets.
@@ -145,9 +160,6 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
         "edit.redo" => {
             app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
         }
-        "perspective.grid.show" => if perspective_grid(app).is_some_and(|g| g.visible) { "Hide Grid" } else { "Show Grid" }.into(),
-        "perspective.grid.rulers" => if perspective_grid(app).is_some_and(|g| g.rulers) { "Hide Rulers" } else { "Show Rulers" }.into(),
-        "perspective.grid.lock" => if perspective_grid(app).is_some_and(|g| g.locked) { "Unlock Grid" } else { "Lock Grid" }.into(),
         _ => return None,
     };
     Some(text)
@@ -383,6 +395,7 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Hide Video Rulers",
     "Show Video Rulers",
     "Change to Global Rulers",
+    "Global Rulers",
     "Change to Artboard Rulers",
     "Hide Bounding Box",
     "Show Bounding Box",

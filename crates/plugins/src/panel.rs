@@ -134,12 +134,14 @@ pub enum Event {
     Selection,
     /// The active document or its settled persistent content changed. Its answer runs no commands.
     Document,
+    /// The interface theme changed. Its answer runs no commands.
+    Theme { dark: bool },
 }
 
 impl Event {
     /// The event `v` describes: `{"type": "open"}`, `{"type": "click", "target"}`,
     /// `{"type": "change", "target", "value"}`, `{"type": "file", "target", "name", "dataBase64"}`
-    /// or `{"type": "selection"}` or `{"type": "document"}`.
+    /// `{"type": "selection"}`, `{"type": "document"}` or `{"type": "theme", "dark"}`.
     pub fn parse(v: &Value) -> std::result::Result<Event, String> {
         let target = || match v.get("target").and_then(Value::as_str) {
             Some(t) if !t.is_empty() && t.len() <= MAX_TARGET => Ok(t.to_string()),
@@ -165,7 +167,11 @@ impl Event {
             }
             Some("selection") => Ok(Event::Selection),
             Some("document") => Ok(Event::Document),
-            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\", \"selection\" or \"document\"".into()),
+            Some("theme") => {
+                let dark = v.get("dark").and_then(Value::as_bool).ok_or_else(|| "`event.dark` must be a boolean".to_string())?;
+                Ok(Event::Theme { dark })
+            }
+            _ => Err("`event.type` must be \"open\", \"click\", \"change\", \"file\", \"selection\", \"document\" or \"theme\"".into()),
         }
     }
 
@@ -178,6 +184,7 @@ impl Event {
             Event::File { target, name, data_base64 } => json!({"type": "file", "target": target, "name": name, "dataBase64": data_base64}),
             Event::Selection => json!({"type": "selection"}),
             Event::Document => json!({"type": "document"}),
+            Event::Theme { dark } => json!({"type": "theme", "dark": dark}),
         }
     }
 }

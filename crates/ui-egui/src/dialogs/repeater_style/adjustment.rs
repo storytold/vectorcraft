@@ -101,7 +101,7 @@ fn grid_fields(values: &Map<String, Value>, lengths: LengthUnits) -> Vec<Param> 
     fields.extend(slider(values, "content", tl!("Content"), 0.0, 1000.0, UnitKind::Percent));
     fields.extend(switch(values, "fixedTileCount", tl!("Fixed Tile Count")));
     fields.extend(switch(values, "verticalFirst", tl!("Vertical First")));
-    fields.extend(FLIPS.iter().filter_map(|(key, text, _)| switch(values, key, tl!(text))));
+    fields.extend(FLIPS.iter().filter_map(|(key, text, ..)| switch(values, key, tl!(text))));
     fields.push(Param::section_end("gridEnd"));
     fields
 }

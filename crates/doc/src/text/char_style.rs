@@ -15,6 +15,13 @@ pub struct CharStyle {
     /// wouldn't pick (an imported file's type matched to it); None = the one they pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_version: Option<String>,
+    /// The PostScript name an opened file names the font by, kept when no installed face has that
+    /// name and the family and style read from it are an installed font with another PostScript
+    /// name (a different font that shares the family and style names). The type is set in that
+    /// installed font, and import names the file's font as not available. None for type whose font
+    /// is installed as named, and once the font is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_postscript: Option<String>,
     /// Variation axis settings of a variable font (Character panel › Variable Font), by axis tag
     /// (`wght`, `wdth`), in the axis's own units. They replace the named instance's setting of
     /// each axis they name; the other axes keep the style's settings. Empty: the style as it is.
@@ -707,6 +714,7 @@ impl Default for CharStyle {
             font_style: "Regular".into(),
             file_font_id: None,
             font_version: None,
+            font_postscript: None,
             font_axes: std::collections::BTreeMap::new(),
             size: 12.0,
             leading: None,
