@@ -73,9 +73,10 @@ impl VectorcraftApp {
             view.artboard = view.artboard.min(doc.doc.artboards.len().saturating_sub(1));
             view.shown_ppi.get_or_insert(main);
         }
-        let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
+        let changed_uids = documents_changed.then(|| docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let uids = changed_uids.as_deref().unwrap_or(&self.view_uids);
         if documents_changed {
-            self.ui.image_trace_panel.retain_open_drawings(&uids);
+            self.ui.image_trace_panel.retain_open_drawings(uids);
             self.ui.svg_source_editor.retain_documents(docs);
         }
         // Each source holds a box for every object of its drawing.
@@ -85,10 +86,12 @@ impl VectorcraftApp {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);
             }
-            panels::layers::retain_open(ctx, &uids);
+            panels::layers::retain_open(ctx, uids);
             panels::history::retain_bookmark_thumbnails(ctx, docs);
         }
-        self.view_uids = uids;
+        if let Some(uids) = changed_uids {
+            self.view_uids = uids;
+        }
         crate::doc_windows::retain_views(self);
         crate::doc_windows::opened(self);
         // Undo can remove the Artboard tool's active or additionally selected boards. Repair only
