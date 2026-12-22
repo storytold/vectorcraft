@@ -3378,6 +3378,114 @@ fn symbols_that_depend_on_the_placement_are_given_as_their_art_in_live_art() {
     }
 }
 
+/// `d` with a symbol named `Shaded`, a rectangle from 50 to 90 pt across whose art has a shadow,
+/// and an instance of it.
+fn shaded_instance(d: &mut Document) -> Node {
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 10.0, 90.0, 40.0)), look(RED));
+    let params = json!({"x": 5, "y": 5, "blur": 5});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Shaded".into(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Shaded".into(), xf: craft_geom::Affine::IDENTITY })
+}
+
+/// The art that live evaluation gives in place of a symbol instance keeps the instance's
+/// attributes, which SVG export writes: its URL, classes and data.
+#[test]
+fn symbols_given_as_their_art_in_live_art_keep_their_attributes() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-symbol-attributes");
+    let mut d = Document::new(100.0, 50.0);
+    let mut linked = shaded_instance(&mut d);
+    linked.edit_attrs(|a| {
+        a.url = "https://example.com/part".into();
+        a.classes = vec!["part".into()];
+        a.data = vec![("pivot".into(), "1,2".into())];
+    });
+    let want = linked.extras().attrs.clone();
+    let src = dir.file("linked.vectorcraft");
+    write_with_effect(&src, d, linked, "path");
+    let mut found = vec![];
+    live_art_placed_by(&src, craft_geom::Affine::scale(1.6)).walk(&mut |n| {
+        assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "an instance is left");
+        if n.url().is_some() {
+            found.push(n.extras().attrs.clone());
+        }
+    });
+    assert_eq!(found, [want]);
+}
+
+/// The art that live evaluation gives in place of a symbol instance combines with the objects
+/// around it as the instance does, by its shape mode in a compound shape. Under a Pathfinder
+/// effect, the art's effects follow the placement and the pieces take the opacity of the instance
+/// and the groups in its art. The live art keeps its group opacity for drawing together.
+#[test]
+fn symbols_given_as_their_art_in_live_art_combine_as_their_instances_do() {
+    use vectorcraft_render::effects;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-symbol-combined");
+    let placed = craft_geom::Affine::scale(1.6);
+
+    let mut d = Document::new(100.0, 50.0);
+    let back = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(BLUE));
+    let mut front = shaded_instance(&mut d);
+    front.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+    let mut shape = Node::group(d.alloc_id(), vec![Arc::new(back), Arc::new(front)]);
+    shape.extras_mut().compound_shape = true;
+    let src = dir.file("compound.vectorcraft");
+    write_with_effect(&src, d, shape, "path");
+    let mut widths = vec![];
+    live_art_placed_by(&src, placed).walk(&mut |n| {
+        if let Some(area) = effects::compound_shape_area(None, n, None) {
+            widths.push(area.bounds().unwrap().width());
+        }
+    });
+    // The front 40 pt of 80 pt are taken away.
+    assert!(widths.len() == 1 && (widths[0] - 64.0).abs() < 0.1, "{widths:?}");
+
+    for faded in ["nothing", "instance", "group"] {
+        let mut d = Document::new(100.0, 50.0);
+        let mut instance = shaded_instance(&mut d);
+        if faded == "instance" {
+            instance.opacity = 0.5;
+        }
+        if faded == "group" {
+            let mut art = Node::group(d.alloc_id(), vec![d.symbols[0].art.clone()]);
+            art.opacity = 0.5;
+            d.symbols[0].art = Arc::new(art);
+        }
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+        let src = dir.file(&format!("pathfinder-{faded}.vectorcraft"));
+        write_with_effect(&src, d, group, "path");
+        let mut opacities = vec![];
+        let mut shadows = vec![];
+        let mut pieces = vec![];
+        live_art_placed_by(&src, placed).walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{faded}");
+            if let Some(children) = effects::pathfinder_children(None, n, None) {
+                pieces.extend(children.iter().map(|c| c.opacity));
+            }
+            if matches!(n.kind, NodeKind::Group { .. }) && n.opacity != 1.0 {
+                opacities.push(n.opacity);
+            }
+            for e in &n.appearance.effects {
+                if e.id == "stylize.dropShadow" {
+                    shadows.push(e.params["x"].as_f64().unwrap());
+                }
+            }
+        });
+        if faded == "nothing" {
+            assert!(opacities.is_empty());
+            assert_eq!(pieces, [1.0]);
+        } else {
+            assert_eq!(opacities, [0.5], "{faded}");
+            assert_eq!(pieces, [0.5], "{faded}");
+        }
+        assert!(shadows.len() == 1 && (shadows[0] - 8.0).abs() < 1e-6, "{faded}: {shadows:?}");
+    }
+}
+
 /// The effects on the path of type, and on that path's fill, take the scale of the placement.
 #[test]
 fn type_path_effects_follow_the_placement_in_live_art() {

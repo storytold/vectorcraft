@@ -561,6 +561,7 @@ impl From<NodeWire> for Node {
             outlined_text_stroke: false,
             converted_type: false,
             repeater_copies: false,
+            instance_art: false,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,

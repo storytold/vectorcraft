@@ -169,7 +169,8 @@ impl LiveInstances<'_> {
     /// Replaces the instances in `n`, its opacity masks included, by their art with their look and
     /// live effects. Live objects keep the instances in them, clip groups those that clip, and an
     /// instance in perspective or with paint or effects on fills and strokes of its own stays too.
-    /// `shown` names the enclosing symbols.
+    /// The art keeps the instance's attributes and its shape mode in a compound shape. `shown`
+    /// names the enclosing symbols.
     fn outline_in(&self, n: &mut Node, shown: &mut Vec<String>, depth: usize) {
         if depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH || !holds_instance(n) {
             return;
@@ -187,7 +188,10 @@ impl LiveInstances<'_> {
             self.outline_in(&mut art, shown, depth + 1);
             shown.pop();
             art = crate::reshape::dressed(art, n);
+            art.extras_mut().instance_art = true;
             art.appearance.effects = n.appearance.effects.clone();
+            art.extras_mut().shape_mode = n.extras().shape_mode;
+            art.extras_mut().attrs = n.extras_mut().attrs.take();
             *n = art;
         } else if !vectorcraft_doc::live::is_live(n) {
             let clip = usize::from(n.clips());

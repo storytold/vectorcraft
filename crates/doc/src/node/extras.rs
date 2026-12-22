@@ -234,6 +234,10 @@ pub struct NodeExtras {
     /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
     /// save it.
     pub repeater_copies: bool,
+    /// The group holds the art given in place of a symbol instance. Pathfinder operations draw
+    /// its paths with the group's opacity and blend mode, as they do an instance's. Documents do
+    /// not save it.
+    pub instance_art: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -297,6 +301,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     generated: None,
     clipping: false,
     repeater_copies: false,
+    instance_art: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
