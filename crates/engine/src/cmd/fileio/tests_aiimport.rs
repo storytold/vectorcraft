@@ -3872,3 +3872,32 @@ fn a_repeated_frame_keeps_the_fonts_of_its_first_thread() {
     assert_eq!(repeated_frame.file_fonts_in_use(), [first]);
     assert_eq!(imported_frame(&doc, c).file_fonts_in_use(), [later]);
 }
+
+/// A file an export names after an artboard is checked as the destination `path` is: it may not
+/// replace the file the document was read from, which reading left things out of, either.
+#[test]
+fn an_export_to_artboard_files_does_not_replace_a_lossy_source_unacknowledged() {
+    let d = std::env::temp_dir().join(format!("vc-lossy-boards-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let source = d.join("shot-Second.svg");
+    std::fs::write(&source, b"the original").unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 50, "height": 50})).unwrap();
+    s.execute("artboard.new", &json!({"x": 300, "y": 0, "width": 50, "height": 50})).unwrap();
+    {
+        let st = s.doc_mut().unwrap();
+        st.imported_from = Some(source.to_string_lossy().into_owned());
+        st.import_losses = vec!["hidden layers".into()];
+        let doc = std::sync::Arc::make_mut(&mut st.doc);
+        doc.artboards[0].name = "First".into();
+        doc.artboards[1].name = "Second".into();
+    }
+    let path = d.join("shot.svg").to_string_lossy().into_owned();
+    let e = s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all"})).unwrap_err().to_string();
+    assert!(e.contains("left things out"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
+    assert!(!d.join("shot-First.svg").exists(), "nothing is written before the check");
+    s.execute("document.export", &json!({"format": "svg", "path": path, "range": "all", "acknowledgeLoss": true})).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original");
+    std::fs::remove_dir_all(d).ok();
+}
