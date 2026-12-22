@@ -86,8 +86,10 @@ pub struct IccProfile {
     /// The file it was loaded from (`None` for profiles made in code). Shared with `profile`.
     source: Option<Arc<Vec<u8>>>,
     identity: OnceLock<String>,
-    /// The built-in CMYK space this is named after, when it holds that space's paper and tables.
-    generated_cmyk: OnceLock<Option<&'static str>>,
+    /// The built-in CMYK space whose name is this CMYK profile's description.
+    described_cmyk: Option<&'static str>,
+    /// Whether it holds that space's paper and tables.
+    generated_cmyk: OnceLock<bool>,
     /// The source black in linear ProPhoto, measured with each intent's transform.
     source_black: [OnceLock<Option<f32>>; 4],
     catalog_lifetime: CatalogLifetime,
@@ -304,6 +306,8 @@ impl IccProfile {
         if profile.class == ProfileClass::Display && profile.white_point.iter().all(|v| *v > 0.0) {
             profile.white_point = Builtin::Srgb.profile().white_point;
         }
+        let described_cmyk =
+            description(&profile).filter(|_| kind == ProfileKind::Cmyk).and_then(|own| super::BUILTIN_CMYK.into_iter().find(|name| *name == own));
         let name = name.or_else(|| description(&profile).map(str::to_string)).unwrap_or_else(|| format!("Untitled {kind:?} profile"));
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
@@ -312,6 +316,7 @@ impl IccProfile {
             kind,
             source: None,
             identity: OnceLock::new(),
+            described_cmyk,
             generated_cmyk: OnceLock::new(),
             source_black: Default::default(),
             catalog_lifetime: CatalogLifetime(false),
@@ -381,20 +386,20 @@ impl IccProfile {
     /// holds that space's paper and tables. Not its bytes: files of earlier versions pack the same
     /// tables differently. They are compared once for each profile.
     pub(super) fn builtin_cmyk(&self) -> Option<&'static str> {
-        *self.generated_cmyk.get_or_init(|| {
-            let own = description(&self.profile).filter(|_| self.kind == ProfileKind::Cmyk)?;
-            let name = super::BUILTIN_CMYK.into_iter().find(|name| *name == own)?;
+        let name = self.described_cmyk?;
+        let same = *self.generated_cmyk.get_or_init(|| {
             #[cfg(test)]
             PRESS_COMPARISONS.with(|count| count.set(count.get() + 1));
-            let generated = Profile::parse(&super::builtin_icc_bytes(name).ok()?).ok()?;
-            same_tables(&self.profile, &generated).then_some(name)
-        })
+            let generated = super::builtin_icc_bytes(name).ok().and_then(|file| Profile::parse(&file).ok());
+            generated.is_some_and(|generated| same_tables(&self.profile, &generated))
+        });
+        same.then_some(name)
     }
 
     /// Whether this is the profile generated for the built-in CMYK space `name`. One with another
     /// description isn't compared.
     pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
-        description(&self.profile) == Some(name) && self.builtin_cmyk() == Some(name)
+        self.described_cmyk == Some(name) && self.builtin_cmyk() == Some(name)
     }
 
     /// The generated perceptual and saturation tables already map zero to press black.
