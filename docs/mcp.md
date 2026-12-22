@@ -10986,7 +10986,10 @@ reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
 and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
-print output that flattens transparency, only the masks of objects in the exported area count.
+print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
+or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
+Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
+objects in a blend, envelope or repeat or under such an effect inside the file.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
