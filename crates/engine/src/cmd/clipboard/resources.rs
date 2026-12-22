@@ -11,8 +11,9 @@
 //! another colour the caller picks Merge (the objects take the document's swatch) or Add (the
 //! pasted swatch comes in renamed), the Swatch Conflict dialog's question. Colours linked to a
 //! swatch then show it as the document does: its colour at their tint, and a Lab spot colour as
-//! the document's Spot Colors option says. Pasting back into the document the objects came from
-//! uses its resources as they are now.
+//! the document's Spot Colors option says. Composite fonts come with the type that names them, and
+//! a family that means another font in the document comes in under another name ([`plan_import`]).
+//! Pasting back into the document the objects came from uses its resources as they are now.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -24,11 +25,12 @@ use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::text::{KINSOKU_NAME_MAX, KINSOKU_SETS_MAX};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
+    Appearance, AppearanceItem, CompositeFont, Document, Effect, GraphDesign, GraphicStyle, Kinsoku, KinsokuSet, Node, NodeKind, PatternDef, Symbol,
     SymbolExportType, SymbolNineSlice, SymbolRegistration, TextStyleDef, comparable_art,
 };
 
 use super::super::brushsym::{set_natural_size, stored_natural_size};
+use super::super::compositefonts::{CompositeImport, node_families, plan_import};
 use super::super::typecmd::refresh_bounds;
 
 use super::super::patterncmds::add_pattern;
@@ -73,6 +75,10 @@ enum Ref<'a> {
     Swatch(&'a str, f32),
     /// A link to the graphic style with this id.
     Style(u32),
+    /// The font family of type, graph labels or a text style.
+    Family(&'a str),
+    /// The font family a dimension draws its label in.
+    DimensionFamily(&'a str),
 }
 
 type Visit<'v> = &'v mut dyn FnMut(Ref<'_>);
@@ -121,12 +127,38 @@ fn attrs_refs(attrs: &Map<String, Value>, f: Visit) {
     for p in STYLE_PAINTS.iter().filter_map(|k| style_paint(attrs, k)) {
         paint_refs(&p, f);
     }
+    if let Some(Value::String(family)) = attrs.get(STYLE_FAMILY) {
+        f(Ref::Family(family));
+    }
 }
+
+/// Take the default family out of the type of `n` and its children (`out`), or put it back: type
+/// that Paste without Formatting reset is set in the default family of the document it is pasted
+/// into, whatever that name is where it was copied. The art of symbols, patterns and opacity masks
+/// is not reset, and keeps its families.
+fn swap_reset_family(n: &mut Node, out: bool) {
+    let default = vectorcraft_doc::CharStyle::default().font_family;
+    let (from, to) = if out { (default.as_str(), "") } else { ("", default.as_str()) };
+    node_families(n, &mut |family| {
+        if family == from {
+            *family = to.to_string();
+        }
+    });
+    for child in n.children_mut().into_iter().flatten() {
+        swap_reset_family(Arc::make_mut(child), out);
+    }
+}
+
+/// The attribute a character or paragraph style names its font family in.
+const STYLE_FAMILY: &str = "font_family";
 
 /// Every reference in the subtree of `n` (opacity-mask art included).
 fn node_refs(n: &Node, f: Visit) {
     n.walk(&mut |m| {
         appearance_refs(&m.appearance, f);
+        if let Some(dimension) = &m.extras().dimension {
+            f(Ref::DimensionFamily(&dimension.options.font_family));
+        }
         if let Some(id) = m.extras().graphic_style {
             f(Ref::Style(id));
         }
@@ -141,8 +173,11 @@ fn node_refs(n: &Node, f: Visit) {
         if let Some(g) = m.extras().graph.as_deref() {
             vectorcraft_doc::swatches::graph_paints(m).for_each(|p| paint_refs(p, f));
             let l = &g.label_styles;
-            for s in [&l.values, &l.categories, &l.legend].into_iter().flatten().filter_map(|st| st.style_name.as_ref()) {
-                f(Ref::Name(Res::CharStyle, s));
+            for st in [&l.values, &l.categories, &l.legend].into_iter().flatten() {
+                f(Ref::Family(&st.font_family));
+                if let Some(s) = &st.style_name {
+                    f(Ref::Name(Res::CharStyle, s));
+                }
             }
             for s in [&l.values_para, &l.categories_para, &l.legend_para].into_iter().flatten().filter_map(|pa| pa.style_name.as_ref()) {
                 f(Ref::Name(Res::ParaStyle, s));
@@ -158,6 +193,7 @@ fn node_refs(n: &Node, f: Visit) {
                     appearance_refs(ap, f);
                 }
                 for r in &t.runs {
+                    f(Ref::Family(&r.style.font_family));
                     paint_refs(&r.style.fill, f);
                     paint_refs(&r.style.stroke, f);
                     if let Some(s) = &r.style.style_name {
@@ -345,6 +381,10 @@ pub(super) struct Used {
     /// The tints (below 100 %) of the swatches used: (swatch, tint).
     tints: Vec<(String, f32)>,
     styles: BTreeSet<u32>,
+    /// The font families named, lowercased.
+    families: BTreeSet<String>,
+    /// Those of [`Self::families`] that dimensions name.
+    dimension_families: BTreeSet<String>,
 }
 
 type PlateMapping = (BTreeMap<String, String>, BTreeSet<String>);
@@ -413,6 +453,15 @@ impl Used {
                     self.image_plates.insert(name.clone());
                     self.note(defs, Ref::Name(Res::Swatch, name), todo);
                 }
+                return;
+            }
+            Ref::Family(name) => {
+                self.families.insert(name.to_lowercase());
+                return;
+            }
+            Ref::DimensionFamily(name) => {
+                self.families.insert(name.to_lowercase());
+                self.dimension_families.insert(name.to_lowercase());
                 return;
             }
             Ref::Name(res, name) => (res, name),
@@ -721,6 +770,9 @@ struct Relink {
     /// A custom Kinsoku set the pasted paragraphs and paragraph styles hold → the document's set
     /// they take, or none (Hard) when the document has no room for it ([`Clipboard::import_kinsoku_sets`]).
     kinsoku: HashMap<KinsokuSet, Option<Arc<KinsokuSet>>>,
+    /// The families the pasted art names → the composite fonts of the document they are, or free
+    /// names ([`Clipboard::import_composite_fonts`]).
+    fonts: CompositeImport,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
 }
@@ -813,6 +865,9 @@ impl Relink {
         }
     }
     fn attrs(&self, a: &mut Map<String, Value>) {
+        if let Some(Value::String(family)) = a.get_mut(STYLE_FAMILY) {
+            self.fonts.rename(family);
+        }
         if let Some(to) =
             a.get("kinsoku_set").and_then(|v| serde_json::from_value::<KinsokuSet>(v.clone()).ok()).and_then(|set| self.kinsoku.get(&set))
         {
@@ -845,6 +900,10 @@ impl Relink {
     /// [`Self::node`] without the legend labels' contrast.
     fn links(&self, n: &mut Node) {
         self.appearance(&mut n.appearance);
+        let mut reset = false;
+        if !self.fonts.is_empty() {
+            node_families(n, &mut |family| reset |= self.fonts.rename(family));
+        }
         if !self.keep_styles {
             n.extras_mut().graphic_style = n.extras().graphic_style.and_then(|id| self.styles.get(&id).copied());
         }
@@ -895,8 +954,9 @@ impl Relink {
                         self.name(Res::Symbol, &mut inline.symbol);
                     }
                 }
-                // Lines break anew when a paragraph's set takes other characters or Hard.
-                let mut relaid = false;
+                // Lines break anew when a paragraph's set takes other characters or Hard, and when
+                // a family takes another name, which can set the type in another font.
+                let mut relaid = reset;
                 for pa in t.para_styles_mut() {
                     if let Some(s) = &mut pa.style_name {
                         self.name(Res::ParaStyle, s);
@@ -1283,6 +1343,8 @@ pub(crate) struct Imported {
     /// Whether relinking can change a pasted copy: a resource has another name or color in the
     /// document, or the objects link a graphic style.
     relinks: bool,
+    /// [`Clipboard::unformatted`]: the objects' own type keeps the default family.
+    unformatted: bool,
     /// Resources added to the document (renamed ones included).
     pub added: usize,
     /// Swatch conflicts resolved by merging.
@@ -1322,7 +1384,13 @@ impl Imported {
     /// other darkness take the contrast a redraw sets there. Fonts the copy carries are bound to the faces `d` holds.
     pub(crate) fn apply(&mut self, n: &mut Node, d: &Document) {
         if self.relinks {
+            if self.unformatted {
+                swap_reset_family(n, true);
+            }
             self.relink.node(n);
+            if self.unformatted {
+                swap_reset_family(n, false);
+            }
         }
         for note in vectorcraft_text::FontDb::global().bind_node_file_fonts(n, &|key| d.images.get(key)) {
             if !self.warnings.contains(&note) {
@@ -1349,7 +1417,21 @@ impl Clipboard {
             (Some(names), Some(library)) => library.iter().filter(|b| names.contains(&b.name)).cloned().collect(),
             _ => vec![],
         };
+        // Those the document can use, as its type draws in them.
+        let usable = CompositeFont::usable(&src.composite_fonts);
+        let fonts = usable.as_deref().unwrap_or(&src.composite_fonts);
+        let mut frames = std::collections::HashSet::new();
+        if !src.text_threads.is_empty() {
+            for node in &nodes {
+                node.walk(&mut |node| {
+                    if matches!(node.kind, NodeKind::Text(_)) {
+                        frames.insert(node.id);
+                    }
+                });
+            }
+        }
         Self {
+            composite_fonts: fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect(),
             images: src.images.iter().filter(|(k, _)| used.has(Res::Image, k)).map(|(k, b)| (k.clone(), b.clone())).collect(),
             symbols: src.symbols.iter().filter(|s| used.has(Res::Symbol, &s.name)).cloned().collect(),
             symbol_options: src
@@ -1367,6 +1449,7 @@ impl Clipboard {
             graph_designs: src.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name)).cloned().collect(),
             set_densities: src.set_densities_of(&nodes),
             units: src.units,
+            text_threads: src.text_threads.iter().filter(|thread| thread.len() > 1 && thread.iter().all(|id| frames.contains(id))).cloned().collect(),
             nodes,
             ..Default::default()
         }
@@ -1377,7 +1460,12 @@ impl Clipboard {
     /// `d` keeps its own design.
     pub(super) fn used(&self, d: &Document) -> Used {
         let designs: Vec<GraphDesign> = self.graph_designs.iter().filter(|g| !d.graph_designs.iter().any(|x| x.name == g.name)).cloned().collect();
-        Used::of(&self.defs(&designs), &self.nodes)
+        if !self.unformatted {
+            return Used::of(&self.defs(&designs), &self.nodes);
+        }
+        let mut nodes = self.nodes.clone();
+        nodes.iter_mut().for_each(|n| swap_reset_family(n, true));
+        Used::of(&self.defs(&designs), &nodes)
     }
 
     /// The clipboard's definitions, with graph designs `designs`.
@@ -1461,13 +1549,20 @@ impl Clipboard {
         same_doc: bool,
         same_doc_images: bool,
     ) -> Result<Imported> {
-        let mut out = Imported::default();
+        let mut out = Imported { unformatted: self.unformatted, ..Imported::default() };
         out.relink.filters = self.filter_links(d, same_doc)?;
         let held = |name: &str| d.graph_designs.iter().any(|x| x.name == name);
         let new_designs = self.graph_designs.iter().filter(|g| used.has(Res::GraphDesign, &g.name) && !held(&g.name)).count();
         if new_designs > 0 && d.graph_designs.len().saturating_add(new_designs) > GraphDesign::MAX {
             return Err(EngineError::Other(format!("a document keeps at most {} graph designs", GraphDesign::MAX)));
         }
+        if same_doc_images {
+            self.restore_composite_fonts(d, used, same_doc, &mut out)?;
+        } else {
+            self.import_composite_fonts(d, used, false, &mut out)?;
+        }
+        // Art that is measured or drawn again below is set in the composite fonts `d` has now.
+        let _fonts = (!d.composite_fonts.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         self.import_swatches(d, used, choices, same_doc, &mut out);
         self.import_images(d, used, same_doc_images, &mut out)?;
         self.import_kinsoku_sets(d, used, same_doc, &mut out);
@@ -1657,9 +1752,79 @@ impl Clipboard {
             && out.relink.styles.is_empty()
             && out.relink.colors.is_empty()
             && out.relink.kinsoku.is_empty()
+            && out.relink.fonts.is_empty()
             && used.styles.is_empty());
         out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
+    }
+
+    /// Add the composite fonts the objects' type and text styles name to `d`, by the rules placed
+    /// art follows ([`plan_import`]): `d`'s own of the same name and definition is used, and one
+    /// named like another font of `d` or an installed font takes `d`'s font of the same definition
+    /// under another name, or comes in under a free name. A family that is no composite font here
+    /// and is one in `d` takes another spelling that names the same installed font, or a free name
+    /// when none is installed; with `keep_own`, only a part of a font that comes in does, and type
+    /// draws in `d`'s font. An error, with `d` unchanged, when `d` has no room for them.
+    fn import_composite_fonts(&self, d: &mut Document, used: &Used, keep_own: bool, out: &mut Imported) -> Result<()> {
+        let fonts: Vec<CompositeFont> = self.composite_fonts.iter().filter(|f| used.families.contains(&f.name.to_lowercase())).cloned().collect();
+        // With no fonts of its own, only a family that `d` defines needs another name.
+        if fonts.is_empty() && !used.families.iter().any(|family| CompositeFont::named(&d.composite_fonts, family).is_some()) {
+            return Ok(());
+        }
+        // The names as they are written, for the report.
+        let written: Vec<String> = fonts.iter().chain(d.composite_fonts.iter()).map(|f| f.name.clone()).collect();
+        let had = d.composite_fonts.len();
+        let mut plan = plan_import(fonts, used.families.clone(), used.dimension_families.clone(), d, "edit.paste")?;
+        if keep_own {
+            plan.keep(&d.composite_fonts);
+        }
+        let combined = std::mem::take(&mut plan.combined);
+        out.added += combined.len() - had;
+        for (from, to) in plan.renamed() {
+            let from = written.iter().find(|name| CompositeFont::same_name(name, from)).map_or(from, String::as_str);
+            out.renamed.push(json!({"kind": "compositeFont", "from": from, "to": to}));
+        }
+        out.relink.fonts = plan;
+        if combined.len() != had {
+            d.composite_fonts = combined.into();
+        }
+        Ok(())
+    }
+
+    /// [`Self::import_composite_fonts`] for `d`, the document the objects were copied from: type
+    /// keeps the composite fonts `d` has as they are now, and those taken out since the copy come
+    /// back. With `same_doc`, the definitions `d` has are its own (their type is not pasted), so
+    /// only the fonts of the objects and of the definitions `d` lacks come back.
+    fn restore_composite_fonts(&self, d: &mut Document, used: &Used, same_doc: bool, out: &mut Imported) -> Result<()> {
+        let held = |fonts: &[CompositeFont], name: &str| CompositeFont::named(fonts, name).is_some();
+        if self.composite_fonts.iter().all(|f| held(&d.composite_fonts, &f.name)) {
+            return Ok(());
+        }
+        let own = same_doc.then(|| self.lacked_by(d).used(d));
+        let used = own.as_ref().unwrap_or(used);
+        let lacking = |families: &BTreeSet<String>| families.iter().filter(|f| !held(&d.composite_fonts, f)).cloned().collect();
+        let wanted = Used { families: lacking(&used.families), dimension_families: lacking(&used.dimension_families), ..Used::default() };
+        self.import_composite_fonts(d, &wanted, true, out)
+    }
+
+    /// The clipboard without the text styles, graphic styles, symbols, patterns and brushes that
+    /// `d`, the document it was copied from, still has.
+    fn lacked_by(&self, d: &Document) -> Self {
+        fn drop_held<T, U>(list: &mut Vec<T>, name: impl Fn(&T) -> &str, held: &[U], held_name: impl Fn(&U) -> &str) {
+            let held: HashSet<&str> = held.iter().map(held_name).collect();
+            list.retain(|x| !held.contains(name(x)));
+        }
+        let mut clip = self.clone();
+        drop_held(&mut clip.char_styles, |s| &s.name, &d.char_styles, |s| &s.name);
+        drop_held(&mut clip.para_styles, |s| &s.name, &d.para_styles, |s| &s.name);
+        drop_held(&mut clip.symbols, |s| &s.name, &d.symbols, |s| &s.name);
+        drop_held(&mut clip.patterns, |p| &p.name, &d.patterns, |p| &p.name);
+        clip.graphic_styles.retain(|g| !d.graphic_styles.iter().any(|x| x.id == g.id));
+        drop_held(&mut clip.graphic_styles, |g| &g.name, &d.graphic_styles, |g| &g.name);
+        if !clip.brushes.is_empty() {
+            drop_held(&mut clip.brushes, |b| &b.name, &vectorcraft_brush::library(d), |b| &b.name);
+        }
+        clip
     }
 
     /// Add the custom Kinsoku sets that the pasted paragraphs and the used paragraph styles hold
@@ -1968,12 +2133,13 @@ impl Clipboard {
     /// Does the art of the clipboard's graph design `name` use a resource that came in renamed, or a
     /// swatch that took the document's color, of those `out` has placed? Never in its own document.
     fn design_moved(&self, name: &str, same_doc: bool, out: &Imported) -> bool {
-        if same_doc || (out.relink.renames.is_empty() && out.merged_swatches.is_empty()) {
+        if same_doc || (out.relink.renames.is_empty() && out.merged_swatches.is_empty() && out.relink.fonts.renamed().next().is_none()) {
             return false;
         }
         let uses = designs_used(&self.defs(&self.graph_designs), &[name.to_string()]);
         out.relink.renames.iter().any(|(r, names)| names.iter().any(|(from, to)| from != to && uses.has(*r, from)))
             || out.merged_swatches.iter().any(|w| uses.has(Res::Swatch, w))
+            || out.relink.fonts.renamed().any(|(from, _)| uses.families.contains(from))
     }
 
     /// Whether the document's design would draw a pasted graph differently.
