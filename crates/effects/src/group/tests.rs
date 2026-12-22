@@ -2869,6 +2869,52 @@ fn unlinked_masks_of_graph_designs_follow_the_projection() {
     }
 }
 
+/// The masks that an envelope around an image gives the image's pieces stay linked when it is
+/// evaluated in the art of a design's mask, also when the image shares the id of the design's object
+/// or is masked itself. The masks of the design are unlinked again.
+#[test]
+fn masks_of_image_pieces_in_the_masks_of_graph_designs_stay_linked() {
+    use vectorcraft_doc::{EnvelopeKind, live};
+    let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
+    let attachment = vectorcraft_doc::PerspectiveAttachment { projection: Some(projection), ..Default::default() };
+    let h = attachment.homography().unwrap();
+    for [copy, art, envelope, own] in [[5, 6, 7, 8], [0; 4]] {
+        for masked in [false, true] {
+            let design = |n: Node, art: Node| {
+                let mut n = masked_by(n, art, false);
+                n.name = Some("design".into());
+                n
+            };
+            let image = if masked { design(image_node(copy), white_square(own)) } else { image_node(copy) };
+            let warp = EnvelopeKind::Warp { style: "arc".into(), bend: 35.0, h: 0.0, v: 0.0, horizontal: true, version: live::WARP_NET };
+            let options = live::EnvelopeOptions { preserve_shape: live::PreserveShape::Transparency, ..Default::default() };
+            let kind = NodeKind::Envelope {
+                content: vec![Arc::new(image)],
+                kind: Box::new(warp),
+                fidelity: 100.0,
+                editing: false,
+                options,
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+            };
+            let art = Node::group(NodeId(art), vec![Arc::new(Node::new(NodeId(envelope), kind))]);
+            let mut member = design(white_square(copy), art);
+            member.extras_mut().graph_design_art = true;
+            let mut graph = Node::group(NodeId(3), vec![Arc::new(member)]);
+            graph.extras_mut().graph = Some(Default::default());
+            crate::reshape::project_leaves(&mut graph, &h, None);
+            let (mut designs, mut pieces) = (0, 0);
+            vectorcraft_doc::swatches::walk_with_masks(&graph, &mut |n| {
+                let Some(mask) = n.extras().mask.as_deref() else { return };
+                let design = n.name.as_deref() == Some("design");
+                *(if design { &mut designs } else { &mut pieces }) += 1;
+                assert_eq!(mask.linked, !design, "one id {}, masked image {masked}", copy == 0);
+            });
+            assert_eq!(designs, 1 + usize::from(masked), "the masks of the design are kept");
+            assert!(pieces > 0, "the image is cut into masked pieces");
+        }
+    }
+}
+
 #[test]
 fn a_symbol_in_linked_mask_art_follows_the_projection() {
     let projection = [1.0, 0.2, 3.0, 0.1, 1.0, 2.0, 0.01, 0.02, 1.0];
