@@ -1613,6 +1613,9 @@ impl SelectionMarks {
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
         }
+        for (at, _) in &mut self.dots.registrations {
+            *at += by;
+        }
         let shift = craft_geom::Affine::translate(by);
         for o in &mut self.outlines {
             o.paths.iter_mut().chain(o.key.as_mut()).for_each(|path| path.apply_affine(shift));
@@ -1624,9 +1627,6 @@ impl SelectionMarks {
             knot.out_ctrl += by;
         }
         let dots = &mut self.dots;
-        for (at, _) in &mut dots.registrations {
-            *at += by;
-        }
         for (at, _) in dots.origins.iter_mut().chain(&mut dots.centers).chain(&mut dots.key_anchor) {
             *at += by;
         }
