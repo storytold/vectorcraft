@@ -600,32 +600,30 @@ fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals
     .full_width()
 }
 
-/// The names of the RGB and CMYK profiles a drawing's colors show through.
-fn profile_names(profiles: &OwnerProfiles) -> Option<ColorProfiles> {
-    let profiles = profiles.last_known()?;
-    let settings = profiles.settings();
-    Some(ColorProfiles { rgb: Some(settings.rgb.clone()), cmyk: Some(settings.cmyk.clone()) })
-}
-
 /// The drawing whose resources the stroke preview paints with, as it was when the dialog opened, in the profiles the
 /// drawing has now.
 struct PreviewDrawing {
-    /// The profiles that `doc` shows its colors through.
-    names: Option<ColorProfiles>,
+    /// The [`vectorcraft_render::color_settings_key`] of the profiles that `doc` shows its colors through.
+    key: Option<u64>,
     doc: Arc<Document>,
 }
 
 impl PreviewDrawing {
+    fn new(doc: Arc<Document>, profiles: &OwnerProfiles) -> Self {
+        Self { key: profiles.last_known().map(|profiles| vectorcraft_render::color_settings_key(&profiles)), doc }
+    }
+
     /// The drawing to paint with while its profiles are `profiles`: a new copy only once they changed.
     fn through(&mut self, profiles: &OwnerProfiles) -> Arc<Document> {
-        let names = profile_names(profiles);
-        if names != self.names
-            && let Some(assigned) = &names
-        {
-            let mut doc = Document::clone(&self.doc);
-            doc.color_profiles.clone_from(assigned);
-            self.doc = Arc::new(doc);
-            self.names = names;
+        if let Some(profiles) = profiles.last_known() {
+            let key = Some(vectorcraft_render::color_settings_key(&profiles));
+            if self.key != key {
+                let settings = profiles.settings();
+                let mut doc = Document::clone(&self.doc);
+                doc.color_profiles = ColorProfiles { rgb: Some(settings.rgb.clone()), cmyk: Some(settings.cmyk.clone()) };
+                self.doc = Arc::new(doc);
+                self.key = key;
+            }
         }
         self.doc.clone()
     }
@@ -635,7 +633,7 @@ impl PreviewDrawing {
 /// show them in. A Calligraphic brush also shows its nib.
 fn preview_row(doc: Option<Arc<Document>>, profiles: &OwnerProfiles, ty: &str) -> Param {
     let (ty, profiles) = (ty.to_owned(), profiles.clone());
-    let drawing = doc.map(|doc| Mutex::new(PreviewDrawing { names: profile_names(&profiles), doc }));
+    let drawing = doc.map(|doc| Mutex::new(PreviewDrawing::new(doc, &profiles)));
     Param::custom("preview", "", move |ui, d, _| {
         let doc = drawing.as_ref().map(|drawing| drawing.lock().unwrap_or_else(PoisonError::into_inner).through(&profiles));
         let nib = (ty == "calligraphic").then(|| calligraphic(d));

@@ -2623,6 +2623,30 @@ fn an_open_picker_follows_a_profile_assigned_to_its_drawing() {
     assert_eq!(crate::panels::current_paints(&panel.app()).0.color(), Some(Color::cmyk(0.2, 0.6, 0.1, 0.05)), "OK keeps the fill's inks");
 }
 
+/// An open picker of an RGB drawing shows its swatches through the RGB profile a command assigns the drawing.
+#[test]
+fn an_open_picker_of_an_rgb_drawing_follows_its_rgb_profile() {
+    use crate::tests::panel_harness::previews_of;
+
+    if !crate::testing::in_own_process("dialogs::color_picker::tests::an_open_picker_of_an_rgb_drawing_follows_its_rgb_profile") {
+        return;
+    }
+    let stored = Color::from_hex("#2a7b9d").unwrap();
+    let mut panel = swatch_view_panel("rgb", |app| {
+        app.run("edit.assignProfile", json!({"rgb": cms::DISPLAY_P3})).unwrap();
+        app.run("swatch.new", json!({"name": "Blue", "color": "#2a7b9d"})).unwrap();
+        app.run("ui.colorPicker", json!({})).unwrap();
+    });
+    assert_eq!(previews_of(&mut panel, stored), 1, "in Display P3");
+    let before = stored.to_hex();
+    panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_ne!(before, stored.to_hex(), "the two profiles show the swatch differently");
+    let before = Color::from_hex(&before).unwrap();
+    assert_eq!([before, stored].map(|color| previews_of(&mut panel, color)), [0, 1], "in sRGB");
+}
+
 /// The gamut warning of the fill's picker offers the nearest printable color of the drawing it opened on, also when
 /// another one with other inks comes in front.
 #[test]

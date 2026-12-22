@@ -1615,6 +1615,9 @@ Color Picker… with no default key; a key assigned there opens the picker for t
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
 Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
+An open picker keeps to the drawing it was opened for, also behind another drawing. When `edit.assignProfile` gives that
+drawing another profile, the picker's RGB and CMYK fields, gamut warning and swatch tiles follow it, and the color it
+holds stays. In an RGB drawing, the CMYK fields of a picker opened on an RGB color use the built-in coated CMYK instead.
 Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
 color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
 they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected

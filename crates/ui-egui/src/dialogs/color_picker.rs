@@ -465,7 +465,7 @@ pub(super) fn with_swatch_view(
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document, each
 /// from its color in `cells`, which lists the swatches of `view` one for one. Inks and grays keep
 /// their display colors. For screen or web colors, `cmyk` is false and all swatches draw raw. `inks`
-/// supplies the owning document's profiles when it is in the background. The mapping changes only
+/// supplies the owning document's profiles, or the active document's without an owner. The mapping changes only
 /// how the swatches draw: a pick takes the swatch's color in `cells`.
 fn drawn_in_print(
     dialog: ColorPickerDialog,
