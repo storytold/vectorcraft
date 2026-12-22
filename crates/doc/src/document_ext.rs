@@ -131,7 +131,8 @@ impl Document {
     /// group with a visible fill, stroke or effect of its own, at any depth, is hidden and emptied,
     /// and has no appearance and opacity mask. A container's own fills, strokes and effects read the
     /// art of its sublayers, so this comes before they are evaluated. The emptied layers stay in
-    /// their places. Borrowed when there are none; other template layers stay as they are.
+    /// their places. Borrowed when there are none. Other template layers keep their art, and one with
+    /// an appearance of its own has the template layers inside it emptied in the same way.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
         let changed: Vec<Option<Arc<Node>>> = self.art_roots().map(|n| with_template_sublayers_emptied(n, false)).collect();
         if changed.iter().all(Option::is_none) {
@@ -320,8 +321,8 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
 /// or effect. The clipping path of a clipping layer or group stays as it is.
 fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool) -> Option<Arc<Node>> {
     let (NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip }) = &n.kind else { return None };
-    if n.is_template() {
-        if !read || (!n.visible && children.is_empty()) {
+    if read && n.is_template() {
+        if !n.visible && children.is_empty() {
             return None;
         }
         let mut empty = Node { visible: false, ..Node::new(n.id, n.kind.clone()) };

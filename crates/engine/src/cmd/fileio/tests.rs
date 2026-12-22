@@ -914,29 +914,33 @@ fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() 
 }
 
 /// The page of the art's bounds, which a legacy version 7 `.ai` file is written from, is measured
-/// without the template sublayers of a layer with an appearance and still holds their art.
+/// without the template sublayers of a layer with an appearance.
 #[test]
-fn a_page_of_the_arts_bounds_measures_no_template_sublayers_and_holds_them() {
+fn a_page_of_the_arts_bounds_measures_no_template_sublayers() {
     for look in LOOKS {
         let page = |sublayer| {
-            let (doc, _, blue) = dressed_layer(look, sublayer);
-            let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
-            (page.artboards[0].rect, page.node(blue).is_some())
+            let doc = dressed_layer(look, sublayer).0;
+            super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0.artboards[0].rect
         };
-        let (template, holds) = page(Sublayer::Template);
-        assert!(holds, "{look}");
-        assert_eq!(template, page(Sublayer::EmptyTemplate).0, "{look}: a template sublayer is left out");
-        assert_ne!(template, page(Sublayer::Art).0, "{look}: an ordinary sublayer counts");
+        assert_eq!(page(Sublayer::Template), page(Sublayer::EmptyTemplate), "{look}: a template sublayer is left out");
+        assert_ne!(page(Sublayer::Template), page(Sublayer::Art), "{look}: an ordinary sublayer counts");
     }
 }
 
-/// The paths of `doc` that a legacy version 7 `.ai` file of it holds, back to front: the sRGB color
-/// and the bounds of each, on the page of the document, and whether it is visible.
-fn legacy_paths(doc: &vectorcraft_doc::Document) -> Vec<([u8; 3], craft_geom::Rect, bool)> {
+/// A path that [`file_paths`] reads: its sRGB color, its bounds and whether it is visible.
+type FilePath = ([u8; 3], craft_geom::Rect, bool);
+
+/// Whether a path is the blue square of [`dressed_layer`].
+fn is_blue((color, _, _): &FilePath) -> bool {
+    color[2] > 100 && color[2] > color[0] && color[2] > color[1]
+}
+
+/// The filled paths and the images that the legacy version 7 `.ai` file `bytes` holds, the paths
+/// back to front, with their bounds on its page.
+fn file_paths(bytes: &[u8]) -> (Vec<FilePath>, Vec<Vec<u8>>) {
     use vectorcraft_color::Paint;
 
-    let bytes = super::encode::encode(doc, "ai", &json!({"aiVersion": "7"})).unwrap();
-    let read = vectorcraft_eps::import(&bytes).unwrap().document;
+    let read = vectorcraft_eps::import(bytes).unwrap().document;
     let mut paths = vec![];
     read.walk(|n| {
         if let (NodeKind::Path { path, .. }, Some(Paint::Solid { color, .. })) = (&n.kind, n.appearance.fill().map(|f| &f.paint)) {
@@ -944,11 +948,56 @@ fn legacy_paths(doc: &vectorcraft_doc::Document) -> Vec<([u8; 3], craft_geom::Re
             paths.push(([r, g, b], path.bounds().unwrap(), read.is_visible(n.id)));
         }
     });
-    paths
+    let mut images: Vec<_> = read.images.values().map(|blob| blob.bytes.to_vec()).collect();
+    images.sort();
+    (paths, images)
+}
+
+/// The paths of [`file_paths`] in a legacy version 7 `.ai` file of the artboard of `doc`.
+fn legacy_paths(doc: &vectorcraft_doc::Document) -> Vec<FilePath> {
+    file_paths(&super::encode::encode(doc, "ai", &json!({"aiVersion": "7"})).unwrap()).0
+}
+
+/// A legacy version 7 `.ai` file of the art's bounds, from Export and from Full Document in Export
+/// for Screens, holds the art of a template sublayer that touches those bounds and leaves out
+/// template art that is off them.
+#[test]
+fn a_legacy_file_of_the_arts_bounds_leaves_out_template_art_off_its_page() {
+    use craft_geom::Rect;
+
+    for look in LOOKS {
+        for (at, held) in [(Rect::new(60.0, 40.0, 80.0, 60.0), false), (Rect::new(20.0, 20.0, 40.0, 40.0), true)] {
+            let (mut doc, _, blue) = dressed_layer(look, Sublayer::Template);
+            if let NodeKind::Path { path, .. } = &mut doc.node_mut(blue).unwrap().kind {
+                *path = craft_geom::shapes::rectangle(at);
+            }
+            let mut s = session_of(&doc);
+            let direct = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "useArtboards": false})).unwrap();
+            let screens = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]});
+            let screens = s.execute("document.exportForScreens", &screens).unwrap();
+            for file in [&direct, &screens["files"][0]] {
+                let paths = file_paths(&b64(file)).0;
+                assert_eq!(paths.iter().any(is_blue), held, "{look}: {at:?} {paths:?}");
+                assert!(!paths.iter().all(is_blue), "{look}: the art of the layer");
+            }
+        }
+    }
+}
+
+/// How the layer of [`dressed_layer`] is held in a document.
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// A top-level layer.
+    Alone,
+    /// A top-level template layer.
+    Template,
+    /// A template sublayer of a layer with a fill of its own and a green square.
+    InFilledLayer,
 }
 
 /// A legacy version 7 `.ai` file holds the art of a template sublayer as the document holds it, and
-/// the own fill or effect of the layer around it is expanded as if the sublayer were empty.
+/// the own fill or effect of the layer around it is expanded as if the sublayer were empty, also
+/// when that layer is a template itself.
 #[test]
 fn a_legacy_file_expands_a_layers_appearance_without_its_template_sublayers() {
     let looks = [
@@ -959,20 +1008,39 @@ fn a_legacy_file_expands_a_layers_appearance_without_its_template_sublayers() {
         ("stylize.feather", json!({"radius": 2})),
     ];
     let blue = craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0);
-    let is_blue = |(color, _, _): &([u8; 3], craft_geom::Rect, bool)| color[2] > 100 && color[2] > color[0] && color[2] > color[1];
     for (look, params) in looks {
-        let file = |sublayer| {
-            let (mut doc, layer, _) = dressed_layer(look, sublayer);
-            if let Some(effect) = doc.node_mut(layer).unwrap().appearance.effects.first_mut() {
-                effect.params = params.clone();
+        for held in [Held::Alone, Held::Template, Held::InFilledLayer] {
+            let file = |sublayer| {
+                let (mut doc, layer, _) = dressed_layer(look, sublayer);
+                let dressed = doc.node_mut(layer).unwrap();
+                if let Some(effect) = dressed.appearance.effects.first_mut() {
+                    effect.params = params.clone();
+                }
+                if let NodeKind::Layer { template, .. } = &mut dressed.kind {
+                    *template = !matches!(held, Held::Alone);
+                }
+                if matches!(held, Held::InFilledLayer) {
+                    let mut around = dressed_layer("fill", Sublayer::EmptyTemplate).0.layers.remove(0);
+                    let around = std::sync::Arc::make_mut(&mut around);
+                    // New ids beside those of the layer it holds.
+                    around.id = doc.alloc_id();
+                    let children = around.children_mut().unwrap();
+                    std::sync::Arc::make_mut(&mut children[0]).id = doc.alloc_id();
+                    children[1] = doc.layers.remove(0);
+                    doc.layers = vec![std::sync::Arc::new(around.clone())];
+                }
+                file_paths(&super::encode::encode(&doc, "ai", &json!({"aiVersion": "7"})).unwrap())
+            };
+            let (paths, images) = file(Sublayer::Template);
+            let (template, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(is_blue);
+            let [(_, bounds, true)] = template.as_slice() else { panic!("{look} {params} {held:?}: {template:?}") };
+            let moved = [bounds.x0 - blue.x0, bounds.y0 - blue.y0, bounds.x1 - blue.x1, bounds.y1 - blue.y1];
+            assert!(moved.iter().all(|d| d.abs() < 0.01), "{look} {params} {held:?}: {bounds:?}");
+            if matches!(held, Held::Alone) {
+                assert_eq!(images.is_empty(), look != "stylize.feather", "{look} {params}: an image of the layer");
             }
-            legacy_paths(&doc)
-        };
-        let (template, rest): (Vec<_>, Vec<_>) = file(Sublayer::Template).into_iter().partition(is_blue);
-        let [(_, bounds, true)] = template.as_slice() else { panic!("{look} {params}: {template:?}") };
-        let moved = [bounds.x0 - blue.x0, bounds.y0 - blue.y0, bounds.x1 - blue.x1, bounds.y1 - blue.y1];
-        assert!(moved.iter().all(|d| d.abs() < 0.01), "{look} {params}: {bounds:?}");
-        assert_eq!(rest, file(Sublayer::EmptyTemplate), "{look} {params}: the rest of the layer");
+            assert_eq!((rest, images), file(Sublayer::EmptyTemplate), "{look} {params} {held:?}: the rest of the layer");
+        }
     }
 }
 

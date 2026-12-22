@@ -496,7 +496,8 @@ pub(super) fn use_artboards(cmd: &str, p: &Value) -> Result<Option<bool>> {
 /// when `useArtboards` is absent, null or true. The objects that `left_out` picks (layers or
 /// objects the format leaves out, see [`hidden_nodes`]) are not measured, and a document with no
 /// other visible art is refused. A layer's own appearance is measured without its template sublayers
-/// ([`Document::without_template_sublayers`]), which the page holds as `doc` does.
+/// ([`Document::without_template_sublayers`]). The document returned keeps their art, on the page or
+/// off it.
 pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value, left_out: impl Fn(&Node) -> bool) -> Result<Option<(Document, Value)>> {
     if use_artboards(cmd, p)? != Some(false) {
         return Ok(None);

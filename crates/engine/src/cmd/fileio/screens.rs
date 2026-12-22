@@ -1227,7 +1227,7 @@ fn carried_document<'a>(item: &'a Item, r: &Row, single: Option<&[usize]>, grown
 /// Include Bleed grew the artboard (`grown`), the artboard already holds the bleed, so the document
 /// is written with a bleed of 0: opened again, its pages are not grown by the bleed a second time.
 /// An asset, a layer, a selection or Full Document keeps all the art it holds, its template
-/// sublayers included.
+/// sublayers included. The writer of a legacy `.ai` file leaves out what is off the page.
 fn board_document(item: &Item, grown: bool) -> Document {
     let mut d = single_artboard(&item.doc, item.region, &item.name);
     if let (Some(a), Some(from)) = (d.artboards.first_mut(), item.doc.artboards.get(item.artboard.unwrap_or(0))) {

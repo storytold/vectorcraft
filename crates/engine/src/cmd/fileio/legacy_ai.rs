@@ -206,9 +206,8 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 }
 
 /// Expand Appearance of every layer's art whose appearance the format can't hold.
-/// A layer's or group's own fills, strokes and effects are expanded without the template sublayers
-/// in it ([`Document::without_template_sublayers`]). Those are then put back ([`put_back_templates`])
-/// and expanded by themselves.
+/// Art that an appearance reads from symbols, graph designs, pattern tiles and mounted brush art is
+/// read without its template sublayers ([`Document::without_template_sublayers`]).
 /// The budget counts objects left as they are.
 pub(super) fn expand_appearances(d: &mut Document) -> super::super::effectcmd::RasterBudget {
     let brushes = vectorcraft_brush::library(d);
@@ -217,35 +216,71 @@ pub(super) fn expand_appearances(d: &mut Document) -> super::super::effectcmd::R
         Cow::Borrowed(_) => None,
     };
     let held = emptied.map(|emptied| std::mem::replace(d, emptied));
-    // The template layers that were emptied: the others are the same nodes in both documents.
-    let mut templates = vec![];
     if let Some(held) = &held {
-        held.walk(|n| {
-            if n.is_template() && d.node(n.id).is_some_and(|emptied| !std::ptr::eq(emptied, n)) {
-                templates.push(n.id);
-            }
-        });
+        d.layers.clone_from(&held.layers);
     }
     let layers: Vec<NodeId> = d.layers.iter().map(|l| l.id).collect();
-    let mut out = vec![];
     let mut raster = super::super::effectcmd::RasterBudget::new();
-    for id in layers {
-        super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
-    }
+    expand_around_templates(d, &layers, &brushes, &mut raster);
     if let Some(held) = held {
-        put_back_templates(d, &held, &templates);
-        for id in templates {
-            super::super::effectcmd::expand_node(d, id, &brushes, &mut out, &mut raster);
-        }
-        // The writer draws the art of symbols and pattern tiles as the document holds it.
+        // The document keeps this art as it holds it, and the writer draws that of symbols and
+        // pattern tiles so.
         for (symbol, was) in d.symbols.iter_mut().zip(held.symbols) {
             symbol.art = was.art;
+        }
+        for (design, was) in d.graph_designs.iter_mut().zip(held.graph_designs) {
+            design.art = was.art;
         }
         for (pattern, was) in d.patterns.iter_mut().zip(held.patterns) {
             pattern.art = was.art;
         }
+        for ((art, _), (was, _)) in d.mounted_art.iter_mut().zip(held.mounted_art) {
+            *art = was;
+        }
     }
     raster
+}
+
+/// Expand Appearance of the layers `ids` of `d`, listed in paint order. A layer's or group's own
+/// fills, strokes and effects are expanded without the template sublayers in it
+/// ([`Document::empty_template_sublayers`]). Those are then put back ([`put_back_templates`]) and
+/// expanded by themselves in the same way.
+fn expand_around_templates(
+    d: &mut Document,
+    ids: &[NodeId],
+    brushes: &[vectorcraft_brush::Brush],
+    raster: &mut super::super::effectcmd::RasterBudget,
+) {
+    let mut held: Option<Document> = None;
+    let mut templates = vec![];
+    for &id in ids {
+        let Some(whole) = d.node(id).cloned().map(Arc::new) else { continue };
+        let mut layer = [whole.clone()];
+        Document::empty_template_sublayers(&mut layer);
+        let [emptied] = layer;
+        if Arc::ptr_eq(&emptied, &whole) {
+            continue;
+        }
+        held.get_or_insert_with(|| d.clone());
+        if let Some(slot) = d.node_mut(id) {
+            *slot = Arc::unwrap_or_clone(emptied);
+        }
+        // The template sublayers that were emptied. The others are the same nodes as before, or
+        // hold ones that were emptied.
+        whole.walk(&mut |n| {
+            let emptied = |e: &Node| !std::ptr::eq(e, n) && e.children().is_some_and(Vec::is_empty);
+            if n.id != id && n.is_template() && d.node(n.id).is_some_and(emptied) {
+                templates.push(n.id);
+            }
+        });
+    }
+    for &id in ids {
+        super::super::effectcmd::expand_node(d, id, brushes, &mut vec![], raster);
+    }
+    if let Some(held) = held {
+        put_back_templates(d, &held, &templates);
+        expand_around_templates(d, &templates, brushes, raster);
+    }
 }
 
 /// Put the layers `templates` of `held`, listed in paint order, back into `d`: `held` with those

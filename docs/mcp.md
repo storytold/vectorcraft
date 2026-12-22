@@ -3168,7 +3168,9 @@ its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
 `outlineText: true` to write type as outlines instead of text objects. A layer's or group's own fills, strokes and
 effects are written without the art of the template sublayers inside it, and that art is written as the document holds
-it. Type with rotated characters (Character
+it. Each file holds the objects that touch its page. The page of the art's bounds (`useArtboards: false`, and Full
+Document in `document.exportForScreens`) is measured without template layers, so template art outside those bounds is
+left out of the file. Type with rotated characters (Character
 Rotation) is always written as outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
 characters)". An image that can't be decoded is left out of

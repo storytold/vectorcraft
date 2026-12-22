@@ -1085,6 +1085,14 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+
+    // The layer with the effect is a template itself.
+    if let NodeKind::Layer { template, .. } = &mut d.node_mut(art).unwrap().kind {
+        *template = true;
+    }
+    let out = d.without_template_sublayers().into_owned();
+    assert_eq!((held(&out, art), held(&out, plain), held(&out, notes)), (held(&d, art), 2, 0));
+    assert!(out.node(art).unwrap().visible && !out.node(notes).unwrap().visible);
 }
 
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
