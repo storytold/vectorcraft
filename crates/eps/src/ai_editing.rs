@@ -104,7 +104,7 @@
 //!   a whole byte), 1 for the number after the encoding, and `F` in place of the last `N`. One with
 //!   grays is written in the color, how much of it each pixel shows as the alpha channel, and one
 //!   whose white pixels knock out in opaque tints of the color, each with a warning. A linked
-//!   one's preview is in its own gray, with a warning.
+//!   one's preview keeps its file's colors, with a warning.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,

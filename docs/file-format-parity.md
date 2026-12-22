@@ -377,7 +377,8 @@ private editing data. VectorCraft:
   The editing data VectorCraft saves holds a black-and-white image colorized with a process or global color as such
   an image mask (`ImageMask` 1, which the published *Adobe Illustrator File Format Specification* 7.0, section 8.1,
   names transparent and colorized), so it stays see-through and colorized (#13934). A colorized image with grays is
-  saved there as an image of the color with an alpha channel, no longer colorized or overprinting, with a warning.
+  saved there as an image of the color with an alpha channel, no longer colorized or overprinting, with a warning. One
+  whose white pixels are opaque is saved in opaque tints of the color, black-and-white ones too, with the same warning.
 - Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible with an editing copy of the art (`editingData`, on by default), or legacy
   version 7 with layers and groups; not yet tested by users who hand files back).
   Closing the open-side issues: 10–20 h with users' files.

@@ -245,22 +245,25 @@ impl Samples {
         Some((Samples { space, kind, width, height, color, alpha, form: Form::Plain }, deep))
     }
 
-    /// Each pixel's [`darkness`] times `tint`; a CMYK pixel's is its display RGB's.
-    fn dark(&self, tint: f32) -> Vec<u8> {
-        let level = |pixel: &[u8]| (darkness(pixel) * tint.clamp(0.0, 1.0)).round() as u8;
+    /// What `level` makes of each pixel's index and [`darkness`], rounded; a CMYK pixel's darkness
+    /// is its display RGB's.
+    fn dark(&self, level: impl Fn(usize, f32) -> f32) -> Vec<u8> {
+        let level = |(i, dark): (usize, f32)| level(i, dark).round() as u8;
         if self.kind == 4 {
             let mut memo = HashMap::new();
-            return self.color.as_chunks::<4>().0.iter().map(|inks| level(&cmyk_rgb(&mut memo, *inks))).collect();
+            return self.color.as_chunks::<4>().0.iter().map(|inks| darkness(&cmyk_rgb(&mut memo, *inks))).enumerate().map(level).collect();
         }
-        self.color.chunks_exact(usize::from(channels(self.kind))).map(level).collect()
+        self.color.chunks_exact(usize::from(channels(self.kind))).map(darkness).enumerate().map(level).collect()
     }
 
     /// These pixels as the tints of the ink `ink` (the operands of `XC`) at `tint`: how much of the
-    /// ink each pixel lays, 255 at 100 %, as a colorize color covers it ([`Self::dark`]). The alpha
+    /// ink each pixel lays, 255 at 100 %, as a colorize color covers it ([`darkness`]). The alpha
     /// channel stays as it is.
     fn tints(&self, ink: String, tint: f32) -> Samples {
         let (width, height) = (self.width, self.height);
-        Samples { space: "/DeviceGray", kind: 1, width, height, color: self.dark(tint), alpha: self.alpha.clone(), form: Form::Ink(ink) }
+        let tint = tint.clamp(0.0, 1.0);
+        let color = self.dark(|_, dark| dark * tint);
+        Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: self.alpha.clone(), form: Form::Ink(ink) }
     }
 
     /// These pixels colorized with `color`. When each pixel shows all of the color or none of it, an
@@ -269,24 +272,21 @@ impl Samples {
     /// at each pixel's darkness, over white, and the image's own alpha channel.
     fn flat(&self, color: Color, opaque: bool) -> Samples {
         let (width, height) = (self.width, self.height);
-        let mut dark = self.dark(1.0);
         let (space, kind, pixel) = color_samples(color);
         if opaque {
+            let dark = self.dark(|_, dark| dark);
             // Each darkness's color, made once.
             let levels: Vec<_> = (0..=255u8).map(|d| color_samples(color.tinted(f32::from(d) / 255.0)).2).collect();
             let color = dark.iter().filter_map(|d| levels.get(usize::from(*d))).flatten().copied().collect();
             return Samples { space, kind, width, height, color, alpha: self.alpha.clone(), form: Form::Plain };
         }
-        if let Some(alpha) = &self.alpha {
-            for (d, a) in dark.iter_mut().zip(alpha) {
-                *d = ((u32::from(*d) * u32::from(*a) + 127) / 255) as u8;
-            }
-        }
-        if dark.iter().all(|d| matches!(d, 0 | 255)) {
-            let color = dark.into_iter().map(|d| 255 - d).collect();
+        let alpha = |i: usize| self.alpha.as_ref().and_then(|a| a.get(i)).copied().unwrap_or(255);
+        let cover = self.dark(|i, dark| dark * f32::from(alpha(i)) / 255.0);
+        if cover.iter().all(|c| matches!(c, 0 | 255)) {
+            let color = cover.into_iter().map(|c| 255 - c).collect();
             return Samples { space: "/DeviceGray", kind: 1, width, height, color, alpha: None, form: Form::Mask };
         }
-        Samples { space, kind, width, height, color: pixel.repeat(dark.len()), alpha: Some(dark), form: Form::Plain }
+        Samples { space, kind, width, height, color: pixel.repeat(cover.len()), alpha: Some(cover), form: Form::Plain }
     }
 
     /// The color samples as the data holds them: 8 bits each, or for an image mask 1 bit a pixel

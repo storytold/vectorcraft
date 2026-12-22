@@ -4497,6 +4497,102 @@ fn a_part_of_a_black_and_white_image_is_an_image_mask() {
     assert_eq!(colorized, 2);
 }
 
+/// A copy of a black-and-white image written as the part its opacity mask shows is written as an
+/// image mask of all its pixels when the mask is left out for the object limit.
+#[test]
+fn a_masked_black_and_white_copy_whose_mask_is_left_out_is_a_whole_image_mask() {
+    let pixels: Vec<_> = (0..64u32 * 64).map(|i| (if (i / 64 + i % 64 * 3) % 5 < 2 { 0 } else { 255 }, 255)).collect();
+    let mut doc = Document::new(700.0, 700.0);
+    let layer = doc.layers[0].id;
+    let whole = colorized_image(&mut doc, &pixels, 64, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let mut masked = whole.clone();
+    masked.id = doc.alloc_id();
+    let squares =
+        (0..6).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0 + 10.0, 10.0, f64::from(i) * 10.0 + 15.0, 50.0), Color::WHITE)).collect();
+    let art = group(&mut doc, squares, false);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+    for n in [whole, masked] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let all = 64 * 8 + 4;
+    let (mut left_out, mut kept) = (0, 0);
+    for (max, mask, _, shown) in samples_within_each_limit(&doc) {
+        if shown.len() < 2 {
+            continue;
+        }
+        if mask {
+            assert!(shown[1] < all, "room for {max}: {shown:?}");
+            kept += 1;
+            continue;
+        }
+        left_out += 1;
+        assert_eq!(shown, [all, all], "room for {max}");
+        let program = export_within(&doc, &opts(), max).unwrap().program;
+        let text = String::from_utf8_lossy(&program).replace("\r\n", "\n");
+        assert_eq!(text.matches(" 0 0 64 64 64 64 1 1 0 0 1 1 4 4 0 0\n").count(), 2, "room for {max}");
+        let (back, _) = crate::ai_alone(&program).unwrap();
+        let mut colorized = 0;
+        back.walk(|n| colorized += usize::from(n.extras().colorize.is_some()));
+        assert_eq!(colorized, 2, "room for {max}");
+    }
+    assert!(left_out > 0 && kept > 0, "{left_out} limits left the mask out, {kept} kept it");
+}
+
+/// Copies of one image colorized with different colors, opaque or not and overprinting or not, are
+/// each written in their own way, one after another.
+#[test]
+fn copies_of_an_image_are_each_colorized_in_their_own_way() {
+    let mut doc = Document::new(400.0, 100.0);
+    let layer = doc.layers[0].id;
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let first = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 255)], 3, solid(blue), false);
+    // The color, whether white is opaque, and whether the color overprints.
+    let copies = [(blue, false, false), (Color::rgb(1.0, 0.0, 0.0), false, false), (blue, false, true), (blue, true, false), (blue, false, false)];
+    for (color, opaque, overprint) in copies {
+        let mut copy = first.clone();
+        copy.id = doc.alloc_id();
+        copy.extras_mut().colorize = Some(Box::new(solid(color)));
+        copy.extras_mut().colorize_opaque = opaque;
+        copy.extras_mut().colorize_overprint = overprint;
+        doc.insert(Some(layer), usize::MAX, copy).unwrap();
+    }
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED, writer::COLORIZED_OVERPRINT]);
+    let back = read_back(&doc);
+    let shown: Vec<Vec<u8>> = back.layers[0]
+        .children()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+            back.images[&im.key].rgba().unwrap().2
+        })
+        .collect();
+    let in_color = |[r, g, b]: [u8; 3]| vec![r, g, b, 255, r, g, b, 127, r, g, b, 0];
+    let (clear, red) = (in_color([0, 0, 255]), in_color([255, 0, 0]));
+    // White less blue's red and green at 127 of 255.
+    let tinted = vec![0, 0, 255, 255, 128, 128, 255, 255, 255, 255, 255, 255];
+    assert_eq!(shown, [clear.clone(), red, clear.clone(), tinted, clear]);
+}
+
+/// How much of the color a colored, partly transparent pixel shows is rounded once, as the canvas
+/// rounds it.
+#[test]
+fn a_colorized_images_alpha_is_the_coverage_the_canvas_draws() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let px = image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 40, 0, 0, 0, 255]).unwrap();
+    let blob = ImageBlob::png(png_of(px.into()));
+    let cover = blob.coverage().unwrap().2;
+    assert_eq!(cover, [31, 255]);
+    let mut im = image_node(&mut doc, blob, (2, 1), Affine::translate((10.0, 10.0)), None);
+    im.extras_mut().colorize = Some(Box::new(solid(Color::rgb(0.0, 0.0, 1.0))));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    let back = read_back(&doc);
+    let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let alpha: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[3]).collect();
+    assert_eq!(alpha, cover);
+}
+
 /// Black-and-white images colorized with a process color in a symbol's art and a pattern's tile read
 /// back colorized there.
 #[test]
