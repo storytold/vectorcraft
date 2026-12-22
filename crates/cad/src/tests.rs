@@ -1549,6 +1549,62 @@ fn crop_keeps_an_instance_whose_art_reaches_the_region() {
     assert_eq!(kinds(&export(&d, &o).unwrap()), ["LWPOLYLINE", "HATCH"]);
 }
 
+/// Type left of the region whose character stroke's miter spike reaches onto it is written as
+/// outlines, alone and in a group and a symbol. Without the stroke, and as a text entity, which has
+/// no stroke, the type is left out.
+#[test]
+fn crop_keeps_type_whose_miter_spike_reaches_the_region() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (what, mitered) in [("type", true), ("group", true), ("symbol", true), ("type", false), ("group", false), ("symbol", false)] {
+        let stroke = if mitered { red.clone() } else { Paint::None };
+        let style = CharStyle { fill: red.clone(), stroke, stroke_width: 8.0, stroke_miter_limit: 10.0, ..CharStyle::default() };
+        // The wedge's tip is at x = -15 and the spike's point at about x = 13.
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(-85.0, 60.0), style).unwrap();
+        let mut d = Document::new(200.0, 100.0);
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        let n = match what {
+            "group" => Node::group(d.alloc_id(), vec![Arc::new(text)]),
+            "symbol" => {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY })
+            }
+            _ => text,
+        };
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+        // Alter Paths writes the 8 pt stroke, too wide for a lineweight, as its outline.
+        let outlined = DxfOptions { crop: true, alter_paths: true, ..opts(&d) };
+        let right = entities(&export(&d, &outlined).unwrap()).iter().flat_map(|e| all(e, 10)).reduce(f64::max);
+        assert_eq!(right.is_some_and(|x| x > 10.0), mitered, "{what}: {right:?}");
+        assert_eq!(right.is_some(), mitered, "{what}: {right:?}");
+
+        let editable = DxfOptions { preserve: Preserve::Editability, ..opts(&d) };
+        assert_eq!(kinds(&export(&d, &editable).unwrap()), ["TEXT"], "{what}");
+        let cropped = kinds(&export(&d, &DxfOptions { crop: true, ..editable }).unwrap());
+        assert!(cropped.is_empty(), "{what}: {cropped:?}");
+    }
+}
+
+/// Area type whose frame is right of the region, and whose negative left indent sets its characters
+/// on it, is written as a text entity and as outlines.
+#[test]
+fn crop_keeps_area_type_whose_glyphs_hang_past_its_frame_onto_the_region() {
+    let mut d = text_doc("Plan A", 20.0);
+    let id = d.layers[0].children().and_then(|c| c.first()).map(|n| n.id).unwrap();
+    for (indent, written) in [(-60.0, true), (0.0, false)] {
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            t.xf = Affine::IDENTITY;
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(210.0, 10.0, 300.0, 60.0)) };
+            t.para.left_indent = indent;
+            t.cached_bounds = None;
+        }
+        for preserve in [Preserve::Editability, Preserve::Appearance] {
+            let out = export(&d, &DxfOptions { preserve, crop: true, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), written, "{preserve:?}, indent {indent}");
+        }
+    }
+}
+
 /// An instance stained blue by its fill writes its symbol's red art in blue, as the canvas draws it.
 #[test]
 fn a_stained_instance_is_written_in_its_stained_color() {

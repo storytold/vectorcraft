@@ -693,7 +693,7 @@ impl<'a> Scene<'a> {
         }
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
-                Some(b) if !overlaps(b, self.o.region) => return,
+                Some(b) if !overlaps(b, self.o.region) && !self.type_reaches_region(n, b) => return,
                 None if !n.is_container() => return,
                 _ => {}
             }
@@ -793,6 +793,27 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+    }
+
+    /// Can the type in `n`, whose visual box `b` is off the region, paint past that box onto the
+    /// region ([`vectorcraft_effects::type_reach_within`])? The pieces of outlined type are tested
+    /// again one by one. Type written as text entities counts its glyphs alone, as a text entity
+    /// has no stroke.
+    fn type_reaches_region(&self, n: &Node, b: Rect) -> bool {
+        if let NodeKind::Text(t) = &n.kind
+            && !self.outlines_type(t)
+        {
+            let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+            return (glyphs.width() > 0.0 || glyphs.height() > 0.0) && overlaps(t.xf.transform_rect_bbox(glyphs), self.o.region);
+        }
+        let reach = vectorcraft_effects::type_reach_within(&self.symbols, n);
+        reach > 0.0 && overlaps(b.inflate(reach, reach), self.o.region)
+    }
+
+    /// Is type `t` written as glyph outlines (Preserve Appearance, Outline Text, type on a path)
+    /// rather than text entities?
+    fn outlines_type(&self, t: &TextObject) -> bool {
+        self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. })
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
@@ -1377,12 +1398,11 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Type: glyph outlines (Preserve Appearance, Outline Text, type on a path), else one text
-    /// entity per run of each line, whose height (group 40) is [`CAP_HEIGHT`] times the em size its
-    /// run is drawn at ([`vectorcraft_text::FontDb::font_heights_resolved`]).
+    /// Type: glyph outlines ([`Self::outlines_type`]), else one text entity per run of each line,
+    /// whose height (group 40) is [`CAP_HEIGHT`] times the em size its run is drawn at
+    /// ([`vectorcraft_text::FontDb::font_heights_resolved`]).
     fn text(&mut self, n: &Node, t: &TextObject) {
-        let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
-        if outline {
+        if self.outlines_type(t) {
             if let Some(o) = vectorcraft_effects::outline_text(n) {
                 self.node(&o, true);
             }
