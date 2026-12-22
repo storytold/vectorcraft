@@ -201,10 +201,10 @@ pub(crate) fn picked(app: &VectorcraftApp, n: usize) -> Vec<usize> {
 /// The artboards (of `n`) the Artboard tool has selected while it is in use, sorted and once
 /// each; empty with another tool or with none selected.
 pub(crate) fn tool_selection(app: &VectorcraftApp, n: usize) -> Vec<usize> {
-    let tool = (app.session.tool_id() == "artboard").then(|| app.session.tool_options()["selected"].clone());
+    let tool = (app.session.tool_id() == "artboard").then(|| app.session.tool_options());
     let mut all: Vec<usize> = tool
         .iter()
-        .filter_map(Value::as_array)
+        .filter_map(|options| options["selected"].as_array())
         .flatten()
         .filter_map(Value::as_u64)
         .filter_map(|i| usize::try_from(i).ok())

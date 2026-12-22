@@ -162,6 +162,18 @@ impl Variables {
         ids
     }
 
+    /// The objects bound to each name, indexed in one pass over the bindings in the same
+    /// ascending NodeId order as [`Self::objects_of`]. The name keys borrow the document.
+    pub fn objects_by_name(&self) -> BTreeMap<&str, Vec<NodeId>> {
+        let mut objects = BTreeMap::<&str, Vec<NodeId>>::new();
+        for (&id, names) in &self.bindings {
+            for name in names {
+                objects.entry(name.as_str()).or_default().push(id);
+            }
+        }
+        objects
+    }
+
     /// Drop the variables `names`, the dataset values that name them and the bindings to
     /// them. Datasets named here are left alone: their names are their own namespace (the
     /// active one is dropped by whoever deletes the dataset).
@@ -292,14 +304,34 @@ impl Document {
     pub fn captured_values(&self) -> BTreeMap<String, DataValue> {
         let mut out = BTreeMap::new();
         let locks = self.locked_artboards();
+        let objects = self.variables.objects_by_name();
         for v in &self.variables.variables {
             // An object driven by several variables of the same kind reads from the first one
             // bound, so a capture is one value per variable and applies back the same way.
-            let value = self.variables.objects_of(&v.name).into_iter().find_map(|id| self.variable_value_with(&locks, id, v.kind));
+            let value = objects.get(v.name.as_str()).into_iter().flatten().find_map(|&id| self.variable_value_with(&locks, id, v.kind));
             if let Some(value) = value {
                 out.insert(v.name.clone(), value);
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_binding_index_matches_individual_membership_lookup_in_id_order() {
+        let mut vars = Variables::default();
+        for (id, name) in [(8, "Title"), (2, "Title"), (8, "Visible"), (5, "title"), (2, "Title"), (1, "Visible")] {
+            vars.bind(NodeId(id), name);
+        }
+        let indexed = vars.objects_by_name();
+        for name in ["Title", "title", "Visible", "Missing"] {
+            assert_eq!(indexed.get(name).map(Vec::as_slice).unwrap_or_default(), vars.objects_of(name).as_slice());
+        }
+        assert_eq!(indexed["Title"], [NodeId(2), NodeId(8)]);
+        assert_eq!(indexed["title"], [NodeId(5)]);
     }
 }

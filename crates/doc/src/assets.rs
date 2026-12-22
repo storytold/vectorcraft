@@ -27,6 +27,11 @@ pub struct ExportAsset {
 const ASSET: &str = "Asset ";
 
 impl Document {
+    /// The frontmost of the given objects that are in the document.
+    pub fn topmost_in_paint_order(&self, ids: impl IntoIterator<Item = NodeId>) -> Option<NodeId> {
+        self.index_paths(ids).into_iter().map(|(id, path)| (path, id)).max().map(|(_, id)| id)
+    }
+
     /// Asset `id`.
     pub fn asset(&self, id: u64) -> Option<&ExportAsset> {
         self.assets.iter().find(|a| a.id == id)
@@ -75,6 +80,22 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topmost_matches_the_full_paint_order() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let back = doc.alloc_id();
+        let child = doc.alloc_id();
+        let front = doc.alloc_id();
+        let missing = doc.alloc_id();
+        doc.insert(Some(layer), 0, crate::Node::group(back, vec![])).unwrap();
+        doc.insert(Some(back), 0, crate::Node::group(child, vec![])).unwrap();
+        doc.insert(Some(layer), 1, crate::Node::group(front, vec![])).unwrap();
+        for ids in [vec![], vec![missing], vec![back, child, missing], vec![front, child, back, child, missing]] {
+            assert_eq!(doc.topmost_in_paint_order(ids.iter().copied()), doc.paint_order(ids).last().copied());
+        }
+    }
 
     fn name_after(names: &[&str]) -> String {
         let mut doc = Document::new(100.0, 100.0);

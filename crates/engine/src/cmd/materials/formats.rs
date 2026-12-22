@@ -330,7 +330,8 @@ fn gltf(bytes: &[u8], mut resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> R
 }
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "material-archives"))]
-fn zip(bytes: &[u8]) -> ReadResult<Imported> {
+fn zip(bytes: &[u8], check: impl Fn() -> ReadResult<()>) -> ReadResult<Imported> {
+    check()?;
     let mut archive = craft_zip::Archive::open(bytes, craft_zip::Limits { max_entries: 4096, max_total_bytes: MAX_TOTAL_BYTES }).map_err(failure)?;
     if archive.has_duplicate_names() {
         return Err("The material archive contains duplicate entries".into());
@@ -346,6 +347,7 @@ fn zip(bytes: &[u8]) -> ReadResult<Imported> {
         }
     }
     let mut read = |name: &str| -> ReadResult<Vec<u8>> {
+        check()?;
         if craft_zip::has_traversal_component(name) {
             return Err("Unsafe material texture path".into());
         }
@@ -363,8 +365,18 @@ fn zip(bytes: &[u8]) -> ReadResult<Imported> {
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "material-archives")))]
-fn zip(_: &[u8]) -> ReadResult<Imported> {
+fn zip(_: &[u8], _: impl Fn() -> ReadResult<()>) -> ReadResult<Imported> {
     Err(super::ARCHIVES_UNAVAILABLE.into())
+}
+
+/// Import a ZIP material, asking `check` before the archive opens and before each entry is read.
+/// An error from `check` ends the import; the decode of an entry already read is not interrupted.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn import_zip(bytes: &[u8], check: impl Fn() -> ReadResult<()>) -> ReadResult<Imported> {
+    if bytes.len() > MAX_BYTES {
+        return Err("The material source exceeds the file size limit".into());
+    }
+    zip(bytes, check)
 }
 
 pub(super) fn import(name: &str, bytes: Vec<u8>, resolve: impl FnMut(&str) -> ReadResult<Vec<u8>>) -> ReadResult<Imported> {
@@ -372,7 +384,7 @@ pub(super) fn import(name: &str, bytes: Vec<u8>, resolve: impl FnMut(&str) -> Re
         return Err("The material source exceeds the file size limit".into());
     }
     match super::super::fileio::extension(name).as_str() {
-        "zip" => zip(&bytes),
+        "zip" => zip(&bytes, || Ok(())),
         "mtlx" => materialx(&bytes, resolve),
         "gltf" | "glb" => gltf(&bytes, resolve),
         _ => {
