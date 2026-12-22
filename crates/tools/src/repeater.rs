@@ -14,7 +14,7 @@ use std::{cell::RefCell, sync::Arc};
 
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGeometry, RepeaterGrid};
+use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGeometry};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -43,7 +43,11 @@ pub enum RepeaterPart {
 #[derive(Clone, Debug)]
 pub struct RepeaterHandles {
     pub id: NodeId,
-    grid: RepeaterGrid,
+    /// The grid dimensions, spacing and shift percentages at the time the handles were measured.
+    extent: Vec2,
+    space: Vec2,
+    shift: Vec2,
+    step: Vec2,
     /// Grid coordinates to the document.
     frame: craft_geom::Affine,
     pub spacing_at: Point,
@@ -84,7 +88,10 @@ impl RepeaterHandles {
         }
         let h = Self {
             id: *id,
-            grid: grid.as_ref().clone(),
+            extent: Vec2::new(grid.extent_w, grid.extent_h),
+            space: Vec2::new(grid.space_x, grid.space_y),
+            shift: Vec2::new(grid.shift_x, grid.shift_y),
+            step,
             frame,
             spacing_at: frame * Point::new(step.x / 2.0, step.y / 2.0),
             shift_x_at: frame * shift_x,
@@ -119,7 +126,7 @@ impl RepeaterHandles {
         let g = self.frame.inverse() * Point::new(d.x, d.y) - self.frame.inverse() * Point::ZERO;
         let g = if finite(Point::new(g.x, g.y)) { g } else { Vec2::ZERO };
         let round = |v: f64| (v * 100.0).round() / 100.0;
-        let step = self.grid.step();
+        let step = self.step;
         let id = json!([self.id.0]);
         match part {
             // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
@@ -135,15 +142,15 @@ impl RepeaterHandles {
                     let step = extent + value;
                     if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
                 };
-                let x = spacing(self.grid.space_x, self.grid.extent_w, g.x);
-                let y = spacing(self.grid.space_y, self.grid.extent_h, g.y);
+                let x = spacing(self.space.x, self.extent.x, g.x);
+                let y = spacing(self.space.y, self.extent.y, g.y);
                 json!({ "ids": id, "spaceX": x, "spaceY": y })
             }
             RepeaterPart::ShiftX => {
-                json!({ "ids": id, "shiftX": round((self.grid.shift_x + g.x / step.x * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+                json!({ "ids": id, "shiftX": round((self.shift.x + g.x / step.x * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
             }
             RepeaterPart::ShiftY => {
-                json!({ "ids": id, "shiftY": round((self.grid.shift_y + g.y / step.y * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+                json!({ "ids": id, "shiftY": round((self.shift.y + g.y / step.y * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
             }
         }
     }
@@ -396,6 +403,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::repeater::RepeaterGrid;
     use vectorcraft_doc::{Appearance, RepeatSpec};
 
     use super::*;
@@ -407,6 +415,12 @@ mod tests {
 
     fn path(d: &mut Document, r: Rect) -> Node {
         Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art())
+    }
+
+    fn grid_of(doc: &Document, id: NodeId) -> &RepeaterGrid {
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("grid") };
+        grid
     }
 
     /// A document with a 10 point square and a 100 point boundary, and the Repeater of them
@@ -444,21 +458,25 @@ mod tests {
 
     #[test]
     fn review_spacing_rounding_keeps_minimum_pitch() {
-        let (d, s, _) = with_repeater();
-        let mut h = RepeaterHandles::of(&d, &s).unwrap();
-        h.grid.extent_w = 10.006;
+        let (mut d, s, id) = with_repeater();
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+        g.extent_w = 10.006;
+        let h = RepeaterHandles::of(&d, &s).unwrap();
         for delta in [-100.0, 1.0] {
             let v = h.options(RepeaterPart::Spacing, Vec2::new(delta, 0.0));
-            assert!(h.grid.extent_w + v["spaceX"].as_f64().unwrap() >= MIN_STEP);
+            assert!(h.extent.x + v["spaceX"].as_f64().unwrap() >= MIN_STEP);
         }
     }
 
     #[test]
     fn review_spacing_preserves_idle_axes() {
-        let (d, s, _) = with_repeater();
-        let mut h = RepeaterHandles::of(&d, &s).unwrap();
-        h.grid.space_y = 1.234;
-        h.grid.space_x = 2.345;
+        let (mut d, s, id) = with_repeater();
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+        g.space_y = 1.234;
+        g.space_x = 2.345;
+        let h = RepeaterHandles::of(&d, &s).unwrap();
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(1.0, 0.0))["spaceY"], json!(1.234));
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(0.0, 1.0))["spaceX"], json!(2.345));
         assert_ne!(h.options(RepeaterPart::Spacing, Vec2::new(1.0, 1.0))["spaceY"], json!(1.234));
@@ -514,8 +532,8 @@ mod tests {
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(5.0, -2.0)), json!({ "ids": [id.0], "spaceX": 20.0, "spaceY": 6.0 }));
         // Far left, the step stops at the smallest representable allowed pitch.
         let space = h.options(RepeaterPart::Spacing, Vec2::new(-100.0, 0.0))["spaceX"].as_f64().unwrap();
-        let pitch = h.grid.extent_w + space;
-        assert!(pitch >= MIN_STEP && pitch - MIN_STEP <= h.grid.extent_w.next_up() - h.grid.extent_w);
+        let pitch = h.extent.x + space;
+        assert!(pitch >= MIN_STEP && pitch - MIN_STEP <= h.extent.x.next_up() - h.extent.x);
         // Half a step across is a 50% shift.
         assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
         assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
@@ -537,14 +555,14 @@ mod tests {
 
     #[test]
     fn shift_drags_stop_at_both_limits_with_valid_options() {
-        let (d, s, _) = with_repeater();
+        let (d, s, id) = with_repeater();
         let h = RepeaterHandles::of(&d, &s).unwrap();
         for limit in [-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT] {
             for (part, key) in [(RepeaterPart::ShiftX, "shiftX"), (RepeaterPart::ShiftY, "shiftY")] {
                 let options = h.options(part, Vec2::new(limit * 100.0, limit * 100.0));
                 let value = options[key].as_f64().unwrap();
                 assert_eq!(value, limit, "{part:?} stops at the shift limit");
-                let mut grid = h.grid.clone();
+                let mut grid = grid_of(&d, id).clone();
                 match part {
                     RepeaterPart::ShiftX => grid.shift_x = value,
                     RepeaterPart::ShiftY => grid.shift_y = value,
@@ -557,11 +575,11 @@ mod tests {
 
     #[test]
     fn extreme_spacing_drags_leave_finite_positive_steps() {
-        let (d, s, _) = with_repeater();
+        let (d, s, id) = with_repeater();
         let h = RepeaterHandles::of(&d, &s).unwrap();
         for delta in [-f64::MAX, f64::MAX / 4.0, f64::MAX] {
             let options = h.options(RepeaterPart::Spacing, Vec2::new(delta, delta));
-            let mut grid = h.grid.clone();
+            let mut grid = grid_of(&d, id).clone();
             grid.space_x = options["spaceX"].as_f64().unwrap();
             grid.space_y = options["spaceY"].as_f64().unwrap();
             assert!(grid.valid(), "a spacing drag by {delta} leaves valid options");

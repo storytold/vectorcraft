@@ -694,7 +694,7 @@ impl MemberWidget {
     /// The widgets of the group `g`, the selection.
     fn in_group<'a>(doc: &'a Document, selection: &'a Selection, g: &'a Group<'_>) -> impl Iterator<Item = Self> + 'a {
         let (group, rec) = (g.id, g.rec);
-        let at = g.measured.stops(rec.members.len(), rec.spacing, rec.start);
+        let at = g.measured.iter_stops(rec.members.len(), rec.spacing, rec.start);
         let editable = doc.editable();
         rec.members
             .iter()
