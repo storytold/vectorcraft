@@ -408,6 +408,9 @@ impl FilterRun {
             }
             other => err(other),
         })?;
+        if !scope.is_selection() && !plugin.takes(input.len().saturating_add(params.len())) {
+            return Err(err(vectorcraft_plugins::Error::Limit(scope.too_large().into())));
+        }
         let document = (st.uid, st.revision);
         let mut limits = match s.prefs.plugin_instruction_budget {
             crate::PluginBudget::Normal => plugin.limits().clone(),
