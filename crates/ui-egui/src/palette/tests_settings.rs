@@ -324,7 +324,7 @@ fn brightness_contrast_lists_its_brightness_slider() {
 }
 
 /// A 3D effect lists the settings of each page of its dialog and those of a light, but no heading and no setting the
-/// dialog lacks: the lights of the classic effects have no color.
+/// dialog lacks.
 #[test]
 fn a_3d_effect_lists_the_settings_of_every_page() {
     let built = built_for(&listing());
@@ -340,7 +340,7 @@ fn a_3d_effect_lists_the_settings_of_every_page() {
     assert!(!has("effect:threeD.extrude#Roughness"), "the dialog has no Materials page");
     assert!(has("effect:threeD.classicExtrude#Highlight Size"));
     assert!(has("effect:threeD.classicExtrude#Light behind the object"));
-    assert!(!has("effect:threeD.classicExtrude#Color"));
+    assert!(has("effect:threeD.classicExtrude#Color"), "shown while Shading Color is Custom, which is Black at first");
 }
 
 /// Recent Commands and a toolbar's command buttons show the first result of a command, which stays the window's own.

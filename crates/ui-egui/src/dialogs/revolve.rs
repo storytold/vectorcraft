@@ -292,12 +292,13 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
 }
 
 /// The labels, in the current language, of the settings `place` shows for `data.effect` with `values`, on every page the
-/// dialog has: the pages' rows, those that Shadows adds and the settings of a light. Headings, the page tabs, Map Art
-/// and the panel's Materials page are left out.
+/// dialog has: the pages' rows, those that Shadows and a custom Shading Color add and the settings of a light. Headings,
+/// the page tabs, Map Art and the panel's Materials page are left out.
 pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value>, place: Place) -> Vec<String> {
     let Some(effect) = data.effect.as_deref() else { return vec![] };
     let mut fields = super::form::fields_of(&params(data, &DialogFields::new(), place), values);
     fields.set("shadow", true);
+    fields.set("shadingColor", "custom".to_string());
     let mut labels = vec![];
     for (page, _) in pages(effect, Place::Dialog) {
         fields.set("__page", page.to_string());
