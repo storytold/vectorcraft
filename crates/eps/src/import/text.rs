@@ -242,7 +242,8 @@ pub(super) fn postscript_face_in(
     if found.postscript_name() == name && version.is_none_or(|v| v == found.version) && on_page(&found) {
         return Some(found);
     }
-    let (faces, incomplete) = db.postscript_faces_with_status(name);
+    let candidates = db.postscript_candidates(name)?;
+    let faces = candidates.faces();
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n == name)).cloned().collect();
     let in_case: Vec<_> = faces.iter().filter(|f| f.postscript_names().iter().any(|n| n.eq_ignore_ascii_case(name))).cloned().collect();
     let exact = !named.is_empty();
@@ -260,7 +261,6 @@ pub(super) fn postscript_face_in(
     };
     let in_version = version.and_then(|v| pool.iter().find(|f| f.version == v).cloned());
     if !exact
-        && !incomplete
         && let (Some(first), Some(w)) = (&in_version, page)
         && pool.iter().filter(|f| f.version == first.version).nth(1).is_some()
     {
@@ -268,7 +268,7 @@ pub(super) fn postscript_face_in(
         if let Some(only) = matched.next()
             && first.id() != only.id()
             && matched.next().is_none()
-            && !db.may_have_unlisted_instance(name, &faces)
+            && candidates.is_complete()
         {
             return Some(only.clone());
         }
