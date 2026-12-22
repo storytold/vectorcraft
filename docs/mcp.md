@@ -2876,6 +2876,27 @@ named as the layer and listed under its parent layer's: hidden layers are off (t
 show), non-printing ones have `/PrintState /OFF` and locked ones are locked. It needs PDF 1.5 or later (at 1.4 it
 warns), and the file reopens with those layers and sublayers. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.
+`tagged: true` (off by default) writes a tagged PDF: `/MarkInfo << /Marked true >>` and a structure tree with one
+paragraph (`/P`) for each type object that draws content. Everything else is marked as an artifact, including printer's
+marks. The reading order is VectorCraft's own rule: the pages in order, on each page the type objects from the bottom of
+the stack to the top, and the frames of threaded text on one page together, in thread order, where the first of them
+painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
+are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
+stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
+or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
+Arabic or Hebrew mark is painted apart from its letter,
+its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
+pattern tile or brush art isn't in the tree, nor are links. Type that a geometry effect turned into paths, or that a
+raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
+Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
+it out, each has all its characters.
+There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
+files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
+nothing, so give `tagged` to the export instead. The Save PDF dialog has no control for it, but writes the tags it is
+opened with (`ui.savePdfDialog`, or Save As of a document last saved as a tagged PDF). Its OK and Summary then refuse
+PDF 1.3, PDF/X-1a and PDF/X-3; File › Export As writes those without tags. `tagged` refuses `null`. A tagged file isn't
+checked against an accessibility standard. For the structure of tagged PDF, see ISO 32000-1, 14.6 to 14.8
+(https://opensource.adobe.com/dc-acrobat-sdk-docs/pdfstandards/PDF32000_2008.pdf).
 Images follow the `compression` settings of their kind (`color`, `gray`, or `mono` for black-and-white images): above
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
@@ -2895,6 +2916,8 @@ selected rendering intent leaves the values unchanged and produces a warning. If
 source profile after a failed conversion, the warning reports that the profile was omitted. If the JPEG metadata
 cannot be stripped and the CMYK samples cannot be decoded, export leaves the image out and reports it.
 `document.pdfSettings` lists the options that differ from the preset and the warnings without writing a file.
+When `tagged` is true, the result includes `tagged: true` alongside `settings`, and the `changed` list has the entry
+`{"option": "tagged", "value": true}`.
 The Save PDF dialog's Summary section checks the artboards that OK would write: all of them, the range, or one page of the
 visible art's bounds with `useArtboards: false` (all the visible art when Export Selection opened the dialog). On the
 desktop the check runs in a background job, and Warnings lists "Checking the document…" until it ends. Activating another
@@ -17075,7 +17098,8 @@ other in a loop.
 Press Quality, Smallest File Size and the PDF/X presets, `builtIn: true`; `supported` says the writer produces the
 preset's standard) and the saved ones, each with its `description` and `settings`. `pdf.preset.save {name?,
 newName?, description?, preset?, …document.exportPdf options}` creates or changes a saved preset (a change starts from
-the preset's own settings; `newName` renames it; built-in presets are read-only; passwords are never stored);
+the preset's own settings; `newName` renames it; built-in presets are read-only; passwords are never stored; `tagged`
+is refused);
 `pdf.preset.delete {name}` deletes one. `pdf.preset.export {names?, path?}` writes them as a `.vcpdfpresets` JSON file
 (without `path` it returns `data`), and `pdf.preset.import {path? | data? | dataBase64?, replace?}` adds a file's
 presets (names in use get a number unless `replace`). Saved presets work as `preset`
