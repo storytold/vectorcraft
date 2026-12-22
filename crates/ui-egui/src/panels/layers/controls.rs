@@ -81,15 +81,24 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         [id] => doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })),
         _ => false,
     };
-    let layers_in: Vec<&Node> = targets.iter().filter_map(|id| doc.node(*id)).filter(|n| n.is_layer()).collect();
-    let template = layers_in.first().is_some_and(|l| l.is_template());
+    let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
+    let template = first_layer.is_some_and(|l| l.is_template());
     // The top-level layers holding the rows, and the others.
     let kept: HashSet<NodeId> = targets.iter().filter_map(|id| doc.layer_of(*id)).collect();
-    let others: Vec<&Node> = doc.layers.iter().map(|l| &**l).filter(|l| !kept.contains(&l.id)).collect();
-    let mut all_layers = vec![];
+    let outlined = |l: &Node| matches!(l.kind, NodeKind::Layer { preview: false, .. });
+    let (mut other_visible, mut other_preview, mut other_unlocked) = (false, false, false);
+    for layer in doc.layers.iter().filter(|l| !kept.contains(&l.id)) {
+        other_visible |= layer.visible;
+        other_preview |= !outlined(layer);
+        other_unlocked |= !layer.locked;
+    }
+    // The All commands consider nested layers as well as top-level ones.
+    let (mut any_hidden, mut any_outlined, mut any_locked) = (false, false, false);
     doc.walk(|n| {
         if n.is_layer() {
-            all_layers.push(n);
+            any_hidden |= !n.visible;
+            any_outlined |= outlined(n);
+            any_locked |= n.locked;
         }
     });
     // Collect for Export uses the canvas selection only when there are no targets.
@@ -140,26 +149,24 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), one_container),
         command("layer.reverse", json!({}), tl!("Reverse Order"), rows.len() >= 2),
         Item::Separator,
-        toggle_or_enabled_template(!layers_in.is_empty(), template),
+        toggle_or_enabled_template(first_layer.is_some(), template),
     ];
     // Each pair reads by state: Hide Others while another layer shows, else Show All Layers. In
     // isolation mode the other layers are outside the isolated art, so the pairs are off.
-    let any_other = |f: &dyn Fn(&Node) -> bool| others.iter().any(|l| f(l));
-    let outlined = |l: &Node| matches!(l.kind, NodeKind::Layer { preview: false, .. });
-    items.push(if any_other(&|l| l.visible) {
+    items.push(if other_visible {
         command("layer.hideOthers", json!({}), tl!("Hide Others"), !isolated)
     } else {
-        command("layer.showAll", json!({}), tl!("Show All Layers"), !isolated && all_layers.iter().any(|l| !l.visible))
+        command("layer.showAll", json!({}), tl!("Show All Layers"), !isolated && any_hidden)
     });
-    items.push(if any_other(&|l| !outlined(l)) {
+    items.push(if other_preview {
         command("layer.outlineOthers", json!({}), tl!("Outline Others"), !isolated)
     } else {
-        command("layer.previewAll", json!({}), tl!("Preview All Layers"), !isolated && all_layers.iter().any(|l| outlined(l)))
+        command("layer.previewAll", json!({}), tl!("Preview All Layers"), !isolated && any_outlined)
     });
-    items.push(if any_other(&|l| !l.locked) {
+    items.push(if other_unlocked {
         command("layer.lockOthers", json!({}), tl!("Lock Others"), !isolated)
     } else {
-        command("layer.unlockAll", json!({}), tl!("Unlock All Layers"), !isolated && all_layers.iter().any(|l| l.locked))
+        command("layer.unlockAll", json!({}), tl!("Unlock All Layers"), !isolated && any_locked)
     });
     let remembers = doc.paste_remembers_layers;
     items.extend([
@@ -184,11 +191,12 @@ fn save_selection(app: &VectorcraftApp) -> Item {
         .into_iter()
         .map(|(label, id)| command(id, json!({}), label, crate::menus::enabled(app, id)))
         .collect();
-    let names: Vec<String> = app.session.active().map(|d| d.doc.saved_selections.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
-    if !names.is_empty() {
+    if let Some(st) = app.session.active()
+        && !st.doc.saved_selections.is_empty()
+    {
         rows.push(Item::Separator);
+        rows.extend(st.doc.saved_selections.iter().map(|selection| command(RECALL, json!({ "name": selection.name }), &selection.name, true)));
     }
-    rows.extend(names.into_iter().map(|name| command(RECALL, json!({ "name": name }), &name, true)));
     Item::Submenu(tl!("Save Selection").to_string(), rows)
 }
 

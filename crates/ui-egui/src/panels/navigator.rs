@@ -252,8 +252,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A drag in progress: every pointer move makes a new revision. The picture waits for its end.
     let busy = st.interaction.is_some() || app.session.tool_busy();
     let Some(view) = app.canvas_view() else { return };
-    let options = app.ui.navigator_panel.clone();
-    let key = nav_key(uid, &options);
+    let options = &app.ui.navigator_panel;
+    let key = nav_key(uid, options);
     let region = region(&doc, uid, revision, key.artboard_only, busy, &mut app.canvas);
     let given = shifted(view, region);
     let env = Env::of(ui);
@@ -279,7 +279,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // PLAN: assumed `DRect::size()` is the `kurbo::Size` the panel takes
     let out = NavigatorPanel::new(tl!("Navigator"), Bind::given(given), region.size())
-        .proxy(proxy_color(&options))
+        .proxy(proxy_color(options))
         .preview(NavigatorPreview::Paint(paint))
         .show(ui);
     if let Some(edited) = out.view.value()

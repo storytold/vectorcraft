@@ -34,14 +34,14 @@ pub(super) const RESOLUTIONS: [f64; 3] = [72.0, 150.0, 300.0];
 /// Their labels, then `Other` (any resolution).
 pub(super) const RESOLUTION_LABELS: [&str; 4] = ["Screen (72 ppi)", "Medium (150 ppi)", "High (300 ppi)", "Other"];
 /// Background param values.
-const BACKGROUNDS: [&str; 3] = ["transparent", "white", "black"];
+pub(super) const BACKGROUNDS: [&str; 3] = ["transparent", "white", "black"];
 /// Their labels, then `Other` (a colour).
 const BACKGROUND_LABELS: [&str; 4] = ["Transparent", "White", "Black", "Other"];
 /// JPEG image map param values and their labels.
 const IMAGE_MAPS: [&str; 3] = ["none", "client", "server"];
 const IMAGE_MAP_LABELS: [&str; 3] = ["None", "Client-side (.html)", "Server-side (.map)"];
 /// Matte param values and their labels (`Other`: a colour).
-const MATTES: [&str; 3] = ["none", "white", "black"];
+pub(super) const MATTES: [&str; 3] = ["none", "white", "black"];
 const MATTE_LABELS: [&str; 4] = ["None", "White", "Black", "Other"];
 /// The Transparency Dither labels, in [`Dither::ALL`] order.
 const TRANSPARENCY_DITHER_LABELS: [&str; 4] = ["No Transparency Dither", "Diffusion", "Pattern", "Noise"];
@@ -278,7 +278,7 @@ fn color_choice(
         let shown = Row::new().show(ui, |ui, _| {
             picked = Select::new(tl!(label), Bind::given(at.max(start)), &entries).show(ui).events.committed().copied();
             if let Some(color) = color {
-                pick_color = Swatch::new(tl!(label), color).show(ui).clicked;
+                pick_color = Swatch::new(tl!(label), color).drawn(cx.drawn_color(color)).show(ui).clicked;
             }
         });
         if let Some(i) = picked {
