@@ -386,8 +386,13 @@ fn snap_marked_size(
 ) -> Option<(Affine, [bool; 2])> {
     let fixed = if from_center { rect.center() } else { handle.opposite().pos(rect) };
     let [sx, _, _, sy, _, _] = scale.as_coeffs();
-    let (x, y) = handle.axes();
+    // A side held in proportion resizes both.
+    let (x, y) = if proportional { (true, true) } else { handle.axes() };
     let d = handle.pos(rect) - fixed;
+    // The handles on the flat sides of a line have no travel, and the drag leaves its scale at 1.
+    if d.hypot() <= 1e-9 {
+        return None;
+    }
     let (width, height) = (rect.width(), rect.height());
     let candidate = |current: f64, length: f64, target: f64, moving: bool| {
         (moving && length > 0.0 && target > 0.0).then(|| (target / length).copysign(current)).filter(|v| v.is_finite() && v.abs() >= 1e-4)

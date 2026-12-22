@@ -1820,6 +1820,32 @@ fn a_marked_size_on_one_axis_leaves_the_other_to_the_smart_guides() {
     near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 283.0), false), Rect::new(100.0, 100.0, 260.0, 283.0));
 }
 
+/// A side dragged in proportion resizes both dimensions, so it lands on a marked width as on a
+/// marked height.
+#[test]
+fn a_proportional_side_drag_reaches_the_marked_size_of_either_dimension() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    // The size of a horizontal line, and of a vertical one.
+    for size in [[160.0, 0.0], [0.0, 160.0]] {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, Handle::Bottom, Point::new(150.0, 261.5), true, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Bottom, a, true, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - 160.0).abs() < 1e-6 && (got.height() - 160.0).abs() < 1e-6, "{size:?}: {got:?}");
+    }
+    // A flat box's bottom handle has nowhere to scale it to, however far the marked size is.
+    let flat = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 100.0));
+    let c = ToolContext { snap_size_reference: Some([400.0, 0.0]), smart_guides: false, ..shown };
+    let a = scale_for_drag(flat.rect, Handle::Bottom, Point::new(150.0, 130.0), true, false);
+    let got = PointSnap::scaling_selection(&c).snap_scale(&c, &flat, Handle::Bottom, a, true, false).0.transform_rect_bbox(flat.rect);
+    assert!((got.width() - 100.0).abs() < 1e-6, "{got:?}");
+}
+
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
 /// objects; hiding them stops both.
 #[test]
