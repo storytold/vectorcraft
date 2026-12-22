@@ -11303,6 +11303,15 @@ a Pathfinder effect's name or a double-click on its row in the Appearance panel 
 Mix's dialog also has Mixing Rate). A stored precision out of range opens at the bound, and OK keeps the stored value
 unless Precision is set.
 
+A Pathfinder effect combines its members as they draw. A group or layer inside it with a Pathfinder effect of its own
+takes part as the shapes that effect leaves, before the group's geometry effects. A member's own geometry effects
+reshape it first, and so do the geometry effects of its fills and strokes when all those that paint have the same ones
+and draw one shape; the result then no longer keeps those effects. When they differ, such as an Offset Path on a lower
+fill only, or when copies carry their own stroke weight, pattern or shadow, the member takes part as its path and the
+result keeps the effects of each fill and stroke. A member that its effects leave nothing of takes part as a shape
+without area, so Intersect with it is empty. A compound shape takes a member group's Pathfinder result too, and
+leaves out the effects on its members' fills and strokes, which it does not draw.
+
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
 ```
