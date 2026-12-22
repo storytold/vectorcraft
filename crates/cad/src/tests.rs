@@ -1186,6 +1186,101 @@ fn dashes_become_linetypes_and_opacity_transparency() {
     assert!(old.warnings.iter().any(|w| w.contains("transparency")));
 }
 
+/// Before 2004 DXF has no transparency: objects, groups, layers, fills and strokes at 0% opacity,
+/// which draw nothing, are left out without a warning, not written opaque. The layer stays.
+#[test]
+fn art_at_no_opacity_is_left_out_before_dxf_2004() {
+    let line = |d: &mut Document| path(d, shapes::line(Point::new(0.0, 50.0), Point::new(100.0, 50.0)), Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let square = |d: &mut Document| {
+        path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::BLACK), 1.0)
+    };
+    let alone = doc_with(|d| vec![line(d)]);
+    let mut d = doc_with(|d| {
+        let mut faded = square(d);
+        faded.opacity = 0.0;
+        faded.blend = vectorcraft_color::BlendMode::Multiply;
+        let inner = square(d);
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+        group.opacity = 0.0;
+        let mut clear_items = square(d);
+        clear_items.appearance.fill_mut().unwrap().opacity = 0.0;
+        clear_items.appearance.stroke_mut().unwrap().opacity = 0.0;
+        vec![line(d), faded, group, clear_items]
+    });
+    let layer = d.add_layer(Some("Clear"));
+    let on_layer = square(&mut d);
+    d.insert(Some(layer), 0, on_layer).unwrap();
+    d.node_mut(layer).unwrap().opacity = 0.0;
+    for version in [DxfVersion::R12, DxfVersion::R14, DxfVersion::R2000] {
+        for group_blocks in [false, true] {
+            let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, colors: ColorDepth::Aci256, ..opts(d) }).unwrap();
+            let (out, only) = (run(&d), run(&alone));
+            assert_eq!(kinds(&out), kinds(&only), "{version:?}, blocks {group_blocks}");
+            assert_eq!(out.warnings, only.warnings, "{version:?}, blocks {group_blocks}");
+            assert_eq!(table(&out, "LAYER").len(), table(&only, "LAYER").len() + 1, "{version:?}: the clear layer");
+        }
+    }
+}
+
+/// From 2004 an entity at 0% opacity keeps it. An IMAGE entity has none in any version, so an image
+/// at 0% opacity is left out with its file.
+#[test]
+fn an_image_at_no_opacity_is_left_out_with_its_file() {
+    let mut d = image_and_fill_doc(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let ids: Vec<_> = d.layers[0].children().unwrap().iter().map(|n| n.id).collect();
+    for id in ids {
+        d.node_mut(id).unwrap().opacity = 0.0;
+    }
+    let out = export(&d, &opts(&d)).unwrap();
+    assert_eq!(kinds(&out), ["LWPOLYLINE", "HATCH"]);
+    let clear = 0x0200_0000.to_string();
+    assert!(entities(&out).iter().all(|e| get(e, 440) == Some(clear.as_str())), "{:?}", entities(&out));
+    assert!(out.images.is_empty());
+    let old = export(&d, &DxfOptions { version: DxfVersion::R2000, colors: ColorDepth::Aci256, ..opts(&d) }).unwrap();
+    assert!(entities(&old).is_empty() && old.images.is_empty(), "{:?}", kinds(&old));
+    assert!(art_warnings(&old).is_empty(), "{:?}", old.warnings);
+}
+
+/// A gradient is written as one colour, without its stops' opacity: one whose every stop is at 0%
+/// opacity is left out, and one with a stop above that is written.
+#[test]
+fn a_gradient_with_only_clear_stops_is_left_out() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    for last in [0.0, 1.0] {
+        let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.0), stop(1.0, last)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let d = doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), paint.clone(), paint, 1.0)]);
+        let out = export(&d, &opts(&d)).unwrap();
+        assert_eq!(entities(&out).is_empty(), last == 0.0, "{:?}", kinds(&out));
+        assert_eq!(art_warnings(&out).is_empty(), last == 0.0, "{:?}", out.warnings);
+    }
+}
+
+/// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
+#[test]
+fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    let written = |stroke: Paint, width: f64| {
+        let mut d = text_doc("Plan A", 20.0);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) {
+            for run in &mut t.runs {
+                (run.style.fill, run.style.stroke, run.style.stroke_width) = (fill.clone(), stroke.clone(), width);
+            }
+        }
+        entities(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
+    };
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let e = written(blue.clone(), 1.0);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!((kind(&e[0]), get(&e[0], 420)), ("TEXT", Some("255")), "blue");
+    assert!(written(blue, 0.0).is_empty(), "a stroke without a weight paints nothing");
+    assert!(written(Paint::None, 1.0).is_empty(), "nothing paints");
+}
+
 #[test]
 fn alter_paths_writes_strokes_as_filled_outlines() {
     let fill = ["LWPOLYLINE", "HATCH"];

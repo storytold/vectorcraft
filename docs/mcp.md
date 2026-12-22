@@ -17027,7 +17027,9 @@ software that the call does not give: version `2000` (the oldest version that ha
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
 cutting paths alone: fills as their outlines, no image files), and `rasterFormat: "png"`. DXF Options has the same choice as its Preset menu,
 which shows Custom again once a field it sets is changed. What DXF can't hold (gradients and patterns as one colour,
-blending, opacity masks, raster effects, clipping) comes back in `warnings`. In R13 and later, an image that can't be decoded is left out with
+blending, opacity masks, raster effects, clipping) comes back in `warnings`. Before 2004, DXF has no transparency:
+transparent art is written opaque with a warning, and objects, fills and strokes at 0% opacity are left out without
+one. Images at 0% opacity and gradients whose every stop is at 0% opacity are left out in every version. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
 
@@ -17757,7 +17759,9 @@ outlines; gradients become images clipped to their shape, pattern fills their ti
 effects images rendered at the document's raster effects resolution. The header's frame is the artboard in 0.01 mm.
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
-white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. When the picture
+white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. Transparent paths are
+written opaque in both formats, with a warning; objects, fills and strokes at 0% opacity, and gradients written as one
+colour whose every stop is at 0% opacity, draw nothing and are left out without one. When the picture
 would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded
 and is missing from the picture" once for all such images.
 
@@ -17859,7 +17863,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
   a warning.
 - Type is written as outlines. Clipping masks, gradients, patterns, transparency and blending are written as WMF writes
-  them (clipped art whole, gradients and patterns as one color), each with its warning.
+  them (clipped art whole, gradients and patterns as one color), each with its warning. Art at 0% opacity is left out,
+  as in WMF.
 
 `document.open` reads a written picture back with the reader above.
 
@@ -18948,8 +18953,9 @@ as its glyph outlines, gradients and patterns as one color, and strokes the file
 outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, and art that crosses
 the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
-images, transparency, blend modes and raster effects are left out. A fill that uses the nonzero rule is written
-even-odd; the warnings say so when the shape crosses itself, or when parts of it that turn the same way overlap. A
+images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
+A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
+parts of it that turn the same way overlap. A
 path of more than 7,281 points is written as a group of curves (one part longer than that is cut into open pieces, so
 a fill of it, and its stroke where the pieces meet, draw differently). Dash offsets and dashes aligned to corners and
 path ends are written as plain dashes from the start of each path. The file holds no miter limit, so mitered

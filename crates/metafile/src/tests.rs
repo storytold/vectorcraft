@@ -519,6 +519,70 @@ fn hidden_and_offboard_art_is_left_out() {
     assert!(export(&d, Rect::new(0.0, 0.0, 0.0, 10.0), Kind::Emf).is_err(), "an empty region");
 }
 
+/// Objects, groups, layers, images, fills and strokes at 0% opacity draw nothing: they are left
+/// out, not written opaque over the red square below them, and without a warning.
+#[test]
+fn art_at_no_opacity_is_left_out() {
+    let blue_square = || path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), blue(), blue(), 2.0);
+    let mut faded = blue_square();
+    faded.opacity = 0.0;
+    faded.blend = vectorcraft_color::BlendMode::Multiply;
+    let mut group = Node::group(NodeId(0), vec![Arc::new(blue_square())]);
+    group.opacity = 0.0;
+    let mut clear_items = blue_square();
+    clear_items.appearance.fill_mut().unwrap().opacity = 0.0;
+    clear_items.appearance.stroke_mut().unwrap().opacity = 0.0;
+    let shown = path(shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0)), red(), Paint::None, 0.0);
+    let mut d = doc_with(100.0, 100.0, vec![shown, faded, group, clear_items]);
+    let mut image = image_node(&mut d, png(4, 4, [10, 20, 30, 255]), 4, 4, Affine::translate((20.0, 20.0)));
+    image.opacity = 0.0;
+    add(&mut d, image);
+    let layer = d.add_layer(Some("Clear"));
+    let mut on_layer = blue_square();
+    on_layer.id = d.alloc_id();
+    d.insert(Some(layer), 0, on_layer).unwrap();
+    d.node_mut(layer).unwrap().opacity = 0.0;
+
+    let region = d.artboards[0].rect;
+    for clips in [true, false] {
+        let (ops, warnings) = crate::scene::Scene::new(&d, region, clips).run();
+        let colors: Vec<[u8; 3]> = fills(&ops).into_iter().map(|(_, rgb)| rgb).collect();
+        assert_eq!(colors, [[255, 0, 0]], "clips: {clips}");
+        assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Stroke { .. } | crate::scene::Op::Image { .. })), "clips: {clips}");
+        assert!(warnings.is_empty(), "clips: {clips}: {warnings:?}");
+    }
+    for kind in [Kind::Emf, Kind::Wmf, Kind::Pict] {
+        let out = export(&d, region, kind).unwrap();
+        assert!(out.warnings.is_empty(), "{kind:?}: {:?}", out.warnings);
+    }
+    // The art CMX files are written from.
+    let art = painted_layers(&d, region).unwrap();
+    assert_eq!(art.layers.iter().map(|(_, painted)| painted.len()).collect::<Vec<_>>(), [1, 0]);
+    assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
+}
+
+/// A gradient written as one colour is left out when every stop is at 0% opacity, as a fill and as
+/// a stroke; with one stop above that it is written.
+#[test]
+fn a_flat_gradient_with_only_clear_stops_is_left_out() {
+    use vectorcraft_color::{GradientKind, GradientStop};
+    for (kind, clips) in [(GradientKind::Linear, false), (GradientKind::Freeform, false), (GradientKind::Contour, true)] {
+        for last in [0.0, 1.0] {
+            let stop = |offset, opacity| GradientStop { opacity, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
+            let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, vec![stop(0.0, 0.0), stop(1.0, last)]))));
+            let filled = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 30.0)), paint.clone(), Paint::None, 0.0);
+            let stroked = path(shapes::line(Point::new(10.0, 50.0), Point::new(60.0, 50.0)), Paint::None, paint, 4.0);
+            for n in [filled, stroked] {
+                let d = doc_with(100.0, 100.0, vec![n]);
+                let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                let drawn = ops.iter().filter(|op| matches!(op, crate::scene::Op::Fill { .. } | crate::scene::Op::Stroke { .. })).count();
+                assert_eq!(drawn, usize::from(last > 0.0), "{kind:?}, last stop {last}: {ops:?}");
+                assert_eq!(warnings.is_empty(), last == 0.0, "{kind:?}, last stop {last}: {warnings:?}");
+            }
+        }
+    }
+}
+
 /// PICT outlines the pen at write time and keeps only the trimmed band.
 #[test]
 fn pict_keeps_the_pen_for_a_trimmed_stroke() {

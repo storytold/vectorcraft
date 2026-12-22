@@ -12,6 +12,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use kurbo::PathEl;
 use vectorcraft_color::freeform::{painted_box, spread_scale};
 use vectorcraft_color::{BlendMode, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, LineCap, LineJoin, Node, NodeKind, StrokeLayer, SymbolBoxes};
 use vectorcraft_effects::stroke;
 
@@ -248,6 +249,9 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
+        if self.is_clear(n.opacity) {
+            return;
+        }
         stroke::note_baked_lobe_fallback(n);
         self.note_losses(n);
         let opacity = self.opacity;
@@ -382,6 +386,12 @@ impl<'a> Scene<'a> {
         }
     }
 
+    /// Whether art at `opacity` (times the containers') draws nothing. It is left out, without a
+    /// warning: no format holds a path's opacity, so the path would be written opaque.
+    fn is_clear(&self, opacity: f32) -> bool {
+        self.opacity * opacity <= 0.0
+    }
+
     /// Warn when a path paints at `opacity` (times the containers').
     fn check_opacity(&mut self, opacity: f32) {
         if self.opacity * opacity < OPAQUE {
@@ -397,6 +407,7 @@ impl<'a> Scene<'a> {
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             match item {
+                i if self.is_clear(i.opacity()) => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if f.blend != BlendMode::Normal {
                         self.warn(BLENDING);
@@ -495,11 +506,12 @@ impl<'a> Scene<'a> {
     }
 
     /// One colour for a paint: a solid colour, the average of a gradient's stops, or a pattern's
-    /// first solid fill.
+    /// first solid fill. `None` for no paint and for a gradient whose every colour is at 0% opacity.
     fn flat(&mut self, p: &Paint) -> Option<[u8; 3]> {
         match p {
             Paint::None => None,
             Paint::Solid { color, .. } => Some(rgb_of(color)),
+            Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
             Paint::Gradient(g) => {
                 self.warn(if g.gradient.kind == GradientKind::Contour { FLAT_CONTOUR_GRADIENTS } else { FLAT_GRADIENTS });
                 let stops = &g.gradient.stops;

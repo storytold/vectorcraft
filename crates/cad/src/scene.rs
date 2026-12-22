@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::coverage::gradient_has_positive_opacity;
 use vectorcraft_doc::{AppearanceItem, Dash, Document, ImageObject, Node, NodeKind, StrokeLayer, SymbolBoxes, TextKind, TextObject, Unit};
 use vectorcraft_effects::stroke;
 
@@ -698,6 +699,11 @@ impl<'a> Scene<'a> {
                 _ => {}
             }
         }
+        // A layer at 0% opacity keeps its DXF layer. An IMAGE entity has no opacity in any version.
+        let opaque_image = matches!(n.kind, NodeKind::Image(_)) && self.is_clear(n.opacity);
+        if !layer && (opaque_image || self.left_out(n.opacity)) {
+            return;
+        }
         stroke::note_baked_lobe_fallback(n);
         self.note_losses(n);
         let opacity = self.opacity;
@@ -866,7 +872,7 @@ impl<'a> Scene<'a> {
     }
 
     /// One colour for a paint: a solid colour, the average of a gradient's stops, or a pattern's
-    /// first solid fill.
+    /// first solid fill. `None` for no paint and for a gradient whose every colour is at 0% opacity.
     fn paint_rgb(&mut self, p: &Paint) -> Option<[u8; 3]> {
         let rgb = |c: &vectorcraft_color::Color| {
             let [r, g, b, _] = c.to_rgba8(1.0);
@@ -875,6 +881,7 @@ impl<'a> Scene<'a> {
         match p {
             Paint::None => None,
             Paint::Solid { color, .. } => Some(rgb(color)),
+            Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g) => None,
             Paint::Gradient(g) => {
                 self.warn("gradients are written as one colour, the average of their stops");
                 let stops = &g.gradient.stops;
@@ -888,6 +895,17 @@ impl<'a> Scene<'a> {
                 Some(first.map_or([128; 3], |c| rgb(&c)))
             }
         }
+    }
+
+    /// Whether art at `opacity` (times the containers') draws nothing.
+    fn is_clear(&self, opacity: f32) -> bool {
+        self.opacity * opacity <= 0.0
+    }
+
+    /// Whether art at `opacity` (times the containers') is left out: it draws nothing, and the
+    /// version has no transparency to write it with (before 2004), so it would be opaque.
+    fn left_out(&self, opacity: f32) -> bool {
+        !self.o.version.true_color() && self.is_clear(opacity)
     }
 
     /// The entity style of colour `rgb` at `opacity` (times the containers'), with an optional
@@ -970,6 +988,7 @@ impl<'a> Scene<'a> {
         }
         for item in &n.appearance.items {
             match item {
+                i if self.left_out(i.opacity()) => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if let Some(rgb) = self.paint_rgb(&f.paint) {
                         let style = self.style(rgb, f.opacity, None, None);
@@ -1427,8 +1446,8 @@ impl<'a> Scene<'a> {
                 });
                 let Some(s) = marker.as_deref().or_else(|| plain.get(lo..hi).map(str::trim_end)).filter(|s| !s.trim().is_empty()) else { continue };
                 let Some(cs) = t.runs.get(first.run).map(|r| &r.style) else { continue };
-                let paint = if cs.fill.is_none() { &cs.stroke } else { &cs.fill };
-                let Some(rgb) = self.paint_rgb(paint) else { continue };
+                let stroke = if cs.has_stroke() { &cs.stroke } else { &Paint::None };
+                let Some(rgb) = self.paint_rgb(&cs.fill).or_else(|| self.paint_rgb(stroke)) else { continue };
                 let style = self.style(rgb, 1.0, None, None);
                 let text_style = self.text_style(&cs.font_family);
                 // The height is that of the size the layout draws: Shrink Text to Fit scales the size by `layout.fit_scale`.
