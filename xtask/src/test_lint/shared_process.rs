@@ -16,16 +16,22 @@
 //! A test that starts itself again in a process of its own (`in_own_process`, or `current_exe` with
 //! the output or status of a `Command`, in an `if` that reads the variable or argument the child is
 //! given under the same name, or in its `else`) and returns in the shared one is left out, and so
-//! is an ignored one. Two tests that hold the lock of one mutex from before they name the folder,
-//! and two that never build for the same target, may share a folder; a mutex name that the file
-//! declares twice counts as two mutexes unless the path names the module (`a::TURN`). Changed-lines
-//! mode checks every line of the test, and of the function that makes its folder.
+//! is an ignored one. The branch that starts the child has to be the one the shared process takes:
+//! `if var_os(CHILD).is_none()`, or the `else` of `if var_os(CHILD).is_some()`. An `else if` can be
+//! passed over, and a condition whose value there the rule cannot work out does not count.
+//!
+//! Two tests that hold the lock of one mutex from before they name the folder, and two that never
+//! build for the same target, may share a folder; a mutex name that the file declares twice counts
+//! as two mutexes unless the path names the module (`a::TURN`). When two modules are called `a`,
+//! that path counts as one mutex between tests of one module; `crate::x::a::TURN` names one mutex
+//! everywhere. Changed-lines mode checks every line of the test, and of the function that makes its
+//! folder.
 
 use std::collections::BTreeSet;
 
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
-    is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_ws, split_args, statement_end, unescape, words,
+    inline_modules, is_ident, item_at, let_binding, let_pattern_end, matching, norm, skip_ws, split_args, statement_end, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -70,18 +76,18 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
         let Some(close) = matching(m, open) else { return false };
         let condition = m[..path].trim_ascii_end();
         match condition.strip_suffix(b"!").map(<[u8]>::trim_ascii_end) {
-            Some(head) => head.ends_with(b"if") && returns(open, (open, close)),
+            Some(head) => head.ends_with(b"if") && before_else(&head[..head.len() - 2]).is_none() && returns(open, (open, close)),
             None => condition.ends_with(b"if") && at < close,
         }
     };
     // The block that starts the test binary again, reads how it went and returns. It is a branch
     // of an `if` (or its `else`) that reads, and nothing else, a variable or an argument that the
-    // child is given under the same name.
+    // child is given under the same name, and it is the one a process without them takes.
     let marked = |open: usize, close: usize| {
-        let head = m[..open].trim_ascii_end();
         // The end of the `if` block: the branch itself, or the one its `else` follows.
-        let then_close = match head.strip_suffix(b"else").filter(|h| !h.last().is_some_and(|&c| is_ident(c))) {
-            Some(h) => h.trim_ascii_end().len().checked_sub(1).filter(|&c| m[c] == b'}'),
+        let otherwise = before_else(&m[..open]);
+        let then_close = match otherwise {
+            Some(h) => h.len().checked_sub(1).filter(|&c| m[c] == b'}'),
             None => Some(close),
         };
         let condition = words(m, b"if", t.open, open)
@@ -91,6 +97,9 @@ fn isolated(file: &File, t: &TestFn, at: usize) -> bool {
             .find(|&(_, then_open)| then_close.is_some() && matching(m, then_open) == then_close);
         let Some((from, to)) = condition else { return false };
         let text = norm(&m[from..to]);
+        if before_else(&m[..from - 2]).is_some() || unmarked_value(&text) != Some(otherwise.is_none()) {
+            return false;
+        }
         // The arguments of each call of `call`: the first one, or all of them.
         let given = |call: &str, (from, to): Span, first: bool| -> BTreeSet<String> {
             words(m, call.as_bytes(), from, to)
@@ -139,6 +148,126 @@ fn if_block(m: &[u8], iff: usize) -> Option<usize> {
             _ => at += 1,
         }
     }
+}
+
+/// What `head` holds before the `else` it ends with. An `if` after an `else` may not run at all.
+fn before_else(head: &[u8]) -> Option<&[u8]> {
+    let before = head.trim_ascii_end().strip_suffix(b"else")?;
+    (!before.last().is_some_and(|&c| is_ident(c))).then(|| before.trim_ascii_end())
+}
+
+/// What a condition is in a process that is not given the variable or argument it reads, which is
+/// the one that has to start the child. `condition` has no whitespace; `None` is a condition
+/// written in a way that this does not work out.
+fn unmarked_value(condition: &str) -> Option<bool> {
+    let m = condition.as_bytes();
+    if let Some(rest) = condition.strip_prefix('!') {
+        return unmarked_value(rest).map(|value| !value);
+    }
+    if m.first() == Some(&b'(') && matching(m, 0) == Some(m.len() - 1) {
+        return unmarked_value(&condition[1..m.len() - 1]);
+    }
+    // `let Some(_) = var_os(…)`, `matches!(var_os(…), Some(_))`, and a comparison of `var(…)` with
+    // a value.
+    let matched = || {
+        let list = "matches!".len();
+        let close = matching(m, list).filter(|&close| condition.starts_with("matches!") && close + 1 == m.len())?;
+        let parts = split_args(m, list + 1, close);
+        let &[(a, b), (c, d)] = parts.as_slice() else { return None };
+        Some((&condition[c..d], &condition[a..b]))
+    };
+    if let Some((pattern, value)) = condition.strip_prefix("let").and_then(|rest| rest.split_once('=')).or_else(matched) {
+        return unset_variable(value).filter(|rest| rest.is_empty()).and_then(|_| unset_is(pattern, true));
+    }
+    let mut depth = 0i32;
+    for (at, &c) in m.iter().enumerate() {
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'=' | b'!' if depth == 0 && m.get(at + 1) == Some(&b'=') => {
+                let (left, right) = (&condition[..at], &condition[at + 2..]);
+                let other =
+                    if unset_variable(left) == Some("") { right } else { unset_variable(right).filter(|rest| rest.is_empty()).map(|_| left)? };
+                return unset_is(other, false).map(|same| same == (c == b'='));
+            }
+            _ => {}
+        }
+    }
+    // The arguments of the last call, when it is the whole of `rest`.
+    let last = |rest: &str, call: &str| -> Option<String> {
+        let open = call.len();
+        let close = matching(rest.as_bytes(), open).filter(|&close| rest.starts_with(call) && close + 1 == rest.len())?;
+        Some(rest[open + 1..close].to_owned())
+    };
+    if let Some(rest) = unset_variable(condition) {
+        let tests = [
+            (".is_none", true),
+            (".is_err", true),
+            (".is_none_or", true),
+            (".is_some", false),
+            (".is_ok", false),
+            (".is_some_and", false),
+            (".is_ok_and", false),
+        ];
+        return tests.into_iter().find(|(call, _)| last(rest, call).is_some()).map(|(_, value)| value);
+    }
+    // `args().any(|a| a == NAME)`, and the same with `all` and `!=`.
+    let (_, rest) = call_of(condition, &["args"]).filter(|(args, _)| args.is_empty())?;
+    let compares = |predicate: String, op: &str, value: bool| {
+        let (argument, body) = predicate.strip_prefix('|')?.split_once('|')?;
+        let body = body.strip_prefix('{').and_then(|body| body.strip_suffix('}')).unwrap_or(body);
+        let (left, right) = body.split_once(op)?;
+        // The argument itself, with a name or a string: not its length, and nothing after it.
+        let plain = |side: &str| side.trim_start_matches(['&', '*']).to_owned();
+        let (left, right) = (plain(left), plain(right));
+        let argument = argument.trim_start_matches('&');
+        let is_argument = |side: &str| side.strip_suffix(".as_str()").unwrap_or(side) == argument;
+        let is_marker = |side: &str| {
+            let text = side.strip_prefix('"').and_then(|text| text.strip_suffix('"')).is_some_and(|text| !text.contains('"'));
+            text || (!side.is_empty() && side != argument && side.bytes().all(|c| is_ident(c) || c == b':'))
+        };
+        (is_argument(&left) && is_marker(&right) || is_marker(&left) && is_argument(&right)).then_some(value)
+    };
+    match last(rest, ".any") {
+        Some(predicate) => compares(predicate, "==", false),
+        None => compares(last(rest, ".all")?, "!=", true),
+    }
+}
+
+/// The arguments and the rest of an expression that starts with a call of one of `names`,
+/// whatever module its path names.
+fn call_of<'a>(text: &'a str, names: &[&str]) -> Option<(&'a str, &'a str)> {
+    let open = text.bytes().take_while(|&c| is_ident(c) || c == b':').count();
+    let close = matching(text.as_bytes(), open).filter(|_| text.as_bytes()[open] == b'(')?;
+    names.contains(&text[..open].rsplit("::").next()?).then(|| (&text[open + 1..close], &text[close + 1..]))
+}
+
+/// What follows the read of a variable, after the calls that keep `None` and `Err` as they are.
+fn unset_variable(text: &str) -> Option<&str> {
+    let (_, mut rest) = call_of(text, &["var", "var_os"])?;
+    while let Some(after) = [".as_deref()", ".as_ref()", ".ok()"].iter().find_map(|call| rest.strip_prefix(call)) {
+        rest = after;
+    }
+    Some(rest)
+}
+
+/// Whether the read of a variable that is not set gives `value`, an expression or, with `pattern`,
+/// a pattern: `None` and `Err(_)`, not `Some(…)` or `Ok(…)`.
+fn unset_is(value: &str, pattern: bool) -> Option<bool> {
+    let whole = |of: &str| {
+        let open = of.len();
+        let close = matching(value.as_bytes(), open).filter(|&close| value.starts_with(of) && close + 1 == value.len())?;
+        Some(&value[open + 1..close])
+    };
+    if value == "None" {
+        return Some(true);
+    }
+    if whole("Some").is_some() || whole("Ok").is_some() {
+        return Some(false);
+    }
+    // `Err(VarError::NotUnicode(_))` is a variable that is set. A name in a pattern takes any error.
+    let any_error = |error: &str| pattern && error.bytes().all(|c| is_ident(c) && !c.is_ascii_uppercase());
+    whole("Err").filter(|error| error.rsplit("::").next() == Some("NotPresent") || any_error(error)).map(|_| true)
 }
 
 /// The string literals, with a `"` before their text, and the constants in a span, the names it
@@ -233,19 +362,40 @@ fn locks(m: &[u8], t: &TestFn, to: usize) -> BTreeSet<String> {
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase()) && (qualified(&path) || statics_named(m, name) < 2)).then_some(path)
+        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(m, &path, from, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
 }
 
-/// Whether `path` names one module's static whatever module it is written in: `a::TURN`, not
-/// `TURN` or `super::TURN`.
-fn qualified(path: &str) -> bool {
-    path.split_once("::").is_some_and(|(head, _)| !["", "self", "super"].contains(&head))
+/// `path`, written at `at` in a test that opens at `open`, or `None` when it can name one of two
+/// statics of the file. When two modules are called `a`, `a::TURN` is one mutex between the tests of
+/// one module only, whose name is added to it; a `use` in the test itself can pick either. A path
+/// from the crate names one mutex in every module.
+fn one_static(m: &[u8], path: &str, open: usize, at: usize) -> Option<String> {
+    let (modules, name) = path.rsplit_once("::").unwrap_or(("", path));
+    let modules: Vec<String> = modules.split("::").map(str::to_owned).collect();
+    let statics = statics_named(m, name);
+    match modules[0].as_str() {
+        "crate" => Some(path.to_owned()),
+        "" | "self" | "super" => (statics.len() < 2).then(|| path.to_owned()),
+        _ => {
+            let named: BTreeSet<Vec<String>> =
+                statics.into_iter().map(|at| inline_modules(m, at)).filter(|declared| declared.ends_with(&modules)).collect();
+            if named.len() < 2 {
+                return Some(path.to_owned());
+            }
+            // A `use` that names the module, or that can (`use x::*`).
+            let picks = |from: usize| {
+                let end = statement_end(m, from);
+                m[from..end].contains(&b'*') || !words(m, modules[0].as_bytes(), from, end).is_empty()
+            };
+            (!words(m, b"use", open, at).into_iter().any(picks)).then(|| format!("{path} in self::{}", inline_modules(m, at).join("::")))
+        }
+    }
 }
 
-/// How many `static` items of the file are called `name`: two modules can each have a `TURN`.
-fn statics_named(m: &[u8], name: &str) -> usize {
+/// The `static` items of the file called `name`: two modules can each have a `TURN`.
+fn statics_named(m: &[u8], name: &str) -> Vec<usize> {
     let word = |at: usize, w: &[u8]| m[at..].starts_with(w) && !m.get(at + w.len()).is_some_and(|&c| is_ident(c));
     words(m, b"static", 0, m.len())
         .into_iter()
@@ -254,7 +404,7 @@ fn statics_named(m: &[u8], name: &str) -> usize {
             let next = if word(next, b"mut") { skip_ws(m, next + "mut".len()) } else { next };
             word(next, name.as_bytes())
         })
-        .count()
+        .collect()
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
@@ -687,6 +837,34 @@ mod tests {
         assert!(folders(&pair("\"a\"", "\"a\"").replace("std::env::temp_dir()", "vectorcraft_testkit::temp_dir(name)")).is_empty());
     }
 
+    /// Two modules, `x` and `y`, can each have an `a` of its own with a `TURN` in it.
+    #[test]
+    fn one_path_in_two_modules_is_two_mutexes() {
+        let shared = pair(HARD, HARD);
+        let (one, two) = shared.split_once("}\n#[test]").unwrap();
+        let inner = "mod a {\n    pub static TURN: Mutex<()> = Mutex::new(());\n}\n";
+        let turn = |test: &str, lock: &str| test.replace("    let dir", &format!("    let _turn = {lock}.lock().unwrap();\n    let dir"));
+        let split =
+            |lock: &str, y: &str| folders(&format!("mod x {{\n{inner}{}}}\n}}\nmod y {{\n{y}#[test]{}}}\n", turn(one, lock), turn(two, lock))).len();
+        assert_eq!(split("a::TURN", inner), 2, "one path, two mutexes");
+        assert_eq!(split("a::TURN", "use super::x::a;\n"), 0, "the only `a` of the file");
+        assert_eq!(split("crate::x::a::TURN", inner), 0, "a path from the crate");
+        let renamed = format!(
+            "mod x {{\n{inner}{}}}\n}}\nmod z {{\n{inner}}}\nmod y {{\nuse crate::z as x;\n#[test]{}}}\n",
+            turn(one, "a::TURN"),
+            turn(two, "x::a::TURN")
+        );
+        assert_eq!(folders(&renamed).len(), 2, "another module under the name of the first");
+        let beside = |outer: &str| folders(&format!("{outer}mod x {{\n{inner}}}\n{}", turn(&shared, "a::TURN"))).len();
+        assert_eq!((beside(inner), beside("use x::a;\n")), (0, 0), "both tests name the `a` beside them, or the only one");
+        assert_eq!(beside(&format!("mod y {{\n{inner}}}\nuse x::a;\n")), 0, "both tests name the `a` their module imports");
+        let own = |test: &str, import: &str| turn(test, "a::TURN").replacen("    let _turn", &format!("    use {import};\n    let _turn"), 1);
+        let imported =
+            |a: &str, b: &str| folders(&format!("mod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{}}}\n#[test]{}", own(one, a), own(two, b))).len();
+        assert_eq!((imported("x::a", "y::a"), imported("x::*", "y::*")), (2, 2), "each test imports an `a` of its own");
+        assert_eq!(imported("std::io::Write", "std::io::Read"), 0, "imports of other names");
+    }
+
     #[test]
     fn folders_the_tests_do_not_share_at_once_pass() {
         let shared = pair(HARD, HARD);
@@ -827,6 +1005,68 @@ mod tests {
         assert!(colors(&assigning(&value)).is_empty(), "the value of the variable");
         assert_eq!(colors(&assigning(&value.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the same value of another variable");
         assert!(colors(&assigning(&child.replace("CHILD", "marker"))).is_empty(), "a name bound by `let`");
+    }
+
+    /// The process the tests share is the one that starts the child and returns. When only the
+    /// child does, the shared process goes on to change the settings.
+    #[test]
+    fn the_shared_process_is_the_one_that_starts_the_child() {
+        // The findings when the branch starts the child, and when its `else` does.
+        let when = |condition: &str| {
+            let then = STARTS_CHILD.replace("std::env::var_os(CHILD).is_none()", condition);
+            let otherwise = then.replacen(" {\n", " {\n        run();\n    } else {\n", 1);
+            (colors(&assigning(&then)).len(), colors(&assigning(&otherwise)).len())
+        };
+        for unmarked in [
+            "std::env::var_os(CHILD).is_none()",
+            "!std::env::var_os(CHILD).is_some()",
+            "!(env::var_os(CHILD).is_some())",
+            "std::env::var(CHILD).is_err()",
+            "std::env::var(CHILD).as_deref() != Ok(\"1\")",
+            "Some(\"1\") != std::env::var(CHILD).ok().as_deref()",
+            "std::env::var_os(CHILD) == None",
+            "std::env::var(CHILD) == Err(VarError::NotPresent)",
+            "let None = std::env::var_os(CHILD)",
+            "let Err(_) = std::env::var(CHILD)",
+            "matches!(std::env::var_os(CHILD), None)",
+            "!std::env::args().any(|a| a == NAME)",
+            "std::env::args().all(|a| a != NAME)",
+        ] {
+            assert_eq!(when(unmarked), (0, 1), "the shared process takes the branch: {unmarked}");
+        }
+        for marked in [
+            "std::env::var_os(CHILD).is_some()",
+            "!std::env::var_os(CHILD).is_none()",
+            "std::env::var(CHILD).is_ok()",
+            "std::env::var(CHILD).is_ok_and(|v| v != \"0\")",
+            "std::env::var(CHILD).as_deref() == Ok(\"1\")",
+            "std::env::var_os(CHILD) != None",
+            "let Some(_) = std::env::var_os(CHILD)",
+            "let Ok(\"1\") = std::env::var(CHILD).as_deref()",
+            "matches!(std::env::var(CHILD).as_deref(), Ok(\"1\"))",
+            "std::env::args().any(|a| a == NAME)",
+            "std::env::args().any(|a| &a == NAME)",
+        ] {
+            assert_eq!(when(marked), (1, 0), "the shared process passes the branch over: {marked}");
+        }
+        for unknown in [
+            "std::env::args().any(|a| a != NAME)",
+            "std::env::args().any(|a| !(a == NAME))",
+            "std::env::args().any(|a| a.len() == NAME.len())",
+            "std::env::args().any(|a| NAME == NAME)",
+            "std::env::args().any(|NAME| NAME == NAME)",
+            "std::env::var(CHILD) == Err(expected)",
+            "std::env::var(CHILD) == Err(VarError::NotUnicode(value))",
+            "matches!(std::env::var_os(CHILD), None | Some(_))",
+            "matches!(std::env::var_os(CHILD), None if skipped())",
+            "std::env::var(CHILD).err().is_none()",
+            "started(std::env::var_os(CHILD))",
+        ] {
+            assert_eq!(when(unknown), (1, 1), "either process can take the branch: {unknown}");
+        }
+        let after = |guard: &str| colors(&assigning(&format!("    if skipped() {{\n        run();\n    }} else {}", guard.trim_start()))).len();
+        assert_eq!(after(STARTS_CHILD), 1, "an `else if` that the shared process can pass over");
+        assert_eq!(after("if !in_own_process(\"tests::t\") {\n        return;\n    }\n"), 1, "the helper in such an `else if`");
     }
 
     #[test]
