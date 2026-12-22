@@ -233,7 +233,9 @@ impl<'a> Reader<'a> {
             "X+" => return self.end_block(),
             _ => {}
         }
+        let after_object = self.after_object;
         self.state_block_continues(w);
+        let look_ended = std::mem::take(&mut self.look_ended);
         let group_ended = std::mem::take(&mut self.group_ended);
         let mesh_ended = std::mem::take(&mut self.mesh_ended);
         let vals = self.operands();
@@ -391,11 +393,19 @@ impl<'a> Reader<'a> {
             // the file's PDF part draws it. A look's group (`9 () XW`) has no state of its own.
             "Xd" if group_ended => {
                 let gs = self.gs.clone();
-                if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. })) {
+                let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
+                if let Some(n) =
+                    self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. }))
+                {
+                    let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
                     (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
                         (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
+                    // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
+                    self.container_undo = in_layer.then_some(before);
                 }
             }
+            // `0 Ae` can stand between a look's end and the `XP` of the plug-in group it is.
+            "Ae" => self.look_ended = look_ended,
             "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
             "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
             "XW" => self.state_marker(&vals, hidden),
@@ -500,8 +510,16 @@ impl<'a> Reader<'a> {
                 let len = Self::nums(&vals).last().copied().unwrap_or(0.0);
                 if name == crate::import::ai::blend::PLUGIN && len.is_finite() && len > 0.0 && len <= crate::import::ai::blend::MAX_RECORD as f64 {
                     self.blend_record = Some((len as usize, vec![]));
-                } else if name == crate::import::ai::envelope::PLUGIN {
-                    self.end_envelope();
+                } else {
+                    // The drawn art just ended (`U`, or its `9 () XW` after that): what follows is its.
+                    let drawn = self.frames.last().and_then(|f| f.children.last());
+                    let ended = drawn.is_some_and(|n| after_object || look_ended == Some(n.id));
+                    if name == crate::import::ai::envelope::PLUGIN {
+                        self.end_envelope();
+                    }
+                    if ended {
+                        self.plugin_group_ended();
+                    }
                 }
             }
             "XD" => self.pen_samples_op(),
@@ -641,6 +659,8 @@ impl<'a> Reader<'a> {
     /// and what a mesh or blend before it had (`mesh_undo`).
     /// After an image, the operators that end its raster (`XH`, `Xr` and the `N` after
     /// `%AI5_EndRaster`) keep it the object its name and opacity mask go to.
+    /// A plug-in group's `XP` ends what follows the group's drawn art and starts what follows the
+    /// plug-in group ([`Self::plugin_group_ended`]).
     fn state_block_continues(&mut self, w: &str) {
         if self.image_tail && matches!(w, "XH" | "XT" | "Xr" | "N") {
             return;
@@ -675,25 +695,34 @@ impl<'a> Reader<'a> {
         self.style_marker(vals, hidden)
     }
 
-    /// `7 () XW` ends a layer's own state block (after its art, before `LB`): an `Xy` that went to
-    /// the layer's last group or compound path, right after its end, was the layer's.
+    /// `7 () XW` ends a layer's own state block (after its art, before `LB`): an `Xy` or `Xd` that
+    /// went to the layer's last group, compound path, symbol instance, envelope or blend, right after
+    /// its end, was the layer's.
     fn layer_state_block(&mut self) {
         let Some(before) = self.container_undo.take() else { return };
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
         let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return };
-        let Some(n) =
-            children.last_mut().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::SymbolInstance { .. }))
-        else {
+        let Some(n) = children.last_mut().filter(|n| {
+            matches!(
+                n.kind,
+                NodeKind::Group { .. }
+                    | NodeKind::Compound { .. }
+                    | NodeKind::SymbolInstance { .. }
+                    | NodeKind::Envelope { .. }
+                    | NodeKind::Blend { .. }
+            )
+        }) else {
             return;
         };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
         self.layer_state = Some(state);
     }
 
-    /// `mode opacity isolate knockout shape Xy`; after a group's end or a symbol instance, theirs
-    /// too, and right after a gradient mesh's `/End X!` or a blend's record (before their `Xd` and
-    /// `6 () XW`), theirs, unless the layer's `LB` follows: then it is the layer's (see `end_layer`).
+    /// `mode opacity isolate knockout shape Xy`; after a group's end, a plug-in group's `XP` or a
+    /// symbol instance, theirs too, and right after a gradient mesh's `/End X!` or a blend's record
+    /// (before their `Xd` and `6 () XW`), theirs, unless the layer's `LB` follows: then it is the
+    /// layer's (see `end_layer`).
     fn transparency(&mut self, vals: &[V], mesh_ended: bool) {
         let n = Self::nums(vals);
         let [mode, opacity, rest @ ..] = n.as_slice() else { return };
@@ -717,7 +746,9 @@ impl<'a> Reader<'a> {
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             self.mesh_undo = Some(before);
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
-        } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })) {
+        } else if let Some(n) =
+            self.last_object().filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Envelope { .. }))
+        {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
@@ -816,7 +847,10 @@ impl<'a> Reader<'a> {
                 .and_then(|f| f.children.last())
                 .filter(|n| matches!(n.kind, NodeKind::Group { .. }) && !self.compound_groups.contains(&n.id))
         {
-            self.looks.insert(look.id);
+            let id = look.id;
+            self.looks.insert(id);
+            // The `XP` that can follow makes it a plug-in group's drawn art.
+            self.look_ended = after.then_some(id);
         }
         // The type that a text object's look draws is the object's own, whatever comes of its style.
         let mut type_copies = 0;

@@ -681,8 +681,12 @@ struct Reader<'a> {
     /// The live envelopes made so far and the drawn art each took the place of
     /// ([`Structure::envelopes_drawn`]).
     envelopes_drawn: Vec<(NodeId, Node)>,
-    /// A group just ended, its state (`Xy`, `Xd`, `XW`) not yet read.
+    /// A group, a plug-in group or a blend just ended, its state (`Xy`, `Xd`, `XW`) not yet read: also
+    /// after its dictionary (its name, its opacity mask and the mask's art).
     group_ended: bool,
+    /// The group that just ended as an object's drawn look (`9 () XW`), until an operator other than
+    /// `Ae` comes: a plug-in's `XP` right after it ends the plug-in group whose drawn art it is.
+    look_ended: Option<NodeId>,
     /// A gradient mesh just ended (`/End X!`), its own state (`Xy`) not yet read: also after its
     /// dictionary (its name, its opacity mask and the mask's art).
     mesh_ended: bool,
@@ -691,8 +695,9 @@ struct Reader<'a> {
     /// The state a mesh or blend had before an `Xy` right after its end, which is the layer's
     /// instead when the layer's `LB` follows rather than their own `6 () XW`.
     mesh_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
-    /// The state a layer's last group or compound path had before an `Xy` right after its end,
-    /// which is the layer's instead when the layer's own `7 () XW` follows.
+    /// The state a layer's last group, compound path, symbol instance, envelope or blend had before
+    /// an `Xy` or `Xd` right after its end, which is the layer's instead when the layer's own
+    /// `7 () XW` follows.
     container_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
@@ -979,6 +984,7 @@ impl<'a> Reader<'a> {
             text_looks: HashMap::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
+            look_ended: None,
             mesh_ended: false,
             layer_state: None,
             mesh_undo: None,

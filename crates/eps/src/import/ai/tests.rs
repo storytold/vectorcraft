@@ -11056,6 +11056,122 @@ fn a_live_envelope_keeps_its_drawn_art_s_name() {
     assert_eq!(a[0].name.as_deref(), Some("Bent"));
 }
 
+/// Plug-in groups, each ended by its `XP`, by what they come in as: a live envelope, an envelope
+/// that keeps its drawn art, a drawn group with no envelope's record (its end and `XP` written the
+/// ways files do), and another plug-in's group. `last` is written at the end of the drawn group.
+fn plugin_groups(last: &str) -> Vec<(&'static str, String)> {
+    let (shape, _, drawn) = flat_mesh();
+    let apart = format!("{RED}{}f\n", rect_path(40.0, 20.0, 60.0, 30.0));
+    let envelope = |drawn: &str| mesh_envelope(&shape, false, &envelope_content(), &format!("{drawn}{last}"));
+    let group = |end: &str| format!("0 Ae\nu\n{RED}{}f\n{last}U\n{end}", rect_path(40.0, 20.0, 160.0, 80.0));
+    vec![
+        ("live envelope", envelope(&drawn)),
+        ("live envelope, `Ae`", envelope(&drawn).replace("U\n9 () XW\n(Adobe", "U\n9 () XW\n0 Ae\n(Adobe")),
+        ("drawn envelope", envelope(&apart)),
+        ("drawn group", group("(Adobe Deform Plugin) 1 0 0 XP\n")),
+        ("drawn group, `XW`", group("9 () XW\n0 Ae\n(Adobe Deform Plugin) 1 0 0 XP\n")),
+        ("planar group", group("9 () XW\n0 Ae\n(Adobe Planar Group) 1 0 0 XP\n")),
+    ]
+}
+
+/// `n` as [`plugin_groups`] names it: a live envelope or a group.
+fn assert_plugin_group(n: &Node, what: &str) {
+    assert_eq!(matches!(n.kind, NodeKind::Envelope { .. }), what.starts_with("live"), "{what}: {n:#?}");
+    assert_eq!(matches!(n.kind, NodeKind::Group { .. }), !what.starts_with("live"), "{what}: {n:#?}");
+}
+
+/// The state block after a plug-in group's `XP` is the group's: an envelope or warp keeps its
+/// opacity, blending mode and knockout, live or as its drawn art, and the object after it keeps its
+/// own. `9 () XW` there says the group has none, so the next object's `Xy` isn't the group's
+/// (#13837).
+#[test]
+fn a_plugin_group_takes_the_state_after_its_xp() {
+    let next = format!("0 0.8 0 0 0 Xy\n{RED}{}f\n", rect_path(170.0, 40.0, 190.0, 60.0));
+    for (state, want) in [
+        ("1 0.5 1 2 1 Xy\n0 0 Xd\n6 () XW\n", (0.5, BlendMode::Multiply, true, Knockout::Neutral, true)),
+        ("9 () XW\n", (1.0, BlendMode::Normal, false, Knockout::Off, false)),
+    ] {
+        for (what, group) in plugin_groups("") {
+            let a = art(&read_ok(&layer(&format!("{group}{state}{next}"))).doc);
+            assert_eq!(a.len(), 2, "{what}, {state:?}: {a:#?}");
+            assert_plugin_group(&a[0], what);
+            assert_eq!((a[0].opacity, a[0].blend, a[0].isolate, a[0].knockout, a[0].knockout_shape), want, "{what}, {state:?}");
+            assert_eq!(a[1].opacity, 0.8, "{what}, {state:?}: the next object's");
+        }
+    }
+}
+
+/// A plug-in group's state block with no `Xy` keeps the current transparency, as a group's does; a
+/// blend's too. An opacity mask between the group's end and its state doesn't change that.
+#[test]
+fn a_plugin_group_whose_state_has_no_transparency_takes_the_current_one() {
+    let current = "0 0.6 0 0 0 Xy\n";
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+        .replace("\nU\n9 () XW\n0 Ae\n", &format!("\n{current}U\n9 () XW\n0 Ae\n"));
+    let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_u\n%_1 g\n%_10 20 m\n%_10 50 L\n%_40 50 L\n%_f\n%_U\n%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    for (what, group) in plugin_groups(current).into_iter().chain([("blend", blend)]) {
+        // The state block of the group, also after its opacity mask, then of the layer it is the
+        // last object of.
+        let (own_state, layer_state) = ("0 0 Xd\n6 () XW\n", "0 0 Xd\n7 () XW\n");
+        for (mask, state, own, of_layer) in [("", own_state, 0.6, 1.0), (mask, own_state, 0.6, 1.0), ("", layer_state, 1.0, 0.6)] {
+            let doc = read_ok(&layer(&format!("{group}{mask}{state}"))).doc;
+            let a = art(&doc);
+            assert_eq!(a.len(), 1, "{what}: {a:#?}");
+            assert_eq!(a[0].extras().mask.is_some(), !mask.is_empty(), "{what}");
+            if what == "blend" {
+                assert!(matches!(a[0].kind, NodeKind::Blend { .. }), "{a:#?}");
+            } else {
+                assert_plugin_group(&a[0], what);
+            }
+            assert_eq!((a[0].opacity, doc.layers[0].opacity), (own, of_layer), "{what}, {state:?}");
+        }
+    }
+}
+
+/// A layer's state block after its last object, a plug-in group, is the layer's.
+#[test]
+fn a_layers_state_after_its_last_plugin_group_is_the_layers() {
+    for (what, group) in plugin_groups("") {
+        let doc = read_ok(&layer(&format!("{group}1 0.35 0 0 0 Xy\n0 0 Xd\n7 () XW\n"))).doc;
+        assert_eq!((doc.layers[0].opacity, doc.layers[0].blend), (0.35, BlendMode::Multiply), "{what}");
+        let a = art(&doc);
+        assert_plugin_group(&a[0], what);
+        assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "{what}");
+    }
+}
+
+/// The dictionary after a plug-in group's `XP` names the group. The drawn art that can take a live
+/// envelope's place again has the name and the state written after the `XP` too, and loses a state
+/// that is the layer's.
+#[test]
+fn a_live_envelopes_drawn_art_has_what_follows_its_xp() {
+    let name = "/ArtDictionary :\n(Bent) /String (AIArtName) ,\n;\n";
+    for (what, group) in plugin_groups("") {
+        for (end, opacity) in [("6 () XW\n", 0.5), ("7 () XW\n", 1.0)] {
+            let r = read_ok(&layer(&format!("{group}{name}0 0.5 0 2 0 Xy\n0 0 Xd\n{end}")));
+            let a = art(&r.doc);
+            assert_eq!((a[0].name.as_deref(), a[0].opacity), (Some("Bent"), opacity), "{what}, {end:?}");
+            assert_eq!(r.envelopes_drawn.len(), usize::from(what.starts_with("live")), "{what}");
+            for (id, drawn) in &r.envelopes_drawn {
+                assert_eq!(*id, a[0].id);
+                assert_ne!(drawn.id, a[0].id);
+                assert!(matches!(drawn.kind, NodeKind::Group { .. }), "{drawn:#?}");
+                assert_eq!((drawn.name.as_deref(), drawn.opacity), (Some("Bent"), opacity), "{what}, {end:?}");
+            }
+        }
+    }
+}
+
+/// An `XP` that doesn't follow the end of a group's art leaves the group before it alone: an `Xy`
+/// after it is not that group's.
+#[test]
+fn an_xp_apart_from_a_groups_end_does_not_give_it_a_state() {
+    let group = format!("0 Ae\nu\n{RED}{}f\nU\n9 () XW\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let next = format!("0 0.5 0 0 0 Xy\n{RED}{}f\n", rect_path(20.0, 0.0, 30.0, 10.0));
+    let a = art(&read_ok(&layer(&format!("{group}1 w\n(Adobe Planar Group) 1 0 0 XP\n{next}"))).doc);
+    assert_eq!((a[0].opacity, a[1].opacity), (1.0, 0.5), "{a:#?}");
+}
+
 /// The same envelope beside the page opens live: what differs off the page isn't counted.
 #[test]
 fn an_envelope_off_the_page_opens_live_when_it_draws_close_to_its_drawn_art() {

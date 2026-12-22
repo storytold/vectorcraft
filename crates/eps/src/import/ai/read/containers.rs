@@ -32,6 +32,7 @@ impl<'a> Reader<'a> {
             children: Vec::new(),
             hidden,
             after: self.after_object,
+            group_ended: self.group_ended,
             mesh_ended: self.mesh_ended,
             gs: self.gs.clone(),
             pending_unread_fill: self.pending_unread_fill,
@@ -618,12 +619,14 @@ impl<'a> Reader<'a> {
         while let Some(p) = self.envelopes.pop_if(|p| p.depth > depth) {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
         }
-        let Frame { kind, children, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, mesh_ended, state, .. } = f;
+        let Frame {
+            kind, children, base, start, hidden, gs, pending_unread_fill, pending_unread_stroke, after, group_ended, mesh_ended, state, ..
+        } = f;
         let Kind::Obj(mut o) = kind else { return Ok(()) };
         obj::close(&mut o, &mut self.stack, base);
         self.obj_hidden = hidden;
         // Art made inside a dictionary (type's paths, a mask's art) isn't kept, and doesn't end what
-        // follows the object the dictionary is about: a mesh's state comes after its mask.
+        // follows the object the dictionary is about: a mesh's or a group's state comes after its mask.
         self.gs = gs;
         self.pending_unread_fill = pending_unread_fill;
         self.pending_unread_stroke = pending_unread_stroke;
@@ -632,6 +635,10 @@ impl<'a> Reader<'a> {
         }
         self.after_object = after;
         self.mesh_ended = mesh_ended;
+        // Other dictionaries (a text object's) are objects of their own, after the group.
+        if o.ty == "ArtDictionary" {
+            self.group_ended = group_ended;
+        }
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
         let in_block = o.ty == "ArtDictionary" && self.envelope_blocks.last() == Some(&depth);
@@ -1002,6 +1009,18 @@ impl<'a> Reader<'a> {
         }
         // The blend's own state block follows its record, as a group's follows its end.
         self.after_object = true;
+        self.group_ended = true;
+    }
+
+    /// A plug-in group's `XP` right after its drawn art: the dictionary and the state block that
+    /// follow are the plug-in group's, as a group's follow its end. They go to its drawn group, or
+    /// the live envelope that took that group's place.
+    pub(super) fn plugin_group_ended(&mut self) {
+        let last = self.frames.last().and_then(|f| f.children.last());
+        if last.is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. })) {
+            self.after_object = true;
+            self.group_ended = true;
+        }
     }
 
     /// An envelope's plugin `XP`: the envelope whose dictionary was read last in this container

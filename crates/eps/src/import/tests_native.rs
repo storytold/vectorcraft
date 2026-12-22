@@ -9064,6 +9064,31 @@ fn an_envelope_of_type_that_draws_as_its_drawn_art_opens_live() {
     assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
 }
 
+/// An envelope of type at 50% opacity, its state block after its `XP`, is at 50% live, and as its
+/// drawn art where it draws apart from it (the file's art bends the other way) (#13837).
+#[test]
+fn an_envelope_of_type_keeps_the_opacity_after_its_xp() {
+    let Some(family) = installed_family() else { return };
+    let doc = type_envelope_text(&family, None);
+    let text = made_envelope_type(&doc);
+    let [r, g, b] = text_fill(&text).expect("type with a fill").to_rgb();
+    let half = |c: f32| (1.0 + c) / 2.0;
+    for (bend, live) in [(30.0, true), (-30.0, false)] {
+        let (drawn, page) = drawn_envelope(&arc_envelope(&text, bend));
+        let color = format!("{r} {g} {b} setrgbcolor");
+        assert!(page.contains(&color), "{color}: {page}");
+        let page = page.replace(&color, &format!("{} {} {} setrgbcolor", half(r), half(g), half(b)));
+        let body = format!("{}\n{}0 0.5 0 0 0 Xy\n0 0 Xd\n6 () XW\n", square(10, 10), type_envelope(&arc_keys(0.3), &drawn));
+        let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &native_with_text(&layer("Art", true, &body), &doc))).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+        let objects = r.document.layers[0].children().unwrap();
+        // The square, the drawn art's hidden type where it stays, and the envelope or its drawn art.
+        let last = objects.last().unwrap();
+        assert_eq!(matches!(last.kind, NodeKind::Envelope { .. }), live, "{last:#?} {:?}", r.warnings);
+        assert_eq!((objects[0].opacity, last.opacity), (1.0, 0.5), "live: {live}");
+    }
+}
+
 /// An envelope of type with no fill and no stroke, its drawn art the bent outlines unpainted, opens
 /// live: neither draws a pixel, so they draw alike, and the type stays editable.
 #[test]
