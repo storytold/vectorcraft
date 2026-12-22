@@ -349,10 +349,14 @@ impl FontDb {
                 best = Some((rank, style.to_string()));
             }
         };
+        let mut loaded = std::collections::HashSet::new();
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
             consider(asked.face_rank(f), &f.style);
+            loaded.insert(super::names::norm(&f.style));
         }
-        for f in self.catalog().styles(family) {
+        // A cataloged face whose style is loaded is left to the loaded face: a lookup doesn't load
+        // the family for it ([`FontDb::nearer_unloaded`]), so it isn't the face drawn.
+        for f in self.catalog().styles(family).into_iter().filter(|f| !loaded.contains(&super::names::norm(&f.style))) {
             consider(asked.rank(f.width, f.weight, f.italic, &f.style), &f.style);
         }
         best.map(|(_, style)| style)

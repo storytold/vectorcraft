@@ -174,3 +174,22 @@ fn an_installed_nearer_face_wins_over_a_loaded_stand_in() {
     assert_eq!(closest.as_deref(), Some("Regular"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A cataloged face whose style is loaded under another face (a condensed Book) isn't the face a
+/// style-less lookup draws, so Find Font doesn't name it either.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn find_font_names_no_cataloged_face_whose_style_is_loaded() {
+    let dir = std::env::temp_dir().join(format!("vc-regular-style-loaded-name-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("a temporary folder");
+    std::fs::write(dir.join("WidthtestSans.ttf"), book()).expect("the test face is written");
+    let db = FontDb::with_font_dirs(vec![dir.clone()]);
+    let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+    assert_eq!(db.add_font(condensed_book), 1, "the test face loads");
+    assert_eq!(db.add_font(light()), 1, "the test face loads");
+    let drawn = db.face(FAMILY, "").map(|f| f.style.clone());
+    assert_eq!(db.closest_style(FAMILY), drawn, "Find Font names the face drawn");
+    assert_eq!(drawn.as_deref(), Some("Light"));
+    let _ = std::fs::remove_dir_all(dir);
+}
