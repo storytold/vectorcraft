@@ -290,14 +290,12 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn mark_size_reference(s: &mut Session, _: &Value) -> Result<Value> {
     const CMD: &str = "select.markSizeReference";
-    let preview = s.prefs.use_preview_bounds;
-    let st = s.doc_mut()?;
-    let bounds = st.doc.oriented_bounds(&st.selection.objects, preview).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
+    let bounds = s.transform_box(&s.doc()?.selection.objects).ok_or_else(|| bad(CMD, "the selection has no bounds"))?;
     let [width, height] = [bounds.rect.width(), bounds.rect.height()];
     if !width.is_finite() || !height.is_finite() || (width <= 0.0 && height <= 0.0) {
         return Err(bad(CMD, "the selection has no usable dimensions"));
     }
-    st.snap_size_reference = Some([width, height]);
+    s.doc_mut()?.snap_size_reference = Some([width, height]);
     Ok(json!({"width": width, "height": height}))
 }
 
