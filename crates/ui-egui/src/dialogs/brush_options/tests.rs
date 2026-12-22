@@ -1030,33 +1030,29 @@ fn pattern_tiles_follow_their_own_drawings_profile() {
         panel
     }
 
-    fn uploaded_pixels(panel: &mut Panel, [r, g, b, _]: [u8; 4]) -> usize {
-        let mut count = 0;
-        for _ in 0..3 {
-            let (_, uploads) = panel.paint_at(1.0);
-            for (_, delta) in uploads {
-                let egui::ImageData::Color(image) = delta.image;
-                count += image
+    /// Whether the pictures the next frames upload hold each of the two `colors`.
+    fn uploads_hold(panel: &mut Panel, colors: [[u8; 4]; 2]) -> [bool; 2] {
+        let uploads: Vec<_> = (0..3).flat_map(|_| panel.paint_at(1.0).1).collect();
+        colors.map(|[r, g, b, _]| {
+            uploads.iter().any(|(_, delta)| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image
                     .pixels
                     .iter()
-                    .filter(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
-                    .count();
-            }
-        }
-        count
+                    .any(|pixel| pixel.a() == 255 && pixel.r().abs_diff(r) <= 2 && pixel.g().abs_diff(g) <= 2 && pixel.b().abs_diff(b) <= 2)
+            })
+        })
     }
 
     let stored = Color::from_hex(FILL).unwrap();
     let mut panel = pattern_panel();
-    let own = stored.to_rgba8(1.0);
-    assert!(uploaded_pixels(&mut panel, own) > 0, "the side tile uploads in Display P3");
-    let [_, front] = behind_an_srgb_drawing(&mut panel.app(), stored);
-    assert_eq!(uploaded_pixels(&mut panel, front.to_rgba8(1.0)), 0, "the front drawing's profile does not recolor the tile");
+    let colors = behind_an_srgb_drawing(&mut panel.app(), stored).map(|color| color.to_rgba8(1.0));
+    assert_eq!(uploads_hold(&mut panel, colors), [true, false], "first drawn behind another drawing");
 
     let mut panel = pattern_panel();
-    assert!(uploaded_pixels(&mut panel, own) > 0, "the side tile starts in Display P3");
+    assert_eq!(uploads_hold(&mut panel, colors), [true, false], "drawn in Display P3");
     panel.app().run("edit.assignProfile", json!({"rgb": cms::SRGB})).unwrap();
-    assert!(uploaded_pixels(&mut panel, stored.to_rgba8(1.0)) > 0, "assigning sRGB refreshes the side tile");
+    assert!(uploads_hold(&mut panel, colors)[1], "assigning sRGB draws the side tile again");
 }
 
 #[test]

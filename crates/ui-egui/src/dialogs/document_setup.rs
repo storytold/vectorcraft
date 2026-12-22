@@ -947,23 +947,38 @@ mod tests {
         panel
     }
 
+    /// The color that the hex field of the first grid color shows.
+    fn first_grid_hex(panel: &Panel) -> Option<Color> {
+        panel.value_role("Grid Colors: 1", Role::TEXT_INPUT).and_then(|value| Color::from_hex(&value))
+    }
+
     /// With another drawing in front, the grid colors keep showing through the profile of the drawing the dialog opened
     /// on, and a picker opened from one of them lists that drawing's swatches.
     #[test]
     fn grid_colors_show_through_their_own_drawings_profile() {
-        use crate::tests::panel_harness::{behind_an_srgb_drawing, previews_of, shows_hex};
+        use crate::tests::panel_harness::{behind_an_srgb_drawing, previews_of};
         use craft::color_ui::ui::ColorPickerDialog;
 
         if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_colors_show_through_their_own_drawings_profile") {
             return;
         }
-        let mut panel = wide_space_grid("#2a7b9d");
+        let mut panel = undrawn_wide_space_grid("#2a7b9d");
         let [own, front] = behind_an_srgb_drawing(&mut panel.app(), hex("#2a7b9d"));
-        panel.frame();
-        panel.frame();
-        assert!(previews_of(&mut panel, own) > 1, "the grid color's swatch and the grid preview");
-        assert_eq!(previews_of(&mut panel, front), 0, "nothing shows the color through the front drawing's profile");
-        assert_eq!([own, front].map(|color| shows_hex(&panel, color)), [true, false], "the grid color's hex field");
+        // The grid preview draws a texture of 2 × 2 cells, uploaded when the dialog first draws it.
+        let uploads: Vec<_> = (0..4).flat_map(|_| panel.paint_at(1.0).1).collect();
+        let tiles: Vec<_> = uploads
+            .iter()
+            .map(|(_, delta)| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image
+            })
+            .filter(|image| image.size == [2, 2])
+            .map(|image| image.pixels.clone())
+            .collect();
+        assert!(tiles.contains(&tile(&own.to_hex(), "#cccccc")), "the grid preview: {tiles:?}");
+        assert!(!tiles.contains(&tile(&front.to_hex(), "#cccccc")), "the grid preview: {tiles:?}");
+        assert_eq!([own, front].map(|color| previews_of(&mut panel, color) > 0), [true, false], "the grid color's swatch");
+        assert_eq!(first_grid_hex(&panel), Some(own));
 
         panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
         panel.frame();
@@ -979,7 +994,7 @@ mod tests {
     /// through that drawing's profile, and a picker opened from it reads its RGB numbers through the same profile.
     #[test]
     fn a_grid_colors_picker_keeps_the_closed_drawings_profile() {
-        use crate::tests::panel_harness::{behind_an_srgb_drawing, shows_hex};
+        use crate::tests::panel_harness::behind_an_srgb_drawing;
         use craft::color_ui::ui::ColorPickerDialog;
 
         if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_keeps_the_closed_drawings_profile") {
@@ -992,7 +1007,7 @@ mod tests {
         assert_eq!(panel.app().session.documents().len(), 1, "only the front drawing is left");
         panel.frame();
         panel.frame();
-        assert!(shows_hex(&panel, own), "the dialog keeps the closed drawing's color");
+        assert_eq!(first_grid_hex(&panel), Some(own), "the dialog keeps the closed drawing's color");
 
         panel.click_role("Grid Colors: 1", Role::COLOR_WELL);
         panel.frame();
