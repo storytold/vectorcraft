@@ -258,8 +258,8 @@ struct Fitter<'a> {
     /// The maximum total weight of additional copies.
     copy_weight_limit: usize,
     /// The instances, and the objects split around them, gone through to fit symbols, and the
-    /// objects measured where [`SymbolBoxes`] keeps no box. Fitting each symbol once goes through
-    /// no more objects than its art has.
+    /// objects measured where [`SymbolBoxes`] keeps no box. The first fit of a symbol adds no more
+    /// than the objects in its art, or twice that when its art is measured here.
     work: u64,
     /// The most `work` done.
     work_limit: u64,
@@ -467,7 +467,9 @@ impl<'a> Fitter<'a> {
         if !self.spend(sliced_art.as_ref().map_or(shows.instances.len(), |(_, pieces)| pieces.len())) {
             return None;
         }
-        let placed = sliced_art.map(|(map, pieces)| map.instance_transforms(&pieces)).filter(|placed| placed.len() == shows.instances.len());
+        let placed = sliced_art.map(|(map, pieces)| map.instance_transforms(&pieces));
+        debug_assert!(placed.as_ref().is_none_or(|placed| placed.len() == shows.instances.len()), "one transform for each instance in the art");
+        let placed = placed.filter(|placed| placed.len() == shows.instances.len());
         self.open.push(index);
         let shown = self.resolve_all(&shows, xf, placed.as_deref(), depth + 1);
         self.open.pop();

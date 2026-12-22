@@ -138,7 +138,8 @@ mod tests {
     fn a_copy_weighs_the_content_of_its_objects() {
         let plain = Node::path(NodeId(1), squares(50), Appearance::default());
         let default_appearance_weight = json(&plain.appearance);
-        assert!((200 + default_appearance_weight..=250 + default_appearance_weight).contains(&weight(&plain)), "{}", weight(&plain));
+        // Four anchors for each square, and the list of squares by its size in memory.
+        assert_eq!(weight(&plain), 200 + items::<SubPath>(50) + default_appearance_weight);
 
         let mut masked = plain.clone();
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(plain.clone(), true)));
