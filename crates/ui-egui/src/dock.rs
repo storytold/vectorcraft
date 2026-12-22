@@ -101,6 +101,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "paragraph"
                 | "pathfinder"
                 | "patternOptions"
+                | crate::panels::properties::QUICK_ACTIONS_ID
                 | "repeater"
                 | "stroke"
                 | "tabs"

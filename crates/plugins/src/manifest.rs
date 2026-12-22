@@ -258,6 +258,8 @@ pub enum PanelEvent {
     Selection,
     /// The active document or its persistent content changed.
     Document,
+    /// The application interface theme changed.
+    Theme,
 }
 
 impl Kind {
@@ -944,7 +946,7 @@ impl Manifest {
             let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
             if Event::parse(name).is_none() {
                 return Err(Error::Manifest(format!(
-                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed or document.changed"
+                    "`events` names an unknown event `{shown}`: use selection.changed, document.opened, document.saved, layer.changed, document.changed, document.activated or document.closed"
                 )));
             }
             if self.events.get(..i).is_some_and(|before| before.contains(name)) {
@@ -1034,7 +1036,12 @@ impl Manifest {
             p.spec.validate(k)?;
             p.ui.validate(self, i, k)?;
         }
-        if self.params.iter().filter(|(_, p)| p.ui.group.is_none()).count() > MAX_UNGROUPED {
+        let mut ungrouped = std::collections::HashMap::new();
+        for (_, p) in self.params.iter().filter(|(_, p)| p.ui.group.is_none()) {
+            *ungrouped.entry(p.ui.tab.as_deref()).or_insert(0usize) += 1;
+        }
+        let shared = ungrouped.remove(&None).unwrap_or_default();
+        if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
         }
         Ok(())

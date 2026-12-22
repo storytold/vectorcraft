@@ -9,6 +9,7 @@ pub mod action_select_object;
 pub mod action_set_options;
 pub mod action_stop;
 pub(crate) mod actions;
+pub(crate) mod artboard_guide_label;
 pub mod artboard_options;
 pub mod attributes_panel_options;
 pub mod blend_options;

@@ -927,6 +927,30 @@ fn insert_kashidas_shows_with_the_indic_options_and_reset_panel_turns_it_off() {
     assert_eq!(kashida(&app), vectorcraft_doc::text::Kashida::None);
 }
 
+#[test]
+fn insert_kashidas_shows_mixed_when_the_selected_paragraphs_differ() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _) = editing_text("One\nTwo");
+    app.session.prefs.show_indic_options = true;
+    app.ui.paragraph_hide_options = false;
+    select_range(&mut app, 0, 0);
+    format(&mut app, json!({"kashida": "short"}));
+    select_range(&mut app, 4, 4);
+    format(&mut app, json!({"kashida": "long"}));
+    select_range(&mut app, 0, 7);
+    assert_eq!(shared_para(&app, |p| p.kashida), None);
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 1000.0));
+    let shown = panel.value_role("Insert Kashidas", Role::COMBO_BOX);
+    assert_eq!(shown.as_deref(), Some("Mixed"), "mixed selection must not display any one preset");
+    panel.click_role("Insert Kashidas", Role::COMBO_BOX);
+    panel.click("Medium");
+    assert_eq!(shared_para(&panel.app(), |p| p.kashida), Some(Kashida::Medium));
+}
+
 /// The Bullets button makes the paragraphs the Type tool's selection touches a bulleted list
 /// with the dot and shows pressed; the arrow's presets pick another bullet, None turns the list
 /// off, Type › Bullets and Numbering › Apply Bullets applies a list, and Reset Panel turns it

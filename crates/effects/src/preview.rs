@@ -48,6 +48,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect, Shape, Vec2, union_opt};
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
+use vectorcraft_doc::hit::placed_within;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
 
 use crate::group::has_own_paint;
@@ -246,10 +247,12 @@ fn glyph_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> 
 }
 
 /// The box of `n`'s art, or of the art its geometry effects draw with `m.preview`. Symbol instances
-/// take from the allowance `drawn` has left, which the members of one object share.
+/// take from the allowance `drawn` has left, which the members of one object share. The keys of a
+/// blend in it count where the blend draws them.
 fn art_box_in(drawn: &Drawn, n: &Node, a: Affine, m: Measure) -> Option<Rect> {
     let art = if m.preview { drawn.drawn_art(n) } else { None };
-    art.as_ref().unwrap_or(n).transform_bounds_in(drawn.symbols, a, m.preview)
+    let shown = art.as_ref().unwrap_or(n);
+    placed_within(shown).as_ref().unwrap_or(shown).transform_bounds_in(drawn.symbols, a, m.preview)
 }
 
 /// The box of the ink of type `t`'s glyphs with its text space mapped by `a * t.xf`: the cached
@@ -1709,8 +1712,9 @@ fn trimmed_path_art(n: &Node) -> Option<Node> {
         if let Some((_, st)) = strokes.next_if(|(index, _)| *index == i)
             && let Some(region) = stroke::with_trimmed_outline(|| Some((stroke::outline_region(&path, rule, st), true)))
         {
-            let fill = AppearanceItem::Fill(FillLayer::new(item.paint().clone()));
-            let ap = Appearance { items: vec![fill], ..Appearance::default() };
+            let fill =
+                FillLayer { opacity: st.opacity, blend: st.blend, visible: st.visible, overprint: st.overprint, ..FillLayer::new(st.paint.clone()) };
+            let ap = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
             pieces.push(Arc::new(Node::path(n.id, region, ap)));
         } else {
             plain.appearance.items.push(item.clone());
@@ -2100,6 +2104,35 @@ mod tests {
             assert_eq!(visual_bounds(&symbols, &n), original);
             let a = Affine::rotate(0.5);
             assert_eq!(bounds_in(&symbols, &n, a), n.bounds_in(&symbols, a, true));
+        });
+    }
+
+    /// The fill that replaces a trimmed stroke keeps the stroke's opacity, blend mode, visibility and overprint.
+    #[test]
+    fn a_trimmed_stroke_outline_keeps_the_stroke_opacity_and_blend() {
+        use craft_geom::{FillRule, shapes::ellipse};
+        use vectorcraft_doc::color::{BlendMode, Color};
+
+        let path = ellipse(Rect::new(10.0, 10.0, 70.0, 70.0));
+        let mut st = StrokeLayer::new(Paint::solid(Color::BLACK), 150.0);
+        (st.opacity, st.blend, st.overprint) = (0.25, BlendMode::Multiply, true);
+        let mut n = Node::new(NodeId(1), NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false });
+        n.appearance.items.push(AppearanceItem::Stroke(st.clone()));
+
+        stroke::with_trim_inner_lobes(true, || {
+            let art = trimmed_path_art(&n).expect("the stroke is trimmed");
+            let mut fills = vec![];
+            art.walk(&mut |c| {
+                for item in &c.appearance.items {
+                    if let AppearanceItem::Fill(f) = item {
+                        fills.push(f.clone());
+                    }
+                }
+            });
+            assert_eq!(fills.len(), 1, "{fills:?}");
+            let f = &fills[0];
+            assert_eq!(f.paint, st.paint);
+            assert_eq!((f.opacity, f.blend, f.visible, f.overprint), (st.opacity, st.blend, st.visible, st.overprint));
         });
     }
 }
