@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes, TextObject,
 };
@@ -2085,8 +2086,8 @@ fn as_art_opts(
     Some(dressed(art, n))
 }
 
-/// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask and
-/// remaining (raster) effects.
+/// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask, mark
+/// of a graph's copy of a design and remaining (raster) effects.
 pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.name = n.name.clone();
     (art.visible, art.locked) = (n.visible, n.locked);
@@ -2097,6 +2098,9 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
     art.knockout = vectorcraft_doc::Knockout::Off;
     art.knockout_shape = n.knockout_shape;
     art.extras_mut().mask = n.extras().mask.clone();
+    if n.extras().graph_design_art {
+        art.extras_mut().graph_design_art = true;
+    }
     art.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
     art
 }
@@ -2282,11 +2286,12 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
 }
 
 /// Map every path under `art` (and its gradients), and every path in the art of the linked opacity
-/// masks of the objects under it, through the projective map `h`, curves split finely enough to
-/// follow it. The type and live objects in the art of those masks are outlined and evaluated
+/// masks of the objects under it and of the masks of a graph's copies of its designs
+/// ([`linking_design_masks`]), through the projective map `h`, curves split finely enough to follow
+/// it. The type and live objects in the art of those masks are outlined and evaluated
 /// first, using the symbols of `doc`.
 pub fn project_leaves(art: &mut Node, h: &craft_geom::Homography, doc: Option<&Document>) {
-    project_art(art, h, doc, false, None);
+    linking_design_masks(art, |art| project_art(art, h, doc, false, None));
 }
 
 /// Draw the symbol instances in `n` through `h` and call `projected` on each instance that moves.
@@ -2317,7 +2322,7 @@ pub fn project_leaves_reserving(art: &mut Node, h: &craft_geom::Homography, doc:
         refused.set(!accepted);
         accepted
     };
-    project_art(art, h, doc, false, Some(&charge));
+    linking_design_masks(art, |art| project_art(art, h, doc, false, Some(&charge)));
     !refused.get()
 }
 
@@ -2595,8 +2600,134 @@ fn each_inline_mut(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 /// `letters_box`, `art` is the outlines of type, and effects take their reference box from its
 /// letters when it holds inline graphics too ([`letter_bounds`]). Without `complete`, an
 /// evaluation that requires whole effects ([`crate::try_whole_effects`]) runs the same checks and
-/// fails.
+/// fails. The unlinked masks of a graph's copies of its designs in `art` take the effects as linked
+/// ones do ([`linking_design_masks`]).
 fn reshape_leaves_checked(
+    art: &mut Node,
+    fx: &[&Effect],
+    owner: &[Effect],
+    budget: Budget,
+    flags: (bool, bool, bool),
+    doc: Option<&Document>,
+    complete: Option<&mut bool>,
+) -> crate::Carry {
+    if fx.is_empty() {
+        return crate::Carry::default();
+    }
+    linking_design_masks(art, |art| {
+        if complete.is_none() && crate::requires_whole_effects() {
+            let mut full = true;
+            let carry = reshape_linked_leaves(art, fx, owner, budget, flags, doc, Some(&mut full));
+            if !full {
+                crate::note_incomplete_effect();
+            }
+            return carry;
+        }
+        reshape_linked_leaves(art, fx, owner, budget, flags, doc, complete)
+    })
+}
+
+/// Run `f` on `art` with the unlinked opacity masks of the graphs' copies of designs in it linked,
+/// so that they follow what `f` does to the art as linked masks do, then unlink them again. `art`
+/// is where [`MaskScope`] starts, and its own mask is left as it is. The masks are told by the ids
+/// of the objects they mask, which the copies that effects make share. In generated art, whose
+/// objects can share an id, a design's object with the id of one that has another mask gets an id
+/// of its own while `f` runs.
+fn linking_design_masks<T>(art: &mut Node, f: impl FnOnce(&mut Node) -> T) -> T {
+    let scope = MaskScope::default().at(art);
+    let mut masks = DesignMasks::default();
+    for c in art.children().into_iter().flatten() {
+        masks.find(c, scope);
+    }
+    if masks.design.is_empty() {
+        return f(art);
+    }
+    masks.others.retain(|id| masks.design.contains(id));
+    if !masks.others.is_empty() {
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            masks.used.insert(n.id);
+        });
+    }
+    for c in art.children_mut().into_iter().flatten() {
+        masks.link(Arc::make_mut(c), scope);
+    }
+    let out = f(art);
+    for c in art.children_mut().into_iter().flatten() {
+        masks.unlink(Arc::make_mut(c));
+    }
+    out
+}
+
+/// The masks [`linking_design_masks`] links.
+#[derive(Default)]
+struct DesignMasks {
+    /// The ids of the objects they mask.
+    design: HashSet<NodeId>,
+    /// The ids of objects with other masks.
+    others: HashSet<NodeId>,
+    /// Every id in the art, when an object in `design` needs an id of its own.
+    used: HashSet<NodeId>,
+    /// The ids given to objects for the time, with their own.
+    given: HashMap<NodeId, NodeId>,
+}
+
+impl DesignMasks {
+    /// List the masks of `n`, of everything under it and inside the art of those masks, where
+    /// `outer` is the scope around `n`.
+    fn find(&mut self, n: &Node, outer: MaskScope) {
+        let scope = outer.at(n);
+        if let Some(m) = n.extras().mask.as_deref() {
+            let ids = if !m.linked && scope.moves(m) { &mut self.design } else { &mut self.others };
+            ids.insert(n.id);
+            self.find(&m.art, scope.mask_art());
+        }
+        for c in n.children().into_iter().flatten() {
+            self.find(c, scope);
+        }
+    }
+
+    /// Link the masks of designs that [`Self::find`] lists.
+    fn link(&mut self, n: &mut Node, outer: MaskScope) {
+        let scope = outer.at(n);
+        let mut linked = false;
+        if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
+            linked = !m.linked && scope.moves(m);
+            m.linked |= linked;
+            self.link(Arc::make_mut(&mut m.art), scope.mask_art());
+        }
+        if linked && self.others.contains(&n.id) {
+            let mut id = u64::MAX - self.given.len() as u64;
+            while !self.used.insert(NodeId(id)) {
+                id -= 1;
+            }
+            self.given.insert(NodeId(id), n.id);
+            n.id = NodeId(id);
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.link(Arc::make_mut(c), scope);
+        }
+    }
+
+    /// Undo [`Self::link`] in `n`, and in every copy of what it linked there.
+    fn unlink(&self, n: &mut Node) {
+        let given = self.given.get(&n.id).copied();
+        let linked = given.is_some() || (self.design.contains(&n.id) && !self.others.contains(&n.id));
+        if let Some(id) = given {
+            n.id = id;
+        }
+        if let Some(m) = n.extras_if_any().and_then(|x| x.mask.as_mut()) {
+            m.linked &= !linked;
+            self.unlink(Arc::make_mut(&mut m.art));
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            self.unlink(Arc::make_mut(c));
+        }
+    }
+}
+
+/// [`reshape_leaves_checked`] of art whose masks are linked where they follow the art, with
+/// `complete` where the evaluation requires whole effects.
+fn reshape_linked_leaves(
     art: &mut Node,
     fx: &[&Effect],
     owner: &[Effect],
@@ -2605,18 +2736,7 @@ fn reshape_leaves_checked(
     doc: Option<&Document>,
     mut complete: Option<&mut bool>,
 ) -> crate::Carry {
-    if complete.is_none() && crate::requires_whole_effects() {
-        let mut full = true;
-        let carry = reshape_leaves_checked(art, fx, owner, budget, (apart, rows, letters_box), doc, Some(&mut full));
-        if !full {
-            crate::note_incomplete_effect();
-        }
-        return carry;
-    }
     let mut whole = crate::Carry::default();
-    if fx.is_empty() {
-        return whole;
-    }
     // An unavailable plug-in would be dropped even if the art has no paths on which to run it.
     if let Some(complete) = complete.as_deref_mut()
         && fx.iter().any(|e| {
@@ -2824,8 +2944,8 @@ impl Step<'_> {
             }
         }
         // The ids of the paths that kept their shape (past the budget), and their places in the
-        // order [`for_each_leaf`] visits the paths; and the ids of the paths whose linked masks
-        // moved with them as they were transformed as objects.
+        // order [`for_each_leaf`] visits the paths; and the ids of the leaves transformed as
+        // objects, whose linked masks move with them.
         let mut kept_ids = HashSet::new();
         let mut kept_leaves = HashSet::new();
         let mut leaf_at = 0usize;
@@ -3036,8 +3156,8 @@ impl Step<'_> {
 
     /// Run the effect over the art of the linked opacity mask of `n` (with `own`) and of each path,
     /// compound path, group and layer under it, with the art's reference box, as the paths the mask
-    /// covers take it: the mask moves and bends with what it masks. The mask of an object
-    /// transformed as an object moved with it already and is left as it is. A mask stays as it was
+    /// covers take it: the mask moves and bends with what it masks. The mask of a leaf transformed
+    /// as an object moves with it and needs no separate reshape. A mask stays as it was
     /// past [`vectorcraft_doc::depth::MAX_DEPTH`] masks inside masks, and for the reasons
     /// [`Step::reshape_own_mask`] gives. Returns whether a mask stayed for one of those reasons.
     fn reshape_masks(&self, n: &mut Node, own: bool, skip: &Skip, max: Budget, used: &mut Budget, depth: usize) -> bool {
@@ -3056,12 +3176,13 @@ impl Step<'_> {
     }
 
     /// Run the effect over the art of the linked opacity mask of `n` itself, when `n` is a path,
-    /// compound path, group or layer that `skip` does not list as moved. The mask stays as it was
-    /// when a path it masks kept its shape, and when its own art could not take the effect whole: a
-    /// path in it would keep its shape, its copies would stop short, or a mask inside it would stay
+    /// compound path, group or layer whose mask does not move with an object transform
+    /// ([`moved_as_leaf`]). The mask stays as it is when a path it masks keeps its shape, and when
+    /// its own art cannot take the effect whole: a path in it would keep its shape, its copies
+    /// would stop short, or a mask inside it would stay
     /// (no mask is left half moved). Returns whether the mask stayed for one of those reasons.
     fn reshape_own_mask(&self, n: &mut Node, skip: &Skip, max: Budget, used: &mut Budget, depth: usize) -> bool {
-        if depth >= vectorcraft_doc::depth::MAX_DEPTH || !reshapes_mask_of(n) || skip.moved.contains(&n.id) {
+        if depth >= vectorcraft_doc::depth::MAX_DEPTH || !reshapes_mask_of(n) || moved_as_leaf(n, skip.moved) {
             return false;
         }
         let stays = holds_any(n, skip.kept);
@@ -3090,11 +3211,18 @@ impl Step<'_> {
     }
 }
 
-/// The objects whose linked masks [`Step::reshape_masks`] leaves as they are: those transformed
-/// as objects (`moved`), and those holding a path that kept its shape (`kept`).
+/// The ids of leaves transformed as objects (`moved`), and of paths that keep their shape (`kept`).
+/// [`Step::reshape_masks`] leaves the linked masks of moved leaves and objects holding kept paths
+/// as they are.
 struct Skip<'a> {
     moved: &'a HashSet<NodeId>,
     kept: &'a HashSet<NodeId>,
+}
+
+/// Does `n` carry its mask through a leaf's object transform? A group or layer can share an id
+/// with a transformed member, but its own mask takes the effect separately.
+fn moved_as_leaf(n: &Node, moved: &HashSet<NodeId>) -> bool {
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && moved.contains(&n.id)
 }
 
 /// Is `n` an object whose linked opacity mask a geometry effect on the art it is in reshapes with
@@ -3252,8 +3380,8 @@ fn scale_unfollowed(e: &mut Effect, s: f64) {
 /// and strokes'. `up` is what the Transform effects of the groups between an object and the art do
 /// to the object's effects. A Transform effect of an object's own that makes copies or moves at
 /// random leaves the effects it holds back as they are, so those follow `a` and the groups' maps
-/// alone. The linked opacity mask of an object that took the effect as an object (in `moved`, and
-/// every image and symbol instance) moved with it, so the raster effects in the mask's art follow
+/// alone. The linked opacity mask of a leaf that takes the effect as an object ([`moved_as_leaf`]),
+/// or of an image or symbol instance, moves with it, so the raster effects in the mask's art follow
 /// `a` as those of a mask that takes the effect as art do ([`Step::reshape_masks`]); `moved` is
 /// `None` inside such a mask's art, where every linked mask moved. The walk reaches the groups and
 /// layers that [`for_each_leaf`] made the art's own, so it copies nothing. Returns whether a path in
@@ -3262,7 +3390,7 @@ fn follow_art(n: &mut Node, a: Affine, kept: &HashSet<NodeId>, moved: Option<&Ha
     if n.is_guide() {
         return false;
     }
-    if moved.is_none_or(|moved| moved.contains(&n.id)) || is_placed(n) {
+    if moved.is_none_or(|moved| moved_as_leaf(n, moved)) || is_placed(n) {
         follow_moved_mask(n, a, depth);
     }
     // What the object's own Transform effects then do to its fills' and strokes' effects and its

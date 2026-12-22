@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, CubicBez, ParamCurve, PathData, PathEl, Point, Rect, SubPath, Vec2};
 use kurbo::ParamCurveNearest;
+use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind, StrokeLayer};
 
 use crate::track::{Rng, Track, normal, tracks, tracks_at};
@@ -44,6 +45,8 @@ struct Warp<'a> {
     width_scale: f64,
     breaks: &'a [f64],
     source_origin: Vec2,
+    /// Which opacity masks bend with the art they mask.
+    scope: MaskScope,
 }
 
 /// Bend every path under `n` through `f`. Each art segment comes out as cubics that follow it
@@ -53,8 +56,10 @@ struct Warp<'a> {
 /// is longer than `max_du` along x, as it always was. Both routes also split the art where it
 /// crosses each of `breaks` (art x, in order), so a turn of the map there is not stepped over.
 /// Stroke widths scale by `width_scale`. Text, images and symbol instances can't bend and are
-/// dropped. The art of a linked opacity mask bends with the object it masks.
+/// dropped. The art of a linked opacity mask, and of any mask of a design's copy in a graph
+/// ([`MaskScope`]), bends with the object it masks.
 fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Node> {
+    let warp = Warp { scope: warp.scope.at(n), ..warp };
     let mut out = n.clone();
     out.appearance.scale_strokes(warp.width_scale);
     // Non-affine warps leave positioned gradients in source space. Move them into the
@@ -79,18 +84,19 @@ fn warp_node(n: &Node, f: &dyn Fn(Point) -> Point, warp: Warp<'_>) -> Option<Nod
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| warp_node(art, f, warp));
+    map_mask(&mut out, warp.scope, |art, scope| warp_node(art, f, Warp { scope, ..warp }));
     Some(out)
 }
 
-/// Replace the art of `n`'s linked opacity mask, if it has one, with what `map` makes of it. Where
-/// `map` draws nothing, the mask's art becomes an empty group.
-fn map_mask(n: &mut Node, map: impl FnOnce(&Node) -> Option<Node>) {
+/// Replace the art of `n`'s opacity mask, if it has one that follows `n` in `scope`, with what
+/// `map` makes of it in the scope of that art. Where `map` draws nothing, the mask's art becomes an
+/// empty group.
+fn map_mask(n: &mut Node, scope: MaskScope, map: impl FnOnce(&Node, MaskScope) -> Option<Node>) {
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && m.linked
+        && scope.moves(m)
     {
         let id = m.art.id;
-        m.art = Arc::new(map(&m.art).unwrap_or_else(|| Node::group(id, vec![])));
+        m.art = Arc::new(map(&m.art, scope.mask_art()).unwrap_or_else(|| Node::group(id, vec![])));
     }
 }
 
@@ -480,16 +486,18 @@ fn affine_fit(f: &dyn Fn(Point) -> Point, b: Rect, tol: f64) -> Option<Affine> {
 /// Everything else matches [`warp_node`] deliberately, so curves are the only difference between
 /// the two routes: the same node kinds are kept and the rest dropped, `live` is cleared on every
 /// path, an empty path or a group left with no children is dropped, and strokes are scaled by
-/// `width_scale` at every level rather than by the transform's own factor, the art of linked
-/// opacity masks included.
+/// `width_scale` at every level rather than by the transform's own factor, the art of the opacity
+/// masks that move with the art included.
 fn affine_node(n: &Node, a: Affine, width_scale: f64) -> Option<Node> {
-    let mut out = prepared(n, width_scale)?;
+    let mut out = prepared(n, width_scale, MaskScope::default())?;
     out.transform(a, false);
     Some(out)
 }
 
 /// The part of [`affine_node`] that mirrors [`warp_node`]'s walk, before the single transform.
-fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
+/// `outer` is the scope around `n`.
+fn prepared(n: &Node, width_scale: f64, outer: MaskScope) -> Option<Node> {
+    let scope = outer.at(n);
     let mut out = n.clone();
     out.appearance.scale_strokes(width_scale);
     match &mut out.kind {
@@ -500,7 +508,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
             }
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } => {
-            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale)).map(Arc::new).collect();
+            let kids: Vec<Arc<Node>> = children.iter().filter_map(|c| prepared(c, width_scale, scope)).map(Arc::new).collect();
             if kids.is_empty() {
                 return None;
             }
@@ -508,7 +516,7 @@ fn prepared(n: &Node, width_scale: f64) -> Option<Node> {
         }
         _ => return None,
     }
-    map_mask(&mut out, |art| prepared(art, width_scale));
+    map_mask(&mut out, scope, |art, scope| prepared(art, width_scale, scope));
     Some(out)
 }
 
@@ -543,6 +551,7 @@ fn bend(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64) -> Option<N
             width_scale: cross.abs(),
             breaks: &[],
             source_origin: t.source_origin,
+            scope: MaskScope::default(),
         },
     )
 }
@@ -559,7 +568,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
         t.map(s, (p.y - cy) * cross * widen(s))
     };
     let factor = |n: &Node| n.geometric_bounds().map_or(1.0, |r| widen(along.at(r.center().x - x0)));
-    let art = widen_strokes(art, &factor);
+    let art = widen_strokes(art, &factor, MaskScope::default());
     let scale = along.max_scale().max(cross.abs()).max(1e-6);
     let flat_tol = tolerance(b.height().max(b.width()) * scale) / scale;
     // A change of `dw` in `widen` moves the art's top and bottom edges `dw × reach` across.
@@ -578,6 +587,7 @@ fn bend_widened(t: &Track, art: &Node, b: Rect, along: AlongMap, cross: f64, wid
             width_scale: cross.abs(),
             breaks: &breaks,
             source_origin: t.source_origin,
+            scope: MaskScope::default(),
         },
     )
 }
@@ -615,14 +625,15 @@ fn pen_breaks(marks: &[f64], (s0, s1): (f64, f64), widen: &dyn Fn(f64) -> f64, t
 }
 
 /// `n` with the strokes of it and of everything inside it scaled by `factor` of the object they
-/// belong to.
-fn widen_strokes(n: &Node, factor: &dyn Fn(&Node) -> f64) -> Node {
+/// belong to. `outer` is the scope around `n`.
+fn widen_strokes(n: &Node, factor: &dyn Fn(&Node) -> f64, outer: MaskScope) -> Node {
+    let scope = outer.at(n);
     let mut out = n.clone();
     out.appearance.scale_strokes(factor(n));
     if let NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Compound { children, .. } = &mut out.kind {
-        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor))).collect();
+        *children = children.iter().map(|c| Arc::new(widen_strokes(c, factor, scope))).collect();
     }
-    map_mask(&mut out, |art| Some(widen_strokes(art, factor)));
+    map_mask(&mut out, scope, |art, scope| Some(widen_strokes(art, factor, scope)));
     out
 }
 
@@ -1191,7 +1202,8 @@ fn auto_corner(t: &Track, i: usize, source: CornerSource, side: &(Node, Rect), k
     let s = if tw > 1e-9 { len / tw } else { 1.0 };
     let max_du = MAX_SEG / (2.0 * k * s.max(1.0));
     let warp = |f: &dyn Fn(Point) -> Point| {
-        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin: t.source_origin })
+        let (source_origin, scope) = (t.source_origin, MaskScope::default());
+        warp_node(art, f, Warp { flat_tol, max_du, doc_tol: flat_tol * k, width_scale: k, breaks: &[], source_origin, scope })
     };
     // Art point → (distance along from the left edge, stretched to `len`, and offset across).
     let along = move |q: Point| {
@@ -1671,7 +1683,15 @@ mod tests {
             let out = warp_node(
                 &tile,
                 &counted,
-                Warp { flat_tol: 0.25, max_du: 1.5, doc_tol: 0.25, width_scale: 1.0, breaks: &[], source_origin: Vec2::ZERO },
+                Warp {
+                    flat_tol: 0.25,
+                    max_du: 1.5,
+                    doc_tol: 0.25,
+                    width_scale: 1.0,
+                    breaks: &[],
+                    source_origin: Vec2::ZERO,
+                    scope: MaskScope::default(),
+                },
             );
             assert!(calls.get() <= allowed, "map {i} was called {} times, {allowed} allowed", calls.get());
             match (i, &out) {
@@ -1726,6 +1746,29 @@ mod tests {
             let mask = out.extras().mask.as_ref().expect("the mask is kept");
             assert_eq!(mask.art.kind, out.kind, "{name} run, widened: the mask's art bends with the art");
             assert_eq!(mask.art.appearance, out.appearance, "{name} run, widened: the mask's strokes narrow with the art's");
+
+            // In a graph, a copy of a design takes its unlinked masks along; outside one it does not.
+            for in_graph in [true, false] {
+                let mut copy = masked(false);
+                copy.extras_mut().graph_design_art = true;
+                let mut graph = Node::group(NodeId(2), vec![Arc::new(copy)]);
+                graph.extras_mut().graph = in_graph.then(Default::default);
+                for (how, out) in [
+                    ("bent", bend(t, &graph, b, along, 2.0)),
+                    ("widened", bend_widened(t, &graph, b, along, 2.0, &|_| 0.5, &[])),
+                ] {
+                    let out = out.expect("the graph is drawn");
+                    let copy = &out.children().expect("a group")[0];
+                    let mask = copy.extras().mask.as_ref().expect("the mask is kept");
+                    let what = format!("{name} run, {how}, in a graph: {in_graph}");
+                    assert!(!mask.linked, "{what}: the mask stays unlinked");
+                    if in_graph {
+                        assert_eq!((&mask.art.kind, &mask.art.appearance), (&copy.kind, &copy.appearance), "{what}: the mask follows the copy");
+                    } else {
+                        assert_eq!(*mask.art, stroked(1), "{what}: the mask stays");
+                    }
+                }
+            }
         }
         assert_eq!(anchors_of(&masked(true)), 8, "the anchor budget counts the mask's art");
     }

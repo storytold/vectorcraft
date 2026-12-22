@@ -466,13 +466,13 @@ fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, 
     }
 }
 
-/// Which opacity masks [`Node::transform`] moves with an object, for a walk from the object it
-/// transforms down through its children and mask art. It moves the linked masks and, in a graph,
-/// every mask of the copies of its marker and column designs: a graph draws a design's art and
-/// masks together, so a copy's unlinked masks stay unlinked and follow the graph. A copy outside a
-/// graph (the graph was ungrouped) and a copy transformed on its own leave their unlinked masks in
-/// place, as other objects do.
-#[derive(Clone, Copy, Debug, Default)]
+/// Which opacity masks [`Node::transform`], an envelope, a geometry effect and Free Distort move
+/// or bend with an object, for a walk from the object they apply to down through its children and
+/// mask art. They take the linked masks and, in a graph, every mask of the copies of its marker and
+/// column designs: a graph draws a design's art and masks together, so a copy's unlinked masks stay
+/// unlinked and follow the graph. A copy outside a graph (the graph was ungrouped) and a copy
+/// changed on its own leave their unlinked masks in place, as other objects do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskScope {
     /// The objects around are in a graph.
     graph: bool,
