@@ -132,3 +132,27 @@ fn nested_instances_are_measured_once_a_symbol() {
     assert!(got.is_some(), "the image is found");
     assert!(visits <= 2 * objects as u64, "{visits} visits for {objects} objects");
 }
+
+/// Many enlarged instances of a 9-slice symbol, in the output and outside it, measure the
+/// symbol's art a bounded number of times, not once an instance: its cells come from the art box
+/// the walk keeps.
+#[test]
+fn instances_of_a_9_slice_symbol_measure_its_art_once() {
+    let mut d = Document::new(16.0, 16.0);
+    let frame = rect(&mut d, Rect::new(0.0, 0.0, 4.0, 4.0));
+    let corner = image(&mut d, 4, Affine::scale(0.25));
+    let art = group(&mut d, vec![frame, corner], false);
+    add_symbol(&mut d, "Frame", art);
+    d.set_symbol_nine_slice("Frame", SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25));
+    for i in 0..200 {
+        // Every other one far outside the 16 × 16 output.
+        let at = if i % 2 == 0 { (0.0, 0.0) } else { (1000.0 + f64::from(i), 0.0) };
+        let n = instance(&mut d, "Frame", Affine::translate(at) * Affine::scale(2.0));
+        place(&mut d, n);
+    }
+    let before = vectorcraft_doc::art_boxes_measured();
+    let got = finest(&d);
+    let measured = vectorcraft_doc::art_boxes_measured() - before;
+    assert!(got.is_some(), "the corners' images are found");
+    assert!(measured <= 4, "the symbol's art measured {measured} times for 200 instances");
+}

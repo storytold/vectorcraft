@@ -1150,7 +1150,6 @@ thread_local! {
 /// 9-slice guides: those are cut by the transform they end up placed with, so their art is
 /// measured through the cells of each instance, as drawing places it.
 pub(crate) struct FineImages<'a> {
-    doc: &'a Document,
     boxes: SymbolBoxes<'a>,
     templates: bool,
     /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
@@ -1168,7 +1167,6 @@ impl<'a> FineImages<'a> {
     /// was cancelled. Template layers count only when `templates` draws them.
     pub(crate) fn finest(doc: &'a Document, view: Affine, w: u32, h: u32, templates: bool) -> Option<f64> {
         let mut walk = FineImages {
-            doc,
             boxes: doc.symbol_boxes().quick(),
             templates,
             symbols: HashMap::default(),
@@ -1230,9 +1228,10 @@ impl<'a> FineImages<'a> {
     /// Adds the images of an instance of symbol `name` that `xf` places in the document.
     fn instance(&mut self, name: &'a str, view: Affine, xf: Affine, clip: Rect, depth: usize, found: &mut Option<Fine>) {
         let Some(sym) = self.boxes.symbol(name) else { return };
-        if let Some(map) = self.doc.symbol_slice_map(name, xf) {
+        // The boxes keep the art's box, so an instance measures nothing again.
+        if let Some(map) = self.boxes.slice_map(name, xf) {
             // Each cell places its part of the art at its own scale.
-            if let Some(b) = sym.art.geometric_bounds_with(&self.boxes)
+            if let Some(b) = self.boxes.art_bounds(name)
                 && !rects_overlap(view.transform_rect_bbox(map.placement_bounds(b)), clip)
             {
                 return;
