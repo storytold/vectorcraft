@@ -738,8 +738,9 @@ fn runs_without_params(params: &str) -> bool {
     params.starts_with('{') && !names_a_required_field(params)
 }
 
-/// Does the editor list `e` under `overrides`? An entry that [`needs_a_value`] is listed only while
-/// the user has given it a shortcut (a hold alone is none).
+/// Do `shortcuts.list` and [`export_sections`] list `e` under `overrides`? An entry that
+/// [`needs_a_value`] is listed only while the user has given it a shortcut (a hold alone is none).
+/// The dialog's table lists it without one too.
 fn listed(overrides: &Overrides, e: &Entry) -> bool {
     !needs_a_value(&e.key)
         || overrides.get(&stored_key(&e.key)).is_some_and(|texts| texts.iter().any(|t| Trigger::parse(t).is_ok_and(|t| !t.is_hold())))
@@ -1186,8 +1187,8 @@ fn shown_bindings(keymap: &Keymap, key: &str) -> String {
 
 /// Export Text's rows in sections, for the shortcut sheet and the CSV file: Tools, then one section
 /// per top-level menu in the order the dialog first lists a command of it, with the names and
-/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. Every row
-/// the dialog lists is there, with an empty shortcut when it has none.
+/// shortcuts of `keymap` as the dialog shows them, each name without its top-level menu. A row
+/// without a shortcut is there with an empty one, unless its command needs a value.
 pub fn export_sections(keymap: &Keymap) -> Vec<crate::shortcut_sheet::Section> {
     use crate::shortcut_sheet::{Row, Section};
     let snapshot = snapshot();
