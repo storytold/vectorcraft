@@ -102,6 +102,160 @@ fn gradient_swatches_keep_their_stop_links_and_follow_edits() {
     assert_eq!(g.gradient, sw.gradient);
 }
 
+/// Existing imported mixed-ink display colors survive stop geometry/opacity edits, but a new color is resolved normally.
+#[test]
+fn editing_a_gradient_swatch_preserves_unchanged_mixed_ink_display_colors() {
+    let (mut s, _) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Mixed", "gradient": ink_to_white(40.0)}));
+    let mixed = Color::cmyk(0.3, 0.4, 0.0, 0.0);
+    let second = Color::cmyk(0.1, 0.4, 0.0, 0.0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Paint::Gradient(g) = &mut d.swatch_mut("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    g.gradient.stops[0].color = mixed;
+    // Imported fractional tints can change bits after the documented percent serialization.
+    g.gradient.stops[0].tint = 0.007;
+    assert_ne!((f64::from(g.gradient.stops[0].tint * 100.0) / 100.0) as f32, g.gradient.stops[0].tint);
+    g.gradient.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
+    let mut other = g.gradient.stops[0].clone();
+    other.color = second;
+    // Identical ink metadata can have distinct imported display colors. Reordering must keep each supplied color.
+    other.plates = g.gradient.stops[0].plates;
+    other.offset = 0.5;
+    g.gradient.stops.insert(1, other);
+    let mut draft = g.as_ref().clone();
+    draft.gradient.stops[0].offset = 0.75;
+    draft.gradient.stops[0].opacity = 0.4;
+    let mut params = vectorcraft_tools::params::gradient_params(&draft);
+    // Invalid source indices are absent for matching purposes.
+    params["stops"][0]["sourceStop"] = json!(999);
+    params["stops"][1]["sourceStop"] = json!(null);
+    // Another valid stop only names its swatch: that should not affect the two explicit mixed colors.
+    params["stops"][2].as_object_mut().unwrap().remove("color");
+    params["stops"][2]["swatch"] = json!("White");
+    run(&mut s, "swatch.edit", json!({"name": "Mixed", "paint": {"gradient": params, "keepModel": true}}));
+    let Paint::Gradient(edited) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!((edited.gradient.stops[0].color, edited.gradient.stops[0].plates), (second, Some([0.3, 0.0, 0.0, 0.0])));
+    assert_eq!(
+        (edited.gradient.stops[1].color, edited.gradient.stops[1].plates, edited.gradient.stops[1].opacity),
+        (mixed, Some([0.3, 0.0, 0.0, 0.0]), 0.4)
+    );
+    assert_eq!(edited.gradient.stops[1].swatch.as_deref(), Some("Ink"));
+    // The spot tint changes, while the independent cyan plate stays at its original amount.
+    let mut tint_draft = edited.as_ref().clone();
+    tint_draft.gradient.stops[0].tint = 0.6;
+    let mixed_at_new_tint = Color::cmyk(0.3, 0.6, 0.0, 0.0);
+    tint_draft.gradient.stops[0].color = mixed_at_new_tint;
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&tint_draft), "keepModel": true}}),
+    );
+    let Paint::Gradient(tinted) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    let stop = &tinted.gradient.stops[0];
+    assert_eq!((stop.color, stop.tint, stop.plates), (mixed_at_new_tint, 0.6, Some([0.3, 0.0, 0.0, 0.0])));
+    assert_eq!(tinted.gradient.stops[1].color, mixed);
+    let mut reused = tinted.as_ref().clone();
+    reused.gradient.stops[1].tint = 0.6;
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&reused), "keepModel": true}}),
+    );
+    let Paint::Gradient(reused) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(reused.gradient.stops[0].color, mixed_at_new_tint);
+    assert_eq!(reused.gradient.stops[1].color, mixed_at_new_tint);
+    // Two imported stops can share their display color at different tints. Keep the old
+    // occurrence at its own offset and recompute the stop that changes to its tint.
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Paint::Gradient(g) = &mut d.swatch_mut("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    g.gradient.stops[0].tint = 0.4;
+    g.gradient.stops[0].color = mixed;
+    g.gradient.stops[1].color = mixed;
+    let mut same_color = g.as_ref().clone();
+    same_color.gradient.stops[0].tint = 0.6;
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&same_color), "keepModel": true}}),
+    );
+    let Paint::Gradient(reused) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(reused.gradient.stops[0].color, mixed_at_new_tint);
+    assert_eq!(reused.gradient.stops[1].color, mixed);
+    let mut changed = reused.as_ref().clone();
+    // A different explicit color with the same ink metadata is not one of the preserved imported colors.
+    changed.gradient.stops[0].color = Color::cmyk(0.8, 0.4, 0.0, 0.0);
+    changed.gradient.stops[1].set_color(Color::rgb8(10, 20, 30), None);
+    run(
+        &mut s,
+        "swatch.edit",
+        json!({"name": "Mixed", "paint": {"gradient": vectorcraft_tools::params::gradient_params(&changed), "keepModel": true}}),
+    );
+    let Paint::Gradient(recolored) = &doc(&s).swatch("Mixed").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(recolored.gradient.stops[1].color, Color::rgb8(10, 20, 30));
+    assert_eq!(recolored.gradient.stops[1].swatch, None);
+    assert_eq!(recolored.gradient.stops[1].plates, None);
+    assert_eq!(recolored.gradient.stops[0].color, INK.tinted(recolored.gradient.stops[0].tint), "a new explicit color resolves normally");
+    assert_eq!(recolored.gradient.stops[0].plates, Some([0.3, 0.0, 0.0, 0.0]));
+}
+
+#[test]
+fn a_copied_mixed_ink_stop_preserves_the_imported_color() {
+    for relocate_original in [false, true] {
+        let (mut s, _) = setup();
+        run(&mut s, "swatch.new", json!({"name": "Mixed Copy", "gradient": ink_to_white(40.0)}));
+        let imported = Color::cmyk(0.3, 0.1, 0.0, 0.0);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Paint::Gradient(g) = &mut d.swatch_mut("Mixed Copy").unwrap().paint else { panic!("gradient swatch") };
+        g.gradient.stops[0].color = imported;
+        g.gradient.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
+        let mut draft = g.as_ref().clone();
+        let mut copy = draft.gradient.stops[0].clone();
+        copy.offset = 0.5;
+        let copy_index = if relocate_original {
+            draft.gradient.stops[0].offset = 0.75;
+            draft.gradient.stops.insert(0, copy);
+            0
+        } else {
+            draft.gradient.stops.insert(1, copy);
+            1
+        };
+        let mut params = vectorcraft_tools::params::gradient_params(&draft);
+        params["stops"][copy_index]["sourceStop"] = json!(0);
+        run(&mut s, "swatch.edit", json!({"name": "Mixed Copy", "paint": {"gradient": params, "keepModel": true}}));
+        let Paint::Gradient(edited) = &doc(&s).swatch("Mixed Copy").unwrap().paint else { panic!("gradient swatch") };
+        for stop in &edited.gradient.stops[..2] {
+            assert_eq!((stop.color, stop.plates), (imported, Some([0.3, 0.0, 0.0, 0.0])));
+        }
+    }
+}
+
+#[test]
+fn a_sourced_tint_change_does_not_take_another_stops_imported_color() {
+    let (mut s, _) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Mixed Source", "gradient": ink_to_white(40.0)}));
+    let imported = Color::cmyk(0.3, 0.4, 0.0, 0.0);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Paint::Gradient(g) = &mut d.swatch_mut("Mixed Source").unwrap().paint else { panic!("gradient swatch") };
+    g.gradient.stops[0].color = imported;
+    g.gradient.stops[0].plates = Some([0.3, 0.0, 0.0, 0.0]);
+    let mut other = g.gradient.stops[0].clone();
+    other.offset = 0.5;
+    other.tint = 0.6;
+    g.gradient.stops.insert(1, other);
+    let mut draft = g.as_ref().clone();
+    draft.gradient.stops[0].offset = 0.75;
+    draft.gradient.stops[0].tint = 0.6;
+    draft.gradient.stops[1].offset = 0.0;
+    draft.gradient.stops.swap(0, 1);
+    let mut params = vectorcraft_tools::params::gradient_params(&draft);
+    params["stops"][0]["sourceStop"] = json!(1);
+    params["stops"][1]["sourceStop"] = json!(0);
+    run(&mut s, "swatch.edit", json!({"name": "Mixed Source", "paint": {"gradient": params, "keepModel": true}}));
+    let Paint::Gradient(edited) = &doc(&s).swatch("Mixed Source").unwrap().paint else { panic!("gradient swatch") };
+    assert_eq!(edited.gradient.stops[0].color, imported);
+    assert_eq!(edited.gradient.stops[1].color, Color::cmyk(0.3, 0.6, 0.0, 0.0));
+}
+
 #[test]
 fn spot_stops_separate_on_their_plate() {
     let (mut s, id) = setup();

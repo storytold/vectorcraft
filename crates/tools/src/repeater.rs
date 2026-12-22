@@ -8,14 +8,16 @@
 //! [`RepeaterHandles`] are the controls the Selection tool shows on a single selected Repeater:
 //! one in the gap between the center cell and its neighbor down and across sets the spacing, one on
 //! the center cell's neighbor below sets Shift X and one on its neighbor to the right sets
-//! Shift Y. A drag previews `object.repeater.options` and commits as one undo step. They are not
-//! shown with Fixed Tile Count on, where the steps follow the boundary's size.
+//! Shift Y. A drag previews `object.repeater.options` and commits as one undo step. With Shift held,
+//! the spacing control changes both spacings by the same distance, each down to its own shortest
+//! step. The controls are not shown with Fixed Tile Count on, where the steps follow the
+//! boundary's size.
 use std::{cell::RefCell, sync::Arc};
 
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGeometry, RepeaterGrid};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Selection};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -43,7 +45,11 @@ pub enum RepeaterPart {
 #[derive(Clone, Debug)]
 pub struct RepeaterHandles {
     pub id: NodeId,
-    grid: RepeaterGrid,
+    /// The grid dimensions, spacing and shift percentages at the time the handles were measured.
+    extent: Vec2,
+    space: Vec2,
+    shift: Vec2,
+    step: Vec2,
     /// Grid coordinates to the document.
     frame: craft_geom::Affine,
     pub spacing_at: Point,
@@ -59,8 +65,14 @@ impl RepeaterHandles {
         Self::with_drag(doc, selection, None)
     }
 
-    /// The current controls, keeping their press-time separation during a shift drag.
-    pub fn with_drag(doc: &Document, selection: &Selection, drag: Option<&RepeaterDrag>) -> Option<Self> {
+    /// Whether the selection is a Repeater that gets controls. This leaves out the boundary's
+    /// measurement, which [`Self::of`] adds.
+    pub fn offered(doc: &Document, selection: &Selection) -> bool {
+        Self::selected(doc, selection).is_some()
+    }
+
+    /// The single editable grid Repeater selected whole, with valid options and Fixed Tile Count off.
+    fn selected<'a>(doc: &'a Document, selection: &Selection) -> Option<(NodeId, &'a RepeatSpec, &'a RepeaterGrid)> {
         let [id] = selection.objects.as_slice() else { return None };
         if !selection.anchors.is_empty() || !selection.segments.is_empty() {
             return None;
@@ -68,23 +80,30 @@ impl RepeaterHandles {
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Repeater(grid) = &spec.kind else { return None };
-        if grid.geometry != RepeaterGeometry::Grid || !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
-            return None;
-        }
+        let shown = grid.geometry == RepeaterGeometry::Grid && grid.valid() && !grid.fixed_tile_count && doc.is_editable(*id);
+        shown.then_some((*id, spec, grid))
+    }
+
+    /// The current controls, keeping their press-time separation during a shift drag.
+    pub fn with_drag(doc: &Document, selection: &Selection, drag: Option<&RepeaterDrag>) -> Option<Self> {
+        let (id, spec, grid) = Self::selected(doc, selection)?;
         let frame = spec.repeater_frame()?;
         let step = grid.step();
         let mut shift_x = Point::new(grid.shift_x / 100.0 * step.x, step.y);
         let mut shift_y = Point::new(step.x, grid.shift_y / 100.0 * step.y);
         let separate_shifts = drag
-            .filter(|d| d.handles.id == *id && matches!(d.part, RepeaterPart::ShiftX | RepeaterPart::ShiftY))
+            .filter(|d| d.handles.id == id && matches!(d.part, RepeaterPart::ShiftX | RepeaterPart::ShiftY))
             .map_or_else(|| (frame * shift_x).distance(frame * shift_y) < 1e-9, |d| d.handles.separate_shifts);
         if separate_shifts {
             shift_x.x -= step.x / 4.0;
             shift_y.y -= step.y / 4.0;
         }
         let h = Self {
-            id: *id,
-            grid: grid.as_ref().clone(),
+            id,
+            extent: Vec2::new(grid.extent_w, grid.extent_h),
+            space: Vec2::new(grid.space_x, grid.space_y),
+            shift: Vec2::new(grid.shift_x, grid.shift_y),
+            step,
             frame,
             spacing_at: frame * Point::new(step.x / 2.0, step.y / 2.0),
             shift_x_at: frame * shift_x,
@@ -115,36 +134,62 @@ impl RepeaterHandles {
 
     /// The options that dragging `part` by `d` (document points) from the press gives.
     pub fn options(&self, part: RepeaterPart, d: Vec2) -> Value {
-        // The drag measured along the grid's own axes.
-        let g = self.frame.inverse() * Point::new(d.x, d.y) - self.frame.inverse() * Point::ZERO;
-        let g = if finite(Point::new(g.x, g.y)) { g } else { Vec2::ZERO };
-        let round = |v: f64| (v * 100.0).round() / 100.0;
-        let step = self.grid.step();
-        let id = json!([self.id.0]);
+        let g = self.along_grid(d);
+        let step = self.step;
+        let id = [self.id.0];
         match part {
-            // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
-            RepeaterPart::Spacing => {
-                let spacing = |space: f64, extent: f64, delta: f64| {
-                    if delta == 0.0 {
-                        return space;
-                    }
-                    let rounded = round(space + 2.0 * delta);
-                    let value = if extent + rounded < MIN_STEP { rounded.max((MIN_STEP - extent).next_up()) } else { rounded };
-                    let step = extent + value;
-                    if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
-                };
-                let x = spacing(self.grid.space_x, self.grid.extent_w, g.x);
-                let y = spacing(self.grid.space_y, self.grid.extent_h, g.y);
-                json!({ "ids": id, "spaceX": x, "spaceY": y })
-            }
+            RepeaterPart::Spacing => self.spacing_options(g, hundredths),
             RepeaterPart::ShiftX => {
-                json!({ "ids": id, "shiftX": round((self.grid.shift_x + g.x / step.x * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+                json!({ "ids": id, "shiftX": hundredths((self.shift.x + g.x / step.x * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
             }
             RepeaterPart::ShiftY => {
-                json!({ "ids": id, "shiftY": round((self.grid.shift_y + g.y / step.y * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+                json!({ "ids": id, "shiftY": hundredths((self.shift.y + g.y / step.y * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
             }
         }
     }
+
+    /// The options a drag of the spacing handle by `d` (document points) gives with Shift held: both
+    /// spacings change by the same distance, twice the move along the grid axis the drag moved further
+    /// along (across in a tie), rounded to 0.01 pt. Each axis still stops at its own shortest step.
+    fn even_spacing_options(&self, d: Vec2) -> Value {
+        let g = self.along_grid(d);
+        let by = if g.x.abs() >= g.y.abs() { g.x } else { g.y };
+        // Rounding each spacing to 0.01 pt could change the two by different distances.
+        self.spacing_options(Vec2::new(by, by), |sum| sum)
+    }
+
+    /// `d` (document points) measured along the grid's own axes; zero when that is not finite.
+    fn along_grid(&self, d: Vec2) -> Vec2 {
+        let g = self.frame.inverse() * Point::new(d.x, d.y) - self.frame.inverse() * Point::ZERO;
+        if finite(Point::new(g.x, g.y)) { g } else { Vec2::ZERO }
+    }
+
+    /// The spacings that moving the spacing handle by `g`, measured along the grid's own axes, gives:
+    /// the change is rounded to 0.01 pt, and `round` gives the spacing to use for each sum, which it
+    /// may return as it is. The handle sits halfway across the gap, so each spacing changes by twice
+    /// the move. Both spacings stay when either change is past what an `f64` holds.
+    fn spacing_options(&self, g: Vec2, round: fn(f64) -> f64) -> Value {
+        let change = Vec2::new(hundredths(2.0 * g.x), hundredths(2.0 * g.y));
+        let change = if change.x.is_finite() && change.y.is_finite() { change } else { Vec2::ZERO };
+        let spacing = |space: f64, extent: f64, adjustment: f64| {
+            // An axis the drag does not move keeps its spacing unrounded.
+            if adjustment == 0.0 {
+                return space;
+            }
+            let rounded = round(space + adjustment);
+            let value = if extent + rounded < MIN_STEP { rounded.max((MIN_STEP - extent).next_up()) } else { rounded };
+            let step = extent + value;
+            if value.is_finite() && step.is_finite() && step >= MIN_STEP { value } else { space }
+        };
+        let x = spacing(self.space.x, self.extent.x, change.x);
+        let y = spacing(self.space.y, self.extent.y, change.y);
+        json!({ "ids": [self.id.0], "spaceX": x, "spaceY": y })
+    }
+}
+
+/// `v` rounded to the nearest 0.01.
+fn hundredths(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 fn finite(p: Point) -> bool {
@@ -186,12 +231,15 @@ impl RepeaterDrag {
     }
 
     /// Preview the options the pointer at `p` gives, when they change; the first change opens
-    /// the undo step.
-    pub fn drag(&mut self, p: Point) -> Vec<Action> {
+    /// the undo step. With Shift held in `mods`, the spacing handle changes both spacings by the
+    /// same distance, each down to its own shortest step; Shift is read on each call and the other handles ignore it.
+    pub fn drag(&mut self, p: Point, mods: Mods) -> Vec<Action> {
         if !finite(p) {
             return vec![];
         }
-        let v = self.handles.options(self.part, p - self.start);
+        let d = p - self.start;
+        let v =
+            if mods.shift && self.part == RepeaterPart::Spacing { self.handles.even_spacing_options(d) } else { self.handles.options(self.part, d) };
         if self.last.as_ref().unwrap_or(&self.from) == &v {
             return vec![];
         }
@@ -301,20 +349,26 @@ impl Tool for RepeaterTool {
         ID
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
+
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move | PointerKind::Drag => {
                 self.dragged |= self.down.is_some_and(|start| start.distance(p) >= cx.tol(3.0));
-                self.hover = self.boundary_at(cx, p);
+                self.hover = if ev.kind == PointerKind::Move && self.down.is_none() { self.boundary_at(cx, p) } else { None };
                 vec![]
             }
             PointerKind::Down => {
                 self.down = Some(p);
                 self.dragged = false;
+                self.hover = None;
                 vec![]
             }
             PointerKind::Up => {
+                self.hover = None;
                 let Some(start) = self.down.take() else { return vec![] };
                 // Only a click picks: a drag that left the press does nothing.
                 if self.dragged || start.distance(p) >= cx.tol(3.0) {
@@ -323,7 +377,6 @@ impl Tool for RepeaterTool {
                 let Some(boundary) = self.boundary_at(cx, p) else {
                     return vec![Action::Status("Click a path or compound path to fill with the selected shapes".into())];
                 };
-                self.hover = None;
                 *self.boundary.get_mut() = None;
                 let mut ids: Vec<u64> = cx.selection.objects.iter().map(|id| id.0).collect();
                 ids.push(boundary.0);
@@ -394,7 +447,7 @@ pub fn create(id: &str) -> Option<Box<dyn Tool>> {
 #[cfg(test)]
 mod tests {
     use craft_geom::{Rect, shapes};
-    use vectorcraft_doc::{Appearance, RepeatSpec};
+    use vectorcraft_doc::Appearance;
 
     use super::*;
     use crate::testutil::{cx, paint};
@@ -405,6 +458,12 @@ mod tests {
 
     fn path(d: &mut Document, r: Rect) -> Node {
         Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art())
+    }
+
+    fn grid_of(doc: &Document, id: NodeId) -> &RepeaterGrid {
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(grid) = &spec.kind else { panic!("grid") };
+        grid
     }
 
     /// A document with a 10 point square and a 100 point boundary, and the Repeater of them
@@ -442,21 +501,25 @@ mod tests {
 
     #[test]
     fn review_spacing_rounding_keeps_minimum_pitch() {
-        let (d, s, _) = with_repeater();
-        let mut h = RepeaterHandles::of(&d, &s).unwrap();
-        h.grid.extent_w = 10.006;
+        let (mut d, s, id) = with_repeater();
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+        g.extent_w = 10.006;
+        let h = RepeaterHandles::of(&d, &s).unwrap();
         for delta in [-100.0, 1.0] {
             let v = h.options(RepeaterPart::Spacing, Vec2::new(delta, 0.0));
-            assert!(h.grid.extent_w + v["spaceX"].as_f64().unwrap() >= MIN_STEP);
+            assert!(h.extent.x + v["spaceX"].as_f64().unwrap() >= MIN_STEP);
         }
     }
 
     #[test]
     fn review_spacing_preserves_idle_axes() {
-        let (d, s, _) = with_repeater();
-        let mut h = RepeaterHandles::of(&d, &s).unwrap();
-        h.grid.space_y = 1.234;
-        h.grid.space_x = 2.345;
+        let (mut d, s, id) = with_repeater();
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("repeater") };
+        let RepeatKind::Repeater(g) = &mut spec.kind else { panic!("grid") };
+        g.space_y = 1.234;
+        g.space_x = 2.345;
+        let h = RepeaterHandles::of(&d, &s).unwrap();
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(1.0, 0.0))["spaceY"], json!(1.234));
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(0.0, 1.0))["spaceX"], json!(2.345));
         assert_ne!(h.options(RepeaterPart::Spacing, Vec2::new(1.0, 1.0))["spaceY"], json!(1.234));
@@ -512,23 +575,37 @@ mod tests {
         assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(5.0, -2.0)), json!({ "ids": [id.0], "spaceX": 20.0, "spaceY": 6.0 }));
         // Far left, the step stops at the smallest representable allowed pitch.
         let space = h.options(RepeaterPart::Spacing, Vec2::new(-100.0, 0.0))["spaceX"].as_f64().unwrap();
-        let pitch = h.grid.extent_w + space;
-        assert!(pitch >= MIN_STEP && pitch - MIN_STEP <= h.grid.extent_w.next_up() - h.grid.extent_w);
+        let pitch = h.extent.x + space;
+        assert!(pitch >= MIN_STEP && pitch - MIN_STEP <= h.extent.x.next_up() - h.extent.x);
         // Half a step across is a 50% shift.
         assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
         assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
     }
 
     #[test]
+    fn a_spacing_drag_keeps_the_spacing_of_the_axis_it_does_not_move() {
+        let (mut d, s, id) = with_repeater();
+        if let Some(NodeKind::Repeat(spec)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let RepeatKind::Repeater(g) = &mut spec.kind
+        {
+            (g.space_x, g.space_y) = (10.5678, 10.5678);
+        }
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        let options = h.options(RepeaterPart::Spacing, Vec2::new(5.0, 0.0));
+        assert_eq!(options["spaceY"], json!(10.5678));
+        assert_eq!(options["spaceX"], json!(20.57));
+    }
+
+    #[test]
     fn shift_drags_stop_at_both_limits_with_valid_options() {
-        let (d, s, _) = with_repeater();
+        let (d, s, id) = with_repeater();
         let h = RepeaterHandles::of(&d, &s).unwrap();
         for limit in [-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT] {
             for (part, key) in [(RepeaterPart::ShiftX, "shiftX"), (RepeaterPart::ShiftY, "shiftY")] {
                 let options = h.options(part, Vec2::new(limit * 100.0, limit * 100.0));
                 let value = options[key].as_f64().unwrap();
                 assert_eq!(value, limit, "{part:?} stops at the shift limit");
-                let mut grid = h.grid.clone();
+                let mut grid = grid_of(&d, id).clone();
                 match part {
                     RepeaterPart::ShiftX => grid.shift_x = value,
                     RepeaterPart::ShiftY => grid.shift_y = value,
@@ -541,11 +618,11 @@ mod tests {
 
     #[test]
     fn extreme_spacing_drags_leave_finite_positive_steps() {
-        let (d, s, _) = with_repeater();
+        let (d, s, id) = with_repeater();
         let h = RepeaterHandles::of(&d, &s).unwrap();
         for delta in [-f64::MAX, f64::MAX / 4.0, f64::MAX] {
             let options = h.options(RepeaterPart::Spacing, Vec2::new(delta, delta));
-            let mut grid = h.grid.clone();
+            let mut grid = grid_of(&d, id).clone();
             grid.space_x = options["spaceX"].as_f64().unwrap();
             grid.space_y = options["spaceY"].as_f64().unwrap();
             assert!(grid.valid(), "a spacing drag by {delta} leaves valid options");
@@ -560,14 +637,132 @@ mod tests {
         let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
         let mut drag = RepeaterDrag::hit(&c, at, Mods::default()).expect("the spacing handle");
         assert_eq!(drag.part(), RepeaterPart::Spacing);
-        assert!(drag.drag(at).is_empty(), "no change, no preview");
-        let first = drag.drag(at + Vec2::new(5.0, 0.0));
+        assert!(drag.drag(at, Mods::default()).is_empty(), "no change, no preview");
+        let first = drag.drag(at + Vec2::new(5.0, 0.0), Mods::default());
         assert_eq!(first.first(), Some(&Action::Begin("Repeater Options".into())));
-        assert_eq!(drag.drag(at + Vec2::new(5.0, 0.0)), vec![], "the same options again");
+        assert_eq!(drag.drag(at + Vec2::new(5.0, 0.0), Mods::default()), vec![], "the same options again");
         assert_eq!(drag.clone().finish(), vec![Action::Commit]);
         // Dragged back to the start, the drag leaves no step.
-        drag.drag(at);
+        drag.drag(at, Mods::default());
         assert_eq!(drag.finish(), vec![Action::Cancel]);
+    }
+
+    const SHIFT: Mods = Mods { shift: true, cmd: false, ctrl: false, alt: false, space: false };
+
+    /// The spacings the last preview in `actions` sets.
+    fn previewed(actions: &[Action]) -> (f64, f64) {
+        let Some(Action::Preview(id, v)) = actions.last() else { panic!("a preview: {actions:?}") };
+        assert_eq!(id, "object.repeater.options");
+        (v["spaceX"].as_f64().unwrap(), v["spaceY"].as_f64().unwrap())
+    }
+
+    /// The selected Repeater with the spacings `space` and the grid turned by `angle` degrees.
+    fn with_spacing(space: (f64, f64), angle: f64) -> (Document, Selection, NodeId) {
+        let (mut d, s, id) = with_repeater();
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.space_x, grid.space_y, grid.angle) = (space.0, space.1, angle);
+        (d, s, id)
+    }
+
+    #[test]
+    fn shift_adds_the_same_distance_to_unequal_spacings() {
+        let (d, s, _) = with_spacing((10.0, 4.0), 0.0);
+        let p = paint();
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, SHIFT).expect("a press with Shift takes the handle");
+        // The axis the pointer moved further along sets the change of both, in either direction.
+        assert_eq!(previewed(&drag.drag(at + Vec2::new(5.0, -2.0), SHIFT)), (20.0, 14.0));
+        assert_eq!(previewed(&drag.drag(at + Vec2::new(1.0, 3.0), SHIFT)), (16.0, 10.0));
+        assert_eq!(previewed(&drag.drag(at + Vec2::new(-1.5, 0.5), SHIFT)), (7.0, 1.0));
+        // A move whose change rounds to nothing keeps both.
+        assert_eq!(previewed(&drag.drag(at + Vec2::new(0.001, 0.0), SHIFT)), (10.0, 4.0));
+    }
+
+    #[test]
+    fn shift_takes_the_change_across_in_a_tie() {
+        let (d, s, _) = with_spacing((10.0, 4.0), 0.0);
+        // Measured from an identity frame, the two axes tie exactly.
+        let mut h = RepeaterHandles::of(&d, &s).unwrap();
+        h.frame = craft_geom::Affine::IDENTITY;
+        let v = h.even_spacing_options(Vec2::new(3.0, -3.0));
+        assert_eq!((v["spaceX"].as_f64(), v["spaceY"].as_f64()), (Some(16.0), Some(10.0)));
+    }
+
+    #[test]
+    fn shift_keeps_a_difference_finer_than_the_rounding() {
+        let (d, s, _) = with_spacing((10.004, 4.0000001), 0.0);
+        let p = paint();
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, SHIFT).expect("the spacing handle");
+        let (x, y) = previewed(&drag.drag(at + Vec2::new(5.0, 0.0), SHIFT));
+        assert!((x - 20.004).abs() < 1e-9 && (y - 14.0000001).abs() < 1e-9, "both grow by 10: {x}, {y}");
+    }
+
+    #[test]
+    fn shift_measures_a_turned_grid_along_its_own_axes() {
+        let (d, s, _) = with_spacing((10.0, 4.0), 30.0);
+        let p = paint();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        let to_document = |g: Vec2| h.frame * g.to_point() - h.frame * Point::ZERO;
+        let across = to_document(Vec2::new(5.0, 4.0));
+        assert!(across.y.abs() > across.x.abs(), "in the document the drag goes further down than across");
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), h.spacing_at, SHIFT).expect("the spacing handle");
+        assert_eq!(previewed(&drag.drag(h.spacing_at + across, SHIFT)), (20.0, 14.0));
+    }
+
+    #[test]
+    fn shift_pressed_or_released_during_a_drag_applies_without_a_move() {
+        let (d, s, _) = with_spacing((10.0, 4.0), 0.0);
+        let p = paint();
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, Mods::default()).expect("the spacing handle");
+        let to = at + Vec2::new(5.0, 0.0);
+        assert_eq!(previewed(&drag.drag(to, Mods::default())), (20.0, 4.0));
+        let pressed = drag.drag(to, SHIFT);
+        assert_eq!(pressed.len(), 1, "the open undo step goes on: {pressed:?}");
+        assert_eq!(previewed(&pressed), (20.0, 14.0));
+        assert_eq!(previewed(&drag.drag(to, Mods::default())), (20.0, 4.0));
+        // Back at the press with Shift held, both spacings are the first ones and no step is left.
+        assert_eq!(previewed(&drag.drag(at, SHIFT)), (10.0, 4.0));
+        assert_eq!(drag.finish(), vec![Action::Cancel]);
+    }
+
+    #[test]
+    fn shift_stops_each_axis_at_its_own_shortest_step() {
+        let (d, s, _) = with_spacing((10.0, -5.0), 0.0);
+        let p = paint();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), h.spacing_at, SHIFT).expect("the spacing handle");
+        let (x, y) = previewed(&drag.drag(h.spacing_at + Vec2::new(-4.0, 0.0), SHIFT));
+        assert_eq!(x, 2.0, "the wider axis takes the whole change");
+        let step = h.extent.y + y;
+        assert!((MIN_STEP..2.0 * MIN_STEP).contains(&step), "the narrower axis stops at the shortest step: {step}");
+    }
+
+    #[test]
+    fn shift_leaves_the_shift_x_and_shift_y_handles_alone() {
+        let (d, s, _) = with_repeater();
+        let p = paint();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        for (part, at) in [(RepeaterPart::ShiftX, h.shift_x_at), (RepeaterPart::ShiftY, h.shift_y_at)] {
+            let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, SHIFT).expect("the handle");
+            assert_eq!(drag.part(), part);
+            let to = at + Vec2::new(4.0, 7.0);
+            assert_ne!(drag.drag(to, SHIFT), vec![], "{part:?} still follows the pointer");
+            assert_eq!(drag.drag(to, Mods::default()), vec![], "{part:?} gives the same options without Shift");
+        }
+    }
+
+    #[test]
+    fn controls_are_offered_only_for_a_repeater_that_shows_them() {
+        let (mut d, s, id) = with_repeater();
+        assert!(RepeaterHandles::offered(&d, &s));
+        assert!(!RepeaterHandles::offered(&d, &Selection::default()));
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.fixed_tile_count = true;
+        assert!(!RepeaterHandles::offered(&d, &s));
     }
 
     #[test]
@@ -610,7 +805,7 @@ mod tests {
         let p = paint();
         let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
         let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, Mods::default()).unwrap();
-        assert!(!drag.drag(at + Vec2::new(5.0, 0.0)).is_empty());
+        assert!(!drag.drag(at + Vec2::new(5.0, 0.0), Mods::default()).is_empty());
         assert_eq!(drag.cancel(), vec![Action::Cancel], "Escape must cancel the open preview transaction");
     }
 
@@ -625,7 +820,10 @@ mod tests {
         }
         let p = paint();
         let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), h.spacing_at, Mods::default()).unwrap();
-        assert!(drag.drag(Point::new(f64::NAN, 0.0)).is_empty());
+        for mods in [Mods::default(), SHIFT] {
+            assert!(drag.drag(Point::new(f64::NAN, 0.0), mods).is_empty());
+            assert!(drag.drag(Point::new(f64::MAX, 0.0), mods).is_empty(), "a distance past f64 leaves both spacings");
+        }
         assert!(drag.finish().is_empty());
     }
 
@@ -659,17 +857,25 @@ mod tests {
         let at = Point::new(50.0, 50.0);
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
         assert_eq!(t.overlays(&c).len(), 1, "the boundary is outlined");
+        t.hover_ended(&c);
+        assert!(t.overlays(&c).is_empty(), "the boundary outline disappears on canvas exit");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.overlays(&c).len(), 1, "the boundary is outlined again on reentry");
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
         assert_eq!(
             out,
             vec![Action::Exec("object.repeater.make".into(), json!({ "ids": [sh.0, b.0], "boundary": b.0 })), Action::SwitchTool("pen".into())]
         );
+        assert!(t.overlays(&c).is_empty(), "a picking release clears the hover outline");
         // Crossing the drag threshold permanently disqualifies this press, even after returning.
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x + 20.0, at.y));
+        assert!(t.overlays(&c).is_empty(), "a drag cannot pick a boundary and shows no outline");
         t.pointer(&c, &PointerEvent::new(PointerKind::Drag, at.x, at.y));
+        assert!(t.overlays(&c).is_empty(), "returning over the boundary during the drag cannot restore the hover outline");
         assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty());
+        assert!(t.overlays(&c).is_empty(), "a non-picking release clears the last drag outline");
         // A click on the selected shape itself, or on nothing, makes nothing.
         let at = Point::new(205.0, 5.0);
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));

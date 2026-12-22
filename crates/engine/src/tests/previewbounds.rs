@@ -1,5 +1,5 @@
 //! Use Preview Bounds: the Transform panel values, the bounding box, Align and Distribute measure
-//! visual bounds (strokes, geometry and projected 3D effects included) when it is on.
+//! visual bounds (strokes, geometry, projected 3D and raster effects included) when it is on.
 
 use std::sync::Arc;
 
@@ -388,6 +388,528 @@ fn preview_3d_oriented_box_follows_projected_art() {
         assert_eq!(measured.angle, angle);
         assert!(near(measured.rect, expected, 1e-6), "{effect}: {measured:?} vs {expected:?}");
     }
+}
+
+/// A 100 pt square at (`x`, 100) without a stroke, with `effect` and `params` on the object
+/// (`item` None) or on its fill (`item` Some(0)).
+fn square_with(s: &mut Session, x: f64, effect: &str, params: Value, item: Option<usize>) -> NodeId {
+    let id = NodeId(run(s, "shape.rectangle", json!({"x": x, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(s, "paint.setStroke", json!({"none": true}));
+    run(s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id.0], "item": item}));
+    id
+}
+
+fn shadow(x: f64, y: f64, blur: f64) -> Value {
+    json!({"x": x, "y": y, "blur": blur})
+}
+
+#[test]
+fn a_drop_shadow_is_measured_to_its_offset_copy_grown_by_its_blur() {
+    let mut s = session();
+    let a = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(7.0, 7.0, 5.0), None);
+    let b = square_with(&mut s, 300.0, "stylize.dropShadow", shadow(-20.0, 0.0, 5.0), None);
+    assert_eq!(s.transform_bounds(&[a]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0));
+    preview(&mut s, true);
+    // The shadow, moved 7 pt right and down, reaches 5 pt past its own edges.
+    assert_eq!(s.transform_bounds(&[a]).unwrap(), Rect::new(100.0, 100.0, 212.0, 212.0));
+    // Moved left, it reaches past the square's left edge and 5 pt above and below the square.
+    assert_eq!(s.transform_bounds(&[b]).unwrap(), Rect::new(275.0, 95.0, 400.0, 205.0));
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    let info = run(&mut s, "info.readout", json!({}));
+    assert_eq!((info["width"].as_f64(), info["height"].as_f64()), (Some(112.0), Some(112.0)), "{info}");
+}
+
+#[test]
+fn glows_and_blurs_are_measured_and_inner_effects_are_not() {
+    for (effect, params, grows) in [
+        ("stylize.outerGlow", json!({"blur": 8}), 8.0),
+        ("blur.gaussian", json!({"radius": 6}), 6.0),
+        ("stylize.innerGlow", json!({"blur": 8}), 0.0),
+        ("stylize.feather", json!({"radius": 6}), 0.0),
+    ] {
+        let mut s = session();
+        let id = square_with(&mut s, 100.0, effect, params, None);
+        preview(&mut s, true);
+        assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0).inflate(grows, grows), "{effect}");
+    }
+}
+
+#[test]
+fn hidden_raster_effects_and_hidden_fills_are_not_measured() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(7.0, 7.0, 5.0), None);
+    let fill = square_with(&mut s, 300.0, "stylize.dropShadow", shadow(7.0, 7.0, 5.0), Some(0));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[fill]).unwrap(), Rect::new(300.0, 100.0, 412.0, 212.0));
+    s.edit("Hide the shadow and the fill", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects[0].visible = false;
+        for item in &mut d.node_mut(fill).unwrap().appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(f) = item {
+                f.visible = false;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0));
+    assert_eq!(s.transform_bounds(&[fill]).unwrap(), Rect::new(300.0, 100.0, 400.0, 200.0));
+}
+
+#[test]
+fn a_fill_at_zero_opacity_casts_no_shadow_and_keeps_a_white_rasterize() {
+    let mut s = session();
+    let shadowed = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(40.0, 0.0, 0.0), Some(0));
+    let white = json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72, "background": "white"});
+    let rasterized = square_with(&mut s, 300.0, "rasterize", white, Some(0));
+    let flood = json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##});
+    let flooded = square_with(&mut s, 500.0, "svg.filter", flood, Some(0));
+    let blurred = square_with(&mut s, 700.0, "blur.smart", json!({"radius": 30}), Some(0));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[blurred]).unwrap(), Rect::new(670.0, 70.0, 830.0, 230.0));
+    let opaque_flood = s.transform_bounds(&[flooded]).unwrap();
+    assert!(opaque_flood.x0 < 500.0, "{opaque_flood:?}");
+    preview(&mut s, false);
+    s.edit("Clear the fills", |d, _| {
+        for id in [shadowed, rasterized, flooded, blurred] {
+            for item in &mut d.node_mut(id).unwrap().appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Fill(f) = item {
+                    f.opacity = 0.0;
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[shadowed]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0));
+    assert_eq!(s.transform_bounds(&[blurred]).unwrap(), Rect::new(700.0, 100.0, 800.0, 200.0));
+    // The white background paints the whole image, and the flood paints its whole region.
+    assert_eq!(s.transform_bounds(&[rasterized]).unwrap(), Rect::new(280.0, 80.0, 420.0, 220.0));
+    assert_eq!(s.transform_bounds(&[flooded]).unwrap(), opaque_flood);
+}
+
+#[test]
+fn a_fills_shadow_and_the_objects_glow_spread_in_stack_order() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(10.0, 0.0, 0.0), Some(0));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.outerGlow", "params": {"blur": 4}, "ids": [id.0], "item": null}));
+    preview(&mut s, true);
+    // The fill's shadow reaches 10 pt right; the object's glow grows all of it by 4 pt.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(96.0, 96.0, 214.0, 204.0));
+}
+
+#[test]
+fn a_fills_shadow_is_cast_by_what_the_fill_paints() {
+    let mut s = session();
+    let id = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "stroke.set", json!({"weight": 40}));
+    let fill = s.doc().unwrap().doc.node(id).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(20.0, 0.0, 0.0), "ids": [id.0], "item": fill}));
+    preview(&mut s, true);
+    // The fill's shadow ends at x 220, where the 40 pt stroke ends.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(80.0, 80.0, 220.0, 220.0));
+}
+
+#[test]
+fn shadows_and_glows_at_zero_opacity_are_not_measured() {
+    for (effect, params) in
+        [("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 0})), ("stylize.outerGlow", json!({"blur": 20, "opacity": 0}))]
+    {
+        let mut s = session();
+        let id = square_with(&mut s, 100.0, effect, params, None);
+        preview(&mut s, true);
+        assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0), "{effect}");
+    }
+}
+
+#[test]
+fn a_blur_and_a_shadow_reach_apart() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "blur.gaussian", json!({"radius": 6}), None);
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(50.0, 0.0, 0.0), "ids": [id.0], "item": null}));
+    preview(&mut s, true);
+    // The shadow is cast by the art before the blur: it ends at x 250, and the blur reaches 6 pt
+    // round the square.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(94.0, 94.0, 250.0, 206.0));
+}
+
+#[test]
+fn rasterize_adds_its_image_unless_it_clips_it_to_the_art() {
+    for (clip, expected) in [(false, Rect::new(80.0, 80.0, 220.0, 220.0)), (true, Rect::new(100.0, 100.0, 200.0, 200.0))] {
+        let mut s = session();
+        let params = json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72, "clippingMask": clip});
+        let id = square_with(&mut s, 100.0, "rasterize", params, None);
+        preview(&mut s, true);
+        assert_eq!(s.transform_bounds(&[id]).unwrap(), expected, "clipping mask {clip}");
+    }
+}
+
+#[test]
+fn a_groups_transform_effect_moves_its_members_shadows() {
+    let mut s = session();
+    let a = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let b = rect(&mut s, 250.0, 50.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 100}, "ids": [g.0], "item": null}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), Rect::new(200.0, 100.0, 400.0, 230.0));
+}
+
+#[test]
+fn a_shadow_on_a_clipping_paths_stroke_is_measured_past_the_clip() {
+    let mut s = session();
+    let art = rect(&mut s, 100.0, 50.0, 0.0);
+    let clip = NodeId(run(&mut s, "shape.rectangle", json!({"x": 90, "y": 90, "width": 120, "height": 120}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [art.0, clip.0]}));
+    let g = NodeId(run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [clip.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"weight": 2}));
+    let stroke = s.doc().unwrap().doc.node(clip).unwrap().appearance.items.iter().position(|i| !i.is_fill()).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [clip.0], "item": stroke}));
+    preview(&mut s, true);
+    // The clipping path's 2 pt stroke paints over the clip, and its shadow 40 pt below it.
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), Rect::new(89.0, 89.0, 211.0, 251.0));
+}
+
+#[test]
+fn a_path_that_paints_nothing_casts_no_shadow() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(40.0, 0.0, 0.0), None);
+    run(&mut s, "paint.setFill", json!({"none": true}));
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 200.0, 200.0));
+}
+
+#[test]
+fn a_groups_fill_shadow_is_cast_by_its_members_shapes() {
+    let mut s = session();
+    let a = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
+    run(&mut s, "stroke.set", json!({"weight": 40}));
+    let b = rect(&mut s, 150.0, 20.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({}));
+    let fill = s.doc().unwrap().doc.node(g).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(20.0, 0.0, 0.0), "ids": [g.0], "item": fill}));
+    preview(&mut s, true);
+    // The group's fill paints the members' shapes, so its shadow ends at x 220, where the
+    // member's 40 pt stroke ends.
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), Rect::new(80.0, 80.0, 220.0, 220.0));
+}
+
+#[test]
+fn transform_effect_copies_carry_their_own_shadows() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(30.0, 0.0, 0.0), None);
+    run(
+        &mut s,
+        "effect.apply",
+        json!({"effect": "distort.transform", "params": {"moveH": 200, "reflectX": true, "copies": 1}, "ids": [id.0], "item": null}),
+    );
+    preview(&mut s, true);
+    // The reflected copy's shadow falls to its left, inside the box.
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert!(near(v, Rect::new(100.0, 100.0, 400.0, 200.0), 1e-6), "{v:?}");
+}
+
+#[test]
+fn a_rasterize_image_scaled_by_a_later_transform_effect_is_measured_scaled() {
+    let mut s = session();
+    let params = json!({"addAround": 10, "useDocumentResolution": false, "resolution": 72, "background": "white"});
+    let id = square_with(&mut s, 100.0, "rasterize", params, None);
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 200, "scaleV": 200}, "ids": [id.0], "item": null}));
+    preview(&mut s, true);
+    // The 120 pt image, 10 pt round the square, is drawn twice as large.
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert!((v.width() - 240.0).abs() < 1e-6 && (v.height() - 240.0).abs() < 1e-6, "{v:?}");
+}
+
+#[test]
+fn reflected_group_copies_carry_their_own_shadows() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0]}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 200, "reflectX": true, "copies": 1}, "ids": [g.0]}));
+    preview(&mut s, true);
+    let art = geometric(&s, id).union(geometric(&s, id) + craft_geom::Vec2::new(200.0, 0.0));
+    assert!(near(s.transform_bounds(&[g]).unwrap(), art, 1e-6));
+}
+
+#[test]
+fn a_group_fill_shadow_follows_the_group_transform_and_its_own_offset_path() {
+    let mut s = session();
+    rect(&mut s, 100.0, 100.0, 0.0);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 100}, "ids": [g.0]}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}, "ids": [g.0], "item": 0}));
+    preview(&mut s, true);
+    let art = s.transform_bounds(&[g]).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(30.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    let expected = Rect::new(art.x0, art.y0, art.x1 + 30.0, art.y1);
+    assert!(near(s.transform_bounds(&[g]).unwrap(), expected, 1e-6));
+}
+
+#[test]
+fn a_clip_groups_own_fill_shadow_stays_inside_the_clip() {
+    let mut s = session();
+    let art = rect(&mut s, 100.0, 50.0, 0.0);
+    let clip = rect(&mut s, 110.0, 30.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [art.0, clip.0]}));
+    let g = NodeId(run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addFill", json!({"ids": [g.0]}));
+    run(&mut s, "paint.setFill", json!({"ids": [g.0], "item": 0, "color": "#000000"}));
+    preview(&mut s, true);
+    let clipped = s.transform_bounds(&[g]).unwrap();
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(40.0, 0.0, 0.0), "ids": [g.0], "item": 0}));
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), clipped);
+}
+
+#[test]
+fn rasterize_with_a_mask_clips_earlier_shadows_before_later_shadows() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(40.0, 0.0, 0.0), None);
+    run(&mut s, "effect.apply", json!({"effect": "rasterize", "params": {"clippingMask": true}, "ids": [id.0]}));
+    preview(&mut s, true);
+    let art = geometric(&s, id);
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), art);
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(-10.0, 0.0, 0.0), "ids": [id.0]}));
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), art.union(art + craft_geom::Vec2::new(-10.0, 0.0)));
+}
+
+/// A line from (100, 100) to (`x2`, `y2`) with a 20 pt stroke and no fill.
+fn stroked_line(s: &mut Session, x2: f64, y2: f64) -> NodeId {
+    let id = NodeId(run(s, "shape.line", json!({"x1": 100, "y1": 100, "x2": x2, "y2": y2}))["id"].as_u64().unwrap());
+    run(s, "paint.setFill", json!({"none": true}));
+    run(s, "paint.setStroke", json!({"color": "#000000"}));
+    run(s, "stroke.set", json!({"weight": 20}));
+    id
+}
+
+fn rasterize(s: &mut Session, id: NodeId, params: Value) {
+    run(s, "effect.apply", json!({"effect": "rasterize", "params": params, "ids": [id.0]}));
+}
+
+#[test]
+fn a_rasterize_mask_to_an_outline_that_fills_nothing_leaves_later_shadows_nothing_to_cast() {
+    for (x2, y2) in [(300.0, 100.0), (200.0, 200.0)] {
+        let mut s = session();
+        let id = stroked_line(&mut s, x2, y2);
+        preview(&mut s, true);
+        let stroked = s.transform_bounds(&[id]).unwrap();
+        rasterize(&mut s, id, json!({"clippingMask": true}));
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [id.0]}));
+        // A straight line fills nothing, so the mask clears the image and the shadow casts nothing.
+        assert_eq!(s.transform_bounds(&[id]).unwrap(), stroked, "line to ({x2}, {y2})");
+    }
+}
+
+#[test]
+fn a_pixel_filter_adds_no_reach_to_an_emptied_image_unless_it_can_paint_without_pixels() {
+    let flood = json!({"xml": r##"<filter id="Flood"><feFlood flood-color="#ff0000"/></filter>"##});
+    for (effect, params, paints) in [
+        ("blur.smart", json!({"radius": 30}), false),
+        ("blur.smart", json!({"radius": 30, "blurMode": "edgeOnly"}), false),
+        ("pixelate.crystallize", json!({"cellSize": 30}), false),
+        ("svg.filter", flood, true),
+    ] {
+        let mut s = session();
+        let id = stroked_line(&mut s, 300.0, 100.0);
+        preview(&mut s, true);
+        let stroked = s.transform_bounds(&[id]).unwrap();
+        rasterize(&mut s, id, json!({"clippingMask": true}));
+        run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [id.0]}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert_eq!(v != stroked, paints, "{effect} {params}: {v:?} vs {stroked:?}");
+    }
+}
+
+#[test]
+fn a_rasterize_mask_after_a_white_rasterize_clips_to_its_image() {
+    let mut s = session();
+    let id = stroked_line(&mut s, 300.0, 100.0);
+    rasterize(&mut s, id, json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72, "background": "white"}));
+    rasterize(&mut s, id, json!({"clippingMask": true}));
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(0.0, 40.0, 0.0), "ids": [id.0]}));
+    preview(&mut s, true);
+    // The white image, 20 pt round the stroke, is what the mask keeps, and its shadow falls 40 pt below.
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(80.0, 70.0, 320.0, 170.0));
+}
+
+#[test]
+fn a_white_rasterize_after_an_emptied_image_covers_every_image_before_it() {
+    let mut s = session();
+    let id = stroked_line(&mut s, 300.0, 100.0);
+    rasterize(&mut s, id, json!({"clippingMask": true, "useDocumentResolution": false, "resolution": 72}));
+    rasterize(&mut s, id, json!({"addAround": 20, "useDocumentResolution": false, "resolution": 72}));
+    rasterize(&mut s, id, json!({"addAround": 10, "useDocumentResolution": false, "resolution": 72, "background": "white"}));
+    preview(&mut s, true);
+    // The transparent image adds 20 pt round the line's ends though it is empty; the white one adds 10 pt more.
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert_eq!((v.x0, v.x1), (70.0, 330.0), "{v:?}");
+}
+
+#[test]
+fn a_rasterized_fill_does_not_turn_the_other_fills_page_box() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    run(&mut s, "appearance.addFill", json!({"ids": [id.0]}));
+    let items = &s.doc().unwrap().doc.node(id).unwrap().appearance.items;
+    let outer = items.iter().position(|i| i.is_fill()).unwrap();
+    let inner = items.iter().rposition(|i| i.is_fill()).unwrap();
+    assert_ne!(outer, inner);
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 80}, "ids": [id.0], "item": outer}));
+    preview(&mut s, true);
+    let art = s.transform_box(&[id]).unwrap();
+    assert!(art.angle.abs() > 0.1);
+    run(&mut s, "effect.apply", json!({"effect": "rasterize", "params": {"background": "white", "addAround": 4}, "ids": [id.0], "item": inner}));
+    let measured = s.transform_box(&[id]).unwrap();
+    assert!(near(measured.rect, art.rect, 1e-6), "{measured:?} vs {art:?}");
+}
+
+#[test]
+fn a_staged_rasterize_mask_turns_the_outline_without_adding_page_box_corners() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "rasterize", json!({"clippingMask": true, "addAround": 20}), None);
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"rotate": 25}, "ids": [id.0]}));
+    preview(&mut s, true);
+    let doc = &s.doc().unwrap().doc;
+    let art = vectorcraft_render::effects::preview::visual_bounds(&doc.symbol_boxes(), doc.node(id).unwrap()).unwrap();
+    let measured = s.transform_bounds(&[id]).unwrap();
+    assert!(near(measured, art, 1e-6), "{measured:?} vs {art:?}");
+}
+
+#[test]
+fn zero_object_opacity_keeps_editing_bounds_without_raster_reach() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(40.0, 0.0, 0.0), None);
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "stylize.outerGlow", "params": {"blur": 20}, "ids": [g.0]}));
+    preview(&mut s, true);
+    assert!(s.transform_bounds(&[g]).unwrap().width() > geometric(&s, g).width());
+    s.edit("Set object opacity to zero", |d, _| {
+        d.node_mut(g).unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), geometric(&s, g));
+    s.edit("Set member opacity to zero", |d, _| {
+        d.node_mut(id).unwrap().opacity = 0.0;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), geometric(&s, id));
+}
+
+#[test]
+fn a_groups_shadow_is_not_measured_when_every_member_is_hidden() {
+    // A group with a Drop Shadow 40 pt to the right holds a group of one 100 pt square. With the
+    // square shown the shadow is measured; with it hidden the group is measured by its editing
+    // bounds, as it is with Use Preview Bounds off.
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 0.0);
+    let inner = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow(40.0, 0.0, 0.0), "ids": [g.0]}));
+    preview(&mut s, true);
+    assert!(s.transform_bounds(&[g]).unwrap().width() > geometric(&s, g).width());
+    run(&mut s, "object.hide", json!({"ids": [id.0]}));
+    preview(&mut s, false);
+    let editing = s.transform_bounds(&[g]).unwrap();
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), editing);
+    assert!(s.doc().unwrap().doc.node(inner).unwrap().visible);
+}
+
+#[test]
+fn group_members_are_measured_with_their_shadows_and_clipped_members_are_not() {
+    let mut s = session();
+    let a = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let b = rect(&mut s, 250.0, 50.0, 0.0);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), Rect::new(100.0, 100.0, 300.0, 230.0));
+    // A clipping path over the square: its shadow paints only inside the clip.
+    let mut s = session();
+    let a = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 30.0, 0.0), None);
+    let clip = NodeId(run(&mut s, "shape.rectangle", json!({"x": 90, "y": 90, "width": 120, "height": 120}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [a.0, clip.0]}));
+    let g = NodeId(run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[g]).unwrap(), Rect::new(90.0, 90.0, 210.0, 210.0));
+}
+
+#[test]
+fn align_left_lines_up_the_shadows_edge() {
+    let mut s = session();
+    let a = square_with(&mut s, 200.0, "stylize.dropShadow", shadow(-20.0, 0.0, 5.0), None);
+    rect(&mut s, 20.0, 50.0, 0.0);
+    preview(&mut s, true);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "object.align", json!({"horizontal": "left"}));
+    // The shadow reaches 25 pt left of the square.
+    assert_eq!(geometric(&s, a).x0, 45.0);
+    let history = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.align", json!({"horizontal": "left"}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), history);
+}
+
+#[test]
+fn set_bounds_sizes_the_box_a_shadow_reaches() {
+    for strokes in [false, true] {
+        let mut s = session();
+        let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(10.0, 10.0, 5.0), None);
+        preview(&mut s, true);
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0, "strokes": strokes}));
+        let v = s.transform_bounds(&[id]).unwrap();
+        assert!((v.width() - 200.0).abs() < 1e-6, "strokes {strokes}: {v:?}");
+        assert!((v.x0 - 100.0).abs() < 1e-6, "strokes {strokes}: {v:?}");
+        // The shadow takes 15 pt of that width, 10 of offset and 5 of blur, and more when Scale
+        // Strokes & Effects enlarges it.
+        let shadow = 200.0 - geometric(&s, id).width();
+        assert!(if strokes { shadow > 16.0 } else { (shadow - 15.0).abs() < 1e-6 }, "strokes {strokes}: {shadow}");
+    }
+}
+
+#[test]
+fn set_bounds_sizes_the_box_a_shadow_in_symbol_art_reaches() {
+    let mut s = session();
+    let square = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(10.0, 10.0, 5.0), None);
+    run(&mut s, "select.set", json!({"ids": [square.0]}));
+    let id = NodeId(run(&mut s, "symbol.new", json!({"name": "Shadowed"}))["id"].as_u64().unwrap());
+    preview(&mut s, true);
+    assert_eq!(s.transform_bounds(&[id]).unwrap(), Rect::new(100.0, 100.0, 215.0, 215.0));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    run(&mut s, "object.setBounds", json!({"width": 200, "reference": 0}));
+    let v = s.transform_bounds(&[id]).unwrap();
+    assert!(near(v, Rect::new(100.0, 100.0, 300.0, 215.0), 1e-6), "{v:?}");
+    // The shadow keeps its 10 pt offset and 5 pt blur.
+    let width = geometric(&s, id).width();
+    assert!((width - 185.0).abs() < 1e-6, "{width}");
+}
+
+#[test]
+fn the_rotated_box_takes_in_the_turned_shadow() {
+    let mut s = session();
+    let id = square_with(&mut s, 100.0, "stylize.dropShadow", shadow(0.0, 0.0, 6.0), None);
+    run(&mut s, "object.rotate", json!({"angle": 30}));
+    let d = &s.doc().unwrap().doc;
+    let angle = d.bbox_angle(&[id]);
+    assert!(angle.abs() > 0.1);
+    let frame = vectorcraft_doc::OrientedBox { angle, rect: Rect::ZERO }.to_doc().inverse();
+    let square = d.node(id).unwrap().bounds_in_frame(&d.symbol_boxes(), frame, true).unwrap();
+    preview(&mut s, true);
+    let measured = s.transform_box(&[id]).unwrap();
+    assert_eq!(measured.angle, angle);
+    assert!(near(measured.rect, square.inflate(6.0, 6.0), 1e-6), "{measured:?} vs {square:?}");
 }
 
 /// A click on a member of a layer with a 3D effect selects that member, with Use Preview Bounds on
@@ -965,12 +1487,12 @@ fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width()
     // of 0 or more below 10 gives both paths no width, and the left edge of the visual box stays at
     // -2. With no width each path turns back at its top and bottom, where the miter join bevels,
     // so the visual box runs from y 100 to 150. A negative width turns the paths over, as it does
-    // one path.
+    // one path: the visual box is 37 pt and twice the 7 pt the strokes add to the width, 51 pt.
     let mut wrong = vec![];
     for (width, paths, visual) in [
         (8.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
         (0.0, [Rect::new(3.0, 100.0, 3.0, 150.0); 2], Rect::new(-2.0, 100.0, 8.0, 150.0)),
-        (-37.0, [Rect::new(-44.0, 100.0, 0.0, 150.0), Rect::new(-44.0, 100.0, -13.2, 150.0)], Rect::new(-49.0, 95.0, 1.0, 155.0)),
+        (-37.0, [Rect::new(-45.0, 100.0, 0.0, 150.0), Rect::new(-45.0, 100.0, -13.5, 150.0)], Rect::new(-50.0, 95.0, 1.0, 155.0)),
     ] {
         let (mut s, ids) = thin_and_thick();
         run(&mut s, "object.setBounds", json!({"width": width, "reference": 0, "strokes": false}));
@@ -980,6 +1502,130 @@ fn a_size_below_what_the_kept_strokes_of_several_paths_add_gives_them_no_width()
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// The x and y scales of the live rectangle `id`.
+fn rectangle_scales(s: &Session, id: NodeId) -> [f64; 2] {
+    let Some(vectorcraft_doc::LiveShape::Rectangle { xf, .. }) = s.doc().unwrap().doc.node(id).unwrap().live_shape() else { panic!("the rectangle") };
+    let [a, _, _, d, ..] = xf.as_coeffs();
+    [a, d]
+}
+
+#[test]
+fn a_negative_size_gives_the_visual_box_that_size_when_strokes_scale() {
+    // The 60 × 50 rectangle with a 4 pt stroke has a 64 × 54 visual box. The stroke scales with the
+    // path, so each size given is the size of the turned visual box, and a side not given keeps its size.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for interaction in [false, true] {
+            for (params, size) in [
+                (json!({"width": -108}), [108.0, 54.0]),
+                (json!({"width": -3}), [3.0, 54.0]),
+                (json!({"height": -108}), [64.0, 108.0]),
+                (json!({"width": -108, "height": -27}), [108.0, 27.0]),
+                (json!({"width": -108, "height": 27}), [108.0, 27.0]),
+                (json!({"width": 32, "height": -108}), [32.0, 108.0]),
+                (json!({"width": -128, "proportional": true}), [128.0, 108.0]),
+                (json!({"height": -108, "proportional": true}), [128.0, 108.0]),
+            ] {
+                let mut s = session();
+                let id = rect(&mut s, 100.0, 60.0, 4.0);
+                preview(&mut s, true);
+                let mut p = params;
+                p["basis"] = json!(basis);
+                p["strokes"] = json!(true);
+                if interaction {
+                    s.begin_interaction("Set Bounds").unwrap();
+                    s.preview("object.setBounds", &p).unwrap();
+                    s.commit_interaction().unwrap();
+                } else {
+                    run(&mut s, "object.setBounds", p.clone());
+                }
+                let v = s.transform_bounds(&[id]).unwrap();
+                // A proportional size turns both sides, as a uniform scale does.
+                let turned = |key: &str| p[key].as_f64().is_some_and(|size| size < 0.0) || p["proportional"] == json!(true);
+                let scales = rectangle_scales(&s, id);
+                if (v.width() - size[0]).abs() > 1e-6
+                    || (v.height() - size[1]).abs() > 1e-6
+                    || (scales[0] < 0.0) != turned("width")
+                    || (scales[1] < 0.0) != turned("height")
+                    || v.center().distance(Point::new(130.0, 125.0)) > 1e-6
+                {
+                    wrong.push(format!("{p}, interaction {interaction}: {} × {} at {:?}, scales {scales:?}", v.width(), v.height(), v.center()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_fits_several_paths_with_different_strokes() {
+    // The visual box is 17 × 60. With scaling strokes a negative size is the size of the turned box.
+    // With strokes kept, the 7 pt that the strokes add to the width, and the 10 pt that they add to
+    // the height, are added twice.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for (params, size) in [
+            (json!({"width": -40, "strokes": true}), [40.0, 60.0]),
+            (json!({"height": -90, "strokes": true}), [17.0, 90.0]),
+            (json!({"width": -40, "height": -90, "strokes": true}), [40.0, 90.0]),
+            (json!({"width": -37, "strokes": false}), [51.0, 60.0]),
+            (json!({"height": -90, "strokes": false}), [17.0, 110.0]),
+            (json!({"width": -37, "height": 90, "strokes": false}), [51.0, 90.0]),
+        ] {
+            let (mut s, ids) = thin_and_thick();
+            let mut p = params;
+            p["basis"] = json!(basis);
+            run(&mut s, "object.setBounds", p.clone());
+            let v = s.transform_bounds(&ids).unwrap();
+            if (v.width() - size[0]).abs() > 1e-6 || (v.height() - size[1]).abs() > 1e-6 {
+                wrong.push(format!("{p}: {} × {}, not {size:?}", v.width(), v.height()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_measures_art_with_effects_as_drawn() {
+    // Scaled to 50% by its effect, the 100 × 50 rectangle has a 50 × 25 visual box.
+    let mut wrong = vec![];
+    for basis in ["box", "page"] {
+        for (key, size) in [("width", [80.0, 25.0]), ("height", [50.0, 80.0])] {
+            for strokes in [false, true] {
+                let mut s = session();
+                let id = rect(&mut s, 100.0, 100.0, 0.0);
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}, "item": null}));
+                preview(&mut s, true);
+                let before = s.transform_bounds(&[id]).unwrap();
+                assert!((before.width() - 50.0).abs() < 1e-6 && (before.height() - 25.0).abs() < 1e-6, "{before:?}");
+                run(&mut s, "object.setBounds", json!({key: -80, "strokes": strokes, "basis": basis}));
+                let v = s.transform_bounds(&[id]).unwrap();
+                let turned = rectangle_scales(&s, id).map(|k| k < 0.0);
+                if (v.width() - size[0]).abs() > 1e-6 || (v.height() - size[1]).abs() > 1e-6 || turned != [key == "width", key == "height"] {
+                    wrong.push(format!("{basis}, {key}, strokes {strokes}: {v:?}, turned {turned:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_negative_size_no_scale_reaches_still_turns_the_art_over() {
+    // A 4 pt path with a 40 pt stroke inside an unstroked 100 pt one. The strokes kept add nothing to
+    // the visual box, and no scale makes it narrower than 40 pt, so -5 can't be reached.
+    let mut s = session();
+    let inner = rect(&mut s, 148.0, 4.0, 40.0);
+    let outer = rect(&mut s, 100.0, 100.0, 0.0);
+    preview(&mut s, true);
+    run(&mut s, "select.set", json!({"ids": [outer.0, inner.0]}));
+    run(&mut s, "object.setBounds", json!({"width": -5, "strokes": false}));
+    let v = s.transform_bounds(&[outer, inner]).unwrap();
+    assert!(v.width() > 40.0, "{v:?}");
+    assert!(rectangle_scales(&s, outer)[0] < 0.0, "{:?}", rectangle_scales(&s, outer));
+    assert!(geometric(&s, outer).width() > 1e-6, "{:?}", geometric(&s, outer));
 }
 
 #[test]
@@ -1838,9 +2484,9 @@ fn set_bounds_measures_clip_groups_and_groups_with_effects_as_one_object() {
     run(&mut s, "object.setBounds", json!({"width": 224, "reference": 0, "strokes": false}));
     let v = s.transform_bounds(&[clip, plain]).unwrap();
     assert!(close(v, Rect::new(0.0, 100.0, 224.0, 150.0)), "the clip group: {v:?}");
-    // A group with a drop shadow of its own is measured as one object, as before. Its 2 pt margin on
-    // the left is measured from the group's left edge, though the stroke of the thick rectangle at
-    // x 3 paints it, so the visual box is 223 wide and its left edge moves to -1.
+    // A group with a drop shadow of its own is measured as one object, as before, and its box takes
+    // in the shadow (7 pt right and down, 5 pt Blur): each size tried is measured as drawn, so the
+    // visual box is 224 wide and reaches 12 pt below the group.
     for expand in [false, true] {
         let (mut s, ids) = grouped(false, true);
         if expand {
@@ -1853,7 +2499,7 @@ fn set_bounds_measures_clip_groups_and_groups_with_effects_as_one_object() {
         run(&mut s, "select.set", json!({"ids": [ids[0].0, ids[1].0]}));
         run(&mut s, "object.setBounds", json!({"width": 224, "reference": 0, "strokes": false}));
         let v = s.transform_bounds(&ids).unwrap();
-        assert!(close(v, Rect::new(-1.0, 95.0, 222.0, 155.0)), "the group with a shadow, expanded paths {expand}: {v:?}");
+        assert!(close(v, Rect::new(-2.0, 95.0, 222.0, 167.0)), "the group with a shadow, expanded paths {expand}: {v:?}");
     }
 }
 
@@ -1954,6 +2600,39 @@ fn a_handle_drag_keeps_the_opposite_visual_edge_of_a_stroked_path() {
 }
 
 #[test]
+fn a_handle_drag_with_scaled_strokes_lands_the_paths_edge_on_a_smart_guide() {
+    // A 100 x 50 rectangle at (100, 100) with a 20 pt stroke. At a visual width of 311.25 its path
+    // gets 2.8125 times its width and 0.8 of its height, so the stroke is 1.5 times as wide and the
+    // path ends 15 pt inside the visual edge, on the left edge of the other rectangle. In a symbol
+    // the stroke keeps its weight, and the path ends 10 pt inside.
+    for (symbol, lefts, to) in [
+        (false, vec![386.25], 400.0),
+        // Two edges about as near: the path lands on one of them.
+        (false, vec![385.26, 387.25], 401.25),
+        (true, vec![386.25], 395.0),
+    ] {
+        let mut s = session();
+        let mut id = rect(&mut s, 100.0, 100.0, 20.0);
+        if symbol {
+            id = NodeId(run(&mut s, "symbol.new", json!({"name": "Frame"}))["id"].as_u64().unwrap());
+        }
+        for x in &lefts {
+            rect(&mut s, *x, 50.0, 0.0);
+        }
+        preview(&mut s, true);
+        s.prefs.scale_strokes = true;
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let v = ViewInfo { smart_guides: true, ..ViewInfo::default() };
+        s.select_tool("selection", v).unwrap();
+        for (k, x) in [(PointerKind::Down, 210.0), (PointerKind::Drag, to), (PointerKind::Up, to)] {
+            s.pointer(&PointerEvent::new(k, x, 125.0), v).unwrap();
+        }
+        let g = vectorcraft_render::effects::preview::bounds_of(&s.doc().unwrap().doc, &[id], false).unwrap();
+        assert!(lefts.iter().any(|x| (g.x1 - x).abs() < 1e-6), "symbol {symbol}, {lefts:?}: {g:?}");
+    }
+}
+
+#[test]
 fn transform_again_repeats_the_transform_of_a_handle_drag_with_preview_bounds() {
     // The drag takes the visual right edge of the stroked rectangle from 210 to 310, so the path,
     // with its stroke kept, goes from 100..200 to 100..300: x becomes 2x - 100.
@@ -2027,8 +2706,20 @@ fn a_handle_drag_keeps_the_opposite_edge_of_the_offset_shape() {
 /// Holds the fonts, the hyphenation exceptions and the plug-ins steady on other threads: the memo
 /// also answers for them ([`vectorcraft_doc::hit::live_inputs`]), and a test that counts what it
 /// measures or checks must not count a refresh that another test's change caused.
-fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
+pub(super) fn steady_live_inputs() -> (vectorcraft_text::test_fonts::SteadyFonts, vectorcraft_plugins::steady::SteadyPlugins) {
     (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins())
+}
+
+/// What `run` gives in a run during which no other test read a placed file, which the memo also
+/// answers for ([`vectorcraft_doc::placed_document::reads_revision`]).
+pub(super) fn with_steady_reads<T>(mut run: impl FnMut() -> T) -> T {
+    loop {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        let out = run();
+        if vectorcraft_doc::placed_document::reads_revision() == reads {
+            return out;
+        }
+    }
 }
 
 #[test]
@@ -2047,10 +2738,12 @@ fn a_hover_checks_the_memo_as_often_however_many_objects_are_selected() {
             s.cursor(Point::new(350.0, 350.0), Mods::default(), v)
         };
         let _steady = steady_live_inputs();
-        hover(&mut s);
-        let before = s.preview_memo.checks();
-        hover(&mut s);
-        s.preview_memo.checks() - before
+        with_steady_reads(|| {
+            hover(&mut s);
+            let before = s.preview_memo.checks();
+            hover(&mut s);
+            s.preview_memo.checks() - before
+        })
     };
     let few = checks(3);
     assert!(few > 0, "a hover asks the memo");
@@ -2072,15 +2765,18 @@ fn hovering_over_an_unchanged_document_measures_nothing_again() {
     };
     let xs = [210.0, 150.0, 151.0, 180.0, 250.0];
     let _steady = steady_live_inputs();
-    for x in xs {
-        hover(&mut s, x);
-    }
-    let measured = s.preview_memo.measurements();
+    let (measured, again) = with_steady_reads(|| {
+        for x in xs {
+            hover(&mut s, x);
+        }
+        let measured = s.preview_memo.measurements();
+        for x in xs {
+            hover(&mut s, x);
+        }
+        (measured, s.preview_memo.measurements())
+    });
     assert!(measured > 0, "the first hover measures");
-    for x in xs {
-        hover(&mut s, x);
-    }
-    assert_eq!(s.preview_memo.measurements(), measured, "hovering again measures nothing");
+    assert_eq!(again, measured, "hovering again measures nothing");
     assert_eq!(hover(&mut s, 210.0), Cursor::ResizeH, "the right edge of the offset shape");
     assert_ne!(hover(&mut s, 230.0), Cursor::ResizeH);
 

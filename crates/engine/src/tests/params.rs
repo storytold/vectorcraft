@@ -655,7 +655,7 @@ fn a_batch_checks_its_steps() {
     }
     assert_eq!(
         refusal("command.batch", json!({"steps": []})),
-        "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess"
+        "unknown parameter `steps`; the command takes: label, commands, requireSavePath, artboard, fileAccess, discard, preview"
     );
 }
 
@@ -1137,6 +1137,8 @@ fn local_text_null_readers_reject_mixed_edits_and_replay() {
         "antiAlias",
         "charDirection",
         "warichuLines",
+        "warichuCharsBefore",
+        "warichuCharsAfter",
         "warichuGap",
         "warichuAlign",
         "tcyUpDown",

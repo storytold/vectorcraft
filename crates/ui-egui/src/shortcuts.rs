@@ -21,8 +21,15 @@ pub(crate) use presentation::{RotationEscape, presentation_step};
 use presentation::{escape_resets_rotation, rotation_escape, take_rotation_escape};
 
 /// Runs one command the key stage fired. A tool key chooses its tool (and starts or ends a hold), `Select All`
-/// with the Artboard tool selects artboards, and every other command runs as its menu item does.
+/// with the Artboard tool selects artboards, Paste, Select All, Copy and Cut act on an open value box, and every other
+/// command runs as its menu item does.
 pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &Fired) {
+    // Paste while a drawing tool's on-canvas value box has the keys types in its value instead of pasting objects
+    // ([`crate::canvas::value_box::paste_command`]); Select All, Copy and Cut act on its value instead of on the
+    // document ([`crate::canvas::value_box::edit_command`]).
+    if crate::canvas::value_box::paste_command(app, ctx, fired) || crate::canvas::value_box::edit_command(app, ctx, fired) {
+        return;
+    }
     // A menu's Select All (the macOS menu bar's, or the window's menu that gave the keys back) selects the text of the
     // field that has the keys, as Cmd+A does: it goes to the field as the framework's edit command. The Type tool's
     // text is selected by the app's own Select All.
@@ -32,13 +39,20 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
     }
     // A menu's Cut, Copy or Paste that no framework part took, while an egui text field has the keys, goes to that
     // field as its clipboard event, as its keys would; Paste pastes the text of a Copy's formats, written first, or
-    // nothing when they could not be written and have no text ([`VectorcraftApp::field_paste_text`]).
+    // nothing when they could not be written and have no text ([`VectorcraftApp::field_paste_text`]). While another app
+    // holds the clipboard open, the status bar says why nothing is pasted.
     if fired.source == FireSource::Menu
         && let Some(field) = ctx.memory(|m| m.focused()).filter(|&id| egui::TextEdit::load_state(ctx, id).is_some())
         && let Some(event) = match fired.command.id.as_str() {
             "edit.copy" => Some(egui::Event::Copy),
             "edit.cut" => Some(egui::Event::Cut),
-            "edit.paste" | "edit.pasteWithoutFormatting" => app.field_paste_text().map(egui::Event::Paste),
+            "edit.paste" | "edit.pasteWithoutFormatting" => match app.field_paste_text() {
+                Ok(text) => text.map(egui::Event::Paste),
+                busy => {
+                    app.text_or_paste_error(busy);
+                    return;
+                }
+            },
             _ => None,
         }
     {
@@ -144,10 +158,30 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
-    // While the Home screen covers the document, a key that acts on the document does nothing.
+    // While the Home screen covers the document, a key that acts on the document does nothing, and neither does the
+    // command that would run in its place.
     if crate::menus::hidden_by_home(app, &command.id) {
         return;
     }
+    // A key on a command that needs values a key press doesn't give runs the command that asks for them, as the
+    // command's menu item does, or runs nothing and says why ([`crate::shortcut_editor::key_press_target`]).
+    let asks;
+    let command = match key_press_target(fired.source, command) {
+        Some(Ok(stand_in)) => {
+            // It runs only where its own menu item does, whatever the engine's check of the key's command says.
+            if let Some(why) = crate::palette::refusal(app, &stand_in) {
+                app.status(why);
+                return;
+            }
+            asks = stand_in;
+            &asks
+        }
+        Some(Err(why)) => {
+            app.status(why);
+            return;
+        }
+        None => command,
+    };
     if command.id == "select.all" && crate::panels::artboards::selects_all(app, ctx) {
         // With the Artboard tool, Select All's keys after a click on an Artboards panel row select every artboard
         // instead of the art.
@@ -394,6 +428,7 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
             params["objects"] = json!(false);
             params["patterns"] = json!(true);
         }
+        let params = crate::panels::transform::on_canvas(app, params);
         let _ = app.run("object.nudge", params);
     }
 }
@@ -410,6 +445,16 @@ fn selected_type_is_vertical(app: &VectorcraftApp) -> Option<bool> {
         all_vertical &= t.vertical;
     }
     Some(all_vertical)
+}
+
+/// What a key press of `c`, fired from `source`, runs in its place when `c` has no params
+/// ([`crate::shortcut_editor::key_press_target`]). `None` for a command fired from anywhere else, and for one with
+/// params.
+fn key_press_target(source: FireSource, c: &CommandRef) -> Option<Result<CommandRef, String>> {
+    if source != FireSource::Key || !c.params.as_object().is_none_or(serde_json::Map::is_empty) {
+        return None;
+    }
+    crate::shortcut_editor::key_press_target(&c.id)
 }
 
 /// What a shortcut without params runs when its command's menu bar item gives params

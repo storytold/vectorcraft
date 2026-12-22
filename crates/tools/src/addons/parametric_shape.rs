@@ -163,6 +163,8 @@ enum Grip {
     Corner,
     /// One of the kind's own values, where it shows.
     Value,
+    SliceStart,
+    SliceEnd,
 }
 
 /// Where the kind's own value handle is, in the shape's unit box (−1..1 each way, y down).
@@ -199,16 +201,23 @@ fn value_from(mut s: ParametricShape, u: Point) -> ParametricShape {
 }
 
 /// The handles of `s` and where they are on the page.
-fn grips(cx: &ToolContext, s: &ParametricShape) -> Vec<(Grip, Point)> {
+fn grips(cx: &ToolContext, s: &ParametricShape) -> impl Iterator<Item = (Grip, Point)> {
     let (f, rx, ry) = (s.frame(), s.width / 2.0, s.height / 2.0);
-    let mut out = vec![(Grip::Move, s.center), (Grip::Size, f * Point::new(rx, ry)), (Grip::Rotate, f * Point::new(0.0, -ry - cx.tol(STEM_PX)))];
-    if s.kind.rounds() {
-        out.push((Grip::Corner, f * Point::new(-rx + s.radius.min(rx), -ry)));
-    }
-    if let Some(u) = value_spot(s) {
-        out.push((Grip::Value, f * Point::new(u.x * rx, u.y * ry)));
-    }
-    out
+    let slice = |grip, degrees: f64, padding| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        (grip, f * Point::new(sin * (rx + cx.tol(padding)), -cos * (ry + cx.tol(padding))))
+    };
+    [
+        Some((Grip::Move, s.center)),
+        Some((Grip::Size, f * Point::new(rx, ry))),
+        Some((Grip::Rotate, f * Point::new(0.0, -ry - cx.tol(STEM_PX)))),
+        s.kind.rounds().then(|| (Grip::Corner, f * Point::new(-rx + s.radius.min(rx), -ry))),
+        value_spot(s).map(|u| (Grip::Value, f * Point::new(u.x * rx, u.y * ry))),
+        s.kind.slices().then(|| slice(Grip::SliceStart, s.slice_start, STEM_PX + 16.0)),
+        s.kind.slices().then(|| slice(Grip::SliceEnd, s.slice_end, STEM_PX + 32.0)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The angle (degrees clockwise from straight up) of `p` seen from `c`; with Shift in 45° steps.
@@ -224,7 +233,7 @@ enum Drag {
     /// Drawing a shape out from its centre.
     Create { center: Point, from: Point },
     /// Dragging a handle of shape `id`, which was `shape` when the drag began at `from`.
-    Edit { id: NodeId, shape: ParametricShape, grip: Grip, from: Point },
+    Edit { id: NodeId, shape: ParametricShape, grip: Grip, from: Point, scale: f64 },
 }
 
 pub struct ParametricShapeTool {
@@ -279,7 +288,7 @@ impl ParametricShapeTool {
                 };
                 ("addon.pathtools.shape.create", s, None)
             }
-            Drag::Edit { id, shape: s, grip, from } => {
+            Drag::Edit { id, shape: s, grip, from, scale } => {
                 let local = s.frame().inverse() * p;
                 let (rx, ry) = (s.width / 2.0, s.height / 2.0);
                 let out = match grip {
@@ -292,6 +301,16 @@ impl ParametricShapeTool {
                     Grip::Rotate => ParametricShape { rotation: angle(s.center, p, mods.shift), ..s },
                     Grip::Corner => ParametricShape { radius: (local.x + rx).clamp(0.0, rx.min(MAX_SIZE)), ..s },
                     Grip::Value => value_from(s, Point::new(local.x / rx, local.y / ry)),
+                    Grip::SliceStart | Grip::SliceEnd => {
+                        let start = grip == Grip::SliceStart;
+                        let padding = if start { STEM_PX + 16.0 } else { STEM_PX + 32.0 };
+                        let local_from = s.frame().inverse() * from;
+                        let bearing = |p: Point| (p.x / (rx + padding * scale)).atan2(-p.y / (ry + padding * scale)).to_degrees();
+                        let initial = if start { s.slice_start } else { s.slice_end };
+                        let degrees = initial + bearing(local) - bearing(local_from);
+                        let degrees = (if mods.shift { (degrees / 45.0).round() * 45.0 } else { degrees }).rem_euclid(360.0);
+                        if start { ParametricShape { slice_start: degrees, ..s } } else { ParametricShape { slice_end: degrees, ..s } }
+                    }
                 };
                 ("addon.pathtools.shape.set", out, Some(id))
             }
@@ -313,7 +332,7 @@ impl ParametricShapeTool {
     /// handle of the selected shape or over a parametric shape, where a press does not draw.
     fn hover(&mut self, cx: &ToolContext, p: Point) {
         let tol = cx.point_tol();
-        let on_grip = selected(cx).is_some_and(|(_, s)| grips(cx, &s).iter().any(|(_, at)| at.distance(p) <= tol));
+        let on_grip = selected(cx).is_some_and(|(_, s)| grips(cx, &s).any(|(_, at)| at.distance(p) <= tol));
         if on_grip || shape_at(cx, p).is_some() {
             self.snap.clear();
         } else {
@@ -340,12 +359,12 @@ impl Tool for ParametricShapeTool {
             PointerKind::Down => {
                 let tol = cx.point_tol();
                 let grip = selected(cx).and_then(|(id, s)| {
-                    let near = grips(cx, &s).into_iter().filter(|(_, at)| at.distance(ev.pos) <= tol);
+                    let near = grips(cx, &s).filter(|(_, at)| at.distance(ev.pos) <= tol);
                     near.min_by(|a, b| a.1.distance(ev.pos).total_cmp(&b.1.distance(ev.pos))).map(|(g, _)| (id, s, g))
                 });
                 if let Some((id, shape, grip)) = grip {
                     self.snap.clear();
-                    self.drag = Some(Drag::Edit { id, shape, grip, from: ev.pos });
+                    self.drag = Some(Drag::Edit { id, shape, grip, from: ev.pos, scale: cx.tol(1.0) });
                     self.last = (ev.pos, ev.mods);
                     return vec![Action::Begin(EDIT.into())];
                 }
@@ -388,7 +407,21 @@ impl Tool for ParametricShapeTool {
                 }
             }
             PointerKind::DoubleClick => {
-                if self.drag.is_some() || shape_at(cx, ev.pos).is_some() {
+                if self.drag.is_some() {
+                    return vec![];
+                }
+                if let Some((id, shape)) = selected(cx)
+                    && let Some((Grip::SliceStart | Grip::SliceEnd, _)) = grips(cx, &shape)
+                        .filter(|(_, at)| at.distance(ev.pos) <= cx.point_tol())
+                        .min_by(|a, b| a.1.distance(ev.pos).total_cmp(&b.1.distance(ev.pos)))
+                {
+                    return if shape.slice_start != 0.0 || shape.slice_end != 0.0 {
+                        vec![Action::Exec("addon.pathtools.shape.set".into(), json!({"id":id.0,"sliceStart":0.0,"sliceEnd":0.0}))]
+                    } else {
+                        vec![]
+                    };
+                }
+                if shape_at(cx, ev.pos).is_some() {
                     return vec![];
                 }
                 let s = ParametricShape { center: self.snap.press(cx, ev.pos, &[], None), ..self.next };
@@ -454,6 +487,7 @@ impl Tool for ParametricShapeTool {
             out.push(match grip {
                 Grip::Move | Grip::Size => Overlay::Anchor { p, color: BLUE, filled: grip == Grip::Move, size: 7.0 },
                 Grip::Rotate => Overlay::Handle { p, color: BLUE },
+                Grip::SliceStart | Grip::SliceEnd => Overlay::CurvePoint { p, color: BLUE, filled: grip == Grip::SliceStart, size: 7.0 },
                 Grip::Corner | Grip::Value => Overlay::CurvePoint { p, color: BLUE, filled: grip == Grip::Value, size: 7.0 },
             });
         }
@@ -462,6 +496,12 @@ impl Tool for ParametricShapeTool {
 
     fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
         Cursor::ParametricShape
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.snap.clear();
+        }
     }
 
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
@@ -541,6 +581,23 @@ mod tests {
             Some(Action::Preview(c, p)) => (c.clone(), p.clone()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn leaving_the_canvas_clears_parametric_shape_hover_guides() {
+        let (d, _) = doc_with_rect();
+        let (sel, paint) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &paint);
+        let mut tool = ParametricShapeTool::default();
+        let labeled = |t: &ParametricShapeTool| {
+            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 100.0) && text == "anchor"))
+        };
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool));
+        tool.hover_ended(&c);
+        assert!(tool.overlays(&c).is_empty());
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool), "returning to the canvas shows the current target");
     }
 
     #[test]
@@ -656,6 +713,41 @@ mod tests {
         assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 300.0, 300.0)), vec![Action::Cancel]);
         // A double-click on a shape places none.
         assert!(t.pointer(&cx, &ev(PointerKind::DoubleClick, 250.0, 250.0)).is_empty());
+    }
+
+    #[test]
+    fn slice_handles_snap_clear_and_preserve_no_move() {
+        let (mut d, id) = doc_with_star();
+        let shape = ParametricShape { slice_end: 90.0, rotation: 30.0, width: 140.0, ..read(d.node(id).unwrap()).unwrap() };
+        let path = shape.path().unwrap();
+        let node = d.node_mut(id).unwrap();
+        *node = Node::path(id, path.clone(), Appearance::default_art());
+        node.edit_attrs(|a| a.data.push((KEY.into(), stored(&shape, &path))));
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = cx(&d, &sel, &paint);
+        let at = |want| grips(&cx, &shape).find(|(grip, _)| *grip == want).unwrap().1;
+        let mut tool = ParametricShapeTool::default();
+        let start = at(Grip::SliceStart);
+        let end = at(Grip::SliceEnd);
+        let pointer = |kind, p: Point| ev(kind, p.x, p.y);
+        assert_eq!(tool.pointer(&cx, &pointer(PointerKind::Down, start)), vec![Action::Begin(EDIT.into())]);
+        assert_eq!(tool.pointer(&cx, &pointer(PointerKind::Up, start)), vec![Action::Cancel]);
+
+        tool.pointer(&cx, &pointer(PointerKind::Down, end));
+        let pad = cx.tol(STEM_PX + 32.0);
+        let (sin, cos) = 263.0_f64.to_radians().sin_cos();
+        let target = shape.frame() * Point::new(sin * (70.0 + pad), -cos * (50.0 + pad));
+        let drag = pointer(PointerKind::Drag, target).with_mods(Mods { shift: true, ..Mods::default() });
+        let (_, preview) = preview_of(&tool.pointer(&cx, &drag));
+        assert_eq!(preview["sliceEnd"], json!(270.0));
+        assert_eq!(preview["sliceStart"], json!(0.0));
+        assert_eq!(tool.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+        assert_eq!(
+            tool.pointer(&cx, &pointer(PointerKind::DoubleClick, end)),
+            vec![Action::Exec("addon.pathtools.shape.set".into(), json!({"id":id.0,"sliceStart":0.0,"sliceEnd":0.0}))]
+        );
     }
 
     #[test]

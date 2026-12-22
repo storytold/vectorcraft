@@ -17,6 +17,7 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback,
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{fill_shape, reshaped, seeded};
+use super::oncanvas::holding;
 use super::{
     CommandSpec, EngineError, Result, Session, always, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_selected_path, has_selection,
     number_or, switch_or, text_param,
@@ -137,7 +138,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Outline Stroke",
             ["Object", "Path"],
             None,
-            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline → {ids, warning?: a stroke outline was too complex to trim}",
+            "{trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} replace stroked paths with filled outlines; a dimension whose lines are outlined becomes a plain group of its art, except one selected with art it measures, directly or in groups without fills, strokes or effects of their own: its lines stay as they are, and if the outlined art no longer fits its link it stays where it was, no longer linked; fails if any stroke is too complex to outline, or if a geometry effect on a path with strokes can't be applied in full (too complex, or its plug-in fails, is missing or is turned off) → {ids, warning?: a stroke outline was too complex to trim}",
             has_selection,
             outline_stroke
         ),
@@ -174,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Divide Objects Below",
             ["Object", "Path"],
             None,
-            "{} cut the objects below with the selected path (which is removed) → {ids}",
+            "{} cut the objects below with the selected path (which is removed); a key of a blend stays one path, with the pieces as its subpaths → {ids}",
             has_selected_path,
             divide_objects_below
         ),
@@ -609,6 +610,61 @@ impl Beside {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether object `id` is a key of a blend. A command that cuts it up keeps the pieces in its
+/// place as one object: each object more would be another key, and the blend would place and step
+/// all of them anew.
+pub(crate) fn is_blend_key(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Blend { .. }))
+}
+
+/// `nodes`, which go in place of object `id`. When `id` is a key of a blend ([`is_blend_key`]),
+/// they become one object. The pieces of a path that look alike become one path with the contours
+/// of all, so the blend still steps between paths, and it takes `id` and the name and axes of
+/// that object, as a piece on its own does. Others become a group.
+pub(crate) fn as_one_key(d: &mut Document, id: NodeId, mut nodes: Vec<Node>) -> Vec<Node> {
+    if nodes.is_empty() || !is_blend_key(d, id) {
+        return nodes;
+    }
+    let is_path = |n: &&Node| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let key = d.node(id).filter(is_path);
+    if let [one] = &mut nodes[..] {
+        if let Some(key) = key.filter(|_| is_path(&&*one)) {
+            (one.id, one.name, one.bbox_angle) = (id, key.name.clone(), key.bbox_angle);
+        }
+        return nodes;
+    }
+    if let Some(key) = key
+        && let Some(parts) = nodes.iter().map(contours_and_rest).collect::<Option<Vec<_>>>()
+        && let Some((_, first)) = parts.first()
+        && parts.iter().all(|(_, n)| n == first)
+    {
+        let mut one = first.clone();
+        (one.id, one.name, one.bbox_angle) = (id, key.name.clone(), key.bbox_angle);
+        if let NodeKind::Path { path, .. } = &mut one.kind {
+            *path = PathData::new(parts.into_iter().flat_map(|p| p.0).collect());
+        }
+        return vec![one];
+    }
+    vec![Node::new(d.alloc_id(), NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false })]
+}
+
+/// The contours of path or compound path `n`, and a path without contours, id, name or axes that
+/// looks like it. None for other objects.
+fn contours_and_rest(n: &Node) -> Option<(Vec<SubPath>, Node)> {
+    let (contours, rule, clipping, guide) = match &n.kind {
+        NodeKind::Path { path, rule, clipping, guide, .. } => (path.subpaths.clone(), *rule, *clipping, *guide),
+        NodeKind::Compound { children, rule } => {
+            let members: Option<Vec<_>> = children.iter().map(|c| c.path_data().map(|p| p.subpaths.clone())).collect();
+            (members?.concat(), *rule, false, false)
+        }
+        _ => return None,
+    };
+    let mut rest = n.clone();
+    (rest.id, rest.name, rest.bbox_angle) = (NodeId(0), None, 0.0);
+    rest.kind = NodeKind::Path { path: PathData::default(), rule, live: None, clipping, guide };
+    Some((contours, rest))
 }
 
 /// Remove `ids` through a [`Beside`], which removes them in one pass when they are [`separate`].
@@ -1931,9 +1987,14 @@ pub(crate) fn with_transparency(d: &mut Document, mut n: Node, opacity: f32, ble
 /// The error reported when a stroke's outline cannot be completed.
 pub(crate) const OUTLINE_TOO_COMPLEX: &str = "Outline Stroke: the stroke is too complex to outline";
 
-/// Is `e` the error for a stroke too complex to outline ([`OUTLINE_TOO_COMPLEX`])?
-pub(super) fn is_outline_too_complex(e: &EngineError) -> bool {
-    matches!(e, EngineError::Other(message) if message == OUTLINE_TOO_COMPLEX)
+/// The error reported when a stroked path's geometry effect could not be applied in full.
+const OUTLINE_EFFECT_INCOMPLETE: &str = "Outline Stroke: a geometry effect could not be applied in full";
+
+const NO_STROKED_PATHS: &str = "Outline Stroke: no stroked paths selected";
+
+/// Expand can have no remaining strokes after its earlier stages. Other outline errors must propagate.
+pub(super) fn is_no_stroked_paths(e: &EngineError) -> bool {
+    matches!(e, EngineError::Other(message) if message == NO_STROKED_PATHS)
 }
 
 /// Leave out stroke rows at 0% opacity with no visible effects when retrying a failed outline.
@@ -2035,9 +2096,9 @@ fn is_live_outline(e: &Effect) -> bool {
 /// its outline (or brush art), grouped when there are several.
 /// As on the canvas, the path's geometry effects ([`reshaped`]) shape the path first, and each
 /// stroke's own geometry effects then shape the path that stroke outlines; [`outlined_stroke`]
-/// gets the stroke without them. A fill with a random Transform effect paints the outline its
-/// geometry effects make of the path, on a copy of its own. A path whose Transform effect copies
-/// it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
+/// gets the stroke without them. A fill with a random Transform or live Outline Stroke effect
+/// paints the outline its geometry effects make of the path, on a copy of its own. A path whose
+/// Transform effect copies it with a gradient, or has Scale Strokes & Effects or Transform Patterns on, becomes the art the
 /// canvas draws for it, each copy with its own gradient, stroke width and pattern, and its strokes
 /// outlined before the art gets new ids. Random in a Transform effect takes its seed
 /// from the object's id, so these effects give the outline the values the canvas drew. When the
@@ -2070,9 +2131,15 @@ fn outline_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sourc
     for item in &l.appearance.items {
         match item {
             AppearanceItem::Fill(f) if f.visible && !f.paint.is_none() => {
-                let shaped = f.effects.iter().any(seeded).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
+                // Outline Stroke on a fill reads the object's stroke settings. Evaluate it before
+                // moving the fill to a copy without those strokes, together with its other geometry effects.
+                let live_outline = f.effects.iter().any(is_live_outline);
+                let shaped =
+                    (live_outline || f.effects.iter().any(seeded)).then(|| path.bounds().and_then(|b| fill_shape(d, l, item, &path, b))).flatten();
                 let Some((shape, _, _, moved)) = shaped else {
-                    fills.push(item.clone());
+                    if !live_outline {
+                        fills.push(item.clone());
+                    }
                     continue;
                 };
                 if !fills.is_empty() {
@@ -2182,9 +2249,17 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
 
 /// Outline the strokes of every path under `root` in place: → (the id now standing for `root`,
 /// how many paths changed).
-/// On error, earlier replacements stay in place. Call this inside an edit that rolls back.
+/// Fails when a stroke is too complex to outline or a stroked path's geometry effect could not be
+/// applied in full. On error, earlier replacements stay in place. Call this inside an edit that
+/// rolls back.
 pub(crate) fn outline_strokes_under(d: &mut Document, brushes: &[vectorcraft_brush::Brush], root: NodeId) -> Result<(NodeId, usize)> {
-    replace_leaves(d, root, |d, l| if matches!(l.kind, NodeKind::Text(_)) { Ok(None) } else { try_outline_strokes(d, brushes, l) })
+    replace_leaves(d, root, |d, l| {
+        if matches!(l.kind, NodeKind::Text(_)) {
+            return Ok(None);
+        }
+        vectorcraft_render::effects::try_whole_effects(|| try_outline_strokes(d, brushes, l))
+            .map_err(|_| EngineError::Other(OUTLINE_EFFECT_INCOMPLETE.into()))?
+    })
 }
 
 /// Replace each leaf shape under `root` ([`leaves`]) by what `f` makes of it (`Ok(None)` keeps it).
@@ -2202,7 +2277,13 @@ pub(crate) fn replace_leaves(
     for l in lv {
         let Some(new) = f(d, &l)? else { continue };
         let nid = new.id;
+        let parent = d.parent_of(l.id);
         *d.node_mut(l.id).ok_or(EngineError::NoNode(l.id))? = new;
+        if let Some(bounds) = parent.and_then(|id| d.node_mut(id)).and_then(Node::extras_if_any).and_then(|extras| extras.clip_paint_bounds.as_mut())
+            && let Some(paint) = bounds.paint.iter_mut().find(|id| **id == l.id)
+        {
+            *paint = nid;
+        }
         changed += 1;
         if l.id == root {
             replacement = nid;
@@ -2239,7 +2320,7 @@ fn outline_selection(s: &mut Session) -> Result<Value> {
         // A dimension whose source was outlined stays where it was, no longer linked.
         super::dimension::restore_unchanged(&before, d, ended);
         if changed == 0 || (kept && d.layers == before.layers) {
-            return Err(EngineError::Other("Outline Stroke: no stroked paths selected".into()));
+            return Err(EngineError::Other(NO_STROKED_PATHS.into()));
         }
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
@@ -2275,6 +2356,7 @@ type PartSelection = Option<(BTreeSet<AnchorRef>, Option<BTreeSet<SegmentRef>>)>
 /// returns unchanged is left as it is, with its live shape and its direct selection; a replaced
 /// path loses its live shape and has the direct selection `f` gives it, and the key anchor `f`
 /// gives it: where the key anchor's point is in the new path, or `None` when that point is gone.
+/// Turned blend keys that hold the replaced paths keep their placement ([`holding`]).
 fn edit_paths(
     s: &mut Session,
     roots: &[NodeId],
@@ -2302,25 +2384,28 @@ fn edit_paths(
     }
     // When no path changes, the document and its undo history stay as they are.
     if !changed.is_empty() {
-        s.edit(label, |d, sel| {
-            for (id, np, part, key) in changed {
-                if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
-                    // Refit and subdivision change what the old component indexes refer to: the
-                    // path is selected whole, or with the part `f` says.
-                    sel.anchors.remove(&id);
-                    sel.segments.remove(&id);
-                    sel.renumber_key_anchor(id, |_| key);
-                    if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
-                        sel.anchors.insert(id, anchors);
-                        if let Some(segments) = segments {
-                            sel.segments.insert(id, segments);
+        let changed_ids: Vec<NodeId> = changed.iter().map(|(id, ..)| *id).collect();
+        holding(s, changed_ids, |s| {
+            s.edit(label, |d, sel| {
+                for (id, np, part, key) in changed {
+                    if let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) {
+                        // Refit and subdivision change what the old component indexes refer to: the
+                        // path is selected whole, or with the part `f` says.
+                        sel.anchors.remove(&id);
+                        sel.segments.remove(&id);
+                        sel.renumber_key_anchor(id, |_| key);
+                        if let Some((anchors, segments)) = part.filter(|(a, _)| a.len() < np.anchor_count()) {
+                            sel.anchors.insert(id, anchors);
+                            if let Some(segments) = segments {
+                                sel.segments.insert(id, segments);
+                            }
                         }
+                        *path = np;
+                        *live = None;
                     }
-                    *path = np;
-                    *live = None;
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         })?;
     }
     Ok((ids, before, after))
@@ -2462,13 +2547,21 @@ fn add_anchor_points(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// One direction of the grid: the (gutter, total size) of `n` rows or columns. A `size` for each
 /// makes the total; otherwise it is `total`, or `extent` (the selection's) when neither is given.
-fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> (f64, f64) {
+fn grid_axis(p: &Value, n: f64, [size, gutter, total]: [&str; 3], extent: f64) -> Option<(f64, f64)> {
     let gutter = len_param(p, gutter).or_else(|| len_param(p, "gutter")).unwrap_or(12.0).max(0.0);
-    let total = match len_param(p, size) {
-        Some(size) => n * size + (n - 1.0) * gutter,
-        None => len_param(p, total).unwrap_or(extent),
+    let gutters = (n - 1.0) * gutter;
+    // Check the requested space before adding the document origin: rounding a fractional
+    // origin into a rectangle can otherwise make zero-sized cells look positive.
+    let (total, has_room) = match len_param(p, size) {
+        Some(size) => (n * size + gutters, size > 0.0),
+        None => {
+            let total = len_param(p, total).unwrap_or(extent);
+            // The total, the gutter and their product are rounded too (3 * 0.3 is below 0.9), each
+            // by at most about half of `EPSILON * total`, so room within that error is none.
+            (total, total - gutters > 2.0 * f64::EPSILON * total)
+        }
     };
-    (gutter, total)
+    (total.is_finite() && has_room).then_some((gutter, total))
 }
 
 fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2495,11 +2588,14 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(too_small());
     };
     let Some(b) = paths.iter().filter_map(|n| n.geometric_bounds()).reduce(|a, b| a.union(b)) else { return Err(too_small()) };
-    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height());
-    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width());
+    let (row_gutter, height) = grid_axis(p, rows, ["height", "rowGutter", "totalHeight"], b.height()).ok_or_else(too_small)?;
+    let (col_gutter, width) = grid_axis(p, cols, ["width", "columnGutter", "totalWidth"], b.width()).ok_or_else(too_small)?;
     let (rows, cols) = (rows as usize, cols as usize);
     let cells = po::split_into_grid(craft_geom::Rect::new(b.x0, b.y0, b.x0 + width, b.y0 + height), rows, cols, (row_gutter, col_gutter));
-    if cells.is_empty() {
+    // A cell smaller than the rounding of the coordinates it lies at has edges that meet, so each
+    // column is checked in the first row and each row in its first cell, where the cells lie.
+    let has_size = |c: &PathData| c.bounds().is_some_and(|b| b.x1 > b.x0 && b.y1 > b.y0);
+    if cells.is_empty() || !cells.iter().take(cols).chain(cells.iter().step_by(cols)).all(has_size) {
         return Err(too_small());
     }
     let mut edges: Vec<(bool, f64)> = Vec::new();
@@ -2803,6 +2899,7 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             }
             let pieces: Vec<Node> = [outside, inside].into_iter().map(|piece| shape_node(d, piece, Some(&n))).collect();
+            let pieces = as_one_key(d, t, pieces);
             out.extend(pieces.iter().map(|p| p.id));
             cut.put(d, t, pieces)?;
         }

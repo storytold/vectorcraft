@@ -337,6 +337,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
     let saved = |name: &str, bytes: &[u8]| {
         let p = dir.join(name);
         std::fs::write(&p, bytes).unwrap();
+        // The two places compared below read the file at different times: with an old file time, the
+        // links of both keep the same time.
+        crate::tests_links::settle(&p);
         p.to_string_lossy().into_owned()
     };
     let (pdf_path, native_path) = (saved("page.pdf", &pdf), saved("art.vectorcraft", &native));
@@ -375,6 +378,9 @@ fn a_file_read_apart_from_the_session_places_as_file_place_does() {
             d.metadata.created = None;
             d
         };
+        let mut kept = true;
+        undated(&sa.doc).update_links(|link| kept &= link.modified.is_some());
+        assert!(kept, "{name}: each link keeps its file's time");
         assert!(undated(&sa.doc) == undated(&sb.doc), "{name}: the same document");
         assert_eq!(sa.selection.objects, sb.selection.objects, "{name}");
         assert_eq!(sa.history.undo.len(), sb.history.undo.len(), "{name}: one undo step");
@@ -542,6 +548,19 @@ fn files_read_for_the_place_cursor_apart_from_the_session_load_it_only_in_their_
     let before = snapshot(&s);
     assert!(s.place_queue_read(read).unwrap_err().to_string().contains(not_active));
     assert!(snapshot(&s) == before, "the document left open keeps its tool");
+}
+
+#[test]
+fn a_queue_read_for_an_old_canvas_limit_must_be_prepared_again() {
+    let p = json!({"files": [file("a.png", &png(40, 20, [9, 9, 9, 255], None))], "link": false});
+    let mut s = session();
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    s.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    let before = snapshot(&s);
+    assert!(s.place_queue_read(read).unwrap_err().to_string().contains("destination canvas changed"));
+    assert!(snapshot(&s) == before && s.tool_id() == "selection");
+    let read = s.prepare_place_queue(&p).unwrap().read().unwrap();
+    assert_eq!(s.place_queue_read(read).unwrap()["count"], 1);
 }
 
 /// A linked image keeps the preview its file was read with ([`cmd::place::PlaceJob::read`] makes

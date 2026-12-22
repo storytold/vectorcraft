@@ -1942,6 +1942,30 @@ mod tests {
         assert!((a - want).abs() / want < 0.01, "{a} vs {want}");
     }
 
+    /// On a closed path with a smooth seam the outline is alike on both sides of its widest place,
+    /// the start of the path on one side included.
+    #[test]
+    fn a_smooth_seam_draws_no_pinch_at_the_start() {
+        let c = kurbo::Circle::new((0.0, 0.0), 50.0).to_path(1e-4);
+        let mut points = vec![(0.0, 1.0, 1.0), (0.1, 4.0, 4.0), (0.6, 1.0, 1.0), (1.0, 1.0, 1.0)];
+        WidthProfile::snap_seam(&mut points);
+        let o = width_outline(&c, 10.0, &WidthProfile { points }, &capped(LineCap::Butt), 0.001);
+        // How far out the ring reaches at `t` of the way round.
+        let reach = |t: f64| {
+            let dir = kurbo::Vec2::from_angle(t * std::f64::consts::TAU);
+            let (mut lo, mut hi) = (50.0, 90.0);
+            for _ in 0..30 {
+                let mid = (lo + hi) / 2.0;
+                if o.contains((dir * mid).to_point()) { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        for d in [0.05, 0.1, 0.11, 0.2, 0.3] {
+            let (before, after) = (reach(0.1 - d), reach(0.1 + d));
+            assert!((before - after).abs() < 0.1, "{before} and {after} at {d}");
+        }
+    }
+
     #[test]
     fn a_uniform_circle_narrower_than_its_stroke_has_no_hole() {
         // Half-width 15 on a radius-5 circle: the inner offset crosses the centre. The constant

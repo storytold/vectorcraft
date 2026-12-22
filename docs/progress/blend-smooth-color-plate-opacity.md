@@ -1,0 +1,1 @@
+Smooth Color counts the opacity change of a fill or stroke that a separation plate clears as it does in the composite, for a point paired with a shape too. Keys whose cleared fill, stroke or text is a gradient count their steps by distance on that plate too, and that distance is measured with the cleared strokes (#13084).

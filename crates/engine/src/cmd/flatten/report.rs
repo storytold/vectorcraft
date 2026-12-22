@@ -1,6 +1,6 @@
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::apply::{Plan, opaque, plan, stroked};
+use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
@@ -143,6 +143,8 @@ impl Overprints {
 /// What flattening would do (Window → Flattener Preview, `flattener.preview`).
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
+    /// Scratch document with selected Repeat source copies placed, when needed.
+    prepared: Option<Document>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
     /// Top-level objects flattening changes: the overlapping groups with transparency, and those
@@ -203,8 +205,18 @@ impl FlattenReport {
     /// The report as `flattener.preview` answers: the highlighted objects (or areas) of `doc` and
     /// the counts, with a warning if an outline kept its inner lobes.
     pub fn to_json(&self, doc: &Document, h: Highlight) -> Value {
+        let art = self.prepared.as_ref().unwrap_or(doc);
+        let ids = self.objects(h);
+        let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
-        let objects = self.objects(h).iter().filter_map(|id| Some(json!({"id": id.0, "bounds": rect(doc.node(*id)?.visual_bounds()?)})));
+        let objects = ids.iter().filter_map(|id| {
+            let bounds = rect(art.node(*id)?.visual_bounds()?);
+            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
+                json!({"id": id.0, "bounds": bounds})
+            } else {
+                json!({"bounds": bounds})
+            })
+        });
         let areas = self.areas(h).iter().filter_map(|p| Some(json!({ "bounds": rect(p.bounds()?) })));
         let mut out = json!({"highlight": h.id(), "regions": objects.chain(areas).collect::<Vec<_>>(), "counts": self.counts()});
         if let Some(warning) = self.warning {
@@ -216,6 +228,7 @@ impl FlattenReport {
     /// The art `h` highlights, opaque, alone in a copy of `doc`: the objects and the areas (filled
     /// black). Its coverage is the highlight. `None` when nothing is highlighted.
     pub fn highlight_art(&self, doc: &Document, h: Highlight) -> Option<Document> {
+        let doc = self.prepared.as_ref().unwrap_or(doc);
         let (ids, areas) = (self.objects(h), self.areas(h));
         if ids.is_empty() && areas.is_empty() {
             return None;
@@ -234,6 +247,15 @@ impl FlattenReport {
 
 /// What flattening `roots` of `doc` with `o` would do.
 pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<FlattenReport> {
+    if needs_selected_repeat_placement(doc, roots, o) {
+        let mut prepared = doc.clone();
+        let mut placed = std::collections::HashSet::new();
+        let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(&mut placed);
+        let roots = place_selected_repeat_sources(&mut prepared, roots.to_vec(), o, &mut expansion)?;
+        let mut result = report_with_plan(&prepared, || plan_placed_sources(&prepared, &roots, o, false))?;
+        result.prepared = Some(prepared);
+        return Ok(result);
+    }
     report_with_plan(doc, || plan(doc, roots, o, false, None))
 }
 

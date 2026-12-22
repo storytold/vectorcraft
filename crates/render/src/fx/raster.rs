@@ -1,4 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
+use super::work::RasterCharge;
 use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
@@ -69,6 +70,118 @@ pub(super) fn rasterize_budget() -> f64 {
 thread_local! {
     static BAND_WORK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RASTERIZE_BAND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The images that hold a Rasterize band fallback while [`with_band_fallback_images`] runs.
+    static BAND_FALLBACK_IMAGES: std::cell::RefCell<Option<BandFallbackImages>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Images that hold a Rasterize band fallback, by the address of their encoded bytes, how many
+/// fallbacks were given to them, and the ones drawn since. A weak pointer keeps an address from
+/// being reused for other bytes while the scope runs.
+#[derive(Default)]
+struct BandFallbackImages {
+    images: std::collections::HashMap<*const Vec<u8>, std::sync::Weak<Vec<u8>>>,
+    given: u64,
+    drawn: std::collections::HashSet<*const Vec<u8>>,
+}
+
+/// Runs `f` while the images made in it record whether they hold a Rasterize band fallback
+/// ([`give_band_fallbacks`]). Drawing a recorded image counts as a fallback again
+/// ([`rasterize_band_fallbacks`]), so an image made from it holds one too, and the recolored copy
+/// that a color adjustment makes of a recorded image holds its fallbacks.
+pub fn with_band_fallback_images<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<BandFallbackImages>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BAND_FALLBACK_IMAGES.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(BAND_FALLBACK_IMAGES.replace(Some(BandFallbackImages::default())));
+    crate::effects::with_recolored_images(carry_band_fallback, f)
+}
+
+/// Records that `to`, the encoded bytes of a recolored copy of the image whose bytes are `from`,
+/// holds the Rasterize band fallbacks of `from`, whose pixels count as drawn into it.
+fn carry_band_fallback(from: &std::sync::Arc<Vec<u8>>, to: &std::sync::Arc<Vec<u8>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(s) = scope
+            && s.images.contains_key(&std::sync::Arc::as_ptr(from))
+        {
+            s.drawn.insert(std::sync::Arc::as_ptr(from));
+            s.images.entry(std::sync::Arc::as_ptr(to)).or_insert_with(|| std::sync::Arc::downgrade(to));
+        }
+    });
+}
+
+/// Whether [`with_band_fallback_images`] is running on this thread.
+pub fn tracks_band_fallback_images() -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(Option::is_some)
+}
+
+/// How many Rasterize band fallbacks [`give_band_fallbacks`] gave to images since
+/// [`with_band_fallback_images`] began; 0 outside it.
+pub fn band_fallbacks_given() -> u64 {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().map_or(0, |s| s.given))
+}
+
+/// Records that the images whose encoded bytes are `images` hold `count` more Rasterize band
+/// fallbacks. Does nothing outside [`with_band_fallback_images`] or when `count` is 0.
+pub fn give_band_fallbacks<'a>(count: u64, images: impl IntoIterator<Item = &'a std::sync::Arc<Vec<u8>>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(scope) = scope
+            && count > 0
+        {
+            scope.given = scope.given.wrapping_add(count);
+            for bytes in images {
+                scope.images.entry(std::sync::Arc::as_ptr(bytes)).or_insert_with(|| std::sync::Arc::downgrade(bytes));
+            }
+        }
+    });
+}
+
+/// Whether the image whose encoded bytes are `bytes` holds a Rasterize band fallback
+/// ([`give_band_fallbacks`]).
+pub fn holds_band_fallback(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.contains_key(&std::sync::Arc::as_ptr(bytes))))
+}
+
+/// Forgets the images whose encoded bytes are `images`, which the export leaves out: they hold no
+/// Rasterize band fallback it writes ([`holds_band_fallback`]) and are not lost
+/// ([`band_fallback_image_lost`]).
+pub fn leave_out_band_fallback_images<'a>(images: impl IntoIterator<Item = &'a std::sync::Arc<Vec<u8>>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(scope) = scope {
+            for bytes in images {
+                scope.images.remove(&std::sync::Arc::as_ptr(bytes));
+            }
+        }
+    });
+}
+
+/// Whether an image given a Rasterize band fallback ([`give_band_fallbacks`]) has neither been
+/// drawn nor has its bytes among `present`: its pixels went into an image the scope did not
+/// record. `false` outside [`with_band_fallback_images`].
+pub fn band_fallback_image_lost(present: &std::collections::HashSet<*const Vec<u8>>) -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.keys().any(|k| !s.drawn.contains(k) && !present.contains(k))))
+}
+
+/// Counts a Rasterize band fallback when the image drawn holds one ([`holds_band_fallback`]).
+pub(crate) fn note_band_fallback_image<'a>(bytes: impl FnOnce() -> Option<&'a std::sync::Arc<Vec<u8>>>) {
+    if !tracks_band_fallback_images() {
+        return;
+    }
+    let Some(bytes) = bytes() else { return };
+    let held = BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        scope.as_mut().is_some_and(|s| {
+            let key = std::sync::Arc::as_ptr(bytes);
+            s.images.contains_key(&key) && {
+                s.drawn.insert(key);
+                true
+            }
+        })
+    });
+    if held {
+        add_rasterize_band_fallbacks(1);
+    }
 }
 
 /// Counts frame-dependent Rasterize fallbacks that prevent caching the resulting raster.
@@ -251,8 +364,30 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
 /// The effects run in screen colors using a source that may be blended in both ink planes.
 /// The finished raster is converted into the destination plane.
 pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap);
+    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
     ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+}
+
+/// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
+/// effects of `effects` that [`Renderer::raster_fx`] draws (the last [`MAX_RASTERIZE`]).
+pub fn draws_transparent_bitmap(effects: &[vectorcraft_doc::Effect]) -> bool {
+    if !effects.iter().any(|e| e.visible && e.id == crate::effects::RASTERIZE) {
+        return false;
+    }
+    crate::effects::raster_effects(effects)
+        .iter()
+        .rev()
+        .filter_map(|fx| match fx {
+            RasterFx::Rasterize(r) => Some(r),
+            _ => None,
+        })
+        .take(MAX_RASTERIZE)
+        .any(transparent_bitmap)
+}
+
+/// Whether this Rasterize clears light pixels on a transparent background.
+pub(super) fn transparent_bitmap(r: &crate::effects::Rasterize) -> bool {
+    !r.white && r.color_model == vectorcraft_doc::RasterColorModel::Bitmap
 }
 
 /// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
@@ -338,8 +473,9 @@ pub(crate) struct PixelEntry {
     pub(super) rasterize_band_fallbacks: u64,
     /// The banded request the raster was made for: a hit needs the same one.
     pub(super) band_request: Option<BandRasterRequest>,
-    /// Source pixels the request plans for Rasterize bands.
-    pub(super) banded_pixels: u64,
+    /// What drawing the content charged the frame's allowances: each frame that reuses the raster
+    /// charges it again.
+    pub(super) charge: RasterCharge,
     /// Whether an image in the content failed to draw while the raster was made: each frame that
     /// draws the raster inside opacity-mask art notes it again.
     pub(crate) image_left_out: bool,
@@ -521,8 +657,9 @@ pub(super) fn drag_scale(dragging: bool, (rw, rh): (f64, f64), k: f64) -> Option
 /// reaching `reach` (device pixels) in a view of `screen` pixels: (left, top, width, height,
 /// scale). It covers what of the reach can show in the view, the blur's spread around it
 /// included, at `scale` raster pixels a device pixel: 1, or less to stay within
-/// [`PIXEL_BUDGET`]. At a high zoom the spread of a wide blur is tens of thousands of pixels a
-/// side, whatever the size of the view (#1706). `None`: nothing to draw.
+/// [`PIXEL_BUDGET`] and [`crate::options::MAX_CONTEXT_SIDE`] pixels a side. At a high zoom the
+/// spread of a wide blur is tens of thousands of pixels a side, whatever the size of the view
+/// (#1706). `None`: nothing to draw.
 pub(super) fn filter_region(reach: Rect, screen: (u16, u16), blur: f64) -> Option<(f64, f64, u16, u16, f64)> {
     #[cfg(test)]
     let budget = FILTER_PIXEL_BUDGET.get();
@@ -543,7 +680,7 @@ pub(super) fn filter_region_within(reach: Rect, screen: (u16, u16), blur: f64, b
     if !(rw >= 1.0 && rh >= 1.0 && rw.is_finite() && rh.is_finite()) {
         return None;
     }
-    let side = f64::from(u16::MAX);
+    let side = f64::from(crate::options::MAX_CONTEXT_SIDE);
     let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(1.0);
     let (w, h) = ((rw * k).floor().clamp(1.0, side), (rh * k).floor().clamp(1.0, side));
     Some((x0, y0, w as u16, h as u16, k))
