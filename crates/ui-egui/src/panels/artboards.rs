@@ -564,7 +564,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Select All's keys with the rows focused are the app's ([`selects_all`]): every artboard with the Artboard tool,
     // the art with another tool.
     let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active).select_all(false);
-    if let Some(row) = app.ui.artboards_ui.rename.take() {
+    if let Some(row) = super::take_request(ui, &mut app.ui.artboards_ui.rename) {
         list = list.start_rename(row);
     }
     let output = list.show(ui);
