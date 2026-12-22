@@ -150,8 +150,7 @@ pub enum UiRequest {
     /// Show and select the panel with this id where it is (Window › Transform for `transform`).
     Panel(String),
     SwitchTool(String),
-    /// A message for the status bar: the `warning` of a command the tool ran (Liquify skipping
-    /// type under the brush).
+    /// A message for the status bar, including warnings and refused tool edits.
     Status(String),
     /// Clear the status bar when it still shows this message (the tool's [`Action::ClearStatus`]).
     ClearStatus(String),
@@ -2548,10 +2547,12 @@ impl Session {
         let mut ui = vec![];
         // A preview of these actions failed: the tool's later status messages, and the clearing of
         // one, describe a drawing that did not happen, so they are not applied.
-        let mut failed = false;
+        let mut failure = None;
         for a in acts {
-            if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held)) {
-                failed |= !self.run_preview(&cmd, &p, &mut ui);
+            if let Some((cmd, p)) = self.sampled_preview.take_if(|(held, _)| !matches!(&a, Action::Preview(cmd, _) if *cmd == *held))
+                && let Err(error) = self.run_preview(&cmd, &p, &mut ui)
+            {
+                failure = Some(error);
             }
             if self.skips_for_ended_drag(&a) {
                 continue;
@@ -2609,7 +2610,9 @@ impl Session {
                     }
                     // This preview replaces a held preview of the same command.
                     self.sampled_preview = None;
-                    failed |= !self.run_preview(&cmd, &p, &mut ui);
+                    if let Err(error) = self.run_preview(&cmd, &p, &mut ui) {
+                        failure = Some(error);
+                    }
                 }
                 Action::Commit | Action::CommitMeshClick { .. } => {
                     let select = match a {
@@ -2629,7 +2632,7 @@ impl Session {
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
-                                failed = true;
+                                failure = Some(e);
                                 self.cancel_interaction()?;
                                 continue;
                             }
@@ -2693,7 +2696,7 @@ impl Session {
                 Action::Dialog(k, p) => ui.push(UiRequest::Dialog(k, p)),
                 Action::Panel(panel) => ui.push(UiRequest::Panel(panel)),
                 Action::SwitchTool(t) => ui.push(UiRequest::SwitchTool(t)),
-                Action::Status(msg) if !failed => ui.push(UiRequest::Status(msg)),
+                Action::Status(msg) if failure.is_none() => ui.push(UiRequest::Status(msg)),
                 Action::Status(_) => {}
                 Action::Reselect(before) => {
                     let st = self.doc()?;
@@ -2701,13 +2704,16 @@ impl Session {
                     let selection = before.into_selection(&st.doc);
                     self.restore_tool_selection(uid, selection)?;
                 }
-                Action::ClearStatus(msg) if !failed => ui.push(UiRequest::ClearStatus(msg)),
+                Action::ClearStatus(msg) if failure.is_none() => ui.push(UiRequest::ClearStatus(msg)),
                 Action::ClearStatus(_) => {}
                 Action::Notify(what) => {
                     let view = self.last_view;
                     self.with_tool_cx(view, |t, cx| t.notify(cx, &what));
                 }
             }
+        }
+        if let Some(error) = failure {
+            ui.push(UiRequest::Status(error.to_string()));
         }
         Ok(ui)
     }
@@ -2733,8 +2739,8 @@ impl Session {
     }
 
     /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
-    /// is logged and leaves the interaction open. Returns whether the preview applied.
-    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> bool {
+    /// is logged and returned to the caller while the interaction stays open.
+    fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> Result<()> {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
             Ok(v) => {
@@ -2743,11 +2749,11 @@ impl Session {
                 {
                     ui.push(UiRequest::Status(w.to_string()));
                 }
-                true
+                Ok(())
             }
             Err(e) => {
                 log::warn!("preview {cmd}: {e}");
-                false
+                Err(e)
             }
         }
     }
