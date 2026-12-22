@@ -9838,12 +9838,11 @@ fn a_drag_of_a_translucent_stack() {
     assert_eq!(measured, [1, 1, 1, 1, 2, 2], "measured once, and once more after the zoom");
 }
 
-/// The layers of a drag follow the view and the document: a scroll and a zoom during the drag
-/// render new layers once, and the frames after them draw from those; an undo of an earlier edit
-/// renders whole, and the next frame renders new layers from it. Objects moved in two layers are
-/// drawn together.
+/// Scrolling and zooming during a drag each render new layers once. Recoloring another object
+/// renders the whole frame, and the next frame renders new layers. Objects moved in two layers
+/// are drawn together.
 #[test]
-fn drag_layers_follow_a_scroll_a_zoom_an_undo_and_two_layers() {
+fn drag_layers_follow_a_scroll_a_zoom_a_recolor_and_two_layers() {
     keeping_color_settings(drag_layers_follow);
 }
 
@@ -9866,8 +9865,8 @@ fn drag_layers_follow() {
         ("first", drag_job(&moved_in(&doc, &[blue], (2.0, 3.0)), &key, rev + 1, still), (1, 1, true)),
         ("scroll", drag_job(&moved_in(&doc, &[blue], (4.0, 6.0)), &key, rev + 2, scrolled), (1, 1, true)),
         ("after the scroll", drag_job(&moved_in(&doc, &[blue], (6.0, 6.0)), &key, rev + 3, scrolled), (0, 0, true)),
-        ("undo", drag_job(&moved_in(&recolored, &[blue], (8.0, 9.0)), &key, rev + 4, scrolled), (1, 0, false)),
-        ("after the undo", drag_job(&moved_in(&recolored, &[blue], (8.0, 12.0)), &key, rev + 5, scrolled), (1, 1, true)),
+        ("recolor another object", drag_job(&moved_in(&recolored, &[blue], (8.0, 9.0)), &key, rev + 4, scrolled), (1, 0, false)),
+        ("after the recolor", drag_job(&moved_in(&recolored, &[blue], (8.0, 12.0)), &key, rev + 5, scrolled), (1, 1, true)),
         ("next", drag_job(&moved_in(&recolored, &[blue], (6.0, 12.0)), &key, rev + 6, scrolled), (0, 0, true)),
         ("zoom", zoomed(drag_job(&moved_in(&recolored, &[blue], (6.0, 9.0)), &key, rev + 7, still)), (1, 1, true)),
         ("after the zoom", zoomed(drag_job(&moved_in(&recolored, &[blue], (8.0, 9.0)), &key, rev + 8, still)), (0, 0, true)),
