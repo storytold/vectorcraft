@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert to CMY",
             ["Edit", "Edit Colors"],
             None,
-            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color with no black (K = 0) that looks as close to it as cyan, magenta and yellow can print in the document's CMYK space; black and very dark colors come out lighter. A CMYK color without black keeps its inks and its swatch link; a color that changes loses its link, that of a spot swatch included; [Registration] stays. An opaque embedded image is stored as a CMYK image; one that can't be, such as an RGB image with transparent pixels, stays as it is and is counted in the warning. Colors in effects, such as a shadow's, and linked images stay → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is}",
+            "{fill?, stroke?, includeImages?, includePatterns?, ids?} (as edit.colors.invert) store each color as a CMYK color with no black (K = 0) that looks as close to it as cyan, magenta and yellow can print in the document's CMYK space (a CMYK image shown with its embedded profile: in that profile); black and very dark colors come out lighter where that space's three inks print lighter than its black. A CMYK color without black keeps its inks and its swatch link; a color that changes loses its link, that of a spot swatch included; [Registration] stays. An opaque embedded image is stored as a CMYK image; one that can't be, such as an RGB image with transparent pixels, stays as it is and is counted in the warning. Colors in effects, such as a shadow's, and linked images stay → {changed, notChanged, warning?: set when notChanged counts any object or an image stayed as it is}",
             has_selection,
             to_cmy
         ),
@@ -304,8 +304,13 @@ impl InkImages<'_> {
         let stays = match &new {
             // Transparent pixels made it an RGB copy.
             Some(new) => !new.is_cmyk(),
-            // No pixel changed: a CMYK image, with or without alpha, has its colors already.
-            None => !blob.is_cmyk() && matches!(extra_samples_tiff_inks(&blob.bytes), Ok(None)),
+            // Nothing changed: a CMYK image, with or without alpha, whose inks can be read has none to
+            // change.
+            None => match extra_samples_tiff_inks(&blob.bytes) {
+                Ok(Some(_)) => false,
+                Ok(None) => blob.cmyk().is_none(),
+                Err(_) => true,
+            },
         };
         if stays && let Some(kept) = self.kept {
             kept.set(kept.get() + 1);

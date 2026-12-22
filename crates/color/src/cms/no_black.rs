@@ -17,7 +17,7 @@ impl Cms {
     /// print. A CMYK color that has no black is returned as it is; any other color is separated with
     /// `intent` first.
     pub fn without_black(&self, c: &Color, intent: Intent) -> Color {
-        if matches!(c, Color::Cmyk { k, .. } if *k == 0.0) {
+        if matches!(c, Color::Cmyk { k: 0.0, .. }) {
             return *c;
         }
         let inks = self.to_cmyk(c, intent).map(|v| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 });
@@ -72,7 +72,7 @@ impl NoBlackTable {
             _ => [0.0; 3],
         };
         let [c, m, y] = match *c {
-            Color::Cmyk { k, .. } if k == 0.0 => return *c,
+            Color::Cmyk { k: 0.0, .. } => return *c,
             Color::Rgb { r, g, b } => mix(rgb, Self::RGB_STEPS, [r, g, b], |[r, g, b]| solve(Color::rgb(r, g, b))),
             Color::Cmyk { c, m, y, k } => mix(cmyk, Self::CMYK_STEPS, [c, m, y, k], |[c, m, y, k]| solve(Color::cmyk(c, m, y, k))),
             Color::Gray { .. } | Color::Lab { .. } => solve(*c),

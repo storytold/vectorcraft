@@ -921,6 +921,21 @@ fn convert_to_cmy_reports_an_image_it_can_not_store_as_cmyk() {
     assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
+
+    // A CMYK image whose pixels can't be read: a TIFF whose strip offset (tag 273) is past its end.
+    let mut s = session();
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 2, CMYK_PX.concat()).unwrap();
+    let mut tiff = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap().bytes.to_vec();
+    let ifd = u32::from_le_bytes(tiff[4..8].try_into().unwrap()) as usize;
+    let entries = usize::from(u16::from_le_bytes([tiff[ifd], tiff[ifd + 1]]));
+    let offset = (0..entries).map(|i| ifd + 2 + i * 12).find(|&e| u16::from_le_bytes([tiff[e], tiff[e + 1]]) == 273).unwrap();
+    let past = u32::try_from(tiff.len()).unwrap() + 1024;
+    tiff[offset + 8..offset + 12].copy_from_slice(&past.to_le_bytes());
+    let blob = vectorcraft_doc::ImageBlob::new("image/tiff", tiff);
+    assert!(blob.is_cmyk() && blob.cmyk().is_none(), "a CMYK image that can't be read");
+    place_blob(&mut s, blob);
+    let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
+    assert!(r["warning"].as_str().is_some_and(|w| w.starts_with("1 image that can't be stored as CMYK")), "{r}");
 }
 
 /// Invert, Saturate and Adjust Colors in CMYK mode recolor a CMYK image from its inks and keep it

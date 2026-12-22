@@ -10126,15 +10126,17 @@ that only the cyan, magenta and yellow plates print it. It takes the params of `
 the mix of the three inks closest to how the old color prints in the document's CMYK working space. These rules are
 VectorCraft's own:
 
-* Three inks do not print as dark as black ink does. Black and very dark colors become the closest mix, close to 100% of
-  each ink, and come out lighter. A built-in CMYK space keeps the sum of the inks within its total ink limit (300%). The
-  limit of a CMYK profile loaded from a file is not read, so check it for dark colors.
+* Black and very dark colors become the closest mix, close to 100% of each ink. In the built-in press spaces, and on most
+  presses a profile describes, that mix is lighter than black ink; in Device CMYK (uncalibrated) it shows the same. The
+  three inks total at most 300%, the limit of the built-in press spaces. The total ink limit of a CMYK profile loaded
+  from a file is not read, so check it for dark colors.
 * A CMYK color that has no black keeps its inks and its swatch link. A color that changes loses its link to a global or
   spot swatch and becomes a process color; the swatch itself stays as it is. A gradient stop that prints black beside
   its spot ink also loses its link. `[Registration]` keeps printing on every plate.
 * An opaque embedded image is stored as a CMYK image with no black in any pixel. Its pixels are read from a table of
   converted colors, so a pixel can differ slightly from the same color in a fill. An image that can't be stored as CMYK,
-  such as an RGB image with transparent pixels, stays as it is, and `warning` gives the number of such images.
+  such as an RGB image with transparent pixels, stays as it is, and `warning` gives the number of such images. A CMYK
+  image shown with its embedded profile is matched in that profile, not in the document's CMYK space.
 * Linked images, the pixels of colorized images, color glyphs in outlined type, the art of symbols and the colors in
   effects, such as a shadow's, stay as they are and can still print with black.
 * A grayscale image with transparency that is colorized in black can't take the three-ink color, so with one in the
