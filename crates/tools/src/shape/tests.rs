@@ -73,7 +73,7 @@ fn a_shift_constrained_rotated_shape_shows_its_corner_alignment() {
     let (selection, paint) = (Selection::default(), paint());
     let c = ToolContext { snap_to_grid: true, alignment_guides: true, constrain_angle: 30.0, ..cx(&doc, &selection, &paint) };
     let guides = |tool: &ShapeTool| tool.overlays(&c).into_iter().filter(|o| matches!(o, Overlay::GridSnapGuide { .. })).count();
-    for id in ["rectangle", "roundedRectangle", "ellipse"] {
+    for id in ["rectangle", "roundedRectangle", "ellipse", "heart", "arrow", "gear"] {
         let mut tool = ShapeTool::new(id);
         tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
         tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 40.0, 20.0));

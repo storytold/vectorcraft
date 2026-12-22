@@ -1134,7 +1134,7 @@ impl Tool for ShapeTool {
                     o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
                     o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
                 }
-                "rectangle" | "roundedRectangle" | "ellipse" => {
+                "rectangle" | "roundedRectangle" | "ellipse" | "heart" | "arrow" | "gear" => {
                     // Shift squares the box in the drawing axes, potentially moving its corner
                     // off the gridline reached by the cursor.
                     let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
