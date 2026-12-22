@@ -26,9 +26,10 @@ use crate::page_glyphs::PageGlyph;
 use crate::panels::{artboards, transform};
 
 /// Edit Artboards (the Artboard tool): a Transform section with the active artboard's reference
-/// point, position and size (a new W or H, preset or orientation goes to every selected artboard,
-/// in one undo step), its preset and orientation, and Move and Scale Artwork with Artboard; then an
-/// Artboards section with its name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
+/// point, position and size (a new W or H, preset or orientation goes to the selected artboards
+/// in one undo step, skipping locked artboards among the other selected ones), its preset and
+/// orientation, and Move and Scale Artwork with Artboard; then an Artboards section with its
+/// name (edited to rename it), the Artboard Options icon, its Fill, Guide Label, display
 /// marks and Video Ruler Pixel Aspect Ratio (also for every selected artboard), New Artboard and Delete Artboard;
 /// Global with Artboard Options' two application preferences; and Quick Actions: Rearrange All and Exit back to the
 /// Selection tool.
@@ -123,11 +124,12 @@ pub(crate) fn artboard_size_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize,
     let Some(choice) = choice else { return };
     let scale_art = artboards::scale_art(app);
     let indices = artboards::resized_with(app, i);
-    artboards::set_props(app, &indices, json!({ "scaleArt": scale_art }), |j, r| {
+    if let Err(e) = artboards::set_props(app, &indices, json!({ "scaleArt": scale_art }), |j, r| {
         let (width, height) = choice.size_for(r.width(), r.height())?;
         Some(json!({ "index": j, "width": width, "height": height }))
-    })
-    .ok();
+    }) {
+        app.status(e);
+    }
 }
 
 /// A shared picker choice, applied separately to each artboard's orientation.
@@ -457,6 +459,28 @@ mod tests {
         assert_eq!(undo_steps(&panel), undo + 1, "the value shown adds no undo step");
     }
 
+    #[test]
+    fn clicking_a_mark_also_commits_the_typed_ratio() {
+        let mut panel = Panel::new(three_boards(&[0, 2]), draw);
+        panel.room(egui::vec2(800.0, 900.0));
+        let (original, undo) = (doc(&panel), undo_steps(&panel));
+        let settings =
+            |panel: &Panel| doc(panel).artboards.iter().map(|a| (a.video_ruler_pixel_aspect_ratio, a.show_cross_hairs)).collect::<Vec<_>>();
+        panel.click_role(RATIO, Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&crate::tests::regional_text("1.75"));
+        assert_eq!(doc(&panel), original);
+
+        // The press commits the ratio. The release toggles the check box.
+        panel.click("Show Cross Hairs");
+        assert_eq!(settings(&panel), [(1.75, true), (1.0, false), (1.75, true)]);
+        assert_eq!(undo_steps(&panel), undo + 2);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(settings(&panel), [(1.75, false), (1.0, false), (1.75, false)]);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(doc(&panel), original);
+    }
+
     /// A ratio typed for the selected artboards is dropped when another becomes active or joins the selection, or when
     /// another document or the reverted one takes the panel.
     #[test]
@@ -487,15 +511,23 @@ mod tests {
             }
             app.select_tool("artboard");
             artboards::select(&mut app, 0);
+            let original_document = app.session.active_index().unwrap();
             let mut panel = Panel::new(app, draw);
             panel.room(egui::vec2(800.0, 900.0));
+            let shown_ratio = panel.value_role(RATIO, Role::SPIN_BUTTON);
             panel.click_role(RATIO, Role::SPIN_BUTTON);
             panel.key(egui::Key::A, egui::Modifiers::COMMAND);
             panel.type_text(&typed);
             assert!(panel.shows_value(&typed), "the field holds the draft");
             change(&mut panel.app());
             panel.frame();
+            assert_eq!(panel.value_role(RATIO, Role::SPIN_BUTTON), shown_ratio, "{what}: the ratio field drops the draft");
             panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            if panel.app().session.active_index() != Some(original_document) {
+                panel.app().run("document.activate", json!({"index": original_document})).unwrap();
+                panel.frame();
+                assert_eq!(panel.value_role(RATIO, Role::SPIN_BUTTON), shown_ratio, "the draft stays gone upon returning to the original document");
+            }
             assert_eq!(ratios(&panel), [1.0; 4], "{what}");
         }
     }
@@ -596,6 +628,20 @@ mod tests {
             assert_eq!(undo_steps(&panel), undo, "{item}");
             assert!(panel.app().ui.status.contains(reason), "{item}: {}", panel.app().ui.status);
         }
+    }
+
+    #[test]
+    fn a_refused_orientation_change_reports_the_reason() {
+        let mut app = three_boards(&[0]);
+        app.run("artboard.setProps", json!({"index": 0, "locked": true})).unwrap();
+        let mut panel = Panel::new(app, draw);
+        panel.room(egui::vec2(800.0, 900.0));
+        let (original, undo) = (doc(&panel), undo_steps(&panel));
+        panel.app().ui.status.clear();
+        panel.click("Portrait");
+        assert_eq!(doc(&panel), original);
+        assert_eq!(undo_steps(&panel), undo);
+        assert!(panel.app().ui.status.contains("locked"), "{}", panel.app().ui.status);
     }
 
     /// At the narrowest panel, at 1 and 2 pixels per point (UI Scaling 100% and 200% on a standard display), every label
