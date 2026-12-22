@@ -1778,6 +1778,7 @@ impl<'a> Writer<'a> {
         let Some(((story, frame), lost)) = placed else {
             // The text document can't hold it: the outlines count their own objects.
             self.objects -= stub;
+            self.painted -= stub;
             self.outlined += 1;
             return self.outlined_text(n, xy);
         };

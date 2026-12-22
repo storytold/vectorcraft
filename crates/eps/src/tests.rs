@@ -1560,7 +1560,14 @@ pub(crate) fn placed_after_an_effect(d: &mut Document, key: &str, n: Node) -> No
 /// when that art, or the object that the Repeater is in, is taken back at the page limit.
 #[test]
 fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
-    for what in ["alone", "clipped", "in a clipping group", "after a path in a Grid Repeat", "after a group with an effect in a placed document"] {
+    for what in [
+        "alone",
+        "clipped",
+        "in a clipping group",
+        "after a path in a Grid Repeat",
+        "after a path in an envelope",
+        "after a group with an effect in a placed document",
+    ] {
         let d = doc_with(|d| {
             let mut n = distorted_repeater(d);
             match what {
@@ -1574,6 +1581,19 @@ fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
                     n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
                 }
                 "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                "after a path in an envelope" => {
+                    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                    let envelope = NodeKind::Envelope {
+                        content: vec![Arc::new(black), Arc::new(n)],
+                        kind: Box::new(warp),
+                        frame: Box::new(Affine::IDENTITY),
+                        options: Default::default(),
+                        fidelity: 0.0,
+                        editing: false,
+                    };
+                    n = Node::new(d.alloc_id(), envelope);
+                }
                 "after a group with an effect in a placed document" => n = placed_after_an_effect(d, "eps-repeater-page-limit", n),
                 _ => {}
             }
@@ -1588,6 +1608,25 @@ fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
             assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "{what}, up to {max}: {:?}\n{}", page.warnings, page.body);
         }
     }
+}
+
+/// A Repeater whose copies pass what live art may generate is left out of the page, which then gives
+/// no warning about it, whatever else the object that holds it draws.
+#[test]
+fn a_distorted_repeater_past_the_generation_limit_is_not_reported() {
+    let d = doc_with(|d| {
+        let n = distorted_repeater(d);
+        vec![after_a_path(d, n)]
+    });
+    let mut seen = vec![];
+    for limit in 0..64 {
+        let page = vectorcraft_doc::live::with_generation_budget(limit, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        let warned = page.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let copies = page.body.contains("1 0 0 rg\n");
+        assert_eq!(warned, copies, "room for {limit}: {:?}\n{}", page.warnings, page.body);
+        seen.push((page.body.contains("0 0 0 rg\n"), copies));
+    }
+    assert!(seen.contains(&(true, false)) && seen.contains(&(true, true)), "the path alone, then with the copies: {seen:?}");
 }
 
 /// At the page limit the Level 2 passes of an overprinting colorized image are left out

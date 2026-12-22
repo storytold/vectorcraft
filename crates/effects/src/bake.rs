@@ -221,7 +221,8 @@ impl Default for WrittenArt {
 /// Whether a writer that expands `n`, a live object, expands a distorted Repeater with it, whose
 /// copies it makes without the boundary's effects. Baking leaves one live when its copies do not fit
 /// in what the distorted Repeaters of the export may generate, and bakes nothing in the art of a
-/// placed document, which `doc` holds the read of. A Repeater that makes no copies does not count.
+/// placed document, which `doc` holds the read of. A Repeater that makes no copies does not count, and
+/// neither does one in its source.
 ///
 /// Only the art that the expansion uses up counts: `n`, the live objects and placed documents in it,
 /// and what an envelope bends into its own art, which also takes in symbols, opacity masks that are
@@ -245,7 +246,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// How many patterns deep in one another: one for each envelope that bends tiles.
         tiles: u32,
         /// What places the object, which decides whether an envelope takes the strokes of characters
-        /// in as fills.
+        /// in as fills, and whether a Repeat makes copies.
         scale: Scale,
     }
     /// How the transforms around an object, put together, scale it.
@@ -299,6 +300,22 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         /// In a symbol, live object or pattern that the envelopes take in.
         fn deeper(self) -> Self {
             Self { depth: self.depth.saturating_sub(1), ..self }
+        }
+
+        /// Whether Repeat `n` makes any copies as it is placed: scaled unevenly or sheared, a source
+        /// with no width or height can get a size, and the Repeat then has something to lay out.
+        fn makes_copies(self, n: &Node, doc: &Document) -> bool {
+            let copies = |n: &Node| matches!(&n.kind, NodeKind::Repeat(r) if r.instances(Some(doc)) > 0);
+            match self.scale {
+                Scale::Even => copies(n),
+                Scale::Uneven(bits) => {
+                    let [a, b, c, d] = bits.map(f64::from_bits);
+                    let mut placed = n.clone();
+                    placed.transform(Affine::new([a, b, c, d, 0.0, 0.0]), true);
+                    copies(&placed)
+                }
+                Scale::Varied => true,
+            }
         }
 
         /// In one more envelope, which bends `tiles` or not. The envelopes around it take in what it
@@ -364,10 +381,14 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                 return false;
             }
             let doc = within.map_or(self.doc, |(_, read)| read);
-            let has_copies = matches!(&n.kind, NodeKind::Repeat(r) if r.distorted() && r.instances(Some(doc)) > 0);
+            // A Repeat that makes no copies draws nothing of its source either.
+            if matches!(n.kind, NodeKind::Repeat(_)) && !bent.makes_copies(n, doc) {
+                return false;
+            }
+            let distorted = is_distorted_repeater(n);
             // Only an envelope evaluates the live objects in it as it is expanded itself.
             if !self.written.nested && !bent.bends() && !matches!(n.kind, NodeKind::Envelope { .. }) {
-                return has_copies;
+                return distorted;
             }
             let of_kind = match &n.kind {
                 NodeKind::PlacedDocument(p) => {
@@ -378,7 +399,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
                     })
                 }
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
-                _ => has_copies,
+                _ => distorted,
             };
             let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
             let hidden = blend || self.written.hidden;
@@ -437,12 +458,12 @@ pub enum UndistortedCopies {
     None,
     /// In its groups that [`is_undistorted_group`] tells.
     Groups,
-    /// Anywhere in the art: the object is a distorted Repeater, or the expansion kept no such group.
+    /// Anywhere in the art: the object is a distorted Repeater.
     All,
 }
 
-/// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of the
-/// distorted Repeaters that [`holds_distorted_repeater`] finds in `n`.
+/// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of
+/// distorted Repeaters. The copies that the expansion had no room for are not in it.
 pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt) -> (Node, UndistortedCopies) {
     fn in_groups(n: &Node, written: WrittenArt) -> bool {
         (written.hidden || n.visible)
@@ -452,12 +473,12 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
                 || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
     }
     let art = crate::live::expand_live_deep_marked(doc, n);
-    let copies = if !holds_distorted_repeater(doc, n, written) {
-        UndistortedCopies::None
-    } else if !is_distorted_repeater(n) && in_groups(&art, written) {
+    let copies = if is_undistorted_group(&art) {
+        UndistortedCopies::All
+    } else if art.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written))) {
         UndistortedCopies::Groups
     } else {
-        UndistortedCopies::All
+        UndistortedCopies::None
     };
     (art, copies)
 }
@@ -465,7 +486,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
 /// Whether `n`, in the art of [`expand_with_undistorted_copies`], is the group of a distorted
 /// Repeater's copies, which still carries the boundary's effects.
 pub fn is_undistorted_group(n: &Node) -> bool {
-    n.extras().repeater_copies && matches!(n.kind, NodeKind::Group { .. }) && has_geometry(&n.appearance.effects)
+    n.extras().repeater_copies && matches!(n.kind, NodeKind::Group { .. })
 }
 
 /// Runs `f` with the distorted Repeaters of each bake in it sharing at most `limit` generated

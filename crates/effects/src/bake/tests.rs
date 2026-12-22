@@ -1835,8 +1835,12 @@ fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
     let NodeKind::Repeat(spec) = &mut empty.kind else { panic!("a Repeater") };
     spec.source[0] = Arc::new(Node::group(NodeId(901), vec![]));
     assert!(spec.distorted() && spec.transforms(None).is_empty());
+    // A Repeater whose boundary is not a shape makes none either, whatever its source holds.
+    let outer = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(distorted_repeater(900))], Arc::new(Node::group(NodeId(902), vec![])));
+    assert!(outer.transforms(None).is_empty());
+    let outer = Node::new(NodeId(903), NodeKind::Repeat(outer));
     let one_level = WrittenArt { nested: false, ..shown };
-    for n in [grid(empty.clone()), empty] {
+    for n in [grid(empty.clone()), empty, grid(outer.clone()), envelope(outer.clone(), false), outer] {
         assert!(!found(&Document::new(0.0, 0.0), &n), "a Repeater that makes no copies");
         assert!(!holds_distorted_repeater(&Document::new(0.0, 0.0), &n, one_level), "a Repeater that makes no copies, one level at a time");
     }
@@ -2051,6 +2055,23 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
     let shown_in_file = Node::new(NodeId(845), NodeKind::PlacedDocument(Box::new(shown_in_file)));
     assert!(!found(&Document::new(0.0, 0.0), &shown_in_file), "in a symbol that a placed document shows");
     assert!(found(&Document::new(0.0, 0.0), &envelope(shown_in_file, false)), "in a symbol that a placed document shows, in an envelope");
+    // A Template Repeater takes nothing from a source with no width, which a shear gives one.
+    let mut line = Node::path(NodeId(901), shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0)), Appearance::default_art());
+    line.name = Some("Tile".into());
+    let mut template = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut template.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(line);
+    let vectorcraft_doc::RepeatKind::Repeater(cells) = &mut spec.kind else { panic!("a Repeater") };
+    cells.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+    let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+    cells.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+    for (key, shear) in [("repeater-template", 0.0), ("repeater-template-sheared", 1.0)] {
+        let mut p = placed(key);
+        p.xf = Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0]);
+        read(&p, template.clone());
+        let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
+        assert_eq!(found(&Document::new(0.0, 0.0), &n), shear != 0.0, "a source with no width, sheared by {shear}");
+    }
 }
 
 /// A distorted Repeater counts only in art that the writer draws: not in objects at 0% opacity that
