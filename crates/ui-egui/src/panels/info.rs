@@ -3,6 +3,9 @@
 //! drag, the Zoom tool's magnification, the Paintbrush's brush) and the selection's fill and
 //! stroke colour values.
 
+use std::cell::RefCell;
+use std::sync::{Arc, Weak};
+
 use craft::behavior::ColumnWidth;
 use craft::keymap::CommandRef;
 use craft::ui::contract::{Gap, Show as _, ShowContainer as _};
@@ -15,7 +18,8 @@ use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{NodeKind, Unit};
+use vectorcraft_doc::{Document, NodeId, NodeKind, Unit};
+use vectorcraft_engine::DocState;
 use vectorcraft_tools::Readout;
 
 use super::{current_paints, mixed_paints, swatches};
@@ -181,11 +185,46 @@ impl Rows {
     }
 }
 
+type SharedType = (String, f64, f64);
+
+/// A homogeneous type selection's readout. The weak document identity and revision follow edits,
+/// while the object IDs also cover selection-only changes.
+struct TypeMemo {
+    document: Weak<Document>,
+    revision: u64,
+    objects: Vec<NodeId>,
+    value: SharedType,
+}
+
+fn shared_type(app: &VectorcraftApp) -> Option<SharedType> {
+    let st = app.session.active()?;
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return read_shared_type(st);
+    }
+    thread_local! {
+        static SHARED: RefCell<Option<TypeMemo>> = const { RefCell::new(None) };
+    }
+    SHARED.with(|memo| {
+        let mut held = memo.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(&st.doc)
+            && cached.revision == st.revision
+            && cached.objects == st.selection.objects
+        {
+            return Some(cached.value.clone());
+        }
+        // Mixed and non-text selections can return at the first mismatch, without copying their IDs.
+        let value = read_shared_type(st)?;
+        *held =
+            Some(TypeMemo { document: Arc::downgrade(&st.doc), revision: st.revision, objects: st.selection.objects.clone(), value: value.clone() });
+        Some(value)
+    })
+}
+
 /// The font and size the selected objects share when every one of them is type: the first
 /// object's first style, as the Character panel shows its size. None when an object is not type or
 /// two of them differ.
-fn shared_type(app: &VectorcraftApp) -> Option<(String, f64, f64)> {
-    let st = app.session.active()?;
+fn read_shared_type(st: &DocState) -> Option<SharedType> {
     let mut shared = None;
     for id in &st.selection.objects {
         let NodeKind::Text(tx) = &st.doc.node(*id)?.kind else { return None };

@@ -39,6 +39,20 @@ pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 /// stroke's place in it, width bits, tolerance level).
 pub(crate) type StrokeKey = (usize, usize, u64, i32);
 
+/// A plain stroke on an immutable live-effect path. The exact width and tolerance, cap, join,
+/// miter and curve fitting mode distinguish the outlines this path can draw.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct EffectStrokeKey {
+    pub(crate) geometry: usize,
+    pub(crate) width: u64,
+    pub(crate) tolerance: u64,
+    pub(crate) cap: vectorcraft_doc::LineCap,
+    pub(crate) join: vectorcraft_doc::LineJoin,
+    pub(crate) miter: u64,
+    pub(crate) fine: bool,
+    pub(crate) trim: u64,
+}
+
 /// What the [`StrokeKey`] of the latest outline of an object's stroke is found under once the
 /// object has changed: (the object's id, the stroke's place in its appearance items, width bits,
 /// tolerance level).

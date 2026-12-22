@@ -107,6 +107,23 @@ fn shapes_that_are_no_glyph_list_no_font() {
 }
 
 #[test]
+fn matching_enablement_requires_a_closed_outline_in_the_selection() {
+    let mut s = session();
+    let enabled = crate::cmd::find_command("type.retypeFonts").unwrap().enabled;
+    let open = s.execute("path.create", &json!({"d": "M10 10 L50 10 L50 60"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [open]})).unwrap();
+    assert!(enabled(&s).is_err(), "open-only paths are not searchable");
+
+    let closed = s.execute("path.create", &json!({"d": "M10 100 L50 100 L50 140 Z"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [closed]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a closed path is searchable");
+    s.execute("select.set", &json!({"ids": [open, closed]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    assert!(enabled(&s).is_ok(), "a group with a closed path is searchable");
+}
+
+#[test]
 fn a_font_that_matches_only_combining_marks_is_not_listed() {
     let mut s = session();
     // A lone combining mark (a drawn dot, bar or ring is the same shape): type.retype keeps it.

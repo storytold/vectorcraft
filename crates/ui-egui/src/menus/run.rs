@@ -275,6 +275,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::find_font::open(app);
             Ok(Value::Null)
         }
+        "type.addSessionFonts" => io::add_session_fonts(app),
         _ => return None,
     };
     Some(r)
@@ -610,7 +611,8 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             if st.selection.objects.is_empty() {
                 return Some(Err("nothing selected".into()));
             }
-            let angle = craft_geom::normalize_deg(st.doc.bbox_angle(&st.selection.objects));
+            let shown = vectorcraft_doc::hit::drawn_document(&st.doc, st.selection.objects.iter().copied());
+            let angle = craft_geom::normalize_deg(shown.bbox_angle(&st.selection.objects));
             match app.view_mut() {
                 Some(v) => {
                     v.rotation = angle;
