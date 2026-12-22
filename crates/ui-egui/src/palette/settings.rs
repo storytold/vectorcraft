@@ -1,9 +1,13 @@
-//! The palette's results for the settings inside windows: one per labeled setting of a Preferences page, a panel or a
-//! dialog, shown as "Label, in Window". Its pick runs the command that opens that window. The palette lists them while
+//! The palette's results for the settings inside windows: one per setting that the tables here and the row builders of
+//! Preferences and the effect dialogs name, shown as "Label, in Window". Its pick runs the command that opens that window. The palette lists them while
 //! Preferences › General › Search Commands Also Finds Settings Inside Panels and Dialogs is on.
 //!
 //! The results do not follow the selection, as the palette's other results do not: a window that shows a setting only
 //! for some selections, such as Repeat Options' Grid Type for a grid repeat, has a result for it at any time.
+//! So has a panel whose Hide Options leaves the setting out: Show Options in the panel's menu brings it back.
+//!
+//! The palette lists a command once, so a window takes one row of a search: its own result or the setting that matches
+//! the query best.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +15,7 @@ use craft::ui::menu::HelpEntry;
 
 use super::{full_name, last_segment, without_ellipsis};
 use crate::VectorcraftApp;
-use crate::i18n::{Lang, fmt, tr, tr_id};
+use crate::i18n::{Lang, fmt, in_language, tr, tr_id};
 
 /// A setting's name in English and in the interface language.
 type Name = (String, String);
@@ -134,6 +138,7 @@ const PANELS: &[(&str, &[&str])] = &[
     (
         "paragraph",
         &[
+            "Insert Kashidas",
             "Mojikumi Set",
             "Kinsoku Set",
             "Kinsoku Shori Type",
@@ -144,7 +149,6 @@ const PANELS: &[(&str, &[&str])] = &[
         ],
     ),
     ("tabs", &["Leader:", "Align On:"]),
-    ("artboards", &["Move Artwork with Artboard", "Scale Artwork with Artboard"]),
     ("assetExport", &["Format:"]),
     (
         "colorWheel",
@@ -170,11 +174,11 @@ const PANELS: &[(&str, &[&str])] = &[
     ("threeD", &["Object type"]),
 ];
 
-/// The settings the framework's shared editors draw in a panel: (panel id, (word id, English) of each label). The
-/// catalogs name these by their word ids.
+/// The settings the framework's shared editors draw in a panel or a dialog: (the window's result, (word id, English) of
+/// each label). The catalogs name these by their word ids.
 const SHARED: &[(&str, &[(&str, &str)])] = &[
     (
-        "stroke",
+        "panel:stroke",
         &[
             ("strokeEditor.caps", "Caps"),
             ("strokeEditor.corners", "Corners"),
@@ -185,7 +189,7 @@ const SHARED: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "character",
+        "panel:character",
         &[
             ("character.family", "Font family"),
             ("character.size", "Font size"),
@@ -201,7 +205,7 @@ const SHARED: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
-        "paragraph",
+        "panel:paragraph",
         &[
             ("paragraph.startIndent", "Indent left margin"),
             ("paragraph.endIndent", "Indent right margin"),
@@ -211,6 +215,7 @@ const SHARED: &[(&str, &[(&str, &str)])] = &[
             ("paragraph.hyphenate", "Hyphenate"),
         ],
     ),
+    ("edit.findReplace", &[("find.matchCase", "Match case"), ("find.findWholeWordsOnly", "Find whole words only")]),
 ];
 
 /// A dialog and the labels of its settings, as the dialog writes them.
@@ -261,11 +266,25 @@ const DIALOGS: &[Dialog] = &[
     titled(
         "file.newDialog",
         tl_later!("New Document"),
-        &["Units", "Bleed", "Color Mode", "Raster Effects", "Preview Mode", "Background Contents", "Canvas", "Artboard Layout", "Spacing", "Columns"],
+        &[
+            "Width",
+            "Height",
+            "Orientation",
+            "Artboards",
+            "Units",
+            "Bleed",
+            "Color Mode",
+            "Raster Effects",
+            "Preview Mode",
+            "Background Contents",
+            "Canvas",
+            "Artboard Layout",
+            "Spacing",
+            "Columns",
+        ],
     ),
-    titled(
+    dialog(
         "ui.newArtboard",
-        "Artboard Options",
         &[
             "Reference Point:",
             "Show Center Mark",
@@ -313,6 +332,9 @@ const DIALOGS: &[Dialog] = &[
     dialog(
         "file.exportForScreens",
         &[
+            "Scale",
+            "Suffix",
+            "Format",
             "Prefix:",
             "Filename Pattern",
             "Export to:",
@@ -340,7 +362,7 @@ const DIALOGS: &[Dialog] = &[
     titled(
         "ui.proofSetupDialog",
         "Proof Setup",
-        &["Device to Simulate:", "Preserve CMYK Numbers", "Rendering intent:", "Simulate Paper Color", "Simulate Black Ink"],
+        &["Device to Simulate:", "Preserve CMYK Numbers", "Preserve RGB Numbers", "Rendering intent:", "Simulate Paper Color", "Simulate Black Ink"],
     ),
     dialog("object.move", &["Horizontal", "Vertical", "Distance", "Angle", "Transform Objects", "Transform Patterns"]),
     dialog("object.rotate", &["Angle", "Transform Objects", "Transform Patterns"]),
@@ -350,6 +372,8 @@ const DIALOGS: &[Dialog] = &[
     dialog(
         "object.transformEach",
         &[
+            "Constrain Width and Height Proportions",
+            "Scale mode",
             "Reference Point",
             "Reflect X",
             "Reflect Y",
@@ -385,7 +409,7 @@ const DIALOGS: &[Dialog] = &[
     ),
     titled("object.envelope.makeWithWarp", "Warp Options", &["Style:", "Bend:", "Horizontal:", "Vertical:"]),
     titled("object.envelope.makeWithMesh", "Envelope Mesh", &["Rows:", "Columns:"]),
-    dialog("ui.expandDialog", &["Objects"]),
+    dialog("ui.expandDialog", &["Object", "Fill", "Stroke", "Objects"]),
     dialog(
         "ui.flattenTransparencyDialog",
         &[
@@ -402,7 +426,32 @@ const DIALOGS: &[Dialog] = &[
     ),
     dialog("object.pathfinder.options", &["Precision:", "Remove Redundant Points"]),
     dialog("object.createObjectMosaic", &["Resize Using Percentages", "Delete Raster"]),
-    dialog("object.vectorHalftone", &["Style", "Shape", "Frequency", "Angle", "Screening", "Minimum Dot", "Clip to Art", "Keep Original"]),
+    dialog(
+        "object.vectorHalftone",
+        &[
+            "Style",
+            "Shape",
+            "Frequency",
+            "Angle",
+            "Screens",
+            "Show Cyan",
+            "Cyan Angle",
+            "Show Magenta",
+            "Magenta Angle",
+            "Show Yellow",
+            "Yellow Angle",
+            "Show Black",
+            "Black Angle",
+            "Color",
+            "Invert",
+            "Clip to Art",
+            "Screening",
+            "Minimum Dot",
+            "Spread",
+            "Seed",
+            "Keep Original",
+        ],
+    ),
     titled("ui.livePaintGapOptions", "Gap Options", &["Gap Detection", "Paint Stops At", "Custom", "Gap Preview Color"]),
     dialog("artboard.rearrange", &["Layout:", "Layout Order:", "Rows:", "Columns:", "Spacing:", "Move Artwork with Artboard"]),
     titled(
@@ -501,6 +550,9 @@ const PARAMETERS: &[(&str, &str, &[&str])] = &[
     ("object.rasterize", "Rasterize", &["ppi", "colorModel", "background", "antiAlias", "clippingMask", "addAround"]),
 ];
 
+/// The fields of the Transform dialogs that [`DIALOGS`] does not have because the dialogs name them by their keys.
+const TRANSFORMS: &[(&str, &[&str])] = &[("object.scale", &["sx", "sy"]), ("object.reflect", &["axis"]), ("object.shear", &["angle", "axis"])];
+
 /// The settings' results in `lang` for the windows `windows` open (the palette's other results): Preferences pages, then
 /// panels, dialogs and effects. A window `windows` does not list has none.
 pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEntry> {
@@ -515,20 +567,26 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let names = labels.iter().filter(|label| setting_shown(app, &target, label)).map(|label| in_both(lang, label));
         found.add(&target, None, PANEL_ORDER, names);
     }
-    for (panel, words) in SHARED {
+    for (target, words) in SHARED {
         let names = words.iter().map(|(id, english)| {
-            let override_label = if *panel == "paragraph" {
-                crate::panels::paragraph::control_word_overrides(lang).find_map(|(word, label)| (word == *id).then_some(label))
-            } else {
-                None
+            let override_label = match *target {
+                "panel:paragraph" => crate::panels::paragraph::control_word_overrides(lang).find_map(|(word, label)| (word == *id).then_some(label)),
+                "panel:stroke" if *id == crate::panels::stroke::MITER_LIMIT.id => crate::panels::stroke::miter_limit_override(lang),
+                _ => None,
             };
             (english.to_string(), override_label.unwrap_or_else(|| tr_id(lang, id, english)).to_string())
         });
-        found.add(&format!("panel:{panel}"), None, PANEL_ORDER, names);
+        let order = if target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
+        found.add(target, None, order, names);
     }
     for dialog in DIALOGS {
         let names = dialog.labels.iter().filter(|label| setting_shown(app, dialog.command, label)).map(|label| in_both(lang, label));
         found.add(dialog.command, dialog.title.map(|title| in_both(lang, title)), DIALOG_ORDER, names);
+    }
+    let sides = |lang| in_language(lang, crate::dialogs::transform_each::setting_labels);
+    found.add("object.transformEach", None, DIALOG_ORDER, sides(Lang::EN).into_iter().zip(sides(lang)));
+    for (command, keys) in TRANSFORMS {
+        found.add(command, None, DIALOG_ORDER, keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key)));
     }
     for (command, title, keys) in PARAMETERS {
         let names = keys.iter().map(|key| crate::dialogs::command::row_name(lang, command, key));
@@ -566,7 +624,8 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
             "panel:paragraph",
             "Mojikumi Set" | "Kinsoku Set" | "Kinsoku Shori Type" | "Kurikaeshi Moji Shori" | "Bunri-Kinshi" | "Korean Line Break Anywhere",
         ) => prefs.show_east_asian_options,
-        ("panel:character", "Kashidas" | "Character Direction") => prefs.show_indic_options,
+        ("panel:character", "Kashidas" | "Character Direction") | ("panel:paragraph", "Insert Kashidas") => prefs.show_indic_options,
+        ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
         ("file.exportForScreens", "Create Sub-folders") => !prefs.export_for_screens_extended,
         ("file.exportForScreens", "Folders:" | "Export Preset:" | "Start at:") => prefs.export_for_screens_extended,
@@ -637,7 +696,8 @@ impl<'a> Settings<'a> {
     }
 
     /// Adds each of `names` as a setting of the window that the result `target` opens. The window is named `window`, or
-    /// as `target` is, without its menu path.
+    /// as `target` is, without its menu path. A name that is the window's own (Free Distort's box) is left out: the
+    /// window's result has it.
     fn add(&mut self, target: &str, window: Option<Name>, order: u8, names: impl IntoIterator<Item = Name>) {
         let Some((&target, &opens)) = self.at.get_key_value(target) else { return };
         let (english_window, shown_window) =
@@ -645,7 +705,8 @@ impl<'a> Settings<'a> {
         for name in names {
             let (english, shown) = (plain(&name.0), plain(&name.1));
             let id = format!("{target}#{english}");
-            if english.is_empty() || shown.is_empty() || !self.listed.insert(id.clone()) {
+            let windows_own = english == english_window && shown == shown_window;
+            if english.is_empty() || shown.is_empty() || windows_own || !self.listed.insert(id.clone()) {
                 continue;
             }
             self.entries.push(Setting {

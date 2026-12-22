@@ -115,6 +115,7 @@ fn a_dialogs_settings_name_the_dialog_they_are_in() {
     assert_eq!(label(&built, "object.repeat.options#Grid Type"), "Grid Type, in Repeat Options");
     assert_eq!(label(&built, "text.areaOptions#Text Flow"), "Text Flow, in Area Type Options");
     assert_eq!(label(&built, "object.path.cleanUp#Stray Points"), "Stray Points, in Clean Up");
+    assert_eq!(label(&built, "ui.newArtboard#Show Center Mark"), "Show Center Mark, in New Artboard Options", "not the active artboard's");
 }
 
 #[test]
@@ -126,7 +127,8 @@ fn an_effects_settings_are_the_rows_of_its_dialog() {
     };
     let shadow = of("stylize.dropShadow");
     assert!(shadow.contains(&"Darkness, in Drop Shadow"), "{shadow:?}");
-    assert!(shadow.iter().all(|label| label.ends_with(", in Drop Shadow")), "{shadow:?}");
+    let elsewhere: Vec<_> = shadow.iter().filter(|label| !label.ends_with(", in Drop Shadow")).collect();
+    assert!(elsewhere.is_empty(), "{elsewhere:?}");
 }
 
 #[test]
@@ -229,6 +231,65 @@ fn east_asian_options_rebuild_the_kept_paragraph_entries() {
     assert_eq!(shown(false), None);
 }
 
+/// The kept results follow the Middle Eastern and Indic options and the extended Export for Screens dialog.
+#[test]
+fn indic_and_extended_export_options_rebuild_the_kept_entries() {
+    let mut app = listing();
+    let ctx = crate::testing::ui_context();
+    let mut listed = |on| {
+        app.session.prefs.show_indic_options = on;
+        app.session.prefs.export_for_screens_extended = on;
+        let mut built = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(&mut app, ui)));
+        out.textures_delta.clear();
+        let built = built.expect("the pass ran");
+        ["panel:paragraph#Insert Kashidas", "file.exportForScreens#Export Preset", "file.exportForScreens#Create Sub-folders"]
+            .map(|id| built.by_id.contains_key(id))
+    };
+    assert_eq!(listed(false), [false, false, true]);
+    assert_eq!(listed(true), [true, true, false]);
+}
+
+/// The shared Find dialog's own checkboxes are listed with the ones the app adds to it.
+#[test]
+fn find_and_replace_lists_the_checkboxes_of_the_shared_dialog() {
+    let built = built_for(&listing());
+    for setting in ["Match case", "Find whole words only", "Check Hidden Layers"] {
+        assert_eq!(label(&built, &format!("edit.findReplace#{setting}")), format!("{setting}, in Find and Replace"));
+    }
+}
+
+/// A row that holds several settings has a result for each, and the row's own name is no setting.
+#[test]
+fn a_row_of_several_settings_lists_each() {
+    let built = built_for(&listing());
+    for setting in ["Scale Vertical", "Move Horizontal", "Rotate Angle"] {
+        assert_eq!(label(&built, &format!("effect:distort.transform#{setting}")), format!("{setting}, in Transform"));
+        assert_eq!(label(&built, &format!("object.transformEach#{setting}")), format!("{setting}, in Transform Each"));
+    }
+    assert!(!built.by_id.contains_key("effect:distort.transform#Transform"));
+    assert_eq!(label(&built, "effect:addon.color.duotone#Tone 2"), "Tone 2, in Duotone");
+    for setting in ["Blur Center", "Horizontal", "Vertical"] {
+        assert_eq!(label(&built, &format!("effect:blur.radial#{setting}")), format!("{setting}, in Radial Blur"));
+    }
+}
+
+/// Halftone's ink angles show only with CMYK screens and its first settings are Mono; they are found all the same.
+#[test]
+fn a_row_shown_only_for_some_values_is_listed() {
+    let built = built_for(&listing());
+    let id = format!("effect:{}#Cyan Angle", vectorcraft_effects::addons::halftone::HALFTONE);
+    assert!(built.by_id.contains_key(&id));
+}
+
+/// Free Distort's one row has the dialog's own name, so the effect's result stands for it.
+#[test]
+fn a_row_named_as_its_window_has_no_result_of_its_own() {
+    let built = built_for(&listing());
+    assert!(built.by_id.contains_key("effect:distort.freeDistort"));
+    assert!(!built.by_id.contains_key("effect:distort.freeDistort#Free Distort"));
+}
+
 /// Brightness/Contrast is searchable by the Brightness slider's label.
 #[test]
 fn brightness_contrast_lists_its_brightness_slider() {
@@ -242,11 +303,11 @@ fn brightness_contrast_lists_its_brightness_slider() {
 fn a_3d_effect_lists_the_settings_of_every_page() {
     let built = built_for(&listing());
     let has = |id: &str| built.entries.iter().any(|e| id_of(e) == id);
-    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color"] {
+    for setting in ["Bevel Shape", "Perspective", "Ambient Light", "Shadows", "Intensity", "Color", "Roughness"] {
         assert!(has(&format!("effect:threeD.extrude#{setting}")), "{setting}");
     }
     assert!(!has("effect:threeD.extrude#Bevel"), "a heading is no setting");
-    assert!(!has("effect:threeD.extrude#Shadow Bounds"), "shown only while Shadows is on");
+    assert!(has("effect:threeD.extrude#Shadow Bounds"), "shown while Shadows is on, which is off at first");
     assert!(has("effect:threeD.classicExtrude#Highlight Size"));
     assert!(has("effect:threeD.classicExtrude#Light behind the object"));
     assert!(!has("effect:threeD.classicExtrude#Color"));
@@ -267,6 +328,32 @@ fn a_window_stays_the_first_result_of_its_command_and_toolbars_get_no_settings()
     assert!(!found.iter().any(|(id, _)| is_setting(id)), "{found:?}");
 }
 
+/// Expert is a word of a setting (Expert Fractions) and one letter from Export: a toolbar's search finds the export
+/// commands with it whether settings are listed or not.
+#[test]
+fn a_toolbars_search_finds_a_near_spelling_with_settings_listed() {
+    let mut app = listing();
+    let ctx = crate::testing::ui_context();
+    let mut found = |on| {
+        app.session.prefs.search_finds_settings = on;
+        let mut found = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| found = command_matches(&mut app, ui, "expert", 40));
+        out.textures_delta.clear();
+        found
+    };
+    let without = found(false);
+    assert!(without.iter().any(|(id, _)| id == "file.exportForScreens"), "{without:?}");
+    assert_eq!(found(true), without);
+}
+
+/// The fields of Scale and Shear are named by their dialogs' keys.
+#[test]
+fn the_transform_dialogs_list_their_fields() {
+    let built = built_for(&listing());
+    assert_eq!(label(&built, "object.scale#Horizontal %"), "Horizontal %, in Scale");
+    assert_eq!(label(&built, "object.shear#Axis"), "Axis, in Shear");
+}
+
 #[test]
 fn a_setting_is_named_in_the_interface_language_and_found_in_english() {
     let app = listing();
@@ -277,6 +364,8 @@ fn a_setting_is_named_in_the_interface_language_and_found_in_english() {
     assert_eq!(tolerance.english().map(|l| l.as_str()), Some("Tolerance, in Magic Wand"));
     let spacing = entry(&entries, "panel:paragraph#Add space before paragraph");
     assert!(spacing.label().as_str().starts_with("Espace avant le paragraphe"), "{}", spacing.label().as_str());
+    let miter = entry(&entries, "panel:stroke#Miter limit");
+    assert!(miter.label().as_str().starts_with("Limite de pointe"), "the panel's word: {}", miter.label().as_str());
     let cap = entry(&entries, "effect:threeD.extrude#Cap");
     assert!(cap.label().as_str().starts_with("Fermeture"), "a solid's cap, not a stroke's: {}", cap.label().as_str());
     let ridges = entry(&entries, "effect:distort.zigZag#Ridges per segment");
@@ -303,7 +392,7 @@ fn the_tables_name_only_windows_and_labels_that_exist() {
     let written = crate::i18n::tests::tl_literals();
     let panels = PANELS.iter().map(|(panel, labels)| (format!("panel:{panel}"), *labels));
     let dialogs = DIALOGS.iter().map(|dialog| (dialog.command.to_string(), dialog.labels));
-    let shared = SHARED.iter().map(|(panel, _)| (format!("panel:{panel}"), &[][..]));
+    let shared = SHARED.iter().map(|(target, _)| (target.to_string(), &[][..]));
     let parameters = PARAMETERS.iter().map(|(command, ..)| (command.to_string(), &[][..]));
     let mut stale = Vec::new();
     for (target, labels) in panels.chain(dialogs).chain(shared).chain(parameters) {

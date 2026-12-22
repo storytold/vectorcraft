@@ -292,10 +292,12 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
 }
 
 /// The labels, in the current language, of the settings on every page of `data.effect`'s dialog while it holds
-/// `values`: the pages' rows and the settings of a light. Headings, the page tabs and Map Art are left out.
+/// `values`: the pages' rows, those that Shadows adds and the settings of a light and of a material. Headings, the page
+/// tabs and Map Art are left out.
 pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value>) -> Vec<String> {
     let Some(effect) = data.effect.as_deref() else { return vec![] };
     let mut fields = super::form::fields_of(&params(data, &DialogFields::new(), Place::Dialog), values);
+    fields.set("shadow", true);
     let mut labels = vec![];
     for (page, _) in pages(effect, Place::Dialog) {
         fields.set("__page", page.to_string());
@@ -305,9 +307,12 @@ pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value
                 continue;
             }
             labels.push(row.label.as_str().to_string());
-            if row.key == LIGHTS_ROW {
-                labels.extend(light_rows(vectorcraft_effects::is_classic_three_d(effect)).iter().map(|r| r.label.as_str().to_string()));
-            }
+            let inside = match row.key.as_str() {
+                LIGHTS_ROW => light_rows(vectorcraft_effects::is_classic_three_d(effect)),
+                vectorcraft_effects::MATERIAL => super::three_d_materials::property_rows().into(),
+                _ => vec![],
+            };
+            labels.extend(inside.iter().map(|r| r.label.as_str().to_string()));
         }
     }
     labels

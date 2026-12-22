@@ -266,7 +266,7 @@ pub(super) fn shown_here(app: &VectorcraftApp, key: &str) -> bool {
 }
 
 /// The names of the row `key` as the window shows it in `app`, each in English and in `lang`: the row's label, or the
-/// labels of its buttons. None for a row the window hides here.
+/// labels of its buttons. Empty for a row the window hides here and for a key that names no row.
 pub(super) fn row_names(app: &VectorcraftApp, lang: Lang, key: &'static str) -> Vec<(&'static str, &'static str)> {
     if !shown_here(app, key) {
         return Vec::new();

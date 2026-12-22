@@ -586,6 +586,11 @@ fn is_tool(e: &HelpEntry) -> bool {
 /// the menu bar as it is shown now. The Preferences pages follow the commands, and the settings
 /// inside windows ([`settings`]) follow the pages while the preference that lists them is on.
 fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
+    entries_with(app, lang, app.session.prefs.search_finds_settings)
+}
+
+/// [`entries`] with (`every`) or without what the preference that lists settings adds.
+fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry> {
     let homes = menu_homes(&home_bar(app));
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
@@ -631,7 +636,6 @@ fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
         })
         .collect::<Vec<_>>();
     let preferences = crate::i18n::tr(lang, "Preferences");
-    let every = app.session.prefs.search_finds_settings;
     let pages = crate::prefs_dialog::page_search_words(app, lang, every).map(|(page, words)| {
         let shown_page = crate::i18n::tr(lang, page);
         let entry = HelpEntry::new(
@@ -687,6 +691,10 @@ pub(crate) struct Built {
     /// The menu bar's items that a toolbar can hold and the palette does not list
     /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
     menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
+    /// The entries as they are while settings are not listed, with their index, made by the first [`command_matches`]
+    /// while they are: a setting that has a query's word would keep the search from finding a command by a near
+    /// spelling.
+    without_settings: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
@@ -694,7 +702,14 @@ fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
     let entries = entries(app, crate::i18n::current());
     let index = index_of(ui, &entries);
     let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
-    Built { entries, index: Arc::new(index), tool_homes: tool_homes(app), by_id: Arc::new(by_id), menu_items: Arc::default() }
+    Built {
+        entries,
+        index: Arc::new(index),
+        tool_homes: tool_homes(app),
+        by_id: Arc::new(by_id),
+        menu_items: Arc::default(),
+        without_settings: Arc::default(),
+    }
 }
 
 /// The index of `entries`, which `ui`'s words fold and expand.
@@ -789,7 +804,17 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
         (items, index)
     });
     let items = found(items, items_index, |_| true, most / 2);
-    let mut out = found(&built.entries, &built.index, is_command, most - items.len());
+    let (entries, index) = if app.session.prefs.search_finds_settings {
+        let kept = built.without_settings.get_or_init(|| {
+            let entries = entries_with(app, crate::i18n::current(), false);
+            let index = index_of(ui, &entries);
+            (entries, index)
+        });
+        (&kept.0, &kept.1)
+    } else {
+        (&built.entries, &*built.index)
+    };
+    let mut out = found(entries, index, is_command, most - items.len());
     out.extend(items);
     out
 }

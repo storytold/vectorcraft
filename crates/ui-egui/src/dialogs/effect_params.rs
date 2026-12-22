@@ -140,8 +140,9 @@ impl RowNames {
         })
     }
 
-    /// The labels of effect `id`'s dialog in English and in `lang`, including individual adjustment sliders.
-    /// [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
+    /// The labels of effect `id`'s dialog in English and in `lang`, including those inside a row that holds several
+    /// settings and those of rows shown only for some values, which the dialog may open on.
+    /// A row without a label has an empty one. [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
     /// values return an empty list here.
     pub(crate) fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
         if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
@@ -149,16 +150,22 @@ impl RowNames {
         }
         let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(id) else { return Vec::new() };
         self.0.id = id.to_string();
+        let plugin = vectorcraft_plugins::effect::installed(id).is_some();
         let fields = form::fields_of(&effect_params(&self.0, &DialogFields::new()), &defaults);
         let labels = |lang| -> Vec<String> {
             crate::i18n::in_language(lang, || {
                 let mut labels = Vec::new();
                 for row in effect_params(&self.0, &fields) {
-                    if !row.shown || matches!(row.kind, ParamKind::Section) || row.label.as_str().is_empty() {
+                    // A row with no label is kept, so the two languages' lists pair up.
+                    if !row.shown || matches!(row.kind, ParamKind::Section) {
                         continue;
                     }
-                    if matches!(row.kind, ParamKind::Custom(_)) && row.key == effect_adjust::SLIDERS_ROW {
+                    // A plug-in's parameter may have the key of one of the app's own rows.
+                    let custom = !plugin && matches!(row.kind, ParamKind::Custom(_));
+                    if custom && row.key == effect_adjust::SLIDERS_ROW {
                         labels.extend(effect_adjust::slider_labels(id).map(str::to_owned));
+                    } else if custom && let Some(inside) = effect_rows::labels_inside(&row.key) {
+                        labels.extend(inside);
                     } else {
                         labels.push(row.label.as_str().to_string());
                     }

@@ -59,8 +59,11 @@ pub(super) fn pad_tones(params: &mut Map<String, Value>) {
     params.insert("tones".into(), Value::Array(tones));
 }
 
+/// The key of the row that holds the tones.
+pub(super) const TONES_ROW: &str = "tones";
+
 /// The names of the tones, in order.
-fn tone_labels() -> [&'static str; MAX_TONES] {
+pub(super) fn tone_labels() -> [&'static str; MAX_TONES] {
     [tl!("Tone 1"), tl!("Tone 2"), tl!("Tone 3"), tl!("Tone 4")]
 }
 
@@ -77,7 +80,7 @@ pub(super) fn params(cx: &EffectCx, _fields: &DialogFields) -> Vec<Param> {
     let swatches = cx.swatches.clone();
     let effect = cx.clone();
     vec![
-        Param::custom("tones", tl!("Tones"), move |ui, fields, cx| tones_row(ui, fields, &swatches, cx, effect.profiles().as_deref())).full_width(),
+        Param::custom(TONES_ROW, tl!("Tones"), move |ui, fields, cx| tones_row(ui, fields, &swatches, cx, effect.profiles().as_deref())).full_width(),
         Param::section(tl!("Curve")),
         Param::custom(TONE, tl!("Curve"), |ui, fields, _| curve_rows(ui, fields)).companions(["tones"]).full_width(),
         Param::new("skipSpot", tl!("Skip Objects with Spot Colors"), ParamKind::bool(false)),
