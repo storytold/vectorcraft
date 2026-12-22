@@ -26,6 +26,7 @@ mod bounds;
 mod commands;
 mod compound;
 mod contact;
+mod length;
 mod optical_center;
 mod pixelgrid;
 mod props;
@@ -41,6 +42,9 @@ pub use commands::specs;
 pub(crate) use compound::refresh_positional_masks;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{as_clipping_path, copy_transparency, is_clipping_path_kind, make_clipping_path, release_clip};
+#[cfg(test)]
+pub(crate) use length::lengths_measured;
+pub(super) use length::paths_length;
 pub(crate) use pixelgrid::{
     align_new_object, aligned_symbol_transforms, aligned_symbols, can_align, keep_aligned_in, keep_aligned_in_with, keep_compound_aligned,
     keep_compound_aligned_drawn, keep_pixel_aligned, keep_symbol_instances_aligned, refresh as refresh_pixel_aligned, resnap, snap_if_aligned,
