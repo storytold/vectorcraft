@@ -504,6 +504,62 @@ fn bunri_kinshi_is_set_per_paragraph_and_saved_only_when_on() {
     assert!(!text(&s).para_at(0).bunri_kinshi && !text(&s).para_at(1).bunri_kinshi);
 }
 
+/// Paragraph panel menu › Kurikaeshi Moji Shori: off for new type and for a paragraph saved before
+/// it, and saved only when on; `text.setFormat {kurikaeshiMojiShori}` sets it per paragraph in one
+/// undo step, records nothing when the paragraphs already have the value, refuses a value that is
+/// not true or false, and paragraph styles carry it. The text keeps its repeat marks.
+#[test]
+fn kurikaeshi_moji_shori_is_set_per_paragraph_and_saved_only_when_on() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 10, "size": 20, "text": "時々\nすゝ"})).unwrap()["id"].as_u64().unwrap();
+    let text = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    assert!(!text(&s).para_at(0).kurikaeshi_moji_shori, "new type has it off");
+    assert!(serde_json::to_value(text(&s).para_at(0)).unwrap().get("kurikaeshi_moji_shori").is_none());
+    let old: vectorcraft_doc::ParaStyle = serde_json::from_value(json!({"justify": "Left"})).unwrap();
+    assert!(!old.kurikaeshi_moji_shori, "saved before the option: off");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let steps = s.doc().unwrap().history.undo.len();
+    // Only the second paragraph.
+    let second = "時々\n".len();
+    s.execute("text.setFormat", &json!({"kurikaeshiMojiShori": true, "start": second, "end": second})).unwrap();
+    assert!(!text(&s).para_at(0).kurikaeshi_moji_shori && text(&s).para_at(1).kurikaeshi_moji_shori);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    assert_eq!(text(&s).plain_text(), "時々\nすゝ", "the text keeps its marks");
+    // The same value again records nothing.
+    s.execute("text.setFormat", &json!({"kurikaeshiMojiShori": true, "start": second, "end": second})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+    let saved = serde_json::to_value(text(&s).para_at(1)).unwrap();
+    assert_eq!(saved["kurikaeshi_moji_shori"], true);
+    let back: vectorcraft_doc::ParaStyle = serde_json::from_value(saved).unwrap();
+    assert!(back.kurikaeshi_moji_shori);
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let Some(NodeKind::Text(back)) = reopened.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+    assert!(!back.para_at(0).kurikaeshi_moji_shori && back.para_at(1).kurikaeshi_moji_shori, "the file keeps it per paragraph");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!text(&s).para_at(1).kurikaeshi_moji_shori);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(text(&s).para_at(1).kurikaeshi_moji_shori);
+    for bad in [json!("yes"), json!(1)] {
+        assert!(s.execute("text.setFormat", &json!({"ids": [id], "kurikaeshiMojiShori": bad, "kinsoku": "none"})).is_err(), "{bad}");
+    }
+    assert!(s.execute("text.setRangeStyle", &json!({"id": id, "kurikaeshiMojiShori": false})).is_err());
+    assert!(
+        text(&s).para_at(1).kurikaeshi_moji_shori && text(&s).para_at(1).kinsoku != vectorcraft_doc::Kinsoku::None,
+        "a refused call changes nothing"
+    );
+    // A paragraph style carries it.
+    s.execute("paraStyle.new", &json!({"name": "Repeats", "attrs": {"kurikaeshi_moji_shori": true}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Repeats", "id": id})).unwrap();
+    assert!(text(&s).para_at(0).kurikaeshi_moji_shori && text(&s).para_at(1).kurikaeshi_moji_shori);
+    s.execute("paraStyle.new", &json!({"name": "Marks", "attrs": {"kurikaeshi_moji_shori": false}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Marks", "id": id})).unwrap();
+    assert!(!text(&s).para_at(0).kurikaeshi_moji_shori && !text(&s).para_at(1).kurikaeshi_moji_shori);
+}
+
 /// Paragraph panel › Insert Kashidas: `text.setFormat {kashida}` sets it per paragraph in one
 /// undo step, the paragraph is saved with it only when it is not None and opens with it, an
 /// unknown value changes nothing, and paragraph styles carry it.
@@ -678,6 +734,189 @@ fn numbered_lists_are_set_per_paragraph_saved_and_styled() {
     assert_eq!(t.para_at(0).list, roman);
     s.execute("paraStyle.apply", &json!({"name": "Plain", "id": id})).unwrap();
     assert_eq!((list(&s, 0), list(&s, 1), list(&s, 2)), (None, None, None));
+}
+
+/// `text.setFormat {startNumber}` gives the first numbered paragraph it touches a number, and the
+/// paragraphs after it count on from it; `restartNumbering` true gives it 1 and false takes the
+/// numbers away. Each change is one undo step, a call that changes nothing records none, and a
+/// bad value or both keys change nothing. The file keeps the number, Return and paragraph styles
+/// do not take it, a bulleted paragraph keeps none, and Convert to Text writes the numbers shown.
+#[test]
+fn a_numbered_paragraph_starts_at_a_given_number_or_restarts() {
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s
+        .execute("text.create", &json!({"x": 10, "y": 10, "text": "Intro\nOne\nTwo\nThree\nFour", "area": {"width": 300, "height": 200}}))
+        .unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let text = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    let starts = |s: &Session| text(s).paragraph_styles().iter().map(|p| p.list.and_then(|l| l.start)).collect::<Vec<_>>();
+    let numbers = |s: &Session| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text(s)).markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+    };
+    let undo = |s: &Session| s.active().unwrap().history.undo.len();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    // A call over all the text gives the number to the first paragraph the same call numbers.
+    s.execute("text.setFormat", &json!({"start": 6, "end": 24, "number": "arabic", "startNumber": 5})).unwrap();
+    assert_eq!(starts(&s), [None, Some(5), None, None, None]);
+    assert_eq!(numbers(&s), ["5.", "6.", "7.", "8."]);
+    // On "Three": `restartNumbering` gives it 1, and "Four" counts on from it.
+    let steps = undo(&s);
+    s.execute("text.setFormat", &json!({"start": 14, "end": 14, "restartNumbering": true})).unwrap();
+    assert_eq!((numbers(&s), undo(&s)), (vec!["5.".to_string(), "6.".into(), "1.".into(), "2.".into()], steps + 1));
+    // The same number again, or a call on a paragraph in no list, changes nothing.
+    s.execute("text.setFormat", &json!({"start": 14, "end": 14, "startNumber": 1.0})).unwrap();
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "startNumber": 3})).unwrap();
+    assert_eq!((starts(&s), undo(&s)), (vec![None, Some(5), None, Some(1), None], steps + 1));
+    // Bad values and both keys at once are errors and change nothing.
+    for bad in [
+        json!({"startNumber": 0}),
+        json!({"startNumber": -2}),
+        json!({"startNumber": 2.5}),
+        json!({"startNumber": 1_000_000_000}),
+        json!({"startNumber": "5"}),
+        json!({"restartNumbering": "yes"}),
+        json!({"startNumber": 3, "restartNumbering": true}),
+    ] {
+        assert!(s.execute("text.setFormat", &bad).is_err(), "{bad}");
+    }
+    assert_eq!((starts(&s), undo(&s)), (vec![None, Some(5), None, Some(1), None], steps + 1));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(numbers(&s), ["5.", "6.", "7.", "8."], "one Undo takes the restart back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    // The file keeps the numbers.
+    assert_eq!(serde_json::to_value(text(&s).para_at(1)).unwrap()["list"], json!({"bullet": "dot", "number": "arabic", "start": 5}));
+    let reopened = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let Some(NodeKind::Text(back)) = reopened.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+    assert_eq!(back.paragraph_styles(), text(&s).paragraph_styles());
+    // Return at the end of "One" makes an item that counts on, without a number of its own.
+    s.execute("text.editRange", &json!({"id": id, "start": 9, "end": 9, "insert": "\nOne and a half"})).unwrap();
+    assert_eq!(numbers(&s), ["5.", "6.", "7.", "1.", "2."]);
+    assert_eq!(starts(&s), [None, Some(5), None, None, Some(1), None]);
+    // A paragraph style made from the paragraph does not keep its number, and a style's list
+    // with a number is an error.
+    s.execute("paraStyle.new", &json!({"name": "Item", "id": id, "start": 6, "end": 6})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Item", "id": id})).unwrap();
+    assert_eq!(starts(&s), [None; 6]);
+    assert_eq!(numbers(&s), ["1.", "2.", "3.", "4.", "5.", "6."]);
+    let given = json!({"name": "Given", "attrs": {"list": {"number": "arabic", "start": 4}}});
+    assert!(s.execute("paraStyle.new", &given).is_err());
+    // `restartNumbering` false takes every number the call touches away; a paragraph made bulleted
+    // keeps none.
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "startNumber": 7})).unwrap();
+    s.execute("text.setFormat", &json!({"start": 6, "end": 6, "startNumber": 3})).unwrap();
+    assert_eq!(starts(&s)[..2], [Some(7), Some(3)]);
+    s.execute("text.setFormat", &json!({"restartNumbering": false})).unwrap();
+    assert_eq!(starts(&s), [None; 6]);
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "startNumber": 7})).unwrap();
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "bullet": "dot"})).unwrap();
+    assert_eq!(text(&s).para_at(0).list, Some(ParaList::bulleted(Bullet::Dot)));
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "number": "upperRoman"})).unwrap();
+    assert_eq!(text(&s).para_at(0).list.and_then(|l| l.start), None, "numbered again, it counts on");
+    // Convert to Text writes the numbers the paragraphs showed.
+    s.execute("text.setFormat", &json!({"start": 0, "end": 0, "number": "arabic", "startNumber": 10})).unwrap();
+    s.execute("text.setFormat", &json!({"start": 30, "end": 30, "restartNumbering": true})).unwrap();
+    let shown = numbers(&s);
+    assert_eq!(shown, ["10.", "11.", "12.", "13.", "1.", "2."]);
+    s.execute("text.convertListToText", &json!({})).unwrap();
+    let written: Vec<String> = text(&s).plain_text().split('\n').map(|p| p.split('\t').next().unwrap_or("").to_string()).collect();
+    assert_eq!(written, shown);
+    assert_eq!(starts(&s), [None; 6]);
+    assert!(text(&s).paragraph_styles().iter().all(|p| p.list.is_none()));
+}
+
+/// In threaded type, a paragraph given a number in the first frame carries its count on through
+/// the later frames, and a paragraph given 1 in a later frame starts the count again there.
+#[test]
+fn a_given_number_carries_through_threaded_frames() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let numbers = |s: &Session, id: u64| {
+        let Some(NodeKind::Text(t)) = s.doc().unwrap().doc.node(NodeId(id)).map(|n| &n.kind) else { panic!("text") };
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+    };
+    let story = (1..=10).map(|i| format!("Item {i}")).collect::<Vec<_>>().join("\n");
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+    let first = numbers(&s, a).len();
+    assert!((2..10).contains(&first), "both frames hold items: {first}");
+    s.execute("text.setFormat", &json!({"ids": [a], "start": 0, "end": 0, "startNumber": 20})).unwrap();
+    let want: Vec<String> = (20..30).map(|n| format!("{n}.")).collect();
+    assert_eq!([numbers(&s, a), numbers(&s, b)].concat(), want);
+    // The first paragraph of the second frame given 1: the second frame counts from 1.
+    s.execute("text.setFormat", &json!({"ids": [b], "start": 0, "end": 0, "restartNumbering": true})).unwrap();
+    let want: Vec<String> = (20..20 + first).chain(1..=10 - first).map(|n| format!("{n}.")).collect();
+    assert_eq!([numbers(&s, a), numbers(&s, b)].concat(), want);
+    // Editing the first frame's number moves every later number on with it.
+    s.execute("text.setFormat", &json!({"ids": [a], "start": 0, "end": 0, "startNumber": 2})).unwrap();
+    let want: Vec<String> = (2..2 + first).chain(1..=10 - first).map(|n| format!("{n}.")).collect();
+    assert_eq!([numbers(&s, a), numbers(&s, b)].concat(), want);
+}
+
+/// A number given in a threaded frame whose first paragraph continues from the frame before goes
+/// to the next numbered paragraph that begins in that frame, not to the item the earlier frame shows,
+/// and `restartNumbering` false there leaves that item's number alone.
+#[test]
+fn a_given_number_skips_the_paragraph_continued_from_the_frame_before() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let text = |s: &Session, id: u64| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("text"),
+    };
+    let numbers = |s: &Session, id: u64| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text(s, id)).markers.iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+    };
+    let long = (1..=40).map(|i| format!("word{i}")).collect::<Vec<_>>().join(" ");
+    let story = format!("One\n{long}\nThree");
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 250})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "list": "number"})).unwrap();
+    assert!(text(&s, b).first_para_continues, "the second frame starts inside the long paragraph");
+    assert_eq!((numbers(&s, a), numbers(&s, b)), (vec!["1.".to_string(), "2.".into()], vec!["3.".to_string()]));
+    s.execute("text.setFormat", &json!({"ids": [b], "startNumber": 5})).unwrap();
+    assert_eq!((numbers(&s, a), numbers(&s, b)), (vec!["1.".to_string(), "2.".into()], vec!["5.".to_string()]));
+    // The long item, numbered in the first frame, keeps its number when the second frame's are taken away.
+    s.execute("text.setFormat", &json!({"ids": [a], "start": 4, "end": 4, "startNumber": 8})).unwrap();
+    assert_eq!((numbers(&s, a), numbers(&s, b)), (vec!["1.".to_string(), "8.".into()], vec!["5.".to_string()]));
+    s.execute("text.setFormat", &json!({"ids": [b], "restartNumbering": false})).unwrap();
+    assert_eq!((numbers(&s, a), numbers(&s, b)), (vec!["1.".to_string(), "8.".into()], vec!["9.".to_string()]));
+}
+
+/// `startNumber` over several type objects goes to the first numbered paragraph with text among
+/// all of them, past an empty numbered object listed first; with no text anywhere it goes to the
+/// first numbered paragraph.
+#[test]
+fn a_given_number_goes_to_the_first_numbered_text_across_objects() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let make =
+        |s: &mut Session, y: u32, text: &str| s.execute("text.create", &json!({"x": 10, "y": y, "text": text})).unwrap()["id"].as_u64().unwrap();
+    let empty = make(&mut s, 10, "");
+    let full = make(&mut s, 60, "One\nTwo");
+    let start = |s: &Session, id: u64| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.para_at(0).list.and_then(|l| l.start),
+        _ => panic!("text"),
+    };
+    s.execute("text.setFormat", &json!({"ids": [empty, full], "number": "arabic"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [empty, full], "startNumber": 4})).unwrap();
+    assert_eq!((start(&s, empty), start(&s, full)), (None, Some(4)));
+    let other = make(&mut s, 120, "");
+    s.execute("text.setFormat", &json!({"ids": [other, empty], "number": "arabic"})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [other, empty], "startNumber": 6})).unwrap();
+    assert_eq!((start(&s, other), start(&s, empty)), (Some(6), None));
 }
 
 /// Bullets and Numbering… › Alignment: `text.setFormat {listAlign}` sets where the marker
@@ -1615,9 +1854,12 @@ fn kana_style_and_roman_italics_are_character_features() {
     }
     assert_eq!(runs(&s), before);
     s.execute("text.setRangeStyle", &json!({"id": id, "featureChanges": ["-hkna", "-ital"]})).unwrap();
+    let text = |s: &Session| runs(s).into_iter().map(|(t, _)| t).collect::<String>();
+    assert_eq!(text(&s), "かなAB");
     assert!(runs(&s).iter().all(|(_, f)| f.is_empty()), "{:?}", runs(&s));
     s.execute("charStyle.new", &json!({"name": "Kana", "attrs": {"features": ["hkna", "ital"]}})).unwrap();
     s.execute("charStyle.apply", &json!({"name": "Kana", "id": id})).unwrap();
+    assert_eq!(text(&s), "かなAB");
     assert!(runs(&s).iter().all(|(_, f)| *f == ["hkna", "ital"]), "{:?}", runs(&s));
     let e = s.execute("charStyle.new", &json!({"name": "Bad", "attrs": {"features": ["ital=2"]}})).unwrap_err().to_string();
     assert!(e.contains("unknown OpenType feature `ital=2`"), "{e}");
@@ -1788,6 +2030,9 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
     s.execute("select.set", &json!({"ids": [id]})).unwrap();
     s.execute("text.setFormat", &json!({"warichuScale": 70})).unwrap();
     assert!(settings(&s).iter().all(|r| r.4 == 70.0));
+    // A whole number of lines may be written with a decimal point.
+    s.execute("text.setFormat", &json!({"warichuLines": 4.0})).unwrap();
+    assert!(runs(&s).iter().all(|r| r.style.warichu_lines == 4));
 
     let before = settings(&s);
     for (cmd, p, want) in [
@@ -1807,6 +2052,116 @@ fn warichu_is_a_character_attribute_set_saved_and_exported() {
         assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
     }
     assert_eq!(settings(&s), before);
+}
+
+/// Warichu Settings › Line Breaking Options (`warichuCharsBefore`, `warichuCharsAfter`): set by
+/// `text.setRangeStyle` and `text.setFormat` in one undo step, saved only when not 1, carried by a
+/// character style, and refused outside 1 to 10 without an edit.
+#[test]
+fn warichu_line_breaking_options_are_set_saved_and_checked() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "ab cdef g"})).unwrap()["id"].as_u64().unwrap();
+    let runs = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => t.runs.clone(),
+        _ => panic!("text"),
+    };
+    let breaks =
+        |s: &Session| runs(s).iter().map(|r| (r.text.clone(), r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>();
+    let saved = serde_json::to_value(&runs(&s)[0].style).unwrap();
+    assert!(saved.get("warichuCharsBefore").is_none() && saved.get("warichuCharsAfter").is_none(), "{saved}");
+
+    // The values the characters already have: no change and no undo step.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setFormat", &json!({"warichuCharsBefore": 1, "warichuCharsAfter": 1})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+
+    s.execute("select.set", &json!({"ids": []})).unwrap();
+    let p = json!({"id": id, "start": 3, "end": 7, "warichu": true, "warichuCharsBefore": 2, "warichuCharsAfter": 3});
+    s.execute("text.setRangeStyle", &p).unwrap();
+    assert_eq!(breaks(&s), vec![("ab ".to_string(), 1, 1), ("cdef".to_string(), 2, 3), (" g".to_string(), 1, 1)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    let saved = serde_json::to_value(&runs(&s)[1].style).unwrap();
+    assert_eq!((&saved["warichuCharsBefore"], &saved["warichuCharsAfter"]), (&json!(2), &json!(3)));
+    let back = vectorcraft_format::load(&vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (2, 3), (1, 1)]);
+    // Counts no byte holds in a saved run: the file opens, with the nearest ends of the range.
+    let file = String::from_utf8(vectorcraft_format::save(&s.doc().unwrap().doc, false)).unwrap();
+    let damaged =
+        file.replace("\"warichuCharsBefore\":2", "\"warichuCharsBefore\":-1").replace("\"warichuCharsAfter\":3", "\"warichuCharsAfter\":256");
+    let back = vectorcraft_format::load(damaged.as_bytes()).unwrap();
+    let NodeKind::Text(t) = &back.node(NodeId(id)).unwrap().kind else { panic!("text") };
+    assert_eq!(t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect::<Vec<_>>(), [(1, 1), (1, 10), (1, 1)]);
+    let attrs = super::super::textstyles::char_attrs(&runs(&s)[1].style);
+    assert_eq!((attrs["warichuCharsBefore"].clone(), attrs["warichuCharsAfter"].clone()), (json!(2), json!(3)));
+
+    // text.setFormat sets the selected objects' characters; one key leaves the other alone.
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("text.setFormat", &json!({"warichuCharsAfter": 4})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(1, 4), (2, 4), (1, 4)]);
+    // text.setRangeStyle with one key alone sets it on the range, in one undo step.
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5})).unwrap();
+    assert_eq!(breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>(), [(5, 4), (2, 4), (1, 4)]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+
+    // The values the range already has: no undo step, and Redo still has its step.
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 6})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (undo, redo) = (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+    for p in [
+        json!({"id": id, "start": 0, "end": 3, "warichuCharsBefore": 5}),
+        json!({"id": id, "start": 3, "end": 7, "warichuCharsBefore": 2, "warichuCharsAfter": 4}),
+        json!({"id": id, "warichuCharsAfter": 4}),
+        // A whole number written with a decimal point.
+        json!({"id": id, "warichuCharsAfter": 4.0}),
+    ] {
+        let out = s.execute("text.setRangeStyle", &p).unwrap();
+        assert_eq!(out, json!({"id": id, "runs": 3}), "{p}");
+        assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len()), (undo, redo), "{p}");
+    }
+    assert_eq!((redo, breaks(&s).iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()), (1, vec![(5, 4), (2, 4), (1, 4)]));
+
+    let before = s.doc().unwrap().doc.clone();
+    for (cmd, p, want) in [
+        ("text.setFormat", json!({"warichuCharsBefore": 0}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsAfter": 11}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsBefore": 1.5}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": "2"}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+        ("text.setFormat", json!({"warichuCharsBefore": -1}), "`warichuCharsBefore` must be a whole number from 1 to 10"),
+        // 257 is 1 in eight bits.
+        ("text.setRangeStyle", json!({"id": id, "warichuCharsAfter": 257}), "`warichuCharsAfter` must be a whole number from 1 to 10"),
+    ] {
+        let e = s.execute(cmd, &p).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg == want), "{cmd} {p}: {e}");
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+    for (key, value) in
+        [("warichuCharsBefore", json!(12)), ("warichuCharsAfter", json!(0)), ("warichuCharsBefore", json!(2.5)), ("warichuCharsAfter", json!(-1))]
+    {
+        let e = s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {key: value}})).unwrap_err();
+        assert!(e.to_string().contains(&format!("`{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        let mut style = serde_json::to_value(&runs(&s)[0].style).unwrap();
+        style[key] = value.clone();
+        let p = json!({"id": id, "start": 0, "end": 1, "runs": [{"text": "x", "style": style}]});
+        let e = s.execute("text.editRange", &p).unwrap_err();
+        assert!(e.to_string().contains(&format!("bad `runs`: `{key}` must be a whole number from 1 to 10")), "{key} {value}: {e}");
+        // A run given as an array of its values, whose style has no key to check, and a style given as one.
+        for run in [json!(["x", p["runs"][0]["style"], null]), json!({"text": "x", "style": []})] {
+            let e = s.execute("text.editRange", &json!({"id": id, "start": 0, "end": 1, "runs": [run]})).unwrap_err();
+            assert!(e.to_string().contains("each run must be an object {text, style}, with `style` an object"), "{run}: {e}");
+        }
+    }
+    assert!(s.doc().unwrap().doc == before, "refused without an edit");
+
+    // A character style carries them to the characters it is applied to.
+    s.execute("charStyle.new", &json!({"name": "Breaks", "attrs": {"warichuCharsBefore": 6, "warichuCharsAfter": 7}})).unwrap();
+    let e = s.execute("charStyle.setAttrs", &json!({"name": "Breaks", "attrs": {"warichuCharsAfter": 11}})).unwrap_err();
+    assert!(e.to_string().contains("`warichuCharsAfter` must be a whole number from 1 to 10"), "{e}");
+    s.execute("charStyle.apply", &json!({"name": "Breaks", "id": id})).unwrap();
+    assert!(breaks(&s).iter().all(|r| (r.1, r.2) == (6, 7)) && !breaks(&s).is_empty(), "{:?}", breaks(&s));
 }
 
 /// Insert Aki Left and Right (Character panel, East Asian options): character attributes in
@@ -2450,6 +2805,32 @@ fn new_type_is_composed_with_line_end_half_width_punctuation() {
     assert!(serde_json::to_value(&old).unwrap().get("mojikumi").is_none());
 }
 
+#[test]
+fn mojikumi_roman_spacing_is_paragraph_scoped_and_saved() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "雅A楽\n雅B楽"})).unwrap()["id"].as_u64().unwrap();
+    let spacings = |doc: &vectorcraft_doc::Document| match &doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => [t.para_at(0).mojikumi_roman_spacing(), t.para_at("雅A楽\n".len()).mojikumi_roman_spacing()],
+        _ => panic!("text"),
+    };
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 250); 2]);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": 0, "mojikumiAfterRoman": 75.5})).unwrap();
+    let edited = [(0, 755), (250, 250)];
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    assert!(s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": 101})).is_err());
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let error = s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": null})).unwrap_err();
+    assert!(error.to_string().contains("mojikumiAfterRoman"), "{error}");
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    assert_eq!(spacings(&vectorcraft_format::load(&saved).unwrap()), edited);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": "preset"})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 755), (250, 250)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+}
+
 /// `text.setFormat {mojikumi}` takes each predefined Mojikumi set as one undo step, refuses any
 /// other value without changing the type, and each set survives a native save and reopen and a
 /// paragraph style that captures it.
@@ -2498,10 +2879,10 @@ fn every_predefined_mojikumi_set_is_set_saved_and_carried_by_styles() {
         let p = para(&s);
         assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0), "{bad}");
     }
-    // A null value leaves the set as it is.
-    s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).unwrap();
+    // A null value is rejected before the indent changes.
+    assert!(s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).is_err());
     let p = para(&s);
-    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 12.0));
+    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0));
 }
 
 #[test]
@@ -2555,6 +2936,44 @@ fn area_options_columns_change_layout() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(lay(&s).frames.len(), 1);
     assert!(s.execute("text.areaOptions", &json!({"firstBaseline": "nope"})).is_err());
+}
+
+/// First Baseline Em Box Height: set, reported and undone like the other kinds, with Min as the
+/// least distance; setting it again adds no undo step, and the refusal of an unknown kind lists it.
+#[test]
+fn area_options_set_the_em_box_height_first_baseline() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 10, "text": "word ".repeat(20), "area": {"width": 300, "height": 120}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let first = |s: &Session| match &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines[0].first_baseline,
+        _ => panic!("area type"),
+    };
+    let ascent = first(&s);
+    let r = s.execute("text.areaOptions", &json!({"firstBaseline": "emBoxHeight"})).unwrap();
+    assert_eq!((r["firstBaseline"].as_str(), r["firstBaselineMin"].as_f64()), (Some("emBoxHeight"), Some(0.0)));
+    let em_box = first(&s);
+    assert!(em_box > 0.0 && (em_box - ascent).abs() > 0.1, "{em_box} {ascent}");
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("text.areaOptions", &json!({"firstBaseline": "emBoxHeight"})).unwrap();
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps, "no change, no undo step");
+    // A Min nearer the top keeps the em box; one further down is the distance.
+    s.execute("text.areaOptions", &json!({"firstBaselineMin": em_box / 2.0})).unwrap();
+    assert!((first(&s) - em_box).abs() < 1e-9);
+    let r = s.execute("text.areaOptions", &json!({"firstBaselineMin": 30})).unwrap();
+    assert_eq!((r["firstBaseline"].as_str(), r["firstBaselineMin"].as_f64()), (Some("emBoxHeight"), Some(30.0)));
+    assert!((first(&s) - 30.0).abs() < 1e-9);
+    for _ in 0..3 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s.execute("text.areaOptions", &json!({})).unwrap()["firstBaseline"], "ascent");
+    assert!((first(&s) - ascent).abs() < 1e-9);
+    let e = s.execute("text.areaOptions", &json!({"firstBaseline": "emBox"})).unwrap_err().to_string();
+    assert!(e.contains("emBoxHeight"), "{e}");
+    assert_eq!(s.execute("text.areaOptions", &json!({})).unwrap()["firstBaseline"], "ascent");
 }
 
 /// `rowGutter` sets a gutter between rows of its own, the reply passes it back, and a gutter
@@ -2655,7 +3074,7 @@ fn set_path_handle_reshapes_type_on_a_path() {
         NodeKind::Text(t) => *t.type_path().unwrap().subpaths[0].anchors.first().unwrap(),
         _ => panic!("not text"),
     };
-    let smooth = first(&s).kind == vectorcraft_geom::AnchorKind::Smooth;
+    let smooth = first(&s).kind == craft_geom::AnchorKind::Smooth;
     s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 0, "which": "out", "x": 100, "y": 250})).unwrap();
     let a = first(&s);
     assert!((a.h_out.x - 100.0).abs() < 1e-6 && (a.h_out.y - 250.0).abs() < 1e-6, "{a:?}");
@@ -2665,7 +3084,7 @@ fn set_path_handle_reshapes_type_on_a_path() {
     s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 0, "which": "in", "x": 60, "y": 300, "independent": true})).unwrap();
     let b = first(&s);
     assert_eq!(b.h_out, a.h_out, "independent: the other handle stays");
-    assert_eq!(b.kind, vectorcraft_geom::AnchorKind::Corner);
+    assert_eq!(b.kind, craft_geom::AnchorKind::Corner);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(first(&s), a, "one undo step each");
     assert!(s.execute("text.setPathHandle", &json!({"id": id.0, "anchor": 9, "which": "out", "x": 0, "y": 0})).is_err(), "no such anchor");
@@ -2709,14 +3128,16 @@ fn set_format_refuses_a_param_of_the_wrong_type() {
     }
     let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": "12"})).unwrap_err().to_string();
     assert!(err.contains("`firstLineIndent` must be a number"), "{err}");
+    let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap_err().to_string();
+    assert!(err.contains("`firstLineIndent` must be a number, not null"), "{err}");
     assert!(state(&s) == before, "a refused call changes nothing and records no undo step");
-    s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap();
+    s.execute("text.setFormat", &json!({"leftIndent": 30})).unwrap();
     let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
     assert_eq!((t.para_at(0).left_indent, t.para_at(0).first_line_indent), (30.0, 0.0));
 }
 
-/// `text.setFormat` reads a null value as one left out: a call whose attributes are all null has
-/// nothing to change, and records no edit, no undo step and no new revision.
+/// `text.setFormat` given null values is refused, and records no edit, no undo step and no new
+/// revision.
 #[test]
 fn set_format_with_only_null_values_changes_nothing() {
     let mut s = Session::new();
@@ -2733,23 +3154,15 @@ fn set_format_with_only_null_values_changes_nothing() {
         json!({"leftIndent": null, "firstLineIndent": null, "underline": null}),
         json!({"kerning": null, "antiAlias": null, "list": null, "wordSpacing": null}),
         json!({"mojikumi": null}),
+        json!({"leftIndent": 30, "mojikumi": null}),
         json!({"kinsoku": null, "kinsokuType": null, "direction": null, "leadingModel": null}),
         json!({"burasagari": null, "kashida": null, "singleWordJustification": null, "autoLeading": null}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": null}),
     ] {
-        let err = s.execute("text.setFormat", &params).unwrap_err().to_string();
-        assert!(err.contains("nothing to change"), "{params}: {err}");
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(params.as_object().unwrap().iter().any(|(key, value)| value.is_null() && error.contains(key)), "{params}: {error}");
         assert!(state(&s) == before, "{params}: no edit, no undo step and no new revision");
     }
-    // A null beside a value leaves only its own attribute.
-    let para = |d: &vectorcraft_doc::Document| {
-        let NodeKind::Text(t) = &d.node(NodeId(id)).unwrap().kind else { panic!("text") };
-        (t.para_at(0).mojikumi, t.para_at(0).kinsoku)
-    };
-    let mojikumi = para(&before.0).0;
-    s.execute("text.setFormat", &json!({"mojikumi": null, "kinsoku": "soft"})).unwrap();
-    assert_eq!(para(&s.doc().unwrap().doc), (mojikumi, vectorcraft_doc::Kinsoku::Soft));
-    assert_eq!(s.doc().unwrap().history.undo.len(), before.1 + 1, "one undo step");
 }
 
 /// `text.setFormat` with the values the text already has succeeds and names its objects, but
@@ -2771,7 +3184,7 @@ fn set_format_with_the_current_values_records_nothing() {
         json!({"leftIndent": 0, "firstLineIndent": 0}),
         json!({"underline": false, "strikethrough": false, "hyphenate": hyphenate}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": 0, "spaceAfter": 0}),
-        json!({"ids": [id], "start": 4, "end": 7, "leftIndent": null, "rightIndent": 0}),
+        json!({"ids": [id], "start": 4, "end": 7, "rightIndent": 0}),
     ] {
         let out = s.execute("text.setFormat", &params).unwrap();
         assert_eq!(out["ids"], json!([id]), "{params}");

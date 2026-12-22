@@ -1,4 +1,4 @@
-use super::paint::is_mesh;
+use super::paint::{is_mesh, polygon, shading_extent};
 use super::state::{GState, Space};
 use super::{
     Affine, Color, FillRule, Interp, Key, LineCap, LineJoin, MAX_DASH_ENTRIES, MAX_DASHES, MAX_GSAVE, MAX_PATH, Obj, Op, Paint, Point, PsError, Rc,
@@ -18,7 +18,8 @@ impl Interp<'_> {
             st.dash = None;
         }
         let tol = (0.01 / self.scale().max(1e-9)).clamp(1e-4, 1.0);
-        let outline = vectorcraft_effects::stroke::line_outline(&bp, &st, st.width, tol);
+        // The file's own stroke geometry: Trim Inner Stroke Lobes on Tight Curves does not apply.
+        let outline = vectorcraft_effects::stroke::line_outline_untrimmed(&bp, &st, st.width, tol);
         // The path, each entry of the dash pattern in each period, and the outline count as elements.
         let dashes = st.dash.as_ref().map_or(0.0, |d| periods * d.pattern.len() as f64) as usize;
         self.spend_elements(bp.elements().len().saturating_add(dashes).saturating_add(outline.elements().len()))?;
@@ -519,28 +520,42 @@ impl Interp<'_> {
                 }
                 self.stroke_path(bp)?;
             }
-            ShFill => {
-                let d = self.pop_dict()?;
-                if self.g.null {
-                    return Ok(());
-                }
-                if is_mesh(&d) {
-                    let m = self.xf();
-                    return self.mesh_fill(&d, m);
-                }
-                let m = self.xf();
-                if let Some(g) = self.gradient(&d, m)? {
-                    let area = self.clip_bounds()?;
-                    let paint = Paint::Gradient(Box::new(g));
-                    let clips = self.g.clips.clone();
-                    self.out.fill(area.to_path(0.1), FillRule::NonZero, paint, self.g.overprint, &clips);
-                    if let Some((_, n)) = self.out.drawn.last() {
-                        let id = n.id;
-                        self.out.shadings.insert(id);
-                    }
-                }
-            }
+            ShFill => self.shfill()?,
             _ => self.data_op(op)?,
+        }
+        Ok(())
+    }
+
+    /// `shfill`: shading `sh` over the clip, as a gradient mesh or a gradient fill.
+    fn shfill(&mut self) -> Res {
+        let d = self.pop_dict()?;
+        if self.g.null {
+            return Ok(());
+        }
+        if is_mesh(&d) {
+            let m = self.xf();
+            return self.mesh_fill(&d, m);
+        }
+        let m = self.xf();
+        if let Some(g) = self.gradient(&d, m)? {
+            let area = self.clip_bounds()?;
+            // Not extended, it paints only between its ends.
+            let extent = shading_extent(&d, m, area);
+            let path = match &extent {
+                Some(pts) if pts.len() < 3 => return Ok(()),
+                Some(pts) => polygon(pts),
+                None => area.to_path(0.1),
+            };
+            let paint = Paint::Gradient(Box::new(g));
+            let clips = self.g.clips.clone();
+            self.out.fill(path, FillRule::NonZero, paint, self.g.overprint, &clips);
+            // Only a fill of the whole clip can stand in for the clip's shape.
+            if extent.is_none()
+                && let Some((_, n)) = self.out.drawn.last()
+            {
+                let id = n.id;
+                self.out.shadings.insert(id);
+            }
         }
         Ok(())
     }

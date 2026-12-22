@@ -6,13 +6,16 @@ use crate::command_specs;
 
 /// Params that are angles but not a turn, with why.
 const NOT_A_TURN: &[(&str, &str, &str)] = &[
+    ("addon.packaging.setFoldAngle", "angle", "a fold out of the page: the description says which side the panel folds to"),
     ("addon.pathtools.cornerSet", "maxAngle", "the angle a corner's sides meet at"),
     ("addon.pathtools.cornerSet", "minAngle", "the angle a corner's sides meet at"),
     ("addon.shapes.box3d", "angleX", "a tilt out of the page: the description says which side turns away"),
     ("addon.shapes.box3d", "angleY", "a tilt out of the page: the description says which side turns away"),
     ("addon.shapes.configure", "angleX", "a tilt out of the page: the description says which side turns away"),
     ("addon.shapes.configure", "angleY", "a tilt out of the page: the description says which side turns away"),
+    ("object.blend.spine.reshapeSegment", "keepAngles", "a switch: the handles keep their directions"),
     ("object.path.simplify", "cornerAngle", "the angle a corner's sides meet at"),
+    ("path.reshapeSegment", "keepAngles", "a switch: the handles keep their directions"),
     ("perspective.grid.define", "angle", "the viewing angle, 0 to 90°"),
 ];
 

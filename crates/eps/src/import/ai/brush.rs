@@ -58,11 +58,12 @@
 //! at None so the art keeps its own colors.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use kurbo::Affine;
 use vectorcraft_brush::{ArtBrush, ArtScale, Bristle, Brush, BrushKind, Calligraphic, Colorization, Scatter, Variation};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Node, NodeKind, Scaling};
 
 use super::lex::{Lexer, Tok};
 use super::obj::Names;
@@ -208,12 +209,13 @@ fn numbers(s: &str) -> Option<Vec<f64>> {
     s.split_whitespace().map(|w| w.parse::<f64>().ok().filter(|v| v.is_finite())).collect()
 }
 
-/// How a value varies, by its code: `None` for the stylus wheel and codes that aren't known.
+/// How a value varies, by its code: `None` for codes that aren't known.
 fn variation(code: f64) -> Option<Variation> {
     match code {
         0.0 => Some(Variation::Fixed),
         1.0 => Some(Variation::Random),
         2.0 => Some(Variation::Pressure),
+        3.0 => Some(Variation::StylusWheel),
         4.0 => Some(Variation::Tilt),
         5.0 => Some(Variation::Bearing),
         6.0 => Some(Variation::Rotation),
@@ -474,6 +476,31 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
     Ok(BrushDraft { name: name.to_string(), kind })
 }
 
+/// Turn `art` over (y for -y) with its pattern fills' tiles and the art of all its opacity masks,
+/// those that don't move with their objects too: the art changes the space it is in, and no object
+/// moves over its tiles or its mask.
+pub(crate) fn turn_over(art: &mut Node) {
+    art.transform(Affine::scale_non_uniform(1.0, -1.0), Scaling { patterns: true, ..Scaling::default() });
+    turn_unlinked_masks(art);
+}
+
+/// Turn over the art of the opacity masks in `n` that a transform of `n` leaves in place (the masks
+/// that don't move with their objects), in members and in other masks' art too.
+fn turn_unlinked_masks(n: &mut Node) {
+    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let linked = m.linked;
+        let art = Arc::make_mut(&mut m.art);
+        if linked {
+            turn_unlinked_masks(art);
+        } else {
+            turn_over(art);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        turn_unlinked_masks(Arc::make_mut(c));
+    }
+}
+
 /// The brushes of `drafts`, their art from the sections `art` (by name), in the brush manager's
 /// `order` (brushes it doesn't list after those it does, in the order of their objects), each
 /// kept within its ranges → the brushes and how many were left out: those whose art isn't read,
@@ -483,16 +510,69 @@ pub(super) fn finish_brushes(drafts: Vec<BrushDraft>, art: &HashMap<String, Node
     finish_brushes_within(drafts, art, order, MAX_BRUSH_ART_NODES)
 }
 
-/// What copying `art` costs: its nodes, the art of their opacity masks, and the anchors of their paths.
-pub(super) fn art_weight(art: &Node) -> usize {
+/// What copying `art` costs: its nodes, the art of their opacity masks, and what each node holds that
+/// a copy clones in full ([`held`]).
+pub(crate) fn art_weight(art: &Node) -> usize {
     let mut weight = 0usize;
     art.walk(&mut |n| {
-        weight = weight.saturating_add(1 + n.path_data().map_or(0, |p| p.anchor_count()));
+        weight = weight.saturating_add(1).saturating_add(held(n));
         if let Some(m) = &n.extras().mask {
             weight = weight.saturating_add(art_weight(&m.art));
         }
     });
     weight
+}
+
+/// Bytes of text that cost as much as one anchor (an anchor is about that size) in [`held`].
+const BYTES_PER_UNIT: usize = 64;
+
+/// `bytes` in [`BYTES_PER_UNIT`]s, rounded up.
+fn byte_units(bytes: usize) -> usize {
+    bytes.div_ceil(BYTES_PER_UNIT)
+}
+
+/// What a copy of `n` clones in full, beyond the node itself, in anchors or their like. Counted:
+/// a path's anchors; type's runs, its text in [`BYTES_PER_UNIT`]s, and its area frame's or its
+/// path's anchors; a gradient mesh's points; an envelope's grid points and handles, or its
+/// outline's anchors; a blend's spine anchors, key anchors and starts; object tags (URL, data,
+/// events and classes) in [`BYTES_PER_UNIT`]s; and a graph's cells, series and categories. Not
+/// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
+/// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
+/// numbers, a placed document's link). Children and masks' art are nodes of their own.
+fn held(n: &Node) -> usize {
+    let kind = match &n.kind {
+        NodeKind::Path { path, .. } => path.anchor_count(),
+        NodeKind::Text(t) => {
+            let shape = match &t.kind {
+                vectorcraft_doc::TextKind::Point => 0,
+                vectorcraft_doc::TextKind::Area { frame } => frame.anchor_count(),
+                vectorcraft_doc::TextKind::OnPath { path, .. } => path.anchor_count(),
+            };
+            let bytes = t.runs.iter().fold(0usize, |b, r| b.saturating_add(r.text.len()));
+            t.runs.len().saturating_add(byte_units(bytes)).saturating_add(shape)
+        }
+        NodeKind::Mesh(m) => m.points.len(),
+        NodeKind::Envelope { kind, .. } => match kind.as_ref() {
+            vectorcraft_doc::EnvelopeKind::Mesh { points, handles, .. } => points.len().saturating_add(handles.len()),
+            vectorcraft_doc::EnvelopeKind::TopObject { path, .. } => path.anchor_count(),
+            vectorcraft_doc::EnvelopeKind::Warp { .. } => 0,
+        },
+        NodeKind::Blend { spec, .. } => {
+            spec.spine.as_ref().map_or(0, |p| p.anchor_count()).saturating_add(spec.key_anchors.len()).saturating_add(spec.starts.len())
+        }
+        NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => 0,
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::RulerGuide { .. } => 0,
+    };
+    let extras = n.extras();
+    let tags = extras.attrs.as_deref().map_or(0, |a| {
+        let pairs = a.data.iter().chain(&a.events).fold(0usize, |b, (k, v)| b.saturating_add(k.len()).saturating_add(v.len()));
+        byte_units(a.classes.iter().fold(a.url.len().saturating_add(pairs), |b, c| b.saturating_add(c.len())))
+    });
+    let graph = extras
+        .graph
+        .as_deref()
+        .map_or(0, |g| g.rows.iter().fold(g.series.len().saturating_add(g.categories.len()), |c, r| c.saturating_add(r.len())));
+    kind.saturating_add(tags).saturating_add(graph)
 }
 
 /// Which of `drafts` [`finish_brushes`] makes into brushes, with [`MAX_BRUSH_ART_NODES`] of art.
@@ -549,11 +629,16 @@ pub(super) fn finish_brushes_within(
         let kind = match d.kind {
             _ if !kept => None,
             DraftKind::Calligraphic(c) => Some(BrushKind::Calligraphic(c)),
-            DraftKind::Scatter { brush, art: name } => copy(&name).map(|a| BrushKind::Scatter(Scatter { art: a, ..brush })),
+            DraftKind::Scatter { brush, art: name } => copy(&name).map(|mut a| {
+                // Each copy is the section turned over: its side with y up draws down the page
+                // before the copy's rotation, and a brush draws art's y (down here) down the page.
+                turn_over(&mut a);
+                BrushKind::Scatter(Scatter { art: a, ..brush })
+            }),
             DraftKind::Art { mut brush, art: name, settings } => copy(&name).map(|mut a| {
                 // The side of the section with y up draws on the right of the path, and a brush
                 // draws art's y (down here) on the left of the path.
-                a.transform(Affine::scale_non_uniform(1.0, -1.0), false);
+                turn_over(&mut a);
                 if let ArtScale::BetweenGuides { start, end } = &mut brush.scale {
                     // Guides that leave no art between them stretch the whole art.
                     let length = a.geometric_bounds().map_or(0.0, |b| b.width());
@@ -774,14 +859,16 @@ impl BrushesRead {
         Self { drafts, by_name, bending }
     }
 
-    /// Does the reader read every stroke of art style `style` in `section` (the text between
-    /// `%AI9_BeginArtStyles` and its end) that names a brush with that brush on it, at the brush's
-    /// own settings? A style the reader doesn't read, or that names a brush no object gives, or an
-    /// Art brush in a style with effects, isn't read so.
-    pub(crate) fn style_reads(&self, section: &[u8], style: &str) -> bool {
+    /// Does the reader read every stroke of art style `parsed` ([`crate::import::parse_art_style`])
+    /// that names a brush with that brush on it, at the brush's own settings? A style the reader
+    /// doesn't read, or that names a brush no object gives, or an Art brush in a style with effects,
+    /// isn't read so.
+    pub(crate) fn style_reads(&self, parsed: &crate::import::ParsedStyle) -> bool {
         use super::style::StyleItem;
-        let styles = super::style::art_styles(section);
-        let Some(st) = styles.get(style).filter(|st| st.plain) else { return false };
+        let st = &parsed.style;
+        if !st.plain {
+            return false;
+        }
         st.items.iter().all(|item| match item {
             StyleItem::Stroke { brush: Some((name, settings)), .. } => {
                 let Some(draft) = self.by_name.get(name).and_then(|i| self.drafts.get(*i)) else { return false };

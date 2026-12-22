@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use super::char_style::CharStyle;
+use super::kinsoku_set::KinsokuSet;
 use super::tabs_lists::{ParaList, TabStop};
 use super::{Deserialize, Serialize};
 
@@ -18,12 +21,12 @@ pub enum Justify {
 }
 
 /// Paragraph composer (Paragraph panel menu): how lines are broken, and whether complex scripts
-/// (Indic, Arabic, Hebrew) are shaped. `SingleLine` and `EveryLine` are the Middle Eastern & South
-/// Asian composers: they shape complex scripts with the font's layout tables, as all type is set
-/// here, and are what documents saved before the four composers existed use. The `Standard`
-/// composers break lines the same way but set a complex script glyph by glyph as the font maps its
-/// characters, with no conjuncts, marks placed or joining forms: what fonts that keep a script's
-/// glyphs on Latin character codes (legacy ANSI Indic fonts) need.
+/// (Indic, Arabic, Hebrew) are shaped. `SingleLine`, `EveryLine` and `Balanced` are the Middle
+/// Eastern & South Asian composers: they shape complex scripts with the font's layout tables, as
+/// all type is set here, and are what documents saved before the other composers existed use. The
+/// `Standard` composers break lines the same way but set a complex script glyph by glyph as the
+/// font maps its characters, with no conjuncts, marks placed or joining forms: what fonts that
+/// keep a script's glyphs on Latin character codes (legacy ANSI Indic fonts) need.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Composer {
@@ -37,6 +40,11 @@ pub enum Composer {
     StandardSingleLine,
     /// Standard Every-line Composer: [`Composer::EveryLine`]'s breaks, complex scripts not shaped.
     StandardEveryLine,
+    /// Middle Eastern & South Asian Balanced Composer: [`Composer::EveryLine`]'s total fit, with
+    /// the lines of ragged text, the last one too, as close to the same length as they can be.
+    Balanced,
+    /// Standard Balanced Composer: [`Composer::Balanced`]'s breaks, complex scripts not shaped.
+    StandardBalanced,
 }
 
 impl Composer {
@@ -49,9 +57,15 @@ impl Composer {
         matches!(self, Self::SingleLine | Self::StandardSingleLine)
     }
 
-    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`])?
+    /// Does this composer shape complex scripts ([`Composer::SingleLine`], [`Composer::EveryLine`],
+    /// [`Composer::Balanced`])?
     pub fn shapes_complex_scripts(self) -> bool {
-        matches!(self, Self::SingleLine | Self::EveryLine)
+        matches!(self, Self::SingleLine | Self::EveryLine | Self::Balanced)
+    }
+
+    /// Does this composer balance the lengths of ragged lines?
+    pub fn is_balanced(self) -> bool {
+        matches!(self, Self::Balanced | Self::StandardBalanced)
     }
 
     /// The same shaping with the other line breaking (`single_line`: one line at a time).
@@ -240,6 +254,8 @@ pub struct ParaStyle {
     pub composer: Composer,
     /// Tab stops (Tabs panel), sorted by position.
     pub tabs: Vec<TabStop>,
+    /// Distance between implicit tab stops; None keeps the standard half-inch grid.
+    pub default_tab_interval: Option<f64>,
     /// Bullets (Paragraph panel): the list the paragraph is in; None for a paragraph that is not
     /// in a list.
     pub list: Option<ParaList>,
@@ -249,6 +265,10 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
+    /// Each unset side uses the selected Mojikumi set.
+    pub mojikumi_before_roman: Option<u16>,
+    pub mojikumi_after_roman: Option<u16>,
     /// Paragraph direction (Paragraph panel): the base direction of each paragraph for
     /// bidirectional text (UAX #9). None: from each paragraph's first strong character (Hebrew or
     /// Arabic: right to left).
@@ -256,14 +276,18 @@ pub struct ParaStyle {
     /// How leading is measured (Paragraph panel menu): from baseline to baseline, or from the top
     /// of one line's ideographic em box to the next.
     pub leading_model: LeadingModel,
-    /// Hanging punctuation (Paragraph panel menu › Burasagari): a comma or full stop ending a line
-    /// may stand outside the frame. New type takes [`Burasagari::Standard`]; documents from before
+    /// Hanging punctuation (Paragraph panel menu › Burasagari): the Kinsoku Set's hanging
+    /// punctuation ending a line may stand outside the frame. New type takes [`Burasagari::Standard`]; documents from before
     /// it and imported text keep [`Burasagari::None`], except legacy `.ai` type with binding
     /// punctuation on, which opens with [`Burasagari::Forced`].
     pub burasagari: Burasagari,
     /// Kinsoku (Paragraph panel › Kinsoku Set): which Japanese characters may not start or end a
     /// line.
     pub kinsoku: Kinsoku,
+    /// A custom Kinsoku Shori set (Type › Kinsoku Shori Settings…) chosen in Kinsoku Set: a copy of
+    /// the document's set of that name, which takes the place of [`Self::kinsoku`]. A paragraph
+    /// with one keeps [`Kinsoku::Hard`] in `kinsoku`, which builds without custom sets read.
+    pub kinsoku_set: Option<Arc<KinsokuSet>>,
     /// Kinsoku Shori Type (Paragraph panel menu): how a line keeps those characters off its start
     /// and end, by pushing them in onto the line or out to the next one. No effect without kinsoku.
     pub kinsoku_type: KinsokuShoriType,
@@ -271,6 +295,9 @@ pub struct ParaStyle {
     /// dashes, two ellipses, two two-dot leaders, a vertical kana repeat mark's two halves). Kept
     /// with kinsoku None, where it has no effect. Off by default.
     pub bunri_kinshi: bool,
+    /// Kurikaeshi Moji Shori (Paragraph panel menu): a repeat mark (々, ゝ, ゞ, ヽ or ヾ) that starts
+    /// a line is drawn as the character it repeats, and the text keeps the mark. Off by default.
+    pub kurikaeshi_moji_shori: bool,
     /// Roman Hanging Punctuation (Paragraph panel menu): quotation marks, hyphens, full stops and
     /// commas starting or ending a line hang outside the margin, and asterisks, tildes, ellipses,
     /// dashes, colons and semicolons hang by half. East Asian punctuation hangs by burasagari.
@@ -304,6 +331,73 @@ impl ParaStyle {
         }
         for t in &mut self.tabs {
             t.position = within(t.position, 0.0, 100_000.0);
+        }
+    }
+
+    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
+        let preset = match self.mojikumi {
+            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
+            _ => 250,
+        };
+        (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
+    /// The paragraph style attributes as a reusable text-style definition, including defaults
+    /// omitted by saved paragraph JSON but understood by paraStyle.apply.
+    pub fn style_attrs(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut attrs = match serde_json::to_value(self) {
+            Ok(serde_json::Value::Object(attrs)) => attrs,
+            _ => serde_json::Map::new(),
+        };
+        if attrs.remove("justify_auto") == Some(serde_json::Value::Bool(true)) {
+            attrs.insert("justify".into(), serde_json::Value::String("Auto".into()));
+        }
+        attrs.remove("style_name");
+        for (key, value) in [
+            ("hyphenation", serde_json::json!(self.hyphenation)),
+            ("justification", serde_json::json!(self.justification)),
+            ("composer", serde_json::json!(self.composer)),
+            ("tabs", serde_json::json!(self.tabs)),
+            ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
+            ("list", serde_json::json!(self.list)),
+            ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
+            ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
+            ("direction", serde_json::json!(self.direction)),
+            ("leading_model", serde_json::json!(self.leading_model)),
+            ("burasagari", serde_json::json!(self.burasagari)),
+            ("kinsoku", serde_json::json!(self.kinsoku)),
+            ("kinsoku_set", serde_json::json!(self.kinsoku_set)),
+            ("kinsoku_type", serde_json::json!(self.kinsoku_type)),
+            ("bunri_kinshi", serde_json::json!(self.bunri_kinshi)),
+            ("kurikaeshi_moji_shori", serde_json::json!(self.kurikaeshi_moji_shori)),
+            ("roman_hanging", serde_json::json!(self.roman_hanging)),
+            ("kashida", serde_json::json!(self.kashida)),
+            ("korean_line_break_anywhere", serde_json::json!(self.korean_line_break_anywhere)),
+        ] {
+            attrs.insert(key.into(), value);
+        }
+        attrs
+    }
+
+    /// The implicit tab grid, falling back for invalid saved distances.
+    pub fn tab_interval(&self) -> f64 {
+        self.default_tab_interval.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(super::DEFAULT_TAB_INTERVAL)
+    }
+
+    /// Does kinsoku apply: a custom set, or a Kinsoku Set other than None?
+    pub fn kinsoku_on(&self) -> bool {
+        self.kinsoku_set.is_some() || self.kinsoku != Kinsoku::None
+    }
+
+    /// The name Kinsoku Set shows: the custom set's, or None, Hard or Soft.
+    pub fn kinsoku_name(&self) -> &str {
+        match (&self.kinsoku_set, self.kinsoku) {
+            (Some(set), _) => &set.name,
+            (None, Kinsoku::None) => "None",
+            (None, Kinsoku::Hard) => "Hard",
+            (None, Kinsoku::Soft) => "Soft",
         }
     }
 
@@ -357,11 +451,17 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tabs: Vec<TabStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_tab_interval: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<ParaList>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     style_name: Option<String>,
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_before_roman: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_after_roman: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direction: Option<ParaDirection>,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -370,10 +470,14 @@ struct ParaStyleFile {
     burasagari: Burasagari,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     kinsoku: Kinsoku,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kinsoku_set: Option<Arc<KinsokuSet>>,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     kinsoku_type: KinsokuShoriType,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     bunri_kinshi: bool,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    kurikaeshi_moji_shori: bool,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     roman_hanging: bool,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -403,15 +507,20 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
             kinsoku,
+            kinsoku_set,
             kinsoku_type,
             bunri_kinshi,
+            kurikaeshi_moji_shori,
             roman_hanging,
             kashida,
             korean_line_break_anywhere,
@@ -430,15 +539,20 @@ impl From<ParaStyle> for ParaStyleFile {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
             kinsoku,
+            kinsoku_set,
             kinsoku_type,
             bunri_kinshi,
+            kurikaeshi_moji_shori,
             roman_hanging,
             kashida,
             korean_line_break_anywhere,
@@ -461,20 +575,30 @@ impl From<ParaStyleFile> for ParaStyle {
             hyphenation,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
             kinsoku,
+            kinsoku_set,
             kinsoku_type,
             bunri_kinshi,
+            kurikaeshi_moji_shori,
             roman_hanging,
             kashida,
             korean_line_break_anywhere,
             ..
         } = f;
+        // A set whose saved name can't name a custom set (None, Hard or Soft, say) is read as no set:
+        // the paragraph keeps its Kinsoku Set. A paragraph with a custom set keeps Hard, so one read
+        // with None or Soft (a paragraph style written before custom sets, applied over one) has no
+        // custom set.
+        let kinsoku_set = kinsoku_set.filter(|s| !s.name.is_empty() && kinsoku == Kinsoku::Hard);
         Self {
             justify,
             left_indent,
@@ -487,15 +611,20 @@ impl From<ParaStyleFile> for ParaStyle {
             justification,
             composer,
             tabs,
+            default_tab_interval,
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
             kinsoku,
+            kinsoku_set,
             kinsoku_type,
             bunri_kinshi,
+            kurikaeshi_moji_shori,
             roman_hanging,
             kashida,
             korean_line_break_anywhere,
@@ -595,19 +724,21 @@ pub enum KinsokuShoriType {
     PushOutOnly,
 }
 
-/// Hanging punctuation (burasagari): an East Asian comma or full stop ending a line (、。，．､｡)
-/// stands outside the line's measure, in the space its punctuation spacing gives it (half width
-/// with Line-end Punctuation Half Width). Closing brackets and Latin punctuation don't hang. Shown
-/// as None / Regular / Force.
+/// Hanging punctuation (burasagari): hanging punctuation ending a line stands outside the line's
+/// measure, in the space its punctuation spacing gives it (half width with Line-end Punctuation
+/// Half Width). With the built-in Kinsoku Sets that is an East Asian comma or full stop
+/// (、。，．､｡), and closing brackets and Latin punctuation don't hang; a custom Kinsoku Set hangs
+/// the characters in its hanging category. Shown as None / Regular / Force.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Burasagari {
     /// A comma or full stop that doesn't fit goes to the next line with the character before it.
     #[default]
     None,
-    /// A comma or full stop that doesn't fit hangs outside the line; one that fits stays inside.
+    /// Hanging punctuation that doesn't fit hangs outside the line; punctuation that fits stays
+    /// inside.
     Standard,
-    /// A comma or full stop ending a line always hangs, and the rest of the line fills the measure.
+    /// Hanging punctuation ending a line always hangs, and the rest of the line fills the measure.
     Forced,
 }
 
@@ -622,6 +753,8 @@ pub enum FirstBaseline {
     XHeight,
     /// The first line's leading.
     Leading,
+    /// The top of the first line's ideographic em box touches the frame top.
+    EmBoxHeight,
     /// Exactly `first_baseline_min` below the top.
     Fixed,
 }

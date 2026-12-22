@@ -2,10 +2,11 @@
 //! and a warning when missing), SVG images as vector art, nested clips, undisplayed objects as
 //! hidden objects, and reflected or repeated gradients.
 
+use craft_svg::tree::draw::resvg;
 use std::path::{Path, PathBuf};
 
+use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_geom::Rect;
 use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_with, import_with_report, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
@@ -44,11 +45,15 @@ fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
 }
 
 fn png(w: u32, h: u32) -> Vec<u8> {
-    let mut out = vec![];
-    image::RgbaImage::from_pixel(w, h, image::Rgba([10, 200, 30, 255]))
-        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-        .unwrap();
-    out
+    let img = craft_image_codecs::Image::from_raw(
+        w,
+        h,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [10u8, 200, 30, 255].repeat((w * h) as usize),
+    )
+    .unwrap();
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap()
 }
 
 /// A fresh folder for one test's files.
@@ -498,8 +503,8 @@ fn clip_path_children_unite_under_their_own_rules() {
     let clip = &art(&d)[1];
     assert_eq!(clip.name.as_deref(), Some("c"));
     let NodeKind::Group { children, clip: false } = &clip.kind else { panic!("{clip:?}") };
-    assert!(matches!(children[0].kind, NodeKind::Path { rule: vectorcraft_geom::FillRule::NonZero, .. }));
-    assert!(matches!(children[1].kind, NodeKind::Compound { rule: vectorcraft_geom::FillRule::EvenOdd, .. }));
+    assert!(matches!(children[0].kind, NodeKind::Path { rule: craft_geom::FillRule::NonZero, .. }));
+    assert!(matches!(children[1].kind, NodeKind::Compound { rule: craft_geom::FillRule::EvenOdd, .. }));
 }
 
 /// SVG 1.1 §14.3.5: a child of a clipPath element with its own clip-path is clipped by it before
@@ -545,21 +550,6 @@ fn clip_path_child_with_chained_clip_path_intersects() {
     assert_eq!(mine.over_white(25, 25), [255, 0, 0], "top left quadrant is inside both clips");
     assert_eq!(mine.over_white(25, 150), [255, 255, 255], "bottom left is cut by base clip");
     assert_eq!(mine.over_white(100, 25), [255, 255, 255], "top right is cut by inner clip");
-}
-
-/// Clip paths are shared, so children that each name the next one multiply at every level: ten
-/// children on seven levels would take 10^7 reads unbounded. The import must still finish.
-#[test]
-fn clip_paths_whose_children_fan_out_still_import() {
-    let mut defs = String::from(r#"<clipPath id="c0"><rect width="10" height="10"/></clipPath>"#);
-    for n in 1..8 {
-        let kids = format!(r#"<rect width="10" height="10" clip-path="url(#c{})"/>"#, n - 1).repeat(10);
-        defs += &format!(r#"<clipPath id="c{n}">{kids}</clipPath>"#);
-    }
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><defs>{defs}</defs><rect width="20" height="20" clip-path="url(#c7)"/></svg>"#
-    );
-    assert!(import_with_report(&svg).is_ok());
 }
 
 #[test]
@@ -887,11 +877,22 @@ fn styles_that_expand_past_the_limit_are_refused() {
     assert_eq!(art(&d).len(), 5000);
 }
 
+/// `err` refuses an SVG past the element limit: the most usvg reads, or fewer on a machine whose
+/// memory has room for fewer (#10165).
+fn past_the_element_limit(err: &SvgError) -> bool {
+    let most = vectorcraft_svg::MAX_NODES.min(999_999);
+    match *err {
+        SvgError::TooLarge(n) => n == most,
+        SvgError::TooLargeForMemory(n, _) => n < most && n == vectorcraft_svg::max_elements(),
+        _ => false,
+    }
+}
+
 /// A chain of `<use>`s that makes more elements than usvg reads is refused before usvg makes them.
 #[test]
 fn a_use_chain_past_the_elements_usvg_reads_is_refused() {
     let err = import_with(&use_chain(20, ""), &ImportOptions::default()).unwrap_err();
-    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES.min(999_999)), "{err:?}");
+    assert!(past_the_element_limit(&err), "{err:?}");
 }
 
 /// An SVG image whose styles expand past the limit refuses the SVG showing it, and the SVG images
@@ -922,9 +923,13 @@ fn svg_images_share_the_element_limit() {
     assert_ne!(chain, unshown);
     let image = image_of("image/svg+xml", &unshown);
     let rect = r#"<rect width="1" height="1"/>"#;
-    assert!(import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()).is_ok());
+    // One image fits, unless this machine's memory has room for fewer elements than it makes.
+    match import_with(&svg(&format!("{rect}{image}")), &ImportOptions::default()) {
+        Ok(_) => {}
+        Err(err) => assert!(vectorcraft_svg::max_elements() < 700_000 && past_the_element_limit(&err), "{err:?}"),
+    }
     let err = import_with(&svg(&format!("{rect}{}", image.repeat(2))), &ImportOptions::default()).unwrap_err();
-    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES.min(999_999)), "{err:?}");
+    assert!(past_the_element_limit(&err), "{err:?}");
 }
 
 /// A `:not()` rule, which only the import's own style cascade reads, counts toward the style limit

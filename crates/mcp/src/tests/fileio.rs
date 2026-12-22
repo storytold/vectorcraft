@@ -80,7 +80,10 @@ fn export_tool_lists_engine_formats_and_options() {
             "wmf",
             "hpgl",
             "tga",
-            "psd"
+            "psd",
+            "cmx",
+            "pict",
+            "dwg"
         ])
     );
     for k in ["artboard", "range", "options"] {
@@ -108,7 +111,10 @@ fn recording_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
         for line in BufReader::new(stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {}})).unwrap();
-            seen.push(msg);
+            // The connection's token comes first; the calls after it are recorded.
+            if msg["method"] != craft::automation::security::AUTH_METHOD {
+                seen.push(msg);
+            }
         }
         seen
     });
@@ -119,7 +125,7 @@ fn recording_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
 fn export_is_the_same_call_in_the_app_and_headless() {
     let args = json!({"format": "png", "artboard": 1, "options": {"scale": 2, "artboard": 0, "range": "1-2"}});
     let (addr, app) = recording_app();
-    let mut remote = Remote::connect(&addr).unwrap();
+    let mut remote = Remote::connect(&addr, "test").unwrap();
     assert!(!call_tool(&mut remote, "export", &args).is_error);
     drop(remote);
     let seen = app.join().unwrap();
@@ -198,7 +204,9 @@ fn save_file_takes_the_native_save_options() {
     assert_eq!(v3["version"], 3);
     let shown = saved_with(&mut h, &dir, "preview.vectorcraft", json!({"preview": true}));
     assert!(vectorcraft_format::preview(&shown).is_some(), "a preview");
-    assert!(vectorcraft_format::preview(&plain).is_none(), "off by default");
+    assert!(vectorcraft_format::preview(&plain).is_some(), "on by default");
+    let without = saved_with(&mut h, &dir, "no-preview.vectorcraft", json!({"preview": false}));
+    assert!(vectorcraft_format::preview(&without).is_none(), "false leaves it out");
     // `precision` rounds the path coordinates of that save only.
     let mut p = Headless::new();
     p.call("engine.execute", json!({"command": "file.new", "params": {"width": 100, "height": 100}})).unwrap();
@@ -321,7 +329,7 @@ fn save_file_is_the_same_call_in_the_app_and_headless() {
     let dir = TempFolder::new("fileio-app-save");
     let path = tmp(&dir, "app.vectorcraft");
     let (addr, app) = recording_app();
-    let mut remote = Remote::connect(&addr).unwrap();
+    let mut remote = Remote::connect(&addr, "test").unwrap();
     let args = json!({"path": path, "compress": true, "version": 3, "preview": null, "precision": 2, "options": {"preview": true}});
     assert!(!call_tool(&mut remote, "save_file", &args).is_error);
     drop(remote);

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::{Backend, Headless, PROTOCOL_VERSION, Remote, Server, tool_definitions};
 
+mod agents;
 mod batchdraw;
 mod concurrency;
 mod conventions;
@@ -17,10 +18,12 @@ mod limits;
 mod links;
 mod liquify;
 mod livepaint;
+mod move_offsets;
 mod pen;
 mod persp;
 mod place;
 mod protocol;
+mod shapewidgets;
 mod svg;
 
 fn server() -> Server {
@@ -44,6 +47,27 @@ fn call(s: &mut Server, id: u64, name: &str, args: Value) -> Value {
 
 fn text_of(result: &Value) -> String {
     result["content"].as_array().unwrap().iter().filter(|c| c["type"] == "text").map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn font_folder_warnings_appear_once_as_they_arrive() {
+    let mut server = server();
+    let mut warnings = vec!["Folder ID differs".to_owned(), "First font file is missing".to_owned()];
+    let original = crate::ToolResult::text("Tool output");
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[0], original.content[0]);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nFolder ID differs\nFirst font file is missing"}));
+
+    let mut result = original.clone();
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content, original.content);
+
+    warnings.push("Second font file is missing".to_owned());
+    server.report_font_folder_warnings(&mut result, &warnings);
+    assert_eq!(result.content.len(), 2);
+    assert_eq!(result.content[1], json!({"type": "text", "text": "Font folder:\nSecond font file is missing"}));
 }
 
 /// A test's own folder under the temp dir, `vectorcraft-mcp-<tag>-<pid>`, made empty when created
@@ -226,10 +250,12 @@ fn initialize_negotiates_version() {
 #[test]
 fn tool_schemas_are_valid() {
     let tools = tool_definitions();
+    assert!(!tools.is_empty(), "no tools defined");
     let mut names = std::collections::HashSet::new();
     for t in &tools {
         let name = t["name"].as_str().expect("name");
-        assert!(!name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
+        assert!(!name.is_empty(), "empty tool name");
+        assert!(name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{name}");
         assert!(names.insert(name), "duplicate tool {name}");
         assert!(t["description"].as_str().is_some_and(|d| d.len() > 10), "{name} description");
         let schema = &t["inputSchema"];
@@ -277,10 +303,11 @@ fn tool_schemas_are_valid() {
         "transform",
         "create_graph",
         "text_wrap",
+        "agent_folders",
     ] {
         assert!(names.contains(want), "missing tool {want}");
     }
-    assert_eq!(tools.len(), 33, "parity docs and #6460 expect 33 MCP tools");
+    assert_eq!(tools.len(), 34, "parity docs and #6460 expect 34 MCP tools (agent_folders: #10621)");
 }
 
 /// Headless `command_list` must expose engine commands that a stale release CLI used to omit (#6460).
@@ -321,6 +348,7 @@ fn headless_command_list_includes_ui_commands() {
         "app.quit",
         "window.arrange.tile",
         "align.horizontalLeft",
+        "align.toKeyObject",
         "ui.action.play",
     ];
     for (n, id) in want.iter().enumerate() {
@@ -332,7 +360,27 @@ fn headless_command_list_includes_ui_commands() {
     }
     let r = call(&mut s, 40, "command_run", json!({"id": "view.fitArtboard", "params": {}}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("--connect"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
+    let r = call(&mut s, 41, "command_run", json!({"id": "type.addSessionFonts", "params": {}}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text_of(&r).contains("available only in the VectorCraft web app"), "{r}");
+}
+
+/// Desktop commands that the app refuses for every automated request are not offered through
+/// `--connect`: the headless error says only the person at the keyboard can run them.
+#[test]
+fn headless_does_not_send_keyboard_only_commands_to_connect() {
+    let mut s = server();
+    rpc(&mut s, 1, "initialize", json!({"protocolVersion": PROTOCOL_VERSION}));
+    s.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    for (n, id) in ["attributes.openUrl", "file.export.svg.browser", "file.saveForWeb.browser", "file.showPackage"].iter().enumerate() {
+        assert!(crate::ui_catalog::UI_COMMANDS.iter().any(|(cid, ..)| cid == id), "{id} is not a desktop UI command");
+        let r = call(&mut s, 10 + n as u64, "command_run", json!({"id": id, "params": {}}));
+        assert_eq!(r["isError"], true, "{id}: {r}");
+        let text = text_of(&r);
+        assert!(text.contains("only the person at the keyboard"), "{id}: {r}");
+        assert!(!text.contains("start `vectorcraft --control"), "{id}: {r}");
+    }
 }
 
 // ---------- headless end-to-end ----------
@@ -498,11 +546,16 @@ fn scaled_down_pictures_keep_the_color_beside_clear_pixels() {
     struct Striped;
     impl Backend for Striped {
         fn call(&mut self, method: &str, _: Value) -> Result<Value, String> {
-            let mut png = std::io::Cursor::new(Vec::new());
-            image::RgbaImage::from_fn(64, 4, |x, _| if x % 2 == 0 { image::Rgba([200, 30, 30, 255]) } else { image::Rgba([0, 0, 0, 0]) })
-                .write_to(&mut png, image::ImageFormat::Png)
+            let mut data = Vec::with_capacity(64 * 4 * 4);
+            for _ in 0..4 {
+                for x in 0..64 {
+                    data.extend_from_slice(&if x % 2 == 0 { [200, 30, 30, 255] } else { [0, 0, 0, 0] });
+                }
+            }
+            let raw = craft_image_codecs::Image::from_raw(64, 4, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, data)
                 .unwrap();
-            let png = vectorcraft_format::base64_encode(png.get_ref());
+            let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            let png = vectorcraft_format::base64_encode(&png);
             Ok(match method {
                 "document.inspect" => json!({"artboards": [{"width": 64, "height": 4}]}),
                 _ => json!({"pngBase64": png, "width": 64, "height": 4}),
@@ -522,7 +575,8 @@ fn scaled_down_pictures_keep_the_color_beside_clear_pixels() {
         let r = call(&mut s, id, tool, args);
         let data =
             r["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap_or_else(|| panic!("{tool}: {r}"))["data"].as_str().unwrap();
-        let img = image::load_from_memory(&vectorcraft_format::base64_decode(data).unwrap()).unwrap().into_rgba8();
+        let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(data).unwrap()).unwrap();
+        let img = image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap();
         assert_eq!(img.dimensions(), (16, 1), "{tool}");
         assert!(img.pixels().all(|p| p.0 == [200, 30, 30, 128]), "{tool}: {:?}", img.get_pixel(0, 0));
     }
@@ -536,12 +590,16 @@ fn screenshot_and_render_preview_draw_the_trace_view_with_trace_views() {
     let dir = TempFolder::new("trace-views");
     let mut s = server();
     let png = dir.file("trace-views.png");
-    image::RgbImage::from_fn(100, 100, |x, y| {
-        let (dx, dy) = (f64::from(x) + 0.5 - 50.0, f64::from(y) + 0.5 - 50.0);
-        if dx * dx + dy * dy <= 900.0 { image::Rgb([0, 0, 0]) } else { image::Rgb([170, 210, 255]) }
-    })
-    .save(&png)
-    .unwrap();
+    let mut rgb = Vec::with_capacity(100 * 100 * 3);
+    for y in 0..100 {
+        for x in 0..100 {
+            let (dx, dy) = (f64::from(x) + 0.5 - 50.0, f64::from(y) + 0.5 - 50.0);
+            rgb.extend_from_slice(&if dx * dx + dy * dy <= 900.0 { [0, 0, 0] } else { [170, 210, 255] });
+        }
+    }
+    let raw = craft_image_codecs::Image::from_raw(100, 100, craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, rgb).unwrap();
+    std::fs::write(&png, craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap())
+        .unwrap();
     let ok = |s: &mut Server, id: u64, name: &str, args: Value| {
         let r = call(s, id, name, args);
         assert_eq!(r["isError"], false, "{name}: {r}");
@@ -552,7 +610,8 @@ fn screenshot_and_render_preview_draw_the_trace_view_with_trace_views() {
     ok(&mut s, 3, "run_command", json!({"command": "imageTrace.make", "params": {"params": {"ignoreWhite": true}}}));
     let pixels = |r: &Value| {
         let data = r["content"].as_array().unwrap().iter().find(|c| c["type"] == "image").unwrap()["data"].as_str().unwrap();
-        image::load_from_memory(&vectorcraft_format::base64_decode(data).unwrap()).unwrap().to_rgba8()
+        let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(data).unwrap()).unwrap();
+        image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap()
     };
     let dark = |p: &image::Rgba<u8>| p[0] < 60 && p[1] < 60 && p[2] < 60;
     let white = |p: &image::Rgba<u8>| p[0] > 245 && p[1] > 245 && p[2] > 245;
@@ -745,6 +804,15 @@ fn set_paint_reports_how_many_objects_it_painted() {
     assert_eq!(v["objects"], 2, "{v}");
     let v = paint(&mut s, 16, json!({"strokeWidth": 2}));
     assert_eq!(v["objects"], 2, "{v}");
+
+    // While the Shape Builder is the active tool, the fill goes to new art only and the stroke to
+    // the selection: the reply names the command that painted nothing.
+    let r = call(&mut s, 17, "select_tool", json!({"tool": "shapeBuilder"}));
+    assert_eq!(r["isError"], false, "{r}");
+    let v = paint(&mut s, 18, json!({"fill": "#ff00ff", "stroke": "#00ffff"}));
+    assert_eq!(v["objects"], 2, "{v}");
+    assert_eq!(v["unpainted"], json!(["paint.setFill"]), "{v}");
+    assert!(v["note"].as_str().is_some_and(|n| n.contains("Shape Builder")), "{v}");
 }
 
 /// #1003: type made on or in a path takes add_text's `color` too, over the current fill.
@@ -856,7 +924,7 @@ fn errors_are_tool_results_not_crashes() {
         ("type_text", json!({"text": "hi"})),
         ("screenshot", json!({"window": true})),
         ("open_file", json!({"path": "/definitely/not/here.svg"})),
-        ("export", json!({"path": "/tmp/out.dwg"})),
+        ("export", json!({"path": "/tmp/out.pmd"})),
         ("redo", json!({})),
         ("press_key", json!({"key": "F13"})),
     ];
@@ -879,6 +947,9 @@ fn errors_are_tool_results_not_crashes() {
 // ---------- remote ----------
 
 /// A fake control server: answers `document.inspect`, echoes `engine.execute`, errors otherwise.
+/// The control token the fake apps take.
+const TOKEN: &str = "test-token";
+
 fn fake_app() -> (String, std::thread::JoinHandle<Vec<Value>>) {
     fake_app_refusing_confirm(None)
 }
@@ -903,6 +974,7 @@ fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String
         for line in BufReader::new(stream).lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let reply = match msg["method"].as_str().unwrap() {
+                "auth" if msg["params"]["token"] == TOKEN => json!({"ok": true}),
                 "document.inspect" => json!({"ok": true, "result": {"title": "Remote", "layers": []}}),
                 "engine.execute" => json!({"ok": true, "result": {"echo": msg["params"]}}),
                 "ui.inspect" => json!({"ok": true, "result": {"tool": "selection"}}),
@@ -928,7 +1000,10 @@ fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String
             let mut reply = reply;
             reply["id"] = msg["id"].clone();
             writeln!(out, "{reply}").unwrap();
-            seen.push(msg);
+            // The connection's sign-in is not a call the app was asked to run.
+            if msg["method"] != "auth" {
+                seen.push(msg);
+            }
         }
         seen
     });
@@ -938,7 +1013,7 @@ fn fake_app_with(refusal: Option<&'static str>, answers_in_set: bool) -> (String
 #[test]
 fn remote_forwards_methods() {
     let (addr, h) = fake_app();
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let r = call(&mut s, 1, "inspect_document", json!({}));
     assert!(text_of(&r).contains("Remote"));
     let r = call(&mut s, 2, "run_command", json!({"command": "object.group"}));
@@ -960,7 +1035,7 @@ fn remote_forwards_methods() {
 #[test]
 fn answer_dialog_sets_fields_in_order_and_confirms_in_one_request() {
     let (addr, h) = fake_app();
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let set = json!([{"field": "discard", "value": true}, {"field": "note"}]);
     let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
     assert_eq!(r["isError"], false, "{r}");
@@ -1003,7 +1078,7 @@ fn answer_dialog_sets_fields_in_order_and_confirms_in_one_request() {
 #[test]
 fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
     let (addr, h) = fake_app_with(None, false);
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let set = json!([{"field": "copy", "value": true}]);
     let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
     assert_eq!(r["isError"], false, "{r}");
@@ -1019,7 +1094,7 @@ fn answer_dialog_confirms_separately_when_the_app_set_did_not_answer() {
 #[test]
 fn answer_dialog_does_not_confirm_when_the_app_refuses_the_set() {
     let (addr, h) = fake_app();
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let r = call(&mut s, 1, "answer_dialog", json!({"action": "cancel"}));
     assert_eq!(r["isError"], false, "{r}");
     let set = json!([{"field": "copy", "value": true}, {"field": "dy", "value": 2}]);
@@ -1039,7 +1114,7 @@ fn answer_dialog_does_not_confirm_when_the_app_refuses_the_set() {
 fn answer_dialog_reports_that_the_app_refuses_to_approve_a_plugin_install() {
     let refusal = "Only the person at the keyboard can approve installing a plug-in";
     let (addr, h) = fake_app_refusing_confirm(Some(refusal));
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let set = json!([{"field": "__params", "value": {"dataBase64": "AAAA"}}]);
     let r = call(&mut s, 1, "answer_dialog", json!({"set": set, "action": "confirm"}));
     assert_eq!(r["isError"], true, "{r}");
@@ -1055,7 +1130,7 @@ fn answer_dialog_needs_the_desktop_app() {
     let mut s = server();
     let r = call(&mut s, 1, "answer_dialog", json!({"action": "confirm"}));
     assert_eq!(r["isError"], true, "{r}");
-    assert!(text_of(&r).contains("needs the desktop app"), "{r}");
+    assert!(text_of(&r).contains("needs the open VectorCraft window"), "{r}");
 }
 
 /// How long a fake app waits for [`Remote`] to connect or to send, and how long a test waits for
@@ -1086,6 +1161,7 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
             stream.set_write_timeout(Some(timeout)).unwrap();
             let mut out = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
+            accept_sign_in(&mut reader, &out);
             for _ in 0..2 {
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
@@ -1107,7 +1183,7 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
         panic!("document.inspect was not received");
     });
 
-    let mut remote = Remote::connect(&addr).unwrap();
+    let mut remote = Remote::connect(&addr, TOKEN).unwrap();
     let first = remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}));
     let next = remote.call("document.inspect", json!({}));
     let edits = h.join().unwrap();
@@ -1121,7 +1197,7 @@ fn remote_does_not_replay_when_edit_reply_is_lost() {
 #[test]
 fn remote_file_tools_send_absolute_paths() {
     let (addr, h) = fake_app();
-    let mut s = Server::new(Box::new(Remote::connect(&addr).unwrap()));
+    let mut s = Server::new(Box::new(Remote::connect(&addr, TOKEN).unwrap()));
     let given = std::env::temp_dir().join("given.svg");
     let given = given.to_str().unwrap();
     call(&mut s, 1, "open_file", json!({"path": "rel/in.svg"}));
@@ -1218,14 +1294,19 @@ fn headless_file_tools_send_paths_as_given() {
 
 #[test]
 fn remote_rejects_uncorrelated_replies_without_replaying() {
-    for reply in [
-        json!({"ok": true, "result": {}}).to_string(),
-        json!({"id": null, "ok": true, "result": {}}).to_string(),
-        json!({"id": "1", "ok": true, "result": {}}).to_string(),
-        json!({"id": 2, "ok": true, "result": {}}).to_string(),
-        json!({"id": 2, "ok": false, "error": "unrelated error"}).to_string(),
-        "not json".into(),
-    ] {
+    // The line the app sends instead of the edit's answer, made from the edit's request, and
+    // whether it answers the edit: a reply with no id or a null one answers the call in flight,
+    // one with another id (or the id as a string) is skipped while the call waits for its own.
+    type Reply = fn(&Value) -> String;
+    let replies: [(Reply, bool); 6] = [
+        (|_| json!({"ok": true, "result": {}}).to_string(), true),
+        (|_| json!({"id": null, "ok": true, "result": {}}).to_string(), true),
+        (|msg| json!({"id": msg["id"].to_string(), "ok": true, "result": {}}).to_string(), false),
+        (|msg| json!({"id": msg["id"].as_u64().unwrap() + 1, "ok": true, "result": {}}).to_string(), false),
+        (|msg| json!({"id": msg["id"].as_u64().unwrap() + 1, "ok": false, "error": "unrelated error"}).to_string(), false),
+        (|_| "not json".into(), false),
+    ];
+    for (reply, answers) in replies {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1246,40 +1327,48 @@ fn remote_rejects_uncorrelated_replies_without_replaying() {
                 stream.set_write_timeout(Some(timeout)).unwrap();
                 let mut out = stream.try_clone().unwrap();
                 let mut reader = BufReader::new(stream);
+                accept_sign_in(&mut reader, &out);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
                 let msg: Value = serde_json::from_str(&line).unwrap();
                 seen.push(msg.clone());
                 if connection == 0 {
-                    writeln!(out, "{reply}").unwrap();
+                    // The app then closes the connection without the edit's own answer.
+                    writeln!(out, "{}", reply(&msg)).unwrap();
+                    out.shutdown(std::net::Shutdown::Write).unwrap();
                     line.clear();
-                    assert_eq!(reader.read_line(&mut line).unwrap(), 0, "invalid reply must close the connection without another request");
+                    assert_eq!(reader.read_line(&mut line).unwrap(), 0, "the connection must end without another request");
                 } else {
                     writeln!(out, "{}", json!({"id": msg["id"], "ok": true, "result": {"objects": 1}})).unwrap();
                 }
             }
             seen
         });
-        let mut remote = Remote::connect(&addr).unwrap();
+        let mut remote = Remote::connect(&addr, TOKEN).unwrap();
         let first = remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {"width": 20, "height": 20}}));
+        wait_until_unusable(&remote);
         let next = remote.call("document.inspect", json!({}));
         drop(remote);
         let seen = h.join().unwrap();
-        let error = first.expect_err("an uncorrelated reply cannot confirm the edit");
-        assert!(error.contains("operation may have completed"), "{error}");
+        if answers {
+            assert_eq!(first, Ok(json!({})));
+        } else {
+            let error = first.expect_err("an uncorrelated reply cannot confirm the edit");
+            assert!(error.contains("operation may have completed"), "{error}");
+        }
         assert_eq!(next.unwrap(), json!({"objects": 1}));
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0]["method"], "engine.execute");
         assert_eq!(seen[1]["method"], "document.inspect", "the edit must not be replayed");
-        assert_eq!(seen[0]["id"], 1);
-        assert_eq!(seen[1]["id"], 2);
+        assert!(seen.iter().all(|msg| msg["id"].is_u64()), "each request carries the id its reply must echo: {seen:?}");
     }
 }
 
 #[test]
 fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
-    // A fake control server that answers the first request with another call's id, then serves
-    // correctly: the client must reject the stray reply, drop the connection, and reconnect.
+    // A fake control server that answers the first request with another call's id and closes the
+    // connection, then serves correctly: the stray reply must not answer the call, which reports
+    // that the edit may have completed, and the next call reconnects and gets its own answer.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let h = std::thread::spawn(move || {
@@ -1288,6 +1377,7 @@ fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
             stream.set_read_timeout(Some(WAIT)).unwrap();
             let mut out = stream.try_clone().unwrap();
             let mut reader = BufReader::new(stream);
+            accept_sign_in(&mut reader, &out);
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
                 continue;
@@ -1301,19 +1391,21 @@ fn remote_rejects_a_reply_with_a_mismatched_id_and_reconnects() {
         }
         seen
     });
-    let mut remote = Remote::connect(&addr).unwrap();
+    let mut remote = Remote::connect(&addr, TOKEN).unwrap();
     let err = remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {}})).expect_err("a stray reply must not be trusted");
-    assert!(err.contains("mismatch"), "{err}");
-    let good = remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {}}));
-    assert!(good.is_ok(), "the next call reconnects: {good:?}");
+    assert!(err.contains("operation may have completed"), "{err}");
+    let params = json!({"command": "shape.rectangle", "params": {"width": 2}});
+    let good = remote.call("engine.execute", params.clone());
+    assert_eq!(good, Ok(json!({"echo": params})), "the next call reconnects and gets its own answer");
     drop(remote);
     let seen = h.join().unwrap();
     assert_eq!(seen.len(), 2, "one request per connection: {seen:?}");
-    assert_ne!(seen[0]["id"], seen[1]["id"]);
 }
 
-/// The app's refusals carry no id (a 17th connection gets one and is closed). The call reports the
-/// app's reason, not a mismatch, says nothing ran, and the next call starts a fresh connection.
+/// The app's refusals carry a null id: of a request it can't take (then it closes the connection),
+/// and of a connection over its limit (before reading anything, then it closes it). The call reports
+/// the app's reason, not a mismatch or a possibly completed edit; a refused connection says nothing
+/// was sent; and the next call starts a fresh connection.
 #[test]
 fn remote_reports_the_reason_of_a_refusal_without_an_id() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1322,43 +1414,60 @@ fn remote_reports_the_reason_of_a_refusal_without_an_id() {
         let (mut refused, _) = listener.accept().unwrap();
         // The request is read first, so the refusal answers it and the close is orderly.
         refused.set_read_timeout(Some(WAIT)).unwrap();
-        let _ = BufReader::new(refused.try_clone().unwrap()).read_line(&mut String::new());
-        writeln!(refused, "{}", json!({"ok": false, "error": "too many control connections"})).unwrap();
-        drop(refused);
+        let mut reader = BufReader::new(refused.try_clone().unwrap());
+        accept_sign_in(&mut reader, &refused);
+        let _ = reader.read_line(&mut String::new());
+        writeln!(refused, "{}", json!({"id": null, "ok": false, "error": "request exceeds 16 bytes"})).unwrap();
+        drop((reader, refused));
+        let (mut over, _) = listener.accept().unwrap();
+        over.set_read_timeout(Some(WAIT)).unwrap();
+        writeln!(over, "{}", json!({"id": null, "ok": false, "error": "connection limit reached"})).unwrap();
+        // The sign-in is read before the close, so the refusal is not lost to a reset.
+        let _ = BufReader::new(&over).read_line(&mut String::new());
+        drop(over);
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut out = stream.try_clone().unwrap();
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
+        let mut reader = BufReader::new(stream);
+        accept_sign_in(&mut reader, &out);
+        reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
     });
-    let mut remote = Remote::connect(&addr).unwrap();
+    let mut remote = Remote::connect(&addr, TOKEN).unwrap();
     let err = remote.call("document.inspect", json!({})).expect_err("a refusal is an error");
-    assert!(err.contains("too many control connections") && err.contains("nothing was run"), "{err}");
+    assert!(err.contains("request exceeds 16 bytes"), "{err}");
+    assert!(!err.contains("mismatch") && !err.contains("may have completed"), "{err}");
+    wait_until_unusable(&remote);
+    let err = remote.call("document.inspect", json!({})).expect_err("a refused connection is an error");
+    assert!(err.contains("connection limit reached") && err.contains("nothing was sent"), "{err}");
     assert!(!err.contains("mismatch") && !err.contains("may have completed"), "{err}");
     assert_eq!(remote.call("document.inspect", json!({})), Ok(json!(7)), "the next call reconnects");
     h.join().unwrap();
 }
 
-/// How long a refused connect to the app may take: longer than the 800 ms connect timeout of
-/// [`Remote`], and shorter than the 2 s a refused local connect takes on Windows without one.
-const FAILED_CONNECT: std::time::Duration = std::time::Duration::from_millis(1500);
+thread_local! {
+    /// How many connections [`counted_connect`] opened or tried to open on this thread.
+    static CONNECT_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-/// Runs `attempt` until one run takes less than `bound`, at most five times, and returns how long
-/// each run took. A machine busy with other builds can hold the test's thread for seconds in one
-/// run; a connect that waits longer than its own timeout is slow in every run.
-fn runs_until_faster_than(bound: std::time::Duration, mut attempt: impl FnMut()) -> Vec<std::time::Duration> {
-    let mut took = Vec::new();
-    while took.len() < 5 {
-        let start = std::time::Instant::now();
-        attempt();
-        took.push(start.elapsed());
-        if took.last() < Some(&bound) {
-            break;
-        }
-    }
-    took
+/// [`ControlClient::connect`](craft::automation::client::ControlClient::connect), the connect
+/// [`Remote`] uses, counted in [`CONNECT_ATTEMPTS`].
+fn counted_connect(
+    addr: std::net::SocketAddr,
+    token: &str,
+) -> Result<craft::automation::client::ControlClient, craft::automation::client::ConnectError> {
+    CONNECT_ATTEMPTS.with(|n| n.set(n.get() + 1));
+    craft::automation::client::ControlClient::connect(addr, token)
+}
+
+/// Whether `error` is a connect that never reached a server, rather than one a server answered.
+fn not_reached(error: &std::io::Error) -> bool {
+    matches!(
+        error.get_ref().and_then(|e| e.downcast_ref::<craft::automation::client::ConnectError>()),
+        Some(craft::automation::client::ConnectError::Transport(_))
+    )
 }
 
 #[test]
@@ -1368,8 +1477,14 @@ fn remote_connect_fails_fast() {
     let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
     held.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
     let port = held.local_addr().unwrap().as_socket().unwrap().port();
-    let took = runs_until_faster_than(FAILED_CONNECT, || assert!(Remote::connect(&format!("127.0.0.1:{port}")).is_err()));
-    assert!(took.last() < Some(&FAILED_CONNECT), "took {took:?}");
+    let addr = format!("127.0.0.1:{port}");
+    // One connect with the client's own bounded wait, and no second try.
+    let before = CONNECT_ATTEMPTS.with(std::cell::Cell::get);
+    let error = Remote::connect_with(&addr, TOKEN, counted_connect).err().expect("a refused connect is an error");
+    assert!(not_reached(&error), "{error}");
+    assert_eq!(CONNECT_ATTEMPTS.with(std::cell::Cell::get) - before, 1, "{error}");
+    let error = Remote::connect(&addr, TOKEN).err().expect("a refused connect is an error");
+    assert!(not_reached(&error), "{error}");
     // Nothing else could listen there meanwhile.
     assert!(std::net::TcpListener::bind(format!("127.0.0.1:{port}")).is_err());
     drop(held);
@@ -1383,18 +1498,64 @@ fn reusable_listener(addr: std::net::SocketAddr) -> std::net::TcpListener {
     socket.into()
 }
 
-fn wait_for_remote_eof(remote: &Remote) {
-    let probe = remote.connection_probe();
-    probe.set_read_timeout(Some(WAIT)).unwrap();
-    assert_eq!(probe.peek(&mut [0]).unwrap(), 0);
+/// Reads the sign-in `Remote` opens each connection with from `reader`, and accepts it on `out`.
+fn accept_sign_in(reader: &mut impl BufRead, mut out: impl Write) {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let auth: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!((auth["method"].as_str(), auth["params"]["token"].as_str()), (Some("auth"), Some(TOKEN)));
+    writeln!(out, "{}", json!({"id": auth["id"], "ok": true})).unwrap();
+}
+
+/// A `Remote` connected to `listener`, and the app's end of its connection: a thread takes the
+/// connection and answers its sign-in, which `Remote::connect` waits for.
+fn signed_in(listener: &std::net::TcpListener) -> (Remote, std::net::TcpStream) {
+    signed_in_with(listener, craft::automation::client::ControlClient::connect)
+}
+
+/// [`signed_in`], with the remote opening every connection through `connect`.
+fn signed_in_with(listener: &std::net::TcpListener, connect: crate::backend::Connect) -> (Remote, std::net::TcpStream) {
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::scope(|scope| {
+        let app = scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            accept_sign_in(&mut BufReader::new(stream.try_clone().unwrap()), &stream);
+            stream
+        });
+        let remote = Remote::connect_with(&addr, TOKEN, connect).unwrap();
+        (remote, app.join().unwrap())
+    })
+}
+
+/// Waits until the app's end of the remote's connection closed or wrote a line nobody asked for:
+/// another thread checks the connection until it is unusable and then reports it, and the test
+/// fails when no report comes within [`WAIT`].
+fn wait_until_unusable(remote: &Remote) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let give_up = AtomicBool::new(false);
+    let (unusable, seen) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !give_up.load(Ordering::Relaxed) {
+                if !remote.is_usable() {
+                    let _ = unusable.send(());
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        });
+        let reported = seen.recv_timeout(WAIT);
+        give_up.store(true, Ordering::Relaxed);
+        reported.expect("the connection stayed usable");
+    });
 }
 
 #[test]
 fn remote_edit_succeeds_once_when_app_restarts() {
     let listener = reusable_listener(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
     let addr = listener.local_addr().unwrap();
-    let mut remote = Remote::connect(&addr.to_string()).unwrap();
-    let (old_connection, _) = listener.accept().unwrap();
+    let (mut remote, old_connection) = signed_in(&listener);
     let old_handle = std::thread::spawn(move || {
         let timeout = WAIT;
         old_connection.set_read_timeout(Some(timeout)).unwrap();
@@ -1413,7 +1574,7 @@ fn remote_edit_succeeds_once_when_app_restarts() {
     assert!(inspected["objects"].as_u64().unwrap() > 0);
     drop(old_handle.join().unwrap());
     drop(listener);
-    wait_for_remote_eof(&remote);
+    wait_until_unusable(&remote);
 
     let listener = reusable_listener(addr);
     listener.set_nonblocking(true).unwrap();
@@ -1439,7 +1600,9 @@ fn remote_edit_succeeds_once_when_app_restarts() {
         let mut backend = Headless::with_document();
         let base = backend.call("document.inspect", json!({})).unwrap()["objects"].as_u64().unwrap();
         let mut requests = 0;
-        for line in BufReader::new(stream).lines() {
+        let mut reader = BufReader::new(stream);
+        accept_sign_in(&mut reader, &writer);
+        for line in reader.lines() {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let result = backend.call(message["method"].as_str().unwrap(), message["params"].clone()).unwrap();
             requests += 1;
@@ -1462,21 +1625,18 @@ fn remote_edit_succeeds_once_when_app_restarts() {
 #[test]
 fn remote_does_not_send_on_a_connection_with_a_stray_line() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let mut remote = Remote::connect(&addr).unwrap();
-    let (mut stale, _) = listener.accept().unwrap();
+    let (mut remote, mut stale) = signed_in(&listener);
     stale.set_read_timeout(Some(WAIT)).unwrap();
     writeln!(stale, "{}", json!({"ok": false, "error": "idle"})).unwrap();
-    let probe = remote.connection_probe();
-    probe.set_read_timeout(Some(WAIT)).unwrap();
-    assert_eq!(probe.peek(&mut [0]).unwrap(), 1, "the stray line arrived");
-    drop(probe);
+    wait_until_unusable(&remote);
     let h = std::thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         let mut out = stream.try_clone().unwrap();
         let mut line = String::new();
-        BufReader::new(stream).read_line(&mut line).unwrap();
+        let mut reader = BufReader::new(stream);
+        accept_sign_in(&mut reader, &out);
+        reader.read_line(&mut line).unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
         writeln!(out, "{}", json!({"ok": true, "result": 7, "id": msg["id"]})).unwrap();
     });
@@ -1490,39 +1650,25 @@ fn remote_does_not_send_on_a_connection_with_a_stray_line() {
 #[test]
 fn remote_call_reports_nothing_sent_when_reconnect_is_refused() {
     // A remote whose connection the app closed, and the app's port bound but not listening.
-    let closed_remote = || {
-        let listener = reusable_listener(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-        let addr = listener.local_addr().unwrap();
-        let remote = Remote::connect(&addr.to_string()).unwrap();
-        let (old_connection, _) = listener.accept().unwrap();
-        drop(old_connection);
-        drop(listener);
-        wait_for_remote_eof(&remote);
-        let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        held.set_reuse_address(true).unwrap();
-        held.bind(&addr.into()).unwrap();
-        (remote, held)
-    };
+    let listener = reusable_listener(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    let addr = listener.local_addr().unwrap();
+    let (mut remote, old_connection) = signed_in_with(&listener, counted_connect);
+    drop(old_connection);
+    drop(listener);
+    wait_until_unusable(&remote);
+    let held = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    held.set_reuse_address(true).unwrap();
+    held.bind(&addr.into()).unwrap();
 
-    // Each run finds the old connection closed and connects again; only the call is timed.
-    let mut errors = Vec::new();
-    let mut took = Vec::new();
-    while took.len() < 5 {
-        let (mut remote, _held) = closed_remote();
-        let start = std::time::Instant::now();
-        errors.push(remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {"width": 20, "height": 20}})).unwrap_err());
-        took.push(start.elapsed());
-        if took.last() < Some(&FAILED_CONNECT) {
-            break;
-        }
-    }
-
-    assert!(took.last() < Some(&FAILED_CONNECT), "took {took:?}");
-    for error in errors {
-        assert!(error.contains("not reachable"), "{error}");
-        assert!(error.contains("nothing was sent"), "{error}");
-        assert!(!error.contains("operation may have completed"), "{error}");
-    }
+    // The call finds the old connection closed and tries one new connection, with the client's
+    // own bounded wait, and no second.
+    let before = CONNECT_ATTEMPTS.with(std::cell::Cell::get);
+    let error = remote.call("engine.execute", json!({"command": "shape.rectangle", "params": {"width": 20, "height": 20}})).unwrap_err();
+    assert_eq!(CONNECT_ATTEMPTS.with(std::cell::Cell::get) - before, 1, "{error}");
+    assert!(error.contains("not reachable"), "{error}");
+    assert!(error.contains("nothing was sent"), "{error}");
+    assert!(!error.contains("operation may have completed"), "{error}");
+    drop(held);
 }
 
 #[test]
@@ -1544,7 +1690,58 @@ fn headless_backend_methods() {
         let selected = h.call("ui.tool.select", json!({"tool": tool.id})).unwrap();
         assert_eq!(selected["tool"], tool.id);
     }
+    // The Trim at Crossings Tool is listed once, in the Scissors tool's group after the Knife.
+    let trim = vectorcraft_tools::addons::trim::ID;
+    let with_trim: Vec<_> =
+        groups.iter().map(|group| group.as_array().unwrap()).filter(|group| group.iter().any(|entry| entry["id"] == trim)).collect();
+    assert_eq!(with_trim.len(), 1, "{trim} is in one group");
+    let ids: Vec<_> = with_trim[0].iter().map(|entry| entry["id"].clone()).collect();
+    let knife = ids.iter().position(|id| *id == "knife").expect("the Knife in the same group");
+    assert!(ids.contains(&json!("scissors")), "the Scissors tool's group: {ids:?}");
+    assert_eq!(ids.get(knife + 1), Some(&json!(trim)));
+    assert_eq!(ids.iter().filter(|id| **id == trim).count(), 1);
+    let entry = with_trim[0].iter().find(|entry| entry["id"] == trim).unwrap();
+    assert_eq!(entry["label"], "Trim at Crossings Tool");
+    assert!(entry["shortcut"].is_null());
+    assert_eq!(h.call("ui.tool.select", json!({"tool": trim})).unwrap()["tool"], trim);
+    // The Smart Pen Tool is listed once, at the end of the Pen tool's group.
+    let smart_pen = vectorcraft_tools::addons::smart_pen::ID;
+    let with_smart_pen: Vec<_> =
+        groups.iter().map(|group| group.as_array().unwrap()).filter(|group| group.iter().any(|entry| entry["id"] == smart_pen)).collect();
+    assert_eq!(with_smart_pen.len(), 1, "{smart_pen} is in one group");
+    let ids: Vec<_> = with_smart_pen[0].iter().map(|entry| entry["id"].clone()).collect();
+    assert_eq!(ids.first(), Some(&json!("pen")));
+    assert_eq!(ids[ids.len().saturating_sub(2)..], [json!("quickPen"), json!(smart_pen)]);
+    let entry = with_smart_pen[0].iter().find(|entry| entry["id"] == smart_pen).unwrap();
+    assert_eq!(entry["label"], "Smart Pen Tool");
+    assert!(entry["shortcut"].is_null());
+    assert_eq!(h.call("ui.tool.select", json!({"tool": smart_pen})).unwrap()["tool"], smart_pen);
     assert!(h.call("ui.resize", json!({})).is_err());
+}
+
+/// The Enclosing Lasso and Polygonal Lasso tools are listed once each, in the Lasso tool's group
+/// after the Lasso, with no shortcut, and `ui.tool.select` chooses them.
+#[test]
+fn headless_lists_the_lasso_group() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 300, "height": 200}})).unwrap();
+    let listed = h.call("ui.tool.list", json!({})).unwrap();
+    let groups = listed.as_array().unwrap();
+    let enclosing = vectorcraft_tools::addons::enclosing_lasso::ID;
+    let polygonal = vectorcraft_tools::addons::polygonal_lasso::ID;
+    let with_enclosing: Vec<_> =
+        groups.iter().map(|group| group.as_array().unwrap()).filter(|group| group.iter().any(|entry| entry["id"] == enclosing)).collect();
+    assert_eq!(with_enclosing.len(), 1, "{enclosing} is in one group");
+    let ids: Vec<_> = with_enclosing[0].iter().map(|entry| entry["id"].clone()).collect();
+    assert_eq!(ids, [json!("lasso"), json!(enclosing), json!(polygonal)]);
+    assert_eq!(with_enclosing[0][1]["label"], "Enclosing Lasso Tool");
+    assert!(with_enclosing[0][1]["shortcut"].is_null());
+    assert_eq!(with_enclosing[0][2]["label"], "Polygonal Lasso Tool");
+    assert!(with_enclosing[0][2]["shortcut"].is_null());
+    let listed = groups.iter().flat_map(|group| group.as_array().unwrap()).filter(|entry| entry["id"] == polygonal).count();
+    assert_eq!(listed, 1, "{polygonal} is listed once");
+    assert_eq!(h.call("ui.tool.select", json!({"tool": enclosing})).unwrap()["tool"], enclosing);
+    assert_eq!(h.call("ui.tool.select", json!({"tool": polygonal})).unwrap()["tool"], polygonal);
 }
 
 /// The headless key, pointer and screenshot calls refuse a value of the wrong type and change
@@ -1585,6 +1782,182 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
     assert_ne!(h.call("document.json", json!({})).unwrap(), before, "null mods keep the packet's");
 }
 
+/// Place a red PNG and cut its pixel data short after the first `IDAT` chunk's type, as a document
+/// saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+fn place_undecodable_png(session: &mut vectorcraft_engine::Session) {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+}
+
+/// `ui.render`, `screenshot` and `render_preview` warn as a PNG export does when an image couldn't
+/// be decoded and when a Rasterize image was made at the resolution of the drawing around it, and
+/// say nothing when neither happened.
+#[test]
+fn headless_render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 1100, "height": 80}})).unwrap();
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render.get("warnings"), None, "{render}");
+    place_undecodable_png(&mut h.session);
+    h.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    h.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    h.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    h.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let render = h.call("ui.render", json!({})).unwrap();
+    assert_eq!(render["warnings"], warnings, "ui.render warns as a PNG export does");
+    let mut s = Server::new(Box::new(h));
+    for (id, (name, args)) in (1..).zip([("screenshot", json!({})), ("render_preview", json!({}))]) {
+        let r = call(&mut s, id, name, args);
+        let info: Value = serde_json::from_str(&text_of(&r)).unwrap();
+        assert_eq!(info["warnings"], warnings, "{name}: {info}");
+    }
+}
+
+/// A `w` × `h` PNG of one color.
+fn one_color_png(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(w, h, image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    png
+}
+
+/// `ui.render` draws the artboard's background color behind its art, without the color of another
+/// artboard that overlaps it, and leaves out the temporary layer of symbol editing: every pixel is
+/// a PNG export's.
+#[test]
+fn headless_render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let mut h = Headless::new();
+    for (command, params) in [
+        ("file.new", json!({"width": 60, "height": 40, "artboards": 2})),
+        ("artboard.setProps", json!({"index": 0, "color": "#ff0000"})),
+        ("artboard.setProps", json!({"index": 1, "x": 30, "y": 0, "width": 60, "height": 40, "color": "#0000ff"})),
+        ("paint.setFill", json!({"color": "#000000"})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})),
+        ("symbol.new", json!({"name": "Box"})),
+        // The editing layer holds a copy of the symbol's art around (45, 30), where no instance is.
+        ("symbol.edit", json!({"name": "Box", "x": 45, "y": 30})),
+    ] {
+        h.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    let render = |h: &mut Headless, board: u32| pixels(&h.call("ui.render", json!({"artboard": board})).unwrap()["pngBase64"]);
+    let first = render(&mut h, 0);
+    assert_eq!(first.get_pixel(2, 2).0, RED, "the first artboard's color");
+    assert_eq!(first.get_pixel(10, 10).0, [0, 0, 0], "the instance over it");
+    assert_eq!(first.get_pixel(45, 30).0, RED, "neither the editing layer nor the second artboard's color");
+    let second = render(&mut h, 1);
+    assert_eq!(second.get_pixel(2, 2).0, BLUE, "the second artboard's color");
+    for (board, drawn) in [(0, &first), (1, &second)] {
+        let p = json!({"format": "png", "background": "white", "artboard": board});
+        let exported = pixels(&h.session.execute("document.export", &p).unwrap()["dataBase64"]);
+        assert!(*drawn == exported, "artboard {board}: the pixels of a PNG export");
+    }
+}
+
+/// `ui.render` draws pure CMYK black as Appearance of Black › Printing / Exporting (`blackOutput`)
+/// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
+#[test]
+fn headless_render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    let mut h = Headless::new();
+    for (command, params) in [
+        ("file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"})),
+        ("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 20})),
+    ] {
+        h.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
+        h.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
+        h.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
+        let drawn = pixels(&h.call("ui.render", json!({})).unwrap()["pngBase64"]);
+        assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
+        let exported = pixels(&h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);
+        assert!(drawn == exported, "{output}: the pixels of a PNG export");
+    }
+}
+
+/// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
+/// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
+/// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
+/// drawn from its preview.
+#[test]
+fn headless_render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
+    const RED: [u8; 3] = [230, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 230];
+    let dir = vectorcraft_testkit::TempDir::new("render-linked");
+    let pic = dir.join("photo.png").to_string_lossy().into_owned();
+    let saved = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
+    // An image this large is saved as a preview, not as its pixels.
+    std::fs::write(&pic, one_color_png(600, 300, RED)).unwrap();
+    let mut h = Headless::new();
+    h.call("engine.execute", json!({"command": "file.new", "params": {"width": 400, "height": 300}})).unwrap();
+    let placed = h.session.execute("file.place", &json!({"path": pic, "at": [200, 150]})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    h.session.execute("document.save", &json!({"path": saved})).unwrap();
+    // The file changes after the save: the reopened document holds the red preview saved for it,
+    // and a PNG export reads the blue file.
+    std::fs::write(&pic, one_color_png(600, 300, BLUE)).unwrap();
+    h.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let centre = |h: &mut Headless| {
+        let r = h.call("ui.render", json!({})).unwrap();
+        let png = vectorcraft_format::base64_decode(r["pngBase64"].as_str().unwrap()).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(200, 150).0;
+        (rgb, r)
+    };
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 6);
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, BLUE), "ui.render draws the linked file, not its preview: {rgb:?}");
+    assert_eq!(r.get("warnings"), None, "{}", r["warnings"]);
+
+    std::fs::remove_file(&pic).unwrap();
+    h.session.execute("text.create", &json!({"x": 2, "y": 290, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    let overset =
+        h.session.execute("text.create", &json!({"x": 300, "y": 2, "text": "Ab\nCd\nEf", "size": 6, "area": {"width": 15, "height": 8}})).unwrap();
+    assert_eq!(overset["overflow"], json!([overset["id"]]), "{overset}");
+    // A path whose stroke outline kept its inner lobes when it was baked.
+    let baked = h.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 20, "height": 20})).unwrap();
+    let id = vectorcraft_doc::NodeId(baked["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut h.session.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().baked_stroke_lobes = true;
+    let exported = h.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    let (rgb, r) = centre(&mut h);
+    assert!(near(rgb, RED), "without the file ui.render draws its preview: {rgb:?}");
+    assert_eq!(r["warnings"], exported["warnings"], "ui.render warns as a PNG export does: {}", r["warnings"]);
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.len() == 4, "{warnings:?}");
+    assert!(warnings[0].contains("doesn't fit its frame"), "{warnings:?}");
+    assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
+    assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
+    assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
+}
+
 // ---------- workflow tools ----------
 
 fn id_of(result: &Value) -> u64 {
@@ -1595,6 +1968,101 @@ fn id_of(result: &Value) -> u64 {
 fn doc_json(s: &mut Server) -> Value {
     let r = call(s, 900, "run_command", json!({"command": "document.json"}));
     serde_json::from_str(&text_of(&r)).unwrap()
+}
+
+#[test]
+fn transform_refused_by_a_later_operation_changes_nothing() {
+    let mut s = server();
+    let count = |s: &mut Server| -> u64 {
+        let r = call(s, 90, "inspect_document", json!({}));
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()["objects"].as_u64().unwrap()
+    };
+    let base = count(&mut s);
+    let r = id_of(&call(&mut s, 1, "draw_shape", json!({"shape": "rectangle", "x": 100, "y": 100, "width": 100, "height": 50})));
+    let before = doc_json(&mut s);
+    for (id, args, says) in [
+        (2, json!({"ids": [r], "scale": 50, "shear": 90}), "object.shear"),
+        (3, json!({"ids": [r], "dx": 10, "rotate": 30, "shear": -270}), "object.shear"),
+        (4, json!({"ids": [r], "scale": 50, "shear": 400}), "object.shear"),
+        (5, json!({"ids": [r], "scale": 50, "reflect": "diagonal"}), "object.reflect"),
+        (6, json!({"ids": [r], "dx": 10, "rotate": 30, "scaleX": 0}), "object.scale"),
+    ] {
+        let t = call(&mut s, id, "transform", args.clone());
+        assert_eq!(t["isError"], true, "{args}: {t}");
+        assert!(text_of(&t).contains(says), "{args}: {t}");
+        assert_eq!(doc_json(&mut s), before, "{args}");
+    }
+    // No undo step was recorded: one undo removes the rectangle.
+    assert_eq!(call(&mut s, 7, "undo", json!({}))["isError"], false);
+    assert_eq!(count(&mut s), base, "one undo removes the rectangle");
+}
+
+#[test]
+fn transform_rejects_a_mistyped_reflect_copy_or_origin_before_editing() {
+    let inspect = |s: &mut Server, id| serde_json::from_str::<Value>(&text_of(&call(s, id, "doc_inspect", json!({})))).unwrap();
+    let mut s = server();
+    let first = id_of(&call(&mut s, 1, "draw_path", json!({"d": "M10 10 L30 10 L30 25 Z"})));
+    let second = id_of(&call(&mut s, 2, "draw_path", json!({"d": "M40 40 L60 40 L60 55 Z"})));
+    let before = inspect(&mut s, 3);
+    let cases = [
+        ("object.reflect", json!({"dx": 10, "reflect": 42, "copy": true})),
+        ("object.reflect", json!({"dx": 10, "reflect": true})),
+        ("copy", json!({"dx": 10, "copy": "yes"})),
+        ("origin", json!({"dx": 10, "rotate": 30, "origin": "center", "copy": true})),
+        ("origin", json!({"dx": 10, "rotate": 30, "origin": [5]})),
+        ("origin", json!({"dx": 10, "rotate": 30, "origin": [5, "a"]})),
+    ];
+    for (index, (says, mut args)) in cases.into_iter().enumerate() {
+        args["ids"] = json!([first]);
+        let request_id = 4 + index as u64 * 2;
+        let rejected = call(&mut s, request_id, "transform", args.clone());
+        assert_eq!(rejected["isError"], true, "{args}: {rejected}");
+        assert!(text_of(&rejected).contains(says), "{args}: {rejected}");
+        // The document, the selection and the undo history are as they were.
+        assert_eq!(inspect(&mut s, request_id + 1), before, "{args}");
+    }
+    // A null `reflect`, `copy` or `origin` is left out.
+    let applied = call(&mut s, 20, "transform", json!({"ids": [second], "dx": 10, "reflect": null, "copy": null, "origin": null}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    let applied: Value = serde_json::from_str(&text_of(&applied)).unwrap();
+    assert_eq!(applied["applied"], json!(["move"]));
+    let unturned = inspect(&mut s, 21)["layers"].clone();
+    let applied = call(&mut s, 22, "transform", json!({"ids": [second], "rotate": 90, "origin": null}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    let turned = inspect(&mut s, 23)["layers"].clone();
+    assert_ne!(turned, unturned, "the rotation must change the path");
+    // A null `origin` turns about the same default pivot as an omitted one.
+    assert_eq!(call(&mut s, 24, "undo", json!({}))["isError"], false);
+    let applied = call(&mut s, 25, "transform", json!({"ids": [second], "rotate": 90}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    assert_eq!(inspect(&mut s, 26)["layers"], turned);
+    // The schema allows null for every argument but `ids`.
+    let tools = tool_definitions();
+    let props = &tools.iter().find(|t| t["name"] == "transform").unwrap()["inputSchema"]["properties"];
+    for key in ["dx", "dy", "rotate", "scale", "scaleX", "scaleY", "shear", "reflect", "copy", "origin"] {
+        assert!(props[key]["anyOf"].as_array().is_some_and(|a| a.contains(&json!({"type": "null"}))), "{key}: {}", props[key]);
+    }
+}
+
+#[test]
+fn add_text_rejects_invalid_path_effects_before_editing() {
+    let mut s = server();
+    let path = id_of(&call(&mut s, 1, "draw_path", json!({"d": "M40 400 C150 300 250 500 360 400 Z"})));
+    let before = call(&mut s, 2, "doc_inspect", json!({}));
+    for (args, message) in [
+        (json!({"text": "Type", "path": path, "pathEffect": "not-an-effect"}), "not-an-effect"),
+        (json!({"text": "Type", "path": path, "pathEffect": 42}), "must be a string"),
+        (json!({"text": "Type", "path": path, "mode": "area", "pathEffect": "skew"}), "requires type on a path"),
+        (json!({"text": "Type", "x": 10, "y": 20, "pathEffect": "skew"}), "requires type on a path"),
+    ] {
+        let reply = call(&mut s, 3, "add_text", args);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert!(text_of(&reply).contains(message), "{reply}");
+        assert_eq!(call(&mut s, 4, "doc_inspect", json!({})), before, "path, selection and history must stay intact");
+    }
+    let made = call(&mut s, 5, "add_text", json!({"text": "Type", "path": path, "pathEffect": "skew"}));
+    assert_eq!(made["isError"], false, "{made}");
+    assert!(doc_json(&mut s).to_string().contains("\"pathEffect\":\"skew\""));
 }
 
 #[test]
@@ -1680,7 +2148,7 @@ fn oversized_screenshot_and_png_export_are_errors() {
 }
 
 /// Preferences reach agents' gestures (#394): `prefs.set` Object Selection by Path Only, then a
-/// click inside a filled square selects nothing; Command Click to Select Objects Behind, a
+/// click inside a filled square selects nothing; Command Click to Select Objects Behind, a second
 /// Cmd-click selects the square underneath.
 #[test]
 fn selection_preferences_apply_to_pointer_gestures() {
@@ -1690,18 +2158,53 @@ fn selection_preferences_apply_to_pointer_gestures() {
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].as_u64().unwrap()
     };
     let (back, front) = (square(&mut s, 1, 100), square(&mut s, 2, 150));
-    let click = |s: &mut Server, id: u64, x: f64, mods: Value| {
-        let events = json!([{"kind": "down", "x": x, "y": 125}, {"kind": "up", "x": x, "y": 125}]);
+    let clicks = |s: &mut Server, id: u64, x: f64, mods: Value, n: usize| {
+        let events: Vec<Value> = (0..n).flat_map(|_| [json!({"kind": "down", "x": x, "y": 125}), json!({"kind": "up", "x": x, "y": 125})]).collect();
         let r = call(s, id, "pointer_gesture", json!({"tool": "selection", "events": events, "mods": mods}));
         assert_eq!(r["isError"], false, "{r}");
         serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
     };
+    let click = |s: &mut Server, id: u64, x: f64, mods: Value| clicks(s, id, x, mods, 1);
     assert_eq!(click(&mut s, 3, 175.0, json!({})), json!([front]));
-    assert_eq!(click(&mut s, 4, 175.0, json!({"cmd": true})), json!([back]), "Cmd-click selects behind");
+    assert_eq!(clicks(&mut s, 4, 175.0, json!({"cmd": true}), 2), json!([back]), "the second Cmd-click selects behind");
     let r = call(&mut s, 5, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(click(&mut s, 6, 225.0, json!({})), json!([]), "path only: the fill doesn't select");
     assert_eq!(click(&mut s, 7, 250.0, json!({})), json!([front]), "the path does");
+}
+
+/// A Selection tool click inside a closed shape with no fill selects nothing by default; with
+/// Select Inside Unfilled Shapes on it selects the shape (#9175), unless Object Selection by Path
+/// Only is on too. A click on the rectangle's center point, which it shows by default, selects it
+/// with the preference off (#13042).
+#[test]
+fn a_click_inside_an_unfilled_shape_selects_it_only_with_the_preference() {
+    let mut s = server();
+    let r = call(
+        &mut s,
+        1,
+        "draw_shape",
+        json!({"shape": "rectangle", "x": 100, "y": 100, "width": 100, "height": 100, "fill": "none", "stroke": "#000000"}),
+    );
+    let id = serde_json::from_str::<Value>(&text_of(&r)).unwrap()["id"].as_u64().unwrap();
+    let click_at = |s: &mut Server, n: u64, at: f64| {
+        let r = call(s, n, "run_command", json!({"command": "select.none", "params": {}}));
+        assert_eq!(r["isError"], false, "{r}");
+        let events = json!([{"kind": "down", "x": at, "y": at}, {"kind": "up", "x": at, "y": at}]);
+        let r = call(s, n + 1, "pointer_gesture", json!({"tool": "selection", "events": events}));
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()["selection"].clone()
+    };
+    // Away from the center point, which takes a press of its own.
+    let click = |s: &mut Server, n: u64| click_at(s, n, 125.0);
+    assert_eq!(click(&mut s, 2), json!([]), "off by default");
+    assert_eq!(click_at(&mut s, 10, 150.0), json!([id]), "the center point takes the press");
+    let r = call(&mut s, 4, "run_command", json!({"command": "prefs.set", "params": {"key": "selectInsideUnfilledShapes", "value": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(click(&mut s, 5), json!([id]));
+    let r = call(&mut s, 7, "run_command", json!({"command": "prefs.set", "params": {"key": "objectSelectionByPathOnly", "value": true}}));
+    assert_eq!(r["isError"], false, "{r}");
+    assert_eq!(click(&mut s, 8), json!([]), "path only");
 }
 
 #[test]
@@ -1856,6 +2359,30 @@ fn e_during_a_marquee_gesture_selects_only_the_objects_inside() {
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap()["handledBy"], "tool.select", "{r}");
 }
 
+/// `run_command tool.selectLastSelection` headless: the Selection tool before any selection tool
+/// is chosen, then the selection tool chosen last; Magic Wand doesn't count. `list_commands`
+/// lists it as a command the headless backend runs.
+#[test]
+fn select_last_selection_tool_runs_headless() {
+    let mut s = server();
+    let mut id = 0;
+    let mut run = |s: &mut Server, command: &str, params: Value| {
+        id += 1;
+        let r = call(s, id, "run_command", json!({"command": command, "params": params}));
+        assert_eq!(r["isError"], false, "{command}: {r}");
+        serde_json::from_str::<Value>(&text_of(&r)).unwrap()
+    };
+    run(&mut s, "tool.select", json!({"tool": "pen"}));
+    assert_eq!(run(&mut s, "tool.selectLastSelection", json!({})), json!({"tool": "selection"}));
+    run(&mut s, "tool.select", json!({"tool": "groupSelection"}));
+    run(&mut s, "tool.select", json!({"tool": "magicWand"}));
+    assert_eq!(run(&mut s, "tool.selectLastSelection", json!({})), json!({"tool": "groupSelection"}));
+    let r = call(&mut s, 99, "list_commands", json!({"filter": "selectLastSelection"}));
+    let v: Value = serde_json::from_str(&text_of(&r)).unwrap();
+    let listed = v["commands"].as_array().unwrap().iter().find(|c| c["id"] == "tool.selectLastSelection").cloned().unwrap_or_default();
+    assert_eq!((listed["host"].clone(), listed["label"].clone()), (json!(true), json!("Select Last Selection Tool")), "{v}");
+}
+
 /// `press_key {key: "c"}` and `{key: "f"}` while an arc is being dragged go to the Arc tool, and
 /// the release draws one arc. With nothing dragged, C is a shortcut again.
 #[test]
@@ -1985,6 +2512,33 @@ fn highlight_alternate_glyphs_pref_round_trips_for_agents() {
     let r = call(&mut s, 3, "run_command", json!({"command": "prefs.get", "params": {"key": "highlightAlternateGlyphs"}}));
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(serde_json::from_str::<Value>(&text_of(&r)).unwrap(), json!(true));
+}
+
+/// After a Type click has finished, deletion keys still edit the text at the caret.
+#[test]
+fn headless_type_delete_keys_preserve_the_edited_object() {
+    for (key, from_end, expected) in [("Backspace", true, "HELL"), ("Delete", false, "ELLO")] {
+        let mut s = server();
+        let create = call(&mut s, 1, "run_command", json!({"command": "text.create", "params": {"x": 100, "y": 100, "text": "HELLO", "size": 48}}));
+        assert_eq!(create["isError"], false, "{create}");
+        let made: Value = serde_json::from_str(&text_of(&create)).unwrap();
+        let id = made["id"].as_u64().unwrap();
+        let bounds = &made["bounds"];
+        let left = bounds["x"].as_f64().unwrap();
+        let x = if from_end { left + bounds["width"].as_f64().unwrap() - 1.0 } else { left + 1.0 };
+        let point = json!([{"kind": "down", "x": x, "y": 80}, {"kind": "up", "x": x, "y": 80}]);
+        let press = call(&mut s, 2, "pointer_gesture", json!({"tool": "type", "events": point}));
+        assert_eq!(press["isError"], false, "{press}");
+        let active: Value = serde_json::from_str(&text_of(&press)).unwrap();
+        assert_eq!(active["selection"], json!([id]));
+        assert_eq!(active["tool"], "type");
+
+        let r = call(&mut s, 3, "press_key", json!({"key": key}));
+        assert_eq!(r["isError"], false, "{r}");
+        let text = call(&mut s, 4, "run_command", json!({"command": "text.getRange", "params": {"id": id}}));
+        assert_eq!(text["isError"], false, "{key} must preserve the edited text object: {text}");
+        assert_eq!(serde_json::from_str::<Value>(&text_of(&text)).unwrap()["text"], expected, "{key} edits the text");
+    }
 }
 
 /// Type preferences reach agents (#394): type the Type tool places starts with placeholder text,
@@ -2147,4 +2701,56 @@ fn add_text_reports_overflow_and_takes_a_fit() {
     assert!(auto["id"].is_u64() && auto.get("overflow").is_none(), "{auto}");
     let point = made(&call(&mut s, 3, "add_text", json!({"text": "NEON DRIVE", "x": 0, "y": 300, "size": 60})));
     assert!(point.get("overflow").is_none(), "{point}");
+}
+
+#[test]
+fn transform_rejects_nonnumeric_steps_before_editing() {
+    let inspect = |s: &mut Server, id| serde_json::from_str::<Value>(&text_of(&call(s, id, "doc_inspect", json!({})))).unwrap();
+    let mut s = server();
+    let first = id_of(&call(&mut s, 1, "draw_path", json!({"d": "M10 10 L30 10 L30 25 Z"})));
+    let second = id_of(&call(&mut s, 2, "draw_path", json!({"d": "M40 40 L60 40 L60 55 Z"})));
+    let before = inspect(&mut s, 3);
+    assert_eq!(before["selection"], json!([second]));
+
+    let cases = [
+        ("rotate", json!({"dx": 10, "rotate": "bad"})),
+        ("scale", json!({"dx": 10, "scale": "bad"})),
+        ("scaleX", json!({"dx": 10, "scaleX": "bad", "scaleY": 150})),
+        ("scaleY", json!({"dx": 10, "scaleX": 150, "scaleY": "bad"})),
+        ("shear", json!({"dx": 10, "shear": "bad"})),
+    ];
+    for (index, (field, mut args)) in cases.into_iter().enumerate() {
+        args["ids"] = json!([first]);
+        let request_id = 4 + index as u64 * 2;
+        let rejected = call(&mut s, request_id, "transform", args);
+        assert_eq!(rejected["isError"], true, "{field}: {rejected}");
+        assert!(text_of(&rejected).contains(field), "{field}: {rejected}");
+        assert_eq!(inspect(&mut s, request_id + 1), before, "{field}");
+    }
+
+    let applied = call(&mut s, 14, "transform", json!({"ids": [first], "dx": 10, "rotate": null, "scale": 150, "scaleX": 125}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    let applied: Value = serde_json::from_str(&text_of(&applied)).unwrap();
+    assert_eq!(applied["applied"], json!(["move", "scale"]));
+    let after = inspect(&mut s, 15);
+    assert_ne!(after, before);
+    assert_eq!(after["objects"], before["objects"]);
+    assert_eq!(after["selection"], json!([first]));
+    let bounds = &after["selectionBounds"];
+    assert!((bounds["width"].as_f64().unwrap() - 25.0).abs() < 1e-6, "{bounds}");
+    assert!((bounds["height"].as_f64().unwrap() - 22.5).abs() < 1e-6, "{bounds}");
+    assert!(after["history"].as_array().unwrap().contains(&json!("Move")));
+    assert!(after["history"].as_array().unwrap().contains(&json!("Scale")));
+
+    let applied = call(&mut s, 16, "transform", json!({"ids": [second], "dx": 10, "rotate": 90, "origin": [0, 0]}));
+    assert_eq!(applied["isError"], false, "{applied}");
+    let applied: Value = serde_json::from_str(&text_of(&applied)).unwrap();
+    assert_eq!(applied["applied"], json!(["move", "rotate"]));
+    let after = inspect(&mut s, 17);
+    assert_eq!(after["selection"], json!([second]));
+    let bounds = &after["selectionBounds"];
+    for (field, expected) in [("x", 40.0), ("y", -70.0), ("width", 15.0), ("height", 20.0)] {
+        assert!((bounds[field].as_f64().unwrap() - expected).abs() < 1e-6, "{field}: {bounds}");
+    }
+    assert!(after["history"].as_array().unwrap().ends_with(&[json!("Move"), json!("Rotate")]));
 }

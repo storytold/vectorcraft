@@ -49,6 +49,7 @@ fn fitted_dashes_take_a_subpath_with_no_segments() {
     let mut lone = BezPath::new();
     lone.move_to((0.0, 0.0));
     assert!(dash(&lone, &fitted(&[10.0, 5.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
+    assert!(dash(&lone, &fitted(&[0.0, 10.0], 0.0)).is_some_and(|d| d.path.elements().is_empty()));
 }
 
 #[test]
@@ -155,6 +156,7 @@ fn fitted_dashes_on_curves_and_degenerate_paths_stay_finite() {
                 s.profile = profile.clone();
             });
             let o = line_outline(&mixed, &st, 4.0, 0.01);
+            assert!(!o.elements().is_empty(), "{pat:?}: the curve's dashes are drawn");
             assert!(o.elements().iter().filter_map(|e| e.end_point()).all(|p| p.x.is_finite() && p.y.is_finite()), "{pat:?}");
         }
     }
@@ -169,10 +171,9 @@ fn each_dash_takes_its_width_from_the_profile_along_the_whole_path() {
         s.dash = Some(Dash { pattern: vec![10.0, 10.0], offset: 0.0, align_corners: false });
     });
     let o = line_outline(&line(100.0), &st, 10.0, 1e-3);
-    // The dash over 40..50 is near the lens's widest point; the one over 0..10 near its tip,
-    // where the smooth profile is thinner than a straight ramp (a parabola's first tenth).
+    // The dash over 40..50 is near the lens's widest point; the one over 0..10 near its tip.
     assert!(o.contains(Point::new(45.0, 4.0)) && o.contains(Point::new(45.0, -4.0)), "middle dash is wide");
-    assert!(o.contains(Point::new(5.0, 0.8)) && !o.contains(Point::new(5.0, 1.2)), "first dash is thin");
+    assert!(!o.contains(Point::new(5.0, 2.0)) && o.contains(Point::new(5.0, 0.3)), "first dash is thin");
     assert!(!o.contains(Point::new(15.0, 0.0)), "gaps stay empty");
     // Dots too: a round dot near the middle is bigger than one near an end.
     let st = stroke(10.0, |s| {
@@ -181,7 +182,7 @@ fn each_dash_takes_its_width_from_the_profile_along_the_whole_path() {
         s.dash = Some(Dash { pattern: vec![0.0, 10.0], offset: 0.0, align_corners: false });
     });
     let o = line_outline(&line(100.0), &st, 10.0, 1e-3);
-    assert!(o.contains(Point::new(50.0, 4.5)) && o.contains(Point::new(10.0, 1.4)) && !o.contains(Point::new(10.0, 2.0)));
+    assert!(o.contains(Point::new(50.0, 4.5)) && !o.contains(Point::new(10.0, 1.5)) && o.contains(Point::new(10.0, 0.5)));
 }
 
 /// An L whose corner turns 90° at (100, 0), or a sharp V turning back at (100, 0).

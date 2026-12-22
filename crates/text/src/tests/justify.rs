@@ -2,10 +2,10 @@
 //! Justification and Auto Leading in layout.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::text::Kashida;
 use vectorcraft_doc::{CharStyle, JustificationOptions, Justify, SingleWordJustify, TabAlign, TabStop, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()
@@ -62,6 +62,105 @@ fn desired_spacing_and_scaling_apply_to_every_line() {
     assert!((at(&scaled, 0).advance - 1.5 * a).abs() < 1e-6, "advance at 150%");
     assert!((width(at(&scaled, 0)) - 1.5 * width(at(&plain, 0))).abs() < 1e-6, "outline at 150%");
     assert!((at(&scaled, 2).advance - space).abs() < 1e-6, "word spaces aren't scaled");
+}
+
+/// Type on a straight open path `len` long, from the origin along x.
+fn on_path(text: &str, len: f64, j: JustificationOptions) -> TextObject {
+    let mut t = point(text, j);
+    let mut line = kurbo::BezPath::new();
+    line.move_to((0.0, 0.0));
+    line.line_to((len, 0.0));
+    t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+    t
+}
+
+/// Desired values apply to type on a path as to point and area type: word spaces are that share of
+/// the font's space, letters are followed by that share of a space, and glyphs are drawn that wide,
+/// and the glyphs after a wider gap start further along the path.
+#[test]
+fn type_on_a_path_takes_desired_spacing_and_scaling() {
+    let plain = layout(db(), &on_path("ab cd", 1000.0, JustificationOptions::default()));
+    assert!(plain.on_path && !plain.overflow);
+    let space = at(&plain, 2).advance;
+    let a = at(&plain, 0).advance;
+    assert!(space > 0.0 && a > 0.0);
+
+    let words =
+        layout(db(), &on_path("ab cd", 1000.0, JustificationOptions { word_spacing: [0.0, 200.0, 300.0], ..JustificationOptions::default() }));
+    assert!((at(&words, 2).advance - 2.0 * space).abs() < 1e-6, "a word space at 200%");
+    assert!((at(&words, 1).origin.x - at(&plain, 1).origin.x).abs() < 1e-6, "the glyphs before it stay");
+    assert!((at(&words, 3).origin.x - at(&plain, 3).origin.x - space).abs() < 1e-6, "the glyphs after it start a space later");
+
+    let letters =
+        layout(db(), &on_path("ab cd", 1000.0, JustificationOptions { letter_spacing: [0.0, 50.0, 50.0], ..JustificationOptions::default() }));
+    assert!((at(&letters, 0).advance - (a + 0.5 * space)).abs() < 1e-6, "half a space after a");
+    assert!((at(&letters, 1).advance - at(&plain, 1).advance).abs() < 1e-6, "no letter spacing before a word space");
+    assert!((at(&letters, 4).advance - at(&plain, 4).advance).abs() < 1e-6, "nor after the last letter");
+
+    let scaled =
+        layout(db(), &on_path("ab cd", 1000.0, JustificationOptions { glyph_scaling: [50.0, 150.0, 200.0], ..JustificationOptions::default() }));
+    assert!((at(&scaled, 0).advance - 1.5 * a).abs() < 1e-6, "advance at 150%");
+    assert!((width(at(&scaled, 0)) - 1.5 * width(at(&plain, 0))).abs() < 1e-6, "outline at 150%");
+    assert!((at(&scaled, 0).scale - 1.5).abs() < 1e-9 && at(&scaled, 2).scale == 1.0, "the glyph records its scaling");
+    assert!((at(&scaled, 2).advance - space).abs() < 1e-6, "word spaces aren't scaled");
+}
+
+/// A right-aligned line on a path is aligned by its length at the Desired values, and a line that
+/// fits at 100% word spacing runs past the end of a path it no longer fits.
+#[test]
+fn type_on_a_path_is_aligned_and_fitted_at_desired_spacing() {
+    let plain = layout(db(), &on_path("ab cd", 1000.0, JustificationOptions::default()));
+    let space = at(&plain, 2).advance;
+    let end = |l: &TextLayout| at(l, 4).origin.x + at(l, 4).advance;
+    let wide = JustificationOptions { word_spacing: [0.0, 300.0, 300.0], ..JustificationOptions::default() };
+    let mut t = on_path("ab cd", 1000.0, wide.clone());
+    t.para.justify = Justify::Right;
+    let right = layout(db(), &t);
+    assert!((end(&right) - 1000.0).abs() < 1e-6, "the line ends at the path's end: {}", end(&right));
+    let mut t = on_path("ab cd", 1000.0, JustificationOptions::default());
+    t.para.justify = Justify::Right;
+    let right_plain = layout(db(), &t);
+    assert!((at(&right_plain, 0).origin.x - at(&right, 0).origin.x - 2.0 * space).abs() < 1e-6, "it starts two spaces earlier");
+
+    let len = end(&plain) + 0.5 * space;
+    assert!(!layout(db(), &on_path("ab cd", len, JustificationOptions::default())).overflow);
+    let over = layout(db(), &on_path("ab cd", len, wide));
+    assert!(over.overflow, "the wider word space no longer fits");
+}
+
+/// Vertical type on a path takes Desired word spacing but is not glyph scaled, as in area type;
+/// a list marker before the text keeps its width.
+#[test]
+fn vertical_type_and_list_markers_on_a_path_are_not_glyph_scaled() {
+    let scaling = JustificationOptions { glyph_scaling: [50.0, 150.0, 200.0], ..JustificationOptions::default() };
+    let vertical = |j: JustificationOptions| {
+        let mut t = on_path("ab cd", 1000.0, j);
+        t.vertical = true;
+        layout(db(), &t)
+    };
+    let plain = vertical(JustificationOptions::default());
+    let scaled = vertical(scaling.clone());
+    assert!((at(&scaled, 0).advance - at(&plain, 0).advance).abs() < 1e-6, "vertical glyphs keep their advance");
+    assert!((width(at(&scaled, 0)) - width(at(&plain, 0))).abs() < 1e-6, "and their outline");
+    let words = vertical(JustificationOptions { word_spacing: [0.0, 200.0, 300.0], ..JustificationOptions::default() });
+    assert!((at(&words, 2).advance - 2.0 * at(&plain, 2).advance).abs() < 1e-6, "a vertical word space at 200%");
+
+    use vectorcraft_doc::text::{Bullet, ParaList};
+    let listed = |j: JustificationOptions| {
+        let mut t = on_path("ab cd", 1000.0, j);
+        t.para.list = Some(ParaList::bulleted(Bullet::Dot));
+        layout(db(), &t)
+    };
+    let (plain, scaled) = (listed(JustificationOptions::default()), listed(scaling));
+    let marker = |l: &TextLayout| -> Vec<f64> {
+        let m = l.markers.first().expect("a list marker");
+        l.glyphs.get(m.glyphs.clone()).unwrap_or_default().iter().map(|g| g.advance * g.scale).collect()
+    };
+    assert!(!marker(&plain).is_empty());
+    assert_eq!(marker(&scaled), marker(&plain), "the marker keeps its width");
+    // The marker's glyphs have the paragraph's first byte too, with no length.
+    let first = |l: &TextLayout| l.glyphs.iter().find(|g| g.byte == 0 && g.len > 0).map_or(0.0, |g| g.advance);
+    assert!(first(&plain) > 0.0 && (first(&scaled) - 1.5 * first(&plain)).abs() < 1e-6, "the text after it is scaled");
 }
 
 /// The line's text from a layout, one string per line.
@@ -459,6 +558,76 @@ fn a_justified_tab_keeps_its_leader_inside_its_gap() {
     assert!(!tab.outline.elements().is_empty(), "the leader is drawn");
     assert!(dots.x0 >= tab.origin.x - 1e-6 && dots.x1 <= 150.0 + 1e-6, "{dots:?} inside {}..150", tab.origin.x);
     assert!((end(&l, 10) - 300.0).abs() < 1e-6, "{}", end(&l, 10));
+}
+
+/// A tab typed on an empty new line goes to the next tab stop, and the caret after it stands on
+/// that stop: with the default stops, with an explicit left stop, after a space, with two tabs and
+/// in vertical type. A click in the tab's gap goes to its nearer side.
+#[test]
+fn a_tab_on_an_empty_line_moves_to_the_next_stop() {
+    use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+    // a (0), newline (1), tab (2): the tab is the only character of the second paragraph.
+    let plain = layout(db(), &point("a\n\t", no_ranges()));
+    assert_eq!(plain.lines.len(), 2);
+    assert!(at(&plain, 2).origin.x.abs() < 1e-6, "the tab starts at the origin: {}", at(&plain, 2).origin.x);
+    assert!((end(&plain, 2) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "default stop: {}", end(&plain, 2));
+    assert!((caret_position(&plain, 3).0.x - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "caret: {:?}", caret_position(&plain, 3));
+    let baseline = plain.lines[1].baseline;
+    assert_eq!(hit_byte(&plain, Point::new(DEFAULT_TAB_INTERVAL * 0.8, baseline)), 3, "a click near the stop goes after the tab");
+    assert_eq!(hit_byte(&plain, Point::new(DEFAULT_TAB_INTERVAL * 0.2, baseline)), 2, "a click near the origin goes before it");
+    // a (0), newline (1), space (2), tab (3): the space starts at the origin and the tab ends on the stop.
+    let spaced = layout(db(), &point("a\n \t", no_ranges()));
+    assert!(at(&spaced, 2).origin.x.abs() < 1e-6, "the space starts at the origin: {}", at(&spaced, 2).origin.x);
+    assert!((end(&spaced, 3) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "tab after a space: {}", end(&spaced, 3));
+    let stopped = tabbed("a\n\t", &[100.0], "", Justify::Left, no_ranges());
+    assert!((end(&stopped, 2) - 100.0).abs() < 1e-6, "explicit stop: {}", end(&stopped, 2));
+    assert!((caret_position(&stopped, 3).0.x - 100.0).abs() < 1e-6, "caret: {:?}", caret_position(&stopped, 3));
+    let two = layout(db(), &point("a\n\t\t", no_ranges()));
+    assert!((end(&two, 2) - DEFAULT_TAB_INTERVAL).abs() < 1e-6, "first tab: {}", end(&two, 2));
+    assert!((end(&two, 3) - 2.0 * DEFAULT_TAB_INTERVAL).abs() < 1e-6, "second tab: {}", end(&two, 3));
+    assert!((caret_position(&two, 4).0.x - 2.0 * DEFAULT_TAB_INTERVAL).abs() < 1e-6, "caret: {:?}", caret_position(&two, 4));
+    // Vertical area type: the tab on the empty column goes down to its stop.
+    let mut t = area("a\n\t", 100.0, Justify::Left, no_ranges());
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 100.0, 300.0).to_path(0.1)) };
+    t.vertical = true;
+    t.para.tabs = vec![TabStop { position: 150.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+    let vertical = layout(db(), &t);
+    let down = at(&vertical, 2).origin.y + at(&vertical, 2).advance;
+    assert!((down - 150.0).abs() < 1e-6, "vertical stop: {down}");
+    assert!((caret_position(&vertical, 3).0.y - 150.0).abs() < 1e-6, "vertical caret: {:?}", caret_position(&vertical, 3));
+}
+
+/// Empty aligned tab segments still use explicit stops and leaders, then default stops after
+/// the explicit stops are exhausted. Content after a tab must still participate in alignment.
+#[test]
+fn whitespace_tabs_keep_aligned_stops_and_leaders() {
+    use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
+    for align in [TabAlign::Right, TabAlign::Center, TabAlign::Decimal] {
+        let mut t = point("a\n \t\t", no_ranges());
+        t.para.tabs = vec![TabStop { position: 100.0, align, leader: ".".into(), align_on: '.' }];
+        let empty = layout(db(), &t);
+        assert!((end(&empty, 3) - 100.0).abs() < 1e-6, "{align:?}: empty segment reaches the explicit stop");
+        assert!(!at(&empty, 3).outline.is_empty(), "{align:?}: the explicit stop keeps its leader");
+        assert!(end(&empty, 4) > end(&empty, 3), "{align:?}: a passed explicit stop falls back to the next default stop");
+        assert!((end(&empty, 4) % DEFAULT_TAB_INTERVAL).abs() < 1e-6, "{align:?}: fallback lands on the default grid");
+        assert!(at(&empty, 4).outline.is_empty(), "{align:?}: the fallback stop has no leader");
+        t.runs[0].text = "a\n\t12.5".into();
+        let content = layout(db(), &t);
+        assert!(end(&content, 2) < end(&empty, 3), "{align:?}: measured content shifts the aligned segment before the stop");
+    }
+}
+
+/// A right-to-left line that holds only spaces still draws them before the aligned text: aligned
+/// right, they end on the right edge.
+#[test]
+fn a_right_to_left_line_of_spaces_ends_on_the_right_edge() {
+    // א (0), soft return (2), space (5), space (6): the second line of the paragraph is only spaces.
+    let l = rtl_tabbed("א\u{2028}  ", 300.0, &[], Justify::Right);
+    assert_eq!(l.lines.len(), 2);
+    let spaces: Vec<&PositionedGlyph> = l.glyphs.iter().filter(|g| g.line == 1).collect();
+    assert_eq!(spaces.len(), 2, "both spaces are drawn on the second line");
+    let right = spaces.iter().map(|g| g.origin.x + g.advance).fold(f64::NEG_INFINITY, f64::max);
+    assert!((right - 300.0).abs() < 1e-6, "the spaces end on the right edge: {right}");
 }
 
 /// Two words with a tab between them and no word space: the word after the tab is spread

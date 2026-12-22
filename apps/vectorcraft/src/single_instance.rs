@@ -29,7 +29,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::prefs::{prefs_enabled, prefs_path};
+use super::prefs::prefs_enabled;
+use super::prefs_dir::prefs_dir;
 
 /// The endpoint file, next to the preferences.
 const FILE_NAME: &str = "instance.json";
@@ -45,8 +46,32 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a launch waits on the primary: longer than a launch served before it can take.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Paths handed over by later launches that the UI hasn't opened yet.
-static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// How long each side of a hand-over waits on the other.
+#[derive(Clone, Copy)]
+struct Timeouts {
+    connect: Duration,
+    server: Duration,
+    client: Duration,
+}
+
+/// The waits a launch and the running app use.
+const TIMEOUTS: Timeouts = Timeouts { connect: CONNECT_TIMEOUT, server: SERVER_TIMEOUT, client: CLIENT_TIMEOUT };
+
+/// A later launch's open requests and the display names it rejected before forwarding.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OpenRequest {
+    pub files: Vec<String>,
+    pub rejected_names: Vec<String>,
+}
+
+impl OpenRequest {
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.rejected_names.is_empty()
+    }
+}
+
+/// Open requests the UI hasn't processed yet.
+static PENDING: Mutex<OpenRequest> = Mutex::new(OpenRequest { files: Vec::new(), rejected_names: Vec::new() });
 /// This app while it is the one later launches hand their files to ([`hold`]).
 static HELD: Mutex<Option<Primary>> = Mutex::new(None);
 /// The UI to wake when files arrive (unset until the window exists; the first frame opens them).
@@ -62,30 +87,30 @@ pub enum Start {
 
 /// Hand `files` to the app already running, or become the app later launches hand theirs to.
 /// `automation`: started with `--control`.
-pub fn start(automation: bool, new_instance: bool, safe_mode: bool, files: &[String]) -> Start {
+pub fn start(automation: bool, new_instance: bool, safe_mode: bool, files: &[String], rejected_names: &[String]) -> Start {
     if automation || !prefs_enabled() {
         return Start::Running(None);
     }
-    let Some(path) = prefs_path().and_then(|p| Some(p.parent()?.join(FILE_NAME))) else { return Start::Running(None) };
-    start_at(&path, new_instance, safe_mode, files)
+    let Some(path) = prefs_dir().map(|dir| dir.join(FILE_NAME)) else { return Start::Running(None) };
+    start_at(&path, TIMEOUTS, new_instance, safe_mode, files, rejected_names)
 }
 
-/// [`start`] with the endpoint file `path`. A launch with `--new-instance` or `--safe-mode` keeps
+/// [`start`] with the endpoint file `path` and the waits `timeouts`. A launch with `--new-instance` or `--safe-mode` keeps
 /// its files and runs as its own app: a running app would open them with its plug-ins loaded. A
 /// `--safe-mode` launch never becomes the app later launches hand their files to, which would open
 /// them without plug-ins.
-fn start_at(path: &Path, new_instance: bool, safe_mode: bool, files: &[String]) -> Start {
+fn start_at(path: &Path, timeouts: Timeouts, new_instance: bool, safe_mode: bool, files: &[String], rejected_names: &[String]) -> Start {
     if safe_mode {
         return Start::Running(None);
     }
     // With nothing to hand over, the same exchange only asks whether an app is running.
-    let send: &[String] = if new_instance { &[] } else { files };
-    match forward(path, send) {
-        Ok(()) if send.is_empty() => Start::Running(None),
-        Ok(()) => Start::Forwarded,
+    let (files, rejected_names) = if new_instance { (&[][..], &[][..]) } else { (files, rejected_names) };
+    match forward(path, timeouts, files, rejected_names) {
+        Ok(includes_rejections) if files.is_empty() && (rejected_names.is_empty() || !includes_rejections) => Start::Running(None),
+        Ok(_) => Start::Forwarded,
         Err(e) => {
             log::debug!("no running VectorCraft to hand files to ({e})");
-            Start::Running(listen(path, queue))
+            Start::Running(listen(path, timeouts, queue))
         }
     }
 }
@@ -108,8 +133,8 @@ pub fn set_ui(ctx: &egui::Context) {
     let _ = UI.set(ctx.clone());
 }
 
-/// The paths later launches handed over since the last call.
-pub fn take() -> Vec<String> {
+/// Open requests later launches handed over since the last call.
+fn take() -> OpenRequest {
     std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
@@ -118,23 +143,19 @@ pub fn take() -> Vec<String> {
 /// [`launch_with_plug_ins`] in the app) instead: they arrived while it was the primary, before the
 /// choice about a stopped plug-in ended in Safe Mode, or just before it resigned. When `launch`
 /// fails (logged), they open here.
-pub fn take_for_frame(safe_mode: bool, launch: impl FnOnce(&[String]) -> io::Result<()>) -> Vec<String> {
-    let files = take();
-    if !safe_mode {
-        return files;
-    }
-    // First, so the new app becomes the primary instead of handing the files back.
-    resign();
-    if files.is_empty() {
-        return files;
-    }
-    match launch(&files) {
-        Ok(()) => Vec::new(),
-        Err(e) => {
-            log::warn!("couldn't start VectorCraft with plug-ins for the files another launch opened: {e}");
-            files
+pub fn take_for_frame(safe_mode: bool, launch: impl FnOnce(&[String]) -> io::Result<()>) -> OpenRequest {
+    let mut request = take();
+    if safe_mode {
+        // The new app must become primary instead of handing the files back.
+        resign();
+        if !request.files.is_empty() {
+            match launch(&request.files) {
+                Ok(()) => request.files.clear(),
+                Err(e) => log::warn!("couldn't start VectorCraft with plug-ins for the files another launch opened: {e}"),
+            }
         }
     }
+    request
 }
 
 /// Start this program again, with plug-ins, on `files`.
@@ -143,15 +164,20 @@ pub fn launch_with_plug_ins(files: &[String]) -> io::Result<()> {
 }
 
 /// The command [`launch_with_plug_ins`] runs: `exe -- files…`, so a file whose name starts with '-'
-/// stays a file.
+/// stays a file. A nightly launch hands its profile on first (`launch_profile::child_args`), so the
+/// child opens the same private profile.
 fn app_with_plug_ins(exe: &Path, files: &[String]) -> std::process::Command {
     let mut command = std::process::Command::new(exe);
-    command.arg("--").args(files);
+    command.args(super::launch_profile::child_args(files));
     command
 }
 
-fn queue(files: Vec<String>) {
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner).extend(files);
+fn queue(request: OpenRequest) {
+    {
+        let mut pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.files.extend(request.files);
+        pending.rejected_names.extend(request.rejected_names);
+    }
     if let Some(ctx) = UI.get() {
         ctx.request_repaint();
     }
@@ -185,38 +211,42 @@ fn invalid(why: &str) -> io::Error {
 
 fn read_endpoint(path: &Path) -> Option<Endpoint> {
     let mut text = String::new();
-    fs::File::open(path).ok()?.take(MAX_MESSAGE).read_to_string(&mut text).ok()?;
+    if let Err(e) = fs::File::open(path).and_then(|f| f.take(MAX_MESSAGE).read_to_string(&mut text)) {
+        log::debug!("single instance: reading the endpoint file failed: {:?}", e.kind());
+        return None;
+    }
     let v: Value = serde_json::from_str(&text).ok()?;
     let port = u16::try_from(v.get("port")?.as_u64()?).ok().filter(|p| *p != 0)?;
     Some(Endpoint { port, token: v.get("token")?.as_str()?.to_owned(), hello: v.get("hello")?.as_str()?.to_owned() })
 }
 
 /// Hand `files` (made absolute against this launch's folder) to the app recorded at `path`; `Ok`
-/// once it acknowledged them.
-fn forward(path: &Path, files: &[String]) -> io::Result<()> {
+/// once it acknowledged them. The boolean reports whether it handles rejected names.
+fn forward(path: &Path, timeouts: Timeouts, files: &[String], rejected_names: &[String]) -> io::Result<bool> {
     let endpoint = read_endpoint(path).ok_or_else(|| invalid("no endpoint file"))?;
     let files = files.iter().map(|f| std::path::absolute(f).map(|p| p.to_string_lossy().into_owned())).collect::<io::Result<Vec<_>>>()?;
-    let stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, endpoint.port).into(), CONNECT_TIMEOUT)?;
-    stream.set_read_timeout(Some(CLIENT_TIMEOUT))?;
-    stream.set_write_timeout(Some(CLIENT_TIMEOUT))?;
+    let stream = TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, endpoint.port).into(), timeouts.connect)?;
+    stream.set_read_timeout(Some(timeouts.client))?;
+    stream.set_write_timeout(Some(timeouts.client))?;
     // The token and the paths go only to a listener that knows the greeting.
     if !same(read_message(&stream)?.get("hello"), &endpoint.hello) {
         return Err(invalid("the listener isn't VectorCraft"));
     }
-    write_message(&stream, &json!({ "token": endpoint.token, "files": files }))?;
-    match read_message(&stream)?.get("ok") {
-        Some(Value::Bool(true)) => Ok(()),
+    write_message(&stream, &json!({ "token": endpoint.token, "files": files, "rejected_names": rejected_names }))?;
+    let reply = read_message(&stream)?;
+    match reply.get("ok") {
+        Some(Value::Bool(true)) => Ok(reply.get("reports_rejected_names").and_then(Value::as_bool).unwrap_or(false)),
         _ => Err(invalid("refused")),
     }
 }
 
 /// Listen for later launches and record this app at `path`; each launch's files go to `deliver`.
 /// `None` when that fails (logged): the app then runs on its own, as before.
-fn listen(path: &Path, deliver: impl Fn(Vec<String>) + Send + 'static) -> Option<Primary> {
-    try_listen(path, deliver).inspect_err(|e| log::warn!("files opened while VectorCraft runs will open in another window: {e}")).ok()
+fn listen(path: &Path, timeouts: Timeouts, deliver: impl Fn(OpenRequest) + Send + 'static) -> Option<Primary> {
+    try_listen(path, timeouts, deliver).inspect_err(|e| log::warn!("files opened while VectorCraft runs will open in another window: {e}")).ok()
 }
 
-fn try_listen(path: &Path, deliver: impl Fn(Vec<String>) + Send + 'static) -> io::Result<Primary> {
+fn try_listen(path: &Path, timeouts: Timeouts, deliver: impl Fn(OpenRequest) + Send + 'static) -> io::Result<Primary> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let (token, hello) = random_tokens();
@@ -225,9 +255,9 @@ fn try_listen(path: &Path, deliver: impl Fn(Vec<String>) + Send + 'static) -> io
     let primary = Primary { path: path.to_path_buf(), token: token.clone() };
     std::thread::Builder::new().name("open-files-listener".into()).spawn(move || {
         for stream in listener.incoming() {
-            match stream.and_then(|s| receive(&s, &hello, &token)) {
-                Ok(files) if files.is_empty() => {}
-                Ok(files) => deliver(files),
+            match stream.and_then(|s| receive(&s, timeouts.server, &hello, &token)) {
+                Ok(request) if request.is_empty() => {}
+                Ok(request) => deliver(request),
                 Err(e) => {
                     log::warn!("refused files from another launch: {e}");
                     // An accept that keeps failing (out of handles) doesn't spin.
@@ -239,17 +269,23 @@ fn try_listen(path: &Path, deliver: impl Fn(Vec<String>) + Send + 'static) -> io
     Ok(primary)
 }
 
-/// Serve one launch: greet it, check its token, keep the paths that are existing files.
-fn receive(stream: &TcpStream, hello: &str, token: &str) -> io::Result<Vec<String>> {
-    stream.set_read_timeout(Some(SERVER_TIMEOUT))?;
-    stream.set_write_timeout(Some(SERVER_TIMEOUT))?;
+/// Serve one launch, waiting on it at most `timeout`: greet it, check its token, keep the paths
+/// that are existing files.
+fn receive(stream: &TcpStream, timeout: Duration, hello: &str, token: &str) -> io::Result<OpenRequest> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     write_message(stream, &json!({ "hello": hello }))?;
     let message = read_message(stream)?;
     if !same(message.get("token"), token) {
         return Err(invalid("wrong token"));
     }
     let files = message.get("files").and_then(Value::as_array).ok_or_else(|| invalid("no file list"))?;
-    if files.len() > MAX_FILES {
+    let rejected = match message.get("rejected_names") {
+        Some(Value::Array(names)) => names.as_slice(),
+        Some(_) => return Err(invalid("invalid rejected name list")),
+        None => &[],
+    };
+    if files.len().saturating_add(rejected.len()) > MAX_FILES {
         return Err(invalid("too many files"));
     }
     let files = files
@@ -265,8 +301,10 @@ fn receive(stream: &TcpStream, hello: &str, token: &str) -> io::Result<Vec<Strin
         })
         .map(str::to_owned)
         .collect();
-    write_message(stream, &json!({ "ok": true }))?;
-    Ok(files)
+    let rejected_names =
+        rejected.iter().map(|name| name.as_str().map(str::to_owned).ok_or_else(|| invalid("invalid rejected name"))).collect::<io::Result<_>>()?;
+    write_message(stream, &json!({ "ok": true, "reports_rejected_names": true }))?;
+    Ok(OpenRequest { files, rejected_names })
 }
 
 /// One JSON line of at most [`MAX_MESSAGE`] bytes. Each side sends one line and waits for the
@@ -355,17 +393,38 @@ mod tests {
         (dir.path().join(FILE_NAME), TestDir(dir), file)
     }
 
-    fn primary(path: &Path) -> (Primary, mpsc::Receiver<Vec<String>>) {
+    /// Stops a test that hangs. A hand-over on a busy machine still ends long before it, so no
+    /// result depends on how long a step takes.
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+    /// The waits both sides get in the tests.
+    const PATIENT: Timeouts = Timeouts { connect: HANG_GUARD, server: HANG_GUARD, client: HANG_GUARD };
+
+    fn primary(path: &Path) -> (Primary, mpsc::Receiver<OpenRequest>) {
         let (tx, rx) = mpsc::channel();
-        let primary = listen(path, move |files| tx.send(files).unwrap()).unwrap();
+        let primary = listen(path, PATIENT, move |files| tx.send(files).unwrap()).unwrap();
         (primary, rx)
+    }
+
+    /// The next files the app delivered. The app delivers them after it acknowledges the launch,
+    /// so this waits for them.
+    fn delivered(rx: &mpsc::Receiver<OpenRequest>) -> Vec<String> {
+        rx.recv_timeout(HANG_GUARD).unwrap_or_else(|e| panic!("the app delivered no files: {e}")).files
+    }
+
+    /// `result` is an error from the other side, not a wait that ran out.
+    fn refused<T>(result: io::Result<T>) -> bool {
+        result.is_err_and(|e| {
+            assert!(!matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "a wait ran out instead: {e}");
+            true
+        })
     }
 
     /// Connects as a launch would and sends `message` after the greeting; what came back.
     fn send_raw(path: &Path, message: &[u8]) -> io::Result<Value> {
         let endpoint = read_endpoint(path).unwrap();
         let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, endpoint.port)).unwrap();
-        stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        stream.set_write_timeout(Some(HANG_GUARD)).unwrap();
         assert!(same(read_message(&stream).unwrap().get("hello"), &endpoint.hello));
         (&stream).write_all(message)?;
         read_message(&stream)
@@ -376,14 +435,25 @@ mod tests {
         let (path, dir, file) = folder("forward");
         let (primary, rx) = primary(&path);
         let missing = dir.join("missing.svg").to_string_lossy().into_owned();
-        forward(&path, &[file.clone(), missing]).unwrap();
-        assert_eq!(rx.recv_timeout(CLIENT_TIMEOUT).unwrap(), std::slice::from_ref(&file), "the missing file is left out");
+        forward(&path, PATIENT, &[file.clone(), missing], &[]).unwrap();
+        assert_eq!(delivered(&rx), std::slice::from_ref(&file), "the missing file is left out");
         // An empty list only asks whether the app runs: nothing is delivered.
-        forward(&path, &[]).unwrap();
-        forward(&path, std::slice::from_ref(&file)).unwrap();
-        assert_eq!(rx.recv_timeout(CLIENT_TIMEOUT).unwrap(), [file]);
+        forward(&path, PATIENT, &[], &[]).unwrap();
+        forward(&path, PATIENT, std::slice::from_ref(&file), &[]).unwrap();
+        assert_eq!(delivered(&rx), [file]);
         drop(primary);
         assert!(!path.exists(), "the endpoint file goes with the app");
+    }
+
+    #[test]
+    fn existing_window_receives_rejected_names_with_or_without_valid_files() {
+        let (path, _dir, file) = folder("rejected-names");
+        let (_primary, rx) = primary(&path);
+        let rejected_names = vec!["bad\u{FFFD}.svg".to_owned()];
+        for files in [vec![file], Vec::new()] {
+            assert!(matches!(start_at(&path, PATIENT, false, false, &files, &rejected_names), Start::Forwarded));
+            assert_eq!(rx.recv_timeout(HANG_GUARD).unwrap(), OpenRequest { files, rejected_names: rejected_names.clone() });
+        }
     }
 
     #[test]
@@ -391,11 +461,11 @@ mod tests {
         let (path, _dir, file) = folder("own");
         let (primary, rx) = primary(&path);
         for (new_instance, safe_mode) in [(true, false), (false, true)] {
-            let start = start_at(&path, new_instance, safe_mode, std::slice::from_ref(&file));
+            let start = start_at(&path, PATIENT, new_instance, safe_mode, std::slice::from_ref(&file), &[]);
             assert!(matches!(start, Start::Running(None)), "runs as its own app (new instance {new_instance}, Safe Mode {safe_mode})");
         }
-        assert!(matches!(start_at(&path, false, false, std::slice::from_ref(&file)), Start::Forwarded));
-        assert_eq!(rx.recv_timeout(CLIENT_TIMEOUT).unwrap(), std::slice::from_ref(&file));
+        assert!(matches!(start_at(&path, PATIENT, false, false, std::slice::from_ref(&file), &[]), Start::Forwarded));
+        assert_eq!(delivered(&rx), std::slice::from_ref(&file));
         assert!(rx.try_recv().is_err(), "only the plain launch handed its file over");
         drop(primary);
     }
@@ -405,10 +475,10 @@ mod tests {
         let _globals = globals();
         let (path, _dir, file) = folder("safe-mode-alone");
         // With no app running, a Safe Mode launch runs without listening.
-        assert!(matches!(start_at(&path, false, true, std::slice::from_ref(&file)), Start::Running(None)));
+        assert!(matches!(start_at(&path, PATIENT, false, true, std::slice::from_ref(&file), &[]), Start::Running(None)));
         assert!(!path.exists(), "a Safe Mode launch records no endpoint");
         // A plain launch after it starts its own app and takes later launches' files.
-        let Start::Running(Some(primary)) = start_at(&path, false, false, std::slice::from_ref(&file)) else {
+        let Start::Running(Some(primary)) = start_at(&path, PATIENT, false, false, std::slice::from_ref(&file), &[]) else {
             panic!("the plain launch runs and listens")
         };
         assert!(path.exists());
@@ -425,24 +495,24 @@ mod tests {
         resign();
         drop(take());
         let (path, _dir, file) = folder("safe-mode-later");
-        let Start::Running(Some(primary)) = start_at(&path, false, false, &[]) else { panic!("the first launch listens") };
+        let Start::Running(Some(primary)) = start_at(&path, PATIENT, false, false, &[], &[]) else { panic!("the first launch listens") };
         hold(Some(primary));
         // A later launch handed its file over while the choice about a stopped plug-in was up.
-        queue(vec![file.clone()]);
+        queue(OpenRequest { files: vec![file.clone()], ..Default::default() });
         let mut launched = Vec::new();
         let here = take_for_frame(true, |files| {
             launched = files.to_vec();
             Ok(())
         });
-        assert!(here.is_empty(), "nothing opens in the Safe Mode app");
+        assert!(here.files.is_empty(), "nothing opens in the Safe Mode app");
         assert_eq!(launched, std::slice::from_ref(&file), "a new app with plug-ins opens it");
         assert!(!path.exists(), "the app resigned before starting the new one");
         // When the new app can't start, the file opens here rather than being lost.
-        queue(vec![file.clone()]);
-        assert_eq!(take_for_frame(true, |_| Err(io::Error::other("no program"))), std::slice::from_ref(&file));
+        queue(OpenRequest { files: vec![file.clone()], ..Default::default() });
+        assert_eq!(take_for_frame(true, |_| Err(io::Error::other("no program"))).files, std::slice::from_ref(&file));
         // An app with plug-ins opens what it is handed.
-        queue(vec![file.clone()]);
-        assert_eq!(take_for_frame(false, |_| panic!("no new app")), [file]);
+        queue(OpenRequest { files: vec![file.clone()], ..Default::default() });
+        assert_eq!(take_for_frame(false, |_| panic!("no new app")).files, [file]);
     }
 
     #[test]
@@ -458,17 +528,18 @@ mod tests {
         let (_primary, rx) = primary(&path);
         let token = read_endpoint(&path).unwrap().token;
         let wrong = format!("{}\n", json!({ "token": "0".repeat(token.len()), "files": [file] }));
-        assert!(send_raw(&path, wrong.as_bytes()).is_err());
-        assert!(send_raw(&path, b"not json\n").is_err());
-        assert!(send_raw(&path, &vec![b'a'; MAX_MESSAGE as usize + 10]).is_err());
+        assert!(refused(send_raw(&path, wrong.as_bytes())));
+        assert!(refused(send_raw(&path, b"not json\n")));
+        assert!(refused(send_raw(&path, &vec![b'a'; MAX_MESSAGE as usize + 10])));
         let many = format!("{}\n", json!({ "token": token, "files": vec![file.clone(); MAX_FILES + 1] }));
-        assert!(send_raw(&path, many.as_bytes()).is_err());
+        assert!(refused(send_raw(&path, many.as_bytes())));
         let relative = format!("{}\n", json!({ "token": token, "files": ["a b.svg", 7] }));
-        assert_eq!(send_raw(&path, relative.as_bytes()).unwrap(), json!({ "ok": true }));
+        assert_eq!(send_raw(&path, relative.as_bytes()).unwrap()["ok"], true);
         assert!(rx.try_recv().is_err(), "nothing was delivered");
-        // The listener still serves a launch with the right token.
-        forward(&path, std::slice::from_ref(&file)).unwrap();
-        assert_eq!(rx.recv_timeout(CLIENT_TIMEOUT).unwrap(), [file]);
+        // The listener still serves a launch with the right token. It serves launches in turn, so
+        // anything delivered for the messages above would come before this file.
+        forward(&path, PATIENT, std::slice::from_ref(&file), &[]).unwrap();
+        assert_eq!(delivered(&rx), [file]);
     }
 
     #[test]
@@ -481,27 +552,28 @@ mod tests {
         let port = gone.local_addr().unwrap().port();
         write_endpoint(&path, &json!({ "port": port, "token": "t", "hello": "h" })).unwrap();
         let closed = std::thread::spawn(move || drop(gone.accept()));
-        assert!(forward(&path, std::slice::from_ref(&file)).is_err());
+        assert!(refused(forward(&path, PATIENT, std::slice::from_ref(&file), &[])));
         closed.join().unwrap();
-        // A listener that doesn't know the greeting gets neither the token nor the paths.
+        // A listener that doesn't know the greeting gets neither the token nor the paths: the
+        // launch closes the connection instead.
         let impostor = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = impostor.local_addr().unwrap().port();
         write_endpoint(&path, &json!({ "port": port, "token": "t", "hello": "h" })).unwrap();
         let heard = std::thread::spawn(move || {
             let (stream, _) = impostor.accept().unwrap();
             write_message(&stream, &json!({ "hello": "x" })).unwrap();
-            stream.set_read_timeout(Some(CLIENT_TIMEOUT)).unwrap();
-            read_message(&stream).ok()
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            read_message(&stream)
         });
-        assert!(forward(&path, std::slice::from_ref(&file)).is_err());
-        assert!(heard.join().unwrap().is_none());
+        assert!(refused(forward(&path, PATIENT, std::slice::from_ref(&file), &[])));
+        assert!(refused(heard.join().unwrap()));
         // Garbage in the file is no endpoint either.
         fs::write(&path, b"\xff not json").unwrap();
-        assert!(forward(&path, std::slice::from_ref(&file)).is_err());
+        assert!(refused(forward(&path, PATIENT, std::slice::from_ref(&file), &[])));
         // A new primary replaces the stale file.
         let (_primary, rx) = primary(&path);
-        forward(&path, std::slice::from_ref(&file)).unwrap();
-        assert_eq!(rx.recv_timeout(CLIENT_TIMEOUT).unwrap(), [file]);
+        forward(&path, PATIENT, std::slice::from_ref(&file), &[]).unwrap();
+        assert_eq!(delivered(&rx), [file]);
     }
 
     #[test]

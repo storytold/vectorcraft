@@ -15,9 +15,9 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Anchor, PathData, SubPath};
 use serde_json::Value;
 use vectorcraft_color::{Paint, Swatch, SwatchGroup};
-use vectorcraft_geom::{Affine, Anchor, PathData, SubPath};
 
 use crate::live::{BlendSpec, EnvelopeKind};
 use crate::text::{ParaStyle, TextObject, TextRun, TextStyleDef};
@@ -100,6 +100,7 @@ impl Document {
         n += shared(&self.graphic_styles, &newer.graphic_styles, |g| {
             vec_bytes(g) + g.iter().map(|g: &GraphicStyle| g.name.capacity() + appearance_heap_bytes(&g.appearance)).sum::<usize>()
         });
+        n += shared(&self.materials, &newer.materials, |m| vec_bytes(m) + m.iter().map(crate::MaterialPreset::heap_bytes).sum::<usize>());
         let styles = |s: &Vec<TextStyleDef>| vec_bytes(s) + s.iter().map(|s| s.name.capacity() + map_bytes(&s.attrs)).sum::<usize>();
         n += shared(&self.char_styles, &newer.char_styles, styles);
         n += shared(&self.para_styles, &newer.para_styles, styles);
@@ -111,6 +112,19 @@ impl Document {
             vec_bytes(c)
                 + c.iter()
                     .map(|f| f.name.capacity() + crate::CharClass::ALL.into_iter().map(|k| part(f.parts.get(k))).sum::<usize>() + custom(f))
+                    .sum::<usize>()
+        });
+        n += shared(&self.kinsoku_sets, &newer.kinsoku_sets, |k| {
+            vec_bytes(k)
+                + k.iter()
+                    .map(|s: &crate::KinsokuSet| {
+                        s.name.capacity()
+                            + vec_bytes(&s.cannot_start)
+                            + vec_bytes(&s.cannot_end)
+                            + vec_bytes(&s.hanging)
+                            + vec_bytes(&s.inseparable)
+                            + s.inseparable.iter().map(String::capacity).sum::<usize>()
+                    })
                     .sum::<usize>()
         });
         n += shared(&self.saved_selections, &newer.saved_selections, |s| {
@@ -126,6 +140,9 @@ impl Document {
                 + v.bindings.values().map(|b| entry + 8 + b.iter().map(|s| entry + s.capacity()).sum::<usize>()).sum::<usize>()
         });
         n += shared(&self.unknown, &newer.unknown, map_bytes);
+        n += shared(&self.svg_source_ids, &newer.svg_source_ids, |ids| {
+            vec_bytes(ids) + ids.iter().map(|entry| entry.base.capacity() + entry.id.capacity()).sum::<usize>()
+        });
         n
     }
 }
@@ -265,12 +282,18 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
     if let Some(e) = n.extras_box() {
         b += ALLOC + size_of::<NodeExtras>();
         b += boxed(&e.mask) + boxed(&e.graph) + boxed(&e.shaper) + boxed(&e.attrs) + boxed(&e.slice) + boxed(&e.perspective);
+        b += e.attrs.as_deref().map_or(0, attrs_bytes);
         b += boxed(&e.dimension) + boxed(&e.live_paint_gaps) + boxed(&e.colorize);
         b += e
             .color_mask
             .as_deref()
             .map_or(0, |m| ALLOC + size_of::<crate::color_mask::ColorMask>() + m.key.capacity() + m.from.capacity() + m.colors.capacity() * 3);
         b += e.trace.as_ref().map_or(0, |t| ALLOC + size_of::<Value>() + json_bytes(t));
+        b += e.flare.as_ref().map_or(0, |f| ALLOC + size_of::<crate::flare::FlareSpec>() + json_bytes(&f.params));
+        b += e
+            .generated
+            .as_ref()
+            .map_or(0, |g| ALLOC + size_of::<crate::generated::GeneratedArt>() + g.plugin.capacity() + g.name.capacity() + map_bytes(&g.params));
         b += e.intertwine.as_deref().map_or(0, |a| ALLOC + size_of::<PathData>() + path_bytes(a));
         if e.intertwine_tiers.capacity() > 0 {
             b += ALLOC + e.intertwine_tiers.capacity() * size_of::<PathData>() + e.intertwine_tiers.iter().map(path_bytes).sum::<usize>();
@@ -292,7 +315,7 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         | NodeKind::Group { children, .. }
         | NodeKind::Compound { children, .. }
         | NodeKind::Intertwine { children } => vec_bytes(children),
-        NodeKind::Blend { children, .. } => vec_bytes(children) + ALLOC + size_of::<BlendSpec>(),
+        NodeKind::Blend { children, spec } => vec_bytes(children) + blend_spec_bytes(spec),
         NodeKind::Envelope { content, .. } => vec_bytes(content) + 2 * ALLOC + size_of::<EnvelopeKind>() + size_of::<Affine>(),
         NodeKind::Repeat(r) => vec_bytes(&r.source) + OTHER_KIND,
         NodeKind::Text(t) => ALLOC + text_bytes(t),
@@ -301,6 +324,22 @@ fn node_bytes(n: &Node, other: Option<&Node>, counted: &mut HashSet<usize>) -> u
         _ => OTHER_KIND,
     };
     b
+}
+
+fn blend_spec_bytes(spec: &BlendSpec) -> usize {
+    ALLOC
+        + size_of::<BlendSpec>()
+        + vec_bytes(&spec.matches)
+        + spec
+            .matches
+            .iter()
+            .map(|pair| {
+                vec_bytes(&pair.layout)
+                    + vec_bytes(&pair.members)
+                    + vec_bytes(&pair.contours)
+                    + pair.contours.iter().map(|m| vec_bytes(&m.parts) + m.splits.iter().map(vec_bytes).sum::<usize>()).sum::<usize>()
+            })
+            .sum::<usize>()
 }
 
 fn path_bytes(p: &PathData) -> usize {
@@ -337,6 +376,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + t.runs.iter().map(|r: &TextRun| r.text.capacity()).sum::<usize>()
         + t.paras.capacity() * size_of::<ParaStyle>()
         + vec_bytes(&t.wrap)
+        + t.wrap.iter().map(|shape| vec_bytes(&shape.member_ends)).sum::<usize>()
         + vec_bytes(&t.cached_baselines)
 }
 
@@ -353,7 +393,8 @@ pub fn appearance_heap_bytes(a: &Appearance) -> usize {
                     AppearanceItem::Stroke(s) => {
                         s.dash.as_ref().map_or(0, |d| vec_bytes(&d.pattern))
                             + s.profile.as_ref().map_or(0, |p| vec_bytes(&p.points))
-                            + s.pressure.as_ref().map_or(0, |p| vec_bytes(&p.points))
+                            + [&s.pressure, &s.tilt, &s.wheel].into_iter().flatten().map(|p| vec_bytes(&p.points)).sum::<usize>()
+                            + [&s.bearing, &s.rotation].into_iter().flatten().map(|p| vec_bytes(&p.points)).sum::<usize>()
                             + s.brush.as_ref().map_or(0, String::capacity)
                     }
                     _ => 0,
@@ -389,6 +430,22 @@ fn swatches_bytes(s: &[Swatch]) -> usize {
     ALLOC + std::mem::size_of_val(s) + s.iter().map(|w| w.name.capacity() + paint_heap_bytes(&w.paint)).sum::<usize>()
 }
 
+/// The heap an object's attributes own: their text, data, events, classes, foreign attributes and
+/// tags.
+fn attrs_bytes(a: &crate::ObjectAttributes) -> usize {
+    let pairs = |v: &Vec<(String, String)>| vec_bytes(v) + v.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>();
+    a.url.capacity()
+        + a.note.capacity()
+        + pairs(&a.data)
+        + pairs(&a.events)
+        + vec_bytes(&a.classes)
+        + a.classes.iter().map(String::capacity).sum::<usize>()
+        + vec_bytes(&a.foreign)
+        + a.foreign.iter().map(|f| f.ns.capacity() + f.prefix.capacity() + f.name.capacity() + f.value.capacity()).sum::<usize>()
+        + vec_bytes(&a.tags)
+        + a.tags.iter().map(|t| t.name.capacity() + t.value.capacity()).sum::<usize>()
+}
+
 /// A vector's buffer (not what its elements own).
 fn vec_bytes<T>(v: &Vec<T>) -> usize {
     if v.capacity() == 0 { 0 } else { ALLOC + v.capacity() * size_of::<T>() }
@@ -411,7 +468,7 @@ fn json_bytes(v: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn doc_with_rects(n: usize) -> Document {
         let mut d = Document::new(1000.0, 1000.0);
@@ -425,12 +482,59 @@ mod tests {
     }
 
     #[test]
+    fn every_pen_recording_of_a_stroke_counts() {
+        use crate::{AngleProfile, PressureProfile};
+        let plain = Appearance::default_art();
+        let base = appearance_heap_bytes(&plain);
+        let ramp = || PressureProfile { points: (0..100).map(|i| (f64::from(i) / 99.0, 0.5)).collect() };
+        let turn = || AngleProfile { points: (0..100).map(|i| (f64::from(i) / 99.0, 10.0)).collect() };
+        for i in 0..5 {
+            let mut a = plain.clone();
+            let s = a.stroke_mut().unwrap();
+            match i {
+                0 => s.pressure = Some(ramp()),
+                1 => s.tilt = Some(ramp()),
+                2 => s.bearing = Some(turn()),
+                3 => s.rotation = Some(turn()),
+                _ => s.wheel = Some(ramp()),
+            }
+            assert!(appearance_heap_bytes(&a) >= base + 100 * size_of::<(f64, f64)>(), "recording {i}");
+        }
+    }
+
+    #[test]
     fn an_unchanged_copy_keeps_nothing_of_its_own() {
         let d = doc_with_rects(10);
         let copy = d.clone();
         // Only the document itself and its own lists: no node, no shared resource.
         assert!(d.retained_bytes(&copy) < 2048, "{}", d.retained_bytes(&copy));
         assert_eq!(d.retained_bytes(&d), 0);
+    }
+
+    #[test]
+    fn a_blend_with_stored_matches_retains_more_memory() {
+        let mut before = Document::new(1000.0, 1000.0);
+        let layer = before.layers[0].id;
+        let mut group = |path| {
+            let member = Arc::new(Node::path(before.alloc_id(), path, Appearance::default_art()));
+            Arc::new(Node::group(before.alloc_id(), vec![member]))
+        };
+        let triangle = SubPath::polyline(&[kurbo::Point::new(0.0, 0.0), kurbo::Point::new(10.0, 0.0), kurbo::Point::new(5.0, 10.0)], true);
+        let children = vec![group(PathData::single(triangle)), group(shapes::rectangle(kurbo::Rect::new(20.0, 0.0, 30.0, 10.0)))];
+        let id = before.alloc_id();
+        let matches = crate::blend::blend_matches(&children, &BlendSpec::default());
+        before.insert(Some(layer), 0, Node::new(id, NodeKind::Blend { children, spec: Box::default() })).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Blend { spec, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("expected a blend") };
+        assert!(!matches[0].members.is_empty());
+        assert!(matches[0].contours[0].splits.iter().any(|s| !s.is_empty()));
+        let spec_with = |matches| super::blend_spec_bytes(&BlendSpec { matches, ..BlendSpec::default() });
+        let mut unsplit = matches.clone();
+        unsplit[0].contours[0].splits = Default::default();
+        assert!(spec_with(matches.clone()) > spec_with(unsplit), "the splits are counted");
+        spec.matches = matches;
+        let (without, with) = before.retained_bytes_each(&after);
+        assert!(with > without, "the stored matches own heap memory");
     }
 
     /// Moving every rectangle: each keeps its old node and anchors (its appearance stays shared).
@@ -452,6 +556,21 @@ mod tests {
         }
         let per = before.retained_bytes(&after) / n;
         assert!((400..1200).contains(&per), "{per} bytes per moved rectangle");
+    }
+
+    /// An object's attributes count with their text: a version of a rectangle with a long tag and
+    /// a long note keeps both.
+    #[test]
+    fn tags_and_notes_count() {
+        let before = doc_with_rects(1);
+        let mut after = before.clone();
+        let id = after.layers[0].children().unwrap()[0].id;
+        after.node_mut(id).unwrap().edit_attrs(|a| {
+            a.note = "n".repeat(30_000);
+            a.tags.push(crate::ObjectTag { id: 1, name: "size".into(), value: "v".repeat(60_000) });
+        });
+        let bytes = after.retained_bytes(&before);
+        assert!(bytes >= 90_000, "{bytes} bytes for a rectangle with 90,000 bytes of attributes");
     }
 
     #[test]
@@ -519,5 +638,21 @@ mod tests {
         let same = before.retained_bytes(&after);
         after.swatches.push(before.swatches[1].clone());
         assert!(before.retained_bytes(&after) > same + 1000, "the old swatch list is the old version's own");
+    }
+
+    #[test]
+    fn retained_svg_source_ids_count_only_when_replaced() {
+        let mut before = doc_with_rects(100);
+        let ids: Vec<_> = before.layers[0].children().unwrap().iter().map(|c| c.id).collect();
+        let assignments = |suffix: &str| {
+            ids.iter().map(|&node| crate::SvgSourceId { node, base: format!("path{}", node.0), id: format!("path{}{suffix}", node.0) }).collect()
+        };
+        before.retain_svg_source_ids(assignments(""));
+        let shared = before.clone();
+        let unchanged = before.retained_bytes(&shared);
+        let mut after = before.clone();
+        after.retain_svg_source_ids(assignments("-renamed"));
+        let table = vec_bytes(&before.svg_source_ids) + before.svg_source_ids.iter().map(|e| e.base.capacity() + e.id.capacity()).sum::<usize>();
+        assert_eq!(before.retained_bytes(&after), unchanged + ALLOC + ARC + table, "the old ID table is the old version's own");
     }
 }

@@ -4,9 +4,9 @@
 //! one doesn't undo or skip another (as vertical alignment once left inline art behind).
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::Shape;
 use vectorcraft_doc::{AreaFit, CharStyle, Composer, InlineArt, Justify, TextKind, TextRun, VerticalAlign};
-use vectorcraft_geom::PathData;
 
 const COPY: &str = "Typography is the craft of arranging type to make written language legible, readable and appealing when displayed. \
 The arrangement of type involves selecting typefaces, point sizes, line lengths, line spacing and letter spacing.";
@@ -339,7 +339,7 @@ fn composer_x_mixed_sizes() {
     let below = PathData::from_bezpath(&Rect::new(0.0, 180.0, 20.0, 190.0).to_path(0.1));
     for x in [&wide, &big] {
         let mut t = area(runs(x.clone()), Rect::new(0.0, 0.0, w, 200.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: below.clone(), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: below.clone(), wrap: Default::default() }];
         t.para.composer = Composer::EveryLine;
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "wrap, {}", x.size);
     }
@@ -416,31 +416,36 @@ fn composer_x_mixed_sizes_around_text_wrap() {
         // A no-break space keeps the 36 pt word on the line of the 12 pt word before it.
         runs[0] = run("Destroy all creatures with toughness\u{a0}", sans(12.0));
         let mut t = area(runs, Rect::new(0.0, 0.0, w, 300.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         (line_texts(&t, &l), l, t)
     };
-    let (every, l, t) = set(Composer::EveryLine);
-    assert_eq!(
-        every,
-        ["Destroy all creatures with", "toughness\u{a0}X", "or less. Then", "draw a card for", "each creature", "destroyed this", "way."]
-    );
-    assert!(past_their_room(&t, &l).is_empty() && !l.overflow, "{:?}", l.lines);
-    // Two spans share each baseline beside the object.
-    assert_eq!(l.lines[1].baseline, l.lines[2].baseline);
-    assert!(l.lines[1].ascent > 30.0 && l.lines[2].avail.0 > object.x1, "{:?}", l.lines);
-    let text = t.plain_text();
-    let hits = l.glyphs.iter().filter(|g| {
-        let li = &l.lines[g.line];
-        let across = li.baseline - li.ascent < object.y1 && li.baseline + li.descent > object.y0;
-        across && !text[g.byte..].starts_with(char::is_whitespace) && g.origin.x < object.x1 && g.origin.x + g.advance > object.x0
-    });
-    assert_eq!(hits.count(), 0, "{:?}", l.lines);
     // The single-line composer measures each line across its height too, and breaks this
-    // paragraph the same way.
-    let (greedy, _, _) = set(Composer::SingleLine);
-    assert_eq!(every, greedy);
+    // paragraph the same way, with its lines set clear of the object as well.
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let (texts, l, t) = set(composer);
+        assert_eq!(
+            texts,
+            ["Destroy all creatures with", "toughness\u{a0}X", "or less. Then", "draw a card for", "each creature", "destroyed this", "way."],
+            "{composer:?}"
+        );
+        assert!(past_their_room(&t, &l).is_empty() && !l.overflow, "{composer:?}: {:?}", l.lines);
+        // Two spans share each baseline beside the object.
+        assert_eq!(l.lines[1].baseline, l.lines[2].baseline, "{composer:?}");
+        assert!(l.lines[1].ascent > 30.0 && l.lines[2].avail.0 > object.x1, "{composer:?}: {:?}", l.lines);
+        let text = t.plain_text();
+        let hits = l.glyphs.iter().filter(|g| {
+            let li = &l.lines[g.line];
+            let across = li.baseline - li.ascent < object.y1 && li.baseline + li.descent > object.y0;
+            across && !text[g.byte..].starts_with(char::is_whitespace) && g.origin.x < object.x1 && g.origin.x + g.advance > object.x0
+        });
+        assert_eq!(hits.count(), 0, "{composer:?}: {:?}", l.lines);
+    }
 }
 
 #[test]
@@ -455,7 +460,11 @@ fn composer_x_taller_line_in_a_further_span() {
         let mut runs = vec![run(&format!("{RAG} Then draw a card for each creature destroyed this way. "), sans(12.0))];
         runs.extend(with_x(sans(36.0)));
         let mut t = area(runs, Rect::new(0.0, 0.0, 2.0 * w + 40.0, 300.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         assert!(!l.overflow, "{composer:?}: {:?}", l.lines);
@@ -510,7 +519,8 @@ fn single_line_composer_measures_a_line_across_its_tallest_glyph() {
     let runs = vec![run("Destroy all creatures ", sans(12.0)), run("X", sans(36.0)), run(" or less. Then draw a card.", sans(12.0))];
     let object = Rect::new(narrow + 6.0, 26.0, w + 10.0, 300.0);
     let mut beside = area(runs.clone(), Rect::new(0.0, 0.0, w, 300.0));
-    beside.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+    beside.wrap =
+        vec![vectorcraft_doc::WrapShape { member_ends: Vec::new(), path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
     let mut shaped = stepped(w, narrow, 20.0, 300.0);
     shaped.runs = runs;
     for (name, mut t) in [("stepped frame", shaped), ("text wrap", beside)] {
@@ -576,28 +586,32 @@ fn composer_x_mixed_sizes_overflow_around_text_wrap() {
         let mut runs = with_x(sans(36.0));
         runs[0] = run("Destroy all creatures with toughness\u{a0}", sans(12.0));
         let mut t = area(runs, Rect::new(0.0, 0.0, w, 80.0));
-        t.wrap = vec![vectorcraft_doc::WrapShape { path: PathData::from_bezpath(&object.to_path(0.1)), wrap: Default::default() }];
+        t.wrap = vec![vectorcraft_doc::WrapShape {
+            member_ends: Vec::new(),
+            path: PathData::from_bezpath(&object.to_path(0.1)),
+            wrap: Default::default(),
+        }];
         t.para.composer = composer;
         let l = layout(db(), &t);
         (line_texts(&t, &l), l, t)
     };
-    let (every, l, t) = set(Composer::EveryLine);
-    assert!(l.overflow && l.lines.len() >= 3, "{:?}", l.lines);
-    assert!(l.lines.windows(2).all(|p| p[0].end == p[1].start && p[0].start < p[0].end), "{:?}", l.lines);
-    assert!(past_their_room(&t, &l).is_empty(), "{:?}", l.lines);
-    let text = t.plain_text();
-    let hits = l.glyphs.iter().filter(|g| {
-        let li = &l.lines[g.line];
-        let across = li.baseline - li.ascent < object.y1 && li.baseline + li.descent > object.y0;
-        across && !text[g.byte..].starts_with(char::is_whitespace) && g.origin.x < object.x1 && g.origin.x + g.advance > object.x0
-    });
-    assert_eq!(hits.count(), 0, "{:?}", l.lines);
-    // The lines that fit break as in `composer_x_mixed_sizes_around_text_wrap`'s taller frame.
-    assert_eq!(every, ["Destroy all creatures with", "toughness\u{a0}X", "or less. Then", "draw a card for", "each creature"]);
-    // The single-line composer measures each line across its height too, and breaks the lines
-    // that fit the same way.
-    let (greedy, ..) = set(Composer::SingleLine);
-    assert_eq!(every, greedy);
+    // The single-line composer measures each line across its height too, and breaks and sets the
+    // lines that fit the same way.
+    for composer in [Composer::EveryLine, Composer::SingleLine] {
+        let (texts, l, t) = set(composer);
+        assert!(l.overflow && l.lines.len() >= 3, "{composer:?}: {:?}", l.lines);
+        assert!(l.lines.windows(2).all(|p| p[0].end == p[1].start && p[0].start < p[0].end), "{composer:?}: {:?}", l.lines);
+        assert!(past_their_room(&t, &l).is_empty(), "{composer:?}: {:?}", l.lines);
+        let text = t.plain_text();
+        let hits = l.glyphs.iter().filter(|g| {
+            let li = &l.lines[g.line];
+            let across = li.baseline - li.ascent < object.y1 && li.baseline + li.descent > object.y0;
+            across && !text[g.byte..].starts_with(char::is_whitespace) && g.origin.x < object.x1 && g.origin.x + g.advance > object.x0
+        });
+        assert_eq!(hits.count(), 0, "{composer:?}: {:?}", l.lines);
+        // The lines that fit break as in `composer_x_mixed_sizes_around_text_wrap`'s taller frame.
+        assert_eq!(texts, ["Destroy all creatures with", "toughness\u{a0}X", "or less. Then", "draw a card for", "each creature"], "{composer:?}");
+    }
 }
 
 #[test]

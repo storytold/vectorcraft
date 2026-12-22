@@ -38,14 +38,20 @@ fn named(n: &Node, name: &str) -> bool {
     n.name.as_deref() == Some(name)
 }
 
+/// Is `n` a Live Paint group's part named `name` ([`FACE_NAME`] or [`EDGE_NAME`]): a path with that
+/// name? Type, groups and other objects drawn in the group under such a name are not parts.
+fn part(n: &Node, name: &str) -> bool {
+    named(n, name) && n.path_data().is_some()
+}
+
 /// Face children of a Live Paint group (paint order).
 pub fn faces(group: &Node) -> Vec<&Arc<Node>> {
-    group.children().map(|c| c.iter().filter(|n| named(n, FACE_NAME)).collect()).unwrap_or_default()
+    group.children().map(|c| c.iter().filter(|n| part(n, FACE_NAME)).collect()).unwrap_or_default()
 }
 
 /// Edge children of a Live Paint group.
 pub fn edges(group: &Node) -> Vec<&Arc<Node>> {
-    group.children().map(|c| c.iter().filter(|n| named(n, EDGE_NAME)).collect()).unwrap_or_default()
+    group.children().map(|c| c.iter().filter(|n| part(n, EDGE_NAME)).collect()).unwrap_or_default()
 }
 
 /// The hidden sources group of a Live Paint group.
@@ -87,7 +93,71 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
+    visible_edge_near_where(group, p, tol, |_| true)
+}
+
+/// The nearest visible edge among candidates accepted by `takes`.
+pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
+}
+
+/// The edges of `group` that are not hidden and that the polyline through the points of each chunk
+/// of `chunks` crosses or comes within [`LP_JOIN_TOL`] of, each once, in the group's order. Each
+/// stretch of the polyline tests only the edge segments whose bounds lie near it.
+pub fn visible_edges_along<'a>(group: &'a Node, chunks: &[Vec<Point>]) -> Vec<&'a Arc<Node>> {
+    use kurbo::ParamCurveNearest as _;
+    let shown: Vec<&Arc<Node>> = edges(group).into_iter().filter(|e| e.visible).collect();
+    // Each edge segment, with the index in `shown` of its edge.
+    let mut owner: Vec<usize> = vec![];
+    let mut segs: Vec<(kurbo::CubicBez, bool)> = vec![];
+    for (i, e) in shown.iter().enumerate() {
+        for s in e.path_data().map(lp_segments).unwrap_or_default() {
+            owner.push(i);
+            segs.push((s, true));
+        }
+    }
+    if segs.is_empty() {
+        return vec![];
+    }
+    let grid = LpEdgeGrid::new(&segs);
+    let close = LP_JOIN_TOL * LP_JOIN_TOL;
+    let mut hit = vec![false; shown.len()];
+    for chunk in chunks {
+        for pair in chunk.windows(2) {
+            let &[a, b] = pair else { continue };
+            let line = kurbo::Line::new(a, b);
+            let on_line = |p: Point| line.nearest(p, 1e-9).distance_sq <= close;
+            for k in grid.near_box(Rect::from_points(a, b).inflate(LP_JOIN_TOL, LP_JOIN_TOL)) {
+                let (Some((c, _)), Some(&i)) = (segs.get(k), owner.get(k)) else { continue };
+                let Some(h) = hit.get_mut(i) else { continue };
+                if *h {
+                    continue;
+                }
+                let on_seg = |p: Point| c.nearest(p, 1e-9).distance_sq <= close;
+                // An end of either one on the other covers a touch and a stretch that runs along
+                // the edge, where no single crossing point exists. Where neither crosses the other,
+                // their closest points are ends or a point of the edge where it runs parallel to
+                // the drag. A crossing kurbo finds just before or after an end of the edge counts
+                // only through the checks on that end.
+                *h = on_seg(a)
+                    || on_seg(b)
+                    || on_line(c.p0)
+                    || on_line(c.p3)
+                    || (a != b
+                        && (kurbo::PathSeg::Cubic(*c).intersect_line(line).iter().any(|x| (0.0..=1.0).contains(&x.segment_t))
+                            || lp_parallel_at(c, b - a).into_iter().any(|t| on_line(kurbo::ParamCurve::eval(c, t)))));
+            }
+        }
+    }
+    shown.into_iter().zip(hit).filter_map(|(e, h)| h.then_some(e)).collect()
+}
+
+/// The parameters strictly between 0 and 1 where cubic `c` runs parallel to direction `d`: the
+/// roots of the cross product of its derivative with `d`.
+fn lp_parallel_at(c: &kurbo::CubicBez, d: kurbo::Vec2) -> Vec<f64> {
+    let [a, b, e] = [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2].map(|v| v.cross(d));
+    // a(1-t)² + 2b·t(1-t) + e·t², expanded in powers of t.
+    kurbo::common::solve_quadratic(a, 2.0 * (b - a), a - 2.0 * b + e).into_iter().filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0).collect()
 }
 
 /// The edge of `edges` nearest to `p` within `tol`.
@@ -109,10 +179,10 @@ fn nearest_edge<'a>(edges: impl IntoIterator<Item = &'a Arc<Node>>, p: Point, to
 pub const LP_JOIN_TOL: f64 = 1e-4;
 
 /// The greatest distance (pt) between the middle of a Live Paint face's outline segment and an edge
-/// it runs along. The planar map refits outlines to [`vectorcraft_pathops::DEFAULT_PRECISION`],
+/// it runs along. The planar map refits outlines to [`craft_pathops::DEFAULT_PRECISION`],
 /// keeping each refit segment's ends, and with Gap Detection on, the faces and the edges come from
 /// two maps, so an outline can lie that far off its edges between its ends.
-const LP_FACE_EDGE_TOL: f64 = vectorcraft_pathops::DEFAULT_PRECISION;
+const LP_FACE_EDGE_TOL: f64 = craft_pathops::DEFAULT_PRECISION;
 
 /// The cell [`LP_JOIN_TOL`] wide that holds `p`, for finding the points near it; two points within
 /// [`LP_JOIN_TOL`] of each other lie in the same or neighboring cells. The cast saturates, so a
@@ -476,6 +546,15 @@ pub fn leaf_shapes<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
     collect_leaves(n, false, out);
 }
 
+/// Whether `n` contributes an outline with at least one segment to Live Paint Make.
+/// A selected Live Paint group contributes its source paths.
+pub fn has_live_paint_outline(n: &Node) -> bool {
+    let has_outline = |n: &Node| {
+        visit_members(n, false, &mut |leaf| node_outline(leaf).is_some_and(|(path, _)| path.subpaths.iter().any(|sp| sp.segment_count() > 0)))
+    };
+    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| has_outline(c)) } else { has_outline(n) }
+}
+
 /// [`leaf_shapes`]; with `builder` (the Shape Builder's inputs), a Live Paint group contributes
 /// only its filled faces and its stroked edges, and locked objects contribute nothing.
 fn collect_leaves<'a>(n: &'a Node, builder: bool, out: &mut Vec<&'a Node>) {
@@ -495,32 +574,32 @@ pub fn builder_members(n: &Node) -> Vec<&Node> {
 
 /// [`collect_leaves`] with, for `builder`, each hidden or locked object in place of what it holds.
 fn collect_members<'a>(n: &'a Node, builder: bool, out: &mut Vec<&'a Node>) {
+    visit_members(n, builder, &mut |member| {
+        out.push(member);
+        false
+    });
+}
+
+/// Visits members in paint order, stopping when `visit` returns true.
+fn visit_members<'a>(n: &'a Node, builder: bool, visit: &mut impl FnMut(&'a Node) -> bool) -> bool {
     if !n.visible && !builder {
-        return;
+        return false;
     }
     if builder && (!n.visible || n.locked) {
-        out.push(n);
-        return;
+        return visit(n);
     }
     if n.extras().shaper.is_some() {
-        for c in n.children().into_iter().flatten().skip(1) {
-            collect_members(c, builder, out);
-        }
-        return;
+        return n.children().into_iter().flatten().skip(1).any(|c| visit_members(c, builder, visit));
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => visit(n),
         NodeKind::Group { .. } if builder && is_live_paint(n) => {
-            out.extend(faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).map(|f| &**f));
-            out.extend(edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).map(|e| &**e));
+            faces(n).into_iter().filter(|f| !f.visible || f.locked || (f.opacity > 0.0 && f.appearance.has_drawn_fill())).any(|f| visit(f))
+                || edges(n).into_iter().filter(|e| !e.visible || e.locked || (e.opacity > 0.0 && e.appearance.has_drawn_stroke())).any(|e| visit(e))
         }
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children {
-                collect_members(c, builder, out);
-            }
-        }
-        _ => {}
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| visit_members(c, builder, visit)),
+        _ => false,
     }
 }
 
@@ -639,4 +718,6 @@ thread_local! {
     pub(super) static MAPS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The Shape Builder merges computed on this thread ([`merges_computed`]).
     pub(super) static MERGES_COMPUTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The checked gap searches run on this thread ([`gap_searches`]).
+    pub(super) static GAP_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -34,7 +34,25 @@ fn names(r: &Value) -> Vec<String> {
 }
 
 fn size(png: &[u8]) -> (u32, u32) {
-    image::load_from_memory(png).unwrap().to_rgba8().dimensions()
+    craft_image_codecs::decode(png)
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8()
+        .dimensions()
 }
 
 #[test]
@@ -52,6 +70,17 @@ fn sizes_parse_as_factor_width_height_or_resolution() {
         (ScreenSize::Width(100.0).suffix(), ScreenSize::Ppi(144.0).suffix(), ScreenSize::Ppi(144.0).label()),
         ("@100w".into(), "@2x".into(), "2x".into())
     );
+}
+
+#[test]
+fn sizes_read_digits_of_other_scripts() {
+    assert_eq!(ScreenSize::parse("२x"), Some(ScreenSize::Scale(2.0)));
+    assert_eq!(ScreenSize::parse("૧૦૦W"), Some(ScreenSize::Width(100.0)));
+    assert_eq!(ScreenSize::parse("१४४ppi"), Some(ScreenSize::Ppi(144.0)));
+    // One digit set per number, and the same grammar as ASCII digits.
+    for bad in ["1२x", "१.5x", "-२x", "०w"] {
+        assert_eq!(ScreenSize::parse(bad), None, "{bad}");
+    }
 }
 
 #[test]
@@ -164,8 +193,8 @@ fn an_artboard_name_keeps_its_dots() {
 /// `first_file` names the file the export writes first, for the same params: the item's file name,
 /// a prefix and a suffix with characters Windows does not allow, a range, a Windows device name,
 /// every kind of folder, presets, size suffixes, a name pattern with its counter and date, an
-/// export preset, a ZIP, Full Document, Include Bleed, assets, layers and the selection; and it
-/// refuses what the export refuses.
+/// export preset, a ZIP, Full Document, a single-file PDF of several artboards, Include Bleed,
+/// assets, layers and the selection. It also refuses what the export refuses.
 #[test]
 fn the_first_file_is_the_file_the_export_writes_first() {
     let mut s = session(3);
@@ -196,6 +225,9 @@ fn the_first_file_is_the_file_the_export_writes_first() {
         json!({"exportPreset": "Logo Package"}),
         json!({"zip": true, "formats": [{"format": "svg"}, {"format": "png"}]}),
         json!({"fullDocument": true, "folders": "item", "formats": [{"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "pdf"}, {"format": "png"}]}),
+        json!({"range": "1-2", "pdfs": "single", "formats": [{"format": "png"}, {"format": "pdf"}]}),
+        json!({"range": "1-2", "pdfs": "single", "folders": "item", "formats": [{"format": "pdf"}]}),
         json!({"fullDocument": true, "formats": [{"format": "png"}]}),
         json!({"includeBleed": true}),
         json!({"assets": [asset], "formats": [{"format": "svg"}]}),
@@ -317,6 +349,34 @@ fn write_prepared(export: super::ScreenExport) -> (Value, BTreeMap<String, Vec<u
     (r, files)
 }
 
+/// A prepared export uses the trimming preference captured before encoding.
+#[test]
+fn a_prepared_export_keeps_its_stroke_trimming_setting() {
+    use craft_geom::{BezPath, PathData, Point, kurbo};
+    use vectorcraft_doc::color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, LineCap, Node};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    let mut s = session(1);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let center = Point::new(20.0, 15.0);
+    let mut arc = BezPath::new();
+    arc.move_to(center + (3.0, 0.0));
+    kurbo::Arc::new(center, (3.0, 3.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 15.0);
+    ap.stroke_mut().unwrap().cap = LineCap::Butt;
+    let art = Node::path(d.alloc_id(), PathData::from_bezpath(&arc), ap);
+    d.insert(Some(d.layers[0].id), usize::MAX, art).unwrap();
+
+    let p = json!({"formats": [{"format": "svg"}]});
+    let full = with_trim_inner_lobes(false, || export(&mut s, p.clone()));
+    let trimmed = with_trim_inner_lobes(true, || export(&mut s, p.clone()));
+    let prepared = with_trim_inner_lobes(true, || s.prepare_screen_export("document.exportForScreens", &p)).unwrap();
+    let (written, _) = with_trim_inner_lobes(false, || write_prepared(prepared));
+    assert_ne!(files(&full), files(&trimmed));
+    assert_eq!(files(&written), files(&trimmed));
+}
+
 /// The files reply `r` names (its `files`, else the zip at its `path`) as they are on disk, by path.
 fn on_disk(r: &Value) -> BTreeMap<String, Vec<u8>> {
     let paths: Vec<&str> = match r["path"].as_str() {
@@ -330,7 +390,7 @@ fn on_disk(r: &Value) -> BTreeMap<String, Vec<u8>> {
 /// commands, journaled, and writes nothing; the export it gives writes the files the command
 /// writes, with the same names (`-2` included), sub-folders, bytes and reply, into a folder, as a
 /// zip in it and without a folder, through the writer it is given. Export for Screens remembers
-/// its settings when it is prepared.
+/// its settings only when successful completion is applied.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_prepared_export_writes_what_the_command_writes() {
@@ -363,8 +423,13 @@ fn a_prepared_export_writes_what_the_command_writes() {
     let want = export(&mut s, p.clone());
     let (got, files) = write_prepared(s.prepare_screen_export("document.exportForScreens", &p).unwrap());
     assert_eq!((got, files.len()), (want, 0));
-    // The settings are remembered when the export is prepared.
-    s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pre-", "formats": rows})).unwrap();
+    // Preparation leaves settings alone; the successful completion applies them.
+    let before = s.doc().unwrap().doc.export_settings.clone();
+    let mut prepared = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pre-", "formats": rows})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings, before);
+    let settings = prepared.take_settings().unwrap();
+    write_prepared(prepared);
+    settings.remember(&mut s);
     assert_eq!(s.doc().unwrap().doc.export_settings.get("prefix"), Some(&json!("pre-")));
     // The Asset Export panel's export.
     s.execute("select.all", &json!({})).unwrap();
@@ -413,7 +478,28 @@ fn rich_black_reaches_the_files() {
     s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 30})).unwrap();
     let p = json!({"formats": [{"format": "png"}]});
-    let px = |r: &Value| image::load_from_memory(&files(r)[0].1).unwrap().to_rgba8().get_pixel(10, 10).0;
+    let px = |r: &Value| {
+        craft_image_codecs::decode(&files(r)[0].1)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(10, 10)
+            .0
+    };
     let accurate = px(&export(&mut s, p.clone()));
     assert!(accurate[0] > 10, "accurate: dark grey, {accurate:?}");
     s.execute("prefs.set", &json!({"key": "blackOutput", "value": "rich"})).unwrap();
@@ -507,20 +593,19 @@ fn type_in_a_missing_family_is_named_once_for_every_format() {
     assert!(fallback[0].contains("Nonexistent Sans Probe"), "{fallback:?}");
 }
 
-/// What a later file loses comes before a note on the options that an earlier file gave: the
-/// first artboard's WebP gives only the lossy WebP note, the second's also says its type doesn't
-/// fit.
+/// What a later file loses comes before a note on the options: the second artboard's WebP says
+/// its type doesn't fit, before the note on the row's option that WebP doesn't read.
 #[test]
 fn what_any_file_loses_comes_before_the_notes_on_the_options() {
     let mut s = session(2);
     let second = s.doc().unwrap().doc.artboards[1].rect;
     let area = json!({"width": 30, "height": 8});
     s.execute("text.create", &json!({"x": second.x0 + 2.0, "y": second.y0 + 2.0, "size": 12, "area": area, "text": "Ab\nCd\nEf\nGh"})).unwrap();
-    let r = export(&mut s, json!({"formats": [{"format": "webp", "lossless": false}]}));
+    let r = export(&mut s, json!({"formats": [{"format": "webp", "interlaced": true}]}));
     let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings[0].contains("doesn't fit its frame"), "{warnings:?}");
-    assert!(warnings[1].starts_with("lossy WebP"), "{warnings:?}");
+    assert!(warnings[1].starts_with("`formats[0].interlaced` was not used"), "{warnings:?}");
 }
 
 #[test]
@@ -555,7 +640,8 @@ fn include_bleed_grows_each_artboard() {
     assert_eq!(size(&files(&r)[0].1), (40, 30), "without it, the artboard alone");
 }
 
-/// Include Bleed puts the bleed on a PDF/X row's page, so the row doesn't warn that it leaves the bleed out.
+/// Include Bleed puts the bleed on a PDF/X row's page, so the row doesn't warn that it leaves the
+/// bleed out, unless the row sets a bleed of 0 itself.
 #[test]
 fn include_bleed_pdfx_rows_do_not_warn_about_the_bleed() {
     let mut s = session(1);
@@ -564,9 +650,130 @@ fn include_bleed_pdfx_rows_do_not_warn_about_the_bleed() {
     let row = json!([{"format": "pdf", "standard": "pdfX4"}]);
     assert!(warned(&export(&mut s, json!({"formats": row}))));
     assert!(!warned(&export(&mut s, json!({"includeBleed": true, "formats": row}))));
+    let zero = json!([{"format": "pdf", "standard": "pdfX4", "bleed": {"top": 0, "bottom": 0, "left": 0, "right": 0}}]);
+    assert!(warned(&export(&mut s, json!({"includeBleed": true, "formats": zero}))), "the row's own bleed of 0 leaves the bleed out");
     // A selection is written on a page of its own bounds, which Include Bleed doesn't grow.
     s.execute("shape.rectangle", &json!({"x": 5, "y": 5, "width": 10, "height": 10})).unwrap();
     assert!(warned(&export(&mut s, json!({"includeBleed": true, "selection": "one", "formats": row}))));
+}
+
+/// A PDF row with a bleed warns about art that reaches an artboard's edge and stops short of the
+/// bleed, with or without Include Bleed: the page's trim is the artboard either way. It doesn't
+/// warn about art that reaches the bleed, or on a page of a selection's bounds.
+#[test]
+fn pdf_rows_warn_about_art_short_of_the_bleed_on_artboard_pages_only() {
+    let warned = |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| super::pdf::is_short_of_bleed(w.as_str().unwrap()));
+    let row = json!([{"format": "pdf", "bleed": {"useDocument": true}}]);
+    let mut s = session(1);
+    s.execute("document.setup", &json!({"bleed": 6})).unwrap();
+    // Against the artboard's top edge.
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 10})).unwrap();
+    assert!(warned(&export(&mut s, json!({"formats": row}))));
+    assert!(warned(&export(&mut s, json!({"includeBleed": true, "formats": row}))));
+    assert!(warned(&export(&mut s, json!({"includeBleed": true, "formats": [{"format": "pdf"}]}))), "the row takes the document's bleed");
+    assert!(!warned(&export(&mut s, json!({"selection": "one", "formats": row}))));
+    assert!(!warned(&export(&mut s, json!({"includeBleed": true, "selection": "one", "formats": row}))));
+    // Out to the bleed edge on the top, left and right.
+    let mut s = session(1);
+    s.execute("document.setup", &json!({"bleed": 6})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": -6, "y": -6, "width": 52, "height": 16})).unwrap();
+    assert!(!warned(&export(&mut s, json!({"formats": row}))));
+    assert!(!warned(&export(&mut s, json!({"includeBleed": true, "formats": row}))));
+    // Without a document bleed, a row's own bleed warns.
+    let mut s = session(1);
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 40, "height": 10})).unwrap();
+    let row = json!([{"format": "pdf", "bleed": {"top": 6, "bottom": 6, "left": 6, "right": 6}}]);
+    assert!(warned(&export(&mut s, json!({"includeBleed": true, "formats": row}))));
+}
+
+/// Each `[x0 y0 x1 y1]` that follows `key` in a PDF's bytes, in the order the file has them, read
+/// as text without VectorCraft's PDF reader (PDF 32000-1:2008, 14.11.2, Page Boundaries).
+fn raw_boxes(pdf: &[u8], key: &str) -> Vec<[f64; 4]> {
+    let text = String::from_utf8_lossy(pdf);
+    text.match_indices(key)
+        .map(|(at, _)| {
+            let mut words = text[at + key.len()..].split(|c: char| c.is_whitespace() || matches!(c, '[' | ']')).filter(|w| !w.is_empty());
+            std::array::from_fn(|_| words.next().and_then(|w| w.parse().ok()).unwrap_or(f64::NAN))
+        })
+        .collect()
+}
+
+/// A page's MediaBox, BleedBox and TrimBox sizes `(width, height)` in points, and the trim's
+/// distance from the bleed box's left and bottom edges.
+type PageSizes = ((f64, f64), (f64, f64), (f64, f64), (f64, f64));
+
+/// [`PageSizes`] of each page of `pdf`.
+fn page_sizes(pdf: &[u8]) -> Vec<PageSizes> {
+    let size = |b: &[f64; 4]| (b[2] - b[0], b[3] - b[1]);
+    let (media, bleed, trim) = (raw_boxes(pdf, "/MediaBox"), raw_boxes(pdf, "/BleedBox"), raw_boxes(pdf, "/TrimBox"));
+    assert!(!trim.is_empty() && media.len() == trim.len() && bleed.len() == trim.len(), "a MediaBox, BleedBox and TrimBox per page");
+    (0..trim.len()).map(|i| (size(&media[i]), size(&bleed[i]), size(&trim[i]), (trim[i][0] - bleed[i][0], trim[i][1] - bleed[i][1]))).collect()
+}
+
+/// With Include Bleed, a PDF page keeps the artboard as its TrimBox and puts the bleed around it
+/// once (PDF 32000-1:2008, 14.11.2: the trim box is the finished page, the bleed box holds it): the
+/// document's bleed when the row asks for it or sets none, else the row's own values.
+#[test]
+fn include_bleed_pdf_pages_trim_at_the_artboard() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("document.setup", &json!({"bleed": 9})).unwrap();
+    let pages = |s: &mut Session, p: Value| -> Vec<PageSizes> {
+        let r = export(s, p);
+        files(&r).iter().filter(|(n, _)| n.ends_with(".pdf")).flat_map(|(_, b)| page_sizes(b)).collect()
+    };
+    let one = |media: f64, bleed: f64, trim: f64| ((media, media), (bleed, bleed), (trim, trim), ((bleed - trim) / 2.0, (bleed - trim) / 2.0));
+    let document = json!({"format": "pdf", "bleed": {"useDocument": true}});
+    let sides = |b: f64| json!({"top": b, "bottom": b, "left": b, "right": b});
+    for (p, want) in [
+        (json!({"includeBleed": true, "artboard": 0, "formats": [document]}), one(118.0, 118.0, 100.0)),
+        (json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf"}]}), one(118.0, 118.0, 100.0)),
+        (json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf", "preset": "High Quality Print"}]}), one(118.0, 118.0, 100.0)),
+        (json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf", "bleed": sides(3.0)}]}), one(106.0, 106.0, 100.0)),
+        (json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf", "bleed": sides(0.0)}]}), one(100.0, 100.0, 100.0)),
+        (json!({"artboard": 0, "formats": [document]}), one(118.0, 118.0, 100.0)),
+        (json!({"artboard": 0, "formats": [{"format": "pdf"}]}), one(100.0, 100.0, 100.0)),
+    ] {
+        assert_eq!(pages(&mut s, p.clone()), [want], "{p}");
+    }
+    // Every page of a single file and of the Full Document, each artboard its own trim.
+    for p in [
+        json!({"includeBleed": true, "pdfs": "single", "formats": [document]}),
+        json!({"includeBleed": true, "fullDocument": true, "formats": [document]}),
+    ] {
+        assert_eq!(pages(&mut s, p.clone()), [one(118.0, 118.0, 100.0); 2], "{p}");
+    }
+    // A row with printer's marks: the sheet grows past the bleed box for them, around the same trim.
+    let marked = pages(
+        &mut s,
+        json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf", "bleed": {"useDocument": true}, "marks": {"trim": true}}]}),
+    );
+    let [(media, bleed, trim, at)] = marked[..] else { panic!("one page: {marked:?}") };
+    assert_eq!((bleed, trim, at), ((118.0, 118.0), (100.0, 100.0), (9.0, 9.0)));
+    assert!(media.0 > 118.0 && media.1 > 118.0, "{media:?}");
+    // A row that sets no bleed writes the same file as one that asks for the document's: one file.
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf"}, document]}));
+    assert_eq!(names(&r).len(), 1, "{:?}", names(&r));
+    // So does it with a top-level anti-aliasing mode, which both rows take.
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "antiAlias": "art", "formats": [{"format": "pdf"}, document]}));
+    assert_eq!(names(&r).len(), 1, "{:?}", names(&r));
+    // And with a saved PDF preset, which writes out every bleed value for both rows.
+    s.execute("pdf.preset.save", &json!({"name": "Saved Default"})).unwrap();
+    let saved = |bleed: Option<Value>| {
+        let mut row = json!({"format": "pdf", "preset": "Saved Default"});
+        if let Some(b) = bleed {
+            row["bleed"] = b;
+        }
+        row
+    };
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [saved(None), saved(Some(json!({"useDocument": true})))]}));
+    assert_eq!(names(&r).len(), 1, "{:?}", names(&r));
+    assert_eq!(pages(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [saved(None)]})), [one(118.0, 118.0, 100.0)]);
+    // A raster row of the same export still holds the bleed in its pixels.
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [document, {"format": "png"}]}));
+    let png = files(&r).into_iter().find(|(n, _)| n.ends_with(".png")).unwrap().1;
+    assert_eq!(size(&png), (118, 118));
 }
 
 #[test]
@@ -589,7 +796,28 @@ fn png_8_rows_write_indexed_colour() {
 #[test]
 fn a_second_file_with_a_taken_name_is_numbered() {
     let mut s = session(1);
-    let px = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgba8().get_pixel(1, 1).0;
+    let px = |png: &[u8]| {
+        craft_image_codecs::decode(png)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(1, 1)
+            .0
+    };
     let rows = json!([{"format": "png", "background": "black"}, {"format": "png", "background": "white"}, {"format": "png", "background": "black"}]);
     let r = export(&mut s, json!({ "formats": rows }));
     assert_eq!(names(&r), ["Artboard-1.png", "Artboard-1-2.png"]);
@@ -712,6 +940,17 @@ fn a_presets_folder_outside_the_read_root_is_left_out_of_the_reply() {
     assert!(!r.to_string().contains(&folder), "{r}");
     // Inside the read roots, or given by the client: whole.
     assert_eq!(run(&mut s, &both, json!({"exportPreset": "Kept"}))["files"], json!([format!("{folder}/1x/Artboard-1.png")]));
+    s.replace_check = Some(std::sync::Arc::new(|_| true));
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept"}));
+    assert_eq!(r["replaces"], json!(["1x/Artboard-1.png"]));
+    assert!(!r.to_string().contains(&folder));
+    assert_eq!(run(&mut s, &both, json!({"exportPreset": "Kept"}))["replaces"], json!([format!("{folder}/1x/Artboard-1.png")]));
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "zip": true}));
+    assert!(r["replaces"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with(".zip")));
+    assert!(!r.to_string().contains(&folder), "ZIP replacement names also hide the preset folder");
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "folder": folder}));
+    assert_eq!(r["replaces"], json!([format!("{folder}/1x/Artboard-1.png")]), "an explicitly supplied folder stays whole");
+    s.replace_check = None;
     let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "folder": folder, "zip": true}));
     assert!(r["path"].as_str().is_some_and(|p| p.starts_with(&format!("{folder}/")) && p.ends_with(".zip")), "{r}");
 }
@@ -873,7 +1112,28 @@ fn kept_settings_leave_out_a_folder_outside_the_read_root() {
 #[test]
 fn format_settings_apply_to_their_rows_and_rows_win() {
     let mut s = session(1);
-    let px = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgba8().get_pixel(1, 1).0;
+    let px = |png: &[u8]| {
+        craft_image_codecs::decode(png)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8()
+            .get_pixel(1, 1)
+            .0
+    };
     let r = export(
         &mut s,
         json!({"settings": {"png": {"background": "black", "scale": 9, "artboard": 7}, "jpg": {"quality": 5}}, "formats": [{"format": "png"}, {"format": "png", "suffix": "-w", "background": "white"}, {"format": "jpg"}, {"format": "jpg", "quality": 100, "suffix": "-100"}]}),
@@ -1164,6 +1424,41 @@ fn single_file_pdfs_hold_every_chosen_artboard() {
     assert!(s.execute("document.exportForScreens", &json!({"pdfs": "both", "formats": [{"format": "pdf"}]})).is_err());
 }
 
+/// Export PDFs As › Single file holds artboards: with assets, layers or a file per selected object,
+/// whose files each hold one item's art, it is refused (the Example line too) instead of writing
+/// the first item alone under the document's name; Multiple files writes a PDF of each item. The
+/// selection as one file is one PDF either way.
+#[test]
+fn single_file_pdfs_are_refused_for_assets_layers_and_each_object() {
+    let mut s = session(1);
+    s.execute("layer.new", &json!({"name": "Second"})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": 30, "y": 5, "width": 8, "height": 8})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let layers: Vec<u64> = doc.layers.iter().map(|l| l.id.0).collect();
+    let art: Vec<u64> = doc.layers.iter().filter_map(|l| l.children()).flatten().map(|c| c.id.0).collect();
+    assert_eq!((layers.len(), art.len()), (2, 2));
+    let a = s.execute("assets.add", &json!({"ids": [art[0]], "name": "Square"})).unwrap()["assets"][0].as_u64().unwrap();
+    let b = s.execute("assets.add", &json!({"ids": [art[1]], "name": "Dot"})).unwrap()["assets"][0].as_u64().unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    let pdf = json!([{"format": "pdf"}]);
+    for source in [json!({"assets": [a, b]}), json!({"layers": layers}), json!({"selection": "each"})] {
+        let mut p = source.clone();
+        p["formats"] = pdf.clone();
+        p["pdfs"] = json!("multiple");
+        let r = export(&mut s, p.clone());
+        assert_eq!(names(&r).len(), 2, "a PDF each: {:?} ({source})", names(&r));
+        for (name, bytes) in files(&r) {
+            assert_eq!(vectorcraft_pdf::import(&bytes).unwrap().artboards.len(), 1, "{name}");
+        }
+        p["pdfs"] = json!("single");
+        let e = s.execute("document.exportForScreens", &p).unwrap_err().to_string();
+        assert!(e.contains("pdfs `single`"), "{e} ({source})");
+        assert!(super::screens::first_file(&s, &p).is_err(), "{source}");
+    }
+    let r = export(&mut s, json!({"selection": "one", "pdfs": "single", "formats": pdf}));
+    assert_eq!(names(&r), ["Selection.pdf"]);
+}
+
 /// The warnings of reply `r` that name an option the file doesn't read.
 fn unused(r: &Value) -> Vec<String> {
     r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("was not used")).map(str::to_string).collect()
@@ -1252,4 +1547,180 @@ fn an_export_preset_adds_no_notes() {
     s.execute("document.exportPresets.save", &json!({"name": "Mixed", "settings": {"formats": [{"format": "png", "quality": 80}]}})).unwrap();
     let r = export(&mut s, json!({"exportPreset": "Mixed"}));
     assert!(unused(&r).is_empty(), "{r}");
+}
+
+/// Assets, layers and selected objects each write a native, `.ai` or EPS file of their own art:
+/// every piece's file holds its own artboard, named after it, not the first piece's.
+#[test]
+fn each_piece_writes_its_own_native_document() {
+    let mut s = session(1);
+    s.execute("shape.ellipse", &json!({"x": 2, "y": 2, "width": 10, "height": 10})).unwrap();
+    let ids: Vec<u64> = s.doc().unwrap().doc.layers[0].children().unwrap().iter().map(|n| n.id.0).collect();
+    let mut assets = vec![];
+    for (id, name) in ids.iter().zip(["Square", "Circle"]) {
+        assets.push(s.execute("assets.add", &json!({"ids": [id], "name": name})).unwrap()["assets"][0].as_u64().unwrap());
+    }
+    let r = export(&mut s, json!({"assets": assets, "formats": [{"format": "vectorcraft"}, {"format": "eps"}]}));
+    let written = files(&r);
+    assert_eq!(written.len(), 4, "{r}");
+    for (name, bytes) in written {
+        let native = if name.ends_with(".eps") { vectorcraft_eps::native(&bytes).expect("native document") } else { bytes };
+        let doc = vectorcraft_format::load(&native).unwrap();
+        let board = doc.artboards[0].name.clone();
+        assert!(name.contains(&board), "{name} holds the artboard {board}");
+    }
+}
+
+/// With Include Bleed, a native, `.ai` or EPS file of an artboard holds the artboard grown by the
+/// bleed, and no bleed of its own: opened again, a PDF with the document's bleed has the same page
+/// as the export's own PDF row, not one grown by the bleed twice. A Full Document file keeps the
+/// document's bleed around its art's bounds, which Include Bleed doesn't grow.
+#[test]
+fn include_bleed_native_files_hold_the_bleed_once() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    s.execute("document.setup", &json!({"bleed": 9})).unwrap();
+    let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": "pdf"}]}));
+    let [(_, pdf)] = &files(&r)[..] else { panic!("one PDF: {r}") };
+    let [(media, bleed, ..)] = page_sizes(pdf)[..] else { panic!("one page") };
+    let reopened = |name: &str, bytes: &[u8]| -> (Session, Vec<PageSizes>) {
+        let mut t = Session::new();
+        t.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        let r = t.execute("document.exportPdf", &json!({"bleed": {"useDocument": true}, "preserveEditing": false})).unwrap();
+        let pages = page_sizes(&b64(&r));
+        (t, pages)
+    };
+    for format in ["vectorcraft", "ai", "eps"] {
+        let r = export(&mut s, json!({"includeBleed": true, "artboard": 0, "formats": [{"format": format}]}));
+        let [(name, bytes)] = &files(&r)[..] else { panic!("one {format} file: {r}") };
+        let (t, pages) = reopened(name, bytes);
+        let [(m, b, trim, _)] = pages[..] else { panic!("{format}: one page") };
+        assert_eq!((m, b), (media, bleed), "{format}: the page of the PDF row");
+        assert_eq!(trim, bleed, "{format}: the artboard holds the bleed");
+        assert_eq!(t.doc().unwrap().doc.setup.bleed, [0.0; 4], "{format}: no second bleed");
+    }
+    // Full Document: the art's bounds, with the document's bleed around them.
+    let r = export(&mut s, json!({"includeBleed": true, "fullDocument": true, "formats": [{"format": "vectorcraft"}]}));
+    let [(name, bytes)] = &files(&r)[..] else { panic!("one file: {r}") };
+    let (t, _) = reopened(name, bytes);
+    assert_eq!(t.doc().unwrap().doc.setup.bleed, [9.0; 4]);
+}
+
+/// Preparing is not a successful export; completion belongs to its source tab and start order.
+#[test]
+fn prepared_exports_remember_only_successful_settings_in_start_order() {
+    let mut s = session(1);
+    let first_uid = s.active().unwrap().uid;
+    let mut older = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "older-"})).unwrap();
+    let old_settings = older.take_settings().unwrap();
+    let mut newer = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "newer-"})).unwrap();
+    let new_settings = newer.take_settings().unwrap();
+    newer.write(&mut |_, _| Ok(())).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    new_settings.remember(&mut s);
+    assert!(s.active().unwrap().doc.export_settings.is_empty(), "the front tab keeps its settings");
+    assert_eq!(s.document_mut(first_uid).unwrap().doc.export_settings["prefix"], "newer-");
+    older.write(&mut |_, _| Ok(())).unwrap();
+    old_settings.remember(&mut s);
+    assert_eq!(s.document_mut(first_uid).unwrap().doc.export_settings["prefix"], "newer-", "late older completion cannot overwrite newer settings");
+    let mut pending = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pending-"})).unwrap();
+    let pending_settings = pending.take_settings().unwrap();
+    s.execute("assets.settings.set", &json!({"prefix": "chosen-"})).unwrap();
+    pending_settings.remember(&mut s);
+    assert_eq!(s.active().unwrap().doc.export_settings["prefix"], "chosen-", "a newer settings change wins too");
+}
+
+#[test]
+fn prepared_exports_do_not_remember_after_revert_or_close() {
+    for close in [false, true] {
+        let mut s = session(1);
+        let uid = s.active().unwrap().uid;
+        let dir = vectorcraft_testkit::TempDir::new("prepared-settings-revert");
+        s.execute("document.save", &json!({"path": dir.join("saved.vectorcraft").to_string_lossy()})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 3, "width": 4, "height": 5})).unwrap();
+        let mut export = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pending-"})).unwrap();
+        let settings = export.take_settings().unwrap();
+        if close {
+            s.execute("file.close", &json!({})).unwrap();
+        } else {
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        settings.remember(&mut s);
+        assert!(s.document_mut(uid).is_none_or(|st| st.doc.export_settings.is_empty()));
+    }
+}
+
+/// A collision at preparation must not discard settings when the file disappears before writing.
+#[test]
+fn collision_bearing_prepared_exports_keep_settings_until_success() {
+    for fail in [false, true] {
+        let mut s = session(1);
+        let dir = vectorcraft_testkit::TempDir::new("prepared-collision-settings");
+        let path = dir.join("proof-Artboard-1.svg");
+        std::fs::write(&path, b"old picture").unwrap();
+        s.replace_check = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+        let mut export = s
+            .prepare_screen_export(
+                "document.exportForScreens",
+                &json!({
+                    "folder": dir.to_string_lossy(), "formats": [{"format": "svg"}], "prefix": "proof-"
+                }),
+            )
+            .unwrap();
+        assert!(!export.replaced(s.replace_check.as_ref()).is_empty());
+        let settings = export.take_settings().expect("settings survive the preparation collision");
+        assert!(s.active().unwrap().doc.export_settings.is_empty());
+        std::fs::remove_file(path).unwrap();
+        assert!(export.replaced(s.replace_check.as_ref()).is_empty());
+        let result = export.write(&mut |_, _| if fail { Err(EngineError::Other("disk full".into())) } else { Ok(()) });
+        if result.is_ok() {
+            settings.remember(&mut s);
+        }
+        assert_eq!(s.active().unwrap().doc.export_settings.is_empty(), fail);
+        if !fail {
+            assert_eq!(s.active().unwrap().doc.export_settings["prefix"], "proof-");
+        }
+    }
+}
+
+/// An unapproved destination appearing after preflight survives synchronous encoding.
+#[test]
+fn checked_synchronous_exports_preserve_files_created_after_preflight() {
+    for mode in ["late", "approved", "unchecked", "failure"] {
+        let dir = vectorcraft_testkit::TempDir::new("screens-sync-check");
+        let target = dir.join("Artboard-1.svg");
+        let mut s = session(1);
+        if mode != "unchecked" {
+            let late = target.clone();
+            let first = std::sync::atomic::AtomicBool::new(true);
+            s.replace_check = Some(std::sync::Arc::new(move |_| {
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if mode == "failure" {
+                        std::fs::create_dir(&late).unwrap();
+                    } else {
+                        std::fs::write(&late, b"late artwork").unwrap();
+                    }
+                    return false;
+                }
+                mode == "late"
+            }));
+        } else {
+            std::fs::write(&target, b"late artwork").unwrap();
+        }
+        let folder = dir.to_str().unwrap();
+        let r = s.execute("document.exportForScreens", &json!({"folder": folder, "formats": [{"format": "svg"}]}));
+        match mode {
+            "late" => {
+                assert_eq!(r.unwrap()["replaces"], json!([format!("{folder}/Artboard-1.svg")]));
+                assert_eq!(std::fs::read(&target).unwrap(), b"late artwork");
+                assert!(s.doc().unwrap().doc.export_settings.is_empty());
+            }
+            "failure" => {
+                assert!(r.unwrap_err().to_string().contains("Artboard-1.svg"));
+                assert!(target.is_dir());
+            }
+            _ => assert!(std::fs::read_to_string(&target).unwrap().contains("<svg")),
+        }
+    }
 }

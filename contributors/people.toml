@@ -225,3 +225,9 @@ sync_github_name = true
 real_name = "Hassan Nawaz Khan"
 display_name = "Hassan Nawaz Khan"
 sync_github_name = false
+
+[people.Terra854]
+display_name = "Terra854"
+
+[people.technokeys-ai]
+sync_github_name = true

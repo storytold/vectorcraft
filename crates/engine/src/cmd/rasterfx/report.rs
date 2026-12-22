@@ -1,16 +1,82 @@
 //! The PDF export warnings for raster effects whose images the 64 million pixel cap rendered below
 //! the document's raster effects resolution, one per object of the document.
 
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use super::Which;
+use craft_image_codecs::PngCompression;
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+
+use super::{ShadowCache, Which};
 
 pub(super) struct FlattenReport {
     pub which: Which,
+    pub png_compression: PngCompression,
+    pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
+    pub svg_previews: Option<SvgPreviews>,
+}
+
+#[derive(Default)]
+struct PreviewSources {
+    keys: BTreeSet<String>,
+    limited: BTreeSet<String>,
+    placed: BTreeSet<String>,
+    placed_limited: BTreeSet<String>,
+}
+
+impl PreviewSources {
+    fn extend(&mut self, sources: &Self) {
+        self.keys.extend(sources.keys.iter().cloned());
+        self.limited.extend(sources.limited.iter().cloned());
+        self.placed.extend(sources.placed.iter().cloned());
+        self.placed_limited.extend(sources.placed_limited.iter().cloned());
+    }
+}
+
+struct GeneratedPreview {
+    bytes: Arc<Vec<u8>>,
+    sources: Arc<PreviewSources>,
+}
+
+#[derive(Default)]
+pub(in crate::cmd) struct SvgPreviews {
+    generated: BTreeMap<String, GeneratedPreview>,
+    written: RefCell<BTreeSet<String>>,
+    direct: RefCell<PreviewSources>,
+}
+
+impl SvgPreviews {
+    pub(in crate::cmd) fn image_written(&self, doc: &Document, key: &str, blob: &ImageBlob) {
+        if doc.placed_preview_hit_read_limit(key) {
+            self.direct.borrow_mut().placed_limited.insert(key.to_owned());
+        } else if doc.is_placed_preview(key) {
+            self.direct.borrow_mut().placed.insert(key.to_owned());
+        }
+        // Placed documents can have keys of their own with the same spelling.
+        if let Some(generated) = self.generated.get(key)
+            && Arc::ptr_eq(&generated.bytes, &blob.bytes)
+        {
+            self.written.borrow_mut().insert(key.to_owned());
+        }
+    }
+
+    pub(in crate::cmd) fn warn(self, warnings: &mut Vec<String>) {
+        let mut sources = self.direct.into_inner();
+        for key in self.written.into_inner() {
+            if let Some(generated) = self.generated.get(&key) {
+                sources.extend(&generated.sources);
+            }
+        }
+        super::super::links::warn_image_previews(sources.keys.len(), warnings);
+        super::super::links::warn_image_preview_limit(sources.limited.len(), warnings);
+        super::super::place::document::warn_placed_previews(sources.placed.len(), warnings);
+        super::super::place::document::warn_placed_preview_limit(sources.placed_limited.len(), warnings);
+    }
 }
 
 struct Reduction {
@@ -21,12 +87,62 @@ struct Reduction {
 
 impl FlattenReport {
     pub fn new(which: Which, doc: &Document) -> Self {
-        Self { which, requested_ppi: super::effects_scale(doc) * 72.0, reductions: vec![], first_new_id: doc.peek_next_id() }
+        Self {
+            which,
+            png_compression: PngCompression::default(),
+            shadow_cache: None,
+            requested_ppi: super::effects_scale(doc) * 72.0,
+            reductions: vec![],
+            first_new_id: doc.peek_next_id(),
+            svg_previews: None,
+        }
     }
 
-    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution.
+    pub fn track_svg_previews(&mut self, doc: &Document) {
+        if doc.images.values().any(vectorcraft_doc::ImageBlob::is_proxy) || doc.has_placed() {
+            self.svg_previews = Some(Default::default());
+        }
+    }
+
+    pub fn record_svg_previews(&mut self, doc: &Document, source: &Node, images: &[Node]) {
+        let Some(report) = &mut self.svg_previews else { return };
+        let (fallbacks, inputs) = super::super::fonts::rasterized_fallbacks(doc, source);
+        let mut sources = PreviewSources {
+            keys: fallbacks.images,
+            limited: fallbacks.image_read_limit,
+            placed: fallbacks.placed,
+            placed_limited: fallbacks.placed_read_limit,
+        };
+        // A staged Rasterize image can itself be drawn into a subsequent effect image.
+        for input in inputs {
+            if let Some(generated) = report.generated.get(&input) {
+                sources.extend(&generated.sources);
+            }
+        }
+        if sources.keys.is_empty() && sources.limited.is_empty() && sources.placed.is_empty() && sources.placed_limited.is_empty() {
+            return;
+        }
+        let sources = Arc::new(sources);
+        for image in images {
+            image.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind
+                    && let Some(blob) = doc.image_blob(im)
+                {
+                    let entry = GeneratedPreview { bytes: blob.bytes.clone(), sources: sources.clone() };
+                    report.generated.insert(im.key.clone(), entry);
+                }
+            });
+        }
+    }
+
+    /// Note `image` (made for the raster effects of `original`) when the cap lowered its resolution:
+    /// an image, or a group of images of one resolution.
     pub fn record(&mut self, original: &Node, image: &Node) {
-        if let NodeKind::Image(image) = &image.kind {
+        if let NodeKind::Group { children, clip: false } = &image.kind {
+            if let Some(first) = children.first() {
+                self.record(original, first);
+            }
+        } else if let NodeKind::Image(image) = &image.kind {
             let [pixel_size, ..] = image.xf.as_coeffs();
             let achieved_ppi = 72.0 / pixel_size;
             if achieved_ppi + 1e-6 < self.requested_ppi {
@@ -66,11 +182,13 @@ impl FlattenReport {
         lowest
             .into_iter()
             .map(|r| {
-                let name = r.name.map(|name| format!(" ({name})")).unwrap_or_default();
-                format!(
-                    "raster effects on object {}{name}: requested {:.1} ppi, achieved {:.1} ppi due to the 64 million pixel cap",
-                    r.id.0, self.requested_ppi, r.achieved_ppi
-                )
+                // The id and the name are one value of the message, so a catalog can match it.
+                let object = match r.name {
+                    Some(name) => format!("{} ({name})", r.id.0),
+                    None => r.id.0.to_string(),
+                };
+                let (requested, achieved) = (self.requested_ppi, r.achieved_ppi);
+                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the 64 million pixel cap")
             })
             .collect()
     }
@@ -79,8 +197,8 @@ impl FlattenReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Affine;
     use vectorcraft_doc::ImageObject;
-    use vectorcraft_geom::Affine;
 
     fn image(ppi: f64) -> Node {
         Node::new(
@@ -126,5 +244,24 @@ mod tests {
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(&format!("object {}", original.id.0)), "{:?}", warnings);
+    }
+
+    #[test]
+    fn a_warning_names_the_object_by_its_id_and_its_name() {
+        let mut doc = Document::new(100.0, 100.0);
+        doc.raster_effects_ppi = 300.0;
+        let mut named = Node::group(NodeId(7), vec![]);
+        named.name = Some("Logo".into());
+        let unnamed = Node::group(NodeId(8), vec![]);
+        let mut report = FlattenReport::new(Which::All, &doc);
+        report.record(&named, &image(72.0));
+        report.record(&unnamed, &image(150.0));
+        assert_eq!(
+            report.warnings(),
+            [
+                "raster effects on object 7 (Logo): requested 300.0 ppi, achieved 72.0 ppi due to the 64 million pixel cap",
+                "raster effects on object 8: requested 300.0 ppi, achieved 150.0 ppi due to the 64 million pixel cap",
+            ]
+        );
     }
 }

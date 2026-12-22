@@ -3,11 +3,9 @@
 //! Format Specification, version 7.0, §5.3, §5.4 and §6), and the colors they write in place of
 //! the paint they can't hold.
 
-use std::fmt::Write;
-
+use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 use vectorcraft_color::{Color, Gradient};
 use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 
 use crate::ps;
 
@@ -113,20 +111,23 @@ pub(crate) fn as_written(color: Color) -> Color {
     }
 }
 
-/// The RGB values written for `color`, clamped to 0..1: an RGB color's own values (in the working
-/// RGB space, as a reader reads them back), any other color's display RGB.
+/// The RGB values written for `color`, clamped to 0..1, in the working RGB space, as a reader
+/// reads them back: an RGB color's own values, any other color's display RGB converted into the
+/// working RGB space.
 pub(crate) fn rgb_values(color: Color) -> [f32; 3] {
     match color {
         Color::Rgb { r, g, b } => [r, g, b].map(unit),
-        c => c.to_rgb().map(unit),
+        c => vectorcraft_color::cms::active().srgb_to_rgb(c.to_rgb()).map(unit),
     }
 }
 
-/// The average colour of a gradient's stops (in RGB).
+/// The average color of a gradient's stops: the average of their display RGB, as an RGB color in
+/// the working RGB space.
 pub(crate) fn average(g: &Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
     let sum = g.stops.iter().map(|s| s.color.to_rgb()).fold([0.0f32; 3], |a, c| [a[0] + c[0], a[1] + c[1], a[2] + c[2]]);
-    Color::rgb(unit(sum[0] / n), unit(sum[1] / n), unit(sum[2] / n))
+    let [r, green, b] = vectorcraft_color::cms::active().srgb_to_rgb(sum.map(|v| v / n)).map(unit);
+    Color::rgb(r, green, b)
 }
 
 /// The pixels an image's part keeps past the edge of the region that shows it, on each side: as
@@ -178,28 +179,39 @@ pub(crate) fn window_samples(samples: &[u8], w: u32, channels: usize, [x0, y0, x
     out
 }
 
-/// The stroke's width, cap, join, miter limit and dashes: `w J j M d`.
+/// The shortest equivalent dash list the AI reader can hold. Odd lists repeat twice before
+/// dash/gap parity repeats. Keep at most six effective lengths: longer lists can make the
+/// reader reject the entire file (#10476). Compare exactly, so no dash or gap changes length.
+pub(crate) fn dash_pattern(pattern: &[f64]) -> Option<&[f64]> {
+    (1..=pattern.len().min(6))
+        .filter(|n| n % 2 == 0 || *n <= 3)
+        .find(|n| pattern.len().is_multiple_of(*n) && pattern.iter().enumerate().all(|(i, v)| *v == pattern[i % n]))
+        .map(|n| &pattern[..n])
+}
+
+/// Invalid or empty dashes already draw solid; valid dashes need an exact short representation.
+pub(crate) fn dash_fits(st: &StrokeLayer) -> bool {
+    st.dash.as_ref().filter(|d| d.is_dashed()).is_none_or(|d| dash_pattern(&d.pattern).is_some())
+}
+
+/// A plain AI stroke, including the reader's dash-list limit. Other strokes use filled outlines.
+pub(crate) fn plain_stroke(st: &StrokeLayer) -> bool {
+    vectorcraft_effects::stroke::is_plain(st) && dash_fits(st)
+}
+
+/// The stroke's width, cap, join, miter limit and dashes: `w J j M d`. Callers check
+/// [`dash_fits`] first; irreducible longer patterns belong in their outline fallback.
 pub(crate) fn line_style(s: &mut String, st: &StrokeLayer) {
     let cap = match st.cap {
-        LineCap::Butt => 0,
-        LineCap::Round => 1,
-        LineCap::Square => 2,
+        LineCap::Butt => ps::LineCap::Butt,
+        LineCap::Round => ps::LineCap::Round,
+        LineCap::Square => ps::LineCap::Square,
     };
     let join = match st.join {
-        LineJoin::Miter => 0,
-        LineJoin::Round => 1,
-        LineJoin::Bevel => 2,
+        LineJoin::Miter => ps::LineJoin::Miter,
+        LineJoin::Round => ps::LineJoin::Round,
+        LineJoin::Bevel => ps::LineJoin::Bevel,
     };
-    ps::push_num(s, st.width);
-    let _ = write!(s, " w {cap} J {join} j ");
-    ps::push_num(s, if st.miter_limit.is_finite() { st.miter_limit.max(1.0) } else { 10.0 });
-    s.push_str(" M [");
-    let dash = st.dash.as_ref().filter(|d| d.is_dashed());
-    if let Some(d) = dash {
-        ps::push_nums(s, &d.pattern);
-        s.pop();
-    }
-    s.push_str("] ");
-    ps::push_num(s, dash.map_or(0.0, |d| d.offset));
-    s.push_str(" d\n");
+    let dash = st.dash.as_ref().filter(|d| d.is_dashed()).and_then(|d| dash_pattern(&d.pattern).map(|p| (p, d.offset)));
+    ps::push_line_style(s, st.width, cap, join, st.miter_limit, dash);
 }

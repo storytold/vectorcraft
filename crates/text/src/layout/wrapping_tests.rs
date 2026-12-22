@@ -26,6 +26,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             tsume: 0.0,
             sx: 1.0,
             sy: 1.0,
+            spacing_em: face.units_per_em(),
             bshift: 0.0,
             rotation: 0.0,
             ascent: 8.0,
@@ -92,6 +93,7 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
             0,
             4.5,
             &[],
+            36.0,
             0.0,
             Some((&opts, 0.0)),
             Burasagari::None,
@@ -103,12 +105,14 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
             None,
         );
         assert_eq!((end, hyphen), (4, true), "{tag}");
-        let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0 };
+        let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0, balance: false };
         let lines = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &params).expect("every-line composition");
         assert!(lines.iter().any(|(_, hyphen)| *hyphen), "{tag}");
+        assert!(!lines.is_empty());
         assert!(lines.iter().all(|(end, _)| end % 2 == 0), "{tag}: {lines:?}");
         let limited = Params { hyphen_limit: 1, ..params };
         if let Some(lines) = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &limited) {
+            assert!(lines.len() > 1);
             assert!(lines.windows(2).all(|pair| !pair[0].1 || !pair[1].1), "{tag}: {lines:?}");
         }
     }
@@ -172,8 +176,23 @@ fn greedy_wrap_keeps_an_oversized_first_cluster_and_its_source_range() {
     let text = "بَت";
     let glyphs = synthetic_glyphs(&[(0, 4, 2.0, 'ب'), (0, 4, 2.0, 'ب'), (4, 2, 1.0, 'ت')]);
 
-    let (end, hyphenated) =
-        break_line(text, &glyphs, 0, 3.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (end, hyphenated) = break_line(
+        text,
+        &glyphs,
+        0,
+        3.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::Hard,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
 
     assert!(!hyphenated);
     assert_eq!(end, 2, "oversized base-plus-mark cluster must stay together");
@@ -186,8 +205,23 @@ fn greedy_wrap_keeps_an_oversized_cluster_after_a_line_start_atomic() {
     let text = "بَتَث";
     let glyphs = synthetic_glyphs(&[(0, 4, 1.0, 'ب'), (4, 4, 2.0, 'ت'), (4, 4, 2.0, 'ت'), (8, 2, 1.0, 'ث')]);
 
-    let (first_end, _) =
-        break_line(text, &glyphs, 0, 3.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (first_end, _) = break_line(
+        text,
+        &glyphs,
+        0,
+        3.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::Hard,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert_eq!(first_end, 1);
     assert_eq!(source_range(&glyphs, 0, first_end), 0..4);
 
@@ -197,6 +231,7 @@ fn greedy_wrap_keeps_an_oversized_cluster_after_a_line_start_atomic() {
         first_end,
         3.0,
         &[],
+        36.0,
         0.0,
         None,
         Burasagari::None,
@@ -228,11 +263,10 @@ fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
     let levels = bidi.as_ref().map_or(&[][..], |info| &info.levels);
     let mut shaped = Vec::new();
     shape_range(db, text, 0..text.len(), &[(0..text.len(), &style)], &[], &OtFeatures::default(), levels, &mut shaped);
-    let Some(first) = shaped.first() else { return };
+    let first = shaped.first().expect("the text shapes to glyphs");
     let first_end = shaped.iter().take_while(|g| g.byte == first.byte).count();
-    if first.byte != 0 || first_end < 2 || first_end >= shaped.len() {
-        return;
-    }
+    assert_eq!(first.byte, 0, "{}: the first cluster starts the text: {shaped:?}", face.family);
+    assert!(first_end >= 2 && first_end < shaped.len(), "{}: the base and its mark are one cluster of two glyphs: {shaped:?}", face.family);
     // Pick a narrow width that fits glyphs before one positive-advance glyph but not that next
     // glyph. This ensures the old per-glyph loop would have returned inside the first cluster.
     let mut prefix = shaped.first().map_or(0.0, |g| g.adv);
@@ -245,6 +279,7 @@ fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
             None
         }
     });
+    // A face whose mark has no advance gives no width that splits the cluster.
     let Some(width) = width else { return };
 
     let mut object = TextObject::point(Point::ZERO, text, style);
@@ -261,8 +296,23 @@ fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
 fn no_break_keeps_marked_characters_on_one_line() {
     let text = "A B";
     let plain = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 1, 4.0, ' '), (2, 1, 10.0, 'B')]);
-    let (end, hyphen) =
-        break_line(text, &plain, 0, 16.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (end, hyphen) = break_line(
+        text,
+        &plain,
+        0,
+        16.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert!(!hyphen);
     assert_eq!(end, 2, "without the mark the line ends after the space");
 
@@ -270,8 +320,23 @@ fn no_break_keeps_marked_characters_on_one_line() {
     for g in &mut marked {
         g.no_break = true;
     }
-    let (end, hyphen) =
-        break_line(text, &marked, 0, 16.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (end, hyphen) = break_line(
+        text,
+        &marked,
+        0,
+        16.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert!(!hyphen);
     assert_eq!(end, 3, "the marked words stay together even though they are wider than the line");
 
@@ -280,11 +345,41 @@ fn no_break_keeps_marked_characters_on_one_line() {
     let mut glyphs = synthetic_glyphs(&[(0, 1, 8.0, 'A'), (1, 1, 2.0, ' '), (2, 3, 10.0, '日'), (5, 3, 10.0, '本')]);
     glyphs[2].no_break = true;
     glyphs[3].no_break = true;
-    let (end, _) =
-        break_line(text, &glyphs, 0, 22.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (end, _) = break_line(
+        text,
+        &glyphs,
+        0,
+        22.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert_eq!(end, 2, "the marked pair moves to the next line together");
-    let (end, _) =
-        break_line(text, &glyphs, end, 15.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], None);
+    let (end, _) = break_line(
+        text,
+        &glyphs,
+        end,
+        15.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert_eq!(end, 4, "on its own line the pair stays together even when it is wider than the line");
 
     let breaks = candidates(text, &glyphs, None, Kinsoku::None);
@@ -300,12 +395,12 @@ fn word_width_measures_across_a_soft_hyphen_inside_a_no_break_run() {
     for g in &mut glyphs {
         g.sx = 0.001;
     }
-    let plain = breaking::word_width(&glyphs, 0, &[], Kinsoku::None);
+    let plain = breaking::word_width(&glyphs, 0, &[], Kinsoku::None, Burasagari::None);
     assert!(plain < 30.0, "without the mark the word ends at the soft hyphen: {plain}");
     for g in &mut glyphs {
         g.no_break = true;
     }
-    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None);
+    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None, Burasagari::None);
     assert!((marked - 30.0).abs() < 1e-9, "the marked run is measured whole: {marked}");
 }
 
@@ -317,7 +412,7 @@ fn word_width_stops_at_a_forced_line_break() {
     for g in &mut glyphs {
         g.no_break = true;
     }
-    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None);
+    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None, Burasagari::None);
     assert!((marked - 10.0).abs() < 1e-9, "the marked run ends at the forced line break: {marked}");
 
     let mut glyphs = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 2, 0.0, '\u{00ad}'), (3, 3, 5.0, '\u{2028}'), (6, 1, 10.0, 'B')]);
@@ -325,12 +420,12 @@ fn word_width_stops_at_a_forced_line_break() {
     for g in &mut glyphs {
         g.sx = 0.001;
     }
-    let plain = breaking::word_width(&glyphs, 0, &[], Kinsoku::None);
+    let plain = breaking::word_width(&glyphs, 0, &[], Kinsoku::None, Burasagari::None);
     assert!((plain - 10.0).abs() < 1e-9, "no hyphen before the forced line break: {plain}");
     for g in &mut glyphs {
         g.no_break = true;
     }
-    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None);
+    let marked = breaking::word_width(&glyphs, 0, &[], Kinsoku::None, Burasagari::None);
     assert!((marked - 10.0).abs() < 1e-9, "the marked run ends at the forced line break: {marked}");
 }
 
@@ -354,7 +449,7 @@ fn full_width(text: &str) -> Vec<SGlyph> {
 fn kinsoku_shori_type_pushes_a_closing_bracket_in_or_out() {
     use KinsokuShoriType::{PushInFirst, PushOutFirst, PushOutOnly};
     let hung = |text: &str, width: f64, kinsoku: Kinsoku, ty: KinsokuShoriType, hanging: bool| {
-        break_line(text, &full_width(text), 0, width, &[], 0.0, None, Burasagari::None, kinsoku, ty, hanging, false, &[], None).0
+        break_line(text, &full_width(text), 0, width, &[], 36.0, 0.0, None, Burasagari::None, kinsoku, ty, hanging, false, &[], None).0
     };
     let end = |text: &str, width: f64, kinsoku: Kinsoku, ty: KinsokuShoriType| hung(text, width, kinsoku, ty, false);
     let text = "一二三四五六七八九十一二三四五」六";
@@ -419,8 +514,9 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     let mixed = "一二三א五六七八九十一二三四五」六";
     let mut glyphs = full_width(mixed);
     glyphs[3].level = unicode_bidi::Level::rtl();
-    let mixed_end =
-        |ty: KinsokuShoriType| break_line(mixed, &glyphs, 0, 150.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0;
+    let mixed_end = |ty: KinsokuShoriType| {
+        break_line(mixed, &glyphs, 0, 150.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0
+    };
     assert_eq!(mixed_end(PushInFirst), 14, "right-to-left text on the line: 五 is pushed out with 」");
     assert_eq!(mixed_end(PushOutOnly), 14);
 
@@ -431,8 +527,9 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     for g in &mut glyphs {
         g.sy *= 2.0;
     }
-    let tall_end =
-        |ty: KinsokuShoriType| break_line(tall, &glyphs, 0, 50.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0;
+    let tall_end = |ty: KinsokuShoriType| {
+        break_line(tall, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], None).0
+    };
     assert_eq!(tall_end(PushInFirst), 4, "Vertical Scale does not widen the gaps: 五 is pushed out with 」");
 
     // No gap closes inside a shaped cluster. 二 is two glyphs here, so the line has five gaps to
@@ -441,8 +538,9 @@ fn kinsoku_shori_type_counts_the_gaps_that_close() {
     glyphs[1].adv = 5.0;
     let half = glyphs[1].clone();
     glyphs.insert(2, half);
-    let split_end =
-        |width: f64| break_line(tall, &glyphs, 0, width, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, PushInFirst, false, false, &[], None).0;
+    let split_end = |width: f64| {
+        break_line(tall, &glyphs, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, PushInFirst, false, false, &[], None).0
+    };
     assert_eq!(split_end(54.0), 5, "五 is pushed out with 」");
     assert_eq!(split_end(55.0), 7, "five gaps close by 5 pt: 」 is pushed in");
 }
@@ -456,7 +554,24 @@ fn kinsoku_shori_type_counts_no_gap_at_a_format_control() {
     let mut glyphs = full_width(text);
     glyphs[2].adv = 0.0;
     let end = |width: f64| {
-        break_line(text, &glyphs, 0, width, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, KinsokuShoriType::PushInFirst, false, false, &[], None).0
+        break_line(
+            text,
+            &glyphs,
+            0,
+            width,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::Hard,
+            KinsokuShoriType::PushInFirst,
+            false,
+            false,
+            &[],
+            None,
+        )
+        .0
     };
     assert_eq!(end(54.0), 5, "五 is pushed out with 」");
     assert_eq!(end(55.0), 7, "five gaps close by 5 pt: 」 is pushed in");
@@ -472,8 +587,23 @@ fn a_tabbed_line_ends_at_the_latest_break_that_fits_as_drawn() {
     // Breaks after the spaces end the line before glyphs 4, 6 and 8; the paragraph ends at 9.
     let drawn_fits = |end: usize, _hyphenated: bool| end == 4 || end == 8;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(text, &glyphs, 0, 100.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        text,
+        &glyphs,
+        0,
+        100.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (8, false));
 }
 
@@ -496,6 +626,7 @@ fn a_tabbed_burasagari_mark_hangs_only_at_the_drawn_end_of_a_fitting_line() {
             0,
             55.0,
             &[],
+            36.0,
             0.0,
             None,
             Burasagari::Standard,
@@ -533,7 +664,23 @@ fn a_burasagari_mark_kept_with_the_next_character_does_not_hang() {
     let specs: Vec<_> = text.char_indices().map(|(byte, ch)| (byte, ch.len_utf8(), 10.0, ch)).collect();
     let mut glyphs = synthetic_glyphs(&specs);
     let end = |glyphs: &[SGlyph]| {
-        break_line(text, glyphs, 0, 25.0, &[], 0.0, None, Burasagari::Standard, Kinsoku::Hard, KinsokuShoriType::PushOutOnly, false, false, &[], None)
+        break_line(
+            text,
+            glyphs,
+            0,
+            25.0,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::Standard,
+            Kinsoku::Hard,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            &[],
+            None,
+        )
     };
     assert_eq!(end(&glyphs), (3, false), "alone, 。 overflows by 5 pt and hangs");
     glyphs[2].no_break = true;
@@ -554,15 +701,30 @@ fn push_in_leaves_a_tabbed_right_to_left_line_to_push_out() {
     let all_fit = |_end: usize, _hyphenated: bool| true;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&all_fit);
     // 」 (glyph 7) ends 72 pt along, 5 pt past the measure: five gaps close by 1 pt each.
-    let end = |ty| break_line(tabbed, &glyphs, 0, 67.0, &tabs, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], fits);
+    let end = |ty| break_line(tabbed, &glyphs, 0, 67.0, &tabs, 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, &[], fits);
     for ty in [KinsokuShoriType::PushInFirst, KinsokuShoriType::PushOutFirst, KinsokuShoriType::PushOutOnly] {
         assert_eq!(end(ty), (6, false), "{ty:?}: 五 is pushed out with 」");
     }
     let plain = "ax一二三四五」六";
     let mut glyphs = full_width(plain);
     glyphs[1].adv = 2.0;
-    let pushed =
-        break_line(plain, &glyphs, 0, 67.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, KinsokuShoriType::PushInFirst, false, false, &[], None);
+    let pushed = break_line(
+        plain,
+        &glyphs,
+        0,
+        67.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::Hard,
+        KinsokuShoriType::PushInFirst,
+        false,
+        false,
+        &[],
+        None,
+    );
     assert_eq!(pushed, (8, false), "without the tab and right-to-left text, 」 is pushed in");
 }
 
@@ -577,8 +739,23 @@ fn a_long_tabbed_line_ends_at_the_latest_plain_break_that_fits_as_drawn() {
     let glyphs = synthetic_glyphs(&specs);
     let drawn_fits = |end: usize, hyphenated: bool| !hyphenated && end <= 606;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 1e6, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        1e6,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (606, false));
 }
 
@@ -600,6 +777,7 @@ fn a_tabbed_line_that_fits_as_drawn_stays_whole_past_many_clusters() {
         0,
         600.0,
         &tabs,
+        36.0,
         0.0,
         None,
         Burasagari::None,
@@ -626,8 +804,23 @@ fn a_tabbed_line_stops_reading_where_its_tabs_reach_past_the_frame() {
         end <= 4
     };
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 100.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        100.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (4, false));
     assert!(furthest.get() < 100, "measured up to glyph {}", furthest.get());
 }
@@ -653,6 +846,7 @@ fn a_tab_to_a_stop_past_the_frame_stops_the_line_reading() {
         0,
         100.0,
         &tabs,
+        36.0,
         0.0,
         None,
         Burasagari::None,
@@ -688,6 +882,7 @@ fn a_tabbed_line_ends_at_the_latest_hyphenation_point_that_fits_as_drawn() {
         0,
         600.0,
         &[],
+        36.0,
         0.0,
         Some((&opts, 0.0)),
         Burasagari::None,
@@ -709,8 +904,23 @@ fn a_negative_advance_after_a_tab_keeps_a_fitting_line_whole() {
     let glyphs = synthetic_glyphs(&[(0, 1, 1.0, 'a'), (1, 1, 1.0, '\t'), (2, 1, -20.0, 'b')]);
     let drawn_fits = |_end: usize, _hyphenated: bool| true;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(text, &glyphs, 0, 30.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        text,
+        &glyphs,
+        0,
+        30.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (3, false));
     // Two right tabs can align on the same stop when the text after the second steps back: the
     // second tab does not reach the next stop.
@@ -724,6 +934,7 @@ fn a_negative_advance_after_a_tab_keeps_a_fitting_line_whole() {
         0,
         200.0,
         &tabs,
+        36.0,
         0.0,
         None,
         Burasagari::None,
@@ -772,8 +983,23 @@ fn a_tabbed_line_stepping_back_stops_reading_past_its_overflow() {
         end <= 10
     };
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 30.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        30.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (9, false));
     // 1,024 breaks past the overflow at `y`: the break before glyph 6 + 3 × 1,023.
     assert_eq!(furthest.get(), 3075, "read up to glyph {} of {}", furthest.get(), glyphs.len());
@@ -792,6 +1018,7 @@ fn a_tabbed_line_stepping_back_ends_at_the_latest_break_read_that_fits() {
             0,
             30.0,
             &[],
+            36.0,
             0.0,
             None,
             Burasagari::None,
@@ -831,8 +1058,23 @@ fn a_tabbed_line_stepping_back_ends_at_a_final_soft_hyphen_without_a_hyphen() {
     let len = glyphs.len();
     let drawn_fits = |end: usize, _hyphenated: bool| end <= 10 || end == len;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 30.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        30.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (len, false));
 }
 
@@ -857,8 +1099,23 @@ fn a_tabbed_line_stepping_back_keeps_a_forced_break_after_its_last_break_read() 
     assert_eq!(glyphs[3075].ch, '\u{2028}');
     let drawn_fits = |end: usize, _hyphenated: bool| end <= 10 || end >= 3075;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 30.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        30.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (3076, false));
 }
 
@@ -871,13 +1128,13 @@ fn a_tab_to_a_default_or_left_stop_reads_no_text_after_it() {
     let read = std::cell::Cell::new(0usize);
     let rest = || glyphs[2..].iter().inspect(|_| read.set(read.get() + 1));
     let left = [TabStop { position: 100.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
-    assert_eq!(tab_advance(&[], 0.0, 1.0, rest()).0, 35.0);
-    assert_eq!(tab_advance(&left, 0.0, 1.0, rest()).0, 99.0);
+    assert_eq!(tab_advance(&[], 36.0, 0.0, 1.0, rest()).0, 35.0);
+    assert_eq!(tab_advance(&left, 36.0, 0.0, 1.0, rest()).0, 99.0);
     assert_eq!(read.get(), 0, "read {} glyphs after the tab", read.get());
     // A right stop reads up to the next tab and aligns that text on the stop.
     let right = [TabStop { position: 100.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }];
     let short = synthetic_glyphs(&[(0, 1, 2.0, 'b'), (1, 1, 3.0, 'b'), (2, 1, 0.0, '\t'), (3, 1, 7.0, 'b')]);
-    assert_eq!(tab_advance(&right, 0.0, 1.0, short.iter()).0, 94.0);
+    assert_eq!(tab_advance(&right, 36.0, 0.0, 1.0, short.iter()).0, 94.0);
 }
 
 /// A long tabbed line with a glyph that steps back ends at the latest break that fits as drawn, even
@@ -890,8 +1147,23 @@ fn a_long_tabbed_line_that_steps_back_ends_at_the_latest_break_that_fits_as_draw
     let glyphs = synthetic_glyphs(&specs);
     let drawn_fits = |end: usize, _hyphenated: bool| end <= 10 || end == 200;
     let fits: Option<&dyn Fn(usize, bool) -> bool> = Some(&drawn_fits);
-    let ended =
-        break_line(&text, &glyphs, 0, 1e6, &[], 0.0, None, Burasagari::None, Kinsoku::None, KinsokuShoriType::PushOutOnly, false, false, &[], fits);
+    let ended = break_line(
+        &text,
+        &glyphs,
+        0,
+        1e6,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::None,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        fits,
+    );
     assert_eq!(ended, (200, false));
 }
 
@@ -916,6 +1188,7 @@ fn a_tabbed_line_that_steps_back_ends_at_the_latest_hyphenation_point_that_fits_
         0,
         600.0,
         &[],
+        36.0,
         0.0,
         Some((&opts, 0.0)),
         Burasagari::None,
@@ -940,7 +1213,7 @@ fn greedy_wrap_counts_the_narrower_line_end() {
     let mut credit = vec![0.0; glyphs.len()];
     credit[3] = 5.0;
     let end = |glyphs: &[SGlyph], width: f64, burasagari: Burasagari, line_end: &[f64]| {
-        break_line(text, glyphs, 0, width, &[], 0.0, None, burasagari, Kinsoku::Hard, PushOutOnly, false, false, line_end, None).0
+        break_line(text, glyphs, 0, width, &[], 36.0, 0.0, None, burasagari, Kinsoku::Hard, PushOutOnly, false, false, line_end, None).0
     };
     assert_eq!(end(&glyphs, 35.0, Burasagari::None, &credit), 4, "」 half width fits");
     assert_eq!(end(&glyphs, 35.0, Burasagari::None, &[]), 2, "」 full width does not: 三 goes with it");
@@ -956,7 +1229,7 @@ fn greedy_wrap_counts_the_narrower_line_end() {
     let comma = "一二三、";
     let glyphs = full_width(comma);
     let end = |line_end: &[f64]| {
-        break_line(comma, &glyphs, 0, 25.0, &[], 0.0, None, Burasagari::Standard, Kinsoku::Hard, PushOutOnly, false, false, line_end, None).0
+        break_line(comma, &glyphs, 0, 25.0, &[], 36.0, 0.0, None, Burasagari::Standard, Kinsoku::Hard, PushOutOnly, false, false, line_end, None).0
     };
     assert_eq!(end(&[0.0, 0.0, 5.0, 0.0]), 2);
 
@@ -965,7 +1238,7 @@ fn greedy_wrap_counts_the_narrower_line_end() {
     let pushed = "一二三四」。六";
     let glyphs = full_width(pushed);
     let end = |ty: KinsokuShoriType, line_end: &[f64]| {
-        break_line(pushed, &glyphs, 0, 50.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, line_end, None).0
+        break_line(pushed, &glyphs, 0, 50.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, ty, false, false, line_end, None).0
     };
     let stop = [0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0];
     assert_eq!(end(PushInFirst, &stop), 6, "。 is pushed in");
@@ -975,7 +1248,7 @@ fn greedy_wrap_counts_the_narrower_line_end() {
     let pushed = format!("{}二」「四", "一".repeat(10));
     let glyphs = full_width(&pushed);
     let end = |line_end: &[f64]| {
-        break_line(&pushed, &glyphs, 0, 130.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutFirst, false, false, line_end, None).0
+        break_line(&pushed, &glyphs, 0, 130.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutFirst, false, false, line_end, None).0
     };
     let mut bracket = vec![0.0; glyphs.len()];
     bracket[11] = 5.0;
@@ -989,7 +1262,7 @@ fn greedy_wrap_counts_the_narrower_line_end() {
     let half = glyphs[2].clone();
     glyphs.insert(3, half);
     let end = |line_end: &[f64]| {
-        break_line(text, &glyphs, 0, 26.0, &[], 0.0, None, Burasagari::None, Kinsoku::None, PushOutOnly, false, false, line_end, None).0
+        break_line(text, &glyphs, 0, 26.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::None, PushOutOnly, false, false, line_end, None).0
     };
     assert_eq!(end(&[0.0, 0.0, 4.0, 0.0]), 2, "the cluster stays whole and goes to the next line");
     assert_eq!(end(&[0.0, 0.0, 0.0, 4.0]), 4, "its last glyph's credit keeps it on the line");
@@ -1003,7 +1276,7 @@ fn composition_counts_the_narrower_line_end() {
     let text = "一二三」四五六";
     let glyphs = full_width(text);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let lines =
         |width: f64, end_credit: &dyn Fn(usize) -> f64, cands: &[Breakpoint]| compose(&glyphs, &|_| width, &|_| 0.0, end_credit, cands, &[], &params);
     let half = |t: usize| if t == 4 { 5.0 } else { 0.0 };
@@ -1050,7 +1323,7 @@ fn composition_with_a_measure_from_the_lines_above() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let with = |calls: usize, full_after: usize| {
         let mut measure = Measured { width: 50.0, calls, full_after };
         crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params)
@@ -1090,7 +1363,7 @@ fn composition_tries_a_longer_line_that_gets_more_room() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" is 30 wide and does not fit 25; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Widening { narrow: 25.0, wide: 100.0, from: 4 };
     let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
@@ -1125,7 +1398,7 @@ fn composition_tries_a_longer_line_after_one_that_cannot_be_set() {
     let text = "가나다 라마바";
     let glyphs = korean(text, false);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" finds no room; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Unplaced { wide: 100.0, from: 4 };
     let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
@@ -1141,6 +1414,7 @@ fn a_further_span_is_measured_across_the_height_of_its_line() {
     use std::rc::Rc;
     let frame = Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1);
     let wrap = |r: Rect| vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
         path: PathData::from_bezpath(&r.to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     };
@@ -1203,6 +1477,7 @@ fn a_further_span_is_left_to_a_line_its_leading_sets_there() {
     use std::rc::Rc;
     let frame = Rect::new(0.0, 0.0, 400.0, 400.0).to_path(0.1);
     let wraps = [vectorcraft_doc::WrapShape {
+        member_ends: Vec::new(),
         path: PathData::from_bezpath(&Rect::new(180.0, 0.0, 220.0, 400.0).to_path(0.1)),
         wrap: vectorcraft_doc::TextWrap { offset: 0.0, invert: false },
     }];
@@ -1272,7 +1547,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
     ]);
     let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
     let para = ParaStyle::default();
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let pen = |search: Rc<Budget>| breaking::Pen {
         regions: Some(&regions),
         ri: 0,
@@ -1312,6 +1587,58 @@ fn shaped_composition_searches_share_the_frame_budget() {
     assert_eq!(three.steps_left.get(), breaking::MAX_TOTAL_STEPS, "the layout's own steps");
 }
 
+/// The every-line composer places a line where its first word fits, and measures that word by the
+/// paragraph's custom Kinsoku set: with A in the set's Cannot End Line, the first word of `A BC`
+/// runs past the space to the end, so the line `A` skips the frame's 20 pt top and takes the
+/// 50 pt band below it. Without the set the word is `A` alone and the top holds it.
+#[test]
+fn shaped_first_word_uses_the_custom_kinsoku_set() {
+    use super::shaped::{Budget, Shaped};
+    use crate::composer::Measure;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let text = "A BC";
+    let glyphs = full_width(text);
+    let set = custom_set("", "A", "", &[]);
+    assert_eq!(breaking::word_width(&glyphs, 0, &[], breaking::KinsokuRules::Custom(&set), Burasagari::None), 40.0);
+    assert_eq!(breaking::word_width(&glyphs, 0, &[], Kinsoku::Hard, Burasagari::None), 10.0);
+    // 20 pt wide down to 40 pt, and 50 pt wide below.
+    let frame = BezPath::from_vec(vec![
+        PathEl::MoveTo((0.0, 0.0).into()),
+        PathEl::LineTo((20.0, 0.0).into()),
+        PathEl::LineTo((20.0, 40.0).into()),
+        PathEl::LineTo((50.0, 40.0).into()),
+        PathEl::LineTo((50.0, 120.0).into()),
+        PathEl::LineTo((0.0, 120.0).into()),
+        PathEl::ClosePath,
+    ]);
+    let regions = region::Region::cells(&frame, &LayoutOptions::default(), &[]);
+    let pen = breaking::Pen {
+        regions: Some(&regions),
+        ri: 0,
+        prev: None,
+        pending: 0.0,
+        fb: FirstBaseline::Ascent,
+        fb_min: 0.0,
+        queued: vec![],
+        above: Default::default(),
+        model: LeadingModel::default(),
+        next_top: None,
+        no_room_for: f64::INFINITY,
+        steps_left: Rc::new(Cell::new(breaking::MAX_TOTAL_STEPS)),
+        search: Rc::new(Budget::default()),
+    };
+    let first_line = |para: &ParaStyle| {
+        let mut measure = Shaped::new(&glyphs, &[], para, &|_| 0.0, false, false, &pen);
+        let state = measure.first();
+        measure.line(&state, 0, 1).ok().flatten().map(|(width, _)| width)
+    };
+    let hard = ParaStyle { kinsoku: Kinsoku::Hard, ..ParaStyle::default() };
+    let custom = ParaStyle { kinsoku_set: Some(Arc::new(set)), ..hard.clone() };
+    assert_eq!(first_line(&hard), Some(20.0), "the frame's top holds the word A");
+    assert_eq!(first_line(&custom), Some(50.0), "the word A BC needs the band below");
+}
+
 /// The glyphs of `text`, each 10 pt wide, with Korean words kept whole unless `anywhere` (Korean
 /// Line Break Anywhere on).
 fn korean(text: &str, anywhere: bool) -> Vec<SGlyph> {
@@ -1329,7 +1656,7 @@ fn korean_words_break_at_spaces_unless_line_break_anywhere() {
     use KinsokuShoriType::PushOutOnly;
     let text = "가나다 라마바";
     let greedy = |g: &[SGlyph], width: f64| {
-        break_line(text, g, 0, width, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0
+        break_line(text, g, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0
     };
     let ends = |g: &[SGlyph]| candidates(text, g, None, Kinsoku::Hard).iter().map(|b| b.end).collect::<Vec<_>>();
     // 50 pt holds "가나다 라" and not "가나다 라마".
@@ -1337,19 +1664,20 @@ fn korean_words_break_at_spaces_unless_line_break_anywhere() {
     assert_eq!(greedy(&korean(text, true), 50.0), 5, "on: the line ends after 라");
     assert_eq!(ends(&korean(text, false)), [4]);
     assert_eq!(ends(&korean(text, true)), [1, 2, 4, 5, 6]);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let off = korean(text, false);
     let cands = candidates(text, &off, None, Kinsoku::Hard);
     assert_eq!(compose(&off, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(4, false), (7, false)]));
     // The first word is measured whole, as the line loop measures it.
-    assert_eq!(breaking::word_width(&off, 0, &[], Kinsoku::Hard), 30.0);
-    assert_eq!(breaking::word_width(&korean(text, true), 0, &[], Kinsoku::Hard), 10.0);
+    assert_eq!(breaking::word_width(&off, 0, &[], Kinsoku::Hard, Burasagari::None), 30.0);
+    assert_eq!(breaking::word_width(&korean(text, true), 0, &[], Kinsoku::Hard, Burasagari::None), 10.0);
     // A word wider than the line still breaks, at the syllable that overflows.
     assert_eq!(greedy(&korean("가나다라마바", false), 25.0), 2);
     // A soft return still ends the line.
     let soft = "가나\u{2028}다라";
     assert_eq!(
-        break_line(soft, &korean(soft, false), 0, 100.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0,
+        break_line(soft, &korean(soft, false), 0, 100.0, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None)
+            .0,
         3
     );
 }
@@ -1370,8 +1698,24 @@ fn korean_words_keep_their_letters_and_break_after_punctuation() {
     for g in &mut glyphs[1..3] {
         g.no_break = true;
     }
-    let end =
-        break_line(text, &glyphs, 0, 25.0, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, KinsokuShoriType::PushOutOnly, false, false, &[], None).0;
+    let end = break_line(
+        text,
+        &glyphs,
+        0,
+        25.0,
+        &[],
+        36.0,
+        0.0,
+        None,
+        Burasagari::None,
+        Kinsoku::Hard,
+        KinsokuShoriType::PushOutOnly,
+        false,
+        false,
+        &[],
+        None,
+    )
+    .0;
     assert_eq!(end, 1, "No Break keeps 나다 together");
 }
 
@@ -1390,6 +1734,7 @@ fn korean_words_take_no_hyphen() {
             0,
             25.0,
             &[],
+            36.0,
             0.0,
             Some((&opts, 0.0)),
             Burasagari::None,
@@ -1401,7 +1746,8 @@ fn korean_words_take_no_hyphen() {
             None,
         );
         assert_eq!(line, (2, false));
-        assert!(candidates(text, &glyphs, Some(&opts), Kinsoku::Hard).iter().all(|b| b.hyphen == 0.0));
+        let breaks = candidates(text, &glyphs, Some(&opts), Kinsoku::Hard);
+        assert!(breaks.is_empty(), "a Korean word has no internal break candidates");
     });
     // Nor between the Latin letters of a word that also holds Hangul.
     let text = "가나foobar";
@@ -1445,13 +1791,13 @@ fn bunri_kinshi_keeps_jlreq_pairs_in_both_composers() {
     assert_eq!((marked("……‥‥〳〵〴〵"), marked("—\u{2028}—"), marked("—〵"), marked("〵〳")), (4, 0, 0, 0));
     // 35 pt holds "あい—" and not "あい——".
     let greedy = |g: &[SGlyph], width: f64| {
-        break_line(text, g, 0, width, &[], 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0
+        break_line(text, g, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0
     };
     assert_eq!(greedy(&pairs(text, false), 35.0), 3, "off: the line ends between the dashes");
     assert_eq!(greedy(&pairs(text, true), 35.0), 2, "on: both dashes go to the next line");
-    assert_eq!(breaking::word_width(&pairs("——あ", true), 0, &[], Kinsoku::Hard), 20.0);
-    assert_eq!(breaking::word_width(&pairs("——あ", false), 0, &[], Kinsoku::Hard), 10.0);
-    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0 };
+    assert_eq!(breaking::word_width(&pairs("——あ", true), 0, &[], Kinsoku::Hard, Burasagari::None), 20.0);
+    assert_eq!(breaking::word_width(&pairs("——あ", false), 0, &[], Kinsoku::Hard, Burasagari::None), 10.0);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let on = pairs("あい——う", true);
     let cands = candidates("あい——う", &on, None, Kinsoku::Hard);
     assert_eq!(compose(&on, &|_| 35.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(2, false), (5, false)]));
@@ -1464,7 +1810,7 @@ fn bunri_kinshi_keeps_jlreq_pairs_in_both_composers() {
 fn bunri_kinshi_progresses_with_an_overlong_pair_and_no_break() {
     use KinsokuShoriType::{PushInFirst, PushOutFirst, PushOutOnly};
     let line = |text: &str, g: &[SGlyph], i: usize, width: f64, kinsoku: Kinsoku, ty: KinsokuShoriType| {
-        break_line(text, g, i, width, &[], 0.0, None, Burasagari::None, kinsoku, ty, false, false, &[], None).0
+        break_line(text, g, i, width, &[], 36.0, 0.0, None, Burasagari::None, kinsoku, ty, false, false, &[], None).0
     };
     let text = "——あ";
     assert_eq!(line(text, &pairs(text, true), 0, 15.0, Kinsoku::Hard, PushOutOnly), 2, "the pair overflows the line whole");
@@ -1500,6 +1846,258 @@ fn bunri_kinshi_progresses_with_an_overlong_pair_and_no_break() {
     assert_eq!(line(text, &pairs(text, true), 0, 46.5, Kinsoku::Hard, PushInFirst), 3);
 }
 
+/// A custom Kinsoku Shori set (Type › Kinsoku Shori Settings…) with these categories.
+fn custom_set(cannot_start: &str, cannot_end: &str, hanging: &str, inseparable: &[&str]) -> vectorcraft_doc::KinsokuSet {
+    let mut set = vectorcraft_doc::KinsokuSet {
+        name: "Custom".into(),
+        cannot_start: cannot_start.chars().collect(),
+        cannot_end: cannot_end.chars().collect(),
+        hanging: hanging.chars().collect(),
+        inseparable: inseparable.iter().map(|s| s.to_string()).collect(),
+    };
+    set.normalize();
+    set
+}
+
+/// New Set from Hard or Soft starts with their characters: a custom set made from either breaks
+/// every line where it does, in both composers, with every Kinsoku Shori Type and with and without
+/// Burasagari, and keeps the same inseparable pairs with Bunri-Kinshi. One made from None is empty.
+#[test]
+fn a_set_made_from_hard_or_soft_breaks_lines_as_they_do() {
+    use KinsokuShoriType::{PushInFirst, PushOutFirst, PushOutOnly};
+    let texts = ["一二三四五六七八九十一二三四五」六", "あカッー々ャ「か」、。（雅）", "あい——う〳〵え……ｶｯｰ", "一二三四(五六)ab\u{201c}c\u{201d}。"];
+    for base in [Kinsoku::Hard, Kinsoku::Soft] {
+        let set = crate::shape::kinsoku_set_from(base, "From");
+        let custom = breaking::KinsokuRules::Custom(&set);
+        for text in texts {
+            let mut built_in = full_width(text);
+            crate::shape::keep_inseparable_pairs(text, &mut built_in);
+            let mut own = full_width(text);
+            crate::shape::keep_inseparable_sequences(text, &mut own, &set.inseparable);
+            let kept = |g: &[SGlyph]| g.iter().map(|g| g.keeps_next).collect::<Vec<_>>();
+            assert_eq!(kept(&built_in), kept(&own), "{base:?} {text}");
+            let ends = |c: Vec<Breakpoint>| c.iter().map(|b| b.end).collect::<Vec<_>>();
+            assert_eq!(ends(candidates(text, &built_in, None, base)), ends(candidates(text, &own, None, custom)), "{base:?} {text}");
+            for ty in [PushInFirst, PushOutFirst, PushOutOnly] {
+                for burasagari in [Burasagari::None, Burasagari::Standard] {
+                    for width in (15..=160).step_by(5).map(f64::from) {
+                        let at = |g: &[SGlyph], k: breaking::KinsokuRules<'_>| {
+                            break_line(text, g, 0, width, &[], 36.0, 0.0, None, burasagari, k, ty, false, false, &[], None).0
+                        };
+                        assert_eq!(at(&built_in, base.into()), at(&own, custom), "{base:?} {ty:?} {burasagari:?} {width} {text}");
+                    }
+                }
+            }
+        }
+    }
+    let empty = crate::shape::kinsoku_set_from(Kinsoku::None, "Empty");
+    assert!(empty.cannot_start.is_empty() && empty.cannot_end.is_empty() && empty.hanging.is_empty() && empty.inseparable.is_empty());
+}
+
+/// A custom set keeps its own Cannot Start Line characters off a line's start and its Cannot End
+/// Line characters off its end, and lets every other character start or end one: here 四 never
+/// starts a line and 三 never ends one, while 」, which Hard keeps off a line's start, may start
+/// one with an empty set.
+#[test]
+fn a_custom_set_keeps_its_own_characters_off_line_ends() {
+    use KinsokuShoriType::PushOutOnly;
+    let end = |text: &str, width: f64, k: breaking::KinsokuRules<'_>| {
+        break_line(text, &full_width(text), 0, width, &[], 36.0, 0.0, None, Burasagari::None, k, PushOutOnly, false, false, &[], None).0
+    };
+    let text = "一二三四五六";
+    let start = custom_set("四", "", "", &[]);
+    let finish = custom_set("", "三", "", &[]);
+    let empty = custom_set("", "", "", &[]);
+    assert_eq!(end(text, 35.0, Kinsoku::Hard.into()), 3);
+    assert_eq!(end(text, 35.0, breaking::KinsokuRules::Custom(&start)), 2, "四 does not start the next line");
+    assert_eq!(end(text, 35.0, breaking::KinsokuRules::Custom(&finish)), 2, "三 does not end the line");
+    let bracket = "一二三」四";
+    assert_eq!(end(bracket, 35.0, Kinsoku::Hard.into()), 2, "Hard keeps 」 off the next line's start");
+    assert_eq!(end(bracket, 35.0, breaking::KinsokuRules::Custom(&empty)), 3, "the empty set lets 」 start it");
+    // A space after 三 is not drawn at the end of the line, so a break after it would still end
+    // the line with 三.
+    let spaced = "一二三 四";
+    assert_eq!(end(spaced, 35.0, breaking::KinsokuRules::Custom(&finish)), 2, "三 does not end the line before a space");
+    assert_eq!(end(spaced, 35.0, breaking::KinsokuRules::Custom(&empty)), 4);
+    let ends = candidates(text, &full_width(text), None, breaking::KinsokuRules::Custom(&start)).iter().map(|b| b.end).collect::<Vec<_>>();
+    assert_eq!(ends, [1, 2, 4, 5]);
+}
+
+/// The least room a word needs ([`breaking::word_width`]) runs past spaces where kinsoku allows no
+/// break after them, to the first break [`break_line`] may take: after 「 or a custom set's 三 with
+/// spaces after it, and before a 」 that follows a space. Where the break after the space is
+/// allowed, the word still ends before the space.
+#[test]
+fn word_width_runs_past_spaces_kinsoku_does_not_break_after() {
+    use KinsokuShoriType::PushOutOnly;
+    let finish = custom_set("", "三", "", &[]);
+    let empty = custom_set("", "", "", &[]);
+    for (text, k, word) in [
+        ("「 四五", breaking::KinsokuRules::from(Kinsoku::Hard), 30.0),
+        ("「  四五", Kinsoku::Hard.into(), 40.0),
+        ("a 」二", Kinsoku::Hard.into(), 30.0),
+        ("三 四五", breaking::KinsokuRules::Custom(&finish), 30.0),
+        ("三 四五", breaking::KinsokuRules::Custom(&empty), 10.0),
+        ("一 二三", Kinsoku::Hard.into(), 10.0),
+    ] {
+        let g = full_width(text);
+        assert_eq!(breaking::word_width(&g, 0, &[], k, Burasagari::None), word, "{text}");
+        // In a measure that wide, break_line's first line is that word, drawn without the spaces
+        // at its end.
+        let mut end = break_line(text, &g, 0, word, &[], 36.0, 0.0, None, Burasagari::None, k, PushOutOnly, false, false, &[], None).0;
+        while end > 0 && g[end - 1].is_space() {
+            end -= 1;
+        }
+        assert_eq!(g[..end].iter().map(|h| h.adv).sum::<f64>(), word, "{text}");
+    }
+    // A No Break run of spaces after 「 longer than the glyphs a word is measured over stops the
+    // measure there.
+    let long: String = std::iter::once('「').chain(std::iter::repeat_n(' ', 2000)).chain(['四']).collect();
+    let mut g = full_width(&long);
+    for h in g.iter_mut().skip(1) {
+        h.no_break = true;
+    }
+    assert_eq!(breaking::word_width(&g, 0, &[], Kinsoku::Hard, Burasagari::None), 10240.0);
+}
+
+/// Soft and a set made from it choose the same composer: small kana and the prolonged sound mark,
+/// which Soft lets start a line, do not send a paragraph that pushes in to the single-line
+/// composer with either, while Hard, which keeps them off a line's start, does.
+#[test]
+fn soft_and_a_set_made_from_it_push_in_the_same_characters() {
+    use KinsokuShoriType::{PushInFirst, PushOutOnly};
+    let glyphs = full_width("あゃいーう");
+    let para = |kinsoku: Kinsoku, own: bool, kinsoku_type: KinsokuShoriType| ParaStyle {
+        kinsoku,
+        kinsoku_set: own.then(|| Arc::new(crate::shape::kinsoku_set_from(kinsoku, "From"))),
+        kinsoku_type,
+        ..ParaStyle::default()
+    };
+    assert!(!flow::may_push_in(&para(Kinsoku::Soft, false, PushInFirst), &glyphs), "built-in Soft");
+    assert!(!flow::may_push_in(&para(Kinsoku::Soft, true, PushInFirst), &glyphs), "a set made from Soft");
+    assert!(flow::may_push_in(&para(Kinsoku::Hard, false, PushInFirst), &glyphs), "built-in Hard");
+    assert!(flow::may_push_in(&para(Kinsoku::Hard, true, PushInFirst), &glyphs), "a set made from Hard");
+    assert!(!flow::may_push_in(&para(Kinsoku::Hard, false, PushOutOnly), &glyphs), "Push Out Only");
+    let bracket = full_width("あい」う");
+    assert!(flow::may_push_in(&para(Kinsoku::Soft, false, PushInFirst), &bracket), "Soft keeps 」 off a line's start");
+}
+
+/// With Burasagari, a custom set hangs its own Hanging Punctuation and not the comma and full stop
+/// the built-in sets hang: 、 hangs outside a full line with Hard and with a set that lists it; with
+/// a set that lists only ! it starts the next line, while ! hangs.
+#[test]
+fn a_custom_set_hangs_its_own_hanging_punctuation() {
+    use KinsokuShoriType::PushOutOnly;
+    let end = |text: &str, k: breaking::KinsokuRules<'_>| {
+        break_line(text, &full_width(text), 0, 30.0, &[], 36.0, 0.0, None, Burasagari::Standard, k, PushOutOnly, false, false, &[], None).0
+    };
+    let comma = custom_set("", "", "、", &[]);
+    let bang = custom_set("", "", "!", &[]);
+    assert_eq!(end("一二三、四", Kinsoku::Hard.into()), 4);
+    assert_eq!(end("一二三、四", breaking::KinsokuRules::Custom(&comma)), 4, "、 hangs");
+    assert_eq!(end("一二三、四", breaking::KinsokuRules::Custom(&bang)), 3, "、 does not hang");
+    assert_eq!(end("一二三!四", breaking::KinsokuRules::Custom(&bang)), 4, "! hangs");
+    // In a wider line where ! fits, the line still ends after it.
+    let text = "一二三!四";
+    let wide = |b: Burasagari| {
+        break_line(
+            text,
+            &full_width(text),
+            0,
+            40.0,
+            &[],
+            36.0,
+            0.0,
+            None,
+            b,
+            breaking::KinsokuRules::Custom(&bang),
+            PushOutOnly,
+            false,
+            false,
+            &[],
+            None,
+        )
+        .0
+    };
+    assert_eq!(wide(Burasagari::Standard), 4, "! fits and ends the line");
+    assert_eq!(wide(Burasagari::None), 3, "without Burasagari ! does not hang, and no line ends after it");
+    // The first word, which places a line in a frame of uneven width, ends after ! as the line may.
+    let word = |b: Burasagari| breaking::word_width(&full_width("AB!CD"), 0, &[], breaking::KinsokuRules::Custom(&bang), b);
+    assert_eq!(word(Burasagari::Standard), 30.0);
+    assert_eq!(word(Burasagari::None), 50.0);
+    // A hanging character that starts an inseparable sequence kept with Bunri-Kinshi does not hang
+    // the rest of the sequence with it: the sequence goes to the next line.
+    let joined = custom_set("", "", "!", &["!あ"]);
+    let text = "一二三!あい";
+    let mut g = full_width(text);
+    crate::shape::keep_inseparable_sequences(text, &mut g, &joined.inseparable);
+    let rules = breaking::KinsokuRules::Custom(&joined);
+    assert_eq!(break_line(text, &g, 0, 30.0, &[], 36.0, 0.0, None, Burasagari::Standard, rules, PushOutOnly, false, false, &[], None).0, 3);
+    // A hanging character drawn with two glyphs does not hang: the line's geometry hangs only one
+    // glyph, so the other would stay past the measure. 三 goes to the next line with it.
+    let text = "一二三、四";
+    let mut g = full_width(text);
+    g[3].adv = 5.0;
+    g.insert(3, g[3].clone());
+    assert_eq!(break_line(text, &g, 0, 30.0, &[], 36.0, 0.0, None, Burasagari::Standard, Kinsoku::Hard, PushOutOnly, false, false, &[], None).0, 2);
+    let g = full_width("、!");
+    assert!(breaking::hangs(&g[1], breaking::KinsokuRules::Custom(&bang)) && !breaking::hangs(&g[0], breaking::KinsokuRules::Custom(&bang)));
+}
+
+/// Bunri-Kinshi with a custom set: a line never breaks inside one of its inseparable sequences,
+/// which may be longer than a pair and may overlap, and the built-in pairs are kept only when the
+/// set lists them.
+#[test]
+fn a_custom_set_keeps_its_inseparable_sequences_on_one_line() {
+    let marked = |text: &str, sequences: &[&str]| {
+        let mut g = full_width(text);
+        crate::shape::keep_inseparable_sequences(text, &mut g, &sequences.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        g.iter().map(|g| g.keeps_next).collect::<Vec<_>>()
+    };
+    assert_eq!(marked("かあいうえ", &["あいう"]), [false, true, true, false, false]);
+    assert_eq!(marked("あいうえお", &["あい", "いう"]), [true, true, false, false, false], "overlapping sequences chain");
+    assert_eq!(marked("あ——い", &["あい"]), [false; 4], "the built-in pairs are not kept by a set without them");
+    assert_eq!(marked("", &["あい"]), Vec::<bool>::new());
+    assert_eq!(marked("あいうえお", &["あい", "あいうえ"]), [true, true, true, false, false], "the longer of two sequences that start alike");
+    assert_eq!(marked("あいう", &["あい", "あいか"]), [true, false, false], "the shorter where only it is found");
+    // A set at the category limit whose sequences all start with one character.
+    let many: Vec<String> = (0..2047u32).filter_map(|k| char::from_u32(0x4E00 + k)).map(|c| ['あ', c].iter().collect()).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).chain(["あい"]).collect();
+    assert_eq!(marked("あいあ一う", &many), [true, false, true, false, false]);
+    let text = "かあいうえ";
+    let set = custom_set("", "", "", &["あいう"]);
+    let mut g = full_width(text);
+    crate::shape::keep_inseparable_sequences(text, &mut g, &set.inseparable);
+    let ends = candidates(text, &g, None, breaking::KinsokuRules::Custom(&set)).iter().map(|b| b.end).collect::<Vec<_>>();
+    assert_eq!(ends, [1, 4]);
+}
+
+/// Bunri-Kinshi with a custom set compares at most 15 texts with the set's sequences for each
+/// character of a paragraph, however many sequences start with one character: 2048 sequences of
+/// 2 characters cost one lookup at each place, 256 of 16 characters cost 15, and a sequence longer
+/// than a set holds is not looked for.
+#[test]
+fn inseparable_sequences_cost_a_bounded_number_of_lookups() {
+    let lookups = |text: &str, sequences: &[String]| {
+        let mut g = full_width(text);
+        crate::shape::SEQUENCE_LOOKUPS.with(|n| n.set(0));
+        crate::shape::keep_inseparable_sequences(text, &mut g, sequences);
+        (crate::shape::SEQUENCE_LOOKUPS.with(std::cell::Cell::get), g.iter().filter(|g| g.keeps_next).count())
+    };
+    // A place n characters from the paragraph's end looks up min(n, 16) - 1 texts.
+    let cost = |chars: usize, longest: usize| (1..=chars).map(|n| n.min(longest) - 1).sum::<usize>();
+    let text = "あ".repeat(1000);
+    let pairs: Vec<String> = (0..2048u32).filter_map(|k| char::from_u32(0x4E00 + k)).map(|c| ['あ', c].iter().collect()).collect();
+    assert_eq!(lookups(&text, &pairs), (999, 0));
+    let long: Vec<String> = (0..256u32).filter_map(|k| char::from_u32(0x4E00 + k)).map(|c| format!("{}{c}", "あ".repeat(15))).collect();
+    assert_eq!(lookups(&text, &long), (cost(1000, 16), 0));
+    assert!(cost(1000, 16) <= 1000 * 15);
+    let mut found = long.clone();
+    found.push("あ".repeat(16));
+    assert_eq!(lookups(&"あ".repeat(16), &found), (cost(16, 16), 15));
+    assert_eq!(lookups(&"あ".repeat(17), &["あ".repeat(17)]), (cost(17, 16), 0), "17 characters are never found");
+}
+
 /// Justification adds no gap between two glyphs of one warichu block, whichever of them is drawn
 /// first: right to left, the block's first glyph (the one that starts it) is drawn after the
 /// others. Between glyphs of two blocks, the gap stays.
@@ -1524,4 +2122,63 @@ fn justification_adds_no_gap_inside_a_warichu_block_drawn_right_to_left() {
         assert!(flow::is_letter_gap(1, &[], (&after, &begun), 0, &glyphs, false), "{first}{second}");
         assert_eq!(flow::is_cjk_gap(1, &[], (&after, &begun), 0, &glyphs), first == '漢', "{first}{second}");
     }
+}
+
+/// Accepted tiny grids and stops near the numeric limit keep layout positions finite.
+#[test]
+fn implicit_tabs_keep_extreme_intervals_finite() {
+    for (interval, x) in [(1e-308, 12.0), (f64::MIN_POSITIVE, 36.0), (1e308, 1.5e308), (36.0, 12.0)] {
+        let (advance, leader) = tab_advance(&[], interval, 0.0, x, std::iter::empty());
+        assert!(advance.is_finite() && advance > 0.0, "{interval}: {advance}");
+        assert!((x + advance).is_finite() && x + advance > x);
+        assert!(leader.is_empty());
+    }
+}
+
+/// Repeated fractional default stops always move forward, including past explicit stops.
+#[test]
+fn implicit_tabs_advance_after_fractional_stops() {
+    use vectorcraft_doc::{TabAlign, TabStop};
+    for interval in [46.8, 36.0, 0.1] {
+        let mut x = 0.0;
+        for _ in 0..30 {
+            let advance = tab_advance(&[], interval, 0.0, x, std::iter::empty()).0;
+            assert!(advance > interval * 0.99, "{interval} at {x}: {advance}");
+            x += advance;
+        }
+        let tabs = [TabStop { position: x, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        assert!(tab_advance(&tabs, interval, 0.0, x, std::iter::empty()).0 > 0.0);
+    }
+}
+
+/// Extreme implicit grids after explicit stops must not make a fitting line overflow.
+#[test]
+fn implicit_tabs_keep_line_break_bounds_finite() {
+    use vectorcraft_doc::{TabAlign, TabStop};
+    for (text, position, interval, width) in [("a\tb\tc", 12.0, 1e-308, 40.0), ("a\tb\tc\td", 1e308, 1e308, 1.6e308)] {
+        let glyphs = full_width(text);
+        let tabs = [TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let fits = |_: usize, _: bool| true;
+        let line = break_line(
+            text,
+            &glyphs,
+            0,
+            width,
+            &tabs,
+            interval,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::None,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            &[],
+            Some(&fits),
+        );
+        assert_eq!(line, (glyphs.len(), false));
+    }
+    // At the largest finite position there is no later finite stop to emit.
+    let (advance, _) = tab_advance(&[], 36.0, 0.0, f64::MAX, std::iter::empty());
+    assert_eq!(advance, 0.0);
 }

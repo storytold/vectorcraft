@@ -1,31 +1,106 @@
+use craft::font_catalog::{FaceInfo, Match, Source};
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::MetadataProvider;
 #[cfg(not(target_arch = "wasm32"))]
 use super::PathBuf;
-use super::build::{instanced, style_distance, style_italic, style_weight};
-use super::cache::Catalog;
+use super::build::{StyleAsked, answers_style, instanced, rank_order, style_distance};
+#[cfg(not(target_arch = "wasm32"))]
+use super::face::file_stamp;
 use super::face::{FALLBACK_FAMILY, FontFace, MAX_LIVE_INSTANCES, Variation, VariationAxis};
 use super::glyph_pen::{FlipPen, svg_drawn};
 #[cfg(not(target_arch = "wasm32"))]
 use super::names::SYSTEM_FALLBACKS;
 use super::names::{norm, norm_chars, script_families};
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{enumerate_faces, font_files};
-use super::traits::{Alias, FontMatch, FontTraits};
-use super::{
-    Arc, BezPath, CANONICAL_CACHE_MAX, Color, ColourContent, DrawSettings, FontDb, GlyphId, GlyphImage, MetadataProvider, NEXT_ID, OUTLINE_CACHE_MAX,
-    Ordering, Size,
-};
+use super::scan::{enumerate_faces, file_face_names, font_files};
+use super::traits::{Alias, FontMatch, FontTraits, regular_rank};
+use super::{Arc, BezPath, CANONICAL_CACHE_MAX, Color, ColourContent, FontDb, GlyphImage, NEXT_ID, OUTLINE_CACHE_MAX, Ordering};
+
+fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
+    matches!(&n.kind, vectorcraft_doc::NodeKind::Text(t) if t.file_fonts.is_some())
+        || n.extras().mask.as_ref().is_some_and(|mask| has_file_fonts(&mask.art))
+        || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
+}
 
 /// The most faces [`FontDb::postscript_faces`] gives, and the most families it loads.
 const MAX_POSTSCRIPT_FACES: usize = 16;
 
+/// Keeps `other`'s variable flag in `traits`, and its likeness when it is nearer an upright
+/// Regular.
+fn merge_traits(traits: &mut FontTraits, other: &FontTraits) {
+    traits.variable |= other.variable;
+    if regular_rank(&other.likeness) < regular_rank(&traits.likeness) {
+        traits.likeness = other.likeness;
+    }
+}
+
+/// A family's traits from its `loaded` faces with its `installed` ones merged in, or either alone.
+fn with_installed(loaded: Option<FontTraits>, installed: Option<FontTraits>) -> FontTraits {
+    match (loaded, installed) {
+        (Some(mut traits), Some(found)) => {
+            merge_traits(&mut traits, &found);
+            traits
+        }
+        (loaded, installed) => loaded.or(installed).unwrap_or_default(),
+    }
+}
+
+/// The traits of the loaded faces of each family, or of `only` that family, keyed by the family's
+/// name in ASCII lowercase: the first face's, with the other faces merged in ([`merge_traits`]).
+fn loaded_traits(faces: &[Arc<FontFace>], only: Option<&str>) -> std::collections::HashMap<String, FontTraits> {
+    let mut found = std::collections::HashMap::<String, FontTraits>::new();
+    for f in faces.iter().filter(|f| only.is_none_or(|o| f.family.eq_ignore_ascii_case(o))) {
+        match found.entry(f.family.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(f.traits);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => merge_traits(e.get_mut(), &f.traits),
+        }
+    }
+    found
+}
+
 impl FontDb {
+    /// The traits of the installed `family`: variable when any of its faces is; the rest those
+    /// of its face nearest an upright Regular ([`regular_rank`]), read from the tables of that
+    /// face's file as the face's own when loaded, without loading it. `None` when it isn't
+    /// installed, and on wasm.
+    // PLAN: decision q358 C reads these from the catalog's scan records. `FaceInfo::family_class` and `panose` give the class's OS/2 inputs, but not the names, Unicode ranges and Thai characters `FontTraits::of` (traits.rs) also reads, nor the x-height, cap height, average width and italic angle of `FontLikeness`; once the records carry those, this reads `FaceInfo` and the file read goes.
+    fn installed_traits(&self, family: &str) -> Option<FontTraits> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = family;
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let faces = self.catalog().styles(family);
+            let off = |f: &craft::font_catalog::FaceInfo| (f.italic, (f.weight - 400.0).abs());
+            let nearest = faces.iter().min_by(|a, b| {
+                let ((ai, aw), (bi, bw)) = (off(a), off(b));
+                ai.cmp(&bi).then(aw.total_cmp(&bw))
+            })?;
+            let read = file_face_names(nearest.path.as_deref()?);
+            let mut traits =
+                read.iter().filter(|s| s.family.eq_ignore_ascii_case(&nearest.family)).map(|s| s.traits).min_by_key(|t| regular_rank(&t.likeness))?;
+            traits.variable = faces.iter().any(|f| f.variable);
+            Some(traits)
+        }
+    }
+
+    /// Is `family` an installed family's own name (any ASCII case)?
+    fn is_installed(&self, family: &str) -> bool {
+        self.catalog().family(family).is_some_and(|f| f.eq_ignore_ascii_case(family))
+    }
+
     /// The family's own name and the style for a name given in a document: any of a family's
     /// names (`ヒラギノ角ゴシック` is Hiragino Sans), a legacy family name (`Hiragino Sans W6` with its
     /// legacy style names the W6 face), a full name (name ID 4) or a PostScript name
     /// (`HiraginoSans-W6`, as PDF and `.ai` files name fonts). Case and anything but letters and
     /// digits are ignored. An unknown name is returned unchanged.
     pub fn canonical(&self, family: &str, style: &str) -> (String, String) {
-        if self.is_loaded(family) || self.read_catalog().contains_key(&family.to_ascii_lowercase()) {
+        if self.is_loaded(family) || self.is_installed(family) {
             return (family.to_string(), style.to_string());
         }
         // The lock is held until the answer is kept, and [`FontDb::changed`] waits for it: an
@@ -47,25 +122,26 @@ impl FontDb {
     /// family among the loaded faces' and the installed fonts' other names.
     fn canonical_alias(&self, family: &str, style: &str) -> (String, String) {
         let key = norm(family);
-        let mut found: Vec<Alias> =
+        let found: Vec<Alias> =
             self.read_faces().iter().flat_map(|f| Alias::of(&f.family, &f.style, &f.keys)).filter(|(k, _)| *k == key).map(|(_, a)| a).collect();
-        if let Some(v) = self.aliases.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            found.extend(v.iter().cloned());
-        }
+        // The installed face the name gives: by a family name in its family, by a legacy family
+        // name with its legacy style, by a full or PostScript name whatever the style.
+        let installed = self.catalog().resolve(family, style);
         let ns = norm(style);
         // A family and style split from a PostScript name by an importer that didn't have the font
         // (`Honoka-Mincho` → Honoka, Mincho): once it is installed, the face of that PostScript
         // name, which is its own family and style (ほのか明朝, Regular).
-        if found.is_empty() && !ns.is_empty() {
+        if found.is_empty() && installed.is_none() && !ns.is_empty() {
             let joined = format!("{key}{ns}");
             let face = |a: &Alias| a.paired.is_none() && a.style.is_some();
-            let ps =
-                self.read_faces().iter().flat_map(|f| Alias::of(&f.family, &f.style, &f.keys)).find(|(k, a)| *k == joined && face(a)).map(|(_, a)| a);
-            let ps = ps.or_else(|| {
-                self.aliases.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&joined).and_then(|v| v.iter().find(|a| face(a)).cloned())
-            });
-            if let Some(a) = ps {
-                return (a.family, a.style.unwrap_or_else(|| style.to_string()));
+            let ps = self
+                .read_faces()
+                .iter()
+                .flat_map(|f| Alias::of(&f.family, &f.style, &f.keys))
+                .find(|(k, a)| *k == joined && face(a))
+                .map(|(_, a)| (a.family, a.style.unwrap_or_else(|| style.to_string())));
+            if let Some(answer) = ps.or_else(|| self.cataloged_postscript(&joined).map(|f| (f.family, f.style))) {
+                return answer;
             }
         }
         // A family name keeps the style asked for; a legacy pair names its face; a full or
@@ -73,37 +149,90 @@ impl FontDb {
         if let Some(a) = found.iter().find(|a| a.style.is_none()) {
             return (a.family.clone(), style.to_string());
         }
+        if let Some(installed_family) = self.catalog().family(family) {
+            return (installed_family, style.to_string());
+        }
         if let Some(a) = found.iter().find(|a| a.paired.as_ref().is_some_and(|p| *p == ns) || a.paired.is_none()) {
             return (a.family.clone(), a.style.clone().unwrap_or_else(|| style.to_string()));
         }
-        match found.first() {
-            Some(a) => (a.family.clone(), style.to_string()),
-            None => (family.to_string(), style.to_string()),
+        match (installed, found.first()) {
+            (Some((face, Match::Exact)), _) => (face.family, face.style),
+            (_, Some(a)) => (a.family.clone(), style.to_string()),
+            // A legacy family name whose legacy style isn't the one asked for: the face of the
+            // PostScript name it reads as, if any, else its family in the style asked for.
+            (Some((face, _)), None) => match self.cataloged_postscript(family) {
+                Some(named) => (named.family, named.style),
+                None => (face.family, style.to_string()),
+            },
+            (None, None) => (family.to_string(), style.to_string()),
         }
     }
 
     /// The kind of `family` (whether it sets Japanese, its class), for font menu filters: from a
-    /// loaded face, else from the system font scan. Variable when any of its faces, loaded or
-    /// scanned, is: a family may install static files beside a variable one. Cheap: no font file
-    /// is read, and a loaded family doesn't start the scan. A composite font takes its base font's.
+    /// loaded face, else from the installed fonts. Variable when any of its faces, loaded or
+    /// installed, is: a family may install static files beside a variable one. No font is loaded:
+    /// of an installed family, the tables of the file of its face nearest Regular are read, and a
+    /// loaded family doesn't start the scan. A composite font takes its base font's. Its likeness
+    /// is the one of its face nearest an upright Regular, loaded or installed.
     pub fn family_traits(&self, family: &str) -> FontTraits {
         if let Some((base, _)) = self.composite_base(family) {
             return self.family_traits(&base);
         }
-        let loaded = {
-            let faces = self.read_faces();
-            let mut of_family = faces.iter().filter(|f| f.family.eq_ignore_ascii_case(family));
-            of_family.next().map(|first| FontTraits { variable: first.traits.variable || of_family.any(|f| f.traits.variable), ..first.traits })
-        };
-        let scanned = |catalog: &Catalog| catalog.get(&family.to_ascii_lowercase()).and_then(|c| c.traits);
-        match loaded {
-            None => scanned(&self.read_catalog()).unwrap_or_default(),
-            Some(traits) if traits.variable => traits,
-            Some(traits) => {
-                let variable = scanned(&self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner)).is_some_and(|t| t.variable);
-                FontTraits { variable, ..traits }
-            }
+        let loaded = loaded_traits(&self.read_faces(), Some(family)).remove(&family.to_ascii_lowercase());
+        // Of a loaded family, what the scan found once it has run, without starting it.
+        let installed = if loaded.is_none() || self.catalog.is_ready() { self.installed_traits(family) } else { None };
+        with_installed(loaded, installed)
+    }
+
+    /// The name [`family_traits`](Self::family_traits) takes `family`'s traits by, in ASCII
+    /// lowercase: a composite font's base font's.
+    fn traits_key(&self, family: &str) -> String {
+        match self.composite_base(family) {
+            Some((base, _)) => self.traits_key(&base),
+            None => family.to_ascii_lowercase(),
         }
+    }
+
+    /// `families` ordered by how alike they look to `family` (Show Similar Fonts): `family` itself
+    /// first when listed, then the families that set the same script as it (Japanese, Thai or
+    /// neither, as [`FontTraits`] tells), then the others, each group nearest first by
+    /// [`FontLikeness::distance`](super::FontLikeness::distance) of their
+    /// [`family_traits`](Self::family_traits), a family of another kind ([`FontTraits::class`])
+    /// counting 2 further. A family that shares none of those numbers with `family` comes after
+    /// every family that shares one in its group. Families equally far keep their order in
+    /// `families`. Loads no font, as `family_traits` does not.
+    pub fn similar_families(&self, family: &str, families: &[String]) -> Vec<String> {
+        let base = self.family_traits(family);
+        let script = |t: &FontTraits| {
+            if t.japanese {
+                0
+            } else if t.thai {
+                1
+            } else {
+                2
+            }
+        };
+        // Every family's traits from one pass over the loaded faces and the installed fonts, as
+        // `family_traits` finds them; composite fonts are resolved before any lock is held.
+        let keys: Vec<String> = families.iter().map(|f| self.traits_key(f)).collect();
+        let loaded = loaded_traits(&self.read_faces(), None);
+        // Only loaded families: what the scan found once it has run, without starting it.
+        let installed = keys.iter().any(|k| !loaded.contains_key(k)) || self.catalog.is_ready();
+        let mut keyed: Vec<(bool, f32, &String)> = families
+            .iter()
+            .zip(&keys)
+            .map(|(f, key)| {
+                let traits = with_installed(loaded.get(key).copied(), if installed { self.installed_traits(key) } else { None });
+                let d = if f.eq_ignore_ascii_case(family) {
+                    -1.0
+                } else {
+                    base.likeness.distance(&traits.likeness) + if traits.class == base.class { 0.0 } else { 2.0 }
+                };
+                (script(&traits) != script(&base), d, f)
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        keyed.into_iter().map(|(_, _, f)| f.clone()).collect()
     }
 
     /// [`face`](Self::face) by any of the family's names ([`canonical`](Self::canonical)), and how
@@ -116,7 +245,7 @@ impl FontDb {
         let f = self.face(&family, &style)?;
         let m = if !f.family.eq_ignore_ascii_case(&family) {
             FontMatch::Missing
-        } else if norm(&f.style) == norm(&style) || f.keys.styles.contains(&norm(&style)) {
+        } else if answers_style(&f.style, &style) || f.keys.styles.contains(&norm(&style)) {
             FontMatch::Exact
         } else {
             FontMatch::Style
@@ -135,12 +264,8 @@ impl FontDb {
         if let Some(f) = loaded(self) {
             return Some(f);
         }
-        self.ensure_catalog();
-        let face = self.aliases.read().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|v| {
-            v.iter().find(|a| a.paired.is_none() && a.style.is_some()).map(|a| (a.family.clone(), a.style.clone().unwrap_or_default()))
-        });
-        let (family, style) = face?;
-        self.face(&family, &style)?;
+        let face = self.cataloged_postscript(name)?;
+        self.face(&face.family, &face.style)?;
         loaded(self)
     }
 
@@ -154,11 +279,10 @@ impl FontDb {
         let Some(first) = self.find_postscript(name) else { return vec![] };
         let key = norm(name);
         let mut families: Vec<String> = vec![first.family.clone()];
-        if let Some(v) = self.aliases.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            for a in v.iter().filter(|a| a.paired.is_none() && a.style.is_some()) {
-                if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|f| f.eq_ignore_ascii_case(&a.family)) {
-                    families.push(a.family.clone());
-                }
+        let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
+        for f in self.catalog().faces().iter().filter(named) {
+            if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
+                families.push(f.family.clone());
             }
         }
         for family in &families {
@@ -175,25 +299,61 @@ impl FontDb {
     /// case). Documents name fonts this way, and a family can hold hyphens
     /// ("Rounded-X-Mplus-1c-black" is Rounded-X M+ 1c, black), so the name can't be split.
     pub fn by_postscript_name(&self, name: &str) -> Option<(String, String)> {
-        self.ensure_catalog();
-        self.postscript.read().unwrap_or_else(|e| e.into_inner()).get(&norm(name)).cloned()
+        self.cataloged_postscript(name).map(|f| (f.family, f.style))
     }
 
-    /// Load the files of the installed `family`, adding all their faces at once
-    /// ([`Self::add_fonts`]). Returns whether the family is loaded now: by this call, or by another
+    /// The cataloged face of PostScript name `name`: an installed face before a bundled face of another family with the
+    /// same name, as the installed faces alone answered before the bundled ones were cataloged.
+    fn cataloged_postscript(&self, name: &str) -> Option<FaceInfo> {
+        let catalog = self.catalog();
+        let face = catalog.by_postscript_name(name)?;
+        if face.source != Source::Bundled {
+            return Some(face);
+        }
+        let key = norm(name);
+        let named = |f: &&FaceInfo| f.source != Source::Bundled && f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
+        Some(catalog.faces().iter().find(named).cloned().unwrap_or(face))
+    }
+
+    /// Load the files of the installed `family`, every cataloged version of its faces included,
+    /// adding all their faces at once ([`Self::add_fonts`]). Returns whether the family is loaded now: by this call, or by another
     /// thread meanwhile.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_cataloged(&self, family: &str) -> bool {
-        let mut paths: Vec<PathBuf> =
-            self.read_catalog().get(&family.to_ascii_lowercase()).map(|c| c.faces.iter().map(|cf| cf.path.clone()).collect()).unwrap_or_default();
-        paths.sort();
-        paths.dedup();
-        let files = paths.into_iter().flat_map(|p| font_files(&p).into_iter().map(move |data| (data, Some(p.clone()))));
-        self.add_fonts(files) > 0 || self.is_loaded(family)
+        self.read_cataloged(family).0
     }
 
-    /// Resolve a family + style to a face, falling back to the closest style of the family, then to
-    /// Source Sans 3 Regular. Installed system fonts are found by name whatever ran before. `None`
+    /// [`Self::load_cataloged`], and whether every file it looked at gave bytes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_cataloged(&self, family: &str) -> (bool, bool) {
+        let unread = std::cell::Cell::new(false);
+        let unread_ref = &unread;
+        let catalog = self.catalog();
+        let faces = catalog.styles(family);
+        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
+        paths.sort();
+        paths.dedup();
+        // Each file's size and time are read before its bytes, so a file written meanwhile is seen
+        // as changed by the next rescan ([`FontDb::load_system_fonts`]). A file that gives no bytes
+        // (removed or no longer readable since the stamp) still has its stamp checked, with no bytes:
+        // when it changed, none of the family's faces join and the next lookup reads the files again.
+        let files = paths.into_iter().flat_map(|p| {
+            let stamp = file_stamp(&p);
+            #[cfg(test)]
+            super::traits::file_stamped(&p);
+            let mut read = font_files(&p);
+            if read.is_empty() {
+                unread_ref.set(true);
+                read.push(Vec::new());
+            }
+            read.into_iter().map(move |data| (data, Some(p.clone()), stamp))
+        });
+        let loaded = self.add_fonts(files) > 0 || self.is_loaded(family);
+        (loaded, !unread.get())
+    }
+
+    /// Resolve a family + style to a face, falling back to the closest style of the family,
+    /// then to an installed metric substitute on Linux, then to Source Sans 3. `None`
     /// only if no font at all is loaded (the bundled fonts failed to parse, or were left out with
     /// the `bundled-fonts` feature and none was added), in which case text has no glyphs. A
     /// composite font gives its base font's face ([`Self::composite_base`]).
@@ -203,6 +363,18 @@ impl FontDb {
         }
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
+        let found = self.named_face(family, style);
+        #[cfg(target_os = "linux")]
+        let found =
+            found.or_else(|| craft::font_catalog::metric_family_candidates(family).iter().find_map(|candidate| self.named_face(candidate, style)));
+        found
+            .or_else(|| self.find(FALLBACK_FAMILY, style))
+            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
+            .or_else(|| self.read_faces().first().cloned())
+    }
+
+    /// Find a canonical family and its best style without substituting another family.
+    fn named_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let found = self.find(family, style);
         if found.as_ref().is_some_and(|f| norm(&f.style) == norm(style)) {
             return found;
@@ -211,16 +383,22 @@ impl FontDb {
         // whether or not this call loaded it: another thread may have just done so (then this
         // load adds nothing, but the face is there).
         #[cfg(not(target_arch = "wasm32"))]
-        if found.is_none() || self.is_cataloged(family, style) {
-            self.load_cataloged(family);
-            if let Some(f) = self.find(family, style) {
-                return Some(f);
+        {
+            if found.is_none() || self.is_cataloged(family, style) {
+                self.load_cataloged(family);
+                if let Some(f) = self.find(family, style) {
+                    return Some(f);
+                }
+            } else if found.as_ref().is_some_and(|f| self.nearer_installed(family, style, f)) {
+                // A loaded face stands in, but an installed one ranks nearer: this thread reads the
+                // family's files, as above, and records them as read once they were.
+                self.load_family_for_style(family);
+                if let Some(f) = self.find(family, style) {
+                    return Some(f);
+                }
             }
         }
         found
-            .or_else(|| self.find(FALLBACK_FAMILY, style))
-            .or_else(|| self.find(FALLBACK_FAMILY, "Regular"))
-            .or_else(|| self.read_faces().first().cloned())
     }
 
     /// [`FontDb::face`] in version `version` of the family and style (a [`FontFace::version`]), when
@@ -233,7 +411,7 @@ impl FontDb {
         if let Some(f) = self.read_faces().iter().find(same) {
             return Some(f.clone());
         }
-        // Not loaded: the family's installed files may hold it (the catalog doesn't list versions).
+        // Not loaded: another installed file of the family may hold it.
         self.load_family_files(&face.family);
         let found = self.read_faces().iter().find(same).cloned();
         Some(found.unwrap_or(face))
@@ -258,7 +436,9 @@ impl FontDb {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let key = family.to_ascii_lowercase();
-            if self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            // The guard goes before the files load: a file written again meanwhile clears the set.
+            let first = self.version_scanned.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            if first {
                 self.load_cataloged(family);
             }
         }
@@ -270,21 +450,86 @@ impl FontDb {
     #[cfg(not(target_arch = "wasm32"))]
     fn is_cataloged(&self, family: &str, style: &str) -> bool {
         let ns = norm(style);
-        self.read_catalog().get(&family.to_ascii_lowercase()).is_some_and(|c| c.faces.iter().any(|cf| norm(&cf.style) == ns))
+        self.catalog().styles(family).iter().any(|f| norm(&f.style) == ns)
+    }
+
+    /// Does an installed face of `family` whose style name isn't loaded rank nearer `style` than
+    /// the loaded face `stand_in` ([`StyleAsked`], as [`Self::find`] and [`FontDb::closest_style`]
+    /// rank faces)? Never once the family is recorded as read since the last rescan
+    /// ([`Self::load_family_for_style`]), so a family whose files were all read, but whose nearest
+    /// face doesn't load as cataloged, isn't read again for each lookup. While one of its files
+    /// can't be read, the family is read again at each lookup that ranks an unloaded face nearer.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn nearer_installed(&self, family: &str, style: &str, stand_in: &FontFace) -> bool {
+        !self.version_scanned.read().unwrap_or_else(|e| e.into_inner()).contains(&family.to_ascii_lowercase())
+            && self.nearer_unloaded(family, style, stand_in)
+    }
+
+    /// [`Self::nearer_installed`] whether or not the family's files were read.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn nearer_unloaded(&self, family: &str, style: &str, stand_in: &FontFace) -> bool {
+        let asked = StyleAsked::new(style);
+        let catalog = self.catalog();
+        let rank = |f: &FaceInfo| asked.rank(f.width, f.weight, f.italic, &f.style);
+        // Among the installed faces whose style isn't loaded: one whose style is loaded is left to
+        // the loaded face, as Find Font leaves it ([`FontDb::closest_style`]).
+        let loaded: std::collections::HashSet<String> =
+            self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)).map(|f| norm(&f.style)).collect();
+        let faces = catalog.styles(family);
+        let unloaded = faces.iter().filter(|f| !loaded.contains(&norm(&f.style)));
+        unloaded.min_by(|a, b| rank_order(&rank(a), &rank(b))).is_some_and(|nearest| rank_order(&rank(nearest), &asked.face_rank(stand_in)).is_lt())
+    }
+
+    /// Load the installed files of `family` on this thread, and record them as all loaded (as
+    /// [`Self::load_family_files`] does) when every file gave bytes: a read that added no face
+    /// counts. The record covers every style of the family, so a file that couldn't be read keeps
+    /// the family unrecorded, and it is read again at the next lookup that ranks one of its faces
+    /// nearer (a lookup whose nearest face loaded doesn't read the family again). Nothing is
+    /// recorded when the font folders were scanned again, or a font file was found written again,
+    /// while the files were read; a rescan forgets the record.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_family_for_style(&self, family: &str) {
+        let scans = || (self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans, self.catalog().completed_scans());
+        let before = scans();
+        let (_, all_read) = self.read_cataloged(family);
+        if all_read {
+            // Checked under the record's lock, which a rescan takes to clear it, after its count
+            // moved: an insert either comes before the clear or sees the new count.
+            let mut read = self.version_scanned.write().unwrap_or_else(|e| e.into_inner());
+            if scans() == before {
+                read.insert(family.to_ascii_lowercase());
+            }
+        }
     }
 
     /// The loaded face with [`FontFace::id`] `id` (the face a laid-out glyph came from), an
     /// instanced face ([`Self::instance`]) included.
     pub fn face_by_id(&self, id: u32) -> Option<Arc<FontFace>> {
         let loaded = self.read_faces().iter().find(|f| f.id == id).cloned();
-        loaded.or_else(|| self.instance_by_id(id))
+        loaded.or_else(|| self.instance_by_id(id)).or_else(|| self.read_file_faces().by_id.get(&id).and_then(std::sync::Weak::upgrade))
+    }
+
+    /// The faces loaded so far (the bundled fonts and the installed ones type has used), in load
+    /// order. Installed fonts that nothing has asked for yet are not among them.
+    pub fn loaded_faces(&self) -> Vec<Arc<FontFace>> {
+        self.read_faces().clone()
     }
 
     /// The face of character style `st`: [`Self::face_version`] of its font, instanced at its
-    /// Variable Font settings ([`Self::instance`]).
+    /// Variable Font settings ([`Self::instance`]). Where type takes its face: when a host's font
+    /// index lists the face and it isn't drawn, it is asked of the host (RFC-0034). A lookup that
+    /// must ask nothing (a font menu's sample, a check) uses [`Self::face_version`].
     pub fn style_face(&self, st: &vectorcraft_doc::CharStyle) -> Option<Arc<FontFace>> {
-        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref())?;
-        Some(self.instance(&face, &st.font_axes))
+        if let Some(id) = st.file_font_id
+            && let Some(face) = self.read_file_faces().by_id.get(&id).and_then(std::sync::Weak::upgrade)
+        {
+            return Some(face);
+        }
+        let face = self.face_version(&st.font_family, &st.font_style, st.font_version.as_deref());
+        // Where type takes its face, a face a host's index lists is asked for (RFC-0034), also
+        // when the database has no face to draw it in meanwhile.
+        self.request_host_face(&st.font_family, &st.font_style, face.as_deref());
+        Some(self.instance(&face?, &st.font_axes))
     }
 
     /// The em size characters of style `st` are set at, in `vertical` type or not: its size, or
@@ -380,6 +625,12 @@ impl FontDb {
         let base = self.read_faces().iter().find(|f| f.id == base).cloned()?;
         let built = Arc::new(instanced(&base, variations, id)?);
         let mut inst = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        // A rescan that dropped the base while the face was built removed its recipe in the same
+        // locked step as the live face ([`FontDb::load_system_fonts`]): the face built from the old
+        // file is not kept.
+        if !inst.recipes.contains_key(&id) {
+            return None;
+        }
         if inst.live.len() >= MAX_LIVE_INSTANCES {
             inst.live.clear();
         }
@@ -403,7 +654,7 @@ impl FontDb {
     /// Is `family` available as a loaded or installed font, excluding composite fonts?
     pub fn has_installed_family(&self, family: &str) -> bool {
         let (family, _) = self.canonical(family, "");
-        self.is_loaded(&family) || self.read_catalog().contains_key(&family.to_ascii_lowercase())
+        self.is_loaded(&family) || self.is_installed(&family)
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {
@@ -425,8 +676,10 @@ impl FontDb {
         if let Some(f) = cands.iter().find(|f| f.keys.styles.contains(&ns)) {
             return Some((*f).clone());
         }
-        let (tw, ti) = (style_weight(style), style_italic(style));
-        cands.iter().min_by(|a, b| style_distance(a, tw, ti).total_cmp(&style_distance(b, tw, ti))).map(|f| (*f).clone())
+        // The nearest face: a family's regular face is often named otherwise (Book), and which of
+        // its faces loaded first doesn't decide between faces of the same weight.
+        let asked = StyleAsked::new(style);
+        cands.iter().min_by(|a, b| rank_order(&asked.face_rank(a), &asked.face_rank(b))).map(|f| (*f).clone())
     }
 
     /// [`fallback_for_style`](Self::fallback_for_style) for upright Regular text.
@@ -522,8 +775,6 @@ impl FontDb {
                 return false;
             }
         }
-        // The first scan done before its count is read, so the first miss is remembered too.
-        self.ensure_catalog();
         let scans = self.sys.lock().unwrap_or_else(|e| e.into_inner()).scans;
         let covered = |db: &FontDb| db.read_faces().iter().any(|f| f.covers(c));
         for fam in SYSTEM_FALLBACKS {
@@ -538,17 +789,18 @@ impl FontDb {
             }
             sys.file_searches += 1;
         }
-        let mut paths: Vec<PathBuf> = self.read_catalog().values().flat_map(|c| c.faces.iter().map(|cf| cf.path.clone())).collect();
+        let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
         paths.sort();
         paths.dedup();
         for p in paths {
             if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
                 continue;
             }
+            let stamp = file_stamp(&p);
             for data in font_files(&p) {
                 let hit =
                     enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
-                if hit && self.add_font_from(data, Some(&p)) > 0 && covered(self) {
+                if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
             }
@@ -566,19 +818,25 @@ impl FontDb {
         if let Some(p) = self.outlines.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return p.clone();
         }
-        let mut pen = FlipPen(BezPath::new());
-        if let Some(f) = face.skrifa()
-            && let Some(g) = f.outline_glyphs().get(GlyphId::new(gid))
-        {
-            let _ = g.draw(DrawSettings::unhinted(Size::unscaled(), face.location()), &mut pen);
-        }
-        let p = Arc::new(pen.0);
+        let p = Arc::new(self.outline_uncached(face, gid));
         let mut cache = self.outlines.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= OUTLINE_CACHE_MAX {
             cache.clear();
         }
         cache.insert(key, p.clone());
         p
+    }
+
+    /// [`Self::outline`] without the cache: for reading many glyphs once (Retype's index), which
+    /// would otherwise push out the outlines the canvas keeps there.
+    pub fn outline_uncached(&self, face: &FontFace, gid: u32) -> BezPath {
+        let mut pen = FlipPen(BezPath::new());
+        if let Ok(font) = craft::font_catalog::FontOutline::from_bytes(face.data(), face.index(), face.variations()) {
+            // As before, keep the prefix emitted before a malformed glyph reports an error.
+            let _ = font.draw_to(gid, &mut pen);
+        }
+        // An outline past MAX_OUTLINE_ELEMENTS comes back empty.
+        pen.finish()
     }
 
     /// Glyph `gid`'s colour bitmap (`sbix`, `CBDT`) in `face`, cached per (face, glyph).
@@ -606,7 +864,13 @@ impl FontDb {
     /// Glyph `gid`'s colour content in `face`, from its COLR layers or else its SVG document, in
     /// the text's `foreground` (fill) and `stroke` colours where it uses them; cached per (face,
     /// glyph), and per text colours for the glyphs that paint with them.
-    pub(crate) fn glyph_colour(&self, face: &FontFace, gid: u32, foreground: Color, stroke: Option<Color>) -> Option<ColourContent> {
+    pub(crate) fn glyph_colour(
+        &self,
+        face: &FontFace,
+        gid: u32,
+        foreground: crate::colr::Foreground<'_>,
+        stroke: Option<Color>,
+    ) -> Option<ColourContent> {
         if !face.colour_layers && !face.svg_glyphs {
             return None;
         }
@@ -616,15 +880,16 @@ impl FontDb {
         let svg = svg_drawn(face, &f, gid);
         // Kept without colours, or by the text's colours it uses: the fill, and for SVG art the
         // stroke too.
-        let coloured = Some((foreground.key(), stroke.filter(|_| svg).map(|c| c.key())));
+        let link = if svg { None } else { foreground.link.map(|(name, tint)| (name.to_owned(), tint.to_bits())) };
+        let coloured = Some((foreground.color.key(), stroke.filter(|_| svg).map(|c| c.key()), link));
         {
             let cache = self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(c) = [None, coloured].iter().find_map(|k| cache.kept.get(&(face.id, gid, *k))) {
+            if let Some(c) = [None, coloured.clone()].iter().find_map(|k| cache.kept.get(&(face.id, gid, k.clone()))) {
                 return c.clone();
             }
         }
         let (content, used) = if svg {
-            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground, stroke);
+            let (art, used) = crate::svg_glyph::svg_glyph(&f, gid, face.upem, foreground.color, stroke);
             (art.map(ColourContent::Art), used)
         } else {
             crate::colr::colour_glyph(&f, face.location(), face.upem, gid, foreground)
@@ -632,5 +897,403 @@ impl FontDb {
         let key = (face.id, gid, if used { coloured } else { None });
         self.colours.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(key, content.clone());
         content
+    }
+
+    /// Admit a font resource, sharing its bytes. Its blob and returned face own the admission.
+    /// Invalid fonts and the live-face cap return `None`; document keys are never identities.
+    pub fn keep_file_font(&self, blob: &vectorcraft_doc::ImageBlob) -> Option<Arc<FontFace>> {
+        self.keep_file_font_up_to(blob, super::MAX_FILE_FACES)
+    }
+
+    fn keep_file_font_up_to(&self, blob: &vectorcraft_doc::ImageBlob, limit: usize) -> Option<Arc<FontFace>> {
+        // Drop this short-lived resource lock before touching registry locks.
+        let cached = {
+            let mut owner = blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if blob.mime != vectorcraft_doc::FILE_FONT_MIME {
+                *owner = None;
+                return None;
+            }
+            if owner.as_ref().is_some_and(|face| !std::ptr::eq(face.bytes(), blob.bytes.as_slice()) && face.bytes() != blob.bytes.as_slice()) {
+                *owner = None;
+            }
+            owner.clone()
+        };
+        if let Some(cached) = cached
+            && let Some(face) = self.read_file_faces().by_id.get(&cached.id()).and_then(std::sync::Weak::upgrade)
+            && std::ptr::eq::<dyn vectorcraft_doc::FileFontFace>(face.as_ref(), cached.as_ref())
+        {
+            return Some(face);
+        }
+        let face = self.admit_file_font(blob, limit)?;
+        // No registry lock is held here; only resource owners, never weak bindings, keep slots.
+        *blob.file_font.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(face.clone());
+        Some(face)
+    }
+
+    fn admit_file_font(&self, blob: &vectorcraft_doc::ImageBlob, limit: usize) -> Option<Arc<FontFace>> {
+        let allocation = Arc::as_ptr(&blob.bytes) as usize;
+        if let Some(face) = self.read_file_faces().by_blob.get(&allocation).and_then(std::sync::Weak::upgrade) {
+            return Some(face);
+        }
+        let key = blob.content_key();
+        let mut faces = self.file_faces.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(face) = faces
+            .by_key
+            .get(&key)
+            .and_then(|bucket| bucket.iter().filter_map(std::sync::Weak::upgrade).find(|face| face.data() == blob.bytes.as_slice()))
+        {
+            return Some(face);
+        }
+        // Reap on admission, including dead hash buckets, so closed documents recover allowance.
+        faces.by_id.retain(|_, face| face.strong_count() != 0);
+        faces.by_blob.retain(|_, face| face.strong_count() != 0);
+        faces.by_key.retain(|_, bucket| {
+            bucket.retain(|face| face.strong_count() != 0);
+            !bucket.is_empty()
+        });
+        if faces.by_id.len() >= limit {
+            return None;
+        }
+        let (i, spec) = super::scan::enumerate_faces(&blob.bytes).into_iter().next()?;
+        let face = Arc::new(super::build::make_face(super::face::FontBytes::Owned(blob.bytes.clone()), i, spec, None)?);
+        faces.by_id.insert(face.id, Arc::downgrade(&face));
+        faces.by_blob.insert(allocation, Arc::downgrade(&face));
+        faces.by_key.entry(key).or_default().push(Arc::downgrade(&face));
+        self.generation.fetch_add(1, super::Ordering::Relaxed);
+        Some(face)
+    }
+
+    /// Bind only references whose owning document actually carries the bytes. A serialized
+    /// reference without its blob cannot borrow a font another document loaded.
+    /// Keep owned fallbacks bound even while an installed exact face wins, in case it is removed.
+    /// The return value says whether every active reference was admitted.
+    pub fn bind_file_fonts<'a>(&self, t: &mut vectorcraft_doc::TextObject, image: impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>) -> bool {
+        let mut resources: Vec<(String, Arc<dyn vectorcraft_doc::FileFontFace>)> = vec![];
+        let mut complete = true;
+        for font in t.file_fonts_in_use() {
+            if !t.runs.iter().any(|r| r.style.font_family == font.family && r.style.font_style == font.style)
+                || resources.iter().any(|(key, _)| *key == font.key)
+            {
+                continue;
+            }
+            let face = image(&font.key).and_then(|blob| self.keep_file_font(blob));
+            if let Some(face) = face {
+                resources.push((font.key.clone(), face));
+            } else {
+                complete = false;
+            }
+        }
+        if let Some(fonts) = t.file_fonts.as_mut()
+            && fonts.bind(resources)
+        {
+            t.cached_bounds = None;
+            t.cached_baselines.clear();
+            self.generation.fetch_add(1, super::Ordering::Relaxed);
+        }
+        complete
+    }
+
+    /// Bind text throughout a resource tree, including opacity masks, reporting rejected fonts.
+    pub fn bind_node_file_fonts<'a>(
+        &self,
+        n: &mut vectorcraft_doc::Node,
+        image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+    ) -> Vec<String> {
+        fn visit<'a>(
+            db: &FontDb,
+            n: &mut vectorcraft_doc::Node,
+            image: &impl Fn(&str) -> Option<&'a vectorcraft_doc::ImageBlob>,
+            warnings: &mut Vec<String>,
+        ) {
+            if let vectorcraft_doc::NodeKind::Text(t) = &mut n.kind
+                && !db.bind_file_fonts(t, image)
+            {
+                for font in t.file_fonts_in_use() {
+                    if t.runs.iter().any(|r| r.style.font_family == font.family && r.style.font_style == font.style)
+                        && t.file_fonts.as_ref().is_none_or(|fonts| fonts.face(&font.key).is_none())
+                        && db.resolve(&font.family, &font.style).is_none_or(|(_, m)| m != super::traits::FontMatch::Exact)
+                    {
+                        let note = format!(
+                            "the file font {} {} could not be used (missing, invalid or live-font limit reached); its text uses a substitute",
+                            font.family, font.style
+                        );
+                        if !warnings.contains(&note) {
+                            warnings.push(note);
+                        }
+                    }
+                }
+            }
+            if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+                && has_file_fonts(&mask.art)
+            {
+                visit(db, Arc::make_mut(&mut mask.art), image, warnings);
+            }
+            for child in n.children_mut().into_iter().flatten().filter(|n| has_file_fonts(n)) {
+                visit(db, Arc::make_mut(child), image, warnings);
+            }
+        }
+        let mut warnings = vec![];
+        visit(self, n, image, &mut warnings);
+        warnings
+    }
+
+    /// Establish document ownership before layout; unrelated blobs never enter the font cache.
+    pub fn bind_document_file_fonts(&self, doc: &mut vectorcraft_doc::Document) -> Vec<String> {
+        let vectorcraft_doc::Document { layers, symbols, graph_designs, patterns, pattern_edit, images, .. } = doc;
+        let trees = layers.iter_mut().chain(symbols.iter_mut().map(|s| &mut s.art)).chain(graph_designs.iter_mut().map(|g| &mut g.art));
+        let patterns = patterns.iter_mut().chain(pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()));
+        let mut warnings = vec![];
+        for root in trees.chain(patterns.flat_map(|p| &mut p.art)).filter(|n| has_file_fonts(n)) {
+            for note in self.bind_node_file_fonts(Arc::make_mut(root), &|key| images.get(key)) {
+                if !warnings.contains(&note) {
+                    warnings.push(note);
+                }
+            }
+        }
+        warnings
+    }
+
+    /// Is `id` a live file-font resource?
+    pub fn is_file_font(&self, id: u32) -> bool {
+        self.read_file_faces().by_id.get(&id).is_some_and(|face| face.strong_count() != 0)
+    }
+
+    pub(super) fn read_file_faces(&self) -> std::sync::RwLockReadGuard<'_, super::FileFaces> {
+        self.file_faces.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// For each run of `t`, the font a file carried that draws it ([`vectorcraft_doc::FileFonts`]):
+    /// while its text is the file's, the font the run names isn't available as named (missing, or
+    /// another style of its family stands in) and the font kept for that family and style is
+    /// bound to its owning blob. `None` for runs drawn in their named font or substitute;
+    /// empty when none is drawn in such a font.
+    pub fn file_faces(&self, t: &vectorcraft_doc::TextObject) -> Vec<Option<Arc<FontFace>>> {
+        if t.file_fonts.is_none() {
+            return vec![];
+        }
+        let fonts = t.file_fonts_in_use();
+        if fonts.is_empty() {
+            return vec![];
+        }
+        // Each family and style's answer once: a line has a run per character it spaces apart.
+        let mut known: Vec<(&str, &str, Option<Arc<FontFace>>)> = vec![];
+        let mut out = Vec::with_capacity(t.runs.len());
+        for r in &t.runs {
+            let (family, style) = (r.style.font_family.as_str(), r.style.font_style.as_str());
+            let face = match known.iter().find(|(f, s, _)| *f == family && *s == style) {
+                Some((.., face)) => face.clone(),
+                None => {
+                    let face = fonts
+                        .iter()
+                        .find(|f| f.family == family && f.style == style)
+                        .filter(|_| self.resolve(family, style).is_none_or(|(_, m)| m != super::traits::FontMatch::Exact))
+                        .and_then(|f| t.file_fonts.as_ref()?.face(&f.key))
+                        .and_then(|face| self.read_file_faces().by_id.get(&face.id()).and_then(std::sync::Weak::upgrade));
+                    known.push((family, style, face.clone()));
+                    face
+                }
+            };
+            out.push(face);
+        }
+        if out.iter().all(Option::is_none) { vec![] } else { out }
+    }
+}
+
+#[cfg(test)]
+#[path = "file_fonts_tests.rs"]
+mod file_fonts_tests;
+#[cfg(test)]
+mod nearest_face_tests {
+    use super::*;
+
+    /// An installed family whose condensed face is named Book and whose normal-width face is Light:
+    /// Regular is drawn in the Light, and asking again doesn't read the family's files again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_family_whose_nearest_face_is_loaded_is_not_read_again() {
+        use crate::tests::regular_style::{FAMILY, face, light};
+        let dir = std::env::temp_dir().join(format!("vc-nearest-loaded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        std::fs::write(dir.join("WidthtestSans-Book.ttf"), condensed_book).unwrap();
+        std::fs::write(dir.join("WidthtestSans-Light.ttf"), light()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = reads.clone();
+        super::super::traits::on_file_stamped(Some(Box::new(move |_: &std::path::Path| counted.set(counted.get() + 1))));
+        let styles: Vec<String> = (0..3).filter_map(|_| db.face(FAMILY, "Regular")).map(|f| f.style.clone()).collect();
+        super::super::traits::on_file_stamped(None);
+        assert_eq!(styles, ["Light", "Light", "Light"]);
+        assert_eq!(reads.get(), 2, "each of the family's two files is read once");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The nearer face's file can't be read at the first lookup: the family isn't recorded as
+    /// read, and the next lookup reads the file and draws the face.
+    #[cfg(unix)]
+    #[test]
+    fn a_nearer_face_that_could_not_be_read_is_read_at_the_next_lookup() {
+        use crate::tests::regular_style::{FAMILY, face};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vc-nearest-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("WidthtestSans-Regular.ttf");
+        std::fs::write(&file, face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        assert_eq!(db.add_font(condensed_book), 1);
+        let opened = lock_once_stamped(&file);
+        let first = db.face(FAMILY, "").map(|f| f.style.clone());
+        super::super::traits::on_file_stamped(None);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(opened.get().is_some(), "the lookup read the file");
+        if opened.get() == Some(true) {
+            // A process that may read any file (root) opened it: nothing to check.
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        assert_eq!(first.as_deref(), Some("Book"), "the stand-in, while the file can't be read");
+        assert_eq!(db.face(FAMILY, "").map(|f| f.style.clone()).as_deref(), Some("Regular"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Make `file` unreadable (mode 000) once a lookup takes its stamp, which leaves its size and
+    /// time as they were. The cell says whether that happened, and whether the file could still be
+    /// opened then (as root).
+    #[cfg(unix)]
+    fn lock_once_stamped(file: &std::path::Path) -> std::rc::Rc<std::cell::Cell<Option<bool>>> {
+        use std::os::unix::fs::PermissionsExt;
+        let opened = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (locked, seen) = (file.to_path_buf(), opened.clone());
+        super::super::traits::on_file_stamped(Some(Box::new(move |p: &std::path::Path| {
+            if p == locked.as_path() {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
+                seen.set(Some(std::fs::File::open(p).is_ok()));
+            }
+        })));
+        opened
+    }
+
+    /// The record covers every style of the family: a lookup that loads the nearer Regular while
+    /// the Bold file can't be read doesn't keep a later Semibold lookup from reading the Bold.
+    #[cfg(unix)]
+    #[test]
+    fn a_face_of_another_style_that_could_not_be_read_is_read_for_its_style() {
+        use crate::tests::regular_style::{FAMILY, bold, face};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vc-nearest-unread-bold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("WidthtestSans-Regular.ttf"),
+            face(&[(1, FAMILY), (2, "Regular"), (4, FAMILY), (6, "WidthtestSans-Regular")], 400, 5),
+        )
+        .unwrap();
+        let bold_file = dir.join("WidthtestSans-Bold.ttf");
+        std::fs::write(&bold_file, bold()).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let condensed_book = face(&[(1, FAMILY), (2, "Book"), (4, "Widthtest Sans Book"), (6, "WidthtestSans-Book")], 400, 4);
+        assert_eq!(db.add_font(condensed_book), 1);
+        let opened = lock_once_stamped(&bold_file);
+        let first = db.face(FAMILY, "").map(|f| f.style.clone());
+        super::super::traits::on_file_stamped(None);
+        std::fs::set_permissions(&bold_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(opened.get().is_some(), "the lookup read the file");
+        if opened.get() == Some(true) {
+            // A process that may read any file (root) opened it: nothing to check.
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        assert_eq!(first.as_deref(), Some("Regular"), "the nearer face loaded while the Bold file couldn't be read");
+        assert_eq!(db.face(FAMILY, "Semibold").map(|f| f.style.clone()).as_deref(), Some("Bold"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod shared_outline_tests {
+    use super::super::glyph_pen::FlipPen;
+    use super::*;
+    use skrifa::instance::Size;
+    use skrifa::outline::DrawSettings;
+    use skrifa::{GlyphId, MetadataProvider};
+
+    #[test]
+    fn shared_outlines_match_original_pen_for_variable_instances() {
+        let db = FontDb::with_font_dirs(vec![]);
+        let Some(bytes) = crate::test_fonts::variable_font() else { return };
+        assert!(db.add_font(bytes) > 0);
+        let face = db.face(crate::test_fonts::VARIABLE_FAMILY, "Bold").expect("named instance is registered");
+        let f = face.skrifa().expect("font parses");
+        for ch in ['A', 'V', ' ', 'a'] {
+            let Some(glyph) = f.charmap().map(ch) else { continue };
+            let mut old = FlipPen(BezPath::new());
+            if let Some(outline) = f.outline_glyphs().get(GlyphId::new(glyph.to_u32())) {
+                // Match the prior production behavior, including a partial path on error.
+                let _ = outline.draw(DrawSettings::unhinted(Size::unscaled(), face.location()), &mut old);
+            }
+            assert_eq!(*db.outline(&face, glyph.to_u32()), old.0, "glyph {ch}");
+        }
+    }
+
+    // Generated CFF keeps the differential tests independent of installed fonts.
+    fn cff_font(program: &[u8]) -> Vec<u8> {
+        let mut cff = vec![1, 0, 4, 4, 0, 1, 1, 1, 2, b'X', 0, 1, 1, 1, 7, 29, 0, 0, 0, 25, 17, 0, 0, 0, 0];
+        cff.extend_from_slice(&[0, 1, 4]);
+        cff.extend_from_slice(&1u32.to_be_bytes());
+        cff.extend_from_slice(&((program.len() as u32) + 1).to_be_bytes());
+        cff.extend_from_slice(program);
+        let mut builder = write_fonts::FontBuilder::new();
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0; 36];
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+        for (tag, data) in [(b"head", head), (b"hhea", hhea), (b"hmtx", vec![0, 100, 0, 0]), (b"maxp", vec![0, 0, 0x50, 0, 0, 1]), (b"CFF ", cff)] {
+            builder.add_raw(write_fonts::types::Tag::new(tag), data);
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn malformed_cff_prefix_matches_original_pen() {
+        let bytes = cff_font(&[139, 139, 21, 239, 139, 5, 10, 14]);
+        let gid = 0;
+        let f = skrifa::FontRef::new(&bytes).unwrap();
+        let mut old = FlipPen(BezPath::new());
+        let result = f
+            .outline_glyphs()
+            .get(GlyphId::new(gid))
+            .unwrap()
+            .draw(DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default()), &mut old);
+        assert!(result.is_err());
+        assert!(!old.0.elements().is_empty());
+        let shared = craft::font_catalog::FontOutline::from_bytes(&bytes, 0, &[]).unwrap();
+        let mut streamed = FlipPen(BezPath::new());
+        assert!(shared.draw_to(gid, &mut streamed).is_err());
+        assert_eq!(streamed.0, old.0);
+    }
+
+    #[test]
+    fn large_valid_outline_matches_original_pen() {
+        let mut program = vec![139, 139, 21];
+        for _ in 0..100_001 {
+            program.extend_from_slice(&[140, 6]);
+        }
+        program.push(14);
+        let bytes = cff_font(&program);
+        let f = skrifa::FontRef::new(&bytes).unwrap();
+        let mut old = FlipPen(BezPath::new());
+        f.outline_glyphs()
+            .get(GlyphId::new(0))
+            .unwrap()
+            .draw(DrawSettings::unhinted(Size::unscaled(), skrifa::instance::LocationRef::default()), &mut old)
+            .unwrap();
+        assert!(old.0.elements().len() > 100_000);
+        let shared = craft::font_catalog::FontOutline::from_bytes(&bytes, 0, &[]).unwrap();
+        let mut streamed = FlipPen(BezPath::new());
+        shared.draw_to(0, &mut streamed).unwrap();
+        assert_eq!(streamed.0, old.0);
     }
 }

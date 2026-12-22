@@ -63,7 +63,7 @@ fn quadrants_open_and_place_as_their_pixels() {
         let encoded = vectorcraft_format::base64_encode(QUADRANTS);
         let opened = s.execute("document.open", &json!({"name": name, "dataBase64": encoded})).unwrap();
         assert_eq!(opened["format"], "heif", "{name}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(32.0, 32.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(32.0, 32.0));
         let blob = s.doc().unwrap().doc.images.values().next().unwrap();
         assert_quadrants(&image::load_from_memory(&blob.bytes).unwrap().to_rgba8(), 32, name);
         s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
@@ -161,7 +161,7 @@ fn the_containers_rotation_is_applied() {
     assert!(close(img.get_pixel(8, 27).0, [0, 0, 255, 255], 8), "{:?}", img.get_pixel(8, 27));
     let mut s = Session::new();
     s.execute("document.open", &json!({"name": "a.heic", "dataBase64": vectorcraft_format::base64_encode(ROTATED)})).unwrap();
-    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(16.0, 32.0));
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(16.0, 32.0));
 }
 
 #[cfg(feature = "heif")]

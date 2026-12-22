@@ -1,6 +1,7 @@
 //! The shadow a 3D effect's solid casts: its faces projected along the first light onto a plane
 //! behind the object (square to the view) or below it (under the object's own vertical axis, turned
-//! with it), as one hard-edged vector shape.
+//! with it), as one vector shape. The light's Softness gives the shape a blur radius
+//! ([`ShadowPlane::blur`]); at 0 the shape stays hard-edged.
 //!
 //! Every face is projected whole, so the shape is the union of the projected faces: each contour is
 //! turned so that its face winds the same way, and the shape is filled with the nonzero rule. The
@@ -9,7 +10,7 @@
 
 use std::ops::Range;
 
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use crate::solid::{Face3, Keep, extrude_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Face, Facet, Inflate, MAX_SOLID_FACES, Revolve, V3, View, finite, perspective_scale};
@@ -48,19 +49,42 @@ pub struct Shadow {
     /// How far the plane reaches, as a share (0.1..4): at 1 the plane is a square four times the
     /// object's largest size across.
     pub bounds: f64,
+    /// The casting light's Softness (0..1): at 0 the shadow is hard-edged, above it blurred
+    /// ([`ShadowPlane::blur`]).
+    pub softness: f64,
 }
 
 impl Default for Shadow {
     fn default() -> Self {
-        Self { position: ShadowPosition::Behind, distance: 0.0, bounds: 1.0 }
+        Self { position: ShadowPosition::Behind, distance: 0.0, bounds: 1.0, softness: 0.0 }
     }
 }
 
 impl Shadow {
+    /// The blur radius in points for a solid whose largest size is `size`.
+    fn blur(self, size: f64) -> f64 {
+        let s = self.sanitized();
+        let blur = (s.softness * size * (BLUR_NEAR + BLUR_PER_DISTANCE * s.distance)).min(MAX_SHADOW_BLUR);
+        if blur.is_finite() { blur } else { 0.0 }
+    }
+
     fn sanitized(self) -> Self {
-        Self { distance: finite(self.distance, 0.0, 0.0, 1.0), bounds: finite(self.bounds, 1.0, 0.1, 4.0), ..self }
+        Self {
+            distance: finite(self.distance, 0.0, 0.0, 1.0),
+            bounds: finite(self.bounds, 1.0, 0.1, 4.0),
+            softness: finite(self.softness, 0.0, 0.0, 1.0),
+            ..self
+        }
     }
 }
+
+/// The blur radius at full Softness on a plane that touches the object, as a share of the object's
+/// largest size, and what each share of Distance from Object adds to it. VectorCraft's own values.
+const BLUR_NEAR: f64 = 0.05;
+const BLUR_PER_DISTANCE: f64 = 0.2;
+
+/// Most blur radius a shadow takes, in points (the Gaussian Blur effect's own limit).
+pub const MAX_SHADOW_BLUR: f64 = 1000.0;
 
 /// The rotation and projection a solid is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,6 +143,31 @@ pub struct ShadowPlane {
     foot: V3,
     /// Half the side of the square the plane ends at.
     half: f64,
+    /// The blur radius of the shadow on the plane, in points ([`ShadowPlane::blur`]).
+    blur: f64,
+}
+
+impl ShadowPlane {
+    /// The radius, in points, of the blur that softens the edges of the shadow on this plane: 0 at
+    /// Softness 0, and with Softness a share of the object's largest size that grows with the
+    /// plane's distance from the object (VectorCraft's own mapping), at most [`MAX_SHADOW_BLUR`].
+    pub fn blur(&self) -> f64 {
+        self.blur
+    }
+}
+
+/// Where a shadow's plane lies ([`ShadowCaster::placement`]): its unit normal toward the object and
+/// two unit axes along it, its level along the normal, the foot of the object's center on it, half
+/// the side of the square it ends at, and the object's largest size.
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    n: V3,
+    u: V3,
+    w: V3,
+    level: f64,
+    foot: V3,
+    half: f64,
+    size: f64,
 }
 
 /// The faces of one object's solids, gathered to cast one shadow. The solids of one object share
@@ -233,7 +282,20 @@ impl ShadowCaster {
         let p = self.projection?;
         let light = p.light()?;
         let s = shadow.sanitized();
-        let corners = || self.within(faces).flat_map(|(contours, _)| contours.iter().flatten());
+        let Placement { n, u, w, level, foot, half, size } = self.placement(s, faces)?;
+        let reach = n.dot(light);
+        if !reach.is_finite() || reach < MIN_LIGHT {
+            return None;
+        }
+        let blur = s.blur(size);
+        Some(ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half, blur })
+    }
+
+    /// Where the plane of sanitized settings `s` lies for the faces in the ranges `faces`, whatever
+    /// lights it: `None` when there are none.
+    fn placement(&self, s: Shadow, faces: &[Range<usize>]) -> Option<Placement> {
+        let p = self.projection?;
+        let corners = || self.within(faces).flat_map(|face| face.contours.iter().flatten());
         let first = *corners().next()?;
         let (lo, hi) = corners()
             .fold((first, first), |(lo, hi), v| (V3(lo.0.min(v.0), lo.1.min(v.1), lo.2.min(v.2)), V3(hi.0.max(v.0), hi.1.max(v.1), hi.2.max(v.2))));
@@ -246,21 +308,61 @@ impl ShadowCaster {
                 (r(V3(0.0, -1.0, 0.0)), r(V3(1.0, 0.0, 0.0)), r(V3(0.0, 0.0, 1.0)))
             }
         };
-        let reach = n.dot(light);
-        if !reach.is_finite() || reach < MIN_LIGHT {
-            return None;
-        }
         // The plane: every corner at least `distance` × size in front of it.
         let level = corners().map(|v| n.dot(*v)).fold(f64::INFINITY, f64::min) - s.distance * size;
         let centre = V3((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0, (lo.2 + hi.2) / 2.0);
         let foot = add(centre, scale(n, level - n.dot(centre)));
-        Some(ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half: 2.0 * s.bounds * size })
+        Some(Placement { n, u, w, level, foot, half: 2.0 * s.bounds * size, size })
+    }
+
+    /// The blur radius in points for `shadow` and the faces in the ranges `faces`, regardless of
+    /// the light direction; `None` when there are no faces.
+    pub fn shadow_blur(&self, shadow: Shadow, faces: &[Range<usize>]) -> Option<f64> {
+        Some(shadow.blur(self.placement(shadow.sanitized(), faces)?.size))
+    }
+
+    /// The rectangle of the plane `shadow` falls on that holds the shadows the faces in the ranges
+    /// `faces` cast toward each of the lights in `toward` (directions toward a light, in view space,
+    /// with y down), widened on each side by the blur radius plus `margin` times the faces' largest
+    /// size and cut where the plane ends: its four corners in view space, in order round it. Every light counts, not only the
+    /// first. `None` when there are no faces, when no light reaches the plane, or when no shadow falls
+    /// within it.
+    pub fn receiver(&self, shadow: Shadow, faces: &[Range<usize>], toward: &[[f64; 3]], margin: f64) -> Option<[[f64; 3]; 4]> {
+        let Placement { n, u, w, level, foot, half, size } = self.placement(shadow.sanitized(), faces)?;
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for t in toward {
+            let light = V3(t[0], t[1], t[2]).unit();
+            let reach = n.dot(light);
+            if !reach.is_finite() || reach < MIN_LIGHT {
+                continue;
+            }
+            for v in self.within(faces).flat_map(|face| face.contours.iter().flatten()) {
+                let d = add(*v, scale(light, -(n.dot(*v) - level) / reach)).sub(foot);
+                let q = [u.dot(d), w.dot(d)];
+                for k in 0..2 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+            }
+        }
+        let m = shadow.blur(size) + if margin.is_finite() { margin.max(0.0) * size } else { 0.0 };
+        let [a0, b0] = [0, 1].map(|k| (lo[k] - m).clamp(-half, half));
+        let [a1, b1] = [0, 1].map(|k| (hi[k] + m).clamp(-half, half));
+        if !(a1 > a0 && b1 > b0) {
+            return None;
+        }
+        let at = |a: f64, b: f64| {
+            let p = add(foot, add(scale(u, a), scale(w, b)));
+            [p.0, p.1, p.2]
+        };
+        let corners = [at(a0, b0), at(a1, b0), at(a1, b1), at(a0, b1)];
+        corners.iter().flatten().all(|v| v.is_finite()).then_some(corners)
     }
 
     /// The shadow the faces in the ranges `faces` cast on `plane`, on the page, filled with the
     /// nonzero rule; `None` when nothing of it falls within the plane.
     pub fn path_on(&self, plane: &ShadowPlane, faces: &[Range<usize>]) -> Option<PathData> {
-        let &ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half } = plane;
+        let &ShadowPlane { projection: p, light, reach, n, u, w, level, foot, half, .. } = plane;
         // A corner's shadow, in the plane's axes about the foot.
         let cast = |v: V3| {
             let q = add(v, scale(light, -(n.dot(v) - level) / reach));
@@ -269,8 +371,8 @@ impl ShadowCaster {
         };
         let to_page = |q: Point| p.project(add(foot, add(scale(u, q.x), scale(w, q.y))));
         let mut bp = BezPath::new();
-        for (contours, _) in self.within(faces) {
-            let flat: Vec<Vec<Point>> = contours.iter().map(|c| c.iter().map(|v| cast(*v)).collect()).collect();
+        for face in self.within(faces) {
+            let flat: Vec<Vec<Point>> = face.contours.iter().map(|c| c.iter().map(|v| cast(*v)).collect()).collect();
             let turn: f64 = flat.iter().map(|c| signed_area(c)).sum();
             // A face edge-on to the light casts nothing.
             if flat_area(turn, flat.iter().flatten()) {
@@ -335,11 +437,11 @@ pub fn inflate_shadowed(
 }
 
 /// Revolve's surface ([`crate::revolve`]) and, from the same sweep, the faces
-/// [`ShadowCaster::revolve`] adds for it with the nonzero fill rule. An error where
+/// [`ShadowCaster::revolve`] adds for it with the fill rule of `options`. An error where
 /// [`crate::revolve`] gives one.
 pub fn revolve_shadowed(path: &PathData, bounds: Rect, options: Revolve) -> Result<(Vec<Face>, SolidFaces), String> {
     let mut kept = vec![];
-    let (faces, lost) = crate::revolve_sweep(path, FillRule::NonZero, bounds, options, true, Some(&mut kept))?;
+    let (faces, lost) = crate::revolve_sweep(path, options.fill_rule, bounds, options, true, Some(&mut kept), None)?;
     let projection = Some(crate::revolve_projection(bounds, options.sanitized()));
     Ok((faces, SolidFaces { faces: lost.map_or(Ok(kept), Err), projection }))
 }

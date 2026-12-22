@@ -19,23 +19,6 @@ use crate::DocState;
 const MAX_FONTS: usize = 1_000;
 /// The longest family or style name listed or given (bytes).
 const MAX_NAME: usize = 256;
-/// The CSS generic font families (CSS Fonts Module Level 4), which SVG and HTML files name in place
-/// of a font and no font file provides; compared in any ASCII case. The list leaves out
-/// `fangsong`, which is also the family name of a Chinese font (FangSong).
-const GENERIC_FAMILIES: &[&str] = &[
-    "serif",
-    "sans-serif",
-    "monospace",
-    "cursive",
-    "fantasy",
-    "system-ui",
-    "ui-serif",
-    "ui-sans-serif",
-    "ui-monospace",
-    "ui-rounded",
-    "math",
-    "emoji",
-];
 /// The longest folder path given (bytes).
 const MAX_PATH: usize = 4096;
 /// The most files one `text.addFontFiles` copies: as many as a search keeps.
@@ -85,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Font Files",
             [],
             None,
-            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?}",
+            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning? (as text.rescanFonts reports)}",
             always,
             add
         ),
@@ -105,10 +88,10 @@ pub struct MissingFont {
 
 /// The fonts the type of `d` uses, in its layers, symbols and patterns, opacity masks included (a composite font's parts, those
 /// its characters are drawn in, in place of its name), that aren't available as named (sorted by family and style, each once whatever version its type names; at most 1000). CSS generic families such as `sans-serif`
-/// ([`GENERIC_FAMILIES`]) and names longer than 256 bytes are left out.
+/// ([`vectorcraft_text::GENERIC_FAMILIES`]) and names longer than 256 bytes are left out.
 pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
     let db = FontDb::global();
-    let generic = |family: &str| GENERIC_FAMILIES.iter().any(|g| g.eq_ignore_ascii_case(family.trim()));
+    let generic = vectorcraft_text::is_generic_family;
     let mut used: Vec<(String, String)> = super::fonts::used_fonts(d).into_iter().map(|(family, style, _)| (family, style)).collect();
     // Sorted by family and style: the versions type names of one face are neighbors.
     used.dedup();
@@ -131,7 +114,17 @@ pub fn missing_fonts(d: &Document) -> Vec<MissingFont> {
 /// `text.missingFonts`'s answer for the open document `st`, where searches go by `rules` (this
 /// computer's when `None`).
 pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Value {
-    let fonts: Vec<Value> = missing_fonts(&st.doc)
+    let fonts = missing_font_rows(&st.doc);
+    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
+    if let Some(dir) = fonts_next_to_document(st, rules) {
+        out["fontsNextToDocument"] = json!(dir);
+    }
+    out
+}
+
+/// `text.missingFonts`'s `fonts` rows for `d` ([`missing_fonts`]).
+pub fn missing_font_rows(d: &Document) -> Vec<Value> {
+    missing_fonts(d)
         .into_iter()
         .map(|m| {
             json!({
@@ -139,26 +132,29 @@ pub fn missing_fonts_of(st: &DocState, rules: Option<&findfiles::Rules>) -> Valu
                 "resolved": m.resolved.map(|(family, style)| json!({ "family": family, "style": style })),
             })
         })
-        .collect();
-    let mut out = json!({ "count": fonts.len(), "fonts": fonts });
-    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. The folder
-    // is made absolute against the working folder when the document's path is relative. It is
+        .collect()
+}
+
+/// `text.missingFonts`'s `fontsNextToDocument` for the open document `st`, where searches go by
+/// `rules` (this computer's when `None`).
+pub fn fonts_next_to_document(st: &DocState, rules: Option<&findfiles::Rules>) -> Option<String> {
+    // File › Package puts the fonts in a `Fonts` folder next to the packaged document. A document
+    // with no file of its own looks beside the file it was read from. The folder is made
+    // absolute against the working folder when the path is relative. It is
     // offered when a search may start there, as far as the rules tell without listing a folder.
-    if let Some(dir) = st.path.as_deref().and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir()) {
-        let dir = super::fileio::absolute_path(&dir.to_string_lossy());
-        let system;
-        let rules = match rules {
-            Some(rules) => rules,
-            None => {
-                system = findfiles::Rules::system();
-                &system
-            }
-        };
-        if std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) {
-            out["fontsNextToDocument"] = json!(dir);
+    let beside = st.path.as_deref().or(st.links_from.as_deref());
+    let dir = beside.and_then(|p| Path::new(p).parent()).map(|d| d.join("Fonts")).filter(|d| d.is_dir())?;
+    let dir = super::fileio::absolute_path(&dir.to_string_lossy());
+    let system;
+    let rules = match rules {
+        Some(rules) => rules,
+        None => {
+            system = findfiles::Rules::system();
+            &system
         }
-    }
-    out
+    };
+    // A confined caller is offered only a folder it may read.
+    (std::fs::canonicalize(&dir).is_ok_and(|c| rules.refusal_unlisted(&c).is_none()) && crate::file_access::check_read(&dir).is_ok()).then_some(dir)
 }
 
 fn missing(s: &mut Session, _: &Value) -> Result<Value> {
@@ -366,10 +362,41 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     if !report.copied.is_empty() || !report.kept.is_empty() {
         // The fonts are cataloged and type set in them redraws, as Refresh Font List does it.
         let r = super::fonts::rescan(s, &Value::Null)?;
-        out["families"] = r["families"].clone();
-        out["faces"] = r["faces"].clone();
+        include_rescan_result(&mut out, &r);
     }
     Ok(out)
+}
+
+/// Include the font scan's counts and any selection warning in the copy report.
+fn include_rescan_result(out: &mut Value, r: &Value) {
+    out["families"] = r["families"].clone();
+    out["faces"] = r["faces"].clone();
+    if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {
+        out["warning"] = json!(warning);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
+    let report = json!({
+        "folder": "Fonts", "copied": [{"from": "A.ttf", "to": "Fonts/A.ttf"}],
+        "kept": [], "skipped": [{"file": "B.ttf", "reason": "not a file"}],
+    });
+    let mut out = report.clone();
+    let warning = "The selected characters moved to another frame when the fonts changed. Select them again.";
+    include_rescan_result(&mut out, &json!({"families": 5, "faces": 8, "warning": warning}));
+    assert_eq!(out["warning"], warning);
+    assert_eq!(out["families"], 5);
+    assert_eq!(out["faces"], 8);
+    for key in ["folder", "copied", "kept", "skipped"] {
+        assert_eq!(out[key], report[key]);
+    }
+    for scan in [json!({"families": 5, "faces": 8}), json!({"families": 5, "faces": 8, "warning": ""})] {
+        let mut out = report.clone();
+        include_rescan_result(&mut out, &scan);
+        assert!(out.get("warning").is_none());
+    }
 }
 
 /// Copy `files` into `dir`, never replacing a file there ([`super::fileio::copy_new`]): the names

@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-use craft_pdf::write::backend as krilla;
+use craft::pdf::write::backend as krilla;
 use krilla::geom::PathBuilder;
 use krilla::graphic::Graphic;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ pub(crate) fn form(s: &mut Surface, mark: Mark, draw: impl FnOnce(&mut Surface))
 /// layer's. The mark's other two points are the corners of `paper` (the page's paper in the
 /// form's drawing space), rounded outwards to whole units: [`finish`] gives the form a box that
 /// covers the paper and the art.
-pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: vectorcraft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
+pub(crate) fn layer_form(s: &mut Surface, i: usize, paper: craft_geom::Rect, draw: impl FnOnce(&mut Surface)) {
     // The art and its box move into page space together; keeping the old local paper here
     // would clip layers on translated artboards or give the importer a spurious clipping group.
     let paper = affine(s.group_transform()).transform_rect_bbox(paper);

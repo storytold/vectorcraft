@@ -7,11 +7,21 @@ pub struct CharStyle {
     pub font_family: String,
     #[serde(default = "regular")]
     pub font_style: String,
+    /// Internal layout selection from a validated file-font binding, never read from a file.
+    #[serde(skip)]
+    pub file_font_id: Option<u32>,
     /// Which installed version of the font (its version string) when several versions of the
     /// family and style are installed and the text was set in one the family and style alone
     /// wouldn't pick (an imported file's type matched to it); None = the one they pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_version: Option<String>,
+    /// The PostScript name an opened file names the font by, kept when no installed face has that
+    /// name and the family and style read from it are an installed font with another PostScript
+    /// name (a different font that shares the family and style names). The type is set in that
+    /// installed font, and import names the file's font as not available. None for type whose font
+    /// is installed as named, and once the font is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_postscript: Option<String>,
     /// Variation axis settings of a variable font (Character panel › Variable Font), by axis tag
     /// (`wght`, `wdth`), in the axis's own units. They replace the named instance's setting of
     /// each axis they name; the other axes keep the style's settings. Empty: the style as it is.
@@ -48,8 +58,10 @@ pub struct CharStyle {
     /// of the character's ink, inside its own width, that is taken away, 0 to [`MAX_TSUME`]. 50
     /// halves that space and 100 sets the ink edge to edge; the glyph itself is not scaled. A
     /// cluster takes the value of its first character. Tracking, kerning and Insert Aki are added
-    /// after it. Horizontal type only.
+    /// after it. In vertical type an upright character is measured above and below its ink, inside
+    /// its cell down the column.
     /// <https://helpx.adobe.com/illustrator/using/formatting-asian-characters.html>
+    /// <https://helpx.adobe.com/illustrator/desktop/design-with-text/edit-format-text/format-east-asian-characters-in-vertical-text.html>
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub tsume: f64,
     /// Use glyph shapes for automatic pair spacing; false uses font metrics.
@@ -64,6 +76,18 @@ pub struct CharStyle {
     #[serde(default)]
     pub rotation: f64,
     pub fill: Paint,
+    /// The original character fill paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub fill_plate_source: Option<Box<Paint>>,
+    /// The original character stroke paint for a blend key on a separation plate.
+    #[serde(skip)]
+    pub stroke_plate_source: Option<Box<Paint>>,
+    /// Transient source inks of a stained character fill; never serialized.
+    #[serde(skip)]
+    pub fill_source_inks: crate::PaintSources,
+    /// Transient source inks of a stained character stroke; never serialized.
+    #[serde(skip)]
+    pub stroke_source_inks: crate::PaintSources,
     #[serde(default)]
     pub stroke: Paint,
     #[serde(default)]
@@ -163,7 +187,7 @@ pub struct CharStyle {
     pub warichu: bool,
     /// Warichu Settings › Lines: how many lines a warichu block is stacked on, within
     /// [`WARICHU_LINES`]. Saved only when not 2.
-    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two")]
+    #[serde(default = "two", rename = "warichuLines", skip_serializing_if = "is_two", deserialize_with = "nearest_count")]
     pub warichu_lines: u8,
     /// Warichu Settings › Line Gap, in points from 0 to [`MAX_WARICHU_GAP`]: the space between the
     /// lines of a warichu block. Saved only when not 0.
@@ -176,6 +200,16 @@ pub struct CharStyle {
     /// Warichu Settings › Alignment: how the lines of a warichu block line up along the block.
     #[serde(default, rename = "warichuAlign", skip_serializing_if = "crate::skip::is_default")]
     pub warichu_align: WarichuAlign,
+    /// Warichu Settings › Line Breaking Options › Characters Before Break: the fewest characters
+    /// a warichu line holds before the text breaks to the block's next line, within
+    /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
+    #[serde(default = "one", rename = "warichuCharsBefore", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
+    pub warichu_chars_before: u8,
+    /// Warichu Settings › Line Breaking Options › Characters After Break: the fewest characters a
+    /// warichu line holds after the text breaks to it from the line before, within
+    /// [`WARICHU_BREAK_CHARS`]. Saved only when not 1.
+    #[serde(default = "one", rename = "warichuCharsAfter", skip_serializing_if = "is_one", deserialize_with = "nearest_count")]
+    pub warichu_chars_after: u8,
     /// Digits (Character panel menu, Middle Eastern options): the numeral system the digits of
     /// these characters are drawn in, whatever digits were typed.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -578,6 +612,26 @@ pub const MAX_WARICHU_GAP: f64 = 100.0;
 /// The Warichu Settings Scale ([`CharStyle::warichu_scale`]) range, in percent of the size.
 pub const WARICHU_SCALE: std::ops::RangeInclusive<f64> = 10.0..=100.0;
 
+/// The Warichu Settings Line Breaking Options range ([`CharStyle::warichu_chars_before`] and
+/// [`CharStyle::warichu_chars_after`]), in characters.
+pub const WARICHU_BREAK_CHARS: std::ops::RangeInclusive<u8> = 1..=10;
+
+/// Reads a number as the nearest whole number a byte holds: 0 for a negative number, 255 for one
+/// above it. [`CharStyle::keep_dimensions_in_range`] then keeps it within the option's range when a
+/// file opens. Commands refuse such a number ([`CharStyle::check_whole_numbers`]).
+fn nearest_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    // Within the u8 bounds after the clamp, so the cast keeps the value.
+    Ok(f64::deserialize(d)?.round().clamp(0.0, f64::from(u8::MAX)) as u8)
+}
+
+fn one() -> u8 {
+    1
+}
+
+fn is_one(v: &u8) -> bool {
+    *v == 1
+}
+
 fn two() -> u8 {
     2
 }
@@ -652,9 +706,15 @@ pub(super) fn yes() -> bool {
 impl Default for CharStyle {
     fn default() -> Self {
         Self {
+            fill_plate_source: None,
+            stroke_plate_source: None,
+            fill_source_inks: None,
+            stroke_source_inks: None,
             font_family: "Source Sans 3".into(),
             font_style: "Regular".into(),
+            file_font_id: None,
             font_version: None,
+            font_postscript: None,
             font_axes: std::collections::BTreeMap::new(),
             size: 12.0,
             leading: None,
@@ -698,6 +758,8 @@ impl Default for CharStyle {
             warichu_gap: 0.0,
             warichu_scale: 50.0,
             warichu_align: WarichuAlign::Auto,
+            warichu_chars_before: 1,
+            warichu_chars_after: 1,
             small_caps: None,
             digits: Digits::Default,
             diacritic_horizontal: 0.0,
@@ -722,8 +784,8 @@ impl CharStyle {
     /// baseline shift that is not a number becomes 0. The Tate-chu-yoko Up/Down and Left/Right
     /// offsets are kept as the baseline shift is. Insert Aki Left and Right are kept from 0 to
     /// [`MAX_AKI`], and one that is not a number becomes 0; Tsume is kept from 0 to [`MAX_TSUME`] the
-    /// same way. The Warichu Settings Lines and Scale
-    /// are kept to [`WARICHU_LINES`] and [`WARICHU_SCALE`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
+    /// same way. The Warichu Settings Lines, Scale and Line Breaking Options
+    /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
     /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0.
@@ -746,6 +808,8 @@ impl CharStyle {
         self.diacritic_horizontal = diacritic(self.diacritic_horizontal);
         self.diacritic_vertical = diacritic(self.diacritic_vertical);
         self.warichu_lines = self.warichu_lines.clamp(*WARICHU_LINES.start(), *WARICHU_LINES.end());
+        self.warichu_chars_before = self.warichu_chars_before.clamp(*WARICHU_BREAK_CHARS.start(), *WARICHU_BREAK_CHARS.end());
+        self.warichu_chars_after = self.warichu_chars_after.clamp(*WARICHU_BREAK_CHARS.start(), *WARICHU_BREAK_CHARS.end());
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
@@ -759,6 +823,7 @@ impl CharStyle {
     /// and export.
     pub fn stroke_layer(&self) -> StrokeLayer {
         StrokeLayer {
+            source_inks: self.stroke_source_inks.clone(),
             overprint: self.overprint_stroke,
             cap: self.stroke_cap,
             join: self.stroke_join,
@@ -773,6 +838,7 @@ impl CharStyle {
     /// profiles, are dropped).
     pub fn set_stroke_layer(&mut self, st: &StrokeLayer) {
         self.stroke = st.paint.clone();
+        self.stroke_source_inks = st.source_inks.clone();
         self.stroke_width = st.width;
         self.stroke_cap = st.cap;
         self.stroke_join = st.join;
@@ -786,6 +852,9 @@ impl CharStyle {
         if !self.has_stroke() {
             return 0.0;
         }
+        self.stroke_weight_outset() + self.stroke.contour_outset()
+    }
+    pub(super) fn stroke_weight_outset(&self) -> f64 {
         match self.stroke_align {
             StrokeAlign::Center => self.stroke_width / 2.0,
             StrokeAlign::Outside => self.stroke_width,
@@ -794,7 +863,7 @@ impl CharStyle {
     }
     /// The character fill as a fill layer, overprinting as the characters do.
     fn fill_layer(&self) -> FillLayer {
-        FillLayer { overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
+        FillLayer { source_inks: self.fill_source_inks.clone(), overprint: self.overprint_fill, ..FillLayer::new(self.fill.clone()) }
     }
     /// The characters' paint as an object appearance (their outlines'): the fill, plus the
     /// stroke when it draws one, overprinting as the characters do.

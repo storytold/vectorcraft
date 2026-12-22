@@ -8,7 +8,7 @@ use vectorcraft_plugins::host::{
     CALL_BAD_JSON, CALL_BAD_UTF8, CALL_COMMAND_FAILED, CALL_LIMIT, CALL_NO_CONTEXT, CALL_NO_RESULT, CALL_NOT_ALLOWED, CALL_OUTSIDE_MEMORY,
     CallFailure, MAX_CALL_DATA, MAX_CALLS,
 };
-use vectorcraft_plugins::{Error, Limits, Manifest, Plugin, wat as tpl};
+use vectorcraft_plugins::{Error, INSTRUCTION_BUDGET, Limits, Manifest, Plugin, wat as tpl};
 
 const INPUT: &str = r#"{"objects":[]}"#;
 
@@ -138,6 +138,16 @@ fn a_failed_command_fails_the_run_with_its_reason() {
     assert_eq!(out, Err(Error::Failed("vc_call `select.all`: nothing is selected".into())));
 }
 
+/// A call that panics in the host fails the run with an error, as a panic in the runtime does, and
+/// the caller's thread goes on.
+#[test]
+fn a_call_that_panics_fails_the_run() {
+    let p = calling("test.call.panics", &format!("(drop {})", select_all()));
+    let (out, seen) = run_with(&p, |_| panic!("the command broke"));
+    assert_eq!(out, Err(Error::Trap("the runtime panicked".into())));
+    assert_eq!(seen.len(), 1);
+}
+
 /// After the run's first failed call, a plug-in that goes on calling gets [`CALL_NO_CONTEXT`] for
 /// each call and the host makes none of them; the run fails with the first call's reason.
 #[test]
@@ -186,7 +196,7 @@ fn calls_cost_instructions() {
     let src = tpl::with_imports(&manifest("test.call.fuel"), CALLS, &many, INPUT);
     let p = Plugin::load(&wat::parse_str(&src).unwrap(), Limits { fuel_base: 200_000, ..Limits::default() }).unwrap();
     let (out, seen) = run_with(&p, |_| Ok(Value::Null));
-    assert_eq!(out, Err(Error::Limit("instruction budget".into())));
+    assert_eq!(out, Err(Error::Limit(INSTRUCTION_BUDGET.into())));
     assert_eq!(seen.len(), 25);
 }
 

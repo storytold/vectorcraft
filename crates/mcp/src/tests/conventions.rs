@@ -76,6 +76,29 @@ fn command_listings_take_query_menu_and_brief() {
     assert_eq!(ids(&r["commands"]), ids(&by_filter));
 }
 
+#[test]
+fn direct_engine_commands_and_mcp_listings_share_the_catalogue_filters() {
+    let mut h = Headless::with_document();
+    let full = h.call("engine.commands", json!({})).unwrap();
+    assert_eq!(h.call("engine.commands", json!({"filter": "", "query": "", "menu": "", "brief": false})).unwrap(), full);
+    assert_eq!(h.call("engine.commands", json!({"filter": "vc-11818-no-such-command"})).unwrap(), json!([]));
+
+    let options = json!({"filter": "", "query": "Add Anchor Points", "menu": "OBJECT > PATH", "brief": true});
+    let picked = h.call("engine.commands", options.clone()).unwrap();
+    let rows = picked.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["id"] == "object.path.addAnchorPoints"));
+    assert!(rows.iter().all(|row| row.get("params").is_none() && row.get("schema").is_none() && row.get("inputSchema").is_none()));
+
+    let enabled = h.call("engine.commands", json!({"enabledOnly": true})).unwrap();
+    assert!(enabled.as_array().unwrap().len() < full.as_array().unwrap().len());
+    assert!(enabled.as_array().unwrap().iter().all(|row| row["enabled"] != false));
+
+    let mut server = Server::new(Box::new(h));
+    let wrapped = payload(&call(&mut server, "list_commands", options));
+    assert_eq!(wrapped, json!({"count": rows.len(), "commands": picked}));
+    assert_eq!(payload(&call(&mut server, "command_list", json!({"enabled_only": true}))), enabled);
+}
+
 #[path = "../../../apischema/src/conformance.rs"]
 mod conformance;
 
@@ -145,7 +168,7 @@ fn conventions_commands_batch_and_bounded_preview() {
     let r = call(&mut s, "render_preview", json!({"max_side":64}));
     assert_eq!(r["isError"], false, "{r}");
     let png = vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap();
-    let img = image::load_from_memory(&png).unwrap();
+    let img = craft_image_codecs::decode(&png).unwrap();
     assert!(img.width() <= 64 && img.height() <= 64);
     assert_eq!(before, call(&mut s, "doc_inspect", json!({})));
     for max in [json!(0), json!(4097), json!("64")] {
@@ -157,7 +180,7 @@ fn conventions_commands_batch_and_bounded_preview() {
     let r = call(&mut s, "render_preview", json!({"max_side":60,"artboard":1}));
     assert_eq!(r["isError"], false, "{r}");
     let png = vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap();
-    let img = image::load_from_memory(&png).unwrap();
+    let img = craft_image_codecs::decode(&png).unwrap();
     assert_eq!((img.width(), img.height()), (60, 20));
     for board in [json!(2), json!(-1), json!("1")] {
         assert_eq!(call(&mut s, "render_preview", json!({"artboard":board}))["isError"], true, "{board}");
@@ -180,7 +203,10 @@ fn render_preview_and_screenshot_match_a_png_export_on_white() {
     }
     let r = call(&mut s, "draw_path", json!({"points":[[10,75],[110,5],[115,30]],"closed":true,"fill":"#30a050"}));
     assert_eq!(r["isError"], false, "{r}");
-    let pixels = |b64: &str| image::load_from_memory(&vectorcraft_format::base64_decode(b64).unwrap()).unwrap().to_rgba8();
+    let pixels = |b64: &str| {
+        let decoded = craft_image_codecs::decode(&vectorcraft_format::base64_decode(b64).unwrap()).unwrap();
+        image::RgbaImage::from_raw(decoded.width(), decoded.height(), decoded.to_rgba8()).unwrap()
+    };
     let export = payload(&call(&mut s, "run_command", json!({"command":"document.export","params":{"format":"png","background":"white"}})));
     let export = pixels(export["dataBase64"].as_str().unwrap());
     assert_eq!(export.dimensions(), (120, 80));
@@ -276,11 +302,15 @@ impl Backend for Window {
 /// image down to it and reports the capture's own size; without it the capture comes back as sent.
 #[test]
 fn window_captures_take_max_side() {
-    let mut capture = std::io::Cursor::new(Vec::new());
-    image::RgbaImage::from_fn(1200, 800, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]))
-        .write_to(&mut capture, image::ImageFormat::Png)
-        .unwrap();
-    let capture = capture.into_inner();
+    let mut data = Vec::with_capacity(1200 * 800 * 4);
+    for y in 0..800 {
+        for x in 0..1200 {
+            data.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 90, 255]);
+        }
+    }
+    let raw =
+        craft_image_codecs::Image::from_raw(1200, 800, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, data).unwrap();
+    let capture = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let mut s = Server::new(Box::new(Window(capture.clone())));
     let image_of = |r: &Value| vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap();
     let info = |r: &Value| -> Value { serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap() };
@@ -292,7 +322,7 @@ fn window_captures_take_max_side() {
         args["max_side"] = json!(300);
         let r = call(&mut s, name, args.clone());
         assert_eq!(r["isError"], false, "{name}: {r}");
-        let img = image::load_from_memory(&image_of(&r)).unwrap();
+        let img = craft_image_codecs::decode(&image_of(&r)).unwrap();
         assert_eq!((img.width(), img.height()), (300, 200), "{name}");
         let i = info(&r);
         assert_eq!((i["width"].clone(), i["height"].clone()), (json!(300), json!(200)), "{name}: {i}");
@@ -313,6 +343,63 @@ fn window_captures_take_max_side() {
     assert!(r["content"][0]["text"].as_str().unwrap().contains("`scale`"), "{r}");
 }
 
+/// An app whose window capture is `png`, keeping the params of each `ui.screenshot` it is sent.
+struct SeenWindow {
+    png: Vec<u8>,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+}
+impl Backend for SeenWindow {
+    fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
+        if method != "ui.screenshot" {
+            return Err(format!("unexpected {method}"));
+        }
+        self.sent.lock().unwrap().push(p);
+        Ok(json!({"pngBase64": vectorcraft_format::base64_encode(&self.png), "width": 1, "height": 1}))
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "window".into()
+    }
+}
+
+/// `ui_screenshot` and `screenshot {window: true}` pass `viewport` on to `ui.screenshot`, and send none when it is
+/// omitted. A `viewport` that is not a string, or one given to an artboard render, is an error and captures nothing.
+#[test]
+fn window_captures_pass_the_viewport_on() {
+    let raw =
+        craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![0; 4]).unwrap();
+    let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Server::new(Box::new(SeenWindow { png, sent: sent.clone() }));
+    let last = || sent.lock().unwrap().last().cloned();
+    for (name, args) in [("ui_screenshot", json!({})), ("screenshot", json!({"window": true}))] {
+        let r = call(&mut s, name, args.clone());
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert!(last().is_some_and(|p| p.get("viewport").is_none()), "{name}: {:?}", last());
+        let mut with = args.clone();
+        with["viewport"] = json!("swatches");
+        let r = call(&mut s, name, with);
+        assert_eq!(r["isError"], false, "{name}: {r}");
+        assert_eq!(last().map(|p| p["viewport"].clone()), Some(json!("swatches")), "{name}");
+        let count = sent.lock().unwrap().len();
+        for value in [json!(null), json!(2), json!(false), json!([]), json!({})] {
+            let mut bad = args.clone();
+            bad["viewport"] = value;
+            let r = call(&mut s, name, bad);
+            assert_eq!(r["isError"], true, "{name}: {r}");
+            assert!(r["content"][0]["text"].as_str().unwrap().contains("`viewport`"), "{name}: {r}");
+            assert_eq!(sent.lock().unwrap().len(), count, "{name}: nothing is captured");
+        }
+    }
+    let count = sent.lock().unwrap().len();
+    let r = call(&mut s, "screenshot", json!({"viewport": "preferences"}));
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("`window: true`"), "{r}");
+    assert_eq!(sent.lock().unwrap().len(), count, "nothing is captured");
+}
+
 /// The path an app from before `ui.screenshot {data}` was sent, with the mode of the folder holding
 /// it on unix (`None` elsewhere).
 type SeenPaths = std::sync::Arc<std::sync::Mutex<Vec<(String, Option<u32>)>>>;
@@ -324,12 +411,14 @@ struct OldWindow {
     png: Option<Vec<u8>>,
     reply: Result<Value, String>,
     seen: SeenPaths,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 impl Backend for OldWindow {
     fn call(&mut self, method: &str, p: Value) -> Result<Value, String> {
         if method != "ui.screenshot" {
             return Err(format!("unexpected {method}"));
         }
+        self.sent.lock().unwrap().push(p.clone());
         // Without a path it ignores `data` and sends the size alone.
         let Some(path) = p["path"].as_str().map(str::to_owned) else { return Ok(json!({"width": 2, "height": 1})) };
         #[cfg(unix)]
@@ -356,39 +445,51 @@ impl Backend for OldWindow {
 /// An app without `ui.screenshot {data}` writes the window capture to a file in a new folder of its
 /// own inside the system's temporary folder (owner-only on unix), never to a fixed name in the
 /// shared folder itself. The folder is removed after the capture is read, and also when the app
-/// fails after writing it or the file can't be read.
+/// fails after writing it or the file can't be read. Both capture attempts keep the selected viewport.
 #[test]
 fn an_old_app_captures_the_window_in_a_new_private_folder() {
     let temp = std::env::temp_dir();
     let png = b"window capture".to_vec();
     let size = json!({"width": 2, "height": 1});
     let mut folders = Vec::new();
-    for (written, reply, ok) in [
-        (Some(png.clone()), Ok(size.clone()), true),
-        (Some(png.clone()), Ok(size.clone()), true),
-        (Some(png.clone()), Err("the capture failed".to_string()), false),
-        (None, Ok(size.clone()), false),
-    ] {
-        let seen = SeenPaths::default();
-        let mut s = Server::new(Box::new(OldWindow { png: written, reply, seen: seen.clone() }));
-        let r = call(&mut s, "screenshot", json!({"window": true}));
-        assert_eq!(r["isError"], !ok, "{r}");
-        if ok {
-            assert_eq!(vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap(), png, "{r}");
+    for viewport in [None, Some("preferences")] {
+        for (written, reply, ok) in [
+            (Some(png.clone()), Ok(size.clone()), true),
+            (Some(png.clone()), Ok(size.clone()), true),
+            (Some(png.clone()), Err("the capture failed".to_string()), false),
+            (None, Ok(size.clone()), false),
+        ] {
+            let seen = SeenPaths::default();
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut s = Server::new(Box::new(OldWindow { png: written, reply, seen: seen.clone(), sent: sent.clone() }));
+            let mut args = json!({"window": true});
+            if let Some(viewport) = viewport {
+                args["viewport"] = json!(viewport);
+            }
+            let r = call(&mut s, "screenshot", args);
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "the inline attempt and the file fallback");
+            for params in sent.iter() {
+                assert_eq!(params.get("viewport").and_then(Value::as_str), viewport, "{params}");
+            }
+            assert_eq!(r["isError"], !ok, "{r}");
+            if ok {
+                assert_eq!(vectorcraft_format::base64_decode(r["content"][0]["data"].as_str().unwrap()).unwrap(), png, "{r}");
+            }
+            let seen = seen.lock().unwrap().clone();
+            let [(path, mode)] = seen.as_slice() else { panic!("one capture: {seen:?}") };
+            let dir = std::path::Path::new(path).parent().unwrap().to_path_buf();
+            assert_eq!(dir.parent(), Some(temp.as_path()), "{path} is in a folder of its own inside {}", temp.display());
+            assert!(!dir.exists(), "{} is removed", dir.display());
+            if cfg!(unix) {
+                assert_eq!(*mode, Some(0o700), "{path}");
+            }
+            folders.push(dir);
         }
-        let seen = seen.lock().unwrap().clone();
-        let [(path, mode)] = seen.as_slice() else { panic!("one capture: {seen:?}") };
-        let dir = std::path::Path::new(path).parent().unwrap().to_path_buf();
-        assert_eq!(dir.parent(), Some(temp.as_path()), "{path} is in a folder of its own inside {}", temp.display());
-        assert!(!dir.exists(), "{} is removed", dir.display());
-        if cfg!(unix) {
-            assert_eq!(*mode, Some(0o700), "{path}");
-        }
-        folders.push(dir);
     }
     folders.sort();
     folders.dedup();
-    assert_eq!(folders.len(), 4, "each capture has a new folder: {folders:?}");
+    assert_eq!(folders.len(), 8, "each capture has a new folder: {folders:?}");
 }
 
 /// Each tool with another name for the same call names it in its description.
@@ -409,6 +510,22 @@ fn alias_tools_name_their_pair() {
         assert!(names(&description(b), a), "{b} names {a}: {}", description(b));
     }
     assert!(description("ui_screenshot").contains("window:true"));
+}
+
+/// answer_dialog's description gives the save-changes answers that docs/mcp.md gives: Don't Save
+/// sets `choice` and confirms in a second call, and `applyToAll` answers every waiting document.
+#[test]
+fn answer_dialog_describes_the_save_changes_answers() {
+    let tools = tool_definitions();
+    let description = tools.iter().find(|t| t["name"] == "answer_dialog").unwrap()["description"].as_str().unwrap().to_string();
+    for snippet in [
+        "app.quit, file.close or file.closeAll",
+        r#"{set:[{field:"choice",value:"dontSave"}]} followed by a second call with {action:"confirm"}"#,
+        r#"{field:"applyToAll",value:true}"#,
+    ] {
+        assert!(description.contains(snippet), "answer_dialog's description is missing {snippet}: {description}");
+    }
+    assert!(!description.contains("discard"), "the save-changes dialog takes choice, not discard: {description}");
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use super::command_sets::{JOURNALED_READS, SELECTS_GIVEN_IDS, TAKES_GUIDE_IDS, given_ids, strip_replay_only, waits_for_tool_edit};
+use super::command_sets::{DRAWS_SHAPE, JOURNALED_READS, SELECTS_GIVEN_IDS, TAKES_GUIDE_IDS, given_ids, strip_replay_only, waits_for_tool_edit};
 use super::doc_state::DocState;
 use super::error::{EngineError, Result};
 use super::history::NamedStep;
@@ -13,4 +13,10 @@ use super::{
 mod documents;
 mod edit;
 mod execute;
+mod plugin_art;
 mod undo;
+
+pub(crate) use edit::{EditValidation, TextAffinity};
+pub(crate) use edit::{committed_matrix_transform, finish_snap_candidate};
+#[cfg(test)]
+pub(crate) use edit::{previews_run, snap_candidate_refreshes};

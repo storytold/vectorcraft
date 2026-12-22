@@ -2,12 +2,13 @@
 //! from the document's symbols, which the text layout needs to size and place it.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
-use vectorcraft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect};
 
+use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
 use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 
@@ -15,6 +16,8 @@ use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
 pub const SYMBOL_SIZES: &str = "symbolSizes";
 /// Half the side of the square symbol art is normalised to.
 pub const SYMBOL_HALF: f64 = 10.0;
+/// How many nested inline graphics can draw inside one another.
+pub const MAX_INLINE_DEPTH: u32 = 4;
 
 /// The box symbol art `art` is measured by in [`Document::symbol_art_bounds`]: its visual bounds,
 /// or its geometric bounds when it has no visual bounds.
@@ -32,13 +35,17 @@ impl Document {
     /// art in a 20 × 20 square around the origin and their size as drawn in the document's
     /// `symbolSizes` (an instance is placed with that scale); other symbols are as they are.
     pub fn symbol_natural_xf(&self, name: &str) -> Affine {
-        let size = self.unknown.get(SYMBOL_SIZES).and_then(|m| m.get(name)).and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)));
+        let size = self.symbol_size_metadata(name).and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)));
         match size {
             Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
                 Affine::scale_non_uniform(w / (2.0 * SYMBOL_HALF), h / (2.0 * SYMBOL_HALF))
             }
             _ => Affine::IDENTITY,
         }
+    }
+
+    pub(crate) fn symbol_size_metadata(&self, name: &str) -> Option<&serde_json::Value> {
+        self.placed_reads.symbol_sizes.get(name).or_else(|| self.unknown.get(SYMBOL_SIZES).and_then(|m| m.get(name)))
     }
 
     /// Visual bounds of the art of the symbol named `name` at its natural size (see
@@ -65,10 +72,20 @@ impl Document {
         if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &self.symbol_boxes().with_names(&names)) }
     }
 
+    /// Measure the requested inline graphics with one cycle check and a shared symbol context.
+    /// Bounds are returned in the order of the names, including empty slots.
+    pub fn inline_art_bounds_for<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<Rect>> {
+        let (cyclic, symbol_names) = self.inline_cycles();
+        let boxes = self.symbol_boxes().with_names(&symbol_names);
+        names.into_iter().map(|name| if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &boxes) }).collect()
+    }
+
     /// The names of the symbols that reach themselves through the inline graphics in symbol art
     /// ([`InlineGraph`]), with each symbol name → the index of the first symbol of that name, found
     /// once while the symbols stay as they are.
     fn inline_cycles(&self) -> (Arc<HashSet<String>>, Arc<SymbolNames>) {
+        #[cfg(test)]
+        tests::CYCLE_CHECKS.with(|count| count.set(count.get() + 1));
         if let Some(found) = self.inline_cycles.get(&self.symbols) {
             return found;
         }
@@ -78,27 +95,24 @@ impl Document {
         found
     }
 
-    /// Does `t` have inline graphics whose resolved bounds differ from the document's symbols?
-    fn inline_stale(&self, t: &TextObject) -> bool {
-        stale_by(t, &|n| self.inline_art_bounds(n))
+    /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
+    /// and measurements across text objects.
+    pub fn inline_bounds(&self) -> InlineBounds<'_> {
+        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default() }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
     /// when nothing changes). Renderers and exporters lay text out through this, so they never
     /// depend on the cached bounds being current.
     pub fn inline_resolved<'a>(&self, t: &'a TextObject) -> Cow<'a, TextObject> {
-        if !self.inline_stale(t) {
-            return Cow::Borrowed(t);
-        }
-        let mut t = t.clone();
-        self.resolve_text_inline(&mut t);
-        Cow::Owned(t)
+        self.inline_bounds().resolve(t)
     }
 
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
     /// whether any changed (the text's cached layout is then cleared).
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
-        resolve_runs(t, &|n| self.inline_art_bounds(n))
+        let bounds = self.inline_bounds();
+        resolve_runs(t, &|name| bounds.bounds(name))
     }
 
     /// Resolve the inline graphics of every text object in the document (after opening a document
@@ -117,6 +131,29 @@ impl Document {
     /// symbol that shows itself inline ([`Self::inline_art_bounds`]) is shown as an empty slot.
     /// Returns the ids of the texts in the layers that changed.
     pub fn resolve_inline_art_with(&mut self, layout: &mut dyn FnMut(&mut TextObject)) -> Vec<NodeId> {
+        self.resolve_inline_art_since(None, layout).changed
+    }
+
+    /// [`Self::resolve_inline_art_with`], given `last`: a document an earlier pass left resolved,
+    /// with the bounds that pass measured ([`InlinePass::measured`]). When this document has the
+    /// same symbols, graph designs, pattern tiles and foreign data (`unknown`, which holds the
+    /// symbols' natural sizes and 9-slice guides) as `last`, and each symbol name measured then
+    /// still measures the same, the type in the layer trees that are the same nodes as `last`'s
+    /// already has these bounds: only the other layer trees are checked, in the same order, and
+    /// the document and the ids returned are those of the full pass. Otherwise, or without `last`,
+    /// the full pass runs.
+    pub fn resolve_inline_art_since(&mut self, last: Option<(&Document, &InlineMeasured)>, layout: &mut dyn FnMut(&mut TextObject)) -> InlinePass {
+        if let Some((last, kept)) = last
+            && self.same_inline_inputs(last, kept)
+        {
+            let measured = Measured(RefCell::new(kept.0.clone()));
+            let mut changed = vec![];
+            let layers = resolve_kids(Some(&last.layers), &self.layers, &|n| measured.get(n, || self.inline_art_bounds(n)), layout, &mut changed);
+            for (i, layer) in layers {
+                self.layers[i] = layer;
+            }
+            return InlinePass { changed, measured: InlineMeasured(measured.0.into_inner()), partial: true };
+        }
         let mut out = vec![];
         let mut unused = vec![];
         let graph = InlineGraph::of(self);
@@ -147,9 +184,75 @@ impl Document {
                 }
             }
         }
-        out
+        InlinePass { changed: out, measured: InlineMeasured(measured.0.into_inner()), partial: false }
+    }
+
+    /// Whether the type in this document's layer trees that are the same nodes as `last`'s already
+    /// has the bounds a full pass would give it (see [`Self::resolve_inline_art_since`]).
+    fn same_inline_inputs(&self, last: &Document, kept: &InlineMeasured) -> bool {
+        self.symbols.len() == last.symbols.len()
+            && self.symbols.iter().zip(&last.symbols).all(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.art, &b.art))
+            && self.graph_designs.len() == last.graph_designs.len()
+            && self.graph_designs.iter().zip(&last.graph_designs).all(|(a, b)| a.name == b.name && Arc::ptr_eq(&a.art, &b.art))
+            && self.patterns.len() == last.patterns.len()
+            && self
+                .patterns
+                .iter()
+                .zip(&last.patterns)
+                .all(|(a, b)| a.name == b.name && a.art.len() == b.art.len() && a.art.iter().zip(&b.art).all(|(x, y)| Arc::ptr_eq(x, y)))
+            && crate::Shared::ptr_eq(&self.unknown, &last.unknown)
+            && kept.0.iter().all(|(name, b)| self.inline_art_bounds(name) == *b)
     }
 }
+
+/// Inline symbol bounds for a read-only pass. The document borrow keeps the validated symbol graph
+/// and each name's measurement current for the lifetime of the pass.
+pub struct InlineBounds<'a> {
+    doc: &'a Document,
+    cycles: OnceCell<Cycles>,
+    measured: Measured,
+}
+
+impl InlineBounds<'_> {
+    fn bounds(&self, name: &str) -> Option<Rect> {
+        self.measured.get(name, || {
+            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
+            if cyclic.contains(name) {
+                return None;
+            }
+            // Give each name the same placement budget as a standalone bounds query.
+            self.doc.symbol_art_bounds_in(name, &self.doc.symbol_boxes().with_names(names))
+        })
+    }
+
+    /// Borrow `t` if its inline bounds are current. Otherwise return a resolved copy.
+    pub fn resolve<'t>(&self, t: &'t TextObject) -> Cow<'t, TextObject> {
+        let bounds = |name: &str| self.bounds(name);
+        if !stale_by(t, &bounds) {
+            return Cow::Borrowed(t);
+        }
+        let mut t = t.clone();
+        resolve_runs(&mut t, &bounds);
+        Cow::Owned(t)
+    }
+}
+
+/// What a pass of [`Document::resolve_inline_art_since`] did.
+#[derive(Debug)]
+pub struct InlinePass {
+    /// The ids of the texts in the layers that changed, in the order the full pass finds them.
+    pub changed: Vec<NodeId>,
+    /// The bounds the pass gave the inline graphics of each symbol name, for the next pass.
+    pub measured: InlineMeasured,
+    /// Whether only the layer trees that differ from the last resolved document's were checked.
+    pub partial: bool,
+}
+
+/// The art bounds a pass of [`Document::resolve_inline_art_since`] gave the inline graphics of each
+/// symbol name it was asked for. A pass that checks only some layer trees keeps the names the
+/// pass before it measured, so the names of all the type in the document stay listed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InlineMeasured(HashMap<String, Option<Rect>>);
 
 /// Whether `t` has inline graphics whose bounds differ from what `bounds` gives their symbols.
 fn stale_by(t: &TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
@@ -185,6 +288,22 @@ fn resolve_tree(
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
 ) -> bool {
+    resolve_since(None, n, bounds, layout, changed)
+}
+
+/// [`resolve_tree`], given `old`: the node `n` was before an edit, in a document whose type was
+/// resolved with the same `bounds`. The opacity mask art and children of `n` that are the same
+/// nodes as `old`'s are skipped: their type already has these bounds. Without `old`, every node
+/// of the tree is visited.
+fn resolve_since(
+    old: Option<&Node>,
+    n: &mut Arc<Node>,
+    bounds: &dyn Fn(&str) -> Option<Rect>,
+    layout: &mut dyn FnMut(&mut TextObject),
+    changed: &mut Vec<NodeId>,
+) -> bool {
+    #[cfg(test)]
+    tests::VISITS.with(|v| v.set(v.get() + 1));
     let mut copied = false;
     if matches!(&n.kind, NodeKind::Text(t) if stale_by(t, bounds)) {
         let node = Arc::make_mut(n);
@@ -196,17 +315,17 @@ fn resolve_tree(
         }
         copied = true;
     }
+    let old_mask = old.and_then(|o| o.extras().mask.as_deref()).map(|m| &m.art);
     let mask = n.extras().mask.as_deref().and_then(|m| {
-        let mut art = m.art.clone();
-        resolve_tree(&mut art, bounds, layout, changed).then_some(art)
-    });
-    let mut kids = vec![];
-    for (i, c) in n.children().into_iter().flatten().enumerate() {
-        let mut c = c.clone();
-        if resolve_tree(&mut c, bounds, layout, changed) {
-            kids.push((i, c));
+        if old_mask.is_some_and(|o| Arc::ptr_eq(o, &m.art)) {
+            return None;
         }
-    }
+        let mut art = m.art.clone();
+        let old_art = old_mask.filter(|o| o.id == art.id).map(|o| &**o);
+        resolve_since(old_art, &mut art, bounds, layout, changed).then_some(art)
+    });
+    let old_kids = old.map(|o| o.children().map_or(&[][..], Vec::as_slice));
+    let kids = resolve_kids(old_kids, n.children().map_or(&[][..], Vec::as_slice), bounds, layout, changed);
     if mask.is_none() && kids.is_empty() {
         return copied;
     }
@@ -224,9 +343,29 @@ fn resolve_tree(
     true
 }
 
-/// The art bounds of each symbol, measured once in a pass of [`Document::resolve_inline_art_with`].
-/// A symbol is first asked for after its own type is resolved (the pass goes in
-/// [`InlineGraph::order`]), so its measurement stays current for the rest of the pass.
+/// Resolves the trees `kids` as [`resolve_since`] does, each with the node of `old` (the same list
+/// before an edit) that has its id, found at the same position or else by id, and skips those that
+/// are the same nodes as theirs. Without `old`, every tree is visited. Returns the position and new
+/// node of each tree that changed.
+fn resolve_kids(
+    old: Option<&[Arc<Node>]>,
+    kids: &[Arc<Node>],
+    bounds: &dyn Fn(&str) -> Option<Rect>,
+    layout: &mut dyn FnMut(&mut TextObject),
+    changed: &mut Vec<NodeId>,
+) -> Vec<(usize, Arc<Node>)> {
+    let mut out = vec![];
+    for (i, c, o) in crate::changed_nodes(old.unwrap_or_default(), kids) {
+        let mut c = c.clone();
+        if resolve_since(o.map(|o| &**o), &mut c, bounds, layout, changed) {
+            out.push((i, c));
+        }
+    }
+    out
+}
+
+/// Art bounds measured once per name. A pass that updates the document visits each symbol's
+/// dependencies first ([`InlineGraph::order`]) to keep these measurements current.
 #[derive(Default)]
 struct Measured(RefCell<HashMap<String, Option<Rect>>>);
 
@@ -319,67 +458,6 @@ impl InlineGraph {
     }
 }
 
-/// The nodes of the graph `edges` (node → the nodes it depends on), each after the nodes it
-/// depends on except within a cycle, and whether each node is on a cycle (a component of more than
-/// one node, or an edge to itself).
-fn components(edges: &[Vec<usize>]) -> (Vec<usize>, Vec<bool>) {
-    const UNSEEN: usize = usize::MAX;
-    let n = edges.len();
-    let (mut index, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0; n], vec![false; n]);
-    let (mut stack, mut order, mut cyclic) = (vec![], Vec::with_capacity(n), vec![false; n]);
-    let mut next = 0;
-    // The nodes being visited, each with the position of its next edge.
-    let mut calls: Vec<(usize, usize)> = vec![];
-    for root in 0..n {
-        if index[root] != UNSEEN {
-            continue;
-        }
-        index[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        calls.push((root, 0));
-        while let Some(top) = calls.last_mut() {
-            let v = top.0;
-            if let Some(&w) = edges[v].get(top.1) {
-                top.1 += 1;
-                if index[w] == UNSEEN {
-                    index[w] = next;
-                    low[w] = next;
-                    next += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    calls.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-                continue;
-            }
-            calls.pop();
-            if let Some(&(u, _)) = calls.last() {
-                low[u] = low[u].min(low[v]);
-            }
-            if low[v] == index[v] {
-                let start = order.len();
-                while let Some(w) = stack.pop() {
-                    on_stack[w] = false;
-                    order.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                if order.len() - start > 1 || edges[v].contains(&v) {
-                    for &w in &order[start..] {
-                        cyclic[w] = true;
-                    }
-                }
-            }
-        }
-    }
-    (order, cyclic)
-}
-
 /// The symbols [`Document::inline_cycles`] last found, with the name of each symbol and a weak
 /// pointer to its art. While a weak pointer to an art's allocation is held, nothing else can be at
 /// that address, and the art can't be changed in place (`Arc::get_mut` refuses it and
@@ -401,7 +479,11 @@ impl InlineCycles {
         let g = self.0.read().ok()?;
         let (from, found) = &**g.as_ref()?;
         let same = from.len() == symbols.len()
-            && from.iter().zip(symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
+            && from.iter().zip(symbols).all(|((name, art), s)| {
+                #[cfg(any(test, feature = "symbol-read-count"))]
+                crate::symbols::SYMBOLS_READ.with(|c| c.set(c.get() + 1));
+                *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art))
+            });
         same.then(|| found.clone())
     }
 
@@ -436,6 +518,125 @@ impl std::fmt::Debug for InlineCycles {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many nodes [`resolve_since`] has visited on this thread.
+        pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CYCLE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn batch_inline_bounds_check_cycles_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = crate::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), crate::Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art: Arc::new(art) });
+        let expected = doc.inline_art_bounds("Inline");
+        assert!(expected.is_some());
+        CYCLE_CHECKS.set(0);
+        assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
+        assert_eq!(CYCLE_CHECKS.get(), 1);
+    }
+
+    /// The nodes visited since the last call.
+    fn visits() -> usize {
+        VISITS.with(|v| v.replace(0))
+    }
+
+    /// A copy of `d` resolved by the full pass, and the ids that pass returns.
+    fn fully_resolved(d: &Document) -> (Document, Vec<NodeId>) {
+        let mut full = d.clone();
+        let ids = full.resolve_inline_art_with(&mut |_| {});
+        (full, ids)
+    }
+
+    /// The children of the layer at `i`, for an edit.
+    fn layer_kids(d: &mut Document, i: usize) -> &mut Vec<Arc<Node>> {
+        match Arc::make_mut(&mut d.layers[i]).children_mut() {
+            Some(kids) => kids,
+            None => panic!("layer {i} is a group"),
+        }
+    }
+
+    /// 50 groups of 20 squares, symbol `S`, type showing `S` in the first group, and type showing
+    /// `S` in the opacity mask of the second.
+    fn many_groups() -> Document {
+        let mut d = Document::new(500.0, 500.0);
+        let square = stroked(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+        symbol(&mut d, "S", vec![square]);
+        for _ in 0..50 {
+            let kids = (0..20).map(|_| stroked(&mut d, Rect::new(0.0, 0.0, 5.0, 5.0))).collect();
+            let group = Node::group(d.alloc_id(), kids);
+            d.layers.push(Arc::new(group));
+        }
+        let t = showing(&mut d, "S");
+        layer_kids(&mut d, 0).push(t);
+        let masked = showing(&mut d, "S");
+        Arc::make_mut(&mut d.layers[1]).extras_mut().mask = Some(Box::new(crate::OpacityMask::new((*masked).clone(), true)));
+        d
+    }
+
+    #[test]
+    fn a_pass_after_an_edit_checks_only_the_trees_the_edit_changed() {
+        let mut d = many_groups();
+        let first = d.resolve_inline_art_since(None, &mut |_| {});
+        assert!(!first.partial);
+        assert_eq!(first.changed.len(), 2);
+        let last = d.clone();
+        visits();
+        let _ = fully_resolved(&d);
+        let full_visits = visits();
+        // The edit moves a square in the 31st group, adds type showing S to the 41st, and gives the
+        // second group's opacity mask new type: its 20 squares stay the same nodes.
+        let moved = stroked(&mut d, Rect::new(1.0, 1.0, 6.0, 6.0));
+        layer_kids(&mut d, 30)[5] = moved;
+        let added = showing(&mut d, "S");
+        layer_kids(&mut d, 40).push(added.clone());
+        let mask_type = showing(&mut d, "S");
+        if let Some(m) = Arc::make_mut(&mut d.layers[1]).extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+            m.art = mask_type.clone();
+        }
+        let (want, ids) = fully_resolved(&d);
+        assert_eq!(ids, [mask_type.id, added.id]);
+        visits();
+        let pass = d.resolve_inline_art_since(Some((&last, &first.measured)), &mut |_| {});
+        let partial_visits = visits();
+        assert!(pass.partial);
+        assert_eq!(pass.changed, ids);
+        assert_eq!(d, want);
+        // The three changed groups, the mask's new type, the moved square and the added type.
+        assert_eq!(partial_visits, 6);
+        assert!(full_visits > 1000, "{full_visits}");
+        assert_eq!(pass.measured, first.measured);
+    }
+
+    #[test]
+    fn changed_symbols_or_symbol_sizes_take_the_full_pass() {
+        let mut d = many_groups();
+        let mut pass = d.resolve_inline_art_since(None, &mut |_| {});
+        // A natural size for S, its art unchanged.
+        let last = d.clone();
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "S": [40.0, 20.0] }));
+        let (want, ids) = fully_resolved(&d);
+        assert_eq!(ids.len(), 2);
+        pass = d.resolve_inline_art_since(Some((&last, &pass.measured)), &mut |_| {});
+        assert!(!pass.partial);
+        assert_eq!((&d, &pass.changed), (&want, &ids));
+        // New art for S.
+        let last = d.clone();
+        let bigger = stroked(&mut d, Rect::new(0.0, 0.0, 30.0, 30.0));
+        d.symbols[0].art = Arc::new(Node::group(d.alloc_id(), vec![bigger]));
+        let (want, ids) = fully_resolved(&d);
+        assert_eq!(ids.len(), 2);
+        pass = d.resolve_inline_art_since(Some((&last, &pass.measured)), &mut |_| {});
+        assert!(!pass.partial);
+        assert_eq!((&d, &pass.changed), (&want, &ids));
+        // A measurement that no longer holds, with the same symbols and foreign data.
+        let last = d.clone();
+        let stale = InlineMeasured(HashMap::from([("S".to_owned(), Some(Rect::new(0.0, 0.0, 1.0, 1.0)))]));
+        pass = d.resolve_inline_art_since(Some((&last, &stale)), &mut |_| {});
+        assert!(!pass.partial);
+        assert!(pass.changed.is_empty());
+    }
+
     /// The position of each node in `order`.
     fn positions(order: &[usize]) -> Vec<usize> {
         let mut at = vec![0; order.len()];
@@ -467,8 +668,8 @@ mod tests {
     /// and only the groups on the way to it are copied.
     #[test]
     fn resolving_deeply_nested_type_visits_each_node_once() {
+        use craft_geom::Point;
         use std::cell::Cell;
-        use vectorcraft_geom::Point;
 
         let mut t = TextObject::point(Point::ZERO, "Type", crate::CharStyle::default());
         t.runs.push(crate::TextRun::new("", crate::CharStyle::default()));
@@ -527,7 +728,7 @@ mod tests {
     fn stroked(d: &mut Document, r: Rect) -> Arc<Node> {
         use vectorcraft_color::{Color, Paint};
         let look = crate::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
-        Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
     }
 
     fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Arc<Node> {
@@ -599,7 +800,7 @@ mod tests {
     /// Type showing the symbol named `symbol` inline.
     fn showing(d: &mut Document, symbol: &str) -> Arc<Node> {
         let style = crate::CharStyle::default();
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "Type", style.clone());
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", style.clone());
         t.runs.push(crate::TextRun::new("", style));
         t.runs[1].inline = Some(crate::InlineArt { symbol: symbol.into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
         Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))

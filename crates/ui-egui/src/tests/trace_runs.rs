@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use vectorcraft_engine::{EngineError, Session};
 
+use crate::export_progress::{self, DELAY};
 use crate::{VectorcraftApp, trace_runs};
+
+/// How long a test waits for a trace to end.
+const WAIT: Duration = Duration::from_secs(60);
 
 /// An app with a 100 × 100 pt document and a 40 × 40 px image placed in it, selected; traces run
 /// off the UI thread.
@@ -16,7 +20,41 @@ fn app() -> VectorcraftApp {
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     let img = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba(if x < 20 && y < 30 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
     let mut png = vec![];
-    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    {
+        let __dyn: image::DynamicImage = img.into();
+        let (__w, __h) = (__dyn.width(), __dyn.height());
+        let (__layout, __sample, __raw) = match __dyn {
+            image::DynamicImage::ImageLuma8(b) => (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLumaA8(b) => (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgb8(b) => (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageRgba8(b) => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, b.into_raw()),
+            image::DynamicImage::ImageLuma16(b) => (
+                craft_image_codecs::ChannelLayout::Gray,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageLumaA16(b) => (
+                craft_image_codecs::ChannelLayout::GrayA,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgb16(b) => (
+                craft_image_codecs::ChannelLayout::Rgb,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            image::DynamicImage::ImageRgba16(b) => (
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U16,
+                b.into_raw().into_iter().flat_map(|s| s.to_ne_bytes()).collect(),
+            ),
+            other => (craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, other.into_rgba8().into_raw()),
+        };
+        let __cimg = craft_image_codecs::Image::from_raw(__w, __h, __layout, __sample, __raw).unwrap();
+        craft_image_codecs::encode(&__cimg, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default())
+            .map(|__b| png.extend_from_slice(&__b))
+    }
+    .unwrap();
     let data = vectorcraft_format::base64_encode(&png);
     app.run("file.place", json!({"name": "half.png", "dataBase64": data, "link": false})).unwrap();
     app.trace_runs.off_the_ui_thread = true;
@@ -40,16 +78,9 @@ fn undos(app: &VectorcraftApp) -> usize {
 
 /// Draws the progress window at `time` seconds → the texts it drew.
 fn progress(app: &mut VectorcraftApp, ctx: &egui::Context, time: f64) -> String {
-    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| trace_runs::show(app, ui.ctx()));
+    let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| export_progress::show(app, ui));
     out.textures_delta.clear();
-    let mut texts = String::new();
-    for shape in out.shapes {
-        if let egui::epaint::Shape::Text(t) = shape.shape {
-            texts.push_str(t.galley.text());
-            texts.push('\n');
-        }
-    }
-    texts
+    crate::tests_labels::shapes_text(&out)
 }
 
 /// Object › Image Trace › Make traces in the background, the status bar saying so, and its result is
@@ -76,12 +107,66 @@ fn make_traces_off_the_ui_thread_as_one_undo_step() {
     assert_eq!(app.session.doc().unwrap().history.undo.last().unwrap().label, "Image Trace (Make and Expand)");
 }
 
+/// The app with the Image Trace panel docked with the Gradient panel in the icon column and open in its flyout, drawn in
+/// a window: the frames it takes run it.
+fn in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = crate::testing::windowed(app());
+    let ctx = app.ui_ctx.clone().expect("a window");
+    let mut time = 0.0;
+    let mut frame = move |app: &mut VectorcraftApp| {
+        time += 0.05;
+        crate::testing::app_frame(app, &ctx, egui::RawInput { time: Some(time), ..Default::default() });
+    };
+    frame(&mut app);
+    app.run("window.panel.dock", json!({"panel": "imageTrace", "onto": "gradient"})).unwrap();
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the panel shows in its icon column's flyout");
+    (app, frame)
+}
+
+/// A trace the Image Trace panel starts while it shows in its icon column's flyout is applied while the flyout stays
+/// open: the flyout asks nothing, so the result does not wait for it to close (#11147).
+#[test]
+fn a_trace_from_the_panel_in_a_flyout_is_applied_while_the_flyout_shows() {
+    let (mut app, mut frame) = in_flyout();
+    let before = undos(&app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
+    frame(&mut app);
+    assert!(app.trace_runs.running.is_empty(), "the trace was applied");
+    assert_eq!(undos(&app), before + 1, "one undo step");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
+/// A dialog opened over the flyout still holds a finished trace until it closes: its OK acts on the document the
+/// trace changes.
+#[test]
+fn a_dialog_over_the_flyout_still_holds_the_trace() {
+    let (mut app, mut frame) = in_flyout();
+    let before = undos(&app);
+    trace_runs::start(&mut app, "imageTrace.make", json!({"preset": "Default"}), true).unwrap();
+    crate::menus::invoke(&mut app, "view.rotate", json!({}));
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
+    frame(&mut app);
+    assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the Rotate View dialog asks");
+    let dialog = super::picks::open_dialogs(&app).pop().expect("the Rotate View dialog").id;
+    super::picks::answer_dialog(&mut app, dialog, &[("angle", json!(0))], true);
+    assert!(super::picks::open_dialogs(&app).is_empty(), "OK closed the dialog");
+    // The first frame after it still reads the pass the dialog showed in.
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.trace_runs.running.is_empty(), "applied once the dialog closed");
+    assert_eq!(undos(&app), before + 1);
+}
+
 /// Starting a trace asks for a frame, so its result is picked up without input: the frame that
 /// started it may have asked for its next one before it did (#4617 review).
 #[test]
 fn starting_a_trace_asks_for_a_frame() {
     let mut app = app();
-    let ctx = egui::Context::default();
+    let ctx = crate::testing::ui_context();
     app.adopt_context(&ctx);
     for _ in 0..5 {
         if !ctx.has_requested_repaint() {
@@ -106,6 +191,69 @@ fn without_threads_make_traces_at_once() {
     crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
     assert!(app.trace_runs.running.is_empty());
     assert_eq!(undos(&app), before + 1);
+}
+
+/// A trace's notes: the status bar names how many there are and the first of them, and keeps them
+/// all, in the reply's order, for the message's hover. Make and Make and Expand, at once, off the
+/// UI thread and from the Image Trace panel; a trace without notes leaves the status bar empty.
+/// A trace that made no paths shows its first note as it is, and keeps them all for the hover.
+#[test]
+fn a_trace_shows_how_many_notes_it_has() {
+    let mut app = app();
+    let img = image::RgbaImage::from_fn(1501, 20, |x, _| image::Rgba(if x < 700 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }));
+    let mut png = vec![];
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let data = vectorcraft_format::base64_encode(&png);
+    let slow = "The image is 1501 × 20 pixels, more than 1500 on a side: it is traced, but more slowly. A lower-fidelity preset or a smaller copy of the image traces faster.";
+    let some = ("#000000", "keepColors: none of the colors the trace found matches #00ffff, so nothing of it is traced.");
+    let none = ("#ff00ff", "Nothing was traced: none of the colors the trace found matches keepColors (#ff00ff, #00ffff).");
+    for (command, threaded, from_panel) in
+        [("imageTrace.make", false, false), ("imageTrace.make", true, false), ("imageTrace.makeAndExpand", true, true)]
+    {
+        for (keep, first) in [some, none] {
+            app.run("file.place", json!({"name": "wide.png", "dataBase64": data, "link": false})).unwrap();
+            app.trace_runs.off_the_ui_thread = threaded;
+            app.ui.status.clear();
+            let p = json!({"params": {"mode": "color", "palette": "limited", "colors": 2, "keepColors": [keep, "#00ffff"]}});
+            trace_runs::start(&mut app, command, p, from_panel).unwrap();
+            wait(&mut app);
+            let notes = [first, slow].map(String::from).to_vec();
+            let status = if keep == some.0 { format!("Traced with 2 notes: {first}") } else { first.to_string() };
+            assert_eq!(app.ui.status, status, "{command}, threaded {threaded}");
+            assert_eq!(app.ui.status_notes, Some((status, notes)), "{command}, threaded {threaded}");
+        }
+    }
+    // The 40 × 40 px image of [`app`] traces without notes: the status bar stays empty.
+    let mut app = self::app();
+    for command in ["imageTrace.make", "imageTrace.makeAndExpand"] {
+        app.ui.status.clear();
+        let v = app.run(command, json!({"preset": "Default"})).unwrap();
+        assert_eq!(v["warnings"], json!([]), "{command}");
+        assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None), "{command}");
+        app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// A trace without notes clears the message an earlier trace's notes left, with its hover notes,
+/// and leaves any other message, one with the same text set since included.
+#[test]
+fn a_trace_without_notes_clears_an_earlier_traces_notes() {
+    let mut app = app();
+    let earlier = "Traced with 2 notes: a note";
+    for (then, kept) in [(None, ""), (Some("Ready"), "Ready"), (Some(earlier), earlier)] {
+        app.status(earlier);
+        app.trace_runs.notes_status = Some((earlier.to_string(), app.ui.status_sets));
+        if let Some(then) = then {
+            app.status(then);
+        }
+        app.ui.status_notes = Some((app.ui.status.clone(), vec!["a note".to_string(), "another".to_string()]));
+        let v = app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
+        assert_eq!(v["warnings"], json!([]), "{then:?}");
+        assert_eq!(app.ui.status, kept, "{then:?}");
+        assert_eq!(app.ui.status_notes.is_none(), kept.is_empty(), "{then:?}");
+        assert_eq!(app.trace_runs.notes_status, None, "{then:?}");
+        app.run("edit.undo", json!({})).unwrap();
+    }
 }
 
 /// Nothing to trace fails at once, before anything runs.
@@ -184,15 +332,18 @@ fn a_trace_started_before_a_revert_does_not_apply() {
 #[test]
 fn the_progress_window_shows_a_trace() {
     let mut app = app();
-    let ctx = egui::Context::default();
-    crate::theme::install_fonts(&ctx);
+    // The app's clock stands still: the trace is only old enough for its window when made so.
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
     crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
     assert!(!progress(&mut app, &ctx, 0.0).contains("Tracing the image"), "not before the delay");
-    progress(&mut app, &ctx, 1.0); // a new window measures itself unseen first
-    let shown = progress(&mut app, &ctx, 1.1);
+    // The delay counts on the app's clock: the trace started that long ago.
+    app.trace_runs.running[0].started -= DELAY;
+    progress(&mut app, &ctx, DELAY + 0.05); // a new window measures itself unseen first
+    let shown = progress(&mut app, &ctx, DELAY + 0.1);
     assert!(shown.contains("Tracing the image…") && shown.contains("Cancel") && shown.contains("Continue in Background"), "{shown}");
     assert_eq!(app.run("imageTrace.hideRuns", json!({})).unwrap(), json!({"hidden": 1}));
-    assert!(!progress(&mut app, &ctx, 2.0).contains("Tracing the image"));
+    assert!(!progress(&mut app, &ctx, DELAY + 1.0).contains("Tracing the image"));
     let before = undos(&app);
     wait(&mut app);
     assert_eq!(undos(&app), before + 1, "it went on");

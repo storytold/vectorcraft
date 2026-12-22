@@ -64,8 +64,12 @@ fn type42_descendants_draw_their_own_glyphs() {
     }
     // The H, then the I one H's width along; both stand on the baseline, a cap height tall.
     let (bh, bi) = (bounds(paths[0]), bounds(paths[1]));
-    assert!((bh.x0 - 10.0).abs() < 8.0 && bh.width() > 20.0 && bh.width() < 50.0 * wh, "{bh:?}");
-    assert!((bh.height() - bi.height()).abs() < 0.5 && bh.height() > 25.0 && bh.height() < 40.0, "{bh:?} {bi:?}");
+    // The bundled font's H spans (90, 0)–(562, 656) of its 1000-unit em: at 50 pt from x = 10 that
+    // is 14.5 to 38.1, 32.8 tall.
+    assert!((bh.x0 - 14.5).abs() < 0.01 && (bh.width() - 23.6).abs() < 0.01 && (bh.height() - 32.8).abs() < 0.01, "{bh:?}");
+    // In the y-down document the baseline at y = 20 lands at 80, and the cap height 32.8 above it at 47.2.
+    assert!((bh.y0 - 47.2).abs() < 0.01 && (bh.y1 - 80.0).abs() < 0.01, "{bh:?}");
+    assert!((bh.height() - bi.height()).abs() < 0.5, "{bh:?} {bi:?}");
     assert!(bi.x0 > 10.0 + 50.0 * wh - 1.0 && bi.x1 < 10.0 + 50.0 * (wh + wi), "{bi:?}");
 }
 
@@ -78,8 +82,12 @@ fn type42_descendants_measure_space_and_outline_their_glyphs() {
     check(format!("(\\000\\001\\000\\002) stringwidth pop {} sub abs 0.01 lt", 50.0 * (wh + wi)));
     // xyshow places each character where its numbers say.
     check("gsave nulldevice 10 20 moveto (\\000\\001\\000\\002) [30 0 7 0] xyshow currentpoint grestore pop 47 sub abs 0.01 lt".into());
-    // charpath outlines them.
-    check("newpath 10 20 moveto (\\000\\001) true charpath pathbbox exch pop sub abs 25 gt exch 10 sub abs 8 lt and".into());
+    // charpath outlines them: the H's box is (14.5, 20)–(38.1, 52.8).
+    check(
+        "newpath 10 20 moveto (\\000\\001) true charpath pathbbox 52.8 sub abs 0.01 lt exch 38.1 sub abs 0.01 lt and \
+         exch 20 sub abs 0.01 lt and exch 14.5 sub abs 0.01 lt and"
+            .into(),
+    );
 }
 
 /// A descendant that is a font by name only (its program isn't run) sets its characters as type,

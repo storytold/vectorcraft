@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::Rect;
 
 /// Most categories (rows) and series (columns) a graph's data grid holds: the grid is built in full for drawing and
 /// for the data window, so a file can't make it allocate without bound.
@@ -108,6 +108,7 @@ impl GraphDesign {
             let mut e = n.extras_mut();
             e.graph = None;
             e.series_index = None;
+            e.graph_design_art = false;
         }
         if let Some(ch) = n.children_mut() {
             let old = std::mem::take(ch);
@@ -118,6 +119,25 @@ impl GraphDesign {
 }
 
 impl crate::Document {
+    /// Whether a node is a direct child of a graph with a valid series index.
+    pub fn is_graph_series_group(&self, n: &crate::Node) -> bool {
+        let Some(index) = n.extras().series_index.and_then(|i| usize::try_from(i).ok()) else { return false };
+        let graph = self.parent_of(n.id).and_then(|parent| self.node(parent)).and_then(|parent| parent.extras().graph.as_deref());
+        graph.is_some_and(|spec| index < MAX_GRAPH_SERIES && (index == 0 || spec.rows.iter().any(|row| row.len() > index)))
+    }
+
+    /// Whether a graph regenerates this object's appearance from a design.
+    /// A path directly in a series group is a mark whose own paint can be edited.
+    pub fn is_graph_design_art(&self, id: crate::NodeId) -> bool {
+        let Some(chain) = self.ancestry(id) else { return false };
+        let Some(at) = chain.iter().position(|a| self.node(*a).is_some_and(|n| self.is_graph_series_group(n))) else { return false };
+        match chain.len() - at {
+            1 => false,
+            2 => self.node(id).is_some_and(|n| !matches!(n.kind, crate::NodeKind::Path { .. })),
+            _ => true,
+        }
+    }
+
     /// The graph designs a file gave, made safe to list and draw: at most [`GraphDesign::MAX`], each with a clean,
     /// unique name, art of at most [`GraphDesign::MAX_NODES`] objects and no graph inside.
     pub fn tidy_graph_designs(&mut self) {
@@ -140,7 +160,7 @@ impl crate::Document {
 /// the text in graphs): the value axis numbers, the category labels (category axis, radar spokes, pie names) and the
 /// legend labels (beside or across the top, or in pie wedges). `None` draws the default 9 pt black. The `*_para`
 /// fields are the paragraph attributes each kind keeps the same way (`None`: the defaults); the graph still sets each
-/// label's alignment.
+/// label's alignment. [`Self::axis_rows`] and [`Self::ring_rows`] are the rows the graph's lines keep the same way.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LabelStyles {
@@ -180,6 +200,14 @@ pub struct LabelStyles {
     /// The object fill and stroke rows the legend labels keep, as [`Self::values_rows`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legend_rows: Option<LabelRows>,
+    /// The object rows the axis lines and tick marks keep once set with the paint, stroke or Appearance controls
+    /// ([`LabelRows`]). They replace the default 0.5 pt black stroke; kept rows without paint draw none. `None`: the
+    /// default stroke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis_rows: Option<LabelRows>,
+    /// The object rows the rings of a radar graph keep, as [`Self::axis_rows`]. `None`: the default 0.25 pt gray stroke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ring_rows: Option<LabelRows>,
 }
 
 impl LabelStyles {
@@ -483,6 +511,10 @@ pub struct GraphSpec {
     pub first_column_in_front: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub filled_lines: bool,
+    /// Graph Type › Line Width: how wide Draw Filled Lines draws a line, in points. `None` draws
+    /// [`DEFAULT_FILLED_LINE_WIDTH`]; see [`Self::filled_line_width`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<f64>,
     /// Graph Type › Add Drop Shadow (behind columns, bars, lines and pie wedges) and Add Legend Across Top (the
     /// legend in rows above the plot instead of a column on its right).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -547,6 +579,16 @@ pub struct GraphSpec {
     /// group are measured on these when present; graphs saved without them are measured on [`Self::placed`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_art: Option<Rect>,
+    /// The angle (counter-clockwise degrees) of the axes the graph's art is drawn square to: 0 for a graph square to
+    /// the page, and turned with the art when the graph is rotated ([`Node::transform`](crate::Node::transform)), but not
+    /// by a change to its bounding box alone. [`Self::rect`], [`Self::placed`] and [`Self::placed_art`] are measured
+    /// along these axes.
+    #[serde(skip_serializing_if = "no_angle")]
+    pub angle: f64,
+}
+
+fn no_angle(a: &f64) -> bool {
+    *a == 0.0
 }
 
 fn at_most_one(n: &usize) -> bool {
@@ -555,6 +597,29 @@ fn at_most_one(n: &usize) -> bool {
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
+}
+
+/// Graph Type › Line Width: the width Draw Filled Lines draws a line at when the graph sets none, and the least and
+/// greatest widths a graph takes, in points.
+pub const DEFAULT_FILLED_LINE_WIDTH: f64 = 3.0;
+pub const MIN_FILLED_LINE_WIDTH: f64 = 0.01;
+pub const MAX_FILLED_LINE_WIDTH: f64 = 1000.0;
+
+/// The weight of the black outline Draw Filled Lines draws around each band, in points.
+pub const FILLED_LINE_OUTLINE_WIDTH: f64 = 0.25;
+
+impl GraphSpec {
+    /// The number of series drawn from the rows, bounded by the supported graph size.
+    pub fn series_count(&self) -> usize {
+        self.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, MAX_GRAPH_SERIES)
+    }
+
+    /// How wide Draw Filled Lines draws a line, in points: [`Self::line_width`], else [`DEFAULT_FILLED_LINE_WIDTH`]. A
+    /// width a file gives outside [`MIN_FILLED_LINE_WIDTH`] to [`MAX_FILLED_LINE_WIDTH`], or not finite, draws the
+    /// default.
+    pub fn filled_line_width(&self) -> f64 {
+        self.line_width.filter(|w| (MIN_FILLED_LINE_WIDTH..=MAX_FILLED_LINE_WIDTH).contains(w)).unwrap_or(DEFAULT_FILLED_LINE_WIDTH)
+    }
 }
 
 /// Edge-to-Edge Lines for a graph saved before the option existed: on, as it was drawn then.
@@ -696,6 +761,7 @@ impl Default for GraphSpec {
             first_row_in_front: false,
             first_column_in_front: false,
             filled_lines: false,
+            line_width: None,
             drop_shadow: false,
             legend_across_top: false,
             pie_legend_in_wedges: false,
@@ -717,6 +783,7 @@ impl Default for GraphSpec {
             edge_to_edge: false,
             placed: None,
             placed_art: None,
+            angle: 0.0,
         }
     }
 }

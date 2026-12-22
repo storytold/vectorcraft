@@ -68,6 +68,158 @@ fn pixels(f: &[u8]) -> Vec<[u8; 4]> {
     decode(f, 1 << 30, naive).unwrap().pixels().map(|p| p.0).collect()
 }
 
+/// A synthetic layered TIFF whose merged RGB image is the supplied composite and whose
+/// Photoshop layer data is built independently from the layer pixels.
+fn layered_tiff(layer: &[u8], composite: &[u8]) -> Vec<u8> {
+    layered_tiff_with_resources(layer, composite, None)
+}
+
+fn layered_tiff_with_resources(layer: &[u8], composite: &[u8], resources: Option<&[u8]>) -> Vec<u8> {
+    use craft_psd::{LayerSpec, PixelData, PsdBuilder};
+
+    assert!(layer.len().is_multiple_of(4));
+    let layer_width = (layer.len() / 4) as u32;
+    let width = layer_width + 1;
+    assert_eq!(composite.len(), width as usize * 4);
+    let mut psd = PsdBuilder::new(width, 1);
+    psd.push_layer(LayerSpec::new("Synthetic layer", 1, 0, layer_width, 1, PixelData::Rgba8(layer.to_vec())));
+    psd.composite(PixelData::Rgba8(composite.to_vec()));
+    let mut psd = psd.build().unwrap();
+    let source = craft_psd::tiff::ImageSourceData::take_from_psd(&mut psd);
+    let (source, warnings) = source.into_bytes(craft_psd::tiff::ByteOrder::Little).unwrap();
+    assert!(warnings.is_empty());
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut cursor).unwrap();
+        let mut image = encoder.new_image::<tiff::encoder::colortype::RGB8>(width, 1).unwrap();
+        image.encoder().write_tag(tiff::tags::Tag::Unknown(37724), source.as_slice()).unwrap();
+        if let Some(resources) = resources {
+            image.encoder().write_tag(tiff::tags::Tag::Unknown(34377), resources).unwrap();
+        }
+        let rgb: Vec<_> = composite.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+        image.write_data(&rgb).unwrap();
+    }
+    cursor.into_inner()
+}
+
+/// Reads one image through the real file-open or linked-place command and checks the decoded alpha.
+fn assert_tiff_layer_alpha(bytes: &[u8], linked_path: Option<&str>, expected: &[u8]) {
+    let mut session = Session::new();
+    let id = if let Some(path) = linked_path {
+        session.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        let result = session.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        let id = NodeId(result["ids"][0].as_u64().unwrap());
+        let NodeKind::Image(image) = &session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a linked image") };
+        assert!(image.link.is_some());
+        id
+    } else {
+        session.execute("document.open", &json!({"name": "layered.tif", "dataBase64": vectorcraft_format::base64_encode(bytes)})).unwrap();
+        session.doc().unwrap().doc.layers[0].children().unwrap()[0].id
+    };
+    let doc = &session.doc().unwrap().doc;
+    let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("an image") };
+    let blob = doc.images.get(&image.key).unwrap();
+    let decoded = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
+    assert_eq!(decoded.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn layered_tiff_layer_alpha_is_restored_only_for_matching_white_composite() {
+    let layer = [
+        17, 29, 41, 0, // fully transparent
+        240, 32, 16, 128, // partially transparent
+        12, 200, 70, 255, // opaque
+    ];
+    let composite = [255, 255, 255, 255, 255, 255, 255, 255, 247, 143, 135, 255, 12, 200, 70, 255];
+    let matching = layered_tiff(&layer, &composite);
+    assert_tiff_layer_alpha(&matching, None, &[0, 0, 128, 255]);
+
+    let dir = vectorcraft_testkit::TempDir::new("layered-tiff-alpha");
+    let path = write_file(&dir, "matching.tif", &matching);
+    assert_tiff_layer_alpha(&matching, Some(&path), &[0, 0, 128, 255]);
+
+    let mut different_composite = composite;
+    different_composite[4] ^= 1;
+    let mismatch = layered_tiff(&layer, &different_composite);
+    assert_tiff_layer_alpha(&mismatch, None, &[255, 255, 255, 255]);
+    let path = write_file(&dir, "mismatch.tif", &mismatch);
+    assert_tiff_layer_alpha(&mismatch, Some(&path), &[255, 255, 255, 255]);
+}
+
+// These resource blocks are synthetic, with byte order encoded independently of the TIFF writer.
+fn tiff_resource(little: bool, id: u16, name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut bytes = if little { b"MIB8".to_vec() } else { b"8BIM".to_vec() };
+    bytes.extend(if little { id.to_le_bytes() } else { id.to_be_bytes() });
+    bytes.push(name.len() as u8);
+    bytes.extend(name);
+    bytes.resize(bytes.len() + (name.len() + 1) % 2, 0);
+    let size = data.len() as u32;
+    bytes.extend(if little { size.to_le_bytes() } else { size.to_be_bytes() });
+    bytes.extend(data);
+    bytes.resize(bytes.len() + data.len() % 2, 0);
+    bytes
+}
+
+#[test]
+fn layered_tiff_named_clip_preserves_composite_in_both_resource_byte_orders() {
+    let layer = [240, 32, 16, 128];
+    let composite = [255, 255, 255, 255, 247, 143, 135, 255];
+    let dir = vectorcraft_testkit::TempDir::new("layered-tiff-clip");
+    for little in [false, true] {
+        // Odd data and even name lengths exercise both padding fields before the named clip.
+        let preceding = tiff_resource(little, 2000, b"Path", &[1, 2, 3]);
+        let clipped = [preceding.clone(), tiff_resource(little, 2999, b"", b"\x04Path\0\0\0\0\0\0")].concat();
+        for (resources, expected) in [(Vec::new(), &[0, 128][..]), (preceding, &[0, 128][..]), (clipped, &[255, 255][..])] {
+            let bytes = layered_tiff_with_resources(&layer, &composite, Some(&resources));
+            assert_tiff_layer_alpha(&bytes, None, expected);
+            let path = write_file(&dir, "clip.tif", &bytes);
+            assert_tiff_layer_alpha(&bytes, Some(&path), expected);
+        }
+    }
+}
+
+#[test]
+fn layered_tiff_unreadable_resources_preserve_composite() {
+    for little in [false, true] {
+        let resource = tiff_resource(little, 2000, b"Path", &[1, 2, 3]);
+        for end in 1..resource.len() {
+            let bytes = layered_tiff_with_resources(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255], Some(&resource[..end]));
+            assert_tiff_layer_alpha(&bytes, None, &[255, 255]);
+        }
+        let mut unknown = resource;
+        unknown[..4].copy_from_slice(b"????");
+        let bytes = layered_tiff_with_resources(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255], Some(&unknown));
+        assert_tiff_layer_alpha(&bytes, None, &[255, 255]);
+    }
+}
+
+#[test]
+fn layered_tiff_resource_scan_respects_allocation_allowance() {
+    let bytes = layered_tiff(&[240, 32, 16, 128], &[255, 255, 255, 255, 247, 143, 135, 255]);
+    let ((flat, _), tags) = vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(&bytes, 1 << 30).unwrap();
+    let flat = flat.to_rgb8();
+    let tags = tags.unwrap();
+    let resources = tiff_resource(true, 2000, b"Path", &[1, 2, 3]);
+    let recover = |layers: &[u8], resources: Option<&[u8]>, allowance| psdread::tiff_layer_transparency(&flat, layers, resources, allowance);
+    let recovered = recover(&tags.layers, Some(&resources), 1 << 30).unwrap();
+    assert_eq!(recovered.get_pixel(1, 0).0, [240, 32, 16, 128]);
+    assert!(recover(&tags.layers, Some(&resources), 0).is_none());
+    // Leave enough room for the canvas and tags, but none for decoded layer planes.
+    let used = flat.len() as u64 / 3 * 7 + resources.len() as u64 + tags.layers.len() as u64 * 32;
+    assert!(recover(&tags.layers, Some(&resources), used).is_none());
+    assert!(recover(b"cut short", Some(&resources), 1 << 30).is_none());
+}
+
+/// Reading a TIFF with Photoshop layer data decodes it once, and the decode counter counts it.
+#[test]
+fn layered_tiff_read_counts_one_decode() {
+    let tiff = layered_tiff(&[12, 200, 70, 255], &[12, 200, 70, 255, 255, 255, 255, 255]);
+    let before = vectorcraft_doc::decode::decodes();
+    raster_image(&tiff).unwrap();
+    assert_eq!(vectorcraft_doc::decode::decodes() - before, 1);
+}
+
 #[test]
 fn every_colour_mode_and_depth_reads() {
     // Grayscale, 16 bits.
@@ -95,6 +247,132 @@ fn every_colour_mode_and_depth_reads() {
     assert!(pixels(&l)[0].iter().all(|&v| v >= 253), "{:?}", pixels(&l));
     // Duotone keeps its grayscale data in the merged image.
     assert_eq!(pixels(&psd(1, 1, (1, 1), 8, 8, &[0; 40], &[], &[], &raw(&[&[64]]))), [[64, 64, 64, 255]]);
+}
+
+#[test]
+fn cmyk_psd_place_keeps_the_native_ink_samples() {
+    let f = psd(1, 4, (2, 1), 8, 4, &[], &[], &[], &raw(&[&[191, 255], &[127, 0], &[63, 127], &[223, 0]]));
+    let p = json!({"name": "inks.psd", "dataBase64": vectorcraft_format::base64_encode(&f)});
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 40, "height": 20})).unwrap();
+    let info = s.execute("file.place.info", &p).unwrap();
+    assert_eq!(info["colorMode"], "CMYK");
+    let placed = s.execute("file.place", &p).unwrap();
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("placed PSD is an image") };
+    let blob = d.images.get(&im.key).unwrap();
+    assert!(blob.is_cmyk());
+    assert_eq!(blob.cmyk().unwrap().data, [64, 128, 192, 32, 0, 255, 128, 255]);
+}
+
+#[test]
+fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
+    let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));
+    assert!(super::psdread::decode_cmyk(&bytes, 24).unwrap().is_none());
+    assert_eq!(decode(&bytes, 24, naive).unwrap().into_raw(), [0, 0, 0, 255, 0, 0, 0, 255]);
+    assert!(decode(&bytes, 1, naive).is_err());
+}
+
+#[test]
+fn cmyk_psd_depth_and_compression_preserve_exact_samples() {
+    for version in [1, 2] {
+        for depth in [8, 16] {
+            let values = if depth == 8 { [191u16, 127, 63, 223] } else { [0xcdef, 0x89ab, 0x4567, 0x0123] };
+            let planes: Vec<Vec<u8>> = values.iter().map(|v| if depth == 8 { vec![*v as u8] } else { v.to_be_bytes().to_vec() }).collect();
+            let uncompressed = planes.concat();
+            for method in 0..=3u16 {
+                let mut data = method.to_be_bytes().to_vec();
+                match method {
+                    0 => data.extend(&uncompressed),
+                    1 => {
+                        for p in &planes {
+                            let count = (p.len() + 1) as u32;
+                            if version == 2 { data.extend(count.to_be_bytes()) } else { data.extend((count as u16).to_be_bytes()) }
+                        }
+                        for p in &planes {
+                            data.push((p.len() - 1) as u8);
+                            data.extend(p);
+                        }
+                    }
+                    _ => {
+                        // One sample per row has the same bytes with or without prediction.
+                        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                        std::io::Write::write_all(&mut z, &uncompressed).unwrap();
+                        data.extend(z.finish().unwrap());
+                    }
+                }
+                let bytes = psd(version, 4, (1, 1), depth, 4, &[], &[], &[], &data);
+                let img = raster_image(&bytes).unwrap();
+                assert!(img.blob.is_cmyk(), "version {version}, depth {depth}, compression {method}");
+                assert_eq!(img.blob.is_cmyk16(), depth == 16);
+                let decoded = craft_image_codecs::decode(&img.blob.bytes).unwrap();
+                let expected: Vec<u8> =
+                    values.iter().flat_map(|v| if depth == 8 { vec![255 - *v as u8] } else { (65535 - v).to_ne_bytes().to_vec() }).collect();
+                assert_eq!(decoded.data(), expected);
+                assert!(super::psdread::decode_cmyk(&bytes, 1).unwrap().is_none());
+                assert!(super::psdread::decode_cmyk(&bytes[..bytes.len() - data.len() + 2], 1 << 30).is_err());
+            }
+        }
+    }
+    let planes: [&[u8]; 5] = [&[255], &[255], &[255], &[255], &[128]];
+    let saved = psd(1, 5, (1, 1), 8, 4, &[], &[], &[], &raw(&planes));
+    assert!(raster_image(&saved).unwrap().blob.is_cmyk(), "a saved selection is not transparency");
+    let alpha = psd(1, 5, (1, 1), 8, 4, &[], &[], &layer_count(-1, false), &raw(&planes));
+    let img = raster_image(&alpha).unwrap();
+    assert!(!img.blob.is_cmyk());
+    assert_eq!(craft_image_codecs::decode(&img.blob.bytes).unwrap().to_rgba8()[3], 128);
+}
+
+#[test]
+fn cmyk_psd_links_keep_inks_profile_resolution_and_clipping() {
+    let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
+    let mut res = Vec::new();
+    res.extend((144u32 << 16).to_be_bytes());
+    res.extend([0, 1, 0, 1]);
+    res.extend((144u32 << 16).to_be_bytes());
+    res.extend([0, 1, 0, 1]);
+    let make = |clip: &[u8], ink: u8| {
+        let resources = [resource(1039, b"", &profile), resource(1005, b"", &res), clip.to_vec()].concat();
+        psd(1, 4, (2, 1), 8, 4, &[], &resources, &[], &raw(&[&[255 - ink; 2], &[127; 2], &[63; 2], &[223; 2]]))
+    };
+    let dir = vectorcraft_testkit::TempDir::new("psd-cmyk-links");
+    let cut = write_file(&dir, "cut.psd", &make(&triangle_resources(), 64));
+    let square = write_file(&dir, "square.psd", &make(&square_resources(), 96));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20, "height": 10, "colorMode": "cmyk"})).unwrap();
+    assert_eq!(s.execute("file.place.info", &json!({"path": cut})).unwrap()["colorMode"], "CMYK");
+    let r = s.execute("file.place", &json!({"path": cut, "at": [0.5, 0.25]})).unwrap();
+    let group = NodeId(r["ids"][0].as_u64().unwrap());
+    let id = r["image"].as_u64().unwrap();
+    assert_eq!(r["width"], 1.0);
+    assert_eq!(r["height"], 0.5);
+    let check = |s: &mut Session, ink, linked| {
+        let info = s.execute("links.info", &json!({"id": id})).unwrap();
+        assert_eq!(info["colorMode"], "CMYK");
+        assert_eq!(info["linked"], linked);
+        assert_eq!(info["ppi"], json!([144.0, 144.0]));
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(NodeId(id)).unwrap().kind else { panic!("placed image") };
+        let blob = d.images.get(&im.key).unwrap();
+        assert_eq!(blob.cmyk().unwrap().data, [ink, 128, 192, 32, ink, 128, 192, 32]);
+        assert_eq!(blob.cmyk_icc_profile().as_deref(), Some(profile.as_ref()));
+        assert_eq!(
+            super::load::image_clip(blob),
+            Some(clipping_path(&make(&if ink == 64 { triangle_resources() } else { square_resources() }, ink)).unwrap())
+        );
+    };
+    check(&mut s, 64, true);
+    let triangle = clip_group(&s.doc().unwrap().doc, group);
+    s.execute("links.relink", &json!({"ids": [id], "path": square})).unwrap();
+    check(&mut s, 96, true);
+    assert_ne!(clip_group(&s.doc().unwrap().doc, group).0, triangle.0);
+    std::fs::write(&square, make(&triangle_resources(), 64)).unwrap();
+    s.execute("links.update", &json!({"ids": [id]})).unwrap();
+    check(&mut s, 64, true);
+    assert_eq!(clip_group(&s.doc().unwrap().doc, group), triangle);
+    s.execute("links.embed", &json!({"ids": [id]})).unwrap();
+    check(&mut s, 64, false);
 }
 
 #[test]
@@ -215,7 +493,24 @@ fn exported(s: &mut Session, p: Value) -> Vec<u8> {
 #[test]
 fn psd_exports_open_and_place_again() {
     let mut s = art();
-    let png = image::load_from_memory(&exported(&mut s, json!({"format": "png"}))).unwrap().to_rgba8();
+    let png = craft_image_codecs::decode(&exported(&mut s, json!({"format": "png"})))
+        .map(|__cimg| {
+            let (__w, __h) = __cimg.dimensions();
+            match (__cimg.layout(), __cimg.sample_type()) {
+                (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                    image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                }
+                _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+            }
+        })
+        .unwrap()
+        .to_rgba8();
     for (options, what) in [(json!({}), "layered RGB"), (json!({"layers": false}), "flat RGB"), (json!({"colorModel": "gray"}), "grey")] {
         let f = exported(&mut s, merge(json!({"format": "psd"}), options));
         let back = decode(&f, 1 << 30, naive).unwrap();
@@ -260,6 +555,8 @@ fn pdd_files_open_and_place() {
     assert!(open_filters().any(|f| f == photoshop) && place_filters().any(|f| f == photoshop));
     assert!(!export_extensions().contains(&"pdd"), "exports still name their files .psd");
     assert!(format_for_name("x.pdd").is_none() && writable_format(None, Some("x.pdd")).is_err(), "an export to .pdd is refused as before");
+    assert_eq!(writable_format(Some("psd"), Some("x.pdd")).map(|f| f.id), Ok("psd"), "an explicit format writes PSD to any name but .dws and .dwt");
+    assert!(writable_format(Some("psd"), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "a .dwt name is refused even with a format");
 }
 
 /// An image resource block: `8BIM`, `id`, `name` as a Pascal string padded to an even size, then
@@ -336,7 +633,7 @@ fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {
     let NodeKind::Path { path: p, rule, clipping: true, .. } = &path.kind else { panic!("not a clipping path") };
     assert!(matches!(image.kind, NodeKind::Image(_)));
     let anchors = p.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect();
-    (anchors, *rule == vectorcraft_geom::FillRule::EvenOdd, image.id)
+    (anchors, *rule == craft_geom::FillRule::EvenOdd, image.id)
 }
 
 #[test]
@@ -412,6 +709,504 @@ fn a_plain_image_replacing_a_clipped_psd_keeps_its_rotation() {
     let r = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "replace": true})).unwrap();
     let after = xf(&s, NodeId(r["ids"][0].as_u64().unwrap()));
     assert!(after.iter().zip(before).all(|(a, b)| (a - b).abs() < 1e-9), "{after:?} != {before:?}");
+}
+
+/// A clipped PSD file replacing a placed document that was scaled and turned takes the placed
+/// box's center, scale and turn relative to its 100% size (#11329).
+#[test]
+fn a_clipped_psd_replacing_a_turned_placed_document_keeps_its_transform() {
+    let dir = crate::tests_links::Folder::new("psd-replace-placed");
+    let page = dir.file("page.vectorcraft");
+    crate::tests_links::write(&page, &vectorcraft_format::save_file(&Document::new(200.0, 100.0)));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let r = s.execute("file.place", &json!({"path": page, "at": [200, 200]})).unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("object.scale", &json!({"sx": 50, "sy": 150})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    let Some(NodeKind::PlacedDocument(p)) = s.doc().unwrap().doc.node(old).map(|n| n.kind.clone()) else { panic!("not a placed document") };
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "replace": true})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let (_, _, image) = clip_group(d, NodeId(r["ids"][0].as_u64().unwrap()));
+    let Some(NodeKind::Image(im)) = d.node(image).map(|n| &n.kind) else { panic!("not an image") };
+    let (got, want) = (im.xf.as_coeffs(), p.xf.as_coeffs());
+    let off = (0..4).map(|i| (got[i] - want[i]).abs()).fold(0.0, f64::max);
+    assert!(off < 1e-9, "{got:?} vs {want:?}");
+    let centre = im.xf * craft_geom::Point::new(50.0, 25.0) - p.xf * p.natural().center();
+    assert!(centre.hypot() < 1e-9, "{centre:?}");
+}
+
+/// A square saved as "Square" and the clipping path naming it.
+fn square_resources() -> Vec<u8> {
+    let square = saved_path(false, &[(true, &[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]])]);
+    [resource(2000, b"Square", &square), clipping_name(b"Square")].concat()
+}
+
+/// `bytes` written as `name` in `dir`, by its path.
+fn write_file(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, bytes).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+/// links.relink and links.update put a linked PSD file's image in the clip group of the clipping
+/// path its new file names, take that clip group's clipping path away when the new file names
+/// none, and give it back when a later file names one again.
+#[test]
+fn relink_and_update_follow_the_clipping_path_of_a_linked_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-relink-clip");
+    let cut = write_file(&dir, "cut.psd", &red_psd(&triangle_resources()));
+    let square = write_file(&dir, "square.psd", &red_psd(&square_resources()));
+    let plain = write_file(&dir, "plain.psd", &red_psd(&[]));
+    let triangle = vec![[50.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
+    let squared = vec![[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]];
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"path": cut, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), r["image"].as_u64().unwrap());
+    assert_eq!(clip_group(&s.doc().unwrap().doc, group), (triangle.clone(), true, NodeId(image)));
+    s.execute("links.relink", &json!({"ids": [image], "path": square})).unwrap();
+    assert_eq!(clip_group(&s.doc().unwrap().doc, group), (squared.clone(), true, NodeId(image)), "the new file's clipping path");
+    s.execute("links.relink", &json!({"ids": [image], "path": plain})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    match d.node(group).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, clip: false }) => assert_eq!(children.iter().map(|c| c.id.0).collect::<Vec<_>>(), [image]),
+        other => panic!("a plain group of the image: {other:?}"),
+    }
+    s.execute("links.relink", &json!({"ids": [image], "path": cut})).unwrap();
+    assert_eq!(clip_group(&s.doc().unwrap().doc, group), (triangle.clone(), true, NodeId(image)), "clipped again");
+    // The file is saved again with another clipping path.
+    std::fs::write(&cut, red_psd(&square_resources())).unwrap();
+    s.execute("links.update", &json!({"ids": [image]})).unwrap();
+    assert_eq!(clip_group(&s.doc().unwrap().doc, group), (squared, true, NodeId(image)), "links.update reads the clipping path again");
+}
+
+/// Place with Replace of an image changed by Perspective Distort or Free Distort by a clipped PSD
+/// file with many more pixels keeps its corners when the image is tiny: the new image's transform
+/// is the old one scaled down to the new pixel size, which is invertible however small it is.
+#[test]
+fn replacing_a_tiny_distorted_image_by_a_large_clipped_psd_keeps_its_corners() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-replace-tiny-distorted");
+    let plane = vec![255u8; 2000 * 2000];
+    let zero = vec![0u8; 2000 * 2000];
+    let big = psd(1, 3, (2000, 2000), 8, 3, &[], &triangle_resources(), &[], &raw(&[&plane, &zero, &zero]));
+    let cut = write_file(&dir, "big.psd", &big);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let png = crate::tests_links::png(4, 4, [0, 0, 255]);
+    let r = s
+        .execute("file.place", &json!({"name": "a.png", "dataBase64": vectorcraft_format::base64_encode(&png), "rect": [100, 100, 0.001, 0.001]}))
+        .unwrap();
+    let old = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [old.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[100, 100], [100.001, 100.0001], [100.0009, 100.001], [99.9998, 100.0008]]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(old).unwrap().is_distorted_image(), "the old image is distorted");
+    let corners = s.doc().unwrap().doc.node(old).unwrap().image_corners().unwrap();
+    let r = s.execute("file.place", &json!({"path": cut, "replace": true})).unwrap();
+    let image = s.doc().unwrap().doc.node(NodeId(r["image"].as_u64().unwrap())).unwrap().clone();
+    assert!(image.is_distorted_image());
+    assert_eq!(image.image_corners().unwrap(), corners);
+}
+
+/// Place with Replace of a clipped PSD file's image changed by Perspective Distort or Free Distort
+/// by a DCS file keeps the image's corners: the DCS file's image fills them.
+#[test]
+fn replacing_a_distorted_clipped_psd_by_a_dcs_file_keeps_its_corners() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-replace-distorted-dcs");
+    let cut = write_file(&dir, "cut.psd", &red_psd(&triangle_resources()));
+    let dcs = write_file(&dir, "pic.eps", &crate::tests::dcs::two_plates());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"path": cut, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+    let corners = s.doc().unwrap().doc.node(image).unwrap().image_corners().unwrap();
+    let r = s.execute("file.place", &json!({"path": dcs, "replace": true})).unwrap();
+    let new = s.doc().unwrap().doc.node(NodeId(r["image"].as_u64().unwrap())).unwrap().clone();
+    assert!(new.is_distorted_image(), "the DCS file's image takes the corners");
+    assert_eq!(new.image_corners().unwrap(), corners);
+}
+
+/// links.relink follows the clipping path of a linked PSD file for an image changed by Perspective
+/// Distort or Free Distort too: the new file's clipping path is mapped through the image's corners,
+/// a clip group of the old file's clipping path loses it when the new file names none, and a later
+/// file's clipping path clips it again.
+#[test]
+fn relink_follows_the_clipping_path_of_a_distorted_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-relink-distorted");
+    let cut = write_file(&dir, "cut.psd", &red_psd(&triangle_resources()));
+    let square = write_file(&dir, "square.psd", &red_psd(&square_resources()));
+    let plain = write_file(&dir, "plain.psd", &red_psd(&[]));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"path": cut, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+    let node = |s: &Session| s.doc().unwrap().doc.node(image).unwrap().clone();
+    assert!(node(&s).is_distorted_image());
+    let corners = node(&s).image_corners().unwrap();
+    // A path's anchors (in the image's pixels) where the image's corners put them.
+    let mapped = |s: &Session, pixels: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let map = node(s).image_map().unwrap();
+        pixels.iter().map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap()).map(|p| [p.x, p.y]).collect()
+    };
+    let near =
+        |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+    let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
+    let triangle = mapped(&s, &[[50.0, 0.0], [100.0, 50.0], [0.0, 50.0]]);
+    assert!(near(&anchors, &triangle) && even_odd && held == image, "{anchors:?} vs {triangle:?}");
+    s.execute("links.relink", &json!({"ids": [image.0], "path": square})).unwrap();
+    let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
+    let squared = mapped(&s, &[[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]]);
+    assert!(near(&anchors, &squared) && even_odd && held == image, "the new file's clipping path: {anchors:?} vs {squared:?}");
+    assert_eq!(node(&s).image_corners().unwrap(), corners);
+    s.execute("links.relink", &json!({"ids": [image.0], "path": plain})).unwrap();
+    match s.doc().unwrap().doc.node(group).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, clip: false }) => assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [image]),
+        other => panic!("a plain group of the image: {other:?}"),
+    }
+    s.execute("links.relink", &json!({"ids": [image.0], "path": cut})).unwrap();
+    let (anchors, _, held) = clip_group(&s.doc().unwrap().doc, group);
+    assert!(near(&anchors, &triangle) && held == image, "clipped again: {anchors:?} vs {triangle:?}");
+    assert!(node(&s).is_distorted_image());
+    assert_eq!(node(&s).image_corners().unwrap(), corners);
+}
+
+/// Update Links follows the clipping path of a linked PSD file for an image changed by Perspective
+/// Distort or Free Distort: the file's new clipping path is drawn through the image's corners, and
+/// a file without one leaves a plain group.
+#[test]
+fn update_links_follows_the_clipping_path_of_a_distorted_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-update-distorted");
+    let cut = write_file(&dir, "cut.psd", &red_psd(&triangle_resources()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"path": cut, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+    let node = |s: &Session| s.doc().unwrap().doc.node(image).unwrap().clone();
+    let corners = node(&s).image_corners().unwrap();
+    let map = node(&s).image_map().unwrap();
+    let squared: Vec<[f64; 2]> = [[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]]
+        .iter()
+        .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
+        .map(|p| [p.x, p.y])
+        .collect();
+    std::fs::write(&cut, red_psd(&square_resources())).unwrap();
+    s.execute("links.update", &json!({"ids": [image.0]})).unwrap();
+    let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
+    let near = anchors.len() == squared.len() && anchors.iter().zip(&squared).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+    assert!(near && even_odd && held == image, "the file's new clipping path: {anchors:?} vs {squared:?}");
+    assert_eq!(node(&s).image_corners().unwrap(), corners);
+    std::fs::write(&cut, red_psd(&[])).unwrap();
+    s.execute("links.update", &json!({"ids": [image.0]})).unwrap();
+    match s.doc().unwrap().doc.node(group).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, clip: false }) => assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [image]),
+        other => panic!("a plain group of the image: {other:?}"),
+    }
+    assert_eq!(node(&s).image_corners().unwrap(), corners);
+}
+
+/// A document saved without its linked files keeps a linked PSD file's image as a preview, smaller
+/// than the file. Reopened after the file's clipping path changed, Update Links still knows the
+/// clip group of the old clipping path as the file's and gives it the new one, for an image changed
+/// by Perspective Distort or Free Distort and for one that is not.
+#[test]
+fn update_links_after_reopening_from_the_preview_replaces_the_files_clipping_path() {
+    let big = |resources: &[u8]| psd(1, 3, (400, 200), 8, 3, &[], resources, &[], &raw(&[&[255; 80000], &[0; 80000], &[0; 80000]]));
+    for distorted in [false, true] {
+        let dir = vectorcraft_testkit::TempDir::new(if distorted { "psd-preview-distorted" } else { "psd-preview" });
+        let cut = write_file(&dir, "cut.psd", &big(&triangle_resources()));
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
+        let r = s.execute("file.place", &json!({"path": cut, "at": [200, 100]})).unwrap();
+        let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+        if distorted {
+            s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+            s.execute("object.distort", &json!({"corners": [[0, 0], [400, 30], [360, 200], [20, 180]]})).unwrap();
+        }
+        let node = |s: &Session| s.doc().unwrap().doc.node(image).unwrap().clone();
+        let corners = node(&s).image_corners().unwrap();
+        let doc_path = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
+        s.execute("document.save", &json!({"path": doc_path})).unwrap();
+        std::fs::write(&cut, big(&square_resources())).unwrap();
+        s.execute("document.open", &json!({"path": doc_path})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Image(im) = &d.node(image).unwrap().kind else { panic!("an image") };
+        assert!(d.images[&im.key].is_proxy(), "the saved preview shows");
+        let r = s.execute("links.update", &json!({"ids": [image.0]})).unwrap();
+        assert_eq!(r["updated"], json!([image.0]), "{r}");
+        let map = node(&s).image_map().unwrap();
+        let squared: Vec<[f64; 2]> = [[100.0, 50.0], [300.0, 50.0], [300.0, 150.0], [100.0, 150.0]]
+            .iter()
+            .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
+            .map(|p| [p.x, p.y])
+            .collect();
+        let (anchors, even_odd, held) = clip_group(&s.doc().unwrap().doc, group);
+        let near =
+            anchors.len() == squared.len() && anchors.iter().zip(&squared).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+        assert!(near && even_odd && held == image, "distorted: {distorted}: {anchors:?} vs {squared:?}");
+        assert_eq!(node(&s).image_corners().unwrap(), corners);
+    }
+}
+
+/// Unembed of a distorted image from a PSD file, with a path and with a folder, keeps the clip
+/// group of the clipping path that file names, drawn through its corners, and so does relinking it
+/// to the file written. Update Links reads the clipping path the file on disk keeps then, and all
+/// four corners stay where they were.
+#[test]
+fn unembed_keeps_the_clipping_path_of_a_distorted_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-unembed-distorted-clip");
+    // An RGB file is kept as a PNG, a CMYK one as a TIFF.
+    let cmyk = |resources: &[u8]| psd(1, 4, (100, 50), 8, 4, &[], resources, &[], &raw(&[&[0; 5000], &[255; 5000], &[255; 5000], &[0; 5000]]));
+    let files = [("rgb", red_psd(&triangle_resources())), ("cmyk", cmyk(&triangle_resources()))];
+    // The file Unembed writes, as stored, for the same kind of file clipped to the square.
+    let squared_file = |kind: &str| {
+        let file = if kind == "rgb" { red_psd(&square_resources()) } else { cmyk(&square_resources()) };
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+        let r = s.execute("file.place", &json!({"name": "square.psd", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+        let r = s.execute("links.unembed", &json!({"id": r["image"]})).unwrap();
+        vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+    };
+    for ((kind, file), folder) in files.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let data = vectorcraft_format::base64_encode(file);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+        let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "at": [50, 25]})).unwrap();
+        let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+        let before = clip_group(&s.doc().unwrap().doc, group);
+        let corners = s.doc().unwrap().doc.node(image).unwrap().image_corners().unwrap();
+        // Without an extension the image is written in the format it is stored in.
+        let path = if folder {
+            let out = dir.join(format!("folder-{kind}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let r = s.execute("links.unembed", &json!({"ids": [image.0], "folder": out})).unwrap();
+            r["unembedded"][0]["path"].as_str().unwrap().to_string()
+        } else {
+            let r = s.execute("links.unembed", &json!({"id": image.0, "path": dir.join(format!("written-{kind}"))})).unwrap();
+            r["path"].as_str().unwrap().to_string()
+        };
+        let ext = if *kind == "rgb" { ["png"].as_slice() } else { ["tif", "tiff"].as_slice() };
+        assert!(ext.contains(&super::extension(&path).as_str()), "{kind}: {path}");
+        for step in ["unembed", "relink", "update"] {
+            let mut want = before.0.clone();
+            if step == "relink" {
+                s.execute("links.relink", &json!({"ids": [image.0], "path": path})).unwrap();
+            }
+            if step == "update" {
+                // The file on disk now keeps the square: Update Links reads it from there.
+                std::fs::write(&path, squared_file(kind)).unwrap();
+                let r = s.execute("links.update", &json!({"ids": [image.0]})).unwrap();
+                assert_eq!(r["updated"], json!([image.0]), "{kind}: {r}");
+                let map = s.doc().unwrap().doc.node(image).unwrap().image_map().unwrap();
+                want = [[25.0, 12.5], [75.0, 12.5], [75.0, 37.5], [25.0, 37.5]]
+                    .iter()
+                    .map(|[x, y]| map.apply(craft_geom::Point::new(*x, *y)).unwrap())
+                    .map(|p| [p.x, p.y])
+                    .collect();
+            }
+            let d = &s.doc().unwrap().doc;
+            let NodeKind::Image(im) = &d.node(image).unwrap().kind else { panic!("an image") };
+            assert!(im.link.is_some(), "linked to the file written");
+            assert_eq!(d.node(image).unwrap().image_corners().unwrap(), corners, "{kind}, {step}, folder: {folder}");
+            // The clipping path is drawn through the corners, within rounding.
+            let (anchors, even_odd, held) = clip_group(d, group);
+            let near =
+                anchors.len() == want.len() && anchors.iter().zip(&want).all(|(p, q)| (p[0] - q[0]).abs() < 1e-6 && (p[1] - q[1]).abs() < 1e-6);
+            assert!(near && (even_odd, held) == (before.1, before.2), "{kind}, {step}, folder: {folder}: {anchors:?} vs {want:?}");
+        }
+    }
+    // A path that converts the image writes a file without the clipping path: the clip group
+    // becomes a plain group of the image, as Relink to any file without one leaves it.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+    s.execute("links.unembed", &json!({"id": image.0, "path": dir.join("converted.jpg")})).unwrap();
+    match s.doc().unwrap().doc.node(group).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, clip: false }) => assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [image]),
+        other => panic!("a plain group of the image: {other:?}"),
+    }
+    assert!(s.doc().unwrap().doc.node(image).unwrap().is_distorted_image());
+}
+
+/// Unembed keeps the clip group of the clipping path an embedded PSD file's image came with, with a
+/// path and with a folder, and so do relinking to the written file, placing it and opening it.
+#[test]
+fn unembed_keeps_the_clipping_path_of_an_embedded_psd() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-unembed-clip");
+    // An RGB file is kept as a PNG, a CMYK one as a TIFF.
+    let cmyk = psd(1, 4, (100, 50), 8, 4, &[], &triangle_resources(), &[], &raw(&[&[0; 5000], &[255; 5000], &[255; 5000], &[0; 5000]]));
+    let files = [("rgb", red_psd(&triangle_resources())), ("cmyk", cmyk)];
+    for ((kind, file), folder) in files.iter().flat_map(|f| [(f, false), (f, true)]) {
+        let data = vectorcraft_format::base64_encode(file);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+        let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "at": [50, 25]})).unwrap();
+        let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+        let before = clip_group(&s.doc().unwrap().doc, group);
+        // Without an extension the image is written in the format it is stored in.
+        let path = if folder {
+            let out = dir.join(format!("folder-{kind}"));
+            std::fs::create_dir_all(&out).unwrap();
+            let r = s.execute("links.unembed", &json!({"ids": [image.0], "folder": out})).unwrap();
+            r["unembedded"][0]["path"].as_str().unwrap().to_string()
+        } else {
+            let r = s.execute("links.unembed", &json!({"id": image.0, "path": dir.join(format!("written-{kind}"))})).unwrap();
+            r["path"].as_str().unwrap().to_string()
+        };
+        let ext = if *kind == "rgb" { ["png"].as_slice() } else { ["tif", "tiff"].as_slice() };
+        assert!(ext.contains(&super::extension(&path).as_str()), "{kind}: {path}");
+        for step in ["unembed", "relink"] {
+            if step == "relink" {
+                s.execute("links.relink", &json!({"ids": [image.0], "path": path})).unwrap();
+            }
+            let d = &s.doc().unwrap().doc;
+            let NodeKind::Image(im) = &d.node(image).unwrap().kind else { panic!("an image") };
+            assert!(im.link.is_some(), "linked to the file written");
+            assert_eq!(clip_group(d, group), before, "{kind}, {step}, folder: {folder}");
+        }
+        // Placing the written file gives the same clip group as placing the PSD file did.
+        let r = s.execute("file.place", &json!({"path": path, "at": [50, 25]})).unwrap();
+        let placed = NodeId(r["ids"][0].as_u64().unwrap());
+        let (anchors, even_odd, _) = clip_group(&s.doc().unwrap().doc, placed);
+        assert_eq!((anchors, even_odd), (before.0.clone(), true), "{kind}, place");
+        // Opening it gives a document of the image in that clip group.
+        s.execute("document.open", &json!({"path": path})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let top = d.layers[0].children().and_then(|c| c.first()).map(|c| c.id).expect("an object");
+        let (anchors, even_odd, _) = clip_group(d, top);
+        assert_eq!((anchors, even_odd), (before.0.clone(), true), "{kind}, open");
+    }
+}
+
+/// Unembed leaves a clipping mask released or edited in the document as it is, with a path and with
+/// a folder, for a plain image and for a distorted one: no clip group of the file's clipping path is
+/// put back or nested inside the edited mask. Every case runs, and the test names each one that
+/// fails.
+#[test]
+fn unembed_keeps_a_released_or_edited_clipping_mask() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-unembed-mask");
+    let data = vectorcraft_format::base64_encode(&red_psd(&triangle_resources()));
+    let cases = ["release", "move"]
+        .into_iter()
+        .flat_map(|edit| [false, true].into_iter().flat_map(move |distort| [(edit, distort, false), (edit, distort, true)]));
+    let failed: Vec<_> = cases
+        .filter(|&(edit, distort, folder)| {
+            std::panic::catch_unwind(|| unembed_mask_case(&dir.join(format!("{edit}-{distort}-{folder}")), &data, edit, distort, folder)).is_err()
+        })
+        .collect();
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// One case of [`unembed_keeps_a_released_or_edited_clipping_mask`]: the clipping mask of a placed
+/// PSD file's image released or moved (`edit`), the image or the clip group then distorted with
+/// `distort`, and the image unembedded into `out`.
+fn unembed_mask_case(out: &std::path::Path, data: &str, edit: &str, distort: bool, folder: bool) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"name": "cut.psd", "dataBase64": data, "at": [50, 25]})).unwrap();
+    let (group, image) = (NodeId(r["ids"][0].as_u64().unwrap()), NodeId(r["image"].as_u64().unwrap()));
+    if edit == "release" {
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        s.execute("object.clippingMask.release", &json!({})).unwrap();
+    } else {
+        let Some(NodeKind::Group { children, .. }) = s.doc().unwrap().doc.node(group).map(|n| &n.kind) else { panic!("a clip group") };
+        let mask = children[0].id;
+        s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
+        s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    }
+    if distort {
+        let target = if edit == "release" { image } else { group };
+        s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[0, 0], [100, 8], [90, 50], [6, 44]]})).unwrap();
+        assert!(s.doc().unwrap().doc.node(image).unwrap().is_distorted_image(), "{edit}, folder: {folder}: distorted");
+    }
+    let parent = |s: &Session| s.doc().unwrap().doc.parent_of(image);
+    let before = (parent(&s), parent(&s).and_then(|p| s.doc().unwrap().doc.node(p).cloned()));
+    std::fs::create_dir_all(out).unwrap();
+    if folder {
+        s.execute("links.unembed", &json!({"ids": [image.0], "folder": out})).unwrap();
+    } else {
+        s.execute("links.unembed", &json!({"id": image.0, "path": out.join("cut")})).unwrap();
+    }
+    let d = &s.doc().unwrap().doc;
+    let NodeKind::Image(im) = &d.node(image).unwrap().kind else { panic!("an image") };
+    assert!(im.link.is_some(), "{edit}, folder: {folder}: linked to the file written");
+    assert_eq!(parent(&s), before.0, "{edit}, folder: {folder}: the image stays where it was");
+    let after = before.0.and_then(|p| d.node(p));
+    match (edit, after.map(|n| &n.kind), before.1.as_ref().map(|n| &n.kind)) {
+        // Released: the image is in no clip group, as before.
+        ("release", Some(NodeKind::Group { clip, .. }), _) => assert!(!clip, "folder: {folder}: the released mask came back"),
+        ("release", _, _) => {}
+        // Moved: the same clip group of the moved path holds just the image.
+        (_, Some(NodeKind::Group { children: a, clip: true }), Some(NodeKind::Group { children: b, clip: true })) => {
+            assert_eq!(a.len(), 2, "{edit}, folder: {folder}: a clip group was nested inside the edited mask");
+            let path = |c: &std::sync::Arc<vectorcraft_doc::Node>| match &c.kind {
+                NodeKind::Path { path, .. } => path.anchors().map(|(_, _, a)| [a.p.x, a.p.y]).collect::<Vec<_>>(),
+                _ => vec![],
+            };
+            assert_eq!((path(&a[0]), a[1].id), (path(&b[0]), image), "{edit}, folder: {folder}: the clipping mask");
+        }
+        other => panic!("{edit}, folder: {folder}: {other:?}"),
+    }
+}
+
+/// The PNG a PSD file's merged image is kept as holds the clipping path the file names, and only a
+/// text chunk within the size limit that reads as a path gives one back.
+#[test]
+fn the_kept_png_holds_the_clipping_path_within_bounds() {
+    let img = raster_image(&red_psd(&triangle_resources())).unwrap();
+    let (path, rule) = img.clip.clone().expect("the file's clipping path");
+    assert_eq!(rule, craft_geom::FillRule::EvenOdd);
+    assert_eq!(super::load::png_clip(&img.blob.bytes), Some(path));
+    let plain = raster_image(&red_psd(&[])).unwrap();
+    assert!(plain.clip.is_none() && super::load::png_clip(&plain.blob.bytes).is_none());
+    let with = |text: String| vectorcraft_render::encode::png::with_text(plain.blob.bytes.to_vec(), &[("VectorCraft clip", text.into())]);
+    assert_eq!(super::load::png_clip(&with("not a path".into())), None);
+    assert_eq!(super::load::png_clip(&with(" ".repeat((16 << 20) + 1))), None, "a chunk past the limit is not read");
+}
+
+/// A plain image relinked to a PSD file that names a clipping path goes into a clip group of that
+/// path, under the even-odd rule; a clipping mask made in the document stays around it.
+#[test]
+fn a_plain_image_relinked_to_a_clipped_psd_is_clipped_by_its_path() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-relink-plain");
+    let plain = write_file(&dir, "plain.psd", &red_psd(&[]));
+    let cut = write_file(&dir, "cut.psd", &red_psd(&triangle_resources()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    let r = s.execute("file.place", &json!({"path": plain, "at": [50, 25]})).unwrap();
+    let image = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("links.relink", &json!({"ids": [image.0], "path": cut})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let group = d.parent_of(image).expect("a clip group");
+    assert_eq!(clip_group(d, group), (vec![[50.0, 0.0], [100.0, 50.0], [0.0, 50.0]], true, image));
+    // The clipping path's fill rule changed in the document makes it the document's own mask: a
+    // relink keeps it and puts the file's clip group inside it.
+    let clip = match d.node(group).map(|n| &n.kind) {
+        Some(NodeKind::Group { children, .. }) => children[0].id,
+        other => panic!("{other:?}"),
+    };
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    if let Some(vectorcraft_doc::Node { kind: NodeKind::Path { rule, .. }, .. }) = doc.node_mut(clip) {
+        *rule = craft_geom::FillRule::NonZero;
+    }
+    s.execute("links.relink", &json!({"ids": [image.0], "path": cut})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let inner = d.parent_of(image).unwrap();
+    assert_eq!(d.parent_of(inner), Some(group), "the document's mask holds the file's clip group");
+    assert!(clip_group(d, inner).1, "the file's clip group is even-odd");
 }
 
 #[test]

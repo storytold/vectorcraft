@@ -30,7 +30,9 @@ fn face_id(db: &FontDb, family: &str) -> u32 {
 #[test]
 fn composite_runs_split_by_class() {
     let db = FontDb::with_font_dirs(vec![]);
-    db.set_composite_font(&mixed("Mixed"));
+    let font = mixed("Mixed");
+    db.set_composite_font(&font);
+    let _lent = db.lend_composite_fonts(std::slice::from_ref(&font));
     let mut t = TextObject::point(Point::ZERO, "Ae\u{301}12\u{304B}\u{3099}国", style("Mixed", 20.0));
     t.runs.insert(0, TextRun::new("x", style("Inter", 12.0)));
     let (split, from) = db.composite_split(&t).expect("split");
@@ -41,6 +43,8 @@ fn composite_runs_split_by_class() {
     );
     assert_eq!(from, [0, 1, 1, 1, 1]);
     assert_eq!(split.plain_text(), t.plain_text());
+    let font = db.composite_font("Mixed").expect("composite font");
+    assert_eq!(db.composite_run_count_for_font(&font, "Ae\u{301}12か"), Some(3), "adjacent graphemes in one class share a composite run");
     let roman = &split.runs[1].style;
     assert_eq!((roman.size, roman.baseline_shift, roman.h_scale, roman.v_scale), (10.0, 2.0, 100.0, 100.0));
     let numerals = &split.runs[2].style;
@@ -114,6 +118,38 @@ fn composite_type_draws_each_class_in_its_font() {
     // `A` is set as JetBrains Mono at 10 pt would set it.
     let alone = layout(&db, &TextObject::point(Point::ZERO, "A", style("JetBrains Mono", 10.0)));
     assert!((l.glyphs[1].advance - alone.glyphs[0].advance).abs() < 1e-9);
+}
+
+/// A file font and a composite font can share one text object without losing either face or the
+/// original run indices when the composite run splits.
+#[test]
+fn file_fonts_and_composite_fonts_draw_together() {
+    use vectorcraft_doc::{FileFont, FileFonts};
+
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Mixed"));
+    let info = FileFontInfo { family: "Carried Test".into(), style: "Regular".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'x', outline: Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+    let blob = vectorcraft_doc::ImageBlob::new(vectorcraft_doc::FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap());
+    let mut t = TextObject::point(Point::ZERO, "x", style("Carried Test", 12.0));
+    t.runs.push(TextRun::new("A1", style("Mixed", 20.0)));
+    t.runs.push(TextRun::new("x", style("Carried Test", 12.0)));
+    t.file_fonts = Some(Box::new(FileFonts::new(
+        vec![FileFont { family: "Carried Test".into(), style: "Regular".into(), key: "carried-test".into() }],
+        &t.plain_text(),
+    )));
+    assert!(db.bind_file_fonts(&mut t, |key| (key == "carried-test").then_some(&blob)));
+    let carried = db.file_faces(&t)[0].as_ref().unwrap().id();
+    let l = layout(&db, &t);
+    let fonts: Vec<(usize, u32)> = l.glyphs.iter().map(|g| (g.run, g.font_id)).collect();
+    assert_eq!(fonts, [(0, carried), (1, face_id(&db, "JetBrains Mono")), (1, face_id(&db, "Inter")), (2, carried)]);
+    assert_eq!(t.runs[0].style.font_family, "Carried Test", "layout does not rename the source runs");
+    // Editing the text drops the file faces, but not the composite font's class-specific faces.
+    t.runs[0].text.push('x');
+    let edited = layout(&db, &t);
+    assert!(edited.glyphs.iter().all(|g| !db.is_file_font(g.font_id)));
+    let composite: Vec<u32> = edited.glyphs.iter().filter(|g| g.run == 1).map(|g| g.font_id).collect();
+    assert_eq!(composite, [face_id(&db, "JetBrains Mono"), face_id(&db, "Inter")]);
 }
 
 /// A ruby reading over type in a composite font is set in the parts its own characters fall in.
@@ -353,6 +389,25 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     assert_eq!(db.composite_coverage("Parts", &["\u{304B}", "\u{301}"]).unwrap().status, FontMatch::Missing);
     assert_eq!(db.stored_family("parts", "Regular").as_deref(), Some("Parts"));
     assert_eq!(db.stored_family("No Such Kana Font", "Regular"), None);
+}
+
+/// Coverage in a case setting is checked on the characters drawn: the capitals in All Caps, and in
+/// place of the lowercase letters in Small Caps.
+#[test]
+fn composite_cased_coverage_checks_the_characters_drawn() {
+    let db = FontDb::with_font_dirs(vec![]);
+    let outline = kurbo::Rect::new(50.0, 0.0, 450.0, 700.0).to_path(0.1);
+    let glyphs = ['H', 'a'].map(|ch| FileGlyph { ch, outline: outline.clone(), advance: 500.0 });
+    let info = FileFontInfo { family: "Cased Roman Test".into(), style: "Regular".into(), ..Default::default() };
+    assert_eq!(db.add_font(build_file_font(&info, &glyphs).unwrap()), 1);
+    let mut f = mixed("Cased");
+    f.parts.roman.font = "Cased Roman Test".into();
+    db.set_composite_font(&f);
+    let lacking = |st: &CharStyle| db.composite_cased_coverage("Cased", &["hHa"], st).unwrap().lacking;
+    let plain = CharStyle::default();
+    assert_eq!(lacking(&plain), ['h']);
+    assert_eq!(lacking(&CharStyle { all_caps: true, ..plain.clone() }), ['A']);
+    assert_eq!(lacking(&CharStyle { small_caps: Some(70.0), ..plain }), ['A']);
 }
 
 /// A composite font resolves to its base font as an exact match, lists first in the font menus,

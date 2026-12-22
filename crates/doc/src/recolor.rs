@@ -10,12 +10,18 @@ use crate::{AppearanceItem, Node, NodeKind};
 
 /// What a recolouring pass does to the colours it meets.
 pub trait ColorVisitor {
-    /// A fill's or stroke's paint (an object's, or a text run's): true when it changed.
+    /// A fill's or stroke's paint (an object's, or a text run's) or the solid paint of a
+    /// gradient-mesh point linked to a swatch: true when it changed.
     fn paint(&mut self, p: &mut Paint) -> bool;
-    /// One gradient-mesh point's colour.
+    /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
     /// The key of embedded image `key` recoloured, `None` when it stays as it is.
-    fn image(&mut self, key: &str) -> Option<String>;
+    fn image(&mut self, key: &str, embedded_profile: bool) -> Option<String>;
+    /// Whether the pass recolors child `n` of a container: false leaves `n` and everything inside
+    /// it as they are.
+    fn enters(&mut self, _n: &Node) -> bool {
+        true
+    }
 }
 
 /// What a recolouring pass reaches: fills (including colorized image fills and gradient-mesh
@@ -52,6 +58,7 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
             _ => {}
         }
     }
+    let embedded_profile = n.extras().embedded_profile;
     match &mut n.kind {
         NodeKind::Text(t) => {
             for r in &mut t.runs {
@@ -66,6 +73,14 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         NodeKind::Mesh(m) if reach.fill => {
             let mut ch = false;
             for p in &mut m.points {
+                if p.swatch.is_some() {
+                    let mut paint = p.paint();
+                    if v.paint(&mut paint) {
+                        p.set_paint(&paint);
+                        ch = true;
+                    }
+                    continue;
+                }
                 let c = v.color(p.color);
                 ch |= c != p.color;
                 p.color = c;
@@ -75,13 +90,16 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         // An image holding its own pixels is a glyph's (emoji in outlined type): it keeps its
         // colours, as the glyph does in type.
         NodeKind::Image(im) if reach.images && !colorized && im.link.is_none() && im.pixels.is_none() => {
-            if let Some(k) = v.image(&im.key) {
+            if let Some(k) = v.image(&im.key, embedded_profile) {
                 im.key = k;
                 changed += 1;
             }
         }
         _ => {
             for c in n.children_mut().into_iter().flatten() {
+                if !v.enters(c) {
+                    continue;
+                }
                 let mut m = (**c).clone();
                 let k = recolor_node(&mut m, reach, v);
                 if k > 0 {

@@ -4,6 +4,64 @@ fn gpu(name: &str, backend: Backend, device_type: DeviceType) -> Candidate {
     Candidate { key: format!("{backend:?}:{name}"), name: name.into(), backend, device_type, pci: (0, 0), presents: true }
 }
 
+/// #11042: `WGPU_BACKEND` or `WGPU_ADAPTER_NAME` keeps the renderer it names on a start the app
+/// made on the fallback renderer.
+#[test]
+fn an_explicit_graphics_choice_keeps_its_renderer_on_a_fallback_start() {
+    assert!(uses_fallback(true, false));
+    assert!(!uses_fallback(true, true));
+    assert!(!uses_fallback(false, false));
+    assert!(!uses_fallback(false, true));
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(renderer(uses_fallback(true, false)), eframe::Renderer::Glow);
+        assert_eq!(renderer(uses_fallback(true, true)), eframe::Renderer::Wgpu);
+    }
+}
+
+/// Files macOS asked a start to open before it started again on another renderer reach the new
+/// start through the handoff file, names with spaces, newlines and a leading '-' included; the
+/// file is removed once read, and a missing file hands over nothing.
+#[test]
+fn a_restart_hands_on_the_files_it_was_asked_to_open() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let paths = vec!["/tmp/a b.ai".to_string(), "-c.svg".to_string(), "/tmp/two\nlines.pdf".to_string()];
+    let file = write_open_handoff(dir.path(), &paths).unwrap();
+    let second = write_open_handoff(dir.path(), &paths).unwrap();
+    assert_ne!(file, second);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(read_open_handoff(&second).unwrap(), paths);
+    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert!(!file.exists());
+    assert!(read_open_handoff(&file).unwrap().is_empty());
+}
+
+/// A handoff file that exists but can't be read (here a folder in its place) is an error, not
+/// an empty list, so the start can say the files it was asked to open were lost.
+#[test]
+fn an_unreadable_handoff_file_is_an_error() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let file = dir.path().join("vectorcraft-open-folder");
+    std::fs::create_dir(&file).unwrap();
+    assert!(read_open_handoff(&file).is_err());
+    assert!(file.exists());
+}
+
+/// A restart keeps requests the first UI frame took before presentation and requests still queued.
+#[test]
+fn a_restart_keeps_taken_and_queued_finder_requests_without_duplicates() {
+    let taken = vec!["/tmp/first.ai".to_string(), "/tmp/shared.svg".to_string(), "/tmp/first.ai".to_string()];
+    let queued = vec!["/tmp/shared.svg".to_string(), "/tmp/later.pdf".to_string(), "/tmp/later.pdf".to_string()];
+    assert_eq!(open_handoff_paths(&taken, &[]), ["/tmp/first.ai", "/tmp/shared.svg"]);
+    assert_eq!(open_handoff_paths(&taken, &queued), ["/tmp/first.ai", "/tmp/shared.svg", "/tmp/later.pdf"]);
+    assert_eq!(open_handoff_paths(&[], &queued), ["/tmp/shared.svg", "/tmp/later.pdf"]);
+    assert!(open_handoff_paths(&[], &[]).is_empty());
+}
+
 /// #1459: a 9048 px wide window (two display scales' ratio past 8192) fits an adapter that
 /// takes 16384 px textures.
 #[test]
@@ -553,10 +611,9 @@ fn the_saved_engine_preference_is_found() {
         let saved = prefs.to_json();
         assert_eq!(power_preference(saved.get("gpuPreference").and_then(serde_json::Value::as_str), None), power);
     }
-    // Every choice Preferences offer means something here.
-    for (value, _) in vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES {
-        assert!(["automatic", "lowPower", "highPerformance"].contains(value), "{value}");
-    }
+    // Preferences offer the three choices read above, and no other.
+    let offered: Vec<&str> = vectorcraft_engine::cmd::prefscmds::GPU_PREFERENCES.iter().map(|(value, _)| *value).collect();
+    assert_eq!(offered, ["automatic", "lowPower", "highPerformance"]);
 }
 
 #[test]
@@ -574,12 +631,23 @@ fn panics_in_wgpu_egui_wgpu_and_naga_are_graphics_failures() {
         r"C:\Users\u\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\wgpu-core-30.0.1\src\device\mod.rs",
         "/rustc/deps/wgpu-hal-30.0.1/src/vulkan/adapter.rs",
         "naga-30.0.0/src/back/spv/writer.rs",
+        // The egui fork's git checkout, whose crate folders carry no version.
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui-wgpu/src/winit.rs",
+        // The OpenGL renderer macOS starts on when Metal lists no adapter (#11042).
+        "/Users/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui_glow/src/painter.rs",
+        "/Users/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/eframe/src/native/glow_integration.rs",
+        "/Users/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/glutin-0.32.3/src/api/cgl/context.rs",
     ] {
         assert!(in_graphics_stack(file), "{file}");
     }
-    for file in
-        ["apps/vectorcraft/src/main.rs", "/home/wgpu/vectorcraft/crates/ui-egui/src/lib.rs", "egui-0.36.2/src/context.rs", "winit-0.30.12/src/x.rs"]
-    {
+    for file in [
+        "apps/vectorcraft/src/main.rs",
+        "/home/wgpu/vectorcraft/crates/ui-egui/src/lib.rs",
+        "egui-0.36.2/src/context.rs",
+        "winit-0.30.12/src/x.rs",
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/eframe/src/native/run.rs",
+        "/home/u/.cargo/git/checkouts/egui-057e9a0485eda407/399fc6e/crates/egui/src/context.rs",
+    ] {
         assert!(!in_graphics_stack(file), "{file}");
     }
 }
@@ -602,20 +670,109 @@ fn only_a_graphics_failure_while_starting_up_restarts_without_the_adapter() {
 fn a_normal_exit_or_another_failure_does_not_restart() {
     let startup = Startup::default();
     assert_eq!(finish(Ok(Ok(())), &startup), Ok(()));
-    // No adapter was picked (none can show the window): the error is returned, nothing restarts.
-    let none = eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError("no graphics adapter can show the window".into()));
-    assert_eq!(
-        finish(Ok(Err(none)), &startup),
-        Err(format!("WGPU error: Adapter selection failed: no graphics adapter can show the window ({HELP})"))
-    );
     let _ = startup.adapter.set("Vulkan:1002:164e".into());
     GRAPHICS_PANIC.store(false, Ordering::Relaxed);
     assert_eq!(finish(Err("a bug".into()), &startup), Err("a bug".into()));
+    // The same, decided without starting anything.
+    let amd = Some("Vulkan:1002:164e");
+    for software in [Software::Possible, Software::Tried, Software::Unavailable] {
+        assert_eq!(next(None, false, 0, amd, vec![], software), Next::Done);
+        assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], software), Next::Stop("a bug".into()));
+        // A failure after start-up, or on an adapter already left out, is not the start's.
+        assert_eq!(next(Some("lost".into()), true, STARTUP_FRAMES, amd, vec![], software), Next::Stop(format!("lost ({HELP})")));
+        let skip = vec!["Vulkan:1002:164e".to_string()];
+        assert_eq!(next(Some("lost".into()), true, 0, amd, skip, software), Next::Stop(format!("lost ({HELP})")));
+    }
+    // An adapter that failed while starting up is left out, never with the software renderer.
+    assert_eq!(
+        next(Some("lost".into()), true, 0, amd, vec!["Gl:8086:0046".into()], Software::Possible),
+        Next::Restart { skip: vec!["Gl:8086:0046".into(), "Vulkan:1002:164e".into()], software: false }
+    );
 }
 
-/// A log folder of its own for each test, and the guard that keeps other tests from starting a
-/// program while it runs: the test releases the start file's lock and takes it again, and a child
-/// starting meanwhile would keep it held (`crate::no_spawns`).
+/// #2654: on a ThinkPad T510 with Intel's Ironlake graphics, whose driver offers neither Vulkan
+/// nor OpenGL 3.3 or OpenGL ES 3.0, wgpu started no backend, so the window's surface failed before
+/// any adapter was listed and the app ended; started with `LIBGL_ALWAYS_SOFTWARE=1`, it ran on
+/// llvmpipe. With no adapter picked, Linux starts once more on Mesa's software renderer, keeping
+/// the adapters already left out, and the error after that says what the driver needs.
+#[test]
+fn a_start_no_adapter_can_show_tries_the_software_renderer_once() {
+    let surface = "WGPU error: Failed to create surface for any enabled backend: {}";
+    let skip = vec!["Vulkan:8086:0046".to_string()];
+    assert_eq!(next(Some(surface.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // No adapter left that can show the window, after restarts without each.
+    let none = "WGPU error: Adapter selection failed: no graphics adapter can show the window";
+    assert_eq!(next(Some(none.into()), true, 0, None, skip.clone(), Software::Possible), Next::Restart { skip: skip.clone(), software: true });
+    // Already on the software renderer: the app ends, saying what the window needs.
+    let Next::Stop(tried) = next(Some(surface.into()), true, 0, None, skip.clone(), Software::Tried) else {
+        panic!("a start already on the software renderer starts again")
+    };
+    assert!(tried.starts_with(surface), "{tried}");
+    assert!(tried.contains(&format!("not even {FALLBACK}")) && tried.contains(NEEDS) && tried.contains(HELP), "{tried}");
+    // Windows or a backend the user chose: no software renderer to start on.
+    let Next::Stop(unavailable) = next(Some(surface.into()), true, 0, None, skip, Software::Unavailable) else {
+        panic!("a start without the software renderer starts again")
+    };
+    assert!(unavailable.contains(NEEDS) && unavailable.contains(HELP) && !unavailable.contains("Mesa"), "{unavailable}");
+    // A failure outside the graphics never starts again.
+    assert_eq!(next(Some("a bug".into()), false, 0, None, vec![], Software::Possible), Next::Stop("a bug".into()));
+}
+
+/// The fallback start is tried on every platform but Windows, once, and never when the user names
+/// the backend or the adapter.
+#[test]
+fn the_fallback_renderer_is_tried_once_and_not_on_windows_or_an_explicit_choice() {
+    assert_eq!(Software::decide(false, false, false), Software::Possible);
+    assert_eq!(Software::decide(false, false, true), Software::Tried);
+    assert_eq!(Software::decide(true, false, false), Software::Unavailable);
+    assert_eq!(Software::decide(false, true, false), Software::Unavailable);
+    // The error an adapter selector returns is wgpu's, so it can start again; the app's own is not.
+    let none = egui_wgpu_error("no graphics adapter can show the window (power preference LowPower, 0 adapters)");
+    assert!(graphics_error(&none));
+    assert!(!graphics_error(&eframe::Error::AppCreation("a bug".into())));
+}
+
+fn egui_wgpu_error(message: &str) -> eframe::Error {
+    eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::CustomNativeAdapterSelectionError(message.into()))
+}
+
+/// Linux and the BSDs start again on Mesa's software renderer through wgpu's OpenGL backend.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn linux_starts_again_on_mesa_through_wgpu() {
+    assert_eq!(renderer(true), eframe::Renderer::Wgpu);
+    assert!(fallback_env().contains(&("LIBGL_ALWAYS_SOFTWARE", "1")));
+    assert!(fallback_env().contains(&(SOFTWARE_ENV, "1")));
+}
+
+/// #11042: on an iMac whose AMD Radeon HD 6770M has no Metal support, Metal listed no adapter
+/// ("power preference LowPower, 0 adapters") and the app ended without a window. Such a start now
+/// starts again with eframe's OpenGL renderer, and only when that fails too does the app end,
+/// saying the window needs Metal or OpenGL.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_without_a_metal_adapter_starts_again_with_opengl() {
+    // A launch with `WGPU_BACKEND`, `WGPU_ADAPTER_NAME` or the fallback's own variable set decides
+    // otherwise, by design.
+    if explicit_choice() || software_start() {
+        return;
+    }
+    let why = egui_wgpu_error("no graphics adapter can show the window (power preference LowPower, 0 adapters)").to_string();
+    assert_eq!(next(Some(why), true, 0, None, vec![], Software::from_env()), Next::Restart { skip: vec![], software: true });
+    assert_eq!(renderer(true), eframe::Renderer::Glow);
+    assert_eq!(renderer(false), eframe::Renderer::Wgpu);
+    // The system's OpenGL draws the window: Mesa's variable has no place on a Mac.
+    assert_eq!(fallback_env(), [(SOFTWARE_ENV, "1")]);
+    // The OpenGL renderer failing too ends the app with what the window needs.
+    let gl = eframe::Error::OpenGL(eframe::egui_glow::PainterError::from("no GL context".to_string()));
+    assert!(graphics_error(&gl));
+    let Next::Stop(stopped) = next(Some(gl.to_string()), true, 0, None, vec![], Software::Tried) else {
+        panic!("a start already on OpenGL starts again")
+    };
+    assert!(stopped.contains("not even the OpenGL renderer") && stopped.contains("Metal or OpenGL"), "{stopped}");
+}
+
+/// A log folder of its own for each test.
 struct TestDir(tempfile::TempDir);
 
 impl std::ops::Deref for TestDir {
@@ -632,10 +789,23 @@ impl AsRef<std::path::Path> for TestDir {
     }
 }
 
-fn start_dir(tag: &str) -> (TestDir, std::sync::RwLockReadGuard<'static, ()>) {
-    let spawns = crate::no_spawns();
-    let dir = tempfile::Builder::new().prefix(&format!("vectorcraft-gpu-start-{tag}-")).tempdir().unwrap();
-    (TestDir(dir), spawns)
+fn start_dir(tag: &str) -> TestDir {
+    TestDir(tempfile::Builder::new().prefix(&format!("vectorcraft-gpu-start-{tag}-")).tempdir().unwrap())
+}
+
+/// A start that ends frees the start file even while another handle to it is open, as a child
+/// process that is starting holds one: the next start reads the file instead of taking it for
+/// another copy of the app that is starting.
+#[test]
+fn an_ended_start_frees_the_start_file_while_a_copy_of_its_handle_is_open() {
+    let dir = start_dir("copy");
+    let starting = Startup::default();
+    starting.track(&dir, None, false);
+    let copy = starting.start.lock().unwrap().as_ref().map(|start| start.file.try_clone().unwrap());
+    assert!(copy.is_some(), "the start holds the file");
+    starting.ended();
+    assert!(StartFile::open(&dir).unwrap().is_some(), "an ended start frees the start file");
+    drop(copy);
 }
 
 /// What a start in `dir` leaves out; it then ends without crashing.
@@ -661,7 +831,7 @@ fn issue_2243() -> Vec<Candidate> {
 /// it, without a status-bar note.
 #[test]
 fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
-    let (dir, _spawns) = start_dir("crash");
+    let dir = start_dir("crash");
     let c = issue_2243();
     let first = Startup::default();
     assert_eq!(first.track(&dir, None, false), LeftOut::default());
@@ -691,7 +861,7 @@ fn a_start_that_never_showed_a_frame_leaves_its_adapter_out_of_the_next() {
 /// an error, a restart on another adapter), leaves nothing out of the next.
 #[test]
 fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
-    let (dir, _spawns) = start_dir("shown");
+    let dir = start_dir("shown");
     let c = issue_2243();
     for end in [Startup::presented as fn(&Startup), Startup::ended] {
         let first = Startup::default();
@@ -714,7 +884,7 @@ fn a_start_that_showed_its_first_frame_or_ended_is_cleared() {
 /// macOS, where wgpu has none.
 #[test]
 fn a_crash_while_listing_lists_opengl_alone() {
-    let (dir, _spawns) = start_dir("listing");
+    let dir = start_dir("listing");
     let first = Startup::default();
     first.track(&dir, None, false);
     drop(first);
@@ -740,7 +910,7 @@ fn a_crash_while_listing_lists_opengl_alone() {
 /// start shows its first frame on the adapter that crashed, the adapter counts again.
 #[test]
 fn wgpu_backend_or_adapter_name_ignores_the_crashes() {
-    let (dir, _spawns) = start_dir("explicit");
+    let dir = start_dir("explicit");
     let c = issue_2243();
     let first = Startup::default();
     first.track(&dir, None, false);
@@ -760,7 +930,7 @@ fn wgpu_backend_or_adapter_name_ignores_the_crashes() {
 /// are ignored: the start goes on with nothing left out.
 #[test]
 fn a_damaged_or_unreadable_start_file_is_ignored() {
-    let (dir, _spawns) = start_dir("damaged");
+    let dir = start_dir("damaged");
     std::fs::create_dir_all(&dir).unwrap();
     let damaged: [&[u8]; 9] = [
         b"",
@@ -826,4 +996,18 @@ fn crashes_are_forgotten_in_another_version_or_under_another_preference() {
 fn pci_ids_reject_a_sign_in_the_hex_digits() {
     assert_eq!(pci_ids("PCI\\VEN_+10DE&DEV_2204"), None);
     assert_eq!(pci_ids("PCI\\VEN_10DE&DEV_+2204"), None);
+}
+
+/// #9183: a Mac lists one adapter. A start ended from outside before its first frame left it
+/// recorded as crashed, and the next start left it out and had nothing to draw on. It is tried
+/// again when nothing else is left; an adapter a restart left out after it failed stays out, and
+/// with another adapter to try, the one that crashed is still left out.
+#[test]
+fn an_adapter_that_crashed_an_earlier_start_is_tried_again_when_no_other_is_left() {
+    let mac = [gpu("Apple M6", Backend::Metal, DeviceType::IntegratedGpu)];
+    let crashed = vec![mac[0].key.clone()];
+    assert_eq!(order_leaving_out(&mac, PowerPreference::LowPower, &[], None, None, &[], &crashed), (vec![0], true));
+    assert_eq!(order_leaving_out(&mac, PowerPreference::LowPower, &[], None, None, &crashed, &crashed), (vec![], false));
+    let two = [gpu("Apple M6", Backend::Metal, DeviceType::IntegratedGpu), gpu("llvmpipe", Backend::Gl, DeviceType::Cpu)];
+    assert_eq!(order_leaving_out(&two, PowerPreference::LowPower, &[], None, None, &[], &crashed), (vec![1], false));
 }

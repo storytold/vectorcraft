@@ -2,10 +2,10 @@
 //! https://www.w3.org/TR/css-masking-1/#ClipPathElement: `<text>` and `<use>` are clip path
 //! content).
 
+use craft_geom::kurbo::Shape;
+use craft_geom::{Point, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, Node, NodeKind, TextKind};
-use vectorcraft_geom::kurbo::Shape;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 
 fn svg(body: &str) -> String {
@@ -122,7 +122,21 @@ fn a_text_clip_path_with_a_clip_rule_or_a_clip_of_its_own_clips_by_its_outlines(
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
+}
+
+#[test]
+fn a_text_imported_as_several_objects_clips_by_all_their_outlines() {
+    // One object cannot put ג on its x, so the text is several objects; the clip outlines all of them.
+    let d = open(
+        r##"<clipPath id="c"><text x="100 160 220" y="80" direction="rtl" font-size="20">אbג</text></clipPath>
+        <rect width="400" height="300" clip-path="url(#c)"/>"##,
+    );
+    let (clip, _) = clip_group(&top(&d)[0]);
+    assert!(!matches!(clip.kind, NodeKind::Text(_)), "{:?}", clip.kind);
+    let b = clip_bounds(clip);
+    // ג ends at 220, the first object at 160.
+    assert!(b.x1 > 200.0 && b.x1 <= 220.0 + 1e-6 && b.x0 < 100.0, "{b:?}");
 }
 
 #[test]
@@ -354,7 +368,7 @@ fn style_rules_for_paths_do_not_reach_a_text_in_a_clip_path() {
     let (clip, _) = clip_group(&top(&d)[0]);
     let shapes = clip.clip_shapes(None);
     assert_eq!(shapes.len(), 1);
-    assert_eq!(shapes[0].1, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
 }
 
 #[test]

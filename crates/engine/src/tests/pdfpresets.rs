@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::cmd::fileio::pdf::DEFAULT_PRESET;
+use vectorcraft_pdf::{APP, default_preset_name};
 
 fn session() -> Session {
     let mut s = Session::new();
@@ -31,14 +31,15 @@ fn built_in_presets_are_listed_and_read_only() {
     let mut s = session();
     let v = s.execute("pdf.preset.list", &json!({})).unwrap();
     let rows = v["presets"].as_array().unwrap();
-    assert_eq!(rows[0]["name"], DEFAULT_PRESET);
+    let default = default_preset_name(APP);
+    assert_eq!(rows[0]["name"], default);
     assert!(rows.iter().all(|r| r["builtIn"] == true && !r["description"].as_str().unwrap().is_empty()));
     let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n}"));
     for n in ["High Quality Print", "Press Quality", "Smallest File Size", "PDF/X-1a:2001", "PDF/X-3:2002", "PDF/X-4:2010"] {
         assert_eq!(row(n)["builtIn"], true);
     }
     assert!(rows.iter().all(|r| r["supported"] == true), "every built-in standard is written");
-    assert_eq!(row(DEFAULT_PRESET)["settings"]["preserveEditing"], true);
+    assert_eq!(row(&default)["settings"]["preserveEditing"], true);
     // Read-only: neither changed nor deleted, in any case.
     assert!(is_bad_params(s.execute("pdf.preset.save", &json!({"name": "press quality", "compatibility": "1.4"}))));
     assert!(is_bad_params(s.execute("pdf.preset.save", &json!({"name": "default"}))));
@@ -96,7 +97,7 @@ fn presets_export_and_import_round_trip() {
     let r = s.execute("pdf.preset.import", &json!({"data": text})).unwrap();
     assert_eq!(r["imported"], json!(["Proof", "Press Quality 2"]), "a built-in name gets a number");
     assert_eq!(s.prefs.pdf_presets[0], saved[0], "the same preset comes back");
-    let press = vectorcraft_pdf::builtin_preset("Press Quality").unwrap();
+    let press = vectorcraft_pdf::builtin_preset("Press Quality", APP).unwrap();
     assert_eq!(s.prefs.pdf_presets[1].settings, press.settings);
     // replace: saved presets of the same names are overwritten.
     let r = s.execute("pdf.preset.import", &json!({"data": text, "replace": true})).unwrap();
@@ -190,4 +191,66 @@ fn saved_presets_persist_with_the_preferences() {
     // Preferences saved before PDF presets existed still load.
     let old: crate::Prefs = serde_json::from_value(json!({"keyboardIncrement": 2.0})).unwrap();
     assert!(old.pdf_presets.is_empty());
+}
+
+/// The export presets' revision grows with each change to the saved PDF or flattener presets, also one a later change
+/// undoes, and stays for a save or import that leaves them as they were and for a refused command.
+#[test]
+fn export_presets_revision_counts_every_change() {
+    let mut s = session();
+    let changes = |s: &mut Session, id: &str, p: Value| {
+        let before = s.export_presets_revision();
+        s.execute(id, &p).unwrap();
+        s.export_presets_revision() - before
+    };
+    for (save, delete, import, export, first, other) in [
+        (
+            "pdf.preset.save",
+            "pdf.preset.delete",
+            "pdf.preset.import",
+            "pdf.preset.export",
+            json!({"name": "Mine", "thumbnails": false}),
+            json!({"name": "Mine", "thumbnails": true}),
+        ),
+        (
+            "flattener.presets.save",
+            "flattener.presets.delete",
+            "flattener.presets.import",
+            "flattener.presets.export",
+            json!({"name": "Mine", "lineArtPpi": 1200}),
+            json!({"name": "Mine", "lineArtPpi": 600}),
+        ),
+    ] {
+        assert_eq!(changes(&mut s, save, first.clone()), 1, "{save} makes a preset");
+        assert_eq!(changes(&mut s, save, first.clone()), 0, "{save} with the same settings");
+        assert_eq!(changes(&mut s, save, other.clone()), 1, "{save} changes it");
+        assert_eq!(changes(&mut s, save, first.clone()), 1, "{save} changes it back");
+        let text = s.execute(export, &json!({"names": ["Mine"]})).unwrap()["data"].as_str().unwrap().to_string();
+        assert_eq!(changes(&mut s, import, json!({"data": text, "replace": true})), 0, "{import} of the same preset");
+        // A file that names the preset twice: changed first, then as it was.
+        s.execute(save, &other).unwrap();
+        let changed = s.execute(export, &json!({"names": ["Mine"]})).unwrap()["data"].as_str().unwrap().to_string();
+        s.execute(save, &first).unwrap();
+        let mut twice: Value = serde_json::from_str(&changed).unwrap();
+        let restored: Value = serde_json::from_str(&text).unwrap();
+        twice["presets"].as_array_mut().unwrap().push(restored["presets"][0].clone());
+        assert_eq!(changes(&mut s, import, json!({"data": twice.to_string(), "replace": true})), 1, "{import} that changes it and restores it");
+        assert_eq!(changes(&mut s, import, json!({"data": text})), 1, "{import} adds a numbered copy");
+        let before = s.export_presets_revision();
+        assert!(s.execute(save, &json!({"name": "Mine", "newName": ""})).is_err());
+        assert_eq!(s.export_presets_revision(), before, "a refused {save}");
+        assert_eq!(changes(&mut s, delete, json!({"name": "Mine"})), 1, "{delete}");
+    }
+    // Replacing the preferences counts only when their presets differ.
+    let before = s.export_presets_revision();
+    s.apply_prefs(s.prefs.clone());
+    assert_eq!(s.export_presets_revision(), before, "the same presets");
+    let mut prefs = s.prefs.clone();
+    prefs.pdf_presets.clear();
+    s.apply_prefs(prefs);
+    assert_eq!(s.export_presets_revision(), before + 1, "the PDF presets replaced");
+    let mut prefs = s.prefs.clone();
+    prefs.flattener_presets.clear();
+    s.apply_prefs(prefs);
+    assert_eq!(s.export_presets_revision(), before + 2, "the flattener presets replaced");
 }

@@ -2,7 +2,7 @@
 //! recursively) opens as editable art, and each artboard is compared with the thumbnail Affinity
 //! stored in the file. Reports the mean difference per artboard (0–255, both on white); with
 //! `AFFINITY_SAMPLES_OUT` set, writes each board's thumbnail crop and render side by side there.
-//! Skipped when `AFFINITY_SAMPLES` is unset (as in CI).
+//! Ignored by default; run it with `--ignored` and `AFFINITY_SAMPLES` set.
 
 use std::path::{Path, PathBuf};
 
@@ -28,8 +28,9 @@ fn on_white(p: &[u8]) -> [f64; 3] {
 }
 
 #[test]
+#[ignore = "local samples: set AFFINITY_SAMPLES to a folder of Affinity documents"]
 fn local_affinity_documents_render_like_their_thumbnails() {
-    let Some(root) = std::env::var_os("AFFINITY_SAMPLES").map(PathBuf::from) else { return };
+    let root = PathBuf::from(std::env::var_os("AFFINITY_SAMPLES").expect("AFFINITY_SAMPLES names the folder of documents to check"));
     let out = std::env::var_os("AFFINITY_SAMPLES_OUT").map(PathBuf::from);
     let mut paths = Vec::new();
     files(&root, &mut paths);
@@ -45,7 +46,24 @@ fn local_affinity_documents_render_like_their_thumbnails() {
             eprintln!("  {w}");
         }
         let Ok(preview) = vectorcraft_affinity::preview(&bytes) else { continue };
-        let thumb = image::load_from_memory(preview.png).unwrap().to_rgba8();
+        let thumb = craft_image_codecs::decode(preview.png)
+            .map(|__cimg| {
+                let (__w, __h) = __cimg.dimensions();
+                match (__cimg.layout(), __cimg.sample_type()) {
+                    (craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::GrayA, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageLumaA8(image::GrayAlphaImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    (craft_image_codecs::ChannelLayout::Rgb, craft_image_codecs::SampleType::U8) => {
+                        image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(__w, __h, __cimg.into_data()).unwrap())
+                    }
+                    _ => image::DynamicImage::ImageRgba8(image::RgbaImage::from_raw(__w, __h, __cimg.to_rgba8()).unwrap()),
+                }
+            })
+            .unwrap()
+            .to_rgba8();
         let union = d.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap();
         let scale = f64::from(thumb.width()) / union.width();
         let mut total = 0.0;

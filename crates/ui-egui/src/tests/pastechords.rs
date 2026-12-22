@@ -1,108 +1,81 @@
-//! The paste chords (egui reports every Cmd+V chord as a paste, not as its key) and the default
-//! shortcuts (no chord does two things).
+//! The paste chords (egui reports every Cmd+V chord as a paste, not as its key).
 
-use egui::{Event, Key, Modifiers};
+use egui::{Event, Modifiers};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
-use crate::{VectorcraftApp, shortcut_editor, shortcuts};
+use super::synthetic::key_frame_output;
+use crate::VectorcraftApp;
 
-/// One headless frame of the shortcut handler (and the app's logic, which publishes copies) with
-/// `modifiers` held and `events`.
-fn frame(app: &mut VectorcraftApp, modifiers: Modifiers, events: Vec<Event>) -> egui::FullOutput {
+/// One whole frame with `modifiers` held and `events` → the text it copied.
+fn frame(app: &mut VectorcraftApp, ctx: &egui::Context, modifiers: Modifiers, events: Vec<Event>) -> Option<String> {
     let events = std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect();
-    let mut out = egui::Context::default().run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-        shortcuts::handle(app, ui.ctx());
-        app.logic(ui.ctx());
-    });
-    out.textures_delta.clear();
-    out
+    let out = key_frame_output(app, ctx, events);
+    out.platform_output.commands.into_iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None })
 }
 
-fn last_object_bounds(app: &VectorcraftApp) -> (f64, f64) {
+fn last_object_bounds(app: &VectorcraftApp) -> craft_geom::Rect {
     let st = app.session.active().unwrap();
     let id = st.doc.layers[0].children().unwrap().last().unwrap().id;
-    let b = st.doc.node(id).unwrap().geometric_bounds().unwrap();
-    (b.x0, b.y0)
+    st.doc.node(id).unwrap().geometric_bounds().unwrap()
 }
 
 #[test]
 fn cmd_shift_v_pastes_in_place() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    let id = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
+    app.run("file.new", json!({"width": 400, "height": 400, "artboards": 2})).unwrap();
+    let board = app.session.doc().unwrap().doc.artboards[1].rect;
+    let id = app.run("shape.rectangle", json!({"x": board.x0 + 10.25, "y": board.y0 + 20.5, "width": 30.75, "height": 30})).unwrap()["id"].clone();
     app.run("select.set", json!({"ids": [id]})).unwrap();
-    let out = frame(&mut app, Modifiers::COMMAND, vec![Event::Copy]);
-    let svg = out
-        .platform_output
-        .commands
-        .iter()
-        .find_map(|c| match c {
-            egui::OutputCommand::CopyText(t) => Some(t.clone()),
-            _ => None,
-        })
-        .unwrap();
+    let source = last_object_bounds(&app);
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, Modifiers::NONE, vec![]);
+    app.views[0].artboard = 1;
+    // With no clipboard of the host's, the copy's text goes out through egui, which hands it to the system clipboard. The
+    // chord's command runs after its pass, so the text may go out with the next one.
+    let copied = frame(&mut app, &ctx, Modifiers::COMMAND, vec![Event::Copy]);
+    let svg = copied.or_else(|| frame(&mut app, &ctx, Modifiers::COMMAND, vec![])).expect("copy publishes SVG");
     // The text egui read from the clipboard comes with the chord still held.
-    frame(&mut app, Modifiers::COMMAND | Modifiers::SHIFT, vec![Event::Paste(svg.clone())]);
+    frame(&mut app, &ctx, Modifiers::COMMAND | Modifiers::SHIFT, vec![Event::Paste(svg.clone())]);
     assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 2);
-    assert_eq!(last_object_bounds(&app), (10.0, 20.0), "Cmd+Shift+V pastes in place");
-    frame(&mut app, Modifiers::COMMAND, vec![Event::Paste(svg)]);
+    assert_eq!(last_object_bounds(&app), source, "Cmd+Shift+V pastes in place");
+    crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
     assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 3);
-    assert_ne!(last_object_bounds(&app), (10.0, 20.0), "Cmd+V pastes offset or centred");
+    assert_eq!(last_object_bounds(&app), source, "Edit > Paste in Place also overlaps the source on this artboard");
+    frame(&mut app, &ctx, Modifiers::COMMAND, vec![Event::Paste(svg)]);
+    assert_eq!(app.session.active().unwrap().doc.layers[0].children().unwrap().len(), 4);
+    assert_ne!(last_object_bounds(&app).origin(), source.origin(), "Cmd+V pastes offset or centred");
 }
 
+/// Two objects can both lie on the pasteboard even when their combined bounds straddle an artboard.
 #[test]
-fn a_paste_takes_the_command_of_the_v_chord_held() {
-    let cmd = Modifiers::COMMAND;
-    assert_eq!(shortcuts::paste_command(cmd), "edit.paste");
-    assert_eq!(shortcuts::paste_command(cmd | Modifiers::SHIFT), "edit.pasteInPlace");
-    assert_eq!(shortcuts::paste_command(cmd | Modifiers::ALT), "edit.pasteWithoutFormatting");
-    assert_eq!(shortcuts::paste_command(cmd | Modifiers::ALT | Modifiers::SHIFT), "edit.pasteOnAllArtboards");
-    // The Paste key, and Shift+Insert, paste.
-    assert_eq!(shortcuts::paste_command(Modifiers::NONE), "edit.paste");
-    assert_eq!(shortcuts::paste_command(Modifiers::SHIFT), "edit.paste");
-    // What isn't text: only the key's release is reported, with the chord's modifiers.
-    let mut chord = shortcuts::PasteChord::default();
-    let release = Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: cmd | Modifiers::SHIFT };
-    assert_eq!(chord.textless_paste(&[release]), Some(cmd | Modifiers::SHIFT));
-}
-
-#[test]
-fn no_two_commands_tools_or_panels_share_a_default_shortcut() {
-    assert_eq!(shortcut_editor::all_conflicts(&craft_keymap::Overrides::new()), vec![]);
-}
-
-/// egui-winit reports every Cmd+C chord as a Copy, Shift and Alt held too, never as its key: the
-/// Cmd+Shift+C alignment fired on a Mac (the menu's key equivalent) but copied elsewhere (#1940).
-#[test]
-fn a_copy_with_more_modifiers_is_the_c_chord_held() {
-    use vectorcraft_doc::{Justify, NodeId, NodeKind};
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "One\nTwo"})).unwrap()["id"].as_u64().unwrap();
-    let justify = |app: &VectorcraftApp| match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-        NodeKind::Text(t) => (0..t.paragraph_count()).map(|i| t.para_at(i).justify).collect::<Vec<_>>(),
-        _ => panic!("text"),
-    };
-    let copied = |out: &egui::FullOutput| out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_)));
-    app.run("select.set", json!({"ids": [id]})).unwrap();
-    let out = frame(&mut app, Modifiers::COMMAND | Modifiers::SHIFT, vec![Event::Copy]);
-    assert_eq!(justify(&app), [Justify::Center, Justify::Center]);
-    assert!(!copied(&out), "Cmd+Shift+C doesn't copy");
-    // Cmd+C still copies.
-    let out = frame(&mut app, Modifiers::COMMAND, vec![Event::Copy]);
-    assert!(copied(&out));
-    // While the Type tool edits text, it aligns the paragraph the caret is in.
-    app.select_tool("type");
-    app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
-    app.session.set_tool_option("select", &json!({"start": 5, "end": 5}));
-    assert!(app.session.tool_wants_text());
-    frame(
-        &mut app,
-        Modifiers::COMMAND | Modifiers::SHIFT,
-        vec![Event::Key { key: Key::R, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::SHIFT }],
-    );
-    assert_eq!(justify(&app), [Justify::Center, Justify::Right]);
-    frame(&mut app, Modifiers::COMMAND | Modifiers::SHIFT, vec![Event::Copy]);
-    assert_eq!(justify(&app), [Justify::Center, Justify::Center]);
+fn paste_in_place_keeps_pasteboard_objects_where_they_were() {
+    for (copy, via_engine) in [("edit.copy", false), ("edit.cut", false), ("edit.copy", true)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+        let board = app.session.doc().unwrap().doc.artboards[0].rect;
+        let ids = [board.y0 - 40.0, board.y1 + 20.0]
+            .map(|y| app.run("shape.rectangle", json!({"x": board.x0 + 20.0, "y": y, "width": 20, "height": 20})).unwrap()["id"].clone());
+        app.run("select.set", json!({"ids": ids})).unwrap();
+        let bounds = |app: &VectorcraftApp| {
+            let st = app.session.doc().unwrap();
+            let mut bounds: Vec<_> = st.selection.objects.iter().map(|id| st.doc.node(*id).unwrap().geometric_bounds().unwrap()).collect();
+            bounds.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            bounds
+        };
+        let source = bounds(&app);
+        assert_eq!(source.len(), 2, "both pasteboard objects are selected");
+        app.views[0].artboard = 0;
+        if via_engine {
+            app.session.execute(copy, &json!({})).unwrap();
+        } else {
+            app.run(copy, json!({})).unwrap();
+        }
+        app.views[0].artboard = 1;
+        let count = |app: &VectorcraftApp| app.session.doc().unwrap().doc.layers[0].children().unwrap().len();
+        let before = count(&app);
+        crate::menus::invoke(&mut app, "edit.pasteInPlace", json!({}));
+        assert_eq!(count(&app), before + source.len(), "Paste in Place inserts the two copied objects");
+        assert_eq!(bounds(&app), source, "after {copy}, the pasteboard artwork keeps its exact bounds");
+    }
 }

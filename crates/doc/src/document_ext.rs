@@ -189,7 +189,7 @@ impl Document {
                 r
             }
         };
-        let round_path = |path: &mut vectorcraft_geom::PathData| {
+        let round_path = |path: &mut craft_geom::PathData| {
             for a in path.subpaths.iter_mut().flat_map(|s| s.anchors.iter_mut()) {
                 for p in [&mut a.p, &mut a.h_in, &mut a.h_out] {
                     *p = Point::new(round(p.x), round(p.y));
@@ -238,6 +238,52 @@ impl Document {
         {
             round_json_paths(brushes, &round);
         }
+    }
+
+    /// Make every live star a plain path of the outline it draws, for a save that versions before
+    /// live stars read: in the art of the layers, symbols, graph designs, pattern swatches and the
+    /// pattern definition that pattern editing's Cancel puts back (opacity-mask art included), and
+    /// in the brush definitions.
+    pub fn live_stars_to_paths(&mut self) {
+        let is_star = |n: &Node| matches!(n.live_shape(), Some(LiveShape::Star { .. }));
+        let mut plain = |n: &mut Node| {
+            if let NodeKind::Path { live, .. } = &mut n.kind
+                && matches!(live.as_deref(), Some(LiveShape::Star { .. }))
+            {
+                *live = None;
+            }
+        };
+        let roots = self
+            .layers
+            .iter_mut()
+            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
+            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
+            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
+            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
+        for root in roots {
+            edit_branches_where(root, &is_star, &mut plain);
+        }
+        if let Some(brushes) = self.unknown.get_mut("brushes") {
+            json_stars_to_paths(brushes);
+        }
+    }
+}
+
+/// Take `live` off every serialized path object (`type: "path"`) in `v` whose live shape is a
+/// star.
+fn json_stars_to_paths(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            if o.get("type").and_then(Value::as_str) == Some("path")
+                && o.get("live").and_then(|l| l.get("shape")).and_then(Value::as_str) == Some("star")
+            {
+                o.remove("live");
+            }
+            o.values_mut().for_each(json_stars_to_paths);
+        }
+        Value::Array(a) => a.iter_mut().for_each(json_stars_to_paths),
+        _ => {}
     }
 }
 
@@ -374,6 +420,27 @@ impl Document {
         let reg = self.symbol_registration(from);
         self.set_symbol_registration(from, SymbolRegistration::CENTER);
         self.set_symbol_registration(to, reg);
+    }
+
+    /// Where the registration point of symbol instance `n` is on the page: the point of its
+    /// symbol's art box (measured with `symbols`) on the 9-point grid of Symbol Options ›
+    /// Registration, placed by the instance's transform and its perspective projection, if any.
+    /// Other object kinds have no registration point.
+    /// The art box uses the same sizing fallback as an unplaced symbol instance.
+    pub fn instance_registration_point(&self, n: &Node, symbols: &crate::SymbolBoxes) -> Option<Point> {
+        let (flat, projected) = self.instance_registration_points(n, symbols)?;
+        Some(projected.unwrap_or(flat))
+    }
+
+    /// The same registration point before projection, and its projected position when it has one.
+    /// A size transform that collapses projected art keeps the existing projection, so its pivot
+    /// must be the flat point in that case.
+    pub fn instance_registration_points(&self, n: &Node, symbols: &crate::SymbolBoxes) -> Option<(Point, Option<Point>)> {
+        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
+        let own = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
+        let art = own.geometric_bounds_with(symbols)?;
+        let flat = *xf * craft_geom::reference_point(art, usize::from(self.symbol_registration(symbol).0));
+        Some((flat, n.projection().and_then(|projection| projection.apply(flat))))
     }
 
     /// Symbol Options › Export Type for `name` (default: Movie Clip).

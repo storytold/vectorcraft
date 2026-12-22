@@ -4,8 +4,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_pdf::write::backend as krilla;
-use craft_pdf::write::{self, Metadata};
+use craft::pdf::write::backend as krilla;
+use craft::pdf::write::{self, Metadata};
+use craft_geom::{Affine, BezPath, FillRule, Rect};
 use krilla::color::separation::{Color as SepColor, SeparationColorant, SeparationSpace};
 use krilla::color::{cmyk, luma, rgb};
 use krilla::configure::{Archival, PdfVersion};
@@ -19,7 +20,6 @@ use kurbo::{PathEl, Shape, Vec2};
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject};
 use vectorcraft_effects::stroke::{self, WrittenShape};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Rect};
 use vectorcraft_text::embed::Embedding;
 use vectorcraft_text::{ListMarker, TextLayout};
 
@@ -37,17 +37,29 @@ mod links;
 mod nodes;
 mod paint;
 mod text;
+mod transparency;
 mod writer;
 
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
 pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
-pub use entry::{check_page_sizes, export, export_with_report, page_areas};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
-use images::{png_8_bit, png_16_bit};
+use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+#[cfg(test)]
+pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
+
+/// Layout against the document's current inline symbol dimensions.
+pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
+    let text = doc.inline_resolved(text);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text);
+    (text, layout)
+}
+
+pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
 
 pub(crate) struct Exporter<'a> {
     doc: &'a Document,
@@ -60,17 +72,31 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<String, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
+    /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
+    /// its image key, the image written with the mask as its alpha, which each piece draws, and that
+    /// alpha.
+    piece_image: Option<images::PieceImage>,
+    /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
+    /// has a `None` entry.
+    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
-    /// The brush library, parsed when the first brushed stroke is written.
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    /// Brush definitions resolved as they are used.
+    brushes: vectorcraft_brush::BrushLookup,
+    /// Separates brush colors after evaluating the stroke, outside opacity masks.
+    brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
+    /// Source offset removed from the geometry of the current linked file.
+    mounted_origin: craft_geom::Vec2,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
+    /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
+    pdf13: bool,
+    translucent_contour: bool,
     /// Conic gradients may be written as sweep shadings, whose PostScript calculator functions
     /// PDF/A forbids; otherwise they are drawn as images ([`Self::area_paint`]).
     sweeps: bool,
@@ -83,8 +109,12 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer shows transparency (found out on the first page that asks).
+    /// Whether a layer or symbol art shows transparency ([`Self::shows_transparency`], found out on
+    /// the first page that asks).
     transparent: Option<bool>,
+    /// Whether blending on the page reaches the paper ([`Self::blends_with_paper`], found out on
+    /// the first page that asks).
+    blends: Option<bool>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
@@ -108,6 +138,12 @@ pub(crate) struct Exporter<'a> {
     paper: Rect,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
+    /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
+    /// draws its overprinting fills and strokes ([`vectorcraft_doc::overprint::darken_overprints`]).
+    pub darken_overprints: bool,
+    /// Document Setup → Discard White Overprint as it applies to the document's paints, read from
+    /// the document on first use ([`Self::paper_white`]).
+    discard_white: Option<vectorcraft_doc::overprint::DiscardWhite>,
     /// An overprinting fill or stroke was drawn so.
     pub overprinted: bool,
     /// Characters with neither fill nor stroke, or whose fill is drawn as art (outlines filled
@@ -164,19 +200,46 @@ mod tests {
 
     #[test]
     fn a_16_bit_png_at_8_bits_keeps_its_color_type_and_icc_profile() {
-        use image::{ImageDecoder, ImageEncoder};
+        use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GRAY).unwrap().to_vec();
-        let gray = image::DynamicImage::ImageLuma16(image::ImageBuffer::from_fn(4, 2, |x, y| image::Luma([x as u16 * 20000 + y as u16])));
-        let mut png = vec![];
-        let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-        encoder.set_icc_profile(icc.clone()).unwrap();
-        gray.write_with_encoder(encoder).unwrap();
+        let u16_samples: Vec<u16> = (0..2).flat_map(|y| (0..4).map(move |x| x as u16 * 20000 + y as u16)).collect();
+        let raw_u16: Vec<u8> = u16_samples.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut src = CodecImage::from_raw(4, 2, ChannelLayout::Gray, SampleType::U16, raw_u16).unwrap();
+        src.icc = Some(icc.clone());
+        let png = craft_image_codecs::encode(&src, Format::Png, &EncodeOptions::default()).unwrap();
         assert!(png_16_bit(&png));
-        let out = png_8_bit(&png).unwrap();
-        assert!(!png_16_bit(&out));
-        let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(out.as_slice())).unwrap();
-        assert_eq!(decoder.icc_profile().unwrap(), Some(icc));
-        assert_eq!(decoder.color_type(), image::ColorType::L8);
-        assert_eq!(image::DynamicImage::from_decoder(decoder).unwrap().to_luma8(), gray.to_luma8());
+        let image = crate::images::decoded_image(&png, false, false, crate::images::SourceProfiles::Keep).unwrap();
+        // The fixture's profile version is supported by PDF 1.5; the pixels are explicitly packed at 8 bits.
+        let mut pdf = krilla::Document::new_with(krilla::SerializeSettings {
+            configuration: write::configuration(PdfVersion::Pdf15, None).unwrap(),
+            ..Default::default()
+        });
+        let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(10.0, 10.0).unwrap());
+        let mut surface = page.surface();
+        surface.draw_image(image, krilla::geom::Size::from_wh(4.0, 2.0).unwrap());
+        surface.finish();
+        page.finish();
+        let file = craft::pdf::syntax::Pdf::new(std::sync::Arc::new(pdf.finish().unwrap())).unwrap();
+        use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+        let images: Vec<_> = file
+            .objects()
+            .into_iter()
+            .filter_map(|o| match o {
+                Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1);
+        let written = &images[0];
+        assert_eq!(written.dict().get::<u8>(b"BitsPerComponent"), Some(8));
+        let colors = written.dict().get::<Array<'_>>(b"ColorSpace").unwrap();
+        let mut colors = colors.flex_iter();
+        assert_eq!(colors.next::<Name<'_>>().unwrap().as_ref(), b"ICCBased");
+        let profile = colors.next::<Stream<'_>>().unwrap();
+        assert_eq!(profile.dict().get::<u8>(b"N"), Some(1));
+        assert_eq!(profile.decoded().unwrap().as_ref(), icc.as_slice());
+        // Rounded to the nearest 8-bit level, as the 8-bit copy is made.
+        let want: Vec<u8> = u16_samples.into_iter().map(|v| ((u32::from(v) * 255 + 32_767) / 65_535) as u8).collect();
+        assert_eq!(written.decoded().unwrap().as_ref(), want.as_slice());
     }
 }

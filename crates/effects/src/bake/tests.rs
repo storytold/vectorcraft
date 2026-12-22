@@ -1,8 +1,8 @@
 use super::*;
+use craft_geom::{Point, Rect, Shape, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{CharStyle, Effect, NodeId, TextObject};
-use vectorcraft_geom::{Point, Rect, Shape, shapes};
 
 /// Type tests need glyph outlines, which only the optional craft-fonts build input provides.
 fn skip_without_craft_fonts() -> bool {
@@ -47,6 +47,33 @@ fn plain_documents_are_not_copied() {
 }
 
 #[test]
+fn baked_stroke_fallback_stays_with_its_baked_member() {
+    use crate::stroke::{note_lobe_fallback, with_lobe_fallback, with_raster_lobe_fallbacks};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    path.appearance.effects.push(fx("path.outlineStroke", json!({"width": 2})));
+    let parent = d.alloc_id();
+    let (baked, unscoped) = with_lobe_fallback(|| {
+        with_raster_lobe_fallbacks(|| {
+            baked_with_lobes(|| {
+                let baked = baked_with_lobes(|| {
+                    note_lobe_fallback();
+                    bake_node_inner(&mut d, &path)
+                })?;
+                Some(Node::group(parent, vec![Arc::new(baked)]))
+            })
+        })
+    });
+    let baked = baked.unwrap();
+    assert!(!unscoped);
+    assert!(!baked.extras().baked_stroke_lobes);
+    assert!(baked.children().unwrap()[0].extras().baked_stroke_lobes);
+    let reopened: Node = serde_json::from_value(serde_json::to_value(&baked).unwrap()).unwrap();
+    assert!(!reopened.children().unwrap()[0].extras().baked_stroke_lobes);
+}
+
+#[test]
 fn object_effects_become_geometry_and_raster_effects_stay() {
     let mut n = Node::path(NodeId(50), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 10.0})));
@@ -79,7 +106,7 @@ fn path_fills(d: &Document) -> Vec<Color> {
 fn a_stained_instance_is_baked_in_its_stained_colors() {
     let blue = Color::rgb8(30, 90, 220);
     let art = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(blue), Paint::None, 0.0));
-    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: vectorcraft_geom::Affine::translate((20.0, 20.0)) });
+    let mut inst = Node::new(NodeId(50), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::translate((20.0, 20.0)) });
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
     inst.appearance.items.retain(|i| i.is_fill());
     if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut inst.appearance.items[0] {
@@ -669,8 +696,47 @@ fn a_baked_transform_copy_keeps_its_scaled_stroke() {
 }
 
 #[test]
+fn review_envelope_reserves_transform_copies_before_baking() {
+    use vectorcraft_doc::live::Hooks;
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+    let render = |budget| {
+        let art = transformed(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0, json!({"moveH": 10, "copies": 8, "strokes": true}));
+        let envelope = Node::new(
+            NodeId(51),
+            NodeKind::Envelope {
+                content: vec![Arc::new(art)],
+                kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                frame: Box::new(craft_geom::Affine::IDENTITY),
+                options: EnvelopeOptions { distort_appearance: true, ..Default::default() },
+                fidelity: 0.0,
+                editing: false,
+            },
+        );
+        let copies = std::cell::Cell::new(0);
+        let appearance = |n: &Node| {
+            let output = bake_appearance(None, n);
+            if n.id == NodeId(50) && crate::has_transform_art(n) {
+                copies.set(output.as_ref().map_or(0, |node| baked_paths(node).len()));
+            }
+            output
+        };
+        let mut left = budget;
+        let group =
+            vectorcraft_doc::live::expanded_group_charged(&envelope, Hooks { appearance: Some(&appearance), ..Default::default() }, &mut left);
+        (group, left, copies.get())
+    };
+    let (refused, left, copies) = render(8);
+    assert!(refused.is_none());
+    assert_eq!(copies, 0, "the hook must stop before returning unbudgeted transform copies");
+    assert!(left < 8, "work already performed is charged even when the hook refuses");
+    let (placed, _, copies) = render(100);
+    assert!(placed.is_some() && copies > 8, "the full transform appearance fits with enough capacity");
+}
+
+#[test]
 fn a_baked_transform_copy_keeps_its_moved_pattern() {
-    let paint = Paint::Pattern { pattern: "p".into(), xf: vectorcraft_geom::Affine::IDENTITY };
+    let paint = Paint::Pattern { pattern: "p".into(), xf: craft_geom::Affine::IDENTITY };
     let n = transformed(paint, Paint::None, 0.0, json!({"moveH": 30, "copies": 1, "patterns": true}));
     let m = bake_appearance(None, &n).unwrap();
     let xs: Vec<f64> = baked_paths(&m)
@@ -717,6 +783,21 @@ fn type_group(effects: Vec<Effect>) -> Node {
     let mut g = Node::group(NodeId(52), vec![Arc::new(type_node(50)), Arc::new(square)]);
     g.appearance.effects = effects;
     g
+}
+
+/// Baking a group that keeps its type reports a member's effect that can't be applied, once the
+/// baked group is the one used.
+#[test]
+fn a_group_that_keeps_its_type_reports_a_members_incomplete_effect() {
+    let moved = type_group(vec![fx("distort.transform", json!({"moveH": 30}))]);
+    let mut failing = moved.clone();
+    let square = failing.children_mut().unwrap().last_mut().unwrap();
+    Arc::make_mut(square).appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+    for (group, whole) in [(moved, true), (failing, false)] {
+        let mut d = doc_with(group.clone());
+        let baked = crate::try_whole_effects(|| bake_art(&mut d, &group));
+        assert_eq!(baked.is_ok_and(|b| b.is_some()), whole);
+    }
 }
 
 #[test]
@@ -776,7 +857,7 @@ fn type_outlined_next_to_type_that_stays_type_keeps_its_look() {
     let mut shadowed = type_node(55);
     shadowed.opacity = 0.5;
     shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({})));
-    // Type that clips a group is outlined as the plain outlines it clips by.
+    // Type that clips a group is outlined as a plain path of the region it clips by.
     let square = Node::path(NodeId(57), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
     let clip = Node::new(NodeId(58), NodeKind::Group { children: vec![Arc::new(type_node(56)), Arc::new(square)], clip: true });
     g.children_mut().unwrap().extend([Arc::new(shadowed), Arc::new(clip)]);
@@ -789,7 +870,10 @@ fn type_outlined_next_to_type_that_stays_type_keeps_its_look() {
     let b = o.geometric_bounds().unwrap();
     assert!(b.x0 < 30.0 && b.x1 > 220.0, "{b:?}");
     let clipped = d.node(NodeId(58)).and_then(|n| n.children()).and_then(|c| c.first()).unwrap();
-    assert!(matches!(clipped.kind, NodeKind::Group { .. }) && clipped.opacity == 1.0, "{clipped:?}");
+    assert!(matches!(clipped.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && clipped.opacity == 1.0, "{clipped:?}");
+    // The region is copied with the type.
+    let b = clipped.geometric_bounds().unwrap();
+    assert!(b.x0 < 30.0 && b.x1 > 220.0, "{b:?}");
 }
 
 #[test]
@@ -1066,7 +1150,7 @@ fn type_is_copied_only_when_the_effect_makes_every_copy() {
     // A 10 pt line with `n` anchors.
     let line = |n: usize| {
         let pts: Vec<Point> = (0..n).map(|i| Point::new(i as f64 * 10.0 / n as f64, 0.0)).collect();
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, false)])
+        PathData::new(vec![craft_geom::SubPath::polyline(&pts, false)])
     };
     let right = json!({"moveH": 10, "copies": 1000});
     let down = json!({"moveV": 10, "copies": 1});
@@ -1123,7 +1207,7 @@ fn moved_square(id: u64) -> Node {
     n
 }
 
-fn instance(id: u64, symbol: &str, xf: vectorcraft_geom::Affine) -> Node {
+fn instance(id: u64, symbol: &str, xf: craft_geom::Affine) -> Node {
     Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
 }
 
@@ -1144,7 +1228,7 @@ fn near_rect(a: Rect, b: Rect) -> bool {
 /// it, not 200 pt. Plain baking leaves the instances and the symbols' art as they are.
 #[test]
 fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)) * Affine::scale(2.0))).unwrap();
@@ -1161,7 +1245,7 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
 /// art with its effects too.
 #[test]
 fn placing_symbols_reaches_the_art_of_nested_instances() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::translate((0.0, 100.0))))]));
@@ -1190,7 +1274,7 @@ fn mask_art(n: &Node) -> (bool, Option<Rect>) {
 /// a ruler guide's mask, stays as it is.
 #[test]
 fn placing_symbols_reaches_instances_in_opacity_masks() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(masked_square(700, instance(900, "S", Affine::IDENTITY), false));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 1, masked_square(701, instance(901, "S", Affine::IDENTITY), true)).unwrap();
@@ -1202,7 +1286,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
         *c = true;
     }
     d.insert(Some(layer), 3, Node::group(NodeId(704), vec![Arc::new(clipping)])).unwrap();
-    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, artboard: None });
+    let mut guide = Node::new(NodeId(705), NodeKind::RulerGuide { vertical: false, pos: 5.0, angle: 0.0, artboard: None });
     guide.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(instance(905, "S", Affine::IDENTITY), false)));
     d.insert(Some(layer), 4, guide).unwrap();
     add_symbol(&mut d, "S", moved_square(800));
@@ -1221,7 +1305,7 @@ fn placing_symbols_reaches_instances_in_opacity_masks() {
 /// instance in its mask is placed with it.
 #[test]
 fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", moved_square(800));
     add_symbol(&mut d, "Outer", masked_square(803, instance(802, "Inner", Affine::IDENTITY), false));
@@ -1241,7 +1325,7 @@ fn placing_symbols_reaches_instances_in_the_masks_of_symbol_art() {
 /// ends.
 #[test]
 fn placing_a_symbol_that_holds_itself_stops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Loop", Affine::IDENTITY));
     add_symbol(
         &mut d,
@@ -1266,7 +1350,7 @@ fn placing_a_symbol_that_holds_itself_stops() {
 /// paints in the instance's red, and its sibling keeps the symbol's paint.
 #[test]
 fn placing_symbols_keeps_dynamic_instances_changes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
     let mut square = Node::path(NodeId(800), shapes::rectangle(Rect::new(10.0, 40.0, 20.0, 50.0)), Appearance::default_art());
     if let Some(AppearanceItem::Fill(f)) = square.appearance.items.iter_mut().find(|i| matches!(i, AppearanceItem::Fill(_))) {
@@ -1296,7 +1380,7 @@ fn placing_symbols_keeps_dynamic_instances_changes() {
 /// inverts the stained color.
 #[test]
 fn placing_symbols_keeps_the_instances_stain() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let blue = Color::rgb8(30, 90, 220);
     let mut inst = instance(900, "Mark", Affine::IDENTITY);
     inst.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0).into();
@@ -1328,7 +1412,7 @@ fn placing_symbols_keeps_the_instances_stain() {
 }
 
 /// Every layer written, as DXF writes them (template layers are never written).
-const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true };
+const ALL: WrittenLayers = WrittenLayers { hidden: true, non_printing: true, hidden_objects: false };
 
 fn is_instance(d: &Document, id: u64) -> bool {
     d.node(NodeId(id)).is_some_and(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }))
@@ -1339,7 +1423,7 @@ fn is_instance(d: &Document, id: u64) -> bool {
 /// holds the baked art of the instances placed, exactly.
 #[test]
 fn placing_symbols_counts_the_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(901, "S", Affine::translate((0.0, 100.0)))).unwrap();
@@ -1358,7 +1442,7 @@ fn placing_symbols_counts_the_baked_art() {
 /// the outer instance's baked art places both.
 #[test]
 fn placing_symbols_counts_nested_art_once() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", gradient_copies(800));
     add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(instance(802, "Inner", Affine::IDENTITY))]));
@@ -1375,7 +1459,7 @@ fn placing_symbols_counts_nested_art_once() {
 /// placed around it.
 #[test]
 fn placing_symbols_holds_the_outer_art_while_it_bakes() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "Outer", Affine::IDENTITY));
     add_symbol(&mut d, "Inner", Node::group(NodeId(803), vec![Arc::new(gradient_copies(800))]));
     let mut art: Vec<Arc<Node>> = (0..5)
@@ -1398,7 +1482,7 @@ fn placing_symbols_holds_the_outer_art_while_it_bakes() {
 /// room for both places both.
 #[test]
 fn placing_symbols_counts_the_art_it_drops() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(901, "Small", Affine::IDENTITY));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 0, instance(900, "Big", Affine::IDENTITY)).unwrap();
@@ -1422,7 +1506,7 @@ fn placing_symbols_counts_the_art_it_drops() {
 /// is placed. An export that writes those layers places their instances first.
 #[test]
 fn placing_symbols_skips_instances_the_export_leaves_out() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
     add_symbol(&mut d, "S", gradient_copies(800));
     let each = bake(&d, Some((true, u64::MAX, ALL))).unwrap().node(NodeId(900)).map_or(0, |n| n.count_with_masks() as u64);
@@ -1455,9 +1539,19 @@ fn placing_symbols_skips_instances_the_export_leaves_out() {
     }
     // An export that writes the layers that do not print, or the hidden layers, places that
     // layer's instance first; the template layer's instance is never placed.
-    for (layers, first) in [(WrittenLayers { non_printing: true, hidden: false }, 921), (WrittenLayers { non_printing: false, hidden: true }, 931)] {
+    for (layers, first) in
+        [(WrittenLayers { non_printing: true, ..WrittenLayers::default() }, 921), (WrittenLayers { hidden: true, ..WrittenLayers::default() }, 931)]
+    {
         let out = bake(&d, Some((true, each, layers))).unwrap();
         assert!(!is_instance(&out, first) && is_instance(&out, 900) && is_instance(&out, 911), "{layers:?}");
+    }
+    // An export that writes hidden objects (SVG keeping hidden layers) places the hidden instance
+    // first, and the instance in the hidden group would come next; the hidden layer's instance
+    // stays, since that layer is still left out.
+    let out = bake(&d, Some((true, each, WrittenLayers { hidden_objects: true, ..WrittenLayers::default() }))).unwrap();
+    assert!(!is_instance(&out, 901), "the hidden instance is placed");
+    for id in [900, 903, 911, 921, 931] {
+        assert!(is_instance(&out, id), "{id} stays as it is");
     }
 }
 
@@ -1470,8 +1564,8 @@ fn in_groups(id: u64, levels: u64, leaf: Node) -> Node {
 /// a level past it stays an instance, and the instances around it are placed.
 #[test]
 fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
+    use craft_geom::Affine;
     use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
-    use vectorcraft_geom::Affine;
     // The instance on the layer is 2 deep; A to D each hold the next 31 objects down, and E's
     // square is 2 deep in its art: 2 + 4 × 31 + 2 = MAX_DRAWN_DEPTH.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1498,7 +1592,7 @@ fn placing_symbols_keeps_the_baked_art_within_the_drawn_depth() {
 /// not once they do.
 #[test]
 fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     // The chain of placing_symbols_keeps_the_baked_art_within_the_drawn_depth, then F, whose
     // square becomes a group of copies once baked.
     let mut d = doc_with(instance(900, "A", Affine::IDENTITY));
@@ -1524,4 +1618,627 @@ fn placing_symbols_counts_art_dropped_for_depth_against_later_baked_art() {
     assert!(is_instance(&short, 901), "E's dropped {e} objects count, so F's baked {f} do not fit");
     let room = bake(&d, Some((true, a + e + f, ALL))).unwrap();
     assert!(!is_instance(&room, 900) && !is_instance(&room, 901));
+}
+
+/// Instance `id` of `symbol` with a geometry effect, so baking it reshapes its art.
+fn offset_instance(id: u64, symbol: &str) -> Node {
+    let mut n = instance(id, symbol, craft_geom::Affine::IDENTITY);
+    n.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    n
+}
+
+/// `n` baked as an instance inside another instance's art, with `spent` objects of nested symbol
+/// art already baked: the baked object, and the objects counted after it, art baked and dropped
+/// included.
+fn bake_nested(d: &mut Document, n: &Node, spent: u64) -> (Option<Node>, u64) {
+    INSTANCE_DEPTH.with(|c| c.set(1));
+    NESTED_NODES.with(|c| c.set(spent));
+    NESTED_DROPPED.with(|c| c.set(0));
+    let out = bake_node(d, n);
+    INSTANCE_DEPTH.with(|c| c.set(0));
+    (out, NESTED_NODES.with(|c| c.replace(0)).saturating_add(NESTED_DROPPED.with(|c| c.replace(0))))
+}
+
+/// The object with id `id` in `n`'s subtree.
+fn find(n: &Node, id: u64) -> Option<&Node> {
+    if n.id == NodeId(id) {
+        return Some(n);
+    }
+    n.children().into_iter().flatten().find_map(|c| find(c, id))
+}
+
+/// Is `n` an object other than a symbol instance?
+fn baked(n: Option<&Node>) -> bool {
+    n.is_some_and(|n| !matches!(n.kind, NodeKind::SymbolInstance { .. }))
+}
+
+/// An instance baked inside another instance's art counts the art it bakes to, the copies its
+/// symbol's effects make included: art that fits exactly takes the last of the budget, and art
+/// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.
+#[test]
+fn nested_reshape_counts_baked_art() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Inner", gradient_copies(800));
+    let n = offset_instance(900, "Inner");
+    let source = d.symbols[0].art.count() as u64;
+    let (all, spent) = bake_nested(&mut d, &n, 0);
+    let baked = all.map_or(0, |m| m.count() as u64);
+    assert!(baked > source + 1, "the copies are objects of their own: {baked} > {source} + 1");
+    assert_eq!(spent, baked, "the baked art is counted in place of the symbol's art");
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (exact, spent) = bake_nested(&mut d, &n, max - baked);
+    assert!(exact.is_some(), "{baked} objects fit in {baked}");
+    assert_eq!(spent, max);
+    let (short, spent) = bake_nested(&mut d, &n, max - baked + 1);
+    assert!(short.is_none(), "the symbol's {source} objects fit, the {baked} baked ones do not");
+    assert_eq!(spent, max + 1, "the art baked for the instance left as it is still counts");
+}
+
+/// An instance left as it is because its baked art does not fit still counts the art baked for
+/// it: an instance after it is left as it is too, before its art bakes.
+#[test]
+fn nested_reshape_refusal_keeps_its_work_counted() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Big", gradient_copies(800));
+    add_symbol(&mut d, "Small", moved_square(810));
+    let (big, small) = (offset_instance(900, "Big"), offset_instance(901, "Small"));
+    let count = |d: &mut Document, n: &Node| bake_nested(d, n, 0).0.map_or(0, |m| m.count() as u64);
+    let (b, s) = (count(&mut d, &big), count(&mut d, &small));
+    assert!(s < b, "{s} < {b}");
+    let first = crate::SYMBOL_ART_MAX_NODES - b + 1;
+    let (refused, spent) = bake_nested(&mut d, &big, first);
+    assert!(refused.is_none(), "the big art passes the budget");
+    assert_eq!(spent, first + b, "the big art baked and dropped counts");
+    let (later, after) = bake_nested(&mut d, &small, spent);
+    assert!(later.is_none(), "the small art does not fit after the dropped art");
+    assert_eq!(after, spent, "the small instance is refused before it bakes");
+}
+
+/// Sibling instances inside other instances' art whose baked art each passes what is left: the
+/// first is baked and dropped, and its art counts, so the others are left as they are before
+/// their art bakes. With room for all of them, every one is baked.
+#[test]
+fn nested_reshape_refused_siblings_bake_once() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Big", gradient_copies(800));
+    let one = offset_instance(900, "Big");
+    let b = bake_nested(&mut d, &one, 0).0.map_or(0, |m| m.count() as u64);
+    let siblings: Vec<Arc<Node>> = (0..16).map(|i| Arc::new(offset_instance(1000 + i, "Big"))).collect();
+    let group = Node::group(NodeId(999), siblings);
+    let first = crate::SYMBOL_ART_MAX_NODES - b + 1;
+    let (refused, spent) = bake_nested(&mut d, &group, first);
+    let refused = refused.unwrap_or_else(|| group.clone());
+    assert!((0..16).all(|i| !baked(find(&refused, 1000 + i))), "no sibling fits: {refused:?}");
+    assert_eq!(spent, first + b, "only the first sibling's art is baked and counted: {spent}");
+    let (room, spent) = bake_nested(&mut d, &group, 0);
+    let room = room.unwrap_or_else(|| panic!("the siblings are baked"));
+    assert!((0..16).all(|i| baked(find(&room, 1000 + i))), "every sibling is baked");
+    assert_eq!(spent, 16 * b);
+}
+
+/// An instance inside another instance's art whose own art holds a reshaped instance counts that
+/// instance's baked art once: a budget of exactly the outer art's baked objects bakes both, and
+/// with one object less the art baked and dropped still counts.
+#[test]
+fn nested_reshape_counts_successful_descendants_once() {
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Inner", gradient_copies(800));
+    let square = Node::path(NodeId(803), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    add_symbol(&mut d, "Outer", Node::group(NodeId(801), vec![Arc::new(offset_instance(802, "Inner")), Arc::new(square)]));
+    let outer = offset_instance(900, "Outer");
+    let (all, spent) = bake_nested(&mut d, &outer, 0);
+    let all = all.unwrap_or_else(|| panic!("the outer instance is baked"));
+    assert!(baked(find(&all, 802)), "the inner instance is baked: {all:?}");
+    let total = all.count() as u64;
+    assert_eq!(spent, total);
+    let max = crate::SYMBOL_ART_MAX_NODES;
+    let (exact, spent) = bake_nested(&mut d, &outer, max - total);
+    let exact = exact.unwrap_or_else(|| panic!("{total} objects fit in {total}"));
+    assert!(baked(find(&exact, 802)), "the inner instance is baked too");
+    assert_eq!(spent, max);
+    let (short, spent) = bake_nested(&mut d, &outer, max - total + 1);
+    assert!(short.as_ref().is_none_or(|m| !baked(find(m, 802))), "with one object less, not both are baked");
+    assert!(spent > max, "the art baked and dropped counts: {spent}");
+    assert!(spent <= max - total + 1 + 2 * total, "at most the outer and the inner art are dropped: {spent}");
+}
+
+/// Repeater `id` whose boundary's Transform effect moves its copies.
+fn distorted_repeater(id: u64) -> Node {
+    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(id + 1, 10.0))], Arc::new(square(id + 2, 100.0)));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![fx("distort.transform", json!({"moveH": 20}))];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(NodeId(id), NodeKind::Repeat(spec))
+}
+
+/// The distorted Repeaters of one bake share the objects they may generate, whichever effects of
+/// their own they have: with room for one of them, the second stays live.
+#[test]
+fn distorted_repeaters_with_effects_of_their_own_share_the_allowance() {
+    let own = [None, Some(fx("distort.transform", json!({"moveV": 5}))), Some(fx("adjust.brightnessContrast", json!({"brightness": 50})))];
+    for effect in own {
+        let repeater = |id| {
+            let mut n = distorted_repeater(id);
+            n.appearance.effects.extend(effect.clone());
+            n
+        };
+        let mut d = doc_with(repeater(900));
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 1, repeater(910)).unwrap();
+        let budget = RepeaterBudget::enter();
+        let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(bake_object(&mut d.clone(), &repeater(900)).is_some());
+        let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        assert!(cost > 0, "{effect:?}");
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, None).unwrap();
+        let live = [900, 910].map(|id| matches!(out.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_)));
+        assert_eq!(live, [false, true], "{effect:?}");
+        drop(budget);
+    }
+}
+
+/// `n` in an envelope, with or without Distort Pattern Fills.
+fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
+    Node::new(
+        NodeId(870),
+        NodeKind::Envelope {
+            content: vec![Arc::new(n)],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(Affine::IDENTITY),
+            options: vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills, ..Default::default() },
+            fidelity: 50.0,
+            editing: false,
+        },
+    )
+}
+
+/// `n` in a Grid Repeat.
+fn grid(n: Node) -> Node {
+    Node::new(NodeId(800), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0)))
+}
+
+fn symbol(name: &str, art: Node) -> vectorcraft_doc::Symbol {
+    vectorcraft_doc::Symbol { name: name.into(), dynamic: false, art: Arc::new(art) }
+}
+
+/// An instance of the symbol named `name`.
+fn shows(name: &str) -> Node {
+    Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+}
+
+/// A document with the symbol `Copies`, a distorted Repeater, and `Outer`, which shows `Copies`.
+fn doc_with_copies() -> Document {
+    let mut d = Document::new(0.0, 0.0);
+    d.symbols.push(symbol("Copies", distorted_repeater(900)));
+    d.symbols.push(symbol("Outer", shows("Copies")));
+    d
+}
+
+/// Whether a writer that writes all but hidden objects finds a distorted Repeater in `n`.
+fn found(d: &Document, n: &Node) -> bool {
+    holds_distorted_repeater(d, n, WrittenArt::default())
+}
+
+/// A writer finds each distorted Repeater that did not fit in the allowance in the live object it
+/// draws, also as a hidden key of a blend, and none in one that was baked.
+#[test]
+fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
+    let hidden = |id| Node { visible: false, ..distorted_repeater(id) };
+    let blend = |n: Node| Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+    let shown = WrittenArt::default();
+    for (what, n, live) in [
+        ("a Repeater", distorted_repeater(900), true),
+        ("in a Grid Repeat", grid(distorted_repeater(900)), true),
+        ("a hidden key of a blend", blend(hidden(900)), true),
+        ("in a hidden group of a blend", blend(Node { visible: false, ..Node::group(NodeId(820), vec![Arc::new(hidden(900))]) }), true),
+        ("hidden in a Grid Repeat", grid(hidden(900)), false),
+    ] {
+        let d = Document::new(0.0, 0.0);
+        assert_eq!(holds_distorted_repeater(&d, &n, shown), live, "{what}");
+        assert!(holds_distorted_repeater(&d, &n, WrittenArt { hidden: true, ..shown }), "{what}, for a writer that writes hidden objects");
+    }
+    let d = doc_with(distorted_repeater(900));
+    let left = |out: Document| found(&out, &out.layers[0]);
+    assert!(!left(bake_document(&d).unwrap()), "the Repeater is baked");
+    assert!(left(with_repeater_allowance(0, || bake_document(&d)).unwrap()), "the Repeater does not fit");
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None, "the allowance ends with the call");
+    // An empty group has no size to lay out, so a Repeater of one makes no copies.
+    let mut empty = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut empty.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(Node::group(NodeId(901), vec![]));
+    assert!(spec.distorted() && spec.transforms(None).is_empty());
+    // A Repeater whose boundary is not a shape makes none either, whatever its source holds.
+    let outer = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(distorted_repeater(900))], Arc::new(Node::group(NodeId(902), vec![])));
+    assert!(outer.transforms(None).is_empty());
+    let outer = Node::new(NodeId(903), NodeKind::Repeat(outer));
+    let one_level = WrittenArt { nested: false, ..shown };
+    for n in [grid(empty.clone()), empty, grid(outer.clone()), envelope(outer.clone(), false), outer] {
+        assert!(!found(&Document::new(0.0, 0.0), &n), "a Repeater that makes no copies");
+        assert!(!holds_distorted_repeater(&Document::new(0.0, 0.0), &n, one_level), "a Repeater that makes no copies, one level at a time");
+    }
+}
+
+/// Symbols in a Grid Repeat stay in its copies, where the writer looks through them itself. An
+/// envelope bends them into its own art.
+#[test]
+fn a_writer_finds_distorted_repeaters_in_the_symbols_that_an_envelope_bends() {
+    let mut symbols = doc_with_copies();
+    assert!(!found(&symbols, &grid(shows("Outer"))), "in a symbol that the copies show");
+    assert!(found(&symbols, &envelope(shows("Outer"), false)), "in a symbol that a symbol shows, in an envelope");
+    assert!(found(&symbols, &grid(envelope(grid(shows("Outer")), false))), "in a symbol in a Grid Repeat in an envelope");
+    assert!(!found(&symbols, &envelope(shows("Missing"), false)), "a symbol the document doesn't hold");
+    // An envelope bends the art of symbols 16 deep in one another, and one around it those in what
+    // it leaves.
+    for link in 0..20 {
+        symbols.symbols.push(symbol(&format!("Link {link}"), shows(&if link < 19 { format!("Link {}", link + 1) } else { "Copies".into() })));
+    }
+    assert!(found(&symbols, &envelope(shows("Link 5"), false)), "in the 16th symbol of a chain");
+    assert!(!found(&symbols, &envelope(shows("Link 4"), false)), "in the 17th symbol of a chain");
+    assert!(found(&symbols, &envelope(envelope(shows("Link 4"), false), false)), "in the 17th symbol of a chain, in two envelopes");
+    // An envelope leaves the graphics in type out.
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Type", Default::default());
+    text.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Copies"), Default::default()));
+    let text = Node::new(NodeId(855), NodeKind::Text(Box::new(text)));
+    for n in [grid(text.clone()), envelope(text, true)] {
+        assert!(!found(&symbols, &n), "in a graphic in type");
+    }
+    // A symbol that holds an envelope around itself ends the search.
+    symbols.symbols.push(symbol("Loop", envelope(shows("Loop"), true)));
+    assert!(!found(&symbols, &envelope(shows("Loop"), true)), "in a symbol that shows itself");
+}
+
+/// The tiles and opacity masks in a Grid Repeat stay in its copies too. An envelope bends the masks
+/// that are linked and, with Distort Pattern Fills, the tiles.
+#[test]
+fn a_writer_finds_distorted_repeaters_in_the_tiles_and_masks_that_an_envelope_bends() {
+    let mut symbols = Document::new(0.0, 0.0);
+    symbols.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(900))]));
+    let square = || Node::path(NodeId(860), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    assert!(!found(&symbols, &envelope(square(), true)), "a path shows neither");
+    let mut tiled = square();
+    tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tile"));
+    assert!(!found(&symbols, &grid(tiled.clone())), "in a pattern's tile that the copies show");
+    // An envelope with Distort Pattern Fills makes the tiles part of its art, also in a symbol that
+    // is shown outside it too.
+    symbols.symbols.push(symbol("Tiled", tiled.clone()));
+    for bends in [false, true] {
+        let both = Node::group(NodeId(880), vec![Arc::new(shows("Tiled")), Arc::new(envelope(shows("Tiled"), bends))]);
+        assert_eq!(found(&symbols, &both), bends, "in a pattern in an envelope, tiles bend: {bends}");
+    }
+    // The color that a copy samples replaces its pattern, directly and in a symbol.
+    for (art, colored) in [(tiled.clone(), false), (tiled.clone(), true), (shows("Tiled"), false), (shows("Tiled"), true)] {
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(square()));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        if colored {
+            grid.backdrop.colorizer = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        }
+        let bent = envelope(Node::new(NodeId(875), NodeKind::Repeat(spec)), true);
+        assert_eq!(found(&symbols, &bent), !colored, "in a pattern of the copies of a Repeater, colored: {colored}");
+    }
+    // Each envelope bends the tiles of one more pattern inside a pattern.
+    symbols.patterns.push(vectorcraft_doc::PatternDef::new("Outer tile", vec![Arc::new(tiled.clone())]));
+    let mut nested = square();
+    nested.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Outer tile"));
+    let one = envelope(nested, true);
+    assert!(!found(&symbols, &one), "in a pattern in a pattern, in one envelope");
+    assert!(found(&symbols, &envelope(one, true)), "in a pattern in a pattern, in two envelopes");
+    let AppearanceItem::Fill(fill) = &mut tiled.appearance.items[0] else { panic!("a fill") };
+    fill.visible = false;
+    assert!(!found(&symbols, &envelope(tiled, true)), "in a pattern that a hidden fill paints with");
+    for (disabled, linked) in [(false, true), (true, true), (false, false)] {
+        let mut masked = square();
+        let mask = vectorcraft_doc::OpacityMask { disabled, linked, ..vectorcraft_doc::OpacityMask::new(distorted_repeater(900), true) };
+        masked.extras_mut().mask = Some(Box::new(mask));
+        let what = format!("disabled: {disabled}, linked: {linked}");
+        assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
+        assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
+        let unmasked = WrittenArt { masks: false, ..Default::default() };
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
+    }
+}
+
+/// An envelope bends the tiles of the fills and of the strokes that it outlines. Brushed strokes and
+/// the strokes of type stay strokes, whose patterns the writer comes to itself, and hidden art in a
+/// tile stays hidden.
+#[test]
+fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws() {
+    let mut d = Document::new(0.0, 0.0);
+    let pattern = |name: &str, art| vectorcraft_doc::PatternDef::new(name, vec![Arc::new(art)]);
+    d.patterns.push(pattern("Tile", distorted_repeater(900)));
+    d.patterns.push(pattern("Hidden", Node { visible: false, ..distorted_repeater(900) }));
+    let paint = vectorcraft_doc::pattern::pattern_paint;
+    let square = |fill: Paint, stroke: Paint, brush: Option<&str>| {
+        let mut n = Node::path(NodeId(860), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, stroke, 1.0));
+        n.appearance.stroke_mut().unwrap().brush = brush.map(Into::into);
+        n
+    };
+    let text = |fill: Paint, stroke: Paint, xf: Affine| {
+        let style = vectorcraft_doc::CharStyle { fill, stroke, stroke_width: 1.0, ..Default::default() };
+        let t = vectorcraft_doc::TextObject { xf, ..vectorcraft_doc::TextObject::point(Point::ZERO, "A", style) };
+        Node::new(NodeId(865), NodeKind::Text(Box::new(t)))
+    };
+    let (even, uneven) = (Affine::scale(2.0), Affine::scale_non_uniform(2.0, 1.0));
+    d.symbols.push(symbol("Type", text(Paint::None, paint("Tile"), Affine::IDENTITY)));
+    d.symbols.push(symbol("Narrow type", text(Paint::None, paint("Tile"), uneven.inverse())));
+    let instance_of = |name: &str, xf| Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf });
+    let instance = |xf| instance_of("Type", xf);
+    d.symbols.push(symbol("Stretched", instance_of("Narrow type", uneven)));
+    // Copies that a black backdrop turns by 30° in grid axes stretched by `aspect`.
+    let turned = |aspect| {
+        let boundary = Node::path(NodeId(866), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(instance(Affine::IDENTITY))], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.backdrop.rotate_by_tone, grid.backdrop.tone_rotation, grid.backdrop.tone_aspect) = (true, 30.0, aspect);
+        grid.backdrop.sample = Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
+        Node::new(NodeId(867), NodeKind::Repeat(spec))
+    };
+    // A file of 100 by 100 pt that shows the type, placed `width` wide.
+    let placed = |width: f64| {
+        let p = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/type.vectorcraft"),
+            key: format!("repeater-type-{width}"),
+            bounding: false,
+            page_box: Default::default(),
+            width,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut file = Document::new(0.0, 0.0);
+        file.patterns.clone_from(&d.patterns);
+        let art = Node::group(NodeId(0), vec![Arc::new(text(Paint::None, paint("Tile"), Affine::IDENTITY))]);
+        vectorcraft_doc::placed_document::prime(&p, Default::default(), (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        Node::new(NodeId(868), NodeKind::PlacedDocument(Box::new(p)))
+    };
+    assert!(!found(&d, &envelope(placed(100.0), true)), "in the stroke of type in a placed document");
+    assert!(found(&d, &envelope(placed(200.0), true)), "in the stroke of type in a placed document scaled unevenly");
+    for (what, n, bent) in [
+        ("the stroke of type in turned copies", turned(1.0), false),
+        ("the stroke of type in sheared copies", turned(4.0), true),
+        ("the stroke of type in an instance", instance(even), false),
+        ("the stroke of type in an instance scaled unevenly", instance(uneven), true),
+        ("the stroke of narrow type in an instance", instance_of("Narrow type", even), true),
+        ("the stroke of narrow type in an instance that undoes it", instance_of("Narrow type", uneven), false),
+        ("the stroke of narrow type in an instance that undoes it, in another", instance_of("Stretched", even), false),
+        ("the stroke of narrow type in an instance turned before it stretches", instance_of("Narrow type", uneven * Affine::rotate(0.5)), true),
+        ("a fill", square(paint("Tile"), Paint::None, None), true),
+        ("a stroke", square(Paint::None, paint("Tile"), None), true),
+        ("a brushed stroke", square(Paint::None, paint("Tile"), Some("Pen")), false),
+        ("the fill of type", text(paint("Tile"), Paint::None, even), true),
+        ("the stroke of type", text(Paint::None, paint("Tile"), even), false),
+        ("the stroke of type scaled unevenly", text(Paint::None, paint("Tile"), uneven), true),
+        ("a tile with hidden art", square(paint("Hidden"), Paint::None, None), false),
+    ] {
+        let n = envelope(n, true);
+        assert_eq!(found(&d, &n), bent, "in {what}");
+        // The expanded art still has the pattern of a stroke that the search leaves to the writer.
+        let (art, mut left) = (crate::expand_live_deep(Some(&d), &n), false);
+        art.walk(&mut |n| left |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Pattern { .. })));
+        assert_eq!(left, !bent && what.contains("stroke"), "the pattern of {what} in the expanded art");
+    }
+    d.set_symbol_nine_slice("Type", Some(Default::default()));
+    let sliced = Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: "Type".into(), xf: even });
+    assert!(found(&d, &envelope(sliced, true)), "in the stroke of type that 9-slice guides can scale unevenly");
+    let hidden = WrittenArt { hidden: true, ..Default::default() };
+    let tiled = envelope(square(paint("Hidden"), Paint::None, None), true);
+    assert!(holds_distorted_repeater(&d, &tiled, hidden), "a writer that writes hidden objects");
+}
+
+/// A writer that expands a level at a time comes to the live objects in another one itself, except
+/// those in an envelope, which bends them into its own art.
+#[test]
+fn a_writer_of_one_level_at_a_time_finds_only_the_distorted_repeaters_of_that_level() {
+    let level = WrittenArt { nested: false, ..Default::default() };
+    let d = Document::new(0.0, 0.0);
+    let one = |n: &Node| holds_distorted_repeater(&d, n, level);
+    assert!(one(&distorted_repeater(900)), "the Repeater itself");
+    assert!(!one(&grid(distorted_repeater(900))), "in a Grid Repeat");
+    assert!(one(&envelope(grid(distorted_repeater(900)), false)), "in a Grid Repeat in an envelope");
+    assert!(!one(&grid(envelope(distorted_repeater(900), false))), "in an envelope in a Grid Repeat");
+}
+
+/// A writer finds a distorted Repeater in a file that a placed file shows: both are read already,
+/// each under its own key.
+#[test]
+fn a_writer_finds_distorted_repeaters_in_placed_documents() {
+    let symbols = doc_with_copies();
+    let placed = |key: &str| vectorcraft_doc::PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("/art/repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 100.0,
+        height: 100.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let (outer, inner) = (placed("repeater-outer"), placed("repeater-inner"));
+    let read = |p: &vectorcraft_doc::PlacedDocument, art| {
+        // Symbols are found in the file that shows them.
+        let read = (symbols.clone(), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(p, Default::default(), read);
+    };
+    read(&inner.within(&outer), Node::group(NodeId(0), vec![Arc::new(grid(distorted_repeater(900)))]));
+    read(&outer, Node::new(NodeId(830), NodeKind::PlacedDocument(Box::new(inner))));
+    let outer = Node::new(NodeId(840), NodeKind::PlacedDocument(Box::new(outer)));
+    assert!(found(&Document::new(0.0, 0.0), &outer), "in a placed document of a placed document");
+    let shown_in_file = placed("repeater-symbol");
+    read(&shown_in_file, shows("Outer"));
+    let shown_in_file = Node::new(NodeId(845), NodeKind::PlacedDocument(Box::new(shown_in_file)));
+    assert!(!found(&Document::new(0.0, 0.0), &shown_in_file), "in a symbol that a placed document shows");
+    assert!(found(&Document::new(0.0, 0.0), &envelope(shown_in_file, false)), "in a symbol that a placed document shows, in an envelope");
+    // A Template Repeater takes nothing from a source with no width, which a shear gives one.
+    let mut line = Node::path(NodeId(901), shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0)), Appearance::default_art());
+    line.name = Some("Tile".into());
+    let mut template = distorted_repeater(900);
+    let NodeKind::Repeat(spec) = &mut template.kind else { panic!("a Repeater") };
+    spec.source[0] = Arc::new(line);
+    let vectorcraft_doc::RepeatKind::Repeater(cells) = &mut spec.kind else { panic!("a Repeater") };
+    cells.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+    let area = vectorcraft_doc::repeater_template::TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+    cells.template = vectorcraft_doc::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+    for (key, shear) in [("repeater-template", 0.0), ("repeater-template-sheared", 1.0)] {
+        let mut p = placed(key);
+        p.xf = Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0]);
+        read(&p, template.clone());
+        let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
+        assert_eq!(found(&Document::new(0.0, 0.0), &n), shear != 0.0, "a source with no width, sheared by {shear}");
+    }
+    // In an envelope there too, but not when no shear can make the Repeater draw its source.
+    let mut unnamed = template.clone();
+    let NodeKind::Repeat(spec) = &mut unnamed.kind else { panic!("a Repeater") };
+    Arc::make_mut(&mut spec.source[0]).name = None;
+    for (key, art, draws) in [("repeater-template-bent", template, true), ("repeater-template-unnamed", unnamed, false)] {
+        let mut p = placed(key);
+        p.xf = Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
+        read(&p, envelope(art, false));
+        let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
+        assert_eq!(found(&Document::new(0.0, 0.0), &n), draws, "{key}");
+    }
+}
+
+/// A distorted Repeater counts only in art that the writer draws: not in objects at 0% opacity that
+/// it leaves out, or, in an envelope that bends tiles, in a paint that a symbol instance replaces or in
+/// the paint of a boundary.
+#[test]
+fn a_writer_finds_distorted_repeaters_only_in_the_art_it_draws() {
+    let shown = WrittenArt::default();
+    let square = || Node::path(NodeId(860), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let tile = || vectorcraft_doc::pattern::pattern_paint("Tile");
+    let mut tiled = square();
+    tiled.appearance.set_fill(tile());
+    let mut d = Document::new(0.0, 0.0);
+    d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(distorted_repeater(900))]));
+    for (name, art) in [("Tiled", tiled.clone()), ("Plain", square())] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), dynamic: true, art: Arc::new(art) });
+    }
+    // At 0% opacity, also as a blend's key, whose steps can show it.
+    let clear = || vec![Arc::new(Node { opacity: 0.0, ..Node::group(NodeId(890), vec![Arc::new(distorted_repeater(900))]) })];
+    let grid = NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(clear(), 0.0, 0.0));
+    let blend = NodeKind::Blend { children: clear(), spec: Default::default() };
+    for (what, kind, left_out) in [("a Grid Repeat", grid, false), ("a blend", blend, true)] {
+        let n = Node::new(NodeId(800), kind);
+        assert!(holds_distorted_repeater(&d, &n, shown), "at 0% opacity in {what}");
+        let opaque = WrittenArt { clear: false, ..shown };
+        assert_eq!(holds_distorted_repeater(&d, &n, opaque), left_out, "at 0% opacity in {what}, for a writer that leaves it out");
+    }
+    // An instance's own paints replace the ones of its symbol's art.
+    let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+    for (name, fill, live) in [("Tiled", black, false), ("Plain", tile(), true)] {
+        let plain = Node::new(NodeId(850), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let mut own = plain.clone();
+        own.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { fill: Some(fill), ..Default::default() }];
+        assert_eq!(holds_distorted_repeater(&d, &envelope(own.clone(), true), shown), live, "in the pattern of an instance of {name}");
+        let both = Node::group(NodeId(880), vec![Arc::new(plain), Arc::new(own)]);
+        assert!(holds_distorted_repeater(&d, &envelope(both, true), shown), "in the pattern of one of two instances of {name}");
+    }
+    // A Repeater's boundary is not painted. Only a clipped Repeater keeps the boundary's mask.
+    let mut masked = square();
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(distorted_repeater(900), true)));
+    for clipped in [false, true] {
+        let bounded = |boundary: &Node| {
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square())], Arc::new(boundary.clone()));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.clipped = clipped;
+            envelope(Node::new(NodeId(895), NodeKind::Repeat(spec)), true)
+        };
+        assert!(!holds_distorted_repeater(&d, &bounded(&tiled), shown), "in a boundary's pattern, clipped: {clipped}");
+        assert_eq!(holds_distorted_repeater(&d, &bounded(&masked), shown), clipped, "in a boundary's mask, clipped: {clipped}");
+    }
+}
+
+/// After a bake of a distorted Repeater panics, the next one on the thread is charged again.
+#[test]
+fn a_panic_in_a_distorted_repeater_leaves_the_next_one_charged() {
+    let caught = std::panic::catch_unwind(|| charged_to_repeaters(|| panic!("a panic in the bake")));
+    assert!(caught.is_err());
+    assert!(!IN_REPEATER.with(std::cell::Cell::get));
+    assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), None);
+}
+
+/// A hidden distorted Repeater that the export leaves out takes nothing from the objects the
+/// shown ones may generate, also in a document without symbols.
+#[test]
+fn distorted_repeaters_left_out_of_an_export_cost_nothing() {
+    let repeater = |id: u64, visible: bool| Node { visible, ..distorted_repeater(id) };
+    let live = |d: &Document, id| matches!(d.node(NodeId(id)).unwrap().kind, NodeKind::Repeat(_));
+    let mut d = doc_with(repeater(900, false));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, repeater(910, true)).unwrap();
+    // What one of them generates, as an export that writes only the second one counts it.
+    let budget = RepeaterBudget::enter();
+    let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(bake_object(&mut d.clone(), &repeater(910, true)).is_some());
+    let cost = before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+    assert!(cost > 0);
+    for (layers, baked) in [(WrittenLayers::default(), 910), (WrittenLayers { hidden_objects: true, ..WrittenLayers::default() }, 900)] {
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, Some((true, u64::MAX, layers))).unwrap();
+        for id in [900, 910] {
+            assert_eq!(live(&out, id), id != baked, "{layers:?}: {id}");
+        }
+    }
+    drop(budget);
+}
+
+/// Copies that get new IDs for the sampled symbols in their masks keep the IDs of the other mask
+/// art, which seed its random Transform effects.
+#[test]
+fn fresh_ids_renumber_only_listed_mask_art() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut random = Node::path(NodeId(9020), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+    random.appearance.effects.push(fx("distort.transform", json!({ "random": true, "moveH": 4.0 })));
+    let sampled = std::collections::HashSet::from([NodeId(9040)]);
+    let mut seen = std::collections::HashSet::new();
+    let mut renamed = vec![];
+    let mut copies = vec![];
+    for _ in 0..2 {
+        for (id, art) in [(9010, random.clone()), (9030, instance(9040, "S", Affine::IDENTITY))] {
+            let mut copy = masked_square(id, art, false);
+            fresh_ids_with(&mut d, &mut copy, &mut seen, Some(&sampled), &mut |old, new| renamed.push((old, new)));
+            copies.push(copy);
+        }
+    }
+    let mask_id = |n: &Node| n.extras().mask.as_ref().map(|m| m.art.id);
+    assert_eq!(mask_id(&copies[2]), Some(NodeId(9020)), "the random mask art keeps the ID that seeds it");
+    assert_ne!(copies[2].id, NodeId(9010), "the repeated masked object gets a new ID");
+    let instance_id = mask_id(&copies[3]).unwrap_or_else(|| panic!("the copy keeps its mask"));
+    assert_ne!(instance_id, NodeId(9040), "the repeated sampled symbol in a mask gets a new ID");
+    assert!(renamed.contains(&(NodeId(9040), instance_id)), "{renamed:?}");
+    assert!(!renamed.iter().any(|(old, _)| *old == NodeId(9020)), "{renamed:?}");
+}
+
+/// An effect copy keeps the geometry exclusion of separated paint inside a plain group under the holder.
+#[test]
+fn fresh_ids_keep_grouped_clipping_paint_excluded() {
+    use vectorcraft_doc::ClipPaintBounds;
+
+    let path = |id, rect| Arc::new(Node::path(NodeId(id), shapes::rectangle(rect), Appearance::default_art()));
+    let clip_path = path(710, Rect::new(0.0, 0.0, 10.0, 10.0));
+    let clipped_art = path(714, Rect::new(-2.0, -2.0, 12.0, 12.0));
+    let clip = Arc::new(Node::new(NodeId(715), NodeKind::Group { children: vec![clip_path, clipped_art], clip: true }));
+    let paint = path(711, Rect::new(-8.0, -8.0, 18.0, 18.0));
+    let group = Arc::new(Node::group(NodeId(712), vec![paint.clone()]));
+    let mut holder = Node::group(NodeId(713), vec![clip.clone(), group]);
+    holder.extras_mut().clip_paint_bounds = Some(Box::new(ClipPaintBounds { clip: clip.id, paint: vec![paint.id] }));
+    let mut document = doc_with(holder.clone());
+    let mut seen = HashSet::new();
+    holder.walk(&mut |node| {
+        seen.insert(node.id);
+    });
+    fresh_ids(&mut document, &mut holder, &mut seen);
+
+    let children = holder.children().unwrap();
+    let copied_clip = &children[0];
+    let copied_group = &children[1];
+    let copied_paint = &copied_group.children().unwrap()[0];
+    let bounds = holder.clip_paint_bounds().unwrap();
+    assert_eq!(bounds.clip, copied_clip.id);
+    assert_eq!(bounds.paint, vec![copied_paint.id]);
+    assert!(bounds.excludes_node(copied_group));
+    assert!(!bounds.excludes_node(copied_clip));
+    assert!(!bounds.excludes(paint.id));
 }

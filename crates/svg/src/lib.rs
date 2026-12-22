@@ -57,7 +57,8 @@
 //!
 //! ## Import approximations
 //!
-//! * One CSS pixel (user unit) is one point, as on export, and absolute lengths (`in`, `cm`, `mm`,
+//! * Legacy import treats one CSS pixel (user unit) as one point when neither root dimension is
+//!   physical. Standard import uses 0.75 pt per CSS pixel. Absolute lengths (`in`, `cm`, `mm`,
 //!   `pt`, `pc`) keep their physical size (72 pt per inch): `font-size="12pt"` is 12 pt. A root
 //!   `width`/`height` in absolute units keeps its physical size, so a 210 mm SVG opens on a 210 mm
 //!   artboard, its user units being CSS pixels of it (96 per inch), the other side's too when only
@@ -100,14 +101,21 @@
 //! letter and word spacing become character attributes (line breaks, kerning, baseline shift,
 //! rotation and style names).
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
+use craft_svg::tree::usvg;
 mod css;
 mod entities;
 mod export;
 mod glyph;
 mod import;
+mod path_data;
+pub mod source;
+
+const EXPLICIT_ID: &str = "data-vc-explicit-id";
 
 pub use css::{CssOptions, CssRule, CssSheet, CssUnits, css_rules};
+pub use path_data::parse_svg_path;
 
 use serde::{Deserialize, Serialize};
 
@@ -184,6 +192,54 @@ impl Encoding {
     }
 }
 
+/// The unit of the `width` and `height` an export writes (SVG Options → Units, off Responsive).
+/// The `viewBox` stays in user units (points) whatever is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SizeUnit {
+    /// Legacy bare numbers, unchanged: one per document point. CSS pixels are 96 per inch;
+    /// choose an explicit physical unit to preserve the document's physical size.
+    #[default]
+    #[serde(rename = "px")]
+    Px,
+    #[serde(rename = "pt")]
+    Pt,
+    #[serde(rename = "mm")]
+    Mm,
+    #[serde(rename = "cm")]
+    Cm,
+    #[serde(rename = "in")]
+    In,
+}
+
+impl SizeUnit {
+    /// This unit's size in points, and the suffix a length in it carries (`px` is written bare).
+    fn per_point(self) -> (f64, &'static str) {
+        match self {
+            Self::Px => (1.0, ""),
+            Self::Pt => (1.0, "pt"),
+            Self::Mm => (25.4 / 72.0, "mm"),
+            Self::Cm => (2.54 / 72.0, "cm"),
+            Self::In => (1.0 / 72.0, "in"),
+        }
+    }
+
+    /// `points` as a length in this unit. Physical sizes use at least six decimal places and
+    /// six significant digits, independent of coordinate precision, so rounding does not change
+    /// the viewBox's rendered scale. `px` keeps [`fmt_num`]'s selected `decimals`.
+    pub fn length(self, points: f64, decimals: u8) -> String {
+        let (scale, suffix) = self.per_point();
+        let v = points * scale;
+        let places =
+            if !suffix.is_empty() && v.is_finite() && v != 0.0 { decimals.max(6).max((5.0 - v.abs().log10().floor()) as u8) } else { decimals };
+        format!("{}{suffix}", fmt_num(v, places))
+    }
+}
+
+fn explicit_size_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SizeUnit>, D::Error> {
+    let unit = String::deserialize(d)?;
+    if unit == "document" { Ok(None) } else { SizeUnit::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(unit)).map(Some) }
+}
+
 /// The SVG profile written (SVG Options → SVG Profile).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
@@ -210,6 +266,9 @@ pub enum Profile {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportOptions {
+    /// Native object ids used to reconcile edits from the live SVG source panel.
+    #[serde(skip)]
+    pub editor_markers: bool,
     /// Artboard index to export (sets the viewBox); `None` = the bounds of all art. Callers pick
     /// it (the engine's `artboard`/`range`/`useArtboards` params), so it is not deserialized.
     #[serde(skip)]
@@ -230,10 +289,26 @@ pub struct ExportOptions {
     pub minify: bool,
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
+    /// Override the document's unit for `width` and `height` (ignored when `responsive`).
+    /// Absent or `document` follows the document: its SVG unit, `pt` for a document in points opened from an
+    /// SVG sized in points ([`Document::svg_size_in_points`]), else bare numbers. Preserve Editing
+    /// also infers point sizing from a `pt` root on open, retaining stored provenance for
+    /// responsive roots. Explicit `px` writes bare numbers. Null is invalid.
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
+    pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
     pub outline_text: bool,
     /// Embed the native document (passed to [`export_full`]) in `<metadata>` so VectorCraft
-    /// reopens the SVG with nothing lost (see [`editing`]).
+    /// reopens the SVG with nothing lost (see [`editing`]). `<metadata>` then also holds the
+    /// document's units and ruler guides in a `<vectorcraft:settings>` element, which an import
+    /// of the SVG as plain art (edits outside metadata invalidate the native document's hash, or
+    /// the native document cannot be read) restores. Pixel documents with no retained guides omit
+    /// the settings when the root reopens in pixels. An artboard export omits guides on other
+    /// artboards; an all-art export restores artboard guides as canvas guides when the document
+    /// has multiple artboards. Root transforms move the settings with the root user space;
+    /// transformed guides that are diagonal or collapsed are omitted with a warning. Guides
+    /// outside the editable coordinate range are omitted; collapsed or out-of-range page bounds
+    /// are ignored.
     pub preserve_editing: bool,
     /// Write `<metadata>` with the document's title, format and File Info (Dublin Core).
     pub metadata: bool,
@@ -259,6 +334,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            editor_markers: false,
             artboard: Some(0),
             artboard_title: false,
             styling: Styling::PresentationAttributes,
@@ -267,6 +343,7 @@ impl Default for ExportOptions {
             images: ImageMode::Embed,
             minify: false,
             responsive: false,
+            units: None,
             outline_text: false,
             preserve_editing: false,
             metadata: false,
@@ -362,6 +439,10 @@ pub enum SvgError {
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} objects")]
     TooLarge(usize),
+    /// The SVG expands to more objects (the first number) than this machine's memory, or the
+    /// process's memory limit (the second number, in MB), has room to read (#10165).
+    #[error("the SVG expands to more than {0} objects, more than the {1} MB of memory available has room for")]
+    TooLargeForMemory(usize, u64),
     /// The SVG expands to more nested SVG images than the reader takes (a guard against
     /// nested-image expansion bombs, #3564).
     #[error("the SVG expands to more than {0} nested SVG images")]
@@ -391,9 +472,36 @@ pub fn export_with_report(doc: &Document, opts: &ExportOptions) -> (String, Vec<
 /// Export a document as SVG plus the image files it links to. `native`: the document in the
 /// native format, embedded when [`ExportOptions::preserve_editing`] is on.
 pub fn export_full(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    export_full_observing_image_sources(doc, opts, native, None)
+}
+
+pub use export::{ImageSource, ImageSourceObserver};
+
+/// A callback receiving an emitted image's key and original pixel blob.
+pub type ImageObserver<'a> = dyn Fn(&str, &vectorcraft_doc::ImageBlob) + 'a;
+
+/// Export SVG with a callback for image objects whose stored pixels the writer uses.
+pub fn export_full_observing_images(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, observe: Option<&ImageObserver<'_>>) -> Output {
+    let Some(observe) = observe else { return export_full_observing_image_sources(doc, opts, native, None) };
+    let pixels = |_: &Document, key: &str, source: ImageSource<'_>| {
+        if let ImageSource::Pixels(blob) = source {
+            observe(key, blob);
+        }
+    };
+    export_full_observing_image_sources(doc, opts, native, Some(&pixels))
+}
+
+/// Export SVG with a callback for emitted image objects. The callback sees their external href
+/// or their stored pixels before conversion or sidecar deduplication.
+pub fn export_full_observing_image_sources(
+    doc: &Document,
+    opts: &ExportOptions,
+    native: Option<&[u8]>,
+    observe: Option<&ImageSourceObserver<'_>>,
+) -> Output {
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
-    export::export(doc, opts, native)
+    export::export(doc, opts, native, observe)
 }
 
 /// The XML namespace of the editing data [`ExportOptions::preserve_editing`] embeds.
@@ -408,6 +516,10 @@ pub struct Editing {
     /// outside its `<metadata>` matches (whitespace between tags and line endings aside). False
     /// once another app edited the SVG; true for editing data written without a hash.
     pub intact: bool,
+    /// The root declares a physical width or height, independently of the native ruler units.
+    pub physical_size: bool,
+    /// The root width is in points, including when older editing data lacks that provenance.
+    pub size_in_points: bool,
 }
 
 /// The native document an SVG carries, if any, and whether the SVG was edited since.
@@ -433,7 +545,8 @@ pub fn editing(svg: &str) -> Option<Editing> {
         }
         (Some(_), None) => false,
     };
-    Some(Editing { data, intact })
+    let physical_size = import::physical_root_size(xml.root_element());
+    Some(Editing { data, intact, physical_size, size_in_points: import::root_size_in_points(xml.root_element()) })
 }
 
 /// The native document an SVG carries (base64), if any, edited since or not (see [`editing`]).
@@ -535,7 +648,7 @@ pub fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Resu
 pub use glyph::glyph_art;
 pub use import::{
     MAX_DATA_URL_BYTES, MAX_ELEMENT_DEPTH, MAX_FOREIGN, MAX_FOREIGN_VALUE, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT,
-    MAX_NODES,
+    MAX_NODES, max_elements,
 };
 
 /// Import an SVG document reading the files it links to as `opts` says, also returning warnings.
@@ -553,7 +666,27 @@ pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
 /// first object named after it), by element id. Ids with no object are left out.
 pub fn import_finding(svg: &str, opts: &ImportOptions, ids: &std::collections::HashSet<String>) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids))
+    import_finding_with_sizing(svg, opts, ids, ImportSizing::Legacy)
+}
+
+/// How SVG viewport pixels and absolute lengths map to document points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSizing {
+    /// Preserve the historical conversion for roots without a physical width or height.
+    #[default]
+    Legacy,
+    /// Use 96 CSS pixels per inch and convert the viewport and artwork to points at 0.75 pt per pixel.
+    Standard,
+}
+
+/// [`import_finding`] with an explicit SVG sizing convention.
+pub fn import_finding_with_sizing(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<(Document, Vec<String>, Found), SvgError> {
+    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.
@@ -591,17 +724,8 @@ fn fnv1a_from(h: u64, bytes: &[u8]) -> u64 {
 
 /// Standard base64 (RFC 4648, with padding).
 pub fn base64_encode(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
+    // SVG data URLs need one unwrapped line, not MIME's folded base64_lines variant.
+    craft_mime::transfer::base64(data)
 }
 
 /// Escape text for XML content and attribute values.
@@ -704,12 +828,41 @@ mod tests {
     }
 
     #[test]
+    fn base64_binary_payload_stays_standard_padded_and_unwrapped() {
+        let data: Vec<u8> = (0..=255).collect();
+        assert_eq!(
+            base64_encode(&data),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+        );
+        assert_eq!(base64_encode(&[0xfb, 0xff, 0xff]), "+///");
+        assert_eq!(base64_encode(&[0xfb]), "+w==");
+        assert_eq!(base64_encode(&[0xfb, 0xff]), "+/8=");
+        assert_eq!(base64_encode(&[0; 60]), "A".repeat(80));
+    }
+
+    #[test]
     fn numbers() {
         assert_eq!(fmt_num(1.0, 3), "1");
         assert_eq!(fmt_num(1.23456, 3), "1.235");
         assert_eq!(fmt_num(-0.0001, 3), "0");
         assert_eq!(fmt_num(10.5, 1), "10.5");
         assert_eq!(fmt_num(100.0, 0), "100");
+    }
+
+    #[test]
+    fn tiny_physical_sizes_keep_their_scale() {
+        for unit in [SizeUnit::Pt, SizeUnit::Mm, SizeUnit::Cm, SizeUnit::In] {
+            let (scale, suffix) = unit.per_point();
+            for points in [200.0, 10.0, 3.0, 0.001, 1e-14, 1e-30] {
+                let written = unit.length(points, 1);
+                let value: f64 = written.strip_suffix(suffix).unwrap().parse().unwrap();
+                assert!((value / scale / points - 1.0).abs() < 1e-5, "{points}pt: {written}");
+            }
+        }
+        assert_eq!(SizeUnit::In.length(0.0, 1), "0in");
+        // `px` is written exactly as `fmt_num` does.
+        assert_eq!(SizeUnit::Px.length(3.0, 1), "3");
+        assert_eq!(SizeUnit::Px.length(0.01, 1), "0");
     }
 
     #[test]

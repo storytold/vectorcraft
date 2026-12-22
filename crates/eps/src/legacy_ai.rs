@@ -71,6 +71,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
@@ -78,7 +79,6 @@ use vectorcraft_doc::{
     ParaStyle, PathAlign, PathEffect, StrokeLayer, TextKind, TextObject,
 };
 use vectorcraft_effects::stroke;
-use vectorcraft_geom::{Affine, BezPath, FillRule, PathData, Rect, Shape, SubPath, Vec2};
 
 use crate::{ai_ops, latin, ps};
 
@@ -122,12 +122,15 @@ const DIAMOND: &str = "diamond gradients are written as four linear gradients cl
 const SPREAD: &str = "gradients that repeat or reflect are written with their stops repeated across the shape (legacy .ai gradients only pad)";
 const SPREAD_CAPPED: &str = "gradients that repeat or reflect are written with at most 256 stops; they pad past those";
 const HUE_STOPS: &str = "gradients mixed around the hue wheel are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
+const PERCEPTUAL_STOPS: &str = "Perceptual gradients are written in process colors, with the colors between their stops as stops of their own (at most 256; legacy .ai gradients mix their stops' colors directly)";
 /// Wedges a conic gradient is written as: one a degree.
 const CONIC_WEDGES: usize = 360;
-const STROKES: &str =
-    "strokes a plain line can't draw (inside or outside the path, variable width, gradients, brushes, arrowheads) are written as filled outlines";
+const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, gradients, brushes, arrowheads) are written as filled outlines";
 const IMAGE_ALPHA: &str = "transparent image pixels are written over white";
-const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents and intertwines are written as their art";
+const IMAGE_INK: &str = "colorized images other than black-and-white masks are written in RGB, without their spot color or overprint";
+const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed documents, intertwines and distorted images are written as their art";
+const DEEP_DISTORTED: &str =
+    "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
@@ -171,20 +174,17 @@ pub struct LegacyAiOutput {
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
-/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color, its
+/// (ImageMask 1, §8.1) that draws as the document does: it is colorized with a solid color and is
+/// not opaque ([`Node::colorize_opaque`]), its
 /// pixels take the color and are all black or white (or clear), it has no opacity mask turned on,
 /// and it has no more pixels than the writer writes. Such an image keeps its clear pixels in the file.
 pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
     let NodeKind::Image(im) = &n.kind else { return false };
     // The size from the file's header, before any pixels are decoded.
-    let fits = |bytes: &[u8]| {
-        image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()
-            .and_then(|r| r.into_dimensions().ok())
-            .is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS)
-    };
+    let fits =
+        |bytes: &[u8]| vectorcraft_doc::header_size(bytes).is_some_and(|(w, h)| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS);
     matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
+        && !n.colorize_opaque()
         && !n.extras().mask.as_ref().is_some_and(|m| !m.disabled)
         && doc
             .image_blob(&doc.shown_image(n, im))
@@ -196,12 +196,25 @@ pub fn writes_image_mask(doc: &Document, n: &Node) -> bool {
 /// just under its bottom edge: the artboard's top is on a whole point, where readers that place
 /// the artboard by rounding the template box out to whole points put it too.
 pub fn export_legacy_ai(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
+    let (out, fallback) = stroke::with_lobe_fallback(|| export_legacy_ai_inner(doc, o));
+    let mut out = out?;
+    if fallback {
+        out.warnings.push(stroke::STROKE_OUTLINE_LOBES.into());
+    }
+    Ok(out)
+}
+
+/// Write the legacy editing program and its PostScript wrapper.
+fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyAiOutput, String> {
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
     }
     // Type in the document's composite fonts is drawn in them, whether or not an app has the document open.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    // The symbols, patterns and images that the art of placed documents uses.
+    let placed = doc.with_placed_art();
+    let doc = placed.as_ref();
     // The document is y down; art space y up from the artboard's left edge, its top on a whole point.
     let (width, height) = (board.width(), board.height());
     let top = if (height - height.round()).abs() < 1e-6 { height.round() } else { height.ceil() };

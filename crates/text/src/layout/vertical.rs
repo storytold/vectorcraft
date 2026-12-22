@@ -157,8 +157,7 @@ pub(super) struct MojikumiRules {
     pub half_end: bool,
     /// A middle dot ending a line loses the quarter em after it.
     pub dot_end: bool,
-    /// A quarter em between Japanese and Latin letters or digits ([`space_japanese_and_latin`]),
-    /// taken off again at a line's end.
+    /// Whether the space between Japanese and Latin text can be removed at a line's end.
     pub wakan: bool,
 }
 
@@ -167,10 +166,10 @@ impl MojikumiRules {
         let none = Self::default();
         match set {
             Mojikumi::None | Mojikumi::YakumonoZenkaku => none,
-            Mojikumi::LineEndHalf => Self { share: true, flush_start: true, half_end: true, wakan: true, ..none },
-            Mojikumi::YakumonoHankaku => Self { half: true, wakan: true, ..none },
-            Mojikumi::GyomatsuYakumonoHankaku => Self { flush_start: true, half_end: true, dot_end: true, wakan: true, ..none },
-            Mojikumi::GyomatsuYakumonoZenkaku => Self { wakan: true, ..none },
+            Mojikumi::LineEndHalf => Self { share: true, flush_start: true, half_end: true, ..none },
+            Mojikumi::YakumonoHankaku => Self { half: true, ..none },
+            Mojikumi::GyomatsuYakumonoHankaku => Self { flush_start: true, half_end: true, dot_end: true, ..none },
+            Mojikumi::GyomatsuYakumonoZenkaku => none,
         }
     }
 
@@ -235,10 +234,6 @@ pub(super) fn compress_punctuation(sg: &mut [SGlyph]) -> Vec<bool> {
     lost_after
 }
 
-/// The space between Japanese and Latin letters or digits (JLREQ 3.2.2: a quarter em of the
-/// Japanese characters' size), with the Mojikumi sets that add it ([`MojikumiRules::wakan`]).
-const WAKAN_AKI: f64 = 0.25;
-
 /// A Japanese character for the space next to Latin text: kana and kanji (and full-width
 /// letters, and the iteration and abbreviation marks 々 〆 〇), not punctuation or symbols, nor
 /// Hangul (Korean sets a word space instead).
@@ -271,10 +266,9 @@ fn is_latin_letter(c: char) -> bool {
     c.is_alphanumeric() && !is_cjk(c)
 }
 
-/// Mojikumi (JLREQ 3.2.2): a quarter em between a Japanese character and a Latin letter or digit,
-/// either way round, added after the first of the two. Returns what each glyph got after it (taken
-/// off again when the line ends there).
-pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph]) -> Vec<f64> {
+/// Add the paragraph's Mojikumi spacing at Japanese–Latin boundaries. Return the advance
+/// added after each glyph so a line break can remove the gap.
+pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph], before_roman: u16, after_roman: u16) -> Vec<f64> {
     let mut added = vec![0.0; sg.len()];
     for j in 1..sg.len() {
         let (before, after) = sg.split_at_mut(j);
@@ -282,20 +276,16 @@ pub(super) fn space_japanese_and_latin(sg: &mut [SGlyph]) -> Vec<f64> {
         if a.tcy.is_some() || b.tcy.is_some() || a.wari.is_some() || b.wari.is_some() {
             continue;
         }
-        let japanese = if is_japanese_letter(a.ch) && is_latin_letter(b.ch) {
-            Some(&*a)
+        let (japanese, spacing) = if is_japanese_letter(a.ch) && is_latin_letter(b.ch) {
+            (&*a, before_roman)
         } else if is_latin_letter(a.ch) && is_japanese_letter(b.ch) {
-            Some(b)
+            (b, after_roman)
         } else {
-            None
+            continue;
         };
-        if let Some(g) = japanese {
-            let aki = WAKAN_AKI * g.face.units_per_em() * g.sx;
-            a.adv += aki;
-            if let Some(x) = added.get_mut(j - 1) {
-                *x = aki;
-            }
-        }
+        let aki = (f64::from(spacing) / 1000.0) * japanese.spacing_em;
+        a.adv += aki;
+        added[j - 1] = aki;
     }
     added
 }
@@ -402,9 +392,18 @@ pub(super) fn stands_upright(g: &SGlyph) -> bool {
     !needs_vertical_form || g.gid != g.face.glyph_for(g.ch)
 }
 
-pub(super) fn finish_bounds(out: &mut TextLayout) {
+pub(super) fn finish_bounds(out: &mut TextLayout, runs: usize) -> Option<Rect> {
     let xf = out.line_xf;
-    let mut b: Option<Rect> = out.ink_bounds();
+    let mut ink: Vec<Option<Rect>> = vec![None; runs];
+    let mut b: Option<Rect> = None;
+    out.for_each_ink(|run, bounds| {
+        b = Some(b.map_or(bounds, |b| b.union(bounds)));
+        if let Some(ink) = ink.get_mut(run) {
+            *ink = Some(ink.map_or(bounds, |ink| ink.union(bounds)));
+        }
+    });
+    out.run_ink_bounds = ink;
+    let glyph_ink = b;
     let mut add = |r: Rect| b = Some(b.map_or(r, |b| b.union(r)));
     if !out.on_path {
         for l in &out.lines {
@@ -412,6 +411,7 @@ pub(super) fn finish_bounds(out: &mut TextLayout) {
         }
     }
     out.bounds = b.unwrap_or_default();
+    glyph_ink
 }
 
 /// Space left in each cell after flowing top-aligned: (space above the first line's ascent, space
@@ -529,13 +529,14 @@ pub(super) fn align_vertically(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &Tex
             std::mem::take(&mut cx.out.lines),
             std::mem::take(&mut cx.out.inlines),
             std::mem::take(&mut cx.out.markers),
+            std::mem::take(&mut cx.out.repeat_marks),
             std::mem::replace(&mut cx.out.overflow, false),
         );
         flow(cx, paras, t, Some(regions));
         if laid_out(&cx.out) < before {
             // Text no longer fits (lines got narrower, or flow around a wrap object): undo the
             // pass and try a smaller step.
-            (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.overflow) = prev;
+            (cx.out.glyphs, cx.out.lines, cx.out.inlines, cx.out.markers, cx.out.repeat_marks, cx.out.overflow) = prev;
             for (r, (shift, gap)) in regions.iter_mut().zip(saved) {
                 r.shift = shift;
                 r.gap = gap;
