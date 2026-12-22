@@ -216,10 +216,8 @@ fn plan_keeping(
     tmp.separate_placed_swatches();
     let reads = tmp.nest_placed_reads();
     // Geometry effects first: what is left on the art are raster effects.
-    let mut baked = effects::bake_document(&tmp).unwrap_or(tmp);
+    let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let placed_swatches = baked.private_placed_swatches().clone();
-    // The images are drawn from this art, with its private names.
-    baked.swatches.extend(placed_swatches.iter().map(|(name, w)| Swatch { name: name.clone(), ..w.clone() }));
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut resources = baked.clone();
     // Mounted resource definitions are not destination swatches. Resolve only definitions

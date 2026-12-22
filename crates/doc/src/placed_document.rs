@@ -720,10 +720,10 @@ pub(crate) struct PlacedReads {
     pub(crate) symbol_sizes: Arc<BTreeMap<String, serde_json::Value>>,
     brush_art: Arc<MountedBrushArt>,
     brush_dependencies: Option<PlacementDependencies>,
-    /// The document's own swatches by name, when mounted art links to the definitions of its file
-    /// ([`Document::separate_placed_swatches`]).
+    /// The document's own swatches by name before mounting, when mounted art links to the
+    /// definitions of its file ([`Document::separate_placed_swatches`]).
     own_swatches: Option<Arc<BTreeMap<String, Swatch>>>,
-    /// The files' definitions under their private names.
+    /// The files' definitions keyed by their private names, with their original names in the swatches.
     private_swatches: Arc<BTreeMap<String, Swatch>>,
 }
 
@@ -1177,7 +1177,8 @@ impl Document {
     }
 
     /// The swatches that only mounted files define, by the private names their art links to. Each
-    /// keeps the name it has in its file.
+    /// keeps the name it has in its file. The document's swatch table also holds these definitions
+    /// under their private names.
     pub fn private_placed_swatches(&self) -> &BTreeMap<String, Swatch> {
         &self.placed_reads.private_swatches
     }
@@ -1248,7 +1249,11 @@ impl Document {
             add_resources(self, &e.doc, &p.key, &namespace);
             if let Some(links) = links {
                 relink_resources(self, &namespace, &links);
-                Arc::make_mut(&mut self.placed_reads.private_swatches).extend(links.private_swatches(&e.doc));
+                let private = links.private_swatches(&e.doc);
+                // Mounting a file again replaces the definitions it gave before.
+                self.swatches.retain(|w| !private.contains_key(&w.name));
+                self.swatches.extend(private.iter().map(|(name, w)| Swatch { name: name.clone(), ..w.clone() }));
+                Arc::make_mut(&mut self.placed_reads.private_swatches).extend(private);
             }
             if limited && e.preview {
                 self.placed_preview_read_limit.insert(format!("{namespace}preview"));
@@ -1342,6 +1347,7 @@ impl Document {
 
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
     pub fn drop_placed_resources(&mut self) {
+        self.swatches.retain(|s| !self.placed_reads.private_swatches.contains_key(&s.name));
         self.placed_reads = PlacedReads::default();
         self.symbols.retain(|s| !s.name.starts_with(RESOURCE_PREFIX));
         self.patterns.retain(|p| !p.name.starts_with(RESOURCE_PREFIX));
@@ -1563,13 +1569,24 @@ mod tests {
         assert_eq!(links(&mounted.mounted_placement(&p).unwrap().art), in_file);
         assert_eq!(links(&p.art(&n)[0]), in_file);
 
-        let again = mounted.with_placed_art().into_owned();
+        let mut again = mounted.with_placed_art().into_owned();
+        assert_eq!(links(&p.art_in(&n, Some(&again))[0]), relinked);
         for d in [&mounted, &again] {
             let badge = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Badge").unwrap();
             assert_eq!(links(&badge.art), [Some(own.to_owned())]);
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
             assert_eq!(private, [(own, "Own")]);
+            assert_eq!(d.swatch(own), Some(&spot(own, black)));
+            assert_eq!(d.swatches_iter().filter(|w| w.name == own).count(), 1);
         }
+        assert!(host.swatch(own).is_none());
+
+        *again.swatch_mut(own).unwrap() = spot(own, white);
+        again.mount_placed_resources([p]);
+        assert_eq!(again.swatch(own), Some(&spot(own, black)));
+        again.drop_placed_resources();
+        assert!(again.swatch(own).is_none());
+        assert_eq!(again.swatch("Clash"), Some(&spot("Clash", white)));
     }
 
     #[test]
