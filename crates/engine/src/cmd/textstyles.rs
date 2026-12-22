@@ -382,7 +382,9 @@ fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Value>
     if st.font_version.as_ref().is_some_and(|v| attrs.get("font_version") != Some(&json!(v))) {
         st.font_version = None;
     }
-    st.font_postscript = None;
+    if st.font_postscript.as_ref().is_some_and(|v| attrs.get("font_postscript") != Some(&json!(v))) {
+        st.font_postscript = None;
+    }
     if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
         st.font_axes.clear();
     }

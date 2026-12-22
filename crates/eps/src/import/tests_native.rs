@@ -4408,6 +4408,38 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
 }
 
 #[test]
+fn editing_data_keeps_named_character_styles_and_local_overrides() {
+    let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Title) /5 0 /6 << /0 0 /1 18 >> >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/0 () /5 0 /6 << /0 0 /1 14.0", "/0 () /5 1 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    assert_eq!(catalog.iter().map(|style| style.name.as_str()).collect::<Vec<_>>(), ["[Normal Character Style]", "Title"]);
+    assert_eq!(catalog[1].attrs["size"], serde_json::json!(18.0));
+    assert_eq!(catalog[1].attrs["tracking"], serde_json::json!(21.0));
+    assert_eq!(catalog[1].attrs["fontAxes"], serde_json::json!({}));
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    assert_eq!(text[0].runs[0].style.style_name.as_deref(), Some("Title"));
+    assert_eq!(text[0].runs[0].style.size, 14.0);
+    assert_eq!(text[0].runs[0].style.tracking, 21.0);
+    for (key, expected) in [
+        ("font_version", serde_json::json!(text[0].runs[0].style.font_version)),
+        ("font_postscript", serde_json::json!(text[0].runs[0].style.font_postscript)),
+    ] {
+        assert_eq!(catalog[1].attrs.get(key), Some(&expected));
+    }
+    assert!(text[1].runs[0].style.style_name.is_none());
+}
+
+#[test]
 fn editing_data_resolves_direct_paragraph_sheet_references() {
     let stories = [("Heading\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories)

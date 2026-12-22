@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn a_style_can_replace_or_clear_the_fonts_optional_selectors() {
+    let before = CharStyle {
+        font_family: "Old".into(),
+        font_version: Some("Old version".into()),
+        font_postscript: Some("Old-Regular".into()),
+        font_axes: [("wght".into(), 600.0)].into(),
+        ..CharStyle::default()
+    };
+    let attrs = json!({"font_family": "Old", "font_version": null, "font_postscript": null, "fontAxes": {}});
+    let apply = |attrs: &Value| {
+        let attrs = attrs.as_object().unwrap();
+        let styled = with_attrs(&before, attrs, "charStyle.apply").unwrap();
+        font_change(&before, styled, attrs)
+    };
+    let cleared = apply(&attrs);
+    assert_eq!(cleared.font_version, None);
+    assert_eq!(cleared.font_postscript, None);
+    assert!(cleared.font_axes.is_empty());
+    let replaced = apply(&json!({"font_family": "New", "font_postscript": "New-Custom"}));
+    assert_eq!(replaced.font_postscript.as_deref(), Some("New-Custom"));
+}
+
+#[test]
 fn captured_character_style_excludes_a_one_character_glyph_choice() {
     let style = CharStyle {
         glyph_alternate: Some(vectorcraft_doc::GlyphChoice { ch: 'a', gid: 42, font: "Test-Regular".into(), version: "1".into() }),
