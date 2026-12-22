@@ -529,14 +529,19 @@ fn a_gradient_of_clear_stops_plots_as_no_paint() {
     assert_eq!(text(&clear), text(&none));
 }
 
-/// A freeform gradient with points of its own draws by their opacity, not its stops', also when it
-/// has no stops.
+/// Explicit points determine freeform gradient opacity even without stops. A linear gradient
+/// without stops draws regardless of stored freeform points.
 #[test]
-fn a_freeform_gradient_plots_when_one_of_its_points_shows() {
+fn a_gradient_with_stored_freeform_points_plots_according_to_its_kind() {
     use vectorcraft_color::{Freeform, FreeformPoint, GradientKind};
-    for (stop, point) in [(Some(0.0), 1.0), (Some(1.0), 0.0), (None, 0.0)] {
+    for (kind, stop, point, plots) in [
+        (GradientKind::Freeform, Some(0.0), 1.0, true),
+        (GradientKind::Freeform, Some(1.0), 0.0, false),
+        (GradientKind::Freeform, None, 0.0, false),
+        (GradientKind::Linear, None, 0.0, true),
+    ] {
         let mut g = clear_gradient();
-        g.gradient.kind = GradientKind::Freeform;
+        g.gradient.kind = kind;
         match stop {
             Some(opacity) => g.gradient.stops.iter_mut().for_each(|s| s.opacity = opacity),
             None => g.gradient.stops.clear(),
@@ -545,7 +550,7 @@ fn a_freeform_gradient_plots_when_one_of_its_points_shows() {
         g.freeform = Some(Freeform { points, ..Freeform::default() });
         let appearance = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 1.0);
         let d = doc_with(|d| vec![Node::path(d.alloc_id(), rect(10.0, 10.0, 60.0, 40.0), appearance)]);
-        assert_eq!(text(&plot(&d, &opts(&d))) != "IN;PU;SP0;", point > 0.0, "stops at {stop:?}, point at {point}");
+        assert_eq!(text(&plot(&d, &opts(&d))) != "IN;PU;SP0;", plots, "{kind:?}, stops at {stop:?}, point at {point}");
     }
 }
 

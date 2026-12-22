@@ -16,12 +16,15 @@ pub fn gradient_has_positive_opacity(g: &GradientPaint) -> bool {
     points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0))
 }
 
-/// Whether `p` draws a color: a paint other than none, and not a gradient whose every stop (or
-/// freeform point) is at 0% opacity. A gradient without stops or points counts as drawing.
+/// Whether `p` draws a color. A gradient draws if any stop has positive opacity, or if it has no
+/// stops. For a freeform gradient with explicit points, only their opacity determines whether it draws.
 pub fn draws_color(p: &Paint) -> bool {
     match p {
         Paint::None => false,
-        Paint::Gradient(g) => gradient_has_positive_opacity(g) || (g.gradient.stops.is_empty() && !g.has_freeform_points()),
+        Paint::Gradient(g) => {
+            gradient_has_positive_opacity(g)
+                || (g.gradient.stops.is_empty() && (g.gradient.kind != GradientKind::Freeform || !g.has_freeform_points()))
+        }
         Paint::Solid { .. } | Paint::Pattern { .. } => true,
     }
 }

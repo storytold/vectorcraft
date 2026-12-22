@@ -1020,12 +1020,14 @@ pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node
 /// Whether a plot draws nothing of `n` wherever it is, apart from what every export leaves out
 /// (hidden objects, guides and template layers): an object at 0% opacity, a non-printing layer, a
 /// placed image, a gradient mesh whose every point is at 0% opacity, or a path, compound path or
-/// type without effects whose fills and strokes paint nothing. An image or a mesh in `doc` with a
-/// visible Crop Marks effect, or with a Vector Halftone effect that makes dots, is not one of them.
+/// type without effects whose fills and strokes paint nothing. A path or compound path with a
+/// live-effect plug-in that paints its returned pieces counts as drawn, including on a clear
+/// gradient. An image or a mesh in `doc` with a visible Crop Marks effect, or with a Vector
+/// Halftone effect that makes dots, also counts as drawn.
 /// A clipping path still clips when the plot draws nothing of it. `brushes` finds the brushes of
 /// strokes in `doc`: calls for the nodes of one document share it.
 pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && !paints(doc, brushes, n);
+    let unpainted = || n.appearance.effects.is_empty() && !paints(doc, brushes, n) && !vectorcraft_effects::has_painted_effects(n);
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0

@@ -2723,11 +2723,22 @@ way. `document.exportPdf {useArtboards: false}` writes that one page as well, an
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
 gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
-A gradient whose every stop is at 0% opacity paints nothing, except on a stroke with a scatter, art or pattern brush.
+A gradient whose every stop, or every point of its own in a freeform gradient, is at 0% opacity paints nothing, except on
+a stroke with a scatter, art or pattern brush. A layer or group whose own fill or stroke paints is measured with the paths
+and type in it that paint nothing, because that fill or stroke draws along them. One with a geometry, Pathfinder, 3D, Crop
+Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
+so the page can be larger than the plot. A Pathfinder, 3D or Vector Halftone effect, and a compound shape that paints,
+also take in the whole art of the symbol instances they hold. An instance with a geometry, Pathfinder, 3D, Crop Marks
+or Vector Halftone effect of its own also takes in the whole art of its symbol, and so does one that a Repeater colors,
+because the sampled color replaces a clear gradient. In these cases, non-printing layers and
+layers at 0% opacity in symbol art are left out subject to the container and 9-slice rules below. A fill or stroke with a live-effect
+plug-in that paints its pieces counts as one that paints, a clear gradient included.
 An image or a mesh with a Crop Marks effect, or with a Vector Halftone effect that makes dots, is measured.
 Such objects in the art of a symbol are left out of its instances too, and an instance whose symbol holds nothing
-else is left out. In the art of a dynamic symbol, an object that an instance's fill, stroke or opacity makes
-the plot draw is measured. The art of an instance that goes through 9-slice guides is placed through them first, and
+else is left out unless the instance has a fill, a stroke or an effect of its own that draws. A group in the art of a
+symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds. In the art of a dynamic
+symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
+that goes through 9-slice guides is placed through them first, and
 such objects are then left out of the placed art.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
 dialog. A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
