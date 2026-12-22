@@ -17258,7 +17258,11 @@ software that the call does not give: version `2000` (the oldest version that ha
 stroke a center line), `outlineText: true` (type as paths), `includeImages: false` and `includeHatches: false` (the
 cutting paths alone: fills as their outlines, no image files), and `rasterFormat: "png"`. DXF Options has the same choice as its Preset menu,
 which shows Custom again once a field it sets is changed. What DXF can't hold (gradients and patterns as one colour,
-blending, opacity masks, raster effects, clipping) comes back in `warnings`. In R13 and later, an image that can't be decoded is left out with
+blending, opacity masks, raster effects, clipping) comes back in `warnings`. From 2004 on,
+entities, images included, hold their opacity. Before 2004, DXF has no transparency: transparent art is written opaque
+with a warning, and objects, fills and strokes at 0% opacity are left out without one. A gradient whose every stop is
+at 0% opacity is left out in every version, except on a stroke whose brush has art of its own, which draws under it: `preserve: "appearance"` writes the art, and `"editability"` a line in the average color of the stops. A text entity takes the color of the character fill, or that of the
+character stroke when the fill paints nothing and the stroke has a weight; type with neither is left out. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
 
@@ -17988,9 +17992,24 @@ outlines; gradients become images clipped to their shape, pattern fills their ti
 effects images rendered at the document's raster effects resolution. The header's frame is the artboard in 0.01 mm.
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
-white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. When the picture
-would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded
-and is missing from the picture" once for all such images.
+white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. A gradient fill or
+stroke that EMF writes as an image keeps its opacity. Other transparent fills and strokes are written opaque, in both
+formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every stop is at 0% opacity, draw
+nothing and are left out without one, whatever their blending mode, clipping, shadows or blurs. The art of a brush
+draws under such a gradient too, so it is written. An SVG filter or a Rasterize with a white background, which paint
+without art, still give a warning.
+
+The warning that raster effects are left out is given when the art they apply to draws something. It is left out when
+that art is hidden, has no paint, is at 0% opacity in a format that leaves such art out, has only gradients whose every
+stop is at 0% opacity, or is a stroke on a path too short for the first copy of its brush. The steps of a blend
+count, also between hidden objects. Art off the page counts too, as its shadow can reach the page.
+One export looks at up to 100,000 objects for this, with the objects and anchor points of the brush copies it makes to see whether a stroke draws (VectorCraft's own limit), and art
+past them counts as drawing. PICT, CMX and DXF export follow the same rule. EPS and HP-GL export follow it for the
+effects of a fill or stroke, and give the warning for the effects of any visible object, group or layer above 0%
+opacity on the page.
+
+When the picture would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image
+couldn't be decoded and is missing from the picture" once for all such images.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,
@@ -18090,7 +18109,8 @@ the frame within 16-bit coordinates. The writer follows the opcodes and data lay
   written upright, filling their bounds, with a warning. PICT has no transparency: images are written over white, with
   a warning.
 - Type is written as outlines. Clipping masks, gradients, patterns, transparency and blending are written as WMF writes
-  them (clipped art whole, gradients and patterns as one color), each with its warning.
+  them (clipped art whole, gradients and patterns as one color), each with its warning. Art at 0% opacity is left out,
+  as in WMF.
 
 `document.open` reads a written picture back with the reader above.
 
@@ -19182,8 +19202,9 @@ as its glyph outlines, gradients and patterns as one color, and strokes the file
 outside, width profiles, arrowheads) as their filled outlines. Clipping masks are not applied, and art that crosses
 the edge of a page is written whole, including the part past the edge. Layer and spot color names are written up to
 4,096 characters, and a name longer than 256 characters opens again shortened, as the CMX import reads it. Placed
-images, transparency, blend modes and raster effects are left out. A fill that uses the nonzero rule is written
-even-odd; the warnings say so when the shape crosses itself, or when parts of it that turn the same way overlap. A
+images, transparency, blend modes and raster effects are left out, and so is art at 0% opacity, which draws nothing.
+A fill that uses the nonzero rule is written even-odd; the warnings say so when the shape crosses itself, or when
+parts of it that turn the same way overlap. A
 path of more than 7,281 points is written as a group of curves (one part longer than that is cut into open pieces, so
 a fill of it, and its stroke where the pieces meet, draw differently). Dash offsets and dashes aligned to corners and
 path ends are written as plain dashes from the start of each path. The file holds no miter limit, so mitered
