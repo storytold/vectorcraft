@@ -10,16 +10,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use craft_geom::Affine;
+use craft_geom::path::MAX_READ_ANCHORS;
+use craft_geom::{Affine, Rect};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{place_unlinked_masks, transform_pattern_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, InstancePieces, NineSliceMap, Node, NodeKind, SYMBOL_HALF, Scaling, SymbolBoxes, SymbolNineSlice,
+};
 use vectorcraft_render::effects::scale_effect;
 
 use super::super::clipboard::SymbolOptions;
 use super::super::{Result, bad};
 use super::adopt::{each_mut, used_symbols};
 use super::unique_name;
+
+mod weight;
+use weight::weight;
 
 /// Fit the symbols that the instances in `nodes`, art of `src`, show for placing the art by `m`:
 /// the tiles, unlinked opacity masks and effect distances in the symbols' art, and the natural size
@@ -172,8 +178,19 @@ struct Shows {
     changes: bool,
     /// Each instance, in the order [`each_mut`] visits them.
     instances: Vec<Shown>,
-    /// The number of objects in the symbol's art, including opacity masks.
-    art_nodes: usize,
+    /// The number of objects in the art, opacity masks and ruler guides included.
+    nodes: usize,
+}
+
+/// What the 9-slice guides of a symbol cut its art by.
+#[derive(Clone, Copy)]
+struct Frame {
+    guides: SymbolNineSlice,
+    /// The transform from the art to its natural size.
+    natural: Affine,
+    /// The box of the art. `None` when it has none, or when the placement keeps proportions, which
+    /// does not use it.
+    bounds: Option<Rect>,
 }
 
 /// An instance in art.
@@ -217,6 +234,12 @@ struct Fitter<'a> {
     /// The symbols whose instances' sizes affect the guides of nested symbol art.
     sized: BTreeSet<usize>,
     read: HashMap<usize, Rc<Shows>>,
+    /// The frame of each symbol an instance was resolved for; `None` without guides.
+    frames: HashMap<usize, Option<Frame>>,
+    /// The instances in the art of the symbols whose guides place it.
+    pieces: HashMap<usize, Rc<InstancePieces>>,
+    /// The [`weight`] of the symbols copied more than once.
+    weights: HashMap<usize, usize>,
     /// The copy for each symbol, its slice state, whether its width needs adjustment, and its linear transform.
     known: HashMap<(usize, Option<bool>, bool, Linear), Option<usize>>,
     /// The symbols being resolved, each shown in the one before.
@@ -230,9 +253,13 @@ struct Fitter<'a> {
     copied_nodes: usize,
     /// The maximum number of objects allowed in additional copies.
     copy_node_limit: usize,
-    /// The symbols fitted for at least one turn and size.
-    met: BTreeSet<usize>,
-    /// The objects and instances gone through to fit symbols for turns and sizes after their first.
+    /// The total [`weight`] of additional copies of symbols, in path anchors.
+    copied_weight: usize,
+    /// The maximum total weight of additional copies.
+    copy_weight_limit: usize,
+    /// The instances, and the objects split around them, gone through to fit symbols, and the
+    /// objects measured where [`SymbolBoxes`] keeps no box. Fitting each symbol once goes through
+    /// no more objects than its art has.
     work: u64,
     /// The most `work` done.
     work_limit: u64,
@@ -254,6 +281,9 @@ impl<'a> Fitter<'a> {
             oriented: BTreeSet::new(),
             sized: BTreeSet::new(),
             read: HashMap::new(),
+            frames: HashMap::new(),
+            pieces: HashMap::new(),
+            weights: HashMap::new(),
             known: HashMap::new(),
             open: vec![],
             same: HashMap::new(),
@@ -261,7 +291,8 @@ impl<'a> Fitter<'a> {
             copied: BTreeSet::new(),
             copied_nodes: 0,
             copy_node_limit: vectorcraft_doc::node::MAX_READ_NODES,
-            met: BTreeSet::new(),
+            copied_weight: 0,
+            copy_weight_limit: MAX_READ_ANCHORS,
             work: 0,
             work_limit: vectorcraft_doc::node::MAX_READ_NODES as u64,
             too_many: false,
@@ -303,16 +334,58 @@ impl<'a> Fitter<'a> {
         if let Some(shows) = self.read.get(&index) {
             return shows.clone();
         }
-        let art = &self.src.symbols[index].art;
-        let mut shows = Shows { art_nodes: art.count_with_masks(), ..Shows::default() };
-        self.shows(art, false, &mut shows);
+        let mut shows = Shows::default();
+        self.shows(&self.src.symbols[index].art, false, &mut shows);
         let shows = Rc::new(shows);
         self.read.insert(index, shows.clone());
         shows
     }
 
+    /// The frame of symbol `index`, `None` when it has no guides. The art is measured the first
+    /// time only.
+    fn frame(&mut self, index: usize) -> Option<Frame> {
+        if let Some(frame) = self.frames.get(&index) {
+            return *frame;
+        }
+        let symbol = &self.src.symbols[index];
+        let frame = self.src.symbol_nine_slice(&symbol.name).map(|guides| {
+            let bounds = if self.placement.even() {
+                None
+            } else {
+                self.boxes.art_bounds(&symbol.name).or_else(|| {
+                    // A symbol that shows itself or nests too deep has no kept box.
+                    let nodes = self.read_symbol(index).nodes;
+                    if self.spend(nodes) { symbol.art.geometric_bounds() } else { None }
+                })
+            };
+            Frame { guides, natural: self.src.symbol_natural_xf(&symbol.name), bounds }
+        });
+        self.frames.insert(index, frame);
+        frame
+    }
+
+    /// The instances in the art of symbol `index`, measured the first time only.
+    fn instance_pieces(&mut self, index: usize) -> Rc<InstancePieces> {
+        let (src, boxes) = (self.src, &self.boxes);
+        self.pieces.entry(index).or_insert_with(|| Rc::new(InstancePieces::of(&src.symbols[index].art, boxes))).clone()
+    }
+
+    /// Count another copy of symbol `index`, whose art has `nodes` objects; false, with `too_many`
+    /// set, when the additional copies go past a limit.
+    fn copy_again(&mut self, index: usize, nodes: usize) -> bool {
+        self.copied_nodes = self.copied_nodes.saturating_add(nodes);
+        if self.copied_nodes <= self.copy_node_limit {
+            let src = self.src;
+            let weight = *self.weights.entry(index).or_insert_with(|| weight(&src.symbols[index].art));
+            self.copied_weight = self.copied_weight.saturating_add(weight);
+        }
+        self.too_many |= self.copied_nodes > self.copy_node_limit || self.copied_weight > self.copy_weight_limit;
+        !self.too_many
+    }
+
     /// Add what `n` shows to `out`; `unplaced` when it is in an unlinked opacity mask.
     fn shows(&self, n: &Node, unplaced: bool, out: &mut Shows) {
+        out.nodes += 1;
         out.changes = out.changes || self.placement.changes(n);
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
             out.instances.push(Shown { index: self.index.get(symbol.as_str()).copied(), xf: *xf, unplaced });
@@ -336,8 +409,8 @@ impl<'a> Fitter<'a> {
     }
 
     /// Add `n` to the work done; false, with `too_many` set, when that goes past the limit.
-    fn spend(&mut self, n: u64) -> bool {
-        self.work = self.work.saturating_add(n);
+    fn spend(&mut self, n: usize) -> bool {
+        self.work = self.work.saturating_add(n as u64);
         self.too_many |= self.work > self.work_limit;
         !self.too_many
     }
@@ -348,38 +421,24 @@ impl<'a> Fitter<'a> {
         if self.too_many || depth > MAX_NESTED || self.open.contains(&index) {
             return None;
         }
-        let symbol = &self.src.symbols[index];
-        let guides = self.src.symbol_nine_slice(&symbol.name);
-        let uneven = !self.placement.even();
-        let map = if guides.is_some() && uneven { self.boxes.slice_map(&symbol.name, xf) } else { None };
+        let frame = self.frame(index);
+        if self.too_many {
+            return None;
+        }
+        let measured = frame.and_then(|f| Some((f, f.bounds?)));
+        let map = measured.and_then(|(f, bounds)| NineSliceMap::new(f.guides, bounds, f.natural, xf));
         // An instance drawn without its guides needs the placed size itself as its natural size.
-        let natural_size = if guides.is_some() && uneven && map.is_none() {
-            let natural = self.src.symbol_natural_xf(&symbol.name);
-            let inverse = natural.inverse();
-            let relative = xf * inverse;
-            let bounds = self.boxes.art_bounds(&symbol.name).or_else(|| symbol.art.geometric_bounds());
-            let usable = bounds
-                .map(|b| natural.transform_rect_bbox(b))
-                .is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].into_iter().all(f64::is_finite) && b.width() > 1e-9 && b.height() > 1e-9);
-            if usable && axis_scales(relative).is_some() { axis_scales(self.placement.m * xf * inverse) } else { None }
-        } else {
-            None
-        };
-        let mut size = if guides.is_some() { natural_size.unwrap_or_else(|| self.placement.resize(xf)) } else { (1.0, 1.0) };
-        let adjust_width = if map.is_some()
-            && let Some(guides) = guides
-            && let Some(bounds) = self.boxes.art_bounds(&symbol.name).or_else(|| symbol.art.geometric_bounds())
-        {
-            NineSliceMap::new(
-                guides,
-                bounds,
-                self.src.symbol_natural_xf(&symbol.name) * Affine::scale_non_uniform(size.0, size.1),
-                self.placement.m * xf,
-            )
-            .is_none()
-        } else {
-            false
-        };
+        let natural_size = measured.filter(|_| map.is_none()).and_then(|(f, bounds)| {
+            let inverse = f.natural.inverse();
+            let b = f.natural.transform_rect_bbox(bounds);
+            let usable = [b.x0, b.y0, b.x1, b.y1].into_iter().all(f64::is_finite) && b.width() > 1e-9 && b.height() > 1e-9;
+            if usable && axis_scales(xf * inverse).is_some() { axis_scales(self.placement.m * xf * inverse) } else { None }
+        });
+        let mut size = if frame.is_some() { natural_size.unwrap_or_else(|| self.placement.resize(xf)) } else { (1.0, 1.0) };
+        let adjust_width = map.is_some()
+            && measured.is_some_and(|(f, bounds)| {
+                NineSliceMap::new(f.guides, bounds, f.natural * Affine::scale_non_uniform(size.0, size.1), self.placement.m * xf).is_none()
+            });
         if adjust_width {
             size.0 *= 1.0 + SLICE_WIDTH_GROWTH;
         }
@@ -404,30 +463,11 @@ impl<'a> Fitter<'a> {
             return None;
         }
         let shows = self.read_symbol(index);
-        let symbol = &self.src.symbols[index];
-        let again = !self.met.insert(index);
-        if again && !self.spend(shows.instances.len() as u64) {
+        let sliced_art = map.filter(|_| self.sized.contains(&index)).map(|map| (map, self.instance_pieces(index)));
+        if !self.spend(sliced_art.as_ref().map_or(shows.instances.len(), |(_, pieces)| pieces.len())) {
             return None;
         }
-        let mut placed = None;
-        if self.sized.contains(&index)
-            && let Some(map) = map
-        {
-            // Measuring the placed art goes through the art itself.
-            if again && !(self.spend(shows.art_nodes as u64) && self.spend(map.most_placed_with(&symbol.art, &self.boxes))) {
-                return None;
-            }
-            let mut art = map.place_with(&symbol.art, &self.boxes);
-            let mut transforms = vec![];
-            each_mut(&mut art, &mut |n| {
-                if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
-                    transforms.push(*xf);
-                }
-            });
-            if transforms.len() == shows.instances.len() {
-                placed = Some(transforms);
-            }
-        }
+        let placed = sliced_art.map(|(map, pieces)| map.instance_transforms(&pieces)).filter(|placed| placed.len() == shows.instances.len());
         self.open.push(index);
         let shown = self.resolve_all(&shows, xf, placed.as_deref(), depth + 1);
         self.open.pop();
@@ -444,12 +484,8 @@ impl<'a> Fitter<'a> {
                     self.too_many = true;
                     return None;
                 }
-                if !self.copied.insert(index) {
-                    self.copied_nodes = self.copied_nodes.saturating_add(shows.art_nodes);
-                    if self.copied_nodes > self.copy_node_limit {
-                        self.too_many = true;
-                        return None;
-                    }
+                if !self.copied.insert(index) && !self.copy_again(index, shows.nodes) {
+                    return None;
                 }
                 let copy = self.copies.len();
                 self.copies.push(Copy { index, size, shows: shown });
@@ -522,12 +558,9 @@ impl Placement {
 
     /// Whether [`Self::place`] changes object `n` of a symbol's art itself.
     fn changes(&self, n: &Node) -> bool {
-        let tiled = |items: &[AppearanceItem]| {
-            items.iter().any(|i| is_tiled(i.paint()) || matches!(i, AppearanceItem::Stroke(s) if s.plate_source.as_deref().is_some_and(is_tiled)))
-        };
         n.extras().mask.as_ref().is_some_and(|mask| !mask.linked)
-            || tiled(&n.appearance.items)
-            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|ap| tiled(&ap.items)))
+            || has_tiles(&n.appearance.items)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_ref().is_some_and(|ap| has_tiles(&ap.items)))
             || overrides_tiles(n)
             || self.k.is_some_and(|k| {
                 let rescales = |ap: &Appearance| {
@@ -559,6 +592,11 @@ impl Placement {
             }
         });
     }
+}
+
+/// Whether a fill or stroke of `items` has a pattern paint.
+fn has_tiles(items: &[AppearanceItem]) -> bool {
+    items.iter().any(|i| is_tiled(i.paint()) || matches!(i, AppearanceItem::Stroke(s) if s.plate_source.as_deref().is_some_and(is_tiled)))
 }
 
 fn has_effects(ap: &Appearance) -> bool {
@@ -769,8 +807,117 @@ mod tests {
         assert!(fitter.too_many);
     }
 
-    /// The work of fitting a symbol again for other sizes adds up to a limit, even when every size
-    /// gives the same copy, and fitting it for one size is never refused.
+    /// Additional copies are limited by the anchors and other content in them as well as by their
+    /// objects, counted before they are made.
+    #[test]
+    fn additional_symbol_copies_are_limited_by_their_content() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut plain = square(&mut d, Paint::solid(Color::BLACK));
+        plain.extras_mut().mask = Some(Box::new(OpacityMask::new(square(&mut d, Paint::solid(Color::BLACK)), true)));
+        let content = weight(&plain);
+        assert!(content >= 8, "the anchors of the square and of its mask: {content}");
+        symbol(&mut d, "Panel", plain);
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+        let turn = |i: u32| Affine::rotate(f64::from(i) * 0.1);
+        let mut fitter = Fitter::new(&d, &placement);
+        assert_eq!(fitter.copy_weight_limit, MAX_READ_ANCHORS);
+        fitter.copy_weight_limit = 2 * content;
+        for i in 0..3 {
+            assert_eq!(fitter.resolve(0, turn(i), 0), Some(i as usize));
+            assert_eq!((fitter.copied_weight, fitter.too_many), (i as usize * content, false));
+        }
+        assert_eq!(fitter.resolve(0, turn(3), 0), None);
+        assert!(fitter.too_many && fitter.copies.len() == 3);
+    }
+
+    /// Ruler guides in symbol art count as objects of its copies.
+    #[test]
+    fn additional_symbol_copies_count_ruler_guides() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut children = vec![Arc::new(square(&mut d, Paint::solid(Color::BLACK)))];
+        for i in 0..5 {
+            let guide = NodeKind::RulerGuide { vertical: true, pos: f64::from(i), angle: 0.0, artboard: None };
+            children.push(Arc::new(Node::new(d.alloc_id(), guide)));
+        }
+        let kind = NodeKind::Layer {
+            color: vectorcraft_doc::LayerColor::Preset(0),
+            template: false,
+            printable: true,
+            children,
+            clip: false,
+            preview: true,
+            dim_images: None,
+        };
+        let layer = Node::new(d.alloc_id(), kind);
+        symbol(&mut d, "Panel", layer);
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.copy_node_limit = 6;
+        assert!(fitter.resolve(0, Affine::IDENTITY, 0).is_some());
+        assert!(fitter.resolve(0, Affine::rotate(std::f64::consts::FRAC_PI_2), 0).is_none());
+        assert!(fitter.too_many);
+        assert_eq!(fitter.copied_nodes, 7);
+    }
+
+    /// The first fit of a symbol goes through the instances in its art and the groups around them,
+    /// not through the pieces its other art would be cut into, and that work is limited too.
+    #[test]
+    fn the_first_fit_of_a_symbol_does_not_place_its_art() {
+        let mut d = Document::new(100.0, 100.0);
+        let plain = square(&mut d, Paint::solid(Color::BLACK));
+        symbol(&mut d, "Panel", plain);
+        // Each gradient square crosses all four guides: placing it makes a clip group in nine cells.
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
+        let mut members: Vec<Arc<Node>> = (0..20).map(|_| Arc::new(square(&mut d, gradient.clone()))).collect();
+        members.push(Arc::new(instance(&mut d, "Panel")));
+        let outer = Node::group(d.alloc_id(), members);
+        symbol(&mut d, "Outer", outer);
+        for name in ["Panel", "Outer"] {
+            d.set_symbol_nine_slice(name, Some(SymbolNineSlice::default()));
+        }
+        let xf = Affine::scale(2.0);
+        let map = d.symbol_slice_map("Outer", xf).unwrap();
+        assert_eq!(map.most_placed(&d.symbols[1].art, &d), 20 * vectorcraft_doc::MAX_SLICE_GROWTH + 2);
+        let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = 2;
+        assert!(fitter.resolve(1, xf, 0).is_some());
+        assert_eq!((fitter.work, fitter.too_many), (2, false));
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = 1;
+        assert_eq!(fitter.resolve(1, xf, 0), None);
+        assert!(fitter.too_many && fitter.copies.is_empty());
+    }
+
+    /// The art of a symbol that shows itself, which has no kept box, is measured once however many
+    /// instances show it, and measuring it counts as work.
+    #[test]
+    fn symbol_art_without_a_kept_box_is_measured_once() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut members: Vec<Arc<Node>> = (0..50).map(|_| Arc::new(square(&mut d, Paint::solid(Color::BLACK)))).collect();
+        members.push(Arc::new(instance(&mut d, "Loop")));
+        let art = Node::group(d.alloc_id(), members);
+        let nodes = art.count() as u64;
+        symbol(&mut d, "Loop", art);
+        d.set_symbol_nine_slice("Loop", Some(SymbolNineSlice::default()));
+        let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
+        assert!(d.symbol_boxes().quick().art_bounds("Loop").is_none());
+        let mut fitter = Fitter::new(&d, &placement);
+        for size in 2..12 {
+            assert!(fitter.resolve(0, Affine::scale(f64::from(size)), 0).is_some());
+        }
+        // The group and the instance in it are gone through for each size.
+        assert_eq!((fitter.work, fitter.too_many), (nodes + 10 * 2, false));
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = nodes - 1;
+        assert_eq!(fitter.resolve(0, Affine::scale(2.0), 0), None);
+        assert!(fitter.too_many && fitter.copies.is_empty());
+    }
+
+    /// The work of fitting a symbol for its sizes adds up to a limit, even when every size gives
+    /// the same copy.
     #[test]
     fn fitting_a_symbol_for_many_sizes_is_limited() {
         let mut d = Document::new(100.0, 100.0);
@@ -784,11 +931,11 @@ mod tests {
         let placement = Placement::of(Affine::scale_non_uniform(2.0, 3.0)).unwrap();
         let outer = 1;
         let mut fitter = Fitter::new(&d, &placement);
-        fitter.work_limit = 0;
+        fitter.work_limit = 1;
         assert!(fitter.resolve(outer, Affine::scale(2.0), 0).is_some());
-        assert_eq!((fitter.work, fitter.too_many), (0, false));
+        assert_eq!((fitter.work, fitter.too_many), (1, false));
         assert!(fitter.resolve(outer, Affine::scale(2.0), 0).is_some());
-        assert_eq!((fitter.work, fitter.too_many), (0, false));
+        assert_eq!((fitter.work, fitter.too_many), (1, false));
         assert_eq!(fitter.resolve(outer, Affine::scale(3.0), 0), None);
         assert!(fitter.too_many);
 
@@ -798,9 +945,8 @@ mod tests {
             fitter.resolve(outer, Affine::scale(f64::from(size)), 0);
             work.push(fitter.work);
         }
-        // One instance and one object read, and at least that object placed, for each size after the first.
-        assert!(work[0] == 0 && work.windows(2).all(|w| w[1] >= w[0] + 3), "{work:?}");
-        assert!(!fitter.too_many);
+        // The one instance in the outer symbol's art, for each size.
+        assert_eq!((work, fitter.too_many), (vec![1, 2, 3, 4], false));
     }
 
     /// Instances turned differently show copies of their own when the placement scales the art

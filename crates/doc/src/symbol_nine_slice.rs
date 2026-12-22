@@ -35,6 +35,9 @@ use vectorcraft_color::Paint;
 
 use crate::{Appearance, Document, MAX_SYMBOL_NODES, Node, NodeId, NodeKind, SymbolBoxes};
 
+mod instances;
+pub use instances::InstancePieces;
+
 /// Document unknown key: `{ symbolName: [left, top, right, bottom] }`.
 pub const SYMBOL_NINE_SLICE: &str = "symbolNineSlice";
 

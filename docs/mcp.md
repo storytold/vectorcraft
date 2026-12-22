@@ -16518,8 +16518,9 @@ take the size and place of the placed art. A symbol whose art changes for that j
 file placed at two sizes can bring `Star` and `Star 2`. Art scaled by different amounts in width and height can
 bring several definitions of a symbol with 9-slice guides, and of the symbols that show it, for instances turned or
 sized differently. It is refused with an error when it needs over 1024 definitions besides one for each symbol of the
-file, when those extra definitions hold more objects than a file may, or when the symbols are drawn in over 65,536
-turns and sizes, or in fewer when their art is large (VectorCraft's own limits).
+file, when those extra definitions hold more objects or path anchors than a file may, with type, meshes, appearances
+and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
+turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
