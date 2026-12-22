@@ -1874,13 +1874,14 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
 /// it is the symbol's art with the live objects and instances inside it given as their art in turn
 /// ([`resolved`]); `None` for an instance of a symbol in `shown` (one that holds an instance of
 /// itself), for every instance once `shown` holds [`vectorcraft_doc::depth::MAX_DEPTH`] symbols,
-/// and for an instance whose symbol's art `nodes` cannot take ([`SymbolNodes::charge`]).
+/// and for an instance whose symbol's art, opacity masks included, `nodes` cannot take
+/// ([`SymbolNodes::charge_with_masks`]).
 fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return outline(n) };
     if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
         return None;
     }
-    let art = outline(n).filter(|art| nodes.charge(art))?;
+    let art = outline(n).filter(|art| nodes.charge_with_masks(art))?;
     let mut inside = shown.to_vec();
     inside.push(symbol.clone());
     Some(resolved(doc, &art, outline, nodes, &inside))
@@ -6359,6 +6360,31 @@ mod inline_member_tests {
         let mut paths = 0;
         graphic(&art).walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
         assert_eq!(paths, squares);
+    }
+
+    /// The opacity mask art of a nested symbol counts against the allowance of the graphic that
+    /// holds it, so copies of the symbol share one limit.
+    #[test]
+    fn nested_mask_art_in_a_graphic_counts_against_the_graphic() {
+        let mut doc = Document::new(100.0, 100.0);
+        let squares = (0..3).map(|_| square(&mut doc, 0.0)).collect();
+        let mask = Node::group(doc.alloc_id(), squares);
+        let mut masked = (*square(&mut doc, 0.0)).clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        add_symbol(&mut doc, "Masked", masked);
+        let nested = instance(&mut doc, "Masked");
+        let holder = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+        add_symbol(&mut doc, "Holder", holder);
+        let holder = instance(&mut doc, "Holder");
+
+        let symbols = doc.symbol_boxes();
+        let (nodes, shown) = (SymbolNodes::default(), RefCell::new(vec![]));
+        let frame = InlineFrame::enter().unwrap();
+        let member = |m: &Node| inline_member_art(&symbols, m, &nodes, &shown, &frame);
+        let art = art_of(Some(&doc), &holder, &member, &nodes, &[]).unwrap();
+        let masks = art.count_with_masks() - art.count();
+        assert!(masks >= 4, "the group and its three squares are in the drawn mask, not {masks} objects");
+        assert_eq!(nodes.count(), art.count_with_masks() as u64);
     }
 
     /// Expand Appearance leaves type as it is when a nested symbol in an inline graphic cannot
