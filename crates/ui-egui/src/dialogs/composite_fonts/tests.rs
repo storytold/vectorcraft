@@ -755,6 +755,31 @@ fn the_open_font_list_renames_and_deletes_fonts() {
     assert_eq!(steps(&p.app()), undo + 1);
 }
 
+/// An installed font's name, in any case, is refused where it is typed: New… keeps its prompt open and Rename… in the
+/// open list keeps the font's name, both with a notice that names the installed font.
+#[test]
+fn an_installed_fonts_name_is_refused_for_a_new_and_a_renamed_font() {
+    const CLASH: &str = "`iNTER` is the name of an installed font";
+    let mut p = crate::tests::panel_harness::Panel::new(app(), crate::tests::picks::dialogs);
+    p.room(egui::vec2(1280.0, 1100.0));
+    open(&mut p.app()).unwrap();
+    let fonts =
+        |p: &crate::tests::panel_harness::Panel| dialog(&mut p.app(), |d| d.fonts.iter().map(|f| f.name.clone()).collect::<Vec<_>>().join(", "));
+    p.click("New…");
+    p.type_into("Name", "iNTER");
+    assert_eq!(fonts(&p), "", "New makes no font of the name");
+    assert!(p.shows_assertive_alert(CLASH), "the notice names the installed font");
+    p.type_into("Name", "Alpha");
+    p.frame();
+    assert_eq!(fonts(&p), "Alpha", "the prompt stayed open for another name");
+    assert!(!p.shows(CLASH), "the notice goes with the name");
+    p.rename_preset_row("Composite Font", "Alpha", "iNTER");
+    assert_eq!(fonts(&p), "Alpha", "Rename keeps the name");
+    assert!(p.shows_assertive_alert(CLASH), "the notice names the installed font");
+    ok(&mut p.app()).unwrap();
+    assert_eq!(names(&p.app()), ["Alpha"], "OK takes the fonts left");
+}
+
 /// The menu of a set in the open Character Set list renames and deletes that custom set. The set picked stays picked,
 /// and a name another set of the font has is refused with its reason.
 #[test]

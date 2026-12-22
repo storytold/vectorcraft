@@ -428,6 +428,15 @@ fn parse_set(v: &Value, font: &str, kanji: &CompositePart, c: &str) -> Result<Cu
     Ok(CustomCharSet { name, characters, part })
 }
 
+/// Error when an installed font has the name `name` (in any case): a composite font can't take it,
+/// as type that names it is set in the installed font.
+pub fn check_not_installed(name: &str, c: &str) -> Result<()> {
+    if FontDb::global().has_installed_family(name) {
+        return Err(bad(c, format!("`{name}` is the name of an installed font")));
+    }
+    Ok(())
+}
+
 /// Error unless `fonts` can stand together in a document: names unique in any case, none naming
 /// an installed font, no part set in a composite font, and at most [`COMPOSITE_FONTS_MAX`].
 pub(crate) fn check_set(fonts: &[CompositeFont], c: &str) -> Result<()> {
@@ -440,9 +449,7 @@ pub(crate) fn check_set(fonts: &[CompositeFont], c: &str) -> Result<()> {
         if !names.insert(f.name.to_lowercase()) {
             return Err(bad(c, format!("two composite fonts are named `{}`", f.name)));
         }
-        if db.has_installed_family(&f.name) {
-            return Err(bad(c, format!("`{}` is the name of an installed font", f.name)));
-        }
+        check_not_installed(&f.name, c)?;
     }
     for f in fonts {
         let classes = CharClass::ALL.into_iter().map(|class| (class.key(), &f.parts.get(class).font));

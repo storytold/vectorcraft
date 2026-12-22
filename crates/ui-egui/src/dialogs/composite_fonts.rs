@@ -60,7 +60,8 @@ use egui::{Context, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::text::{COMPOSITE_BASELINE, COMPOSITE_SCALE, COMPOSITE_SIZE, CUSTOM_CHARS_MAX, CUSTOM_SETS_MAX};
 use vectorcraft_doc::{CharClass, CompositeFont, CompositePart, CustomCharSet};
-use vectorcraft_engine::cmd::compositefonts::{EXTS, MAX_FILE_BYTES, file_bytes};
+use vectorcraft_engine::EngineError;
+use vectorcraft_engine::cmd::compositefonts::{EXTS, MAX_FILE_BYTES, check_not_installed, file_bytes};
 use vectorcraft_text::FontDb;
 
 use crate::VectorcraftApp;
@@ -318,6 +319,8 @@ pub struct CompositeFontsDialog {
     file_owner: Arc<()>,
     /// Why the last action on the fonts or sets was refused.
     refusal: Option<String>,
+    /// Why the Composite Font row's prompt refuses its name, when an installed font has it: set each pass.
+    installed: Option<String>,
     /// The words of the file status line, kept from the last pass for [`pump`].
     words: Option<Arc<PresetWords>>,
 }
@@ -407,6 +410,15 @@ pub(super) fn name_refusal(error: &PresetError, words: &PresetWords) -> String {
     }
 }
 
+/// Why a composite font can't be named `name` when an installed font has the name: the reason OK's command gives.
+fn installed_refusal(name: &str) -> Option<String> {
+    let reason = match check_not_installed(name, COMMAND).err()? {
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    Some(crate::i18n::msg(&reason))
+}
+
 /// The suggested file name of a font's export: its name without the characters a path may not hold.
 fn export_name(name: &str) -> String {
     let safe: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
@@ -453,6 +465,7 @@ impl CompositeFontsDialog {
             file: None,
             file_owner: Arc::new(()),
             refusal: None,
+            installed: None,
             words: None,
         }
     }
@@ -563,7 +576,7 @@ impl CompositeFontsDialog {
         match event {
             PresetEvent::Rename { key, text, .. } => {
                 let others = self.fonts.iter().map(|f| f.name.as_str()).filter(|name| *name != key);
-                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words));
+                self.refusal = name_error(others, &text).map(|error| name_refusal(&error, words)).or_else(|| installed_refusal(&text));
                 if self.refusal.is_none() {
                     self.rename_font(&key, text);
                 }
@@ -732,6 +745,7 @@ impl CompositeFontsDialog {
     fn body(&mut self, ui: &mut Ui) {
         self.font_row(ui);
         if self.font().is_none() {
+            self.notice(ui);
             return;
         }
         let units = [Entry::new(CompositeUnits::Percent, "%"), Entry::new(CompositeUnits::Q, "Q")];
@@ -754,7 +768,13 @@ impl CompositeFontsDialog {
         if self.custom {
             self.custom_sets(ui);
         }
-        let reason = self.refusal.clone().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
+        self.notice(ui);
+    }
+
+    /// Why a name, the last action or OK was refused.
+    fn notice(&self, ui: &mut Ui) {
+        let refusal = self.installed.as_ref().or(self.refusal.as_ref());
+        let reason = refusal.cloned().map(Label::from).or_else(|| self.held.refusal().map(|(reason, _)| reason.clone()));
         if let Some(reason) = reason {
             Notice::new(Tone::Bad, reason).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
@@ -762,13 +782,21 @@ impl CompositeFontsDialog {
 
     /// The Composite Font row: the fonts to pick, New, Rename, Delete and the file entries.
     fn font_row(&mut self, ui: &mut Ui) {
+        let installed = RefCell::new(None);
         let row = {
             let fonts = &self.fonts;
             let rows: Vec<PresetRow<String>> = fonts.iter().map(|f| PresetRow::item(f.name.clone(), f.name.clone(), 0)).collect();
             let current = self.fonts.get(self.selected).map(|f| f.name.clone());
             let entries = files(fonts);
             let source = PresetSource::listed(&rows);
-            let refuses = |typed: &str| name_error(fonts.iter().map(|f| f.name.as_str()), typed);
+            // The prompt has no words for an installed font's name, so the dialog's notice names the font.
+            let refuses = |typed: &str| {
+                let error = name_error(fonts.iter().map(|f| f.name.as_str()), typed);
+                let clash = if error.is_none() { installed_refusal(typed) } else { None };
+                let error = error.or(clash.is_some().then_some(PresetError::InvalidName));
+                installed.replace(clash);
+                error
+            };
             let picker =
                 PresetPicker::new(tl!("Composite Font"), Bind::given(current), &source, Bind::bound(&mut self.pickers.0)).field(PickerField::Name);
             NamedPresetRow::new(tl!("Composite Font"), picker)
@@ -777,6 +805,7 @@ impl CompositeFontsDialog {
                 .files(&entries)
                 .show(ui)
         };
+        self.installed = installed.into_inner();
         for event in row.events {
             self.font_event(event);
         }
