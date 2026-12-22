@@ -7602,8 +7602,10 @@ Compact Tools (`window.toolbarCompact`) is a separate choice and stays as it was
 grow with the icons and stay smaller than the regular cells of the same size, and an icon can be up to two points smaller
 in them.
 
-The change shows at once and is saved with the preferences. Preferences saved without the key use `regular`. Any other
-value is an error and changes nothing.
+The change shows at once and is saved with the preferences. The web app keeps no preferences, so a reload returns to
+`regular`. Preferences saved without the key use `regular`. `value` can also be the English name shown in Preferences
+(`Extra Large`), whatever the interface language, and names and values match in any letter case. Any other value is an
+error and changes nothing.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"toolIconSize","value":"large"}}}
