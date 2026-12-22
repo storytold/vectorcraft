@@ -1073,7 +1073,8 @@ fn pdf_pages_leave_out_template_sublayers() {
             let page = |sublayer| {
                 let pdf = super::encode::encode(&dressed(look, sublayer).0, "pdf", &json!({"preserveEditing": false})).unwrap();
                 let read = load::load_with("page.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
-                super::encode::encode(&read.doc, "png", &json!({})).unwrap()
+                // The PNG file also holds the PDF's creation date, so only its pixels are compared.
+                image::load_from_memory(&super::encode::encode(&read.doc, "png", &json!({})).unwrap()).unwrap().to_rgba8()
             };
             let empty = page(Sublayer::EmptyTemplate);
             assert_eq!(page(Sublayer::Template), empty, "{look}");
