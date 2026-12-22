@@ -219,6 +219,8 @@ pub fn char_attrs(v: &CharStyle) -> Map<String, Value> {
     // where it stands (#5111), not to a reusable character style.
     m.remove("glyphAlternate");
     m.remove("kerningBefore");
+    // The name an opened file gave the font belongs to that file's type, not to a character style.
+    m.remove("font_postscript");
     for (k, x) in [
         ("font_version", json!(v.font_version)),
         ("fontAxes", json!(v.font_axes)),
@@ -380,6 +382,7 @@ fn font_change(before: &CharStyle, mut st: CharStyle, attrs: &Map<String, Value>
     if st.font_version.as_ref().is_some_and(|v| attrs.get("font_version") != Some(&json!(v))) {
         st.font_version = None;
     }
+    st.font_postscript = None;
     if !st.font_axes.is_empty() && attrs.get("fontAxes") != Some(&json!(st.font_axes)) {
         st.font_axes.clear();
     }
