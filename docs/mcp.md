@@ -6344,11 +6344,11 @@ The dialog and each control have a `graphics` object
   left out. Another type throws an `Error`, a color that is not an array or holds a value that is not a number throws
   a `TypeError`, and a color with fewer than three or more than four values, a value outside 0 to 1, an empty theme
   name or a negative width throws a `RangeError`.
-- `backgroundColor`, `foregroundColor`, `disabledBackgroundColor` and `disabledForegroundColor` take a brush or a pen
-  (`null` sets them back), and `font` takes a font; a value of another kind throws a `TypeError`. The background
+- `backgroundColor` and `disabledBackgroundColor` take brushes. `foregroundColor` and `disabledForegroundColor` take
+  pens. `null` resets either, and `font` takes a font. A value of another kind throws a `TypeError`. The background
   fills the control's place (a solid one fills a button's face), and a static text is drawn in the foreground color and the font, and measured in the
   font's size. Other controls draw their own label in the interface's text color and font: a foreground color or font
-  set on one does not change the label, and a note saying so goes to the run's console and to `drawErrors`. Its font
+  set on one does not change the label, and a note saying so uses the drawing diagnostics below. Its font
   is still the one `drawString` uses when given none. Edit fields and lists keep their own
   background, so a background set on one shows only around it, with a note in the same way. A disabled control uses the disabled
   colors, or the others when they are not set.
@@ -6356,9 +6356,10 @@ The dialog and each control have a `graphics` object
   `ScriptUI.FontStyle`'s `REGULAR`, `BOLD`, `ITALIC` and `BOLDITALIC` (in any case; `REGULAR` when left out) and
   `size` is above 0 and at most 1,024 points (12 when left out); another style throws an `Error` and another size a
   `RangeError`. The app draws every font in its interface face, at the size and style given, and a font with
-  another name than the default one adds a note saying so to the console and to `drawErrors`.
-- `onDraw(drawState)` on a control or the dialog runs each time the dialog is shown and after each of its handlers,
-  before the dialog is drawn, except on a control that is hidden or inside a hidden group or panel; `drawState`'s key and mouse properties are all false. In it, the element's own graphics
+  another name than the default one adds a drawing note.
+- `onDraw(drawState)` runs when the app reads the controls to show or refresh a dialog or palette. A dialog is read
+  before it opens and again before waiting for an event. A change event can run several handlers before the next
+  read. Hidden controls and controls inside hidden containers are skipped. `drawState`'s key and mouse properties are all false. In it, the element's own graphics
   object draws: `newPath()`, `moveto(x, y)`, `lineto(x, y)`, `rectPath(left, top[, width, height])`,
   `ellipsePath(left, top[, width, height])` and `closePath()` build the current path, in pixels from the control's
   top left corner (a width or height left out reaches the control's edge; a `closePath()` right after another one
@@ -6377,8 +6378,8 @@ The dialog and each control have a `graphics` object
 - A path holds at most 1,024 points (an ellipse counts 32, a rectangle 4), and one dialog's drawings at most 4,096
   operations and 65,536 points; past these, drawing throws a `RangeError`, and `show()` throws one when filling the
   dialog's paths would take more than 67,108,864 steps. An `onDraw` that throws leaves its control in its own look:
-  the dialog still works, the error goes to the run's console once and the report lists it in `drawErrors` (at most
-  16). These limits are VectorCraft's own.
+  the window stays usable. The run's console prints up to 16 distinct drawing errors or notes per dialog or palette.
+  The dialog also lists those entries in its report's `drawErrors`. These limits are VectorCraft's own.
 
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
 which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`

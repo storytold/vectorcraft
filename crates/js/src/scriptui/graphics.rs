@@ -957,10 +957,7 @@ fn shown(i: &mut Interp, o: ObjId, win: ObjId) -> JsResult<bool> {
 /// Runs the `onDraw` of each visible element of the dialog `win` that has one. → what each drew,
 /// by element. An `onDraw` that throws gives its error; a limit or an internal fault ends the run.
 pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, Drawn>> {
-    if let Some(c) = i.script_ui.as_mut() {
-        c.draw_ops = 0;
-        c.draw_points = 0;
-    }
+    let outer_budget = i.script_ui.as_mut().map(|c| (std::mem::take(&mut c.draw_ops), std::mem::take(&mut c.draw_points)));
     let mark = i.temp_roots.len();
     let r = (|| {
         let all = elements(i, win)?;
@@ -968,7 +965,11 @@ pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, D
         let mut drawn = HashMap::new();
         for o in all {
             let f = i.get_value(&Value::Object(o), &key("onDraw"))?;
-            if !i.is_callable(&f) || !shown(i, o, win)? {
+            if !i.is_callable(&f) {
+                continue;
+            }
+            let shown = i.rooted(std::slice::from_ref(&f), |i| shown(i, o, win))?;
+            if !shown {
                 continue;
             }
             i.temp_roots.push(f.clone());
@@ -989,7 +990,10 @@ pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, D
                         c.draw_ops = ops;
                         c.draw_points = points;
                     }
-                    let mut message = i.describe(&v);
+                    let mut message = i.describe_prefix(&v, MAX_ERROR_BYTES);
+                    i.passing = Value::Undefined;
+                    i.throw_site = None;
+                    i.thrown_mark = None;
                     if message.len() > MAX_ERROR_BYTES {
                         let mut cut = MAX_ERROR_BYTES;
                         while !message.is_char_boundary(cut) {
@@ -1005,6 +1009,10 @@ pub(crate) fn run_draws(i: &mut Interp, win: ObjId) -> JsResult<HashMap<ObjId, D
         Ok(drawn)
     })();
     i.temp_roots.truncate(mark);
+    if let (Some(c), Some((ops, points))) = (i.script_ui.as_mut(), outer_budget) {
+        c.draw_ops = ops;
+        c.draw_points = points;
+    }
     r
 }
 

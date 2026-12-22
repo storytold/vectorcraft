@@ -75,6 +75,29 @@ fn show_returns_at_once_and_the_palette_stays_after_the_run() {
 }
 
 #[test]
+fn palette_draw_errors_reach_the_console_once_per_distinct_error() {
+    let mut s = one_doc();
+    let report = run(
+        &mut s,
+        "#targetengine drawing\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         b.onDraw = function () { throw new Error('initial drawing'); }; \
+         b.onClick = function () { b.onDraw = function () { throw new Error('changed drawing'); }; }; p.show();",
+    )
+    .unwrap();
+    let count = |report: &Value, error: &str| {
+        report["console"]["lines"].as_array().unwrap().iter().filter(|entry| entry.as_str().is_some_and(|line| line.contains(error))).count()
+    };
+    assert_eq!(count(&report, "initial drawing"), 1, "{report}");
+
+    let id = only_palette(&s);
+    let click = json!({"palette": id, "event": "click", "control": "Go"});
+    let report = s.execute("script.palette.event", &click).unwrap();
+    assert_eq!(count(&report, "changed drawing"), 1, "{report}");
+    let report = s.execute("script.palette.event", &click).unwrap();
+    assert_eq!(count(&report, "changed drawing"), 0, "{report}");
+}
+
+#[test]
 fn update_in_a_palette_s_handler_runs_and_the_palette_shows_the_last_value() {
     let mut s = one_doc();
     run(

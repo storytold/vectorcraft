@@ -1200,17 +1200,21 @@ pub(crate) struct Showing {
 /// The most different `onDraw` errors the report keeps for one dialog: VectorCraft's own limit.
 pub const MAX_DRAW_ERRORS: usize = 16;
 
-impl Showing {
-    /// Keeps the errors in `errors` it does not hold yet. → the ones it kept.
-    pub(crate) fn add_draw_errors(&mut self, errors: Vec<String>) -> Vec<String> {
-        let mut new = Vec::new();
-        for e in errors {
-            if self.draw_errors.len() < MAX_DRAW_ERRORS && !self.draw_errors.contains(&e) {
-                self.draw_errors.push(e.clone());
-                new.push(e);
-            }
+/// Keep up to the diagnostic limit, returning only messages added since the previous drawing.
+pub(crate) fn retain_draw_errors(kept: &mut Vec<String>, errors: Vec<String>) -> Vec<String> {
+    let mut new = Vec::new();
+    for e in errors {
+        if kept.len() < MAX_DRAW_ERRORS && !kept.contains(&e) {
+            kept.push(e.clone());
+            new.push(e);
         }
-        new
+    }
+    new
+}
+
+impl Showing {
+    pub(crate) fn add_draw_errors(&mut self, errors: Vec<String>) -> Vec<String> {
+        retain_draw_errors(&mut self.draw_errors, errors)
     }
 
     /// The report's record of the dialog, with its `answer`: the result of `show()`, `"stop"`,
@@ -1281,8 +1285,11 @@ fn palette_show(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let dialog = described(host, args)?;
     let id = palette_id(args.get(1));
     let grants = host.disk.borrow().own().to_string();
-    let shown = host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog);
-    shown.map(|id| Data::Number(id as f64)).map_err(HostError::Range)
+    let errors = dialog.draw_errors();
+    let id =
+        host.session.borrow_mut().script_palettes.show(id, &engine, (host.file.clone(), grants, &host.actions), dialog).map_err(HostError::Range)?;
+    report_palette_draw_errors(host, id, &engine, errors);
+    Ok(Data::Number(id as f64))
 }
 
 /// The palette `id`'s controls as a handler, `add()` or `update()` left them.
@@ -1290,9 +1297,19 @@ fn palette_update(host: &Host, args: &[Data]) -> Result<Data, HostError> {
     let engine = palette_engine(host)?.to_string();
     let dialog = described(host, args)?;
     if let Some(id) = palette_id(args.get(1)) {
-        host.session.borrow_mut().script_palettes.update(id, &engine, dialog);
+        let errors = dialog.draw_errors();
+        if host.session.borrow_mut().script_palettes.update(id, &engine, dialog) {
+            report_palette_draw_errors(host, id, &engine, errors);
+        }
     }
     Ok(Data::Undefined)
+}
+
+fn report_palette_draw_errors(host: &Host, id: u64, engine: &str, errors: Vec<String>) {
+    let new = host.session.borrow_mut().script_palettes.draw_errors(id, engine, errors);
+    for e in new {
+        host.write(&e, true);
+    }
 }
 
 /// A palette's `update()` in the script's own code asks whether the app draws the palette now
