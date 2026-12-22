@@ -2182,6 +2182,9 @@ mod tests {
         use vectorcraft_color::Paint;
         use vectorcraft_doc::{Appearance, live::EnvelopeOptions};
 
+        fn clip_group(n: &Node) -> Option<&Node> {
+            if n.clips() { Some(n) } else { n.children()?.iter().find_map(|c| clip_group(c)) }
+        }
         let dir = Folder::new("flatten-placed-envelope");
         let [(direct, direct_widths), (symbol, symbol_widths)] = [false, true].map(|symbol| {
             let mut source = Document::new(100.0, 50.0);
@@ -2213,8 +2216,18 @@ mod tests {
                     widths.push(stroke.width);
                 }
             });
-            (drawn_paths(&plain), widths)
+            // The 100 by 50 page is centered on (200, 150) at 160%. Its rectangle clips the file's art
+            // and paints nothing.
+            let page = clip_group(&plain).unwrap();
+            let (clip, shown) = page.children().and_then(|c| c.split_first()).unwrap();
+            assert!(clip.is_clipping_path() && clip.appearance.items.iter().all(|i| i.paint().is_none()));
+            let r = clip.geometric_bounds().unwrap();
+            assert!([r.x0, r.y0, r.x1, r.y1].iter().zip([120.0, 110.0, 280.0, 190.0]).all(|(a, b)| (a - b).abs() < 1e-6), "{r:?}");
+            let art: Vec<_> = shown.iter().flat_map(|c| drawn_paths(c)).collect();
+            assert_eq!(drawn_paths(&plain).len(), 1 + art.len(), "only the page's clipping path is outside the envelope's art");
+            (art, widths)
         });
+        // The two squares in the envelope.
         assert_eq!(direct.len(), 2);
         assert_eq!(symbol.len(), direct.len());
         for (a, b) in direct.iter().zip(&symbol) {
