@@ -10842,10 +10842,12 @@ around the art has opacity, a blend mode or isolation, or the clipping path has 
 the group holds only the art inside the clipping layer, drawn over the fill and over the art below in the same kind of
 layer as its own layers draw it (over nothing with `preserveAlpha`), and the art outside is flattened on its own.
 A layer among the targets stands for the objects in it and in its sublayers. The clipping path of a clipping layer stays
-as it is, except when it paints a fill, stroke or type frame with transparency and it and everything visible in the
-layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does, stops being a
-clipping layer, and keeps its hidden objects in a clip group with an unpainted copy of the path. A locked object in
-the layer, or a sublayer that is a template or prints differently from the layer, leaves the clipping path as it is.
+as it is, except when it paints a fill, stroke or type frame with transparency and it and all visible art in the
+layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
+a clipping layer. Its hidden objects and paths made into guides stay, those in its sublayers and groups too: they move
+to a clip group with an unpainted copy of the path and the layer's effects, above the flat art, so a hidden object
+that is shown again covers that art. Ruler guides stay in the layer. A locked object in the layer, or a sublayer that is
+a template or prints differently from the layer, leaves the clipping path as it is.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its

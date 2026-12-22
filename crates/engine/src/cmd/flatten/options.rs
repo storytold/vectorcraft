@@ -5,6 +5,7 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
+use super::super::variablecmds::settle_typing;
 use super::analysis::{draws_image, reach};
 use super::apply::{
     apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
@@ -311,6 +312,8 @@ impl FlattenOptions {
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.flattenTransparency";
     let o = s.flatten_options(p).map_err(|m| bad(C, m))?;
+    // The plan is made of the document with the typed text, which the edit applies it to.
+    settle_typing(s)?;
     let targets = target_roots(s, p)?;
     let revision = s.doc()?.revision;
     let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o))?;
@@ -328,11 +331,8 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, o: FlattenOptions) -> Result<Value> {
     let mut src = s.doc()?.doc.clone();
     let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
-    let roots = if clip_layers.is_empty() {
-        named.clone()
-    } else {
-        group_clip_layers(std::sync::Arc::make_mut(&mut src), named.clone(), &clip_layers).0
-    };
+    let roots =
+        if clip_layers.is_empty() { named.clone() } else { group_clip_layers(std::sync::Arc::make_mut(&mut src), named.clone(), &clip_layers).0 };
     if roots.is_empty() {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }

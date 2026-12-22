@@ -2995,16 +2995,16 @@ pub(super) fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &Flatt
 /// Move the visible art of each of `layers`, clipping layers of `d`, into a clip group with the
 /// clipping path of the layer, so that what the path paints is flattened with that art. The fills,
 /// strokes and effects of the layer move to that group, which they paint as they did the layer.
-/// Hidden objects go into a clip group of their own above it ([`take_hidden`]), with the layer's
-/// effects. A clipping sublayer stands in for a clip group that would hold layers. Ruler guides
-/// stay in the layer. → `roots` with each clip group in place of the objects moved into it, in
-/// paint order, and each clip group with its layer. The ids of the new objects depend on `d` and
-/// `layers` alone.
+/// Hidden objects and paths made into guides, which are not flattened, go into a clip group of their
+/// own above it ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for
+/// a clip group that would hold layers. Ruler guides stay in the layer. → `roots` with each clip
+/// group in place of the objects of its layer, in paint order, and each clip group with its layer.
+/// The ids of the new objects depend on `d` and `layers` alone.
 pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]) -> (Vec<NodeId>, Vec<(NodeId, NodeId)>) {
     let mut groups = vec![];
     for &id in layers {
         let Some(mut layer) = d.node(id).cloned() else { continue };
-        let hidden = take_hidden(d, &mut layer);
+        let unflattened = take_unflattened(d, &mut layer);
         let (guides, art): (Vec<_>, Vec<_>) =
             layer.children_mut().map(std::mem::take).unwrap_or_default().into_iter().partition(|c| c.is_ruler_guide());
         let clip_group = |id: NodeId, members: Vec<Arc<Node>>| {
@@ -3024,12 +3024,12 @@ pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[
         shown.appearance = layer.appearance.clone();
         groups.push((group.id, id));
         let mut children = vec![group];
-        if !hidden.is_empty() {
-            let mut group = clip_group(d.alloc_id(), hidden);
-            let hidden = Arc::make_mut(&mut group);
-            hidden.appearance = layer.appearance.clone();
-            hidden.appearance.items.clear();
-            hidden.appearance.contents_index = None;
+        if !unflattened.is_empty() {
+            let mut group = clip_group(d.alloc_id(), unflattened);
+            let rest = Arc::make_mut(&mut group);
+            rest.appearance = layer.appearance.clone();
+            rest.appearance.items.clear();
+            rest.appearance.contents_index = None;
             children.push(group);
         }
         children.extend(guides);
@@ -3041,28 +3041,28 @@ pub(super) fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[
             }
         }
     }
-    let made: HashSet<NodeId> = groups.iter().map(|(group, _)| *group).collect();
-    let outside = |id: &NodeId| d.ancestry(*id).is_some_and(|a| !a.iter().any(|a| made.contains(a)));
+    // The art of each layer is in its clip group, and the guide paths of the layer are not flattened.
+    let outside = |id: &NodeId| d.ancestry(*id).is_some_and(|a| !a.iter().any(|a| layers.contains(a)));
     let mut roots: Vec<NodeId> = roots.into_iter().filter(outside).chain(groups.iter().map(|(group, _)| *group)).collect();
     roots.sort_by_cached_key(|id| d.index_path(*id));
     (roots, groups)
 }
 
-/// Take the hidden objects out of `layer`, a layer or group of `d`, and out of its visible sublayers
-/// and groups → them, those of a sublayer or group in a copy of it. What clips them comes first: the
-/// unpainted outline of the clipping path of a clipping layer or clip group. Clipping paths and
-/// ruler guides stay.
-fn take_hidden(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
+/// Take the hidden objects and the paths made into guides, which would leave no flat art, out of
+/// `layer`, a layer or group of `d`, and out of its visible sublayers and groups → them, those of a
+/// sublayer or group in a copy of it. What clips them comes first: the unpainted outline of the
+/// clipping path of a clipping layer or clip group. Clipping paths and ruler guides stay.
+fn take_unflattened(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
     let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
-    let (mut kept, mut hidden) = (vec![], vec![]);
+    let (mut kept, mut unflattened) = (vec![], vec![]);
     for mut c in layer.children_mut().map(std::mem::take).unwrap_or_default() {
-        if !c.visible && !c.is_ruler_guide() && clip.as_ref().is_none_or(|clip| clip.id != c.id) {
-            hidden.push(c);
+        if (!c.visible || c.is_guide()) && !c.is_ruler_guide() && clip.as_ref().is_none_or(|clip| clip.id != c.id) {
+            unflattened.push(c);
             continue;
         }
         if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !c.is_compound_shape())) {
             let inner = Arc::make_mut(&mut c);
-            let members = take_hidden(d, inner);
+            let members = take_unflattened(d, inner);
             if !members.is_empty() {
                 let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();
                 let mut copy = d.reid(inner);
@@ -3077,7 +3077,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
                 if clips {
                     copy.appearance.items.clear();
                 }
-                hidden.push(Arc::new(copy));
+                unflattened.push(Arc::new(copy));
             }
         }
         kept.push(c);
@@ -3085,7 +3085,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
     if let Some(children) = layer.children_mut() {
         *children = kept;
     }
-    if let Some(clip) = clip.filter(|_| !hidden.is_empty()) {
+    if let Some(clip) = clip.filter(|_| !unflattened.is_empty()) {
         // Nothing to clip by hides the clipped art, as in the compositor.
         let (outline, rule) =
             effects::clip_outline(&clip).map_or((PathData::default(), FillRule::NonZero), |(path, rule)| (PathData::from_bezpath(&path), rule));
@@ -3094,9 +3094,9 @@ fn take_hidden(d: &mut Document, layer: &mut Node) -> Vec<Arc<Node>> {
             *r = rule;
         }
         path.set_clipping_path(true);
-        hidden.insert(0, Arc::new(path));
+        unflattened.insert(0, Arc::new(path));
     }
-    hidden
+    unflattened
 }
 
 fn sanitize_container_transparency(n: &mut Node) {

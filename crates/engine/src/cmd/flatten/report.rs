@@ -43,19 +43,21 @@ pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
     let editable = d.editable();
     let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
     // A clipping path stays where it clips, unless what it paints is flattened with all of its layer.
-    let clipped_by =
-        |id: NodeId| d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id));
-    // Whether everything that shows in `n` is a target, on layers that print alike.
+    let clipped_by = |id: NodeId| {
+        d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
+    };
+    // Whether all the visible art in `n` is a target, on layers that print alike. Guides are not art.
     fn all_targets(n: &Node, prints: bool, targets: &HashSet<NodeId>) -> bool {
         match &n.kind {
-            _ if n.is_ruler_guide() || !n.visible => true,
+            _ if n.is_guide() || !n.visible => true,
             NodeKind::Layer { children, printable, template, .. } => {
                 !template && *printable == prints && children.iter().all(|c| all_targets(c, prints, targets))
             }
             _ => targets.contains(&n.id),
         }
     }
-    // Locked objects are left alone, hidden ones too, which would move out of their containers.
+    // Locked objects are left alone, hidden ones and guide paths too, which would move out of their
+    // containers.
     let holds_locked = |n: &Node| {
         let mut locked = false;
         n.walk(&mut |c| locked |= c.locked && !c.is_ruler_guide());
