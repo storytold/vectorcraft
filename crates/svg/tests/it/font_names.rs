@@ -248,6 +248,18 @@ fn a_name_another_family_has_is_not_listed() {
     assert_eq!(css(FAMILY, "Block"), (format!("'Taketest Sans Block', TaketestSans-Block, '{FAMILY}', sans-serif"), None, vec![]));
 }
 
+/// A legacy family name that is another face's PostScript name leads to that other face.
+#[test]
+fn a_name_another_face_of_the_same_family_has_is_not_listed() {
+    const FAMILY: &str = "Sametest Sans";
+    let face = |style, legacy, postscript| FamilyStyle { style, legacy: (legacy, "Regular"), postscript, weight: 400, italic: false };
+    install(FAMILY, &[face("Inline", "SametestSans-Block", "SametestSans-Inline"), face("Block", "Sametest Sans Block", "SametestSans-Block")]);
+    let (names, slant, warnings) = css(FAMILY, "Inline");
+    assert_eq!((names, slant), (format!("SametestSans-Inline, '{FAMILY}', sans-serif"), None));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Sametest Sans Inline") && warnings[0].contains("only by its PostScript name"));
+}
+
 /// Without the face a list names, its text opens in the face's family and style when the family is
 /// installed. Any other list keeps its first family, for the missing font to be named: one whose
 /// family is missing too, and one of families, whose names can begin alike.

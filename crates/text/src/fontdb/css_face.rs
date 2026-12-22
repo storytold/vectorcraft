@@ -1,7 +1,6 @@
 //! Naming faces in CSS. A CSS font declaration gives a family with a weight, a slant and a width, and
 //! viewers pick the family's face nearest to them, so a style CSS has no word for (Skinny, Inline)
 //! needs a family name of its own: the face's legacy family name (name ID 1) or its PostScript name.
-//! Viewers may ignore PostScript names.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -18,8 +17,8 @@ use super::{Arc, FontDb, StringId};
 /// Why a CSS font declaration can lead to a different face ([`FontDb::css_face`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CssFaceGap {
-    /// Another face of the family has the same weight, slant and width, and neither the face's
-    /// legacy family name nor its PostScript name tells the two apart.
+    /// Another face of the family fits the weight, slant and width as well or better, and neither
+    /// the face's legacy family name nor its PostScript name tells the two apart.
     Shared,
     /// Only the PostScript name tells the face from another style of the family.
     PostscriptOnly,
@@ -232,7 +231,7 @@ impl FontDb {
     /// those lead to the face among the family's installed faces and import resolves the CSS style
     /// name without choosing another face. Otherwise the names are the face's
     /// legacy family name, when the declaration leads to the face among the faces sharing it, and
-    /// its PostScript name, each left out when it finds another family. A face that is italic though
+    /// its PostScript name, each left out when it finds another face. A face that is italic though
     /// its style name doesn't say so is asked for as italic when needed to identify it. When no
     /// legacy family name identifies the face and CSS matching alone cannot, a gap is reported,
     /// even when its PostScript name is listed. The requested font version supplies the names.
@@ -274,18 +273,21 @@ impl FontDb {
         }) {
             return CssFace { italic, ..plain };
         }
-        let finds_family = |name: &String| self.canonical(name, "").0.eq_ignore_ascii_case(&family);
+        let finds_face = |name: &str, slant| {
+            self.css_named_face(name, weight, slant, axes)
+                .is_some_and(|(found_family, style)| found_family.eq_ignore_ascii_case(&family) && norm(&style) == own)
+        };
         let mut names = Vec::new();
         let mut italic = italic || slants_unsaid;
-        if let Some(legacy) = target.legacy_family().filter(finds_family) {
+        if let Some(legacy) = target.legacy_family() {
             let sharing: Vec<&Member> = others.iter().filter(|m| m.legacy_family().is_some_and(|l| l.eq_ignore_ascii_case(&legacy))).collect();
-            if let Some(slant) = slants.iter().find(|i| leads(**i, &sharing)) {
+            if let Some(slant) = slants.iter().find(|i| leads(**i, &sharing) && finds_face(&legacy, **i)) {
                 italic = *slant;
                 names.push(legacy);
             }
         }
         let has_legacy = !names.is_empty();
-        if let Some(postscript) = target.postscript().filter(finds_family) {
+        if let Some(postscript) = target.postscript().filter(|name| finds_face(name, italic)) {
             let key = norm(&postscript);
             let shared = others.iter().any(|m| m.postscript().is_some_and(|p| norm(&p) == key));
             if !shared && !names.iter().any(|n: &String| n.eq_ignore_ascii_case(&postscript)) {
@@ -309,8 +311,9 @@ impl FontDb {
 
     /// The family and style of the installed face that a CSS declaration of family `name`, `weight`,
     /// `italic` and the Variable Font settings `axes` leads to when `name` is a face's PostScript
-    /// name, legacy family name or full name, as [`Self::css_face`] lists them. `None` for a
-    /// family's own name and for an unknown name.
+    /// name, legacy family name or full name. [`Self::css_face`] lists legacy family and PostScript
+    /// names. This function also accepts full names. `None` for a family's own name and for an
+    /// unknown name.
     pub fn css_named_face(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>) -> Option<(String, String)> {
         if self.composite_font(name).is_some() {
             return None;
