@@ -858,6 +858,52 @@ fn a_composite_font_of_an_installed_name_stays_in_its_own_document() {
     assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_none());
 }
 
+/// The pages of a PDF that File › Place and `clipboard.importPdf` read, and the SVG that
+/// `clipboard.importSvg` reads, are read in the installed fonts they name, also when the front
+/// document has a composite font of such a name.
+#[test]
+fn imported_pages_and_svg_are_read_in_installed_fonts_not_the_front_documents() {
+    const NAME: &str = "CF Clash Imported";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let mut s = session();
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab12", "size": 20, "font": NAME})).unwrap();
+    let pdf = vectorcraft_pdf::export(&s.doc().unwrap().doc, &vectorcraft_pdf::PdfOptions::uncompressed()).unwrap();
+    let opened = vectorcraft_pdf::open_pdf(&pdf, None).unwrap();
+    let opts = crate::cmd::fileio::LoadOptions::default();
+    // The family of the type read, and the version it names: only a version that the family and
+    // style don't lead to.
+    let fonts = |doc: &vectorcraft_doc::Document| {
+        let mut found = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_version.clone())));
+            }
+        });
+        found.dedup();
+        found
+    };
+    let page = || fonts(&crate::cmd::fileio::page_document(&pdf, 0, &opts).unwrap().0);
+    let opened_page = || fonts(&crate::cmd::fileio::opened_page_document(&pdf, &opened, 0, &opts).unwrap().0);
+    // A clip's type with a clip rule is read as outlines.
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><clipPath id="c"><text x="20" y="150" font-size="100" clip-rule="evenodd" font-family="{NAME}">Ab</text></clipPath><rect width="400" height="300" clip-path="url(#c)"/></svg>"##
+    );
+    let outlines = || {
+        let doc = crate::cmd::fileio::import_svg(&svg, None).unwrap().0;
+        assert!(fonts(&doc).is_empty(), "CONTROL: the clip is outlines");
+        vectorcraft_svg::export(&doc, &vectorcraft_svg::ExportOptions::default())
+    };
+    let installed = vec![(NAME.to_string(), None)];
+    assert_eq!(page(), installed, "CONTROL: read with no composite font of the name");
+    let drawn = outlines();
+    open_bytes(&mut s, &bytes);
+    assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_some(), "CONTROL: the front document has the composite font");
+    assert_eq!(page(), installed);
+    assert_eq!(opened_page(), installed);
+    assert_eq!(outlines(), drawn);
+}
+
 /// The font menus list a composite font once, ahead of the fonts, when an installed font has its
 /// name, without that font's styles, and Find Font's list names the type in it as available.
 #[test]
