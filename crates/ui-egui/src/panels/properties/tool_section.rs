@@ -112,6 +112,8 @@ pub(super) fn tool_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     super::section(tl!("Tool Options")).show(ui, |ui, _| {
         if let Some(kind) = LiquifyKind::parse(tool) {
             liquify_fields(app, ui, kind);
+        } else if tool == vectorcraft_tools::select_by_path::ID {
+            crate::dialogs::select_by_path_options::properties(app, ui);
         } else if SYMBOLISM.contains(&tool) {
             symbolism_fields(app, ui, tool);
         }
