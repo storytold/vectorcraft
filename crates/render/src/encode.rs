@@ -252,8 +252,15 @@ fn vp8_partition_at_limit(file: &[u8]) -> bool {
 /// groups, layers, type and images included), symbol instances by their art, and a Shaper group
 /// without effects of its own by the art it shows. Type, in groups, symbols and live objects too, is
 /// measured by the outlines of its letters and their strokes instead of its layout box, so blank
-/// type adds nothing. `None` when nothing would be drawn.
+/// type adds nothing. A layer's own fills, strokes and effects are measured without its template
+/// sublayers ([`Document::without_template_sublayers`]). `None` when nothing would be drawn.
 pub fn art_bounds(doc: &Document) -> Option<Rect> {
+    art_bounds_as_held(&doc.without_template_sublayers())
+}
+
+/// [`art_bounds`] of `doc` with the art of its template sublayers, which the effects of the layers
+/// that hold them read: what a file that writes template layers draws.
+pub fn art_bounds_as_held(doc: &Document) -> Option<Rect> {
     let symbols = doc.symbol_boxes();
     doc.layers.iter().fold(None, |acc, l| craft_geom::union_opt(acc, drawn_bounds(&symbols, l)))
 }
@@ -266,7 +273,7 @@ pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
     let r = doc.artboards.first().map(|a| a.rect).or_else(|| art_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
-    Some(Renderer::new().render_region(doc, r, scale, false))
+    Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
 }
 
 /// [`first_artboard`] as a PNG.

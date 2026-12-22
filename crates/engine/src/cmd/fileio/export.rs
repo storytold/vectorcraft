@@ -635,9 +635,9 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
-/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
-/// in the error when the selection contains no exportable artwork.
+/// artboard sized to its crop. Objects on template layers are not selected artwork. With `text`, the
+/// output holds the selected objects on one layer and omits enclosing clipping paths. `cmd` names
+/// the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
@@ -672,8 +672,8 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// measures for what it draws for them, their effects included ([`vectorcraft_render::export_bounds`];
 /// symbol instances are measured by their art, and type by its letters and their strokes), with
 /// what the layers and groups that hold them apply (a clipping group or layer is measured by its
-/// clip). Objects that are only blank type have the crop of their layout boxes. `None` when they
-/// have none.
+/// clip) and without the template sublayers in them ([`Document::without_template_sublayers`]).
+/// Objects that are only blank type have the crop of their layout boxes. `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }
@@ -682,16 +682,28 @@ pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::
 fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
     let layers = enclosed(doc, &keep, true);
-    let symbols = doc.symbol_boxes();
-    let bounds =
-        layers.iter().filter_map(|l| vectorcraft_render::export_bounds(&symbols, l)).reduce(|a, b| a.union(b)).or_else(|| layout_crop(doc, &layers));
+    let bounds = crop_of(doc, &layers, vectorcraft_render::export_bounds).or_else(|| layout_crop(doc, &layers));
     (layers, bounds)
 }
 
-/// The bounds of `layers` of `doc` with type measured by its layout box ([`vectorcraft_render::effect_bounds`]).
+/// The bounds of `layers`, taken from `doc` ([`enclosed`]), each measured by `measure`. A template
+/// layer that holds one of the objects shows it, so the crop empties template sublayers once the
+/// objects are in their layers.
+fn crop_of(
+    doc: &Document,
+    layers: &[Arc<Node>],
+    measure: impl Fn(&vectorcraft_doc::SymbolBoxes, &Node) -> Option<craft_geom::Rect>,
+) -> Option<craft_geom::Rect> {
+    let mut drawn = layers.to_vec();
+    Document::empty_template_sublayers(&mut drawn);
+    let filtered = doc.without_template_sublayers();
+    let symbols = filtered.symbol_boxes();
+    drawn.iter().filter_map(|l| measure(&symbols, l)).reduce(|a, b| a.union(b))
+}
+
+/// [`crop_of`] `layers` with type measured by its layout box ([`vectorcraft_render::effect_bounds`]).
 fn layout_crop(doc: &Document, layers: &[Arc<Node>]) -> Option<craft_geom::Rect> {
-    let symbols = doc.symbol_boxes();
-    layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b))
+    crop_of(doc, layers, vectorcraft_render::effect_bounds)
 }
 
 /// [`isolated`] for a picture shown in an object's box ([`Node::visual_bounds`]), which holds type
@@ -705,12 +717,28 @@ pub(crate) fn isolated_in_layout_box(doc: &Document, ids: &[NodeId], name: &str)
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
+/// The template sublayers that the crop leaves out keep their art here, for the editing data of the
+/// file: the writers leave them out of what they draw, except the legacy `.ai` one ([`for_format`]).
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
     let (layers, bounds) = isolated_art(doc, ids);
     let bounds = bounds?;
     let mut d = single_artboard(doc, bounds, name);
     d.layers = layers;
     Some((d, bounds))
+}
+
+/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
+/// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
+/// it is.
+pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Document> {
+    if !super::save::legacy_file(cmd, f, p) {
+        return None;
+    }
+    match doc.without_template_sublayers() {
+        Cow::Owned(d) => Some(d),
+        Cow::Borrowed(_) => None,
+    }
 }
 
 /// File → Export Selection: the selected objects alone, cropped to the bounds the renderer
@@ -738,7 +766,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&d, f.id, &without_artboards(&p))?;
+    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &without_artboards(&p))?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }

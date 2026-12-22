@@ -94,8 +94,10 @@ fn type_in_symbols_blends_and_clips_is_measured_by_its_letters() {
     let art = type_at(&mut d, 0.0, "HOME", style.clone());
     d.symbols.push(Symbol { dynamic: false, name: "Sign".into(), art: Arc::new(art) });
     let placed = NodeKind::SymbolInstance { symbol: "Sign".into(), xf: Affine::translate((60.0, 40.0)) * Affine::scale(0.8) };
-    let n = Node::new(d.alloc_id(), placed);
-    ends_with_the_paint(&holding(d, n), "a symbol instance");
+    let mut n = Node::new(d.alloc_id(), placed);
+    ends_with_the_paint(&holding(d.clone(), n.clone()), "a symbol instance");
+    n.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 80}), visible: true });
+    ends_with_the_paint(&holding(d, n), "a symbol instance with a geometry effect");
 
     let mut d = page();
     let keys = [60.0, 260.0].map(|x| Arc::new(type_at(&mut d, x, "HO", style.clone())));
