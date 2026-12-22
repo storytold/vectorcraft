@@ -197,6 +197,18 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
+        self.apply_op(w, hidden)?;
+        // Ending a placed file can read the EPS file it includes, whose own placed files are read
+        // the same way: only this small frame is on the stack for each.
+        if std::mem::take(&mut self.place_ended) {
+            self.end_place(hidden)?;
+        }
+        Ok(())
+    }
+
+    /// The operator `w`, but for the placed file it ends ([`Self::op`]).
+    #[inline(never)]
+    fn apply_op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
         if self.blend_record.is_some() {
             self.end_blend();
         }
@@ -450,7 +462,7 @@ impl<'a> Reader<'a> {
             // newer files: the version 7 form has no `%AI5_BeginPlace` before it. Before the art,
             // the setup's procedures run.
             "`" if self.place.is_some() || !self.frames.is_empty() => self.place_tick(&vals, hidden),
-            "~" if self.place.is_some() => self.end_place(hidden)?,
+            "~" if self.place.is_some() => self.place_ended = true,
             // Type in the legacy format.
             "To" => self.begin_text(&vals, hidden),
             "Tp" => self.begin_text_path(&vals),

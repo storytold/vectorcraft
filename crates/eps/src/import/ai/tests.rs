@@ -14669,7 +14669,7 @@ fn copies_of_a_multi_layer_mask_count_toward_the_limit() {
 fn read_names(body: &str, encoding: &str) -> Structure {
     let encoding = NameEncoding::from_label(encoding).unwrap();
     match super::read_in(stream(body).as_bytes(), true, encoding) {
-        Ok(s) => s,
+        Ok(s) => *s,
         Err(e) => panic!("{e}"),
     }
 }
