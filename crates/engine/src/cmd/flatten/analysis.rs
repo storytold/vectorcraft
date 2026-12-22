@@ -356,7 +356,9 @@ impl Scratch {
             // The caller carries the live object's own mask and effects from the placed object.
             art.extras_mut().mask = None;
             // The unlinked masks of symbol art are not bent, so the instances in them are still there.
-            effects::draw_mask_art(&self.doc, &mut art, &mut self.symbol_nodes_left);
+            if !effects::draw_mask_art(&self.doc, &mut art, &mut self.symbol_nodes_left) {
+                return None;
+            }
             effects::place_from_file(&mut art, xf, effect_scale);
         }
         Some((art, failed_bakes.into_inner()))
@@ -379,15 +381,27 @@ impl Scratch {
     /// Whether the opacity mask of `n` shows art that could not be baked before the current live
     /// object bent it. Masks are drawn whole, so [`Self::plain_in`] does not visit their art.
     fn mask_bake_failed(&self, n: &Node) -> bool {
-        !self.failed_bakes.is_empty() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && self.holds_failed_bake(&m.art))
+        !self.failed_bakes.is_empty() && n.extras().mask.as_ref().is_some_and(|m| !m.disabled && !self.failed_bake_bounds(&m.art, false).is_empty())
     }
 
-    fn holds_failed_bake(&self, n: &Node) -> bool {
-        n.visible
-            && n.opacity > 0.0
-            && (self.failed_bakes.contains(&n.id)
-                || self.mask_bake_failed(n)
-                || n.children().into_iter().flatten().any(|c| self.holds_failed_bake(c)))
+    /// Where `n` shows art that could not be baked, inside its clip groups. Art at 0% opacity shows
+    /// only in a knockout group (`parent_knockout`), where it removes the art below it.
+    fn failed_bake_bounds(&self, n: &Node, parent_knockout: bool) -> Vec<Rect> {
+        if !n.visible || (n.opacity <= 0.0 && !parent_knockout) {
+            return vec![];
+        }
+        if self.failed_bakes.contains(&n.id) || self.mask_bake_failed(n) {
+            return vectorcraft_render::painted_bounds(&self.doc, n).into_iter().collect();
+        }
+        let (clips, knockout) = (n.clips(), n.knocks_out(parent_knockout));
+        let shown = |(i, c): (usize, &Arc<Node>)| {
+            // A clipping path without paint gives only its region.
+            if clips && i == 0 && c.clip_paint().fill.is_none() && c.clip_paint().stroke.is_none() {
+                return vec![];
+            }
+            outline_bounds_in(&self.doc, n, c.id, self.failed_bake_bounds(c, knockout))
+        };
+        n.children().into_iter().flatten().enumerate().flat_map(shown).collect()
     }
 
     fn plain_inner(&mut self, n: &Node, output: Option<OutlineOutput<'_>>) -> Node {
@@ -2452,16 +2466,33 @@ mod tests {
         effects::place_from_file(&mut envelope, xf, 2.0);
         let mut sc = Scratch::new(d, Default::default());
         sc.placed_xf = xf;
+        let budget = sc.symbol_nodes_left;
 
         let plain = sc.plain(&envelope);
 
-        let (mut widths, mut instances) = (vec![], 0);
-        vectorcraft_doc::swatches::walk_with_masks(&plain, &mut |n| {
-            widths.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| s.width));
-            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
-        });
+        let contents = |plain: &Node| {
+            let (mut widths, mut instances) = (vec![], 0);
+            vectorcraft_doc::swatches::walk_with_masks(plain, &mut |n| {
+                widths.extend(n.appearance.stroke().filter(|s| !s.paint.is_none()).map(|s| s.width));
+                instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+            });
+            (widths, instances)
+        };
+        let (widths, instances) = contents(&plain);
         assert_eq!(instances, 0, "the mask holds the art the symbol draws");
         assert_eq!(widths, [6.0], "the 3 pt stroke in the mask is drawn at 200%");
+
+        let used = budget - sc.symbol_nodes_left;
+        sc.symbol_nodes_left = used;
+        assert_eq!(contents(&sc.plain(&envelope)), (vec![6.0], 0), "the art fits the limit exactly");
+        assert!(!sc.live_refused && sc.outline_error.is_none());
+
+        // The one object of the mask's symbol is past the limit, after the envelope's own art fits.
+        sc.symbol_nodes_left = used - 1;
+        let limited = sc.plain(&envelope);
+        assert!(sc.live_refused, "the art of the mask counts toward the limit");
+        assert!(matches!(limited.kind, NodeKind::Envelope { .. }));
+        assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(TOO_MANY_LIVE_OBJECTS));
     }
 
     #[test]
@@ -2492,6 +2523,15 @@ mod tests {
             sc.live_refused = false;
             sc.plain(&group);
             assert!(!sc.live_refused && sc.outline_error.is_none());
+            // After the first member of a clip group in a clipping path, nothing shows.
+            let region = black_square(&mut sc.doc, Rect::new(-10.0, -10.0, 10.0, 10.0));
+            let clip =
+                Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), group.children().unwrap()[0].clone()], clip: true });
+            group.opacity = 1.0;
+            group.children_mut().unwrap()[0] = Arc::new(clip);
+            sc.symbol_nodes_left = 100;
+            sc.plain(&group);
+            assert_eq!(sc.symbol_nodes_left, 100, "the envelope that the nested clip group clips is not evaluated");
             drawn_paths(&plain.children().unwrap()[0])
         });
         assert_eq!(shapes[0].len(), 2);
@@ -2747,6 +2787,43 @@ mod tests {
         let envelope = arched(&mut sc.doc, vec![placed], EnvelopeOptions { distort_linear_gradients: true, ..options });
         sc.plain(&envelope);
         assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), Some(crate::cmd::pathops::OUTLINE_TOO_COMPLEX));
+    }
+
+    #[test]
+    fn masks_report_only_the_failed_strokes_that_their_clip_groups_show() {
+        let mut sc = Scratch::new(Document::new(40.0, 40.0), Default::default());
+        let failed = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 10.0, 10.0));
+        sc.failed_bakes = BTreeSet::from([failed.id]);
+        for (region, shows) in [(Rect::new(5.0, 5.0, 30.0, 30.0), true), (Rect::new(20.0, 20.0, 30.0, 30.0), false)] {
+            let region = black_square(&mut sc.doc, region);
+            let clip = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(region), Arc::new(failed.clone())], clip: true });
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(clip, true)));
+            assert_eq!(sc.mask_bake_failed(&masked), shows);
+        }
+
+        // At 0% opacity the stroke shows only where a knockout group removes the art below it.
+        for (knockout, shows) in [(Knockout::Off, false), (Knockout::On, true)] {
+            let stroke = Node { opacity: 0.0, ..failed.clone() };
+            let group = Node { knockout, ..Node::group(sc.doc.alloc_id(), vec![Arc::new(stroke)]) };
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+            assert_eq!(sc.mask_bake_failed(&masked), shows, "{knockout:?}");
+        }
+
+        // The mask of a clipping path shows only when the path paints something.
+        for paints in [true, false] {
+            let mut clip = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            clip.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(failed.clone(), true)));
+            if !paints {
+                clip.appearance.items.clear();
+            }
+            let art = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            let group = Node::new(sc.doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let mut masked = black_square(&mut sc.doc, Rect::new(0.0, 0.0, 30.0, 30.0));
+            masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+            assert_eq!(sc.mask_bake_failed(&masked), paints, "a clipping path that paints: {paints}");
+        }
     }
 
     #[test]
