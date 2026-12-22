@@ -2552,7 +2552,7 @@ mod plate_cache_tests {
     /// An image check that finishes in the frame of a refused Print is announced once the dialog stays open.
     #[test]
     fn print_dialog_announces_a_damaged_image_after_print_is_refused() {
-        use super::super::tests_print::{hold_confirmation, is_open, linked_print_document, print_with_manual_jobs, pump};
+        use super::super::tests_print::{hold_confirmation, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
 
         let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
         let captured = downloads.clone();
@@ -2565,7 +2565,8 @@ mod plate_cache_tests {
         };
         let (mut app, _jobs) = print_with_manual_jobs(services);
         let dir = vectorcraft_testkit::TempDir::new("print-refused-damaged-image");
-        linked_print_document(&mut app, &dir);
+        // The preview watches a linked file only when the document holds a reduced copy of its image.
+        reopen_linked_print_preview(&mut app, &dir);
         let (id, png) = place_png(&mut app, 31, 17);
         app.run("file.print", json!({})).unwrap();
         pump(&mut app);
