@@ -70,12 +70,28 @@ pub(crate) fn read_fonts(path: &Path) -> Vec<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_fonts_within(path: &Path, max_len: u64) -> (Vec<Vec<u8>>, u64, bool) {
     let max_len = max_len.min(MAX_FORK);
-    let Some(fork) = read_fork_within(path, max_len.saturating_add(1)) else { return (vec![], 0, false) };
+    read_fork_within(path, max_len.saturating_add(1)).map(|fork| fonts_of(&fork, max_len)).unwrap_or_default()
+}
+
+/// [`read_fonts_within`] for the open resource fork `fork`, from its start.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fonts_within(mut fork: &std::fs::File, max_len: u64) -> (Vec<Vec<u8>>, u64, bool) {
+    use std::io::{Read, Seek};
+    let max_len = max_len.min(MAX_FORK);
+    let mut data = Vec::new();
+    let read = fork.rewind().and_then(|()| fork.take(max_len.saturating_add(1)).read_to_end(&mut data));
+    read.map(|_| fonts_of(&data, max_len)).unwrap_or_default()
+}
+
+/// The fonts of a resource fork read as `fork`, with its length: no fonts, and true, when it is
+/// longer than `max_len`.
+#[cfg(not(target_arch = "wasm32"))]
+fn fonts_of(fork: &[u8], max_len: u64) -> (Vec<Vec<u8>>, u64, bool) {
     let n = fork.len() as u64;
     if n > max_len {
         return (vec![], n, true);
     }
-    (sfnt_resources(&fork).into_iter().map(<[u8]>::to_vec).collect(), n, false)
+    (sfnt_resources(fork).into_iter().map(<[u8]>::to_vec).collect(), n, false)
 }
 
 /// Whether the file at `path` is a suitcase font: nothing in its data fork and something in its

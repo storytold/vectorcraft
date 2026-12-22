@@ -25,7 +25,7 @@ use craft::ui::display::{Shade, Text};
 use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
-use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
+use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetRowMenu, PresetState};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::edit::watch_gestures;
@@ -43,6 +43,7 @@ use vectorcraft_tools::distort::perspective::{GridDefinition, Rgb};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
 use crate::panels::label_or_name;
+use crate::panels::rename_key::fixed_presets;
 
 /// The dialog kind of Define Perspective Grid.
 pub const KIND: &str = "perspectiveGrid";
@@ -430,8 +431,9 @@ impl Pass<'_> {
         }
         let current = draft.matched(self.presets);
         Row::new().id_salt("preset").show(ui, |ui, _| {
-            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &PresetSource::listed(self.rows), Bind::bound(picker))
+            let shown = PresetPicker::new(word("Preset:"), Bind::given(current.clone()), &fixed_presets(self.rows), Bind::bound(picker))
                 .placeholder(CUSTOM)
+                .row_menu(PresetRowMenu::Off)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
                 *draft = GridDraft { def: preset.clone(), scale_row: ScaleRow::AtOtherRatios, write: draft.write, writes: [0; 2] };

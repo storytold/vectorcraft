@@ -16,7 +16,7 @@ use vectorcraft_pdf::Overprint;
 use craft::ui::contract::{Bind, TooltipSpec};
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, HostedPdfExport, Param, ParamDialog, ParamKind, ParamResult};
-use craft::ui::patterns::presets::{NamedPresetEvent, PresetFns, PresetPicker, PresetRow, PresetSource};
+use craft::ui::patterns::presets::{NamedPresetEvent, PresetFns, PresetPicker, PresetRow, PresetRowMenu, PresetSource};
 use craft::ui::runtime::env::{Env, UnitKind};
 use craft::ui::value_drag::SliderScale;
 
@@ -173,8 +173,11 @@ pub(crate) fn preset_rows(app: &VectorcraftApp) -> PresetRows {
 pub(crate) fn preset_picker(ui: &mut egui::Ui, fields: &mut DialogFields, key: &str, presets: &[(String, String)], custom: bool) -> egui::Response {
     let current = if custom { None } else { fields.text(key).map(str::to_string) };
     let mut value = current.clone();
-    let source = PresetSource::new(presets, PresetFns::new(name_rows));
-    let out = PresetPicker::new(tl!("Preset:"), Bind::bound(&mut value), &source, Bind::kept()).placeholder(tl!("[Custom]")).show(ui);
+    let source = PresetSource::new(presets, PresetFns::new(name_rows).can_rename(|_, _| false).can_delete(|_, _| false));
+    let out = PresetPicker::new(tl!("Preset:"), Bind::bound(&mut value), &source, Bind::kept())
+        .placeholder(tl!("[Custom]"))
+        .row_menu(PresetRowMenu::Off)
+        .show(ui);
     if value != current
         && let Some(name) = value
     {
