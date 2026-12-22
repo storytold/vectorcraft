@@ -19,6 +19,17 @@ use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, toler
 /// it takes along a whole subpath.
 const MAX_STEPS: f64 = 1024.0;
 
+/// The most outline anchors one calligraphic or bristle stroke keeps across all its tracks and
+/// strands: the same figure as a brushed stroke's art budget (`MAX_ANCHORS` in `warp`). A track at
+/// its own sampling cap sweeps about two thousand anchors, so only a path of hundreds of
+/// thousands of subpaths reaches it, and the strands past it are left out.
+const MAX_OUTLINE_ANCHORS: usize = 2_000_000;
+
+/// Anchors in `subs`.
+fn anchors_in(subs: &[SubPath]) -> usize {
+    subs.iter().map(|s| s.anchors.len()).sum()
+}
+
 /// An elliptical nib.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Nib {
@@ -145,6 +156,20 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
+/// `sweep` of each track, stopping once the outlines kept pass [`MAX_OUTLINE_ANCHORS`].
+fn swept<'a>(tracks: impl Iterator<Item = &'a Track>, sweep: impl Fn(&Track) -> Vec<SubPath>) -> Vec<SubPath> {
+    let (mut subs, mut anchors) = (vec![], 0usize);
+    for t in tracks {
+        if anchors >= MAX_OUTLINE_ANCHORS {
+            break;
+        }
+        let made = sweep(t);
+        anchors = anchors.saturating_add(anchors_in(&made));
+        subs.extend(made);
+    }
+    subs
+}
+
 pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let mut rng = Rng::new(seed);
     let base = randomized(c, &mut rng);
@@ -159,12 +184,12 @@ pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: 
             size * round / 100.0
         });
         let width = narrowest[0].min(narrowest[1]) * weight;
-        tracks(bp, tolerance(width)).iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
+        swept(tracks(bp, tolerance(width)).iter(), |t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25))))
     } else {
         let [angle, round, size] = base;
         let nib = Nib::new(angle, round / 100.0, size * weight);
         // Flattened for the stroke's narrowest width, the nib's minor axis.
-        tracks(bp, tolerance(size * weight * round / 100.0)).iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
+        swept(tracks(bp, tolerance(size * weight * round / 100.0)).iter(), |t| sweep(t, &|_| nib, None))
     };
     if subs.is_empty() {
         return vec![];
@@ -285,9 +310,14 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
         || stroke.bearing.as_ref().is_some_and(|p| varies(&p.points))
         || stroke.rotation.as_ref().is_some_and(|p| varies(&p.points));
     let mut out = vec![];
+    let mut anchors = 0usize;
     for t in tracks(bp, tolerance(size)) {
         let l = t.len();
         for k in 0..strands {
+            // Every strand's outline is kept, so the strands past the stroke's budget are left out.
+            if anchors >= MAX_OUTLINE_ANCHORS {
+                return out;
+            }
             // Round tips concentrate strands near the centre; flat tips spread them evenly.
             let lane = (k as f64 + 0.5) / strands as f64 * 2.0 - 1.0;
             let off = if flat { lane } else { lane.signum() * lane.abs().powf(1.4) } * size / 2.0 + rng.range(-wobble, wobble) * size * 0.08;
@@ -324,6 +354,7 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             if subs.is_empty() {
                 continue;
             }
+            anchors = anchors.saturating_add(anchors_in(&subs));
             let mut n = filled(PathData::new(subs), &stroke.paint);
             n.opacity = (opacity * rng.range(0.7, 1.0) as f32).clamp(0.0, 1.0);
             out.push(n);
