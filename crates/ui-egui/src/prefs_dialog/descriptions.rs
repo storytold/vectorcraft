@@ -419,6 +419,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "addToolMenuBeside",
         "The Add Tool… menu of a toolbar you made opens beside the toolbar so it does not cover the toolbar, on the side with more room when it does not fit after it, and under or over the + button when it fits on neither side; off, it opens under the + button.",
     ),
+    (
+        "addToolSubmenus",
+        "The Add Tool… menu of a toolbar you made lists its tools in an Add Tool submenu, beside Add Command and Add Menu Item; off, the menu lists the tools itself.",
+    ),
     ("uiToolIcons", "The pictures the tools are shown with: Classic, the tool icons of version 0.24, or Current."),
     (
         "openDocumentsAsTabs",

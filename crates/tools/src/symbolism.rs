@@ -230,9 +230,16 @@ impl Tool for SymbolismTool {
     fn busy(&self) -> bool {
         self.active
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        self.hover = Some(p);
+        match ev.kind {
+            PointerKind::Move | PointerKind::Down | PointerKind::Drag => self.hover = Some(p),
+            PointerKind::Up => self.hover = None,
+            _ => {}
+        }
         let sample = (p, f64::from(ev.pressure).clamp(0.0, 1.0));
         match ev.kind {
             PointerKind::Down => {
@@ -496,6 +503,9 @@ impl Tool for BrushPaintTool {
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         self.inner.overlays(cx)
+    }
+    fn hover_ended(&mut self, cx: &ToolContext) {
+        self.inner.hover_ended(cx);
     }
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         self.inner.cursor(cx, p, m)
@@ -781,6 +791,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
+        t.hover_ended(&cx);
+        assert!(rings(&t).is_empty(), "brush and intensity rings clear when the pointer leaves the canvas");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 55.0, 50.0));
+        assert!(!rings(&t).is_empty(), "rings are visible during the stroke");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
+        assert!(rings(&t).is_empty(), "the stroke's release clears the rings");
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
+            assert!(rings(&t).is_empty(), "a release's multi-click event does not restore hover");
+        }
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
+        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
         t.set_option("intensity", &json!(10));
         assert_eq!(rings(&t), [(80.0, false)]);
         t.set_option("intensity", &json!(2));
@@ -792,6 +815,26 @@ mod tests {
         let mut t = SymbolismTool::new("symbolSprayer");
         t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
         assert_eq!(rings(&t), [(80.0, false)]);
+    }
+
+    #[test]
+    fn paintbrush_bristle_tip_clears_when_hover_ends() {
+        let (mut doc, _) = doc_with_rect();
+        doc.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Bristle Flat Fan"));
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = BrushPaintTool::default();
+        let hover = PointerEvent {
+            pen: Some(crate::PenPose { tilt: Some([30.0, 0.0]), rotation: Some(0.0), wheel: None }),
+            ..PointerEvent::new(PointerKind::Move, 100.0, 50.0)
+        };
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty());
+        tool.pointer(&context, &hover);
+        assert!(!tool.overlays(&context).is_empty());
     }
 
     #[test]
