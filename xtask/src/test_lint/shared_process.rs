@@ -749,6 +749,9 @@ mod tests {
         )
     }
 
+    /// A guard that starts the test again in a process of its own, marked by a variable.
+    const STARTS_CHILD: &str = "    if std::env::var_os(CHILD).is_none() {\n        assert!(Command::new(std::env::current_exe().unwrap()).arg(NAME).env(CHILD, \"1\").status().unwrap().success());\n        return;\n    }\n";
+
     /// `with_active` holds only for its own thread, so the assigned profile reaches other tests.
     #[test]
     fn a_profile_assigned_beside_other_tests_is_found() {
@@ -759,33 +762,11 @@ mod tests {
         let nested = assigning("    if crate::tests::in_own_process(\"tests::t\") {\n").replace("    });\n}\n", "    });\n    }\n}\n");
         assert!(colors(&nested).is_empty());
         assert_eq!(colors(&nested.replace("if crate", "if !crate")).len(), 1);
-        let child = "    if std::env::var_os(CHILD).is_none() {\n        assert!(Command::new(std::env::current_exe().unwrap()).arg(NAME).env(CHILD, \"1\").status().unwrap().success());\n        return;\n    }\n";
+        let child = STARTS_CHILD;
         assert!(colors(&assigning(child)).is_empty());
         let unmarked = |condition: &str, child: &str| colors(&assigning(&child.replace("if std::env::var_os(CHILD).is_none()", condition))).len();
         assert_eq!(unmarked("if skipped()", child), 1, "the branch reads no marker of the child");
         assert_eq!(unmarked("if std::env::var_os(CHILD).is_none() && skipped()", child), 1, "another condition decides");
-        let args = child.replace("std::env::var_os(CHILD).is_none()", "!std::env::args().any(|a| a == NAME)").replace(".env(CHILD, \"1\")", "");
-        assert!(colors(&assigning(&args)).is_empty(), "an argument marks the child");
-        let braced = args.replace("|a| a == NAME", "|a| { a == NAME }");
-        assert!(colors(&assigning(&braced)).is_empty(), "a closure with a block of its own");
-        let braced_else = braced.replace("if !std", "if std").replace("NAME }) {\n", "NAME }) {\n        run();\n    } else {\n");
-        assert!(braced_else.contains("} else {") && colors(&assigning(&braced_else)).is_empty(), "the `else` after such a closure");
-        assert_eq!(colors(&assigning(&braced.replace("NAME })", "NAME || skipped() })"))).len(), 1, "another condition in the closure");
-        for body in ["if cfg!(windows) { true } else { a == NAME }", "let _ = a == NAME; true", "match a { _ => a == NAME }"] {
-            assert_eq!(colors(&assigning(&braced.replace("a == NAME", body))).len(), 1, "the comparison does not decide alone: {body}");
-        }
-        assert!(colors(&assigning(&args.replace("NAME", "marker"))).is_empty(), "an argument bound by `let`");
-        assert_eq!(colors(&assigning(&args.replace("== NAME", "== marker"))).len(), 1, "another argument");
-        for (from, to) in [("a == NAME", "a == \"--child\""), ("a == NAME", "a == OTHER"), (".arg(NAME)", ".arg(\"tests::t\")")] {
-            assert_eq!(colors(&assigning(&args.replace(from, to))).len(), 1, "the child is not given the argument: {to}");
-        }
-        let literal = args.replace("a == NAME", "a == \"--child\"").replace(".arg(NAME)", ".args([\"--exact\", \"--child\"])");
-        assert!(colors(&assigning(&literal)).is_empty(), "one of a list of arguments");
-        assert_eq!(colors(&assigning(&child.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the child is given another variable");
-        let value = child.replace("var_os(CHILD).is_none()", "var(CHILD).as_deref() != Ok(\"1\")");
-        assert!(colors(&assigning(&value)).is_empty(), "the value of the variable");
-        assert_eq!(colors(&assigning(&value.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the same value of another variable");
-        assert!(colors(&assigning(&child.replace("CHILD", "marker"))).is_empty(), "a name bound by `let`");
         let otherwise = child.replace("is_none() {\n", "is_some() {\n        run();\n    } else {\n");
         assert!(colors(&assigning(&otherwise)).is_empty(), "the child starts in the `else`");
         assert_eq!(
@@ -818,6 +799,34 @@ mod tests {
             assert!(colors(&shared.replace(from, to)).is_empty(), "{to}");
         }
         assert!(found("crates/x/tests/color_settings.rs", &shared, "shared-color").is_empty(), "a binary of its own");
+    }
+
+    /// The condition reads the variable or argument that the child is given, by the same name.
+    #[test]
+    fn the_child_is_given_the_marker_that_the_condition_reads() {
+        let child = STARTS_CHILD;
+        let args = child.replace("std::env::var_os(CHILD).is_none()", "!std::env::args().any(|a| a == NAME)").replace(".env(CHILD, \"1\")", "");
+        assert!(colors(&assigning(&args)).is_empty(), "an argument marks the child");
+        let braced = args.replace("|a| a == NAME", "|a| { a == NAME }");
+        assert!(colors(&assigning(&braced)).is_empty(), "a closure with a block of its own");
+        let braced_else = braced.replace("if !std", "if std").replace("NAME }) {\n", "NAME }) {\n        run();\n    } else {\n");
+        assert!(braced_else.contains("} else {") && colors(&assigning(&braced_else)).is_empty(), "the `else` after such a closure");
+        assert_eq!(colors(&assigning(&braced.replace("NAME })", "NAME || skipped() })"))).len(), 1, "another condition in the closure");
+        for body in ["if cfg!(windows) { true } else { a == NAME }", "let _ = a == NAME; true", "match a { _ => a == NAME }"] {
+            assert_eq!(colors(&assigning(&braced.replace("a == NAME", body))).len(), 1, "the comparison does not decide alone: {body}");
+        }
+        assert!(colors(&assigning(&args.replace("NAME", "marker"))).is_empty(), "an argument bound by `let`");
+        assert_eq!(colors(&assigning(&args.replace("== NAME", "== marker"))).len(), 1, "another argument");
+        for (from, to) in [("a == NAME", "a == \"--child\""), ("a == NAME", "a == OTHER"), (".arg(NAME)", ".arg(\"tests::t\")")] {
+            assert_eq!(colors(&assigning(&args.replace(from, to))).len(), 1, "the child is not given the argument: {to}");
+        }
+        let literal = args.replace("a == NAME", "a == \"--child\"").replace(".arg(NAME)", ".args([\"--exact\", \"--child\"])");
+        assert!(colors(&assigning(&literal)).is_empty(), "one of a list of arguments");
+        assert_eq!(colors(&assigning(&child.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the child is given another variable");
+        let value = child.replace("var_os(CHILD).is_none()", "var(CHILD).as_deref() != Ok(\"1\")");
+        assert!(colors(&assigning(&value)).is_empty(), "the value of the variable");
+        assert_eq!(colors(&assigning(&value.replace(".env(CHILD,", ".env(OTHER,"))).len(), 1, "the same value of another variable");
+        assert!(colors(&assigning(&child.replace("CHILD", "marker"))).is_empty(), "a name bound by `let`");
     }
 
     #[test]
