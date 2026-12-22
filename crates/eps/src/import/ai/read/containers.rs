@@ -51,7 +51,7 @@ impl<'a> Reader<'a> {
     /// Close the innermost frame, which must be of the kind `is` accepts.
     pub(super) fn close(&mut self, what: &str, is: impl Fn(&Kind) -> bool) -> Result<Frame, String> {
         match self.frames.last() {
-            Some(f) if is(&f.kind) => self.frames.pop().ok_or_else(|| format!("`{what}` closes nothing")),
+            Some(f) if is(&f.kind) => self.pop_frame().ok_or_else(|| format!("`{what}` closes nothing")),
             _ => Err(format!("`{what}` closes something it didn't open")),
         }
     }
@@ -624,7 +624,7 @@ impl<'a> Reader<'a> {
         if !matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return Ok(());
         }
-        let Some(f) = self.frames.pop() else { return Ok(()) };
+        let Some(f) = self.pop_frame() else { return Ok(()) };
         let depth = self.frames.len();
         // A block left open ends with its dictionary, and envelopes still waiting in it keep their
         // drawn art: nothing after the dictionary is theirs.

@@ -5362,11 +5362,34 @@ fn text_that_was_never_updated_with_no_art_is_noted() {
     for object in ["/ArtLegacyText :\n1 /Version ,\n;\n".to_string(), never_updated(""), never_updated("u\nU\n")] {
         let r = read_ok(&layer(&format!("{object}{square}")));
         assert_eq!(r.warnings, [read::LEGACY_TEXT_LEFT_OUT], "{object}");
-        assert!(art(&r.doc).iter().any(|n| matches!(n.kind, NodeKind::Path { .. })), "{object}");
+        let a = art(&r.doc);
+        assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Path { .. })), "{object}: {a:#?}");
         // One that doesn't show is with what is left out of art that doesn't.
         let r = read_ok(&layer(&format!("1 Xw\n{object}0 Xw\n{square}")));
         assert!(r.warnings.is_empty() && r.hidden_unread.contains("text of an older format version"), "{object}: {:?}", r.warnings);
+        assert_eq!(art(&r.doc).len(), 1, "{object}");
     }
+}
+
+/// Nothing stands for such text with no art in its group: a clipping path after it still clips, type
+/// before it still does, and an empty group of the file's stays.
+#[test]
+fn text_that_was_never_updated_with_no_art_leaves_no_object_in_its_group() {
+    let square = format!("{RED}{}f\n", rect_path(0.0, 0.0, 10.0, 10.0));
+    let clipper = format!("{}h W n\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let none = never_updated("");
+    let a = art(&read_ok(&layer(&format!("q\n{none}{square}{none}{clipper}{none}Q\n"))).doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{group:#?}") };
+    let clipping: Vec<_> = children.iter().map(|n| matches!(n.kind, NodeKind::Path { clipping: true, .. })).collect();
+    assert_eq!(clipping, [true, false], "{children:#?}");
+    let r = read_ok(&layer(&format!("q\n{square}{}{none}Q\n", slot_object(4))));
+    let a = art(&r.doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    let [_, text] = group.children().unwrap().as_slice() else { panic!("{group:#?}") };
+    assert_eq!(r.type_clips.get(&group.id), Some(&text.id));
+    let a = art(&read_ok(&layer(&format!("{square}u\n{none}U\nu\nU\n"))).doc);
+    assert_eq!(a.iter().map(|n| n.children().map(Vec::len)).collect::<Vec<_>>(), [None, Some(0), Some(0)], "{a:#?}");
 }
 
 #[test]
@@ -14768,6 +14791,14 @@ fn a_multi_layer_mask_cannot_cross_the_end_of_text_that_was_never_updated() {
     let body = format!("{}{block}u\nu\n{}MB\nU\nU\n{END7}", begin7("A", 1), masked(30.0));
     let e = read(mask_stream7(&body).as_bytes()).unwrap_err();
     assert_eq!(e, "a group crosses a multi-layer mask");
+}
+
+#[test]
+fn text_that_was_never_updated_with_no_art_is_not_masked_by_a_multi_layer_mask() {
+    let none = never_updated("");
+    let body = format!("{}{}{none}{END7}{}{none}{}MB\n{END7}", begin7("A", 1), mask_start(), begin7("B", 1), masked(30.0));
+    let trees: Vec<_> = layer_trees(&read7(&body).doc).into_iter().map(|(_, t, _)| t).collect();
+    assert_eq!(trees, ["", "k[c p]"]);
 }
 
 /// A clipping path painted among the masked objects clips its whole layer, as outside a mask.

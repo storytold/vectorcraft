@@ -95,12 +95,14 @@ impl Reader<'_> {
     /// its place, hidden and locked as the object is. One group, text object or compound path with no
     /// transparency of its own is the object itself.
     /// Other art, and none, goes into a group, so that the name, the opacity mask and the transparency
-    /// written after the dictionary are those of the whole and not of what is before it. Clipping
+    /// written after the dictionary are those of the whole and not of what is before it. The group of
+    /// an object with no art goes when the container around it closes ([`Self::pop_frame`]). Clipping
     /// paths stay where they clip what is around the object. When more than one node stays in place,
     /// a name, mask or transparency after the object is not kept.
     pub(super) fn legacy_text(&mut self, children: Vec<Node>, clips: Vec<usize>) -> Result<(), String> {
         let hidden = self.obj_hidden;
-        if !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id)) {
+        let left_out = !children.iter().any(|n| holds_art(n) || self.unread.last().is_some_and(|(id, _)| *id == n.id));
+        if left_out {
             self.legacy_text_left_out(hidden);
         }
         // A text object is an empty group until its type is put in it.
@@ -122,6 +124,9 @@ impl Reader<'_> {
             }
             art = vec![group];
         }
+        if left_out {
+            self.legacy_left_out.extend(art.iter().map(|n| n.id));
+        }
         for n in &mut art {
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
@@ -136,6 +141,24 @@ impl Reader<'_> {
         self.layer_state = None;
         (self.mesh_undo, self.container_undo) = (None, None);
         Ok(())
+    }
+
+    /// Take the innermost frame off, without the groups that stood for such text with no art: what
+    /// is written after one, up to here, is its own.
+    pub(super) fn pop_frame(&mut self) -> Option<Frame> {
+        let mut f = self.frames.pop()?;
+        if self.legacy_left_out.is_empty() {
+            return Some(f);
+        }
+        let gone: Vec<usize> = f.children.iter().enumerate().filter(|(_, n)| self.legacy_left_out.contains(&n.id)).map(|(i, _)| i).collect();
+        if !gone.is_empty() {
+            f.children.retain(|n| !self.legacy_left_out.contains(&n.id));
+            for clip in &mut f.clips {
+                let at = *clip;
+                *clip = at - gone.partition_point(|i| *i < at);
+            }
+        }
+        Some(f)
     }
 
     /// A clipping text paints nothing, so its own transparency stays. Keep the other state of

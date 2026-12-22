@@ -4367,7 +4367,7 @@ fn text_that_was_never_updated_opens_as_type() {
     let object = |art: &str| format!("/ArtLegacyText :\n1 /Version ,\n/Data ,\n%,u@!!/MSk8~>\nX=\n{art}X+\n /AI11TextFrameGroup ,\n;\n");
     let body = object(&format!("0 A\nu\n{}{}\nU\n", text_object(1), square(50, 50))) + &object(&text_object(0));
     let (d, notes) = crate::ai_alone(&private(&native_with_text(&layer("Art", true, &body), &doc))).unwrap();
-    assert_eq!(kinds(&d.layers[0]), ["group", "text"], "{notes:?}");
+    assert_eq!(kinds(&d.layers[0]), ["group[2]", "text"], "{notes:?}");
     let group = &d.layers[0].children().unwrap()[0];
     assert_eq!(kinds(group), ["text", "path"], "{notes:?}");
     assert_eq!((text_of(group)[0].plain_text(), text_of(&d.layers[0])[0].plain_text()), ("Mid".into(), "Hi there".into()));
