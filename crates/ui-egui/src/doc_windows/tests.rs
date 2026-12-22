@@ -191,7 +191,8 @@ fn tab_menu_opens_by_where_the_secondary_button_was_released() {
     let tab = tab_at(&shapes, &app.session.documents()[0].title());
     let room = pos2(strip(&ctx).right() - 20.0, tab.y);
     let mut release_then_move = |at: Pos2, to: Pos2| {
-        let secondary = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        let secondary =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
         frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at), secondary(true)]);
         frame(&mut app, &ctx, vec![secondary(false), egui::Event::PointerMoved(to)]);
         frame(&mut app, &ctx, vec![]);
