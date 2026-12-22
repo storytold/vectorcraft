@@ -77,7 +77,8 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
     let mut best: Option<(OpenEnd, f64, bool)> = None;
     cx.doc.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
-        if !editable(n.id) {
+        let mut open = path.subpaths.iter().filter(|sp| !sp.closed).peekable();
+        if open.peek().is_none() || !editable(n.id) {
             return;
         }
         // In isolation mode, only art inside the isolated node.
@@ -86,7 +87,7 @@ fn open_end(cx: &ToolContext, p: Point) -> Option<OpenEnd> {
             return;
         }
         let chosen = chain.iter().any(|id| cx.selection.objects.contains(id));
-        for sp in path.subpaths.iter().filter(|sp| !sp.closed) {
+        for sp in open {
             let ends = [false, true].map(|at_first| end_of(sp, at_first));
             let near = match ends {
                 [Some(last), Some(first)] => Some(if last.at.distance(p) <= first.at.distance(p) { last } else { first }),

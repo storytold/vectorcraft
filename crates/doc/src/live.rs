@@ -61,13 +61,13 @@ pub(crate) use envelope::type_ink_inputs;
 pub use envelope::{
     EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
     envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
-    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, warp_grid,
+    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
 };
 pub use expand::{
-    DepthOutliner, Hooks, MAX_GENERATED, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
+    DepthOutliner, Hooks, MAX_GENERATED, MAX_HOOK_DEPTH, Outliner, PatternTiles, affine_near, charge_generated, expand_deep, expand_deep_hooks,
     expand_deep_mounted_hooks, expand_live, expand_live_hooks, expand_live_with, expanded_group, expanded_group_bounded, expanded_group_charged,
-    expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged, is_drawn_live, is_live, mesh_piece_nodes, mesh_quad_nodes,
-    mesh_warp_cost, mesh_warp_image, reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
+    expanded_group_hooks, expanded_group_with_children, expanded_repeat_group_charged, generation_refusals, is_drawn_live, is_live, mesh_piece_nodes,
+    mesh_quad_nodes, mesh_warp_cost, mesh_warp_image, reserve_placement_work, subtree_has_live, with_generation_budget, with_placement_work,
 };
 pub(crate) use expand::{max_char_reach, max_outset, warp_image_pieces};
 #[cfg(test)]
@@ -1232,6 +1232,75 @@ mod tests {
         assert!(m.points[i].p.distance(Point::new(30.0, 60.0)) < 0.5, "{:?}", m.points[i].p);
         assert!(m.remove_point_lines(i));
         assert_eq!((m.rows, m.cols), (1, 1));
+    }
+
+    /// The lines through several points go together, next to each other or not, and the curves they
+    /// crossed come back as they were before the lines. A corner has no line, an edge point one.
+    #[test]
+    fn mesh_lines_through_several_points_are_removed_together() {
+        use std::collections::BTreeSet;
+        let e = shapes::ellipse(Rect::new(100.0, 100.0, 500.0, 400.0));
+        let made = GradientMesh::for_path(&e, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+        let mut lined = made.clone();
+        for p in [Point::new(200.0, 330.0), Point::new(260.0, 250.0), Point::new(380.0, 180.0)] {
+            lined.add_lines_at(p, 0.0).unwrap();
+        }
+        assert_eq!((lined.rows, lined.cols), (4, 4));
+        let mut m = lined.clone();
+        let all = [m.idx(0, 0), m.idx(1, 1), m.idx(2, 2), m.idx(3, 3)];
+        assert!(m.remove_lines_through(&BTreeSet::from(all)));
+        assert_eq!((m.rows, m.cols, m.points.len()), (1, 1, 4));
+        for (k, (now, was)) in m.points.iter().zip(&made.points).enumerate() {
+            let moved = now.handles.iter().zip(&was.handles).map(|(a, b)| (*a - *b).hypot()).fold(0.0, f64::max);
+            assert!(now.p.distance(was.p) < 1e-6 && moved < 1e-2, "point {k}: {now:?}, made as {was:?}");
+        }
+        // Columns 1 and 3 by points of the top and bottom edges: every row stays.
+        let mut m = lined.clone();
+        assert!(m.remove_lines_through(&BTreeSet::from([m.idx(0, 1), m.idx(4, 3)])));
+        assert_eq!((m.rows, m.cols), (4, 2));
+        assert_eq!(m.points[m.idx(2, 1)].p, lined.points[lined.idx(2, 2)].p);
+        for points in [vec![], vec![lined.idx(0, 0), lined.idx(4, 4)], vec![lined.idx(1, 1), lined.points.len()]] {
+            let mut m = lined.clone();
+            assert!(!m.remove_lines_through(&points.iter().copied().collect()), "{points:?}");
+            assert_eq!(m, lined);
+        }
+    }
+
+    #[test]
+    fn removing_adjacent_mesh_lines_preserves_unevenly_split_edges() {
+        use std::collections::BTreeSet;
+
+        let rect = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for horizontal in [true, false] {
+            let mut mesh = GradientMesh::for_path(&rect, 1, 1, Color::BLACK, MeshAppearance::Flat, 0.0).unwrap();
+            let (end, ahead, back, handle) = if horizontal {
+                (mesh.idx(0, 1), H_RIGHT, H_LEFT, Vec2::new(0.0, 100.0))
+            } else {
+                (mesh.idx(1, 0), H_DOWN, H_UP, Vec2::new(100.0, 0.0))
+            };
+            mesh.points[0].handles[ahead] = handle;
+            mesh.points[end].handles[back] = handle;
+            let removed = if horizontal {
+                mesh.insert_col(0, 0.7);
+                mesh.insert_col(1, 0.97);
+                [mesh.idx(0, 1), mesh.idx(0, 2)]
+            } else {
+                mesh.insert_row(0, 0.7);
+                mesh.insert_row(1, 0.97);
+                [mesh.idx(1, 0), mesh.idx(2, 0)]
+            };
+            let mut edited = mesh.clone();
+            edited.points[removed[0]].handles[back] += Vec2::new(11.0, -9.0);
+            let removed = BTreeSet::from(removed);
+            assert!(mesh.remove_lines_through(&removed));
+            assert_eq!((mesh.rows, mesh.cols), (1, 1));
+            assert!((mesh.points[0].handles[ahead] - handle).hypot() < 1e-6);
+            assert!((mesh.points[end].handles[back] - handle).hypot() < 1e-6);
+            assert!(edited.remove_lines_through(&removed));
+            let chord = (edited.points[end].p - edited.points[0].p) / 3.0;
+            assert_eq!(edited.points[0].handles[ahead], chord);
+            assert_eq!(edited.points[end].handles[back], -chord);
+        }
     }
 
     /// A point outside the mesh within the tolerance locates the nearest point of its edge.

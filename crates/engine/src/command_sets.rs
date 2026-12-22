@@ -126,6 +126,9 @@ pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
                 return;
             }
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "plugin.run" && m.contains_key("params") && m.get("useSelection").and_then(Value::as_bool) == Some(true) {
+                m.remove(crate::cmd::plugin::RESOLVED_SELECTION_IDS);
+            }
             if id == "select.all"
                 && let Some(editing) = m.get_mut("editing")
                 && !editing.is_null()
@@ -198,7 +201,7 @@ pub(crate) fn query_replaces_clipboard(id: &str) -> bool {
 /// included, and so does every command that waits for a tool edit ([`waits_for_tool_edit`]);
 /// queries that only read, and view commands, go ahead while the plug-ins load.
 pub fn waits_for_plugin_loads(id: &str) -> bool {
-    id.starts_with(vectorcraft_plugins::PREFIX) || waits_for_tool_edit(id)
+    (id.starts_with(vectorcraft_plugins::PREFIX) && id != "plugin.capabilities") || waits_for_tool_edit(id)
 }
 
 /// Journaled commands that write a file and change nothing in the document: with an object of a
@@ -206,7 +209,8 @@ pub fn waits_for_plugin_loads(id: &str) -> bool {
 /// ([`crate::Session::execute`]).
 pub(crate) const JOURNALED_READS: &[&str] = &["css.export"];
 
-const JOURNALED_FILE_QUERIES: &[&str] = &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures"];
+const JOURNALED_FILE_QUERIES: &[&str] =
+    &["document.exportFont", "document.exportFontSpecimen", "document.exportFontFeatures", "document.exportFontCollection"];
 
 /// Whether this query writes a file and journals the successful write. With no path, a font
 /// export reads the preview on show and returns the bytes.

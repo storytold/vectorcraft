@@ -886,7 +886,8 @@ pub fn member_shapes(doc: Option<&Document>, n: &Node) -> Vec<(PathData, FillRul
             out.extend(clip.and_then(|c| crate::clip::clip_outline(c)).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)));
             return;
         }
-        for c in n.children().into_iter().flatten() {
+        let stored = n.clip_paint_bounds();
+        for c in n.children().into_iter().flatten().filter(|c| stored.is_none_or(|bounds| !bounds.excludes_node(c))) {
             push(doc, c, out);
         }
     }
@@ -1186,7 +1187,7 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
         return Some(out);
     }
     let PreparedContainer { m, carry, .. } = prepare_container(Some(doc), n)?;
-    let bounds = m.geometric_bounds()?;
+    let bounds = crate::reshape::clip_bounds(&m)?;
     let mut out = (*n.appearance).clone();
     let mut changed = false;
     for (item, original) in out.items.iter_mut().zip(&n.appearance.items) {

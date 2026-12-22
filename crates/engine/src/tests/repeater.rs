@@ -69,6 +69,154 @@ fn make_takes_its_options_and_a_named_boundary() {
 }
 
 #[test]
+fn make_refuses_to_wrap_past_the_depth_limit() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = rect(&mut s, 0.0, 0.0, 20.0, 10.0);
+    select(&mut s, &[boundary, source]);
+    let stopped = (0..=vectorcraft_doc::MAX_DEPTH).find_map(|_| s.execute("object.group", &json!({})).err());
+    let err = stopped.expect("grouping stops at the depth limit");
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+
+    select(&mut s, &[boundary, source]);
+    let before = s.doc().unwrap().doc.clone();
+    assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), TOO_DEEP);
+    let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
+}
+
+#[test]
+fn make_refuses_when_symbol_writeback_would_exceed_the_drawn_depth_limit() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Symbol;
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH, with_deep_stack};
+
+    with_deep_stack(|| {
+        let mut s = session();
+        shapes(&mut s);
+        let symbol = "Tile";
+        let instance = id_of(&s.execute("symbol.new", &json!({"name": symbol})).unwrap());
+        let outer = s
+            .edit("Nest symbol instances", |d, sel| {
+                let mut art = d.remove(instance)?;
+                for i in 0..MAX_DRAWN_DEPTH - 4 {
+                    let name = format!("Parent {i}");
+                    d.symbols.push(Symbol { name: name.clone(), dynamic: false, art });
+                    art = Arc::new(vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name, xf: Default::default() }));
+                }
+                let id = d.insert(d.default_layer(), usize::MAX, Arc::unwrap_or_clone(art))?;
+                sel.set([id]);
+                Ok(id)
+            })
+            .unwrap();
+        let editing = s.execute("symbol.edit", &json!({"name": symbol})).unwrap();
+        let layer = NodeId(editing["layer"].as_u64().unwrap());
+        let st = s.doc().unwrap();
+        let before = st.doc.clone();
+        let editor = before.symbol_edit.as_ref().unwrap();
+        assert_eq!(editor.layer, layer);
+        assert_eq!(editor.symbol, symbol);
+        assert!(editor.group, "the symbol keeps its group when the editing layer changes");
+        let parts = before.node(layer).unwrap().children().unwrap();
+        assert_eq!(parts.len(), 2, "the editing layer holds the boundary and source");
+        assert!(parts.iter().all(|part| matches!(part.kind, NodeKind::Path { .. })));
+        assert_eq!(st.selection.objects.len(), parts.len());
+        assert!(parts.iter().all(|part| st.selection.objects.contains(&part.id)), "both editing shapes are selected");
+        assert!(!before.too_deep(None), "the document starts within the depth limit");
+        let outer_depth = before.ancestry(outer).unwrap().len();
+        assert_eq!(DrawnHeights::of(&before).deepest(before.node(outer).unwrap(), outer_depth), MAX_DRAWN_DEPTH);
+
+        assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), TOO_DEEP);
+        assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the eligibility check leaves the document unchanged");
+        let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
+        assert!(matches!(err, EngineError::Other(reason) if reason == TOO_DEEP));
+        assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
+    });
+}
+
+#[test]
+fn make_refuses_when_mask_writeback_would_exceed_the_depth_limit() {
+    use std::sync::Arc;
+
+    let mut s = session();
+    let host = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    // A third object keeps the mask's art a group once the other two are wrapped, so the wrap makes it deeper.
+    let art = [rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 0.0, 0.0, 20.0, 10.0), rect(&mut s, 50.0, 50.0, 5.0, 5.0)];
+    s.edit("Make mask", |d, sel| {
+        let parts = art.iter().map(|id| d.remove(*id)).collect::<std::result::Result<Vec<_>, _>>()?;
+        let mask = vectorcraft_doc::OpacityMask::new(cmd::maskedit::mask_group(parts), true);
+        d.node_mut(host).unwrap().extras_mut().mask = Some(Box::new(mask));
+        sel.set([host]);
+        Ok(())
+    })
+    .unwrap();
+    let stopped = (0..=vectorcraft_doc::MAX_DEPTH).find_map(|_| s.execute("object.group", &json!({})).err());
+    let err = stopped.expect("grouping stops at the depth limit");
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+
+    let editing = s.execute("transparency.editOpacityMask", &json!({"id": host.0})).unwrap();
+    let layer = NodeId(editing["layer"].as_u64().unwrap());
+    let parts: Vec<NodeId> = s.doc().unwrap().doc.node(layer).unwrap().children().unwrap().iter().map(|n| n.id).collect();
+    assert_eq!(parts.len(), art.len(), "the editing layer holds the mask's objects");
+    select(&mut s, &parts[..2]);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!before.too_deep(None), "the document starts within the depth limit");
+    assert_eq!(cmd::can_make_repeater(&s).unwrap_err(), TOO_DEEP);
+    let err = s.execute("object.repeater.make", &json!({})).unwrap_err();
+    assert!(err.to_string().contains(TOO_DEEP), "{err}");
+    assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the document is unchanged");
+}
+
+#[test]
+fn make_gives_a_small_source_a_cell_of_its_proportions() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let small = rect(&mut s, 0.0, 0.0, 0.25, 0.5);
+    select(&mut s, &[boundary, small]);
+    s.execute("object.repeater.make", &json!({"extentW": 4})).unwrap();
+    let i = info(&mut s);
+    // The source is scaled up to 0.5 by 1 pt; the gaps stay a quarter of that cell.
+    assert_eq!(
+        (i["extentW"].clone(), i["extentH"].clone(), i["spaceX"].clone(), i["spaceY"].clone()),
+        (json!(4.0), json!(1.0), json!(0.125), json!(0.25))
+    );
+}
+
+#[test]
+fn make_enlarges_a_default_grid_that_would_reach_the_copy_limit() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = rect(&mut s, 0.0, 0.0, 0.02, 1.0);
+    select(&mut s, &[boundary, source]);
+    let before = undo_steps(&s);
+
+    s.execute("object.repeater.make", &json!({"clipped": false})).unwrap();
+    assert_eq!(undo_steps(&s), before + 1);
+    let grid = info(&mut s);
+    assert_eq!((grid["extentW"].as_f64(), grid["extentH"].as_f64()), (Some(1.0), Some(1.0)));
+    assert_eq!((grid["spaceX"].as_f64(), grid["spaceY"].as_f64()), (Some(0.25), Some(0.25)));
+    let copies = grid["copies"].as_u64().unwrap() as usize;
+    assert!((1..vectorcraft_doc::repeater::MAX_REPEATER_CELLS).contains(&copies));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let saved = json!({"clipped": false, "spaceX": null});
+    assert!(s.execute("object.repeater.make", &saved).is_err());
+    assert_eq!(undo_steps(&s), before);
+    s.replay("object.repeater.make", &saved).unwrap();
+    let replayed = info(&mut s);
+    for key in ["extentW", "extentH", "spaceX", "spaceY", "copies"] {
+        assert_eq!(replayed[key], grid[key], "saved spacing: {key}");
+    }
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("object.repeater.make", &json!({"clipped": false, "spaceX": 0})).unwrap();
+    let grid = info(&mut s);
+    assert_eq!((grid["extentW"].as_f64(), grid["spaceX"].as_f64()), (Some(0.02), Some(0.0)));
+    assert_eq!(grid["copies"].as_u64(), Some(vectorcraft_doc::repeater::MAX_REPEATER_CELLS as u64));
+}
+
+#[test]
 fn make_refuses_what_it_cannot_build() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);
@@ -728,6 +876,150 @@ fn release_gives_back_the_shapes_and_the_boundary() {
     assert_eq!(ids, [square.0, boundary.0]);
     let d = &s.doc().unwrap().doc;
     assert!(matches!(d.node(boundary).unwrap().kind, NodeKind::Path { clipping: false, .. }), "the boundary keeps its paint");
+}
+
+/// General › Repeat › Select Only the Shapes When Releasing a Repeater (`repeaterReleaseSelectsShapes`), the default
+/// of `object.repeat.release`'s `selectShapesOnly`.
+fn release_selects_shapes_only(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "repeaterReleaseSelectsShapes", "value": on})).unwrap();
+}
+
+fn selected(s: &Session) -> Vec<NodeId> {
+    s.doc().unwrap().selection.objects.clone()
+}
+
+/// Off (the default), Release selects the shapes and the boundary. On, it selects only the shapes and the boundary
+/// goes back unselected. `selectShapesOnly` overrides the preference both ways, and the reply lists the shapes and the
+/// boundary either way.
+#[test]
+fn release_selects_only_the_shapes_with_the_preference_on() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    assert!(!s.prefs.repeater_release_selects_shapes, "off by default");
+    let release = |s: &mut Session, p: Value| {
+        select(s, &[r]);
+        let ids = s.execute("object.repeat.release", &p).unwrap()["ids"].clone();
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(r).is_none(), "the Repeater is gone");
+        assert!(doc.layers[0].children().unwrap().iter().any(|n| n.id == boundary), "the boundary is back on the layer");
+        let picked = selected(s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        (ids, picked)
+    };
+    let released = json!([square.0, boundary.0]);
+    assert_eq!(release(&mut s, json!({})), (released.clone(), vec![square, boundary]));
+    assert_eq!(release(&mut s, json!({"selectShapesOnly": true})), (released.clone(), vec![square]));
+    release_selects_shapes_only(&mut s, true);
+    assert_eq!(release(&mut s, json!({})), (released.clone(), vec![square]));
+    assert_eq!(release(&mut s, json!({"selectShapesOnly": false})), (released, vec![square, boundary]));
+}
+
+/// The preference changes only a Repeater's selection: a grid repeat released with it keeps the usual selection, here
+/// the group that keeps the grid's opacity, not the grid's source objects.
+#[test]
+fn release_selecting_shapes_only_keeps_the_usual_selection_for_another_repeat() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let repeater = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let (a, b) = (rect(&mut s, 20.0, 20.0, 5.0, 5.0), rect(&mut s, 30.0, 20.0, 5.0, 5.0));
+    select(&mut s, &[a, b]);
+    let grid = id_of(&s.execute("object.repeat.grid", &json!({})).unwrap());
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    release_selects_shapes_only(&mut s, true);
+    select(&mut s, &[repeater, grid]);
+    let ids = s.execute("object.repeat.release", &json!({})).unwrap()["ids"].clone();
+    let group = NodeId(ids[2].as_u64().unwrap());
+    let mut picked = selected(&s);
+    picked.sort();
+    let mut want = vec![square, group];
+    want.sort();
+    assert_eq!(picked, want);
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.node(group).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [a, b], "the grid's group");
+    assert!(doc.node(repeater).is_none(), "the Repeater is gone");
+    assert!(doc.layers[0].children().unwrap().iter().any(|n| n.id == boundary), "the boundary is back on the layer");
+}
+
+/// When the Repeater's opacity goes on a group around the released art, the preference selects the shapes inside it.
+#[test]
+fn release_selecting_shapes_only_selects_the_shapes_inside_the_group_that_keeps_the_opacity() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    release_selects_shapes_only(&mut s, true);
+    let ids = s.execute("object.repeat.release", &json!({})).unwrap()["ids"].clone();
+    let group = NodeId(ids[0].as_u64().unwrap());
+    let members: Vec<NodeId> = s.doc().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(members, [square, boundary]);
+    assert_eq!(selected(&s), [square]);
+}
+
+/// The value Release used, false included, is recorded in its journal entry, so a replay selects what the recorded
+/// Release did whatever the preference is then. A saved step without `selectShapesOnly`, or with null, selects the boundary too, as before the
+/// preference.
+#[test]
+fn a_replayed_release_selects_what_the_recorded_one_did() {
+    let mut s = session();
+    let (boundary, square) = shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let start = s.journal.len();
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    let (cmd, params) = s.journal.since(start).last().cloned().unwrap();
+    assert_eq!((cmd.as_str(), &params["selectShapesOnly"]), ("object.repeat.release", &json!(false)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    release_selects_shapes_only(&mut s, true);
+    select(&mut s, &[r]);
+    let start = s.journal.len();
+    s.execute("object.repeat.release", &json!({})).unwrap();
+    let (cmd, params) = s.journal.since(start).last().cloned().unwrap();
+    assert_eq!((cmd.as_str(), &params["selectShapesOnly"]), ("object.repeat.release", &json!(true)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    release_selects_shapes_only(&mut s, false);
+    select(&mut s, &[r]);
+    s.replay(&cmd, &params).unwrap();
+    assert_eq!(selected(&s), [square]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    release_selects_shapes_only(&mut s, true);
+    select(&mut s, &[r]);
+    s.replay("object.repeat.release", &json!({})).unwrap();
+    assert_eq!(selected(&s), [square, boundary]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    select(&mut s, &[r]);
+    s.replay("object.repeat.release", &json!({"selectShapesOnly": null})).unwrap();
+    assert_eq!(selected(&s), [square, boundary]);
+}
+
+/// Release refuses a bad `selectShapesOnly` value in a live call and in a saved step.
+#[test]
+fn select_shapes_only_must_be_true_or_false() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({})).unwrap());
+    let before = undo_steps(&s);
+    for bad in [json!("yes"), json!(1), json!(null)] {
+        let e = s.execute("object.repeat.release", &json!({"selectShapesOnly": bad})).unwrap_err().to_string();
+        assert!(e.contains("`selectShapesOnly` must be true or false"), "{e}");
+    }
+    for bad in [json!("yes"), json!(1)] {
+        let e = s.replay("object.repeat.release", &json!({"selectShapesOnly": bad})).unwrap_err().to_string();
+        assert!(e.contains("`selectShapesOnly` must be true or false"), "{e}");
+    }
+    assert!(s.doc().unwrap().doc.node(r).is_some(), "the Repeater stays");
+    assert_eq!(undo_steps(&s), before);
+}
+
+/// A batch refuses a Release step whose `selectShapesOnly` is not true or false before its first step runs.
+#[test]
+fn a_batch_refuses_a_bad_select_shapes_only_before_it_starts() {
+    let steps =
+        |v: Value| json!({"commands": [{"command": "object.unlockAll"}, {"command": "object.repeat.release", "params": {"selectShapesOnly": v}}]});
+    crate::cmd::params::check_params("action.batch", &steps(json!(true))).unwrap();
+    let e = crate::cmd::params::check_params("action.batch", &steps(json!("yes"))).unwrap_err().to_string();
+    assert!(e.contains("action step 2 (`object.repeat.release`)") && e.contains("`selectShapesOnly` must be true or false"), "{e}");
+    let e = crate::cmd::params::check_params("command.batch", &steps(json!(1))).unwrap_err().to_string();
+    assert!(e.contains("`selectShapesOnly` must be true or false"), "{e}");
 }
 
 #[test]

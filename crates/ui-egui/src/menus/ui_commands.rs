@@ -131,6 +131,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
+    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -143,7 +144,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{folder?} Type › Find Font's Find in Folder…: asks for a folder (or takes folder), then opens Missing Fonts looking there for the files of the fonts the active document misses (text.findFontFiles). Disabled where there is no folder picker (the web)",
     ),
-    ("file.recentFiles", "Recent Files", "", "{} → [path…] most recent first; under an automation read root, only the files inside it"),
+    (
+        "file.recentFiles",
+        "Recent Files",
+        "",
+        "{} The toolbar and Command Palette open the Home screen's Recent Files list. Direct calls return [path…], most recent first. Under an automation read root, the response includes only files inside it.",
+    ),
     (
         "file.export.svg",
         "Export As SVG…",
@@ -605,6 +611,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("view.grid", "Show Grid", "Cmd+'", "{}"),
     ("view.snapToGrid", "Snap to Grid", "Cmd+Shift+'", "{}"),
     ("view.snapToPoint", "Snap to Point", "Cmd+Alt+'", "{}"),
+    (
+        "view.snappingPreset",
+        "Snapping Preset",
+        "",
+        "{preset?: \"default\"|\"grid\"|\"pixel\"|\"glyph\"} set the five View snapping switches together, preserving other view and preference settings; omitted queries the current preset (custom if the switches do not match) → {preset}",
+    ),
     ("view.presentation", "Presentation Mode", "Shift+F", "{}"),
     ("view.screenMode", "Screen Mode", "F", "{mode?: 0..2} (no param cycles)"),
     (
@@ -979,7 +991,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.find",
         "Find Matching Fonts",
         "",
-        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text, compared and ranked as type.retypeFonts does (up to 96 loaded fonts, those of the document's live type first, then, unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no path or compound path selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
+        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text or lettering in readable placed images, compared and ranked as type.retypeFonts does (up to 96 loaded fonts, those of the document's live type first, then, for outlines unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no searchable outline or readable placed image selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
     ),
     (
         "retype.list",
@@ -1125,7 +1137,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.paramDialog",
         "Command Dialog",
         "",
-        "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
+        "{command, label?, params?} open a parameter dialog for any command. A missing, empty, non-string or unknown command, a label that is neither a string nor null, or params that are neither an object nor null is an error, and no dialog opens. A null label or params is treated as omitted. A plug-in command that is not installed yet waits for the plug-ins still loading. With an active document, a plug-in command with parameters opens its own dialog (key plugin) when given no params or only ids. For a selection-scoped plug-in command, ids: null opens the dialog for the current selection. The dialog shows the manifest's fields at their defaults and the command's label. Without an active document, the request opens the generic parameter dialog for that plug-in command. Preview is available only for light commands that do not run in workers. Control confirmation waits for the plug-in command to finish and leaves the dialog open on an execution error. For commands other than edit.findReplace, params.__doc may be an unsigned document uid: the dialog previews and confirms only while that document is active, and OK after a document switch closes it without running the command. An invalid __doc is an error; omitting it keeps the existing behavior. For edit.findReplace it opens Find and Replace (listed last in ui.inspect's `dialogs`, with key null), which stays open: fields find, replace, matchCase, wholeWord, backwards, hiddenLayers, lockedLayers, and action (it also lists tab, more, goToKind, goToTarget and the read-only message), which ui.dialog.confirm runs: find (the next match, edit.findNext, shown in the dialog with its place among the matches), replace (the match found, edit.replaceMatch), replaceFind (both), replaceAll (edit.findReplace) or done (close). An action whose button the open tab does not show is refused: find runs on the Find and Replace tabs, replace, replaceFind and replaceAll on the Replace tab, done on every tab. After each one action is find again. Replace and Replace & Find change a match that find reached with the find text and options as they are now, and find one otherwise. The dialog opens on the last search, with the fields params gives in its place (a null field gives none; a field of the wrong type is an error, and ui.dialog.confirm then runs no action), and Edit › Find Next goes on from it in the same document while the dialog is closed",
     ),
     (
         crate::panels::properties::quick_actions::ADD,
@@ -1257,7 +1269,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.swatchOptions",
         "Swatch Options…",
         "",
-        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with `name` only; it shows the gradient), pattern editing for a pattern",
+        "{name} edit a swatch: Swatch Options for a colour (dialog `swatchOptions`, engine: swatch.edit) or a gradient (the same dialog with editable stops or freeform color points and a local gradient draft), pattern editing for a pattern",
     ),
     (
         "ui.newSwatch",
@@ -1281,7 +1293,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. Artboard preview and OK require the opening document to be active; an error with no document open",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile uses the swatch's display RGB value before CMYK preview adjustments. Artboard preview and OK require the opening document to be active; an error with no document open",
     ),
     (
         "ui.sampleScreenColor",
@@ -1806,7 +1818,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportAs",
         "Export As…",
         "",
-        "{format?, useArtboards?, range?} opens Export As (then the format's options); with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
+        "{format?, useArtboards?, range?} opens Export As (then the format's options); a format or useArtboards left out starts as in the last Export As that wrote its file (PNG and off before the first), and a range left out starts as all artboards; with {path, …document.export options} writes the file(s) → {path, warnings, files?}; richBlack uses the blackOutput preference when omitted; exportSelection: true writes the selection alone, cropped to it, as document.exportSelection writes it (artboard options are not used); under automation read roots, an SVG or SVGZ, or a file that carries the native document, is refused while the document links a JavaScript file outside them, or while the file would name a linked image's file outside them, as document.export refuses it. TXT writes text from the selected objects with selectionOnly: true.",
     ),
     (
         "ui.fileInfoDialog",
@@ -2207,7 +2219,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "plugin.dialog",
         "Plug-in…",
         "",
-        "{id: an object filter or generator plug-in (plugin.list), params?: {…}} Object › Plug-ins: run the filter at once when it takes no parameters or params are given (plugin.run), else open its dialog (dialog `plugin`: a field per parameter at the value the filter last ran with in this session, else its default, and `preview`, the live preview, except for a heavy filter or a filter that runs in a Web Worker; OK runs plugin.run as one undo step). A heavy filter, and a filter that lists `progress` and no commandAllowlist, run in the background when they run at once or OK runs them without a kept preview → {background: true, status} (see plugin.cancelRuns). On the web the filter's dialog has no live preview, and every filter it runs, at once or on OK, runs in a Web Worker → {background: true, status}. A generator draws new generated art at once when it takes no parameters or params are given (plugin.generate), else opens dialog `pluginGenerate` (a row per parameter; OK runs plugin.generate)",
+        "{id: an object filter or generator plug-in (plugin.list), params?: {…}} Object › Plug-ins: run the filter at once when it takes no parameters or params are given (plugin.run), else open its dialog (dialog `plugin`: a field per parameter at the value the filter last ran with in this session, else its default, and `preview`, the live preview, except for a heavy filter or a filter that runs in a Web Worker; OK runs plugin.run as one undo step). Switching documents closes a layer- or document-scoped filter dialog. A heavy filter, and a filter that lists `progress` and no commandAllowlist, run in the background when they run at once or OK runs them without a kept preview → {background: true, status} (see plugin.cancelRuns). On the web the filter's dialog has no live preview, and every filter it runs, at once or on OK, runs in a Web Worker → {background: true, status}. A generator draws new generated art at once when it takes no parameters or params are given (plugin.generate), else opens dialog `pluginGenerate` (a row per parameter; OK runs plugin.generate)",
     ),
     (
         "ui.editGeneratedArt",
@@ -2225,7 +2237,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "plugin.lastFilter",
         "Last Filter…",
         "",
-        "{} Object › Plug-ins › <filter name>…: open the dialog of the object filter that last ran in this session (see plugin.applyLastFilter) with the parameters it ran with (dialog `plugin`); OK runs it as one undo step and Cancel changes nothing. A filter without parameters runs at once. The same errors as plugin.applyLastFilter",
+        "{} Object › Plug-ins › <filter name>…: open the dialog of the object filter that last ran in this session (see plugin.applyLastFilter) with the parameters it ran with (dialog `plugin`); OK filters the current selection and records one undo step. Cancel discards the preview. A filter without parameters runs at once. The same errors as plugin.applyLastFilter",
     ),
     (
         "ui.installPlugin",

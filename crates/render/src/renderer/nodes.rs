@@ -518,6 +518,7 @@ impl Renderer {
         self.strokes.clear();
         self.moved_strokes.clear();
         self.char_strokes.clear();
+        self.effect_strokes.clear();
         self.type_edges.clear();
         self.stroke_slices.clear();
         self.moved_slices.clear();
@@ -934,6 +935,14 @@ impl Renderer {
             self.outline_type = false;
             return;
         }
+        // The inline graphics among them draw hollow, as they do in live type, with the type in
+        // their art filled.
+        if self.outline_type && n.extras().inline_art {
+            self.outline_type = false;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = true;
+            return;
+        }
         self.draw_layer_node(ctx, f, n);
     }
 
@@ -1164,7 +1173,12 @@ impl Renderer {
                         Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
                         None => {
                             let count = sym.art.count() as u64;
-                            vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count))
+                            let placed =
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                            if placed.is_some() {
+                                self.note_symbols_admitted(count);
+                            }
+                            placed
                         }
                     };
                     self.symbol_nodes = used;
@@ -1176,7 +1190,7 @@ impl Renderer {
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     } else {
-                        self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+                        self.note_symbol_left_out();
                     }
                 }
             }
@@ -1578,34 +1592,33 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
-        // Apply frame exclusions before neutral containers disappear during flattening.
-        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+        // Apply frame exclusions before neutral containers disappear during flattening. Visit the
+        // elements directly in paint order, without collecting a second list for each draw.
+        fn elements(f: &Frame, children: &[Arc<Node>], draw: &mut impl FnMut(&Arc<Node>)) {
             for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
                 match c.children() {
-                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
-                    _ => out.push(c),
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, draw),
+                    _ => draw(c),
                 }
             }
         }
-        let mut visible = Vec::with_capacity(children.len());
-        elements(f, children, &mut visible);
-        for c in visible {
+        elements(f, children, &mut |c| {
             if self.skipped(f, c) {
-                continue;
+                return;
             }
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
             if f.opts.anti_alias == crate::AntiAlias::None && crate::node_checks::opaque_knockout_fill(c) {
                 self.draw_arc(ctx, f, c);
-                continue;
+                return;
             }
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             match &backdrop {
                 Some(b) => self.knockout_over(ctx, f, c, b),
                 None => self.knockout_pass(ctx, f, c, Compose::Plus),
             }
-        }
+        });
         self.backdrop = backdrop;
     }
 

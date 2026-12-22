@@ -15,7 +15,12 @@ pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<boo
 /// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
     if super::labels::flips_label(id) {
-        return None;
+        return if app.session.prefs.menu_toggle_checkmarks {
+            // The Show Slices label describes visibility; the command's own toggle state describes hiding.
+            super::labels::flip_state(app, id).map(|state| if id == "view.slices.hide" { !state } else { state })
+        } else {
+            None
+        };
     }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");
@@ -69,6 +74,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         "edit.autoSpellCheck" => v.auto_spell_check,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
+        super::snapping_presets::COMMAND => p.get("preset").and_then(Value::as_str) == Some(super::snapping_presets::current(v)),
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -208,7 +214,14 @@ pub(crate) fn shown_state_with(
                 app.session.active().is_some_and(|d| !d.selection.is_empty())
             })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
         && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
+        && (!matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
+            || p.get("nest").and_then(Value::as_bool) != Some(true)
+            || app
+                .session
+                .active()
+                .is_some_and(|st| st.selection.objects.iter().any(|id| st.doc.node(*id).is_some_and(vectorcraft_doc::pattern::is_repeat))))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
@@ -605,6 +618,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         // The web saves by downloading: it makes no automatic saves.
         "file.saveToFileAutomatically" => !crate::io::is_web(app),
+        "type.addSessionFonts" => crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.collectForExport" => document_shown(),
         // On with no document open, as they were; off while the Home screen covers one.

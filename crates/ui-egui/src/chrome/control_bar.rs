@@ -196,6 +196,7 @@ fn snapping_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The checks of the snapping menu's rows: the View menu's snapping toggles and the snapping preferences.
 #[derive(Clone, Copy, PartialEq, MemoProps)]
 pub(super) struct SnapChecks {
+    allow_snapping: bool,
     /// View › Smart Guides.
     pub(super) smart_guides: bool,
     /// View › Snap to Point.
@@ -219,6 +220,7 @@ impl SnapChecks {
     pub(super) fn of(app: &VectorcraftApp) -> SnapChecks {
         let (view, prefs) = (&app.ui.view, &app.session.prefs);
         SnapChecks {
+            allow_snapping: prefs.allow_snapping,
             smart_guides: view.smart_guides,
             snap_to_point: view.snap_to_point,
             snap_to_grid: view.snap_to_grid,
@@ -237,6 +239,7 @@ pub(super) fn snapping_menu_contents(checks: SnapChecks, ui: &mut Ui) -> Option<
     let preference =
         |label, key: &'static str, on: bool| CommandRow { label, check: Some(on), id: "prefs.set", params: json!({"key": key, "value": !on}) };
     let sections = [
+        vec![preference(tl!("Allow Snapping"), "allowSnapping", checks.allow_snapping)],
         vec![
             toggle(tl!("Smart Guides"), "view.smartGuides", checks.smart_guides),
             toggle(tl!("Snap to Point"), "view.snapToPoint", checks.snap_to_point),
@@ -766,7 +769,7 @@ pub(crate) fn control_version(app: &VectorcraftApp, ctx: &egui::Context) -> Opti
             inputs::transform(app),
             SnapChecks::of(app),
             inputs::selection(app, ctx),
-            (inputs::stroke_profiles(app), session.fill_active),
+            (inputs::stroke_profiles(app, ctx), session.fill_active),
             (crate::panels::color_key(), vectorcraft_text::layout_inputs(), vectorcraft_plugins::registry::revision()),
             (vectorcraft_render::effects::stroke::trim_key(), app.ui.paint_popover, live),
         ),

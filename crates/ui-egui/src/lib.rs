@@ -73,6 +73,7 @@ pub mod menus;
 pub mod opening;
 mod original_editor;
 pub mod os_window;
+pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
@@ -333,6 +334,8 @@ pub struct VectorcraftApp {
     pub(crate) three_d_dialog: Option<dialogs::three_d::Session>,
     /// The 3D and Materials panel's model.
     pub(crate) three_d: panels::three_d::Model,
+    /// The Export As run in progress; `None` outside Export As.
+    pub(crate) export_as_scope: Option<dialogs::export_as::Scope>,
     /// The open export option dialogs and what runs after each.
     pub(crate) export_dialogs: dialogs::export_host::ExportDialogs,
     /// The open Cut dialog's last preview, while the dialog is open.

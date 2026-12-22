@@ -199,16 +199,17 @@ fn value_from(mut s: ParametricShape, u: Point) -> ParametricShape {
 }
 
 /// The handles of `s` and where they are on the page.
-fn grips(cx: &ToolContext, s: &ParametricShape) -> Vec<(Grip, Point)> {
+fn grips(cx: &ToolContext, s: &ParametricShape) -> impl Iterator<Item = (Grip, Point)> {
     let (f, rx, ry) = (s.frame(), s.width / 2.0, s.height / 2.0);
-    let mut out = vec![(Grip::Move, s.center), (Grip::Size, f * Point::new(rx, ry)), (Grip::Rotate, f * Point::new(0.0, -ry - cx.tol(STEM_PX)))];
-    if s.kind.rounds() {
-        out.push((Grip::Corner, f * Point::new(-rx + s.radius.min(rx), -ry)));
-    }
-    if let Some(u) = value_spot(s) {
-        out.push((Grip::Value, f * Point::new(u.x * rx, u.y * ry)));
-    }
-    out
+    [
+        Some((Grip::Move, s.center)),
+        Some((Grip::Size, f * Point::new(rx, ry))),
+        Some((Grip::Rotate, f * Point::new(0.0, -ry - cx.tol(STEM_PX)))),
+        s.kind.rounds().then(|| (Grip::Corner, f * Point::new(-rx + s.radius.min(rx), -ry))),
+        value_spot(s).map(|u| (Grip::Value, f * Point::new(u.x * rx, u.y * ry))),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The angle (degrees clockwise from straight up) of `p` seen from `c`; with Shift in 45° steps.
@@ -313,7 +314,7 @@ impl ParametricShapeTool {
     /// handle of the selected shape or over a parametric shape, where a press does not draw.
     fn hover(&mut self, cx: &ToolContext, p: Point) {
         let tol = cx.point_tol();
-        let on_grip = selected(cx).is_some_and(|(_, s)| grips(cx, &s).iter().any(|(_, at)| at.distance(p) <= tol));
+        let on_grip = selected(cx).is_some_and(|(_, s)| grips(cx, &s).any(|(_, at)| at.distance(p) <= tol));
         if on_grip || shape_at(cx, p).is_some() {
             self.snap.clear();
         } else {
@@ -340,7 +341,7 @@ impl Tool for ParametricShapeTool {
             PointerKind::Down => {
                 let tol = cx.point_tol();
                 let grip = selected(cx).and_then(|(id, s)| {
-                    let near = grips(cx, &s).into_iter().filter(|(_, at)| at.distance(ev.pos) <= tol);
+                    let near = grips(cx, &s).filter(|(_, at)| at.distance(ev.pos) <= tol);
                     near.min_by(|a, b| a.1.distance(ev.pos).total_cmp(&b.1.distance(ev.pos))).map(|(g, _)| (id, s, g))
                 });
                 if let Some((id, shape, grip)) = grip {
@@ -464,6 +465,12 @@ impl Tool for ParametricShapeTool {
         Cursor::ParametricShape
     }
 
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.drag.is_none() {
+            self.snap.clear();
+        }
+    }
+
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.snap.clear();
         vec![]
@@ -541,6 +548,23 @@ mod tests {
             Some(Action::Preview(c, p)) => (c.clone(), p.clone()),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn leaving_the_canvas_clears_parametric_shape_hover_guides() {
+        let (d, _) = doc_with_rect();
+        let (sel, paint) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &paint);
+        let mut tool = ParametricShapeTool::default();
+        let labeled = |t: &ParametricShapeTool| {
+            t.overlays(&c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 100.0) && text == "anchor"))
+        };
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool));
+        tool.hover_ended(&c);
+        assert!(tool.overlays(&c).is_empty());
+        tool.pointer(&c, &ev(PointerKind::Move, 98.0, 102.0));
+        assert!(labeled(&tool), "returning to the canvas shows the current target");
     }
 
     #[test]

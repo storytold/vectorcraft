@@ -116,6 +116,7 @@ impl Renderer {
             strokes: PtrMap::default(),
             moved_strokes: PtrMap::default(),
             char_strokes: FrameCache::new(lru::CHAR_STROKE_BUDGET, 0),
+            effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
             fx_owner: None,
@@ -165,6 +166,7 @@ impl Renderer {
             offscreen_live: 0,
             offscreen_budget: 0,
             symbol_nodes: 0,
+            work_asked: Default::default(),
             rasterize_band: None,
             rasterize_band_fixed_grid: false,
             band_extra_symbol_nodes: 0,
@@ -195,6 +197,7 @@ impl Renderer {
             bilevel: HashMap::new(),
             stack_work: 0,
             stack_budget: u64::MAX,
+            stack_spent: 0,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -440,8 +443,10 @@ impl Renderer {
             let deferred = self.stats.stacks_deferred;
             self.stats = stats;
             self.stats.stacks_deferred = deferred;
-            let pixels = if matches!(output, FrameOutput::Inks) {
-                ink::amounts(&cmy, &k)
+            if matches!(output, FrameOutput::Inks) {
+                let pixels = ink::amounts(&cmy, &k);
+                drop((cmy, k));
+                P::from_bytes(pixels)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
                     self.black_coverage(budgets, initial_band_work, banded, |r, ink| {
@@ -458,15 +463,14 @@ impl Renderer {
                     for (i, pixel) in cmy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         *pixel = [rich.get(i).copied().unwrap_or(0); 4];
                     }
-                    std::mem::take(&mut cmy)
+                    drop(k);
+                    P::from_bytes(cmy)
                 } else {
-                    let (pixels, composed) = ink::compose(&cmy, &k, &rich, opts, threads);
+                    let (pixels, composed) = ink::compose_as(&cmy, &k, &rich, opts, threads);
                     self.stats.ink_threads = composed;
                     pixels
                 }
-            };
-            drop((cmy, k));
-            P::from_bytes(pixels)
+            }
         } else if matches!(output, FrameOutput::BlackCoverage) {
             P::blank(usize::from(w) * usize::from(h))
         } else {
@@ -557,6 +561,19 @@ impl Renderer {
         self.stack_budget = budget;
     }
 
+    /// Start the frames drawn from now on with `spent` of their budget ([`Self::set_stack_budget`])
+    /// already used, for a view drawn in several frames that share one budget: pass
+    /// [`Self::stack_work`] after each of them, and 0 before the next view.
+    pub fn set_stack_spent(&mut self, spent: u64) {
+        self.stack_spent = spent;
+    }
+
+    /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used
+    /// before it ([`Self::set_stack_spent`]).
+    pub fn stack_work(&self) -> u64 {
+        self.stack_work
+    }
+
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
         self.stamp += 1;
@@ -567,6 +584,7 @@ impl Renderer {
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
         self.symbol_nodes = 0;
+        self.work_asked = Default::default();
         self.rasterize_band = None;
         self.rasterize_band_fixed_grid = false;
         self.band_extra_symbol_nodes = 0;
@@ -579,7 +597,7 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.placed_frame = None;
-        self.stack_work = 0;
+        self.stack_work = self.stack_spent;
     }
 
     /// Drop stale bounds and paths, including old versions of edited nodes.
@@ -656,6 +674,7 @@ impl Renderer {
         self.texts.sweep(g);
         self.text_ids.retain(|_, key| self.texts.contains_key(key));
         self.char_strokes.sweep(g);
+        self.effect_strokes.sweep(g);
         self.clips.sweep(g);
         self.clip_paints.sweep(g);
         self.fx_arts.sweep(g);
@@ -1012,7 +1031,7 @@ impl Renderer {
                 over_background(&mut k, Ink::K.fixed8(bg));
             }
             let shown = RenderOptions { background, ..opts.clone() };
-            P::from_bytes(ink::compose(&cmy, &k, &rich, &shown, 0).0)
+            ink::compose_as(&cmy, &k, &rich, &shown, 0).0
         } else {
             let frame = Frame { ink: if !display && opts.rich_black { Ink::RichBlack } else { Ink::Display }, ..frame };
             if forced {

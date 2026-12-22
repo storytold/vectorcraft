@@ -353,6 +353,7 @@ pub fn rail_panel(id: &str) -> Option<(&'static str, &'static str, &'static str)
 
 /// Panels that live as collapsed icons in the dock (Essentials Classic).
 pub const ICON_PANELS: &[(&str, &str, &str)] = &[
+    (crate::panels::properties::QUICK_ACTIONS_ID, "Quick Actions", "dc-actions"),
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
@@ -422,7 +423,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["color", "colorGuide"],
     &["swatches", "brushes", "symbols", "patternOptions"],
     &["stroke", "gradient", "transparency"],
-    &["appearance", "graphicStyles"],
+    &["appearance", "graphicStyles", "attributes"],
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],
@@ -1052,6 +1053,9 @@ pub struct UiState {
     /// Families starred in the font menus (the ★ filter shows only these).
     #[serde(default)]
     pub favorite_fonts: Vec<String>,
+    /// Sample text choice for the standalone font family dropdowns.
+    #[serde(default)]
+    pub font_sample_text: Option<String>,
     /// Engine preferences (Edit → Preferences), persisted alongside the UI state.
     #[serde(default)]
     pub engine_prefs: Value,
@@ -1146,6 +1150,14 @@ pub struct UiState {
     /// The SVG Options chosen last (`svg` object of the export/save commands; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
+    /// Direct confirmations invalidate pending Export As SVG defaults.
+    #[serde(skip)]
+    pub(crate) svg_options_generation: u64,
+    /// Recency of successful Export As SVG writes, independent of the overall export format.
+    #[serde(skip)]
+    pub(crate) svg_options_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) export_as_last: Option<crate::dialogs::export_as::LastExport>,
     /// File → Place: Link is on (the Place dialog remembers it).
     #[serde(default = "yes")]
     pub place_link: bool,
@@ -1876,6 +1888,7 @@ impl Default for UiState {
             recent_commands: vec![],
             command_uses: Default::default(),
             favorite_fonts: vec![],
+            font_sample_text: None,
             engine_prefs: Value::Null,
             original_editor: Default::default(),
             color_guide: Default::default(),
@@ -1901,6 +1914,9 @@ impl Default for UiState {
             swatches_show_recent_colors: true,
             swatches_popup_show_recent_colors: true,
             svg_options: Value::Null,
+            svg_options_generation: 0,
+            svg_options_written: 0,
+            export_as_last: None,
             place_link: true,
             place_import_options: true,
             text_import: Value::Null,

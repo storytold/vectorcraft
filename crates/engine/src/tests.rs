@@ -125,6 +125,7 @@ pub(super) mod linkspanel;
 mod linkwatch;
 mod liquify;
 mod live;
+mod live_ellipse_anchors;
 mod livecorners;
 mod maskview;
 pub(super) mod menucmds;
@@ -4803,6 +4804,9 @@ fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
 
 fn mosaic_tagged_rgb(working: &str) {
     use vectorcraft_color::{Paint, cms};
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(12, 4, |x, _| {
         if x < 4 {
@@ -4840,11 +4844,17 @@ fn mosaic_tagged_rgb(working: &str) {
 
 #[test]
 fn object_mosaic_preserves_display_rgb_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_rgb_in_working_space") {
+        return;
+    }
     mosaic_preserves_display_samples(false);
 }
 
 #[test]
 fn object_mosaic_preserves_display_gray_in_working_space() {
+    if !in_own_process("tests::object_mosaic_preserves_display_gray_in_working_space") {
+        return;
+    }
     mosaic_preserves_display_samples(true);
 }
 

@@ -27,6 +27,7 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
@@ -76,7 +77,7 @@ pub mod package;
 pub mod packs;
 mod paint;
 mod panelcmds;
-pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection};
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -1026,7 +1027,7 @@ pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, put_unrecorded, settle_interaction, typing_in_progress};
+pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
@@ -1088,6 +1089,10 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
+
+/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
+/// Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};

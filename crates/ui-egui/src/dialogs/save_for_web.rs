@@ -66,7 +66,7 @@ pub(crate) struct WebExport {
 }
 
 /// Engine settings to keep when the dialog has no matching field.
-const KEPT: [&str; 2] = ["transparencyDither", "transparencyDitherAmount"];
+const KEPT: [&str; 3] = ["transparencyDither", "transparencyDitherAmount", "includeArtboardFill"];
 
 /// The [`KEPT`] keys of the engine's settings `s`.
 fn kept_of(s: &WebSettings) -> Value {
@@ -398,7 +398,7 @@ fn temp_folder() -> Result<String, String> {
 fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String> {
     let st = app.session.active()?;
     Some(format!(
-        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+        "{}:{}:{trim}:{:?}:{:?}:{:?}:{}:{}:{:?}:{}:{:?}",
         st.uid,
         st.revision,
         s.width,
@@ -407,6 +407,7 @@ fn render_key(app: &VectorcraftApp, s: &WebSettings, trim: u64) -> Option<String
         s.anti_alias.id(),
         s.clip_to_artboard,
         s.artboard,
+        s.include_artboard_fill,
         (!s.clip_to_artboard).then_some(s.slices)
     ))
 }

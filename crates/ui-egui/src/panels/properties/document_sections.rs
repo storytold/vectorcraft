@@ -286,9 +286,17 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
+    quick_actions_buttons(ui);
+}
+
+/// The document's actions, shared with the standalone panel.
+pub(super) fn quick_actions_buttons(ui: &mut Ui) {
+    crate::custom_toolbars::icons::register_for(["file.documentSetup"]);
     Row::new().wrap(true).show(ui, |ui, _| {
-        for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
-            Button::command(CommandRef::new(command)).label(label).show(ui);
+        for (command, label, icon) in
+            [("file.documentSetup", tl!("Document Setup"), "dc-document-setup"), ("edit.preferences", tl!("Preferences"), "settings")]
+        {
+            Button::command(CommandRef::new(command)).label(label).icon(IconId::new(icon)).show(ui);
         }
     });
 }

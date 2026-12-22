@@ -1169,6 +1169,8 @@ fn effect_editor<'r>(
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
+    // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
+    let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
@@ -1188,7 +1190,7 @@ fn effect_editor<'r>(
             Text::new(tl!("No options")).shade(Shade::Muted).show(ui);
             return;
         }
-        let out = ParamRows::new(name, &params, Bind::given(fields.clone())).show(ui);
+        let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
             let (changed, style) = editor_edit(&id, &params, &fields, after);

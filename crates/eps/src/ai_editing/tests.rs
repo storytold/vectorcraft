@@ -1516,6 +1516,51 @@ fn wrap_bounds_doc() -> Document {
     doc
 }
 
+/// The editing data reports a Repeater written without its distortion only when there was room for
+/// some of its copies, not for its group, its clipping path or the art around it alone, and only when
+/// the opacity mask that holds it is written.
+#[test]
+fn a_distorted_repeater_past_the_object_limit_is_not_reported() {
+    for what in ["alone", "clipped", "after a path in a Grid Repeat", "after a group with an effect in a placed document", "in an opacity mask"] {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut n = crate::tests::distorted_repeater(&mut doc);
+        match what {
+            "clipped" => crate::tests::clip_copies(&mut n),
+            "after a path in a Grid Repeat" => n = crate::tests::after_a_path(&mut doc, n),
+            "after a group with an effect in a placed document" => {
+                n = crate::tests::placed_after_an_effect(&mut doc, "ai-repeater-object-limit", n);
+            }
+            "in an opacity mask" => {
+                // The path after it in the mask can be the one that does not fit.
+                let [last, mut masked] = [(); 2].map(|()| square(&mut doc, Rect::new(50.0, 60.0, 150.0, 100.0), Color::BLACK));
+                let art = Node::group(doc.alloc_id(), vec![Arc::new(n), Arc::new(last)]);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+                n = masked;
+            }
+            _ => {}
+        }
+        doc.insert(doc.default_layer(), 0, n).unwrap();
+        // No allowance, so the Repeater stays live.
+        let write = |max| vectorcraft_effects::with_repeater_allowance(0, || export_within(&doc, &opts(), max)).unwrap();
+        let read = crate::import::objects_read(&write(crate::import::MAX_EDITING_OBJECTS).program).unwrap();
+        let mut seen = [false; 2];
+        for max in 1..=read {
+            let out = write(max);
+            let (back, mut drawn) = (crate::ai_alone(&out.program).unwrap().0, false);
+            // The copies' paths: not clipping paths, and not the black art around the Repeater.
+            let black = |i: &AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if *color == Color::BLACK);
+            let copy = |n: &Node| matches!(n.kind, NodeKind::Path { clipping: false, .. }) && !n.appearance.items.iter().any(black);
+            for layer in &back.layers {
+                vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| drawn |= copy(n));
+            }
+            let warned = out.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+            assert_eq!(warned, drawn, "{what}, room for {max}: {:?}", out.warnings);
+            seen[usize::from(warned)] = true;
+        }
+        assert_eq!(seen, [true; 2], "{what}: some limits leave the copies out and some do not");
+    }
+}
+
 /// A blend whose own art and steps don't all fit within the object limit is written as its steps,
 /// as many as fit, with the limit's warning and the blends warning; it writes no part of its own
 /// art or its record.
@@ -5883,6 +5928,57 @@ fn insert_aki_comes_back() {
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
+/// Character Rotation comes back on each run, either way, and a run without it stays upright, with
+/// nothing reported. A whole turn, or one eight decimals round to it, reads back as 0, and a turn
+/// of many revolutions as its remainder; both are reported.
+#[test]
+fn character_rotation_comes_back() {
+    // GUARDS: the text document left Character Rotation (key 10) out, so rotated type came back
+    // upright from the file's editing data.
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let plain = style(14.0, Color::BLACK);
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", plain.clone());
+    t.runs = vec![
+        TextRun::new("Bang", CharStyle { rotation: 30.0, ..plain.clone() }),
+        TextRun::new("Pow", CharStyle { rotation: -12.5, ..plain.clone() }),
+        TextRun::new("Flat", plain),
+    ];
+    let n = text_node(&mut doc, t);
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let turns = |d: &Document| -> Vec<(String, f64)> {
+        let mut found = vec![];
+        d.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                found.extend(t.runs.iter().map(|r| (r.text.clone(), r.style.rotation)));
+            }
+        });
+        found
+    };
+    assert_eq!(turns(&read_back(&doc)), turns(&doc));
+    // A whole turn, or a turn that its eight decimals round to one, reads back as upright: the
+    // value changes, so it is reported.
+    let id = doc.layers[0].children().unwrap()[0].id;
+    for turn in [360.0, 359.999_999_999, -359.999_999_999] {
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.rotation = turn;
+        }
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{turn}");
+        assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), 0.0), "{turn}");
+    }
+    // A turn of many revolutions, as an SVG `rotate` can bring, is written as its remainder (a
+    // value that rounding at eight decimals first would move to another angle), and reported.
+    let many = 1e17;
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.runs[0].style.rotation = many;
+    }
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), many % 360.0));
+}
+
 /// Superscript and Subscript come back on each run at the document's proportions, with Small Caps
 /// at the document's size: a run writes its position as key 13 (1 Superscript, 2 Subscript, 0
 /// Normal) and the text settings hold Document Setup's proportions, so nothing is reported. A
@@ -5933,13 +6029,17 @@ fn superscript_and_subscript_come_back_at_the_documents_proportions() {
     assert_eq!(export_ai_editing(&other, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
 }
 
-/// The text document of program `text` (LF line ends), decoded, with its UTF-16 strings' zero
-/// bytes left out.
-fn text_document(text: &str) -> String {
-    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return String::new() };
+/// The decoded bytes of the text document in program `text` (LF line ends).
+fn text_document_bytes(text: &str) -> Vec<u8> {
+    let Some(start) = text.find("%AI11_BeginTextDocument\n") else { return Vec::new() };
     let end = text.find("%AI11_EndTextDocument").unwrap();
     let packed: String = text[start..end].lines().skip(2).filter(|l| *l != ";").map(|l| l.strip_prefix('%').unwrap_or(l)).collect();
-    String::from_utf8_lossy(&crate::ps::ascii85_decode(&packed).unwrap()).replace('\0', "")
+    crate::ps::ascii85_decode(&packed).unwrap()
+}
+
+/// The decoded text document with its UTF-16 strings' zero bytes left out.
+fn text_document(text: &str) -> String {
+    String::from_utf8_lossy(&text_document_bytes(text)).replace('\0', "")
 }
 
 /// The text document: its section after the document data, ASCII85 on comment lines none of which
@@ -6416,6 +6516,48 @@ fn type_in_a_font_beside_a_family_spelled_alike_keeps_its_font() {
     let (warnings, back) = fonts_saved(&[("Kept", "Casesave Ink", Some("Version 2.000"))]);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(back, [("Kept".to_string(), "Casesave Ink".to_string(), Some("Version 2.000".to_string()))]);
+}
+
+/// Type that keeps the PostScript name an opened file gave a font that isn't installed (its family
+/// and style another installed font's) is written under that name and read back keeping it, so
+/// nothing about its font is reported lost; type without a kept name is written under the
+/// installed face's name (#12937).
+#[test]
+fn type_that_keeps_a_postscript_name_is_written_under_it() {
+    install_copies(&[(false, ("Keptsave Ink", "Regular", "1.0", "KeptsaveInkRegular"))]);
+    let mut doc = runs_doc(&[("Kept", "Keptsave Ink", None), ("Own", "Keptsave Ink", None)]);
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptsaveInk-Regular".into());
+    let contains_font = |text: &[u8], name: &str| {
+        let mut literal = vec![b'(', 0xfe, 0xff];
+        literal.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        literal.push(b')');
+        text.windows(literal.len()).any(|window| window == literal.as_slice())
+    };
+    let written = text_document_bytes(&program(&doc));
+    assert!(contains_font(&written, "KeptsaveInk-Regular") && contains_font(&written, "KeptsaveInkRegular"), "both names are in the font set");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let back = read_back(&doc);
+    let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+    let kept: Vec<(&str, &str, Option<&str>)> =
+        t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
+    assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
+    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
+    let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
+    assert!(!lossy(&lost), "without a kept name");
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
+    assert!(lossy(&lost), "with a kept name the reader drops");
+    // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
+    // reported lost.
+    let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+    t.runs[0].style.font_axes.insert("wght".into(), 700.0);
+    assert!(!contains_font(&text_document_bytes(&program(&doc)), "KeptsaveInk-Regular"), "the face it is drawn in");
+    assert!(lossy(&doc), "with Variable Font settings");
 }
 
 /// Type in a static font's version that the family and style don't resolve to (two installed
@@ -7644,7 +7786,7 @@ fn scaled_instances_of_symbols_drawn_only_at_their_own_size_are_written_as_their
     doc.symbols.push(Symbol { dynamic: false, name: "Thin".into(), art: Arc::new(thin) });
     let plain = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
     doc.symbols.push(Symbol { dynamic: false, name: "Plain".into(), art: Arc::new(plain) });
-    let oval = vectorcraft_doc::LiveShape::Ellipse { w: 10.0, h: 6.0, pie: (0.0, 360.0), xf: Affine::IDENTITY };
+    let oval = vectorcraft_doc::LiveShape::Ellipse { w: 10.0, h: 6.0, pie: (0.0, 360.0), xf: Affine::IDENTITY, anchors: 4 };
     let mut ellipse = Node::new(
         doc.alloc_id(),
         NodeKind::Path { path: oval.to_path(), rule: FillRule::NonZero, live: Some(Box::new(oval)), clipping: false, guide: false },
@@ -8090,10 +8232,10 @@ fn generated_instance_matrices_come_back() {
     }
 }
 
-/// Type in a symbol's art is written as its outlines, so the symbol and its instance come back;
-/// type on the layers stays type.
+/// Type in a symbol's art is written as type, and the symbol and its instance come back; type on
+/// the layers stays type.
 #[test]
-fn type_in_a_symbols_art_is_written_as_its_outlines() {
+fn type_in_a_symbols_art_is_written_as_type() {
     let mut doc = Document::new(200.0, 100.0);
     let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 20.0), "Tag", style(18.0, Color::BLACK));
     let label = text_node(&mut doc, label);
@@ -8104,11 +8246,45 @@ fn type_in_a_symbols_art_is_written_as_its_outlines() {
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, one).unwrap();
     doc.insert(Some(layer), usize::MAX, plain).unwrap();
-    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE]);
-    assert_eq!(program(&doc).matches("/AI11Text :").count(), 1);
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    assert_eq!(program(&doc).matches("/AI11Text :").count(), 2);
     let back = read_back(&doc);
     assert_eq!(back.symbols.len(), 1);
+    let NodeKind::Text(tag) = &back.symbols[0].art.kind else { panic!("{:?}", back.symbols[0].art.kind) };
+    assert_eq!(tag.plain_text(), "Tag");
     assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+}
+
+/// A symbol whose art doesn't fit within the object limit takes the story of its type out of the
+/// text document with it: the text document holds the story at most once, and only with a stub
+/// that names it.
+#[test]
+fn a_symbol_left_out_for_the_object_limit_leaves_no_story() {
+    let mut doc = Document::new(200.0, 100.0);
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(0.0, 20.0), "Badge words", style(18.0, Color::BLACK));
+    let label = text_node(&mut doc, label);
+    let squares: Vec<Node> =
+        (0..6).map(|i| square(&mut doc, Rect::new(f64::from(i) * 10.0, 30.0, f64::from(i) * 10.0 + 8.0, 38.0), Color::BLACK)).collect();
+    let mut art = vec![label];
+    art.extend(squares);
+    let art = group(&mut doc, art, false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Badge", Affine::translate((20.0, 20.0)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(text_document(&String::from_utf8_lossy(&all.program).replace("\r\n", "\n")).contains("Badge words"));
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let mut limited = 0;
+    for max in 1..read {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        limited += usize::from(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT));
+        let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
+        let stubs = text.matches("/AI11Text :").count();
+        let decoded = text_document(&text);
+        assert!(decoded.matches("Badge words").count() <= stubs.min(1), "room for {max}: {stubs} stubs, {decoded}");
+    }
+    assert!(limited > 0);
 }
 
 // ---------- art styles ----------
@@ -17843,5 +18019,32 @@ fn generated_symbol_color_is_written_as_resolved_art() {
         assert!(!fills.is_empty());
         assert!(fills.iter().all(|p| p == &color), "{fills:?}");
         assert_ne!(doc.symbols[0].art.appearance.fill_paint(), color);
+    }
+}
+
+#[test]
+fn symbol_art_keeps_live_point_and_area_type() {
+    use vectorcraft_doc::{TextKind, TextObject};
+
+    for area in [false, true] {
+        let mut doc = Document::new(200.0, 150.0);
+        let mut text = TextObject::point(craft_geom::Point::new(15.0, 25.0), "Symbol label", style(12.0, Color::BLACK));
+        if area {
+            text.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(15.0, 25.0, 115.0, 65.0)) };
+        }
+        let art = text_node(&mut doc, text);
+        doc.symbols.push(Symbol { dynamic: false, name: "Label".into(), art: Arc::new(art) });
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Label".into(), xf: Affine::translate((30.0, 40.0)) });
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, instance).unwrap();
+        let back = read_back(&doc);
+        let art = &back.symbols.iter().find(|s| s.name == "Label").expect("symbol definition").art;
+        let NodeKind::Text(text) = &art.kind else { panic!("expected live symbol type, got {:?}", art.kind) };
+        assert!(text.plain_text().contains("Symbol label"));
+        if area {
+            assert!(matches!(text.kind, TextKind::Area { .. }), "{:?}", text.kind);
+        } else {
+            assert!(matches!(text.kind, TextKind::Point), "{:?}", text.kind);
+        }
     }
 }

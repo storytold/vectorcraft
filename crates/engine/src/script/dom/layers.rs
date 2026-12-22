@@ -883,16 +883,23 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     }
     going.extend(emptied.iter().copied());
     ids.iter()
-        .chain(&emptied)
-        .filter(|i| {
+        .map(|id| (id, true))
+        .chain(emptied.iter().map(|id| (id, false)))
+        .filter(|(i, removes_mask)| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
                 p.clips()
                     && kids.first().is_some_and(|f| f.id == **i)
-                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                    && kids.iter().any(|k| {
+                        if *removes_mask {
+                            crate::cmd::has_remaining_clip_art(k, &|id| going.contains(&id))
+                        } else {
+                            !going.contains(&k.id) && !k.is_ruler_guide()
+                        }
+                    })
             })
         })
-        .map(|i| i.0)
+        .map(|(i, _)| i.0)
         .take(20)
         .collect()
 }

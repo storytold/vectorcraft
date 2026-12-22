@@ -582,6 +582,101 @@ fn type_with_an_inline_graphic_draws_its_symbols_new_size() {
     }
 }
 
+/// Type with a Warp effect or in perspective, showing an inline graphic whose symbol holds a
+/// stretched instance of another: when the art of either symbol changes color, or the inner symbol
+/// gets 9-slice guides, the next frame draws the change, as a new renderer does.
+#[test]
+fn reshaped_type_draws_its_inline_graphics_new_art() {
+    for warped in [true, false] {
+        for edited in 0..3 {
+            reshaped_inline_edit(warped, edited);
+        }
+    }
+}
+
+/// [`reshaped_type_draws_its_inline_graphics_new_art`] with a Warp effect or in perspective, and
+/// edit `edited`: 0 recolors the inner symbol, 1 the outer one, 2 gives the inner one guides.
+fn reshaped_inline_edit(warped: bool, edited: usize) {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    let mut d = Document::new(200.0, 100.0);
+    let square = |d: &mut Document, x: f64, rgb: (f32, f32, f32)| {
+        let fill = Paint::solid(Color::rgb(rgb.0, rgb.1, rgb.2));
+        let square = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 20.0));
+        Node::path(d.alloc_id(), square, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0))
+    };
+    // An ellipse, which 9-slice guides draw in another shape when the instance stretches it.
+    let oval = |d: &mut Document, rgb: (f32, f32, f32)| {
+        let fill = Paint::solid(Color::rgb(rgb.0, rgb.1, rgb.2));
+        let oval = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 20.0));
+        Node::path(d.alloc_id(), oval, vectorcraft_doc::Appearance::basic(fill, Paint::None, 0.0))
+    };
+    let inner = oval(&mut d, (0.0, 0.0, 1.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(inner) });
+    let outer = |d: &mut Document, rgb| {
+        let xf = Affine::scale_non_uniform(4.0, 1.0);
+        let inner = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf });
+        // Over the left end of the stretched instance, nearest the letters: with the Warp the art
+        // farther right bends out of the frame.
+        let over = square(d, 0.0, rgb);
+        Node::group(d.alloc_id(), vec![Arc::new(inner), Arc::new(over)])
+    };
+    let art = outer(&mut d, (0.0, 0.0, 1.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "A", style.clone());
+    t.runs.push(TextRun::inline(InlineArt::new("Outer"), style));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    if warped {
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+    } else {
+        let mut plane = vectorcraft_doc::PerspectiveAttachment::new("right", 0.0);
+        plane.projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.001, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(plane));
+    }
+    let mut d = with_art(d, vec![n]);
+    d.resolve_inline_art();
+    edit_draws_as_new(d, |d| {
+        let red = (1.0, 0.0, 0.0);
+        match edited {
+            0 => d.symbols[0].art = Arc::new(oval(d, red)),
+            1 => d.symbols[1].art = Arc::new(outer(d, red)),
+            _ => d.set_symbol_nine_slice("Inner", vectorcraft_doc::SymbolNineSlice::new(0.25, 0.25, 0.25, 0.25)),
+        }
+    });
+}
+
+/// Giving the second name guides changes how its instance draws even when both names share art.
+#[test]
+fn reshaped_type_updates_guides_for_symbols_that_share_art() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(200.0, 100.0);
+    let oval = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 20.0));
+    let blue = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+    let art = Arc::new(Node::path(d.alloc_id(), oval, blue));
+    let mut members = Vec::new();
+    for (name, x) in [("First", 0.0), ("Second", 45.0)] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: art.clone(), dynamic: false });
+        let xf = Affine::translate((x, 0.0)) * Affine::scale_non_uniform(4.0, 1.0);
+        members.push(Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf })));
+    }
+    let holder = Arc::new(Node::group(d.alloc_id(), members));
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Holder".into(), art: holder, dynamic: false });
+    let style = CharStyle { size: 40.0, ..Default::default() };
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 70.0), "A", style.clone());
+    t.runs.push(TextRun::inline(InlineArt::new("Holder"), style));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+    let mut d = with_art(d, vec![n]);
+    d.resolve_inline_art();
+    assert!(Arc::ptr_eq(&d.symbols[0].art, &d.symbols[1].art));
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    draws_as_new(&mut d, &opts, &opts, |d| {
+        d.set_symbol_nine_slice("Second", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    });
+}
+
 /// A symbol's art inside the 20 × 20 square around the origin: a group of a square filled blue
 /// with a 2 pt black stroke and a black line.
 fn symbol_art(d: &mut Document) -> Node {

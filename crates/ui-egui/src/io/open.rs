@@ -497,6 +497,18 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
             .unwrap_or_default();
         let context = info["context"].as_array().is_some_and(|c| !c.is_empty());
         lines.extend(asked.iter().filter_map(Value::as_str).map(|p| format!("• {}", permission_words(p, &commands, context))));
+        let scopes =
+            std::iter::once(&info["inputScope"]).chain(info["commands"].as_array().into_iter().flatten().map(|command| &command["inputScope"]));
+        let (mut layer, mut document) = (false, false);
+        for scope in scopes.filter_map(Value::as_str) {
+            layer |= scope == "activeLayer";
+            document |= scope == "document";
+        }
+        if document {
+            lines.push(tl!("• A filter or command can read eligible artwork throughout the active document.").to_owned());
+        } else if layer {
+            lines.push(tl!("• A filter or command can read eligible artwork on the active layer.").to_owned());
+        }
         paragraphs.push(lines.join("\n"));
         install["grant"] = Value::Array(asked.clone());
     }
@@ -561,6 +573,49 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
         )
     };
     ask_open_many(app, request, Owner::Free, open_each_reporting)
+}
+
+/// Type › Add Font Files: choose font bytes using the browser's normal file picker.
+pub(crate) fn add_session_fonts(app: &mut VectorcraftApp) -> Result<Value, String> {
+    if !crate::io::is_web(app) {
+        return Err("Session font files are available in the web app.".into());
+    }
+    if app.file_dialog_open() {
+        return Err(file_asks::busy().into());
+    }
+    let limit = crate::session_fonts::picker_read_limit();
+    if limit == 0 {
+        return Err("The session font byte limit has been reached.".into());
+    }
+    let request = PickRequest { kind: PickKind::OpenMany, ..open_request("font", None, [("Font files", &["ttf", "otf", "ttc", "otc"][..])]) };
+    Ok(file_asks::ask_reading_at_most(app, request, limit, Owner::Free, |app, picked| {
+        let files = match picked {
+            Picked::Contents(files) => files,
+            Picked::Cancelled => return Err("cancelled".into()),
+            Picked::Failed(error) => return Err(error),
+            _ => return Err("The browser picker must supply font bytes.".into()),
+        };
+        let mut added = 0usize;
+        let mut skipped = Vec::new();
+        for (name, bytes) in files {
+            match crate::session_fonts::add(&name, bytes) {
+                Ok(count) => added += count,
+                Err(error) => skipped.push((name, error)),
+            }
+        }
+        let status = match skipped.first() {
+            None => crate::i18n::msg_n(added as u64, "{n} font face added for this session", "{n} font faces added for this session", &[]),
+            Some((name, reason)) => crate::i18n::msg_n(
+                added as u64,
+                "{n} font face added for this session. Files skipped: {count}. {name}: {e}",
+                "{n} font faces added for this session. Files skipped: {count}. {name}: {e}",
+                &[("count", &skipped.len().to_string()), ("name", name), ("e", reason)],
+            ),
+        };
+        app.status(status);
+        let skipped: Vec<_> = skipped.into_iter().map(|(name, reason)| format!("{name}: {reason}")).collect();
+        Ok(json!({"added": added, "skipped": skipped}))
+    }))
 }
 
 /// [`open_reporting`] for the one file of `paths` → its result; several are queued to open in

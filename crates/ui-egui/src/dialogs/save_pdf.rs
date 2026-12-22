@@ -55,6 +55,8 @@ pub(crate) struct SavePdfJob {
     pub(crate) flattener: Option<FlattenOptions>,
     /// Opened from Export Selection: the page is the selection's crop.
     pub(crate) selection: bool,
+    /// The Export As run that opened it.
+    pub(crate) export_as_scope: Option<super::export_as::Scope>,
     // PLAN: the passwords live in the dialog's settings (a preset change clears them there), so the job holds no copy.
 }
 
@@ -131,7 +133,15 @@ pub(crate) fn open_with(app: &mut VectorcraftApp, params: &Value, selection: boo
     };
     let preset = s("preset").map_or_else(|| default_preset_name(APP).to_string(), str::to_string);
     let dialog = base_dialog(app, settings).preset(preset).artboards(artboards);
-    let job = SavePdfJob { document, path: s("path").map(str::to_string), save_mode: None, suggested_from: None, flattener, selection };
+    let job = SavePdfJob {
+        document,
+        path: s("path").map(str::to_string),
+        save_mode: None,
+        suggested_from: None,
+        flattener,
+        selection,
+        export_as_scope: app.export_as_scope,
+    };
     open_dialog(app, dialog, Some(job), String::new())
 }
 
@@ -797,11 +807,12 @@ fn write(app: &mut VectorcraftApp, job: &SavePdfJob, answer: &PdfExportAnswer) -
     }
     let art_bounds = answer.result.artboards == PdfArtboards::ArtBounds;
     let p = Value::Object(p);
-    match job.save_mode.as_deref().and_then(SaveMode::of) {
+    let scope = job.export_as_scope.map(|_| super::export_as::Scope::new(app, !art_bounds));
+    super::export_as::scoped(app, scope, |app| match job.save_mode.as_deref().and_then(SaveMode::of) {
         Some(mode) => io::save_pdf_with(app, mode, p, job.suggested_from.as_deref()),
         None if art_bounds => export_art(app, p, job.selection),
         None => io::export_pdf(app, p),
-    }
+    })
 }
 
 /// A page of the art's bounds (Export As with Use Artboards off), or of the selection's crop

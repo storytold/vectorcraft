@@ -1,8 +1,10 @@
 use craft::behavior::{CanvasView, ZoomScheme};
 use craft::ui::canvas::{NavigationOptions, ViewCommands, ViewRequest, WheelScheme};
 use serde_json::Value;
+use vectorcraft_doc::hit::drawn_object;
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::doc::CanvasKind;
+use vectorcraft_tools::drawn::shown_selection;
 
 use super::{VectorcraftApp, View, ViewInfo, panels};
 use crate::state::ViewMove;
@@ -71,9 +73,10 @@ impl VectorcraftApp {
             view.artboard = view.artboard.min(doc.doc.artboards.len().saturating_sub(1));
             view.shown_ppi.get_or_insert(main);
         }
-        let uids: Vec<u64> = docs.iter().map(|d| d.uid).collect();
+        let changed_uids = documents_changed.then(|| docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let uids = changed_uids.as_deref().unwrap_or(&self.view_uids);
         if documents_changed {
-            self.ui.image_trace_panel.retain_open_drawings(&uids);
+            self.ui.image_trace_panel.retain_open_drawings(uids);
             self.ui.svg_source_editor.retain_documents(docs);
         }
         // Each source holds a box for every object of its drawing.
@@ -83,10 +86,12 @@ impl VectorcraftApp {
             for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
                 panels::layers::forget(ctx, *closed);
             }
-            panels::layers::retain_open(ctx, &uids);
+            panels::layers::retain_open(ctx, uids);
             panels::history::retain_bookmark_thumbnails(ctx, docs);
         }
-        self.view_uids = uids;
+        if let Some(uids) = changed_uids {
+            self.view_uids = uids;
+        }
         crate::doc_windows::retain_views(self);
         crate::doc_windows::opened(self);
         // Undo can remove the Artboard tool's active or additionally selected boards. Repair only
@@ -466,7 +471,8 @@ impl VectorcraftApp {
 }
 
 impl VectorcraftApp {
-    /// The selection's bounding box, rotated with rotated objects ([`Session::transform_box`]); with
+    /// The selection's bounding box, rotated with rotated objects, around what the canvas shows
+    /// ([`Session::shown_box`]); with
     /// anchors selected with Direct Selection, the box around them and any whole objects, square to the page, which
     /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
@@ -479,9 +485,12 @@ impl VectorcraftApp {
         {
             return b;
         }
-        let b = match vectorcraft_effects::preview::anchor_bounds_with(&st.selection, &st.doc, measure) {
+        let anchors = (!st.selection.anchors.is_empty())
+            .then(|| vectorcraft_effects::preview::anchor_bounds_with(&st.selection, &shown_selection(&st.doc, &st.selection), measure))
+            .flatten();
+        let b = match anchors {
             Some(r) => Some(vectorcraft_doc::OrientedBox::aligned(r)),
-            None => self.session.transform_box(&st.selection.objects),
+            None => self.session.shown_box(&st.selection.objects),
         };
         self.canvas.selection_box = Some((key, b));
         b
@@ -508,9 +517,9 @@ impl VectorcraftApp {
         measured
     }
 
-    /// The selection's visual bounds (strokes included, effects left out), square to the page:
-    /// measured once per revision, as the canvas reads it every frame (a traced photo selects a
-    /// group of hundreds of thousands of paths).
+    /// The selection's visual bounds (strokes included, effects left out) where the canvas shows it,
+    /// square to the page: measured once per revision, as the canvas reads it every frame (a traced
+    /// photo selects a group of hundreds of thousands of paths).
     pub fn selection_bounds(&mut self) -> Option<craft_geom::Rect> {
         let st = self.session.active()?;
         let key = (st.uid, st.revision);
@@ -519,7 +528,9 @@ impl VectorcraftApp {
         {
             return b;
         }
-        let b = st.doc.bounds_of(&st.selection.objects, true);
+        let symbols = st.doc.symbol_boxes();
+        let shown = st.selection.objects.iter().filter_map(|id| drawn_object(&st.doc, *id));
+        let b = shown.fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds_with(&symbols)));
         self.canvas.selection_bounds = Some((key, b));
         b
     }

@@ -204,19 +204,38 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    read_capped_checked(path, max, |_| Ok(()))
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_opened_capped(file, max)
 }
 
-/// [`read_capped`], reading the file only when `opened` accepts it once it is open.
+/// [`read_capped`] for a regular file the caller checks again through its open handle.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = open_regular_for_read(path).map_err(|e| e.to_string())?;
     opened(&file)?;
+    read_opened_capped(file, max)
+}
+
+fn read_opened_capped(file: std::fs::File, max: u64) -> Result<Vec<u8>, String> {
     let mut bytes = vec![];
     file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));
     }
     Ok(bytes)
+}
+
+/// Open a regular file for reading. Unix opens without waiting on nonregular files.
+fn open_regular_for_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY).bits() as i32);
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, NOT_PLAIN));
+    }
+    Ok(file)
 }
 
 /// The first `max + 1` bytes of `path` at most, so that a result longer than `max` shows the file is
@@ -541,7 +560,7 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64) -> (Vec<
             #[cfg(test)]
             before_stored_load(&read);
             let mut bytes = vec![];
-            let got = std::fs::File::open(&read).and_then(|f| f.take(len + 1).read_to_end(&mut bytes));
+            let got = open_regular_for_read(&read).and_then(|f| f.take(len + 1).read_to_end(&mut bytes));
             let plugin = match got {
                 Err(e) => Err(vectorcraft_plugins::Error::Io(e.to_string())),
                 Ok(_) if bytes.len() as u64 > len => Err(vectorcraft_plugins::Error::Io(too_large(len))),
@@ -553,7 +572,7 @@ fn list_stored_plugins(rest: &mut VecDeque<StoredFile>, left: &mut u64) -> (Vec<
             // is told apart by its content: it is read again here, within the load's deadline. The
             // install then skips a file whose stamp changed since.
             let plugin = plugin.and_then(|p| {
-                if std::fs::File::open(&read).is_ok_and(|f| holds(f, &bytes)) {
+                if open_regular_for_read(&read).is_ok_and(|f| holds(f, &bytes)) {
                     Ok(p)
                 } else {
                     Err(vectorcraft_plugins::Error::Io(CHANGED_WHILE_LOADING.into()))

@@ -12,7 +12,7 @@
 //! leaves them as they were.
 //!
 //! Fields: `fonts` (the composite fonts as `type.compositeFonts.set` takes them), `selected` (the
-//! index of the one picked) and `name` (its name as typed); `custom` (whether the custom character
+//! index of the one picked), `name` (its name as typed) and `units` (`percent` or `q`, the display mode); `custom` (whether the custom character
 //! sets show), `set` (the index of the set picked), `setName` (its name as typed), `entryMode`
 //! (`direct` or `unicode`), `entry` (the characters or code typed) and `char` (the index of the
 //! character picked in the set); `sample` (whether the sample shows), `zoom` (its magnification in
@@ -39,6 +39,7 @@ use craft::ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing, clicked,
 };
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
+use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::list::{ListRow, ThumbSize};
 use craft::ui::notices::{Notice, NoticeLayout};
@@ -47,7 +48,7 @@ use craft::ui::patterns::presets::{
     PresetFiles, PresetPicker, PresetRow, PresetSource, PresetState, PresetWords,
 };
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::env::{Env, Label, UnitKind};
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::words::CommonWords;
 use craft::ui::sections::{DialogRole, FooterButton};
@@ -106,6 +107,52 @@ impl EntryMode {
         match self {
             EntryMode::Direct => "direct",
             EntryMode::Unicode => "unicode",
+        }
+    }
+}
+
+/// The dialog's display unit; the composite part stores percentages in either mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum CompositeUnits {
+    #[default]
+    Percent,
+    Q,
+}
+
+impl CompositeUnits {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Percent => "percent",
+            Self::Q => "q",
+        }
+    }
+
+    fn kind(self) -> UnitKind {
+        match self {
+            Self::Percent => UnitKind::Percent,
+            Self::Q => UnitKind::Q,
+        }
+    }
+
+    fn decimals(self) -> usize {
+        match self {
+            Self::Percent => 2,
+            Self::Q => 3,
+        }
+    }
+
+    /// The Q display uses a fixed reference of 13 Q per 100 percent for all four attributes.
+    fn display(self, percent: f64) -> f64 {
+        match self {
+            Self::Percent => percent,
+            Self::Q => percent / 100.0 * 13.0,
+        }
+    }
+
+    fn percent(self, value: f64) -> f64 {
+        match self {
+            Self::Percent => value,
+            Self::Q => value / 13.0 * 100.0,
         }
     }
 }
@@ -245,6 +292,8 @@ pub struct CompositeFontsDialog {
     fonts: Vec<CompositeFont>,
     /// The index of the font picked.
     selected: usize,
+    /// Display units for the numeric part attributes in this dialog.
+    units: CompositeUnits,
     /// The index of the custom set picked, in the font picked.
     set: usize,
     /// Whether the custom character sets show.
@@ -382,6 +431,7 @@ impl CompositeFontsDialog {
             document,
             fonts,
             selected: 0,
+            units: CompositeUnits::default(),
             set: 0,
             custom: false,
             entry: String::new(),
@@ -631,6 +681,10 @@ impl CompositeFontsDialog {
         if self.font().is_none() {
             return;
         }
+        let units = [Entry::new(CompositeUnits::Percent, "%"), Entry::new(CompositeUnits::Q, "Q")];
+        Field::new(tl!("Units")).show(ui, |ui, _| {
+            Select::new(tl!("Units"), Bind::bound(&mut self.units), &units).show(ui);
+        });
         self.parts_table(ui);
         let shown = sample::shown(&self.sample);
         Row::new().show(ui, |ui, _| {
@@ -641,8 +695,8 @@ impl CompositeFontsDialog {
                 self.sample.insert("sample".into(), json!(on));
             }
         });
-        if shown && let Some(f) = self.fonts.get(self.selected).cloned() {
-            sample::show(ui, &mut self.sample, &f);
+        if shown && let Some(f) = self.fonts.get(self.selected) {
+            sample::show(ui, &mut self.sample, f);
         }
         if self.custom {
             self.custom_sets(ui);
@@ -710,6 +764,7 @@ impl CompositeFontsDialog {
         let baseline = Percent { column: BASELINE, label: tl!("Baseline"), range: &COMPOSITE_BASELINE, edit: PartEdit::Baseline };
         let h_scale = Percent { column: H_SCALE, label: tl!("Horizontal Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::HScale };
         let v_scale = Percent { column: V_SCALE, label: tl!("Vertical Scale"), range: &COMPOSITE_SCALE, edit: PartEdit::VScale };
+        let units = self.units;
         {
             let sets = family_sets(document.as_deref(), &recently_added);
             let edits = &edits;
@@ -736,11 +791,11 @@ impl CompositeFontsDialog {
                                 edits.borrow_mut().push((at, PartEdit::Style(style)));
                             }
                         });
-                    list = percent(list, &size, p.size, at, edits);
-                    list = percent(list, &baseline, p.baseline, at, edits);
+                    list = part_value(list, &size, p.size, units, at, edits);
+                    list = part_value(list, &baseline, p.baseline, units, at, edits);
                     if row.scales {
-                        list = percent(list, &h_scale, p.h_scale, at, edits);
-                        list = percent(list, &v_scale, p.v_scale, at, edits);
+                        list = part_value(list, &h_scale, p.h_scale, units, at, edits);
+                        list = part_value(list, &v_scale, p.v_scale, units, at, edits);
                     }
                     if row.center {
                         let center = Checkbox::new(Bind::given(p.scale_at_center)).label(tl!("Scale at Center"));
@@ -843,12 +898,27 @@ struct Percent {
 }
 
 /// `list` with a field of the column `spec` names showing `value`, the value of row `at`, which reports what is typed into `edits`.
-fn percent<'r>(list: ListRow<'r>, spec: &Percent, value: f64, at: usize, edits: &'r RefCell<Vec<(usize, PartEdit)>>) -> ListRow<'r> {
+fn part_value<'r>(
+    list: ListRow<'r>,
+    spec: &Percent,
+    value: f64,
+    units: CompositeUnits,
+    at: usize,
+    edits: &'r RefCell<Vec<(usize, PartEdit)>>,
+) -> ListRow<'r> {
     let Percent { column, label, range, edit } = spec;
-    let (edit, field) = (*edit, NumberField::new(*label, Bind::given(Some(value))).range((*range).clone()).unit("%"));
+    let (edit, low, high) = (*edit, *range.start(), *range.end());
+    let shown = units.display(value);
+    let field = NumberField::new(*label, Bind::given(Some(shown)))
+        .range(units.display(low)..=units.display(high))
+        .unit_kind(units.kind())
+        .display_max_decimals(units.decimals())
+        .edit_target(units);
     list.cell_field(column.clone(), field, move |out| {
         if let Some(Some(v)) = out.edit.events.landed().copied() {
-            edits.borrow_mut().push((at, edit(v)));
+            // Keep the stored value exactly when the displayed value has not changed.
+            let percent = if v == shown { value } else { units.percent(v).clamp(low, high) };
+            edits.borrow_mut().push((at, edit(percent)));
         }
     })
 }
@@ -928,6 +998,7 @@ impl StackDialog for CompositeFontsDialog {
         fields.insert("fonts".into(), json!(self.fonts));
         fields.insert("selected".into(), json!(self.selected));
         fields.insert("name".into(), json!(self.font().map(|f| f.name.as_str()).unwrap_or_default()));
+        fields.insert("units".into(), json!(self.units.key()));
         fields.insert("custom".into(), json!(self.custom));
         fields.insert("entryMode".into(), json!(self.entry_mode.name()));
         fields.insert("entry".into(), json!(self.entry));
@@ -961,6 +1032,13 @@ impl StackDialog for CompositeFontsDialog {
             "name" => {
                 let name = text(&value)?;
                 self.fonts.get_mut(self.selected).ok_or_else(|| FieldRefusal::Inactive.message(field))?.name = name;
+            }
+            "units" => {
+                self.units = match value.as_str() {
+                    Some("percent") => CompositeUnits::Percent,
+                    Some("q") => CompositeUnits::Q,
+                    _ => return Err(rejected(&value)),
+                };
             }
             "custom" => self.custom = value.as_bool().ok_or_else(|| rejected(&value))?,
             "entryMode" => {

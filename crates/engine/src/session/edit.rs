@@ -11,6 +11,7 @@ use super::{
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
+use crate::interaction::TextPlace;
 use vectorcraft_doc::{Node, NodeId};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -29,6 +30,35 @@ pub(crate) enum EditValidation<'a> {
 struct EditChecks<U, V> {
     unselected: U,
     validate: V,
+    keep_peer_profiles: bool,
+}
+
+/// Restore each Global Edit peer's own stroke `profile` and `profile_start` from `before`
+/// when a geometry-dependent cut rewrote the selected path's profile.
+fn restore_peer_profiles(before: &Document, doc: &mut Document, edited: &[NodeId]) {
+    use vectorcraft_doc::AppearanceItem;
+    for &id in edited {
+        let (Some(orig), Some(node)) = (before.node(id), doc.node_mut(id)) else { continue };
+        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64)> = orig
+            .appearance
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start)),
+                _ => None,
+            })
+            .collect();
+        let mut s_idx = 0;
+        for it in &mut node.appearance.items {
+            if let AppearanceItem::Stroke(st) = it
+                && let Some((profile, profile_start)) = strokes.get(s_idx)
+            {
+                st.profile = profile.clone();
+                st.profile_start = *profile_start;
+                s_idx += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +541,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -523,6 +553,22 @@ impl Session {
         self.edit_validated(label, f, |_| Ok(()))
     }
 
+    /// Like [`Self::edit`], except Global Edit keeps each matching peer's own stroke width profile
+    /// and start offset (for geometry-dependent profile cuts such as `path.split`).
+    pub(crate) fn edit_keeping_peer_profiles<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, _| f(d, sel),
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: true },
+            )
+        })
+        .map(|(value, _, _)| value)
+    }
+
     /// Like [`Self::edit`], with checks during Global Edit and before entering history.
     pub(crate) fn edit_validated<T>(
         &mut self,
@@ -531,7 +577,14 @@ impl Session {
         validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<T> {
         self.revealing(|s| {
-            s.edit_unwatched(label, None, None, MeshEffect::None, |d, sel, _| f(d, sel), EditChecks { unselected: |_: &T| None, validate })
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, _| f(d, sel),
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
+            )
         })
         .map(|(value, _, _)| value)
     }
@@ -549,7 +602,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 f,
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -570,7 +623,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -590,7 +643,7 @@ impl Session {
                 None,
                 effect,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, snapped)| (value, snapped))
@@ -611,7 +664,7 @@ impl Session {
                 None,
                 MeshEffect::Create { settings, requested },
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, spread, _)| (value, spread))
@@ -669,7 +722,7 @@ impl Session {
                 Some(check_ids),
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -699,7 +752,10 @@ impl Session {
         trimmed: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
-        EditChecks { unselected, validate }: EditChecks<impl FnOnce(&T) -> Option<NodeId>, impl Fn(EditValidation<'_>) -> Result<()>>,
+        EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<
+            impl FnOnce(&T) -> Option<NodeId>,
+            impl Fn(EditValidation<'_>) -> Result<()>,
+        >,
     ) -> Result<(T, Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -748,6 +804,9 @@ impl Session {
                 spread = cmd::globaledit::propagate(&before, doc, ge, selected, mesh_effect, &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
+                if keep_peer_profiles {
+                    restore_peer_profiles(&before, doc, &spread.edited);
+                }
             }
             // The whole key moves, with the objects in it that the edit did not name. A clipping
             // group measures as its mask, so each object inside the key is checked on its own.
@@ -1166,7 +1225,9 @@ impl Session {
     /// document removed, and without a path
     /// whose selected anchors the preview renumbered. A selection of only preview objects becomes
     /// empty. The journal records that selection before the command, and records the dialog's
-    /// own selection again when the command is refused. The interaction stays as it is, and the command runs
+    /// own selection again when the command is refused. A dialog's live preview set aside moves the Type tool's range
+    /// to its characters in the base document first, when the frame it edits holds them all there.
+    /// The interaction stays as it is, and the command runs
     /// inside it, for an interaction a panel or
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
@@ -1192,7 +1253,7 @@ impl Session {
         if copying && id == "object.transform" && params.get("copy").and_then(Value::as_bool) == Some(true) {
             return f(self);
         }
-        let Some(interaction) = st.interaction.take() else { return f(self) };
+        let Some(mut interaction) = st.interaction.take() else { return f(self) };
         // The document and selection on show, when a preview changed them.
         let previewed = !Arc::ptr_eq(&st.doc, &interaction.doc) || st.selection != *interaction.selection;
         let shown = previewed.then(|| (st.doc.clone(), st.selection.clone()));
@@ -1216,6 +1277,17 @@ impl Session {
         let reselect = (interaction.dialog && st.selection != *interaction.selection)
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
+        let mut unmapped_text_range = false;
+        if let Some((shown_doc, _)) = shown.as_ref().filter(|_| outside_dialog && interaction.dialog_preview)
+            && let Some(story) = self.stored_text_place(&interaction, shown_doc)
+        {
+            if let Some(place) = self.text_place_in_editing_frame(&interaction.doc, story) {
+                self.put_tool_text_place(place);
+            } else {
+                unmapped_text_range = story.1 != story.2;
+            }
+            interaction.text_place = self.tool_text_offsets().map(|now| (now, story));
+        }
         let paint = self.paint.clone();
         if previewed
             && let Some(row) = interaction.active_appearance_item.as_ref()
@@ -1259,7 +1331,12 @@ impl Session {
                 held.paint.clone_from(&self.paint);
             }
         }
-        let r = f(self);
+        let edits_range = matches!(id, "paint.setFill" | "paint.setStroke")
+            && params.get("item").is_none()
+            && !["id", "ids"].iter().any(|key| params.get(*key).is_some_and(|value| !value.is_null()))
+            && params.get("defaultsOnly") != Some(&Value::Bool(true));
+        let r =
+            if unmapped_text_range && edits_range { Err(EngineError::Other(crate::tooling::TEXT_EDIT_OUTSIDE_ONE_FRAME.into())) } else { f(self) };
         if let Some(held) = self.held_interaction.as_mut().filter(|_| r.is_err()) {
             held.refused = true;
         }
@@ -1276,6 +1353,25 @@ impl Session {
         self.sync_front_profiles();
     }
 
+    fn restore_drag_selection_paints(&mut self, uid: u64, it: &crate::Interaction, paint: &vectorcraft_tools::PaintDefaults) {
+        // A selection command loaded the paints of the selection it made into the fill and stroke
+        // proxies. The drag goes on with its own selection, so they show its paints again.
+        if !it.dialog
+            && self.paint != *paint
+            && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
+        {
+            let own = drag_selection(&it.selection, &st.doc);
+            if st.selection != own {
+                let made = std::mem::replace(&mut st.selection, own);
+                self.inherit_new_art();
+                self.load_selection_paints();
+                if let Some(st) = self.active_mut() {
+                    st.selection = made;
+                }
+            }
+        }
+    }
+
     /// Put back the interaction [`Session::outside_interaction`] set aside. When the command left
     /// the document and the selection as it found them, the preview on show before it is on show
     /// again. Otherwise its undo baseline takes the document and gradient marks the command left,
@@ -1287,6 +1383,9 @@ impl Session {
     /// than a move, and a drag of points of a mesh it added lines to or removed lines from. A
     /// document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
+    /// The Type tool's range in threaded type goes to the same characters in the document on show afterwards: its story
+    /// positions are measured in the document the command left when the command moved the range, and a dialog's live
+    /// preview on show again takes the range back to its characters there when the frame it edits holds them all.
     /// The preview of a panel field that runs outside commands as a dialog does is applied again at once. The field's
     /// interaction ends without a step when the command removes, hides or locks an object the preview names by `id` or
     /// in `ids`, or changes the story's frame list or the plain text of any frame. Before a preview, the field checks
@@ -1309,22 +1408,7 @@ impl Session {
         else {
             return;
         };
-        // A selection command loaded the paints of the selection it made into the fill and stroke
-        // proxies. The drag goes on with its own selection, so they show its paints again.
-        if !it.dialog
-            && self.paint != paint
-            && let Some(st) = self.active_mut().filter(|d| d.uid == uid && d.interaction.is_none())
-        {
-            let own = drag_selection(&it.selection, &st.doc);
-            if st.selection != own {
-                let made = std::mem::replace(&mut st.selection, own);
-                self.inherit_new_art();
-                self.load_selection_paints();
-                if let Some(st) = self.active_mut() {
-                    st.selection = made;
-                }
-            }
-        }
+        self.restore_drag_selection_paints(uid, &it, &paint);
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
@@ -1363,6 +1447,7 @@ impl Session {
         let active = self.active().is_some_and(|d| d.uid == uid);
         let gradient_marks = self.gradient_marks();
         let baseline_item = self.active_appearance_item.clone();
+        let text_place = self.active().filter(|_| active && shown.is_some() && it.dialog_preview).and_then(|st| self.stored_text_place(&it, &st.doc));
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         if st.interaction.is_some() {
             return;
@@ -1405,6 +1490,9 @@ impl Session {
                 self.journal_in_undo_groups(Some(uid), &grouped, from);
             }
             if previewed {
+                if active && self.text_place_follows_preview() {
+                    self.show_preview_text_place(text_place);
+                }
                 self.sync_shown_preview(active);
             }
             return;
@@ -1424,7 +1512,14 @@ impl Session {
         // which characters a field's byte offsets name. An invalid target ends the interaction.
         let ends = renumbered(&it.selection, &it.doc, &st.doc) || mesh_drag_renumbered(self.tool.dragged_meshes(), &it, &st.doc) || field_changed;
         let kept_art = shown.as_ref().is_none_or(|(shown_doc, _)| Arc::ptr_eq(shown_doc, &it.doc));
+        let text_place = text_place.filter(|&(frame, anchor, caret)| {
+            let end = anchor.max(caret);
+            let before = it.doc.story_text(frame);
+            let after = st.doc.story_text(frame);
+            before.as_bytes().get(..end).is_some_and(|prefix| after.as_bytes().get(..end) == Some(prefix))
+        });
         self.journal_rebased_preview(&mut it, journal_start, (uid, undo_grouped, kept_art), false);
+        self.restore_baseline_text_place(text_place);
         if ends {
             self.clear_deferred_overlay_cache();
             return;
@@ -1483,6 +1578,8 @@ impl Session {
             st.selection.clone_from(&it.selection);
             st.revision += 1;
         }
+        it.text_place = None;
+        it.text_place_on_baseline = None;
         st.interaction = Some(it);
         self.restore_interaction_mesh_picks(uid);
         if let Some(steps) = reselect {
@@ -1750,6 +1847,8 @@ impl Session {
             field_preview: false,
             gradient_marks,
             shown_stop: None,
+            text_place: None,
+            text_place_on_baseline: None,
         });
         Ok(())
     }
@@ -1765,11 +1864,35 @@ impl Session {
         self.preview_with_snap_warning(cmd, params, false)
     }
 
+    /// Run the preview, keeping the Type tool's place in threaded type as byte positions in its story
+    /// ([`Self::preview_text_place`]). During a dialog's live preview, the tool's anchor and caret move to those positions
+    /// in the base document before the command runs ([`Self::move_dialog_text_place_to_base`]), and to them on show
+    /// after it, when the frame it edits holds both there.
     fn preview_with_snap_warning(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
+        self.put_back_interaction();
+        let place = self.preview_text_place();
+        let had_place = self.has_preview_text_place();
+        self.move_dialog_text_place_to_base();
+        let r = self.apply_preview(cmd, params, stored_snap_warning);
+        if let Some(it) = self.active_mut().and_then(|st| {
+            let shown = &st.doc;
+            st.interaction.as_mut().filter(|it| Arc::ptr_eq(shown, &it.doc))
+        }) {
+            it.text_place = None;
+            it.text_place_on_baseline = None;
+            if had_place {
+                self.restore_baseline_text_place(place);
+            }
+            return r;
+        }
+        self.show_preview_text_place(place);
+        r
+    }
+
+    fn apply_preview(&mut self, cmd: &str, params: &Value, stored_snap_warning: bool) -> Result<Value> {
         self.preview_count += 1;
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
-        self.put_back_interaction();
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -2060,6 +2183,9 @@ impl Session {
         self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         self.restore_drawing_preview_selection()?;
+        let text_place =
+            self.active().filter(|_| self.text_place_follows_preview()).and_then(|st| self.stored_text_place(st.interaction.as_ref()?, &st.doc));
+        self.restore_baseline_text_place(text_place);
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
@@ -2263,19 +2389,28 @@ impl Session {
     pub(crate) fn restore_interaction_mesh_picks(&mut self, uid: u64) {
         let Some(it) = self.active_mut().filter(|st| st.uid == uid).and_then(|st| st.interaction.as_mut()) else { return };
         let picks = std::mem::take(&mut it.mesh_picks_before_drop).map(|snapshot| {
-            let (before, picked) = snapshot?;
-            let renumbered = super::execute::renumbered_mesh_picks(&before, &it.doc, &picked);
-            let valid = picked
+            let snapshot = snapshot?;
+            let renumbered = super::execute::renumbered_mesh_picks(&snapshot.doc, &it.doc, &snapshot.picks);
+            let valid: std::collections::BTreeSet<_> = snapshot
+                .picks
                 .iter()
                 .copied()
                 .filter(|(id, _)| !renumbered.contains(id))
                 .filter(|(id, index)| it.doc.node(*id).and_then(EditPoints::of).is_some_and(|points| *index < points.count()))
                 .collect();
-            Some(Arc::new(valid))
+            Some((Arc::new(valid), snapshot.cleared))
         });
-        for (tool, picked) in std::iter::once(&mut self.tool).chain(self.lender.as_mut()).zip(picks) {
-            if let Some(picked) = picked {
-                tool.keep_mesh_points(picked);
+        let lender = self.lender.as_mut().or(self.returning_lender.as_mut());
+        for (slot, tool) in std::iter::once(&mut self.tool).chain(lender).enumerate() {
+            // A cleared selection can have moved back to the active slot with a returned tool.
+            let cleared_slot = tool.held_mesh_points().and_then(|current| {
+                picks
+                    .iter()
+                    .position(|entry| entry.as_ref().and_then(|(_, cleared)| cleared.as_ref()).is_some_and(|cleared| Arc::ptr_eq(current, cleared)))
+            });
+            let original_slot = picks[slot].as_ref().is_some_and(|(_, cleared)| cleared.is_none()).then_some(slot);
+            if let Some((picked, _)) = cleared_slot.or(original_slot).and_then(|slot| picks[slot].as_ref()) {
+                tool.keep_mesh_points(picked.clone());
             }
         }
     }
@@ -2286,6 +2421,7 @@ impl Session {
     fn cancel_interaction_with(&mut self, journal_dropped: bool) -> Result<()> {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
+        let text_place = self.preview_text_place().filter(|_| self.has_preview_text_place());
         if journal_dropped {
             self.journal_dropped_preview_commands();
         }
@@ -2325,6 +2461,7 @@ impl Session {
         if !used_defaults_only && !preserve_paint {
             self.inherit_new_art();
         }
+        self.restore_baseline_text_place(text_place);
         if open {
             self.plugin_events_interaction_ended();
         }
@@ -2334,6 +2471,352 @@ impl Session {
     pub fn in_interaction(&self) -> bool {
         self.active().is_some_and(|d| d.interaction.is_some())
     }
+
+    /// The Type tool's frame and its marked range or selection, outside a typing session or a story-wide selection.
+    pub(crate) fn tool_text_offsets(&self) -> Option<TextPlace> {
+        if !self.tool.wants_text() {
+            return None;
+        }
+        let o = self.tool_options();
+        if o["story"].as_array().is_some_and(|story| !story.is_empty()) || o["typing"] == true {
+            return None;
+        }
+        let at = |value: &Value| usize::try_from(value.as_u64()?).ok();
+        let (anchor, caret) = if o["composing"] == true {
+            (at(&o["markedRange"]["start"])?, at(&o["markedRange"]["end"])?)
+        } else {
+            (at(&o["anchor"])?, at(&o["caret"])?)
+        };
+        Some((NodeId(o["editing"].as_u64()?), anchor, caret))
+    }
+
+    /// The Type tool's place in threaded type as byte positions in its story without the preview, while an interaction
+    /// the tool did not begin is open: the positions kept after the last preview while the tool still holds the place
+    /// it held then, else the tool's place measured in the document on show, where the keys moved it.
+    pub(crate) fn preview_text_place(&self) -> Option<TextPlace> {
+        if self.in_tool_actions {
+            return None;
+        }
+        let st = self.active()?;
+        let it = st.interaction.as_ref().filter(|it| !it.tool && !it.tool_joined)?;
+        let now = self.tool_text_offsets()?;
+        self.stored_text_place(it, &st.doc).or_else(|| story_positions(&st.doc, now))
+    }
+
+    pub(crate) fn stored_text_place(&self, it: &Interaction, shown: &Document) -> Option<TextPlace> {
+        let (held, story) = it.text_place?;
+        let now = self.tool_text_offsets()?;
+        if held == now { Some(story) } else { story_positions(shown, now) }
+    }
+
+    /// Whether the current preview tracks the Type tool's place in a threaded story.
+    pub fn has_preview_text_place(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.text_place.is_some()) && self.tool_text_offsets().is_some()
+    }
+
+    /// Whether a dialog's live preview changes the document on show and the Type tool's visible place differs from
+    /// its tracked story positions.
+    pub fn preview_hides_text_place(&self) -> bool {
+        self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| it.dialog_preview && !Arc::ptr_eq(&st.doc, &it.doc)))
+            && self.has_preview_text_place()
+            && self.preview_text_place().is_some_and(|story| self.visible_text_place(story).is_none())
+    }
+
+    /// Whether the interaction's previews and OK move the Type tool's place to its characters on show: only a dialog's
+    /// live preview does. A panel's preview keeps the frame and the offsets the tool holds. A panel's preview that takes
+    /// a dialog's preview over starts with the place at its characters in the base document
+    /// ([`Self::move_dialog_text_place_to_base`]). When a preview is taken off
+    /// and the document without it stays on show (Cancel, a preview that changes nothing), a place the keys moved on
+    /// show goes back to the same characters for either.
+    fn text_place_follows_preview(&self) -> bool {
+        self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview)
+    }
+
+    /// During a dialog's live preview, moves the Type tool's range to its characters in the base document when the frame
+    /// it edits holds them all there, and keeps their story positions. The next preview's command runs on that document,
+    /// and so does the preview of a panel that takes the dialog's preview over.
+    pub fn move_dialog_text_place_to_base(&mut self) {
+        let Some(st) = self.active().filter(|_| self.text_place_follows_preview()) else { return };
+        let Some(it) = st.interaction.as_ref() else { return };
+        if let Some(story) = self.preview_text_place()
+            && let Some(place) = self.text_place_in_editing_frame(&it.doc, story)
+        {
+            self.put_tool_text_place(place);
+            self.keep_preview_text_place(Some(story));
+        }
+    }
+
+    /// During a dialog's live preview, moves the Type tool's range to the characters at `story` on show when the frame it
+    /// edits holds them all there. `story` is kept with the place the tool holds then.
+    fn show_preview_text_place(&mut self, story: Option<TextPlace>) {
+        if let Some(story) = story
+            && let Some(st) = self.active().filter(|_| self.text_place_follows_preview())
+            && let Some(place) = self.text_place_in_editing_frame(&st.doc, story)
+        {
+            self.put_tool_text_place(place);
+        }
+        self.keep_preview_text_place(story);
+    }
+
+    /// The story positions `story` as offsets in the frame the Type tool edits, in `doc`, when that frame holds them all.
+    fn text_place_in_editing_frame(&self, doc: &Document, story: TextPlace) -> Option<TextPlace> {
+        let (frame, _, _) = self.tool_text_offsets()?;
+        let (place, whole) = self.text_frame_bytes(doc, (frame, story.1, story.2), TextAffinity::Current)?;
+        (whole && place.0 == frame).then_some(place)
+    }
+
+    /// The stored Type tool place mapped to the frame and offsets a preview command edits, if it fits in one frame.
+    pub fn preview_text_offsets(&self) -> Option<(NodeId, usize, usize)> {
+        let it = self.active()?.interaction.as_ref()?;
+        it.text_place?;
+        let story = self.preview_text_place()?;
+        let (place, whole) = self.text_frame_bytes(&it.doc, story, TextAffinity::Current)?;
+        whole.then_some(place)
+    }
+
+    /// Move the Type tool's place into the active document.
+    pub(crate) fn restore_baseline_text_place(&mut self, story: Option<TextPlace>) {
+        if let Some(place) = story.and_then(|story| Some(self.text_frame_bytes(&self.active()?.doc, story, TextAffinity::Current)?.0)) {
+            self.put_tool_text_place(place);
+        }
+    }
+
+    /// Keep `story`, the place [`Self::preview_text_place`] gave before a preview, with the place the tool holds after it.
+    fn keep_preview_text_place(&mut self, story: Option<TextPlace>) {
+        let now = self.tool_text_offsets();
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.text_place = story.zip(now).map(|(story, now)| (now, story));
+        }
+    }
+
+    /// The frame of the active document's story that holds the byte positions `story` in `doc`, which is the active
+    /// document's own or its interaction's ([`frame_bytes`]), with the frames the Type tool may move to: editable, and
+    /// inside the group being isolated.
+    fn text_frame_bytes(&self, doc: &Document, story: TextPlace, affinity: TextAffinity) -> Option<(TextPlace, bool)> {
+        let isolation = self.active()?.isolation;
+        let locks = doc.locked_artboards();
+        let enterable =
+            |frame| doc.is_editable_with(&locks, frame) && isolation.is_none_or(|group| doc.ancestry(frame).is_some_and(|a| a.contains(&group)));
+        frame_bytes(doc, story, affinity, enterable)
+    }
+
+    /// The tool's place if the stored story positions map to it in the document on show.
+    pub(crate) fn visible_text_place(&self, story: TextPlace) -> Option<TextPlace> {
+        let now = self.tool_text_offsets()?;
+        let shown = &self.active()?.doc;
+        (self.text_frame_bytes(shown, (now.0, story.1, story.2), TextAffinity::Current) == Some((now, true))).then_some(now)
+    }
+
+    /// Before an edit of the Type tool's text while a dialog's preview shows: the edit reads the document without the
+    /// preview, so the tool's place moves to the same characters in that document, and the art selection the move
+    /// changes is kept for [`Self::text_place_back_on_show`]. Returns true without moving when the visible place differs
+    /// from the stored place or the edit cannot fit in one editable frame. A marked range or an input with
+    /// `stay_in_frame` stays in the editing frame.
+    pub(crate) fn text_place_to_baseline(&mut self, affinity: TextAffinity, stay_in_frame: bool) -> bool {
+        let Some(story) = self.preview_text_place() else { return false };
+        let Some(st) = self.active() else { return false };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.dialog_preview && !Arc::ptr_eq(&st.doc, &it.doc)) else { return false };
+        let Some(now) = self.visible_text_place(story) else { return true };
+        let Some((place, whole)) = self.text_frame_bytes(&it.doc, story, affinity) else { return true };
+        if !whole || ((stay_in_frame || self.tool_composing()) && now.0 != place.0) {
+            return true;
+        }
+        self.stage_baseline_text_place(story, now.0, place);
+        false
+    }
+
+    /// Moves the Type tool's place to `place` in the document without the preview and holds `story`, its story
+    /// positions. The art selection and `shown_frame`, the frame on show, are kept for [`Self::text_place_back_on_show`].
+    pub(crate) fn stage_baseline_text_place(&mut self, story: TextPlace, shown_frame: NodeId, place: TextPlace) {
+        let selection = self.active().map(|st| st.selection.clone());
+        self.put_tool_text_place(place);
+        let now = self.tool_text_offsets();
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.text_place = now.map(|now| (now, story));
+            it.text_place_on_baseline = selection.map(|selection| (selection, shown_frame));
+        }
+    }
+
+    /// Checks the story ranges an IME deletes against the editing frame without the preview.
+    pub(crate) fn surrounding_deletion_fits_baseline(&self, before: usize, after: usize, unit: vectorcraft_tools::SurroundingUnit) -> bool {
+        self.deletion_fits_baseline(TextAffinity::Current, true, |text, anchor, caret| {
+            let segments: Vec<_> = text.runs.iter().map(|run| run.text.as_str()).collect();
+            vectorcraft_tools::text::surrounding_byte_ranges(&segments, anchor.min(caret)..anchor.max(caret), before, after, unit)
+        })
+    }
+
+    /// Checks that a deletion key at a caret removes the same bytes with and without the preview.
+    pub(crate) fn key_deletion_fits_baseline(&self, affinity: TextAffinity, word: bool) -> bool {
+        use vectorcraft_text::edit::{next_cluster, next_word, prev_char, prev_word};
+
+        if self.tool_composing() || self.tool_text_offsets().is_none_or(|(_, anchor, caret)| anchor != caret) {
+            return true;
+        }
+        self.deletion_fits_baseline(affinity, false, |text, _, caret| {
+            let text = text.plain_text();
+            let caret = caret.min(text.len());
+            let range = match (affinity, word) {
+                (TextAffinity::Before, true) => (prev_word(&text, caret), caret),
+                (TextAffinity::Before, false) => (prev_char(&text, caret), caret),
+                (TextAffinity::After, true) => (caret, next_word(&text, caret)),
+                (TextAffinity::After, false) => (caret, next_cluster(&text, caret)),
+                (TextAffinity::Current, _) => (caret, caret),
+            };
+            [range]
+        })
+    }
+
+    /// Compares the nonempty deletion ranges in story coordinates, using the frame edited in each document.
+    fn deletion_fits_baseline<const N: usize>(
+        &self,
+        affinity: TextAffinity,
+        stay_in_frame: bool,
+        ranges: impl Fn(&vectorcraft_doc::TextObject, usize, usize) -> [(usize, usize); N],
+    ) -> bool {
+        let Some(st) = self.active() else { return true };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.dialog_preview && !Arc::ptr_eq(&st.doc, &it.doc)) else { return true };
+        let Some(story) = self.preview_text_place() else { return true };
+        let Some(shown) = self.tool_text_offsets() else { return true };
+        let Some((baseline, true)) = self.text_frame_bytes(&it.doc, story, affinity) else { return false };
+        if stay_in_frame && shown.0 != baseline.0 {
+            return false;
+        }
+        let story_ranges = |doc: &Document, (frame, anchor, caret): TextPlace| {
+            let NodeKind::Text(text) = &doc.node(frame)?.kind else { return None };
+            let (_, offset, _) = story_positions(doc, (frame, 0, 0))?;
+            Some(ranges(text, anchor, caret).into_iter().filter(|(start, end)| start < end).map(move |(start, end)| (offset + start, offset + end)))
+        };
+        match (story_ranges(&st.doc, shown), story_ranges(&it.doc, baseline)) {
+            (Some(shown), Some(baseline)) => shown.eq(baseline),
+            _ => false,
+        }
+    }
+
+    /// After an edit that leaves the preview on show, restore the art selection and map the tool's place to the
+    /// same characters on show.
+    pub(crate) fn text_place_back_on_show(&mut self) {
+        let Some(st) = self.active() else { return };
+        let Some(it) = st.interaction.as_ref() else { return };
+        let Some((selection, shown_frame)) = it.text_place_on_baseline.clone() else { return };
+        let story = self.tool_text_offsets().and_then(|now| story_positions(&it.doc, now)).map(|(_, a, b)| (shown_frame, a, b));
+        let shown = st.doc.clone();
+        let place = story.and_then(|story| Some(self.text_frame_bytes(&shown, story, TextAffinity::Current)?.0));
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.text_place_on_baseline = None;
+        }
+        if self.active().is_some_and(|st| st.selection != selection)
+            && let Err(e) = self.select(|_, now| *now = selection)
+        {
+            log::warn!("restoring the selection after a Type tool edit during a preview: {e}");
+        }
+        if let Some(place) = place {
+            self.put_tool_text_place(place);
+        }
+        self.keep_preview_text_place(story);
+    }
+
+    /// Record the Type tool's place after a key moves it in the document on show.
+    pub(crate) fn note_text_place_moved(&mut self) {
+        let Some(st) = self.active() else { return };
+        let Some(it) = st.interaction.as_ref().filter(|it| it.text_place_on_baseline.is_none()) else { return };
+        let Some((held, _)) = it.text_place else { return };
+        let Some(now) = self.tool_text_offsets().filter(|now| *now != held) else { return };
+        let story = story_positions(&st.doc, now);
+        if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
+            it.text_place = story.map(|story| (now, story));
+        }
+    }
+
+    /// Move the Type tool's selection or marked range to `place`. A marked range stays in its editing frame.
+    /// When the selection moves to another frame, that frame becomes selected unless it or an ancestor is selected.
+    pub(crate) fn put_tool_text_place(&mut self, place: TextPlace) {
+        let Some(now) = self.tool_text_offsets() else { return };
+        if now == place {
+            return;
+        }
+        let (frame, anchor, caret) = place;
+        if self.tool_composing() {
+            if frame == now.0 {
+                self.set_tool_option("markedRange", &serde_json::json!({"start": anchor, "end": caret}));
+            }
+            return;
+        }
+        if frame == now.0 {
+            self.set_tool_option("select", &serde_json::json!({"start": anchor, "end": caret}));
+            return;
+        }
+        self.set_tool_option("textSelection", &serde_json::json!({"editing": frame.0, "anchor": anchor, "caret": caret}));
+        let selected =
+            self.active().is_some_and(|st| std::iter::successors(Some(frame), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)));
+        if !selected && let Err(e) = self.select(|_, selection| selection.set([frame])) {
+            log::warn!("selecting the frame that holds the Type tool's caret: {e}");
+        }
+    }
+}
+
+/// The bytes of `place` in its frame as byte positions in the frame's story in `doc` (the bytes of the frames before
+/// it, then the byte in it, at most its length): none unless the story has two frames or more.
+fn story_positions(doc: &Document, (id, anchor, caret): TextPlace) -> Option<TextPlace> {
+    let frames = cmd::story_frames_in(doc, id);
+    if frames.len() < 2 {
+        return None;
+    }
+    let len = frames.iter().find(|(frame, _)| *frame == id)?.1;
+    let start = frames.iter().take_while(|(frame, _)| *frame != id).map(|(_, len)| len).sum::<usize>();
+    Some((id, start + anchor.min(len), start + caret.min(len)))
+}
+
+/// The frame preferred for a collapsed caret at a frame break.
+#[derive(Clone, Copy)]
+pub(crate) enum TextAffinity {
+    Current,
+    Before,
+    After,
+}
+
+/// The byte positions `story` in the story of its frame in `doc` as a frame with an anchor and a caret in its text, and
+/// whether the frame contains the whole selection or the byte on the side a deletion key reads. Among frames that
+/// hold the caret and are enterable or named by `story`, prefer one that holds the whole range, then the one named by
+/// `story`, then the first. Fall back to the named frame when no candidate holds the caret. Clamp both returned
+/// offsets to the chosen frame. Returns none when the named frame is no longer in the document.
+fn frame_bytes(
+    doc: &Document,
+    (id, anchor, caret): TextPlace,
+    affinity: TextAffinity,
+    enterable: impl Fn(NodeId) -> bool,
+) -> Option<(TextPlace, bool)> {
+    let frames = cmd::story_frames_in(doc, id);
+    let total = frames.iter().map(|(_, len)| len).sum::<usize>();
+    let required_anchor = if anchor == caret {
+        match affinity {
+            TextAffinity::Current => anchor,
+            TextAffinity::Before => caret.saturating_sub(1),
+            TextAffinity::After => caret.saturating_add(1).min(total),
+        }
+    } else {
+        anchor
+    };
+    let clamped_caret = caret.min(total);
+    let mut start = 0;
+    let mut own = None;
+    let mut found = None;
+    for (frame, len) in frames {
+        let span = start..=start + len;
+        if frame == id {
+            own = Some((frame, start, len));
+        }
+        if span.contains(&clamped_caret) && (frame == id || enterable(frame)) {
+            let rank = (span.contains(&required_anchor), frame == id);
+            if found.is_none_or(|(_, best)| rank > best) {
+                found = Some(((frame, start, len), rank));
+            }
+        }
+        start += len;
+    }
+    let (frame, start, len) = found.map(|(f, _)| f).or(own)?;
+    let local = |at: usize| at.saturating_sub(start).min(len);
+    let span = start..=start + len;
+    Some(((frame, local(anchor), local(caret)), span.contains(&required_anchor) && span.contains(&caret)))
 }
 
 /// Keep direct conversions first and append requested peers that became meshes at their mapped clicks.

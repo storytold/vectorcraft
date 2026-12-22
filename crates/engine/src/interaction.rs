@@ -1,6 +1,15 @@
 use std::collections::BTreeSet;
 
 use super::{Affine, Arc, Document, NodeId, Selection, Value};
+use vectorcraft_tools::meshedit::MeshPointSelection;
+
+#[derive(Clone, Debug)]
+pub(crate) struct MeshPickSnapshot {
+    pub(crate) doc: Arc<Document>,
+    pub(crate) picks: MeshPointSelection,
+    /// The empty selection left by a preview that selects objects whole.
+    pub(crate) cleared: Option<MeshPointSelection>,
+}
 
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
@@ -20,7 +29,7 @@ pub struct Interaction {
     /// The selection the previews start from (shared, so a preview frame copies nothing).
     pub selection: Arc<Selection>,
     /// The baseline document and mesh picks before the first drop, for the active and lending tools respectively.
-    pub(crate) mesh_picks_before_drop: [Option<(Arc<Document>, vectorcraft_tools::meshedit::MeshPointSelection)>; 2],
+    pub(crate) mesh_picks_before_drop: [Option<MeshPickSnapshot>; 2],
     /// This preview's row snapshots, discarded on an explicit panel choice.
     pub(crate) active_appearance_item: Option<PreviewAppearanceItem>,
     /// Row at the document baseline, independent of panel actions during a preview.
@@ -120,7 +129,16 @@ pub struct Interaction {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
     pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
+    /// The Type tool's place in threaded type after the last preview ([`crate::Session::preview_text_place`]): the frame,
+    /// selection or marked range the tool held then, and its byte positions in the story without the preview.
+    pub(crate) text_place: Option<(TextPlace, TextPlace)>,
+    /// An edit of the Type tool's text moved its place into the document without the preview
+    /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
+    pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
 }
+
+/// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
+pub(crate) type TextPlace = (NodeId, usize, usize);
 
 impl Interaction {
     pub(crate) fn clear_preview_commands(&mut self) {

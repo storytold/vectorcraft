@@ -176,7 +176,13 @@ fn shape_around(d: &Document, symbols: &SymbolBoxes, ids: &[NodeId], kind: Kind,
             if !rect_in_range(b) {
                 return Around::PastCanvas;
             }
-            Around::Shape(LiveShape::Ellipse { w: b.width(), h: b.height(), pie: (0.0, 360.0), xf: Affine::translate(b.origin().to_vec2()) })
+            Around::Shape(LiveShape::Ellipse {
+                w: b.width(),
+                h: b.height(),
+                pie: (0.0, 360.0),
+                xf: Affine::translate(b.origin().to_vec2()),
+                anchors: 4,
+            })
         }
     }
 }

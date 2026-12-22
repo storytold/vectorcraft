@@ -204,20 +204,25 @@ impl PartialEq for Metric {
     }
 }
 
-/// `f` of each character style in the selection, with its text object, the paragraph the
-/// characters are in (a run that spans paragraphs counts once for each) and whether the run is an
-/// inline graphic.
-fn shared_styles<T: PartialEq>(
+/// The value of `f` shared by the character styles in the selection, with each text object,
+/// paragraph (a run that spans paragraphs counts once for each) and inline-graphic flag.
+/// Once the values differ, evaluating further styles cannot change the shared result.
+pub(super) fn shared_styles<T: PartialEq>(
     app: &VectorcraftApp,
     f: impl Fn(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool) -> Option<T>,
 ) -> Option<T> {
     let mut acc = Shared::None;
-    each_style(app, |t, para, style, inline| acc.add(f(t, para, style, inline)));
+    each_style(app, |t, para, style, inline| {
+        if !matches!(acc, Shared::Differ) {
+            acc.add(f(t, para, style, inline));
+        }
+    });
     acc.value().flatten()
 }
 
 /// Whether `f` holds for any of the character styles [`shared`] reads.
-pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
+#[cfg(test)]
+fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
     let mut any = false;
     each_style(app, |_, _, style, _| any = any || f(style));
     any
@@ -226,7 +231,7 @@ pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) ->
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
 /// covers, else of every run of every frame of the selected stories.
-fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
+pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
     };
@@ -436,7 +441,7 @@ pub(crate) fn run_format_at_target(app: &mut VectorcraftApp, p: Value, target: &
 
 /// Refuses when the text the panels act on now is not `target`, the text a settings dialog opened on.
 pub(crate) fn check_format_target(app: &VectorcraftApp, target: &FormatTarget) -> Result<(), String> {
-    same_format_target(format_target(app, text_editing(app)), target)
+    same_format_target(format_target(app, command_text_editing(app)?), target)
 }
 
 fn same_format_target(current: FormatTarget, target: &FormatTarget) -> Result<(), String> {
@@ -507,7 +512,12 @@ pub(crate) fn shared_warichu(app: &VectorcraftApp) -> SharedWarichu {
 /// object when nothing is selected), else to every frame of the selected stories
 /// ([`selected_stories`]).
 fn char_cmd(app: &mut VectorcraftApp, cmd: &str, mut p: Value) {
-    if text_editing(app).is_none() {
+    if text_editing(app).is_none() && text_editing_shown(app).is_some() && !app.text_preview {
+        // The Type tool's range is not in one frame of the text the preview runs on.
+        app.status(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME);
+        return;
+    }
+    if text_editing(app).is_none() && !(app.text_preview && text_editing_shown(app).is_some()) {
         target_selected_stories(app, &mut p);
         app.run(cmd, p).ok();
         return;
@@ -530,7 +540,7 @@ fn set_kerning(app: &mut VectorcraftApp, value: Value) {
         range_style(app, json!({"kerning": value}));
         return;
     }
-    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| edited_doc(st).node(id)).map(|n| &n.kind) else { return };
+    let Some(NodeKind::Text(t)) = app.session.active().and_then(|st| command_text_doc(st).node(id)).map(|n| &n.kind) else { return };
     let Some((target, before)) = vectorcraft_text::edit::caret_kerning_target(&t.plain_text(), a) else { return };
     let params = if before {
         json!({"id": id.0, "start": target.start, "end": target.end, "kerningBefore": value.as_f64().unwrap_or(0.0)})
@@ -861,6 +871,7 @@ fn edits_threaded_frame(app: &VectorcraftApp) -> bool {
 fn begin_gesture_preview(app: &mut VectorcraftApp) -> Result<(), String> {
     font_menu::cancel_preview(app);
     app.begin_interaction(GESTURE_LABEL)?;
+    app.session.move_dialog_text_place_to_base();
     if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
         it.label = GESTURE_LABEL.into();
         it.dialog = true;
@@ -880,6 +891,13 @@ fn gesture_base(st: &DocState) -> Option<&Arc<vectorcraft_doc::Document>> {
 /// other characters than they show, else the document.
 pub(crate) fn edited_doc(st: &DocState) -> &Arc<vectorcraft_doc::Document> {
     gesture_base(st).unwrap_or(&st.doc)
+}
+
+/// The document a panel or menu text command changes: the document without a dialog's live preview while that preview
+/// keeps outside edits as steps of their own ([`crate::dialogs::preview::LivePreview::keep_outside_edits`]), else
+/// [`edited_doc`].
+pub(crate) fn command_text_doc(st: &DocState) -> &Document {
+    st.interaction.as_ref().filter(|it| it.dialog && it.dialog_preview).map_or(edited_doc(st).as_ref(), |it| it.doc.as_ref())
 }
 
 /// Runs `cmd` with `params` on the text the Type tool edits: as the preview of the gesture whose value
@@ -982,7 +1000,7 @@ pub(crate) fn text_editing_shown(app: &VectorcraftApp) -> Option<(NodeId, usize,
     editing_in(app, &app.session.active()?.doc)
 }
 
-/// [`text_editing`] clamped to the text a live preview edits ([`preview_base`]).
+/// The Type tool's selection in the text a live preview edits ([`preview_base`]).
 pub(crate) fn text_editing_for_preview(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
     editing_in(app, preview_base(app)?)
 }
@@ -1004,10 +1022,17 @@ pub(super) fn preview_base_with_selection(st: &DocState) -> (&Document, &Selecti
     }
 }
 
-/// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
+/// The Type tool's selection in `doc`, mapped from story positions when reading a preview baseline.
 pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId, usize, usize)> {
     if !app.session.tool_has_text_selection() {
         return None;
+    }
+    if let Some(st) = app.session.active()
+        && !std::ptr::eq(doc, st.doc.as_ref())
+        && st.interaction.as_ref().is_some_and(|it| std::ptr::eq(doc, it.doc.as_ref()))
+        && app.session.has_preview_text_place()
+    {
+        return app.session.preview_text_offsets().map(|(id, anchor, caret)| (id, anchor.min(caret), anchor.max(caret)));
     }
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
@@ -1019,14 +1044,30 @@ pub(super) fn editing_in(app: &VectorcraftApp, doc: &Document) -> Option<(NodeId
     Some((id, g("start"), g("end")))
 }
 
-/// [`text_editing`] for an edit, after keeping typing and an owned text-field preview as separate undo
-/// steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
+/// The Type tool's frame and range in [`command_text_doc`]. Returns an error if the range cannot be mapped to one
+/// frame there, or if a dialog preview that keeps outside edits shows the tool on different characters.
+fn command_text_editing(app: &VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
+    if app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog && it.dialog_preview)
+        && app.session.preview_hides_text_place()
+    {
+        return Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned());
+    }
+    let editing = app.session.active().and_then(|st| editing_in(app, command_text_doc(st)));
+    if editing.is_none() && text_editing_shown(app).is_some() {
+        return Err(vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned());
+    }
+    Ok(editing)
+}
+
+/// The Type tool's range in the document the edit changes, after keeping typing and an owned text-field preview as
+/// separate undo steps. A font hover is dismissed. Then type measured before the fonts changed is laid out again, as
 /// the edit's command would before it runs, with the selected characters kept ([`lay_out_in_fonts_now`]).
 /// A failure appears in the status bar and stops the edit.
 pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(NodeId, usize, usize)>, String> {
     try_end_typing(app)?;
     if app.text_preview {
-        return Ok(text_editing(app));
+        check_panel_preview_text_range(app)?;
+        return Ok(text_editing_for_preview(app));
     }
     font_menu::dismiss_preview(app);
     let gesture = text_field_preview_gesture(app);
@@ -1046,7 +1087,7 @@ pub(crate) fn text_editing_kept(app: &mut VectorcraftApp) -> Result<Option<(Node
         app.status(e);
         return Err(e.into());
     }
-    Ok(text_editing(app))
+    command_text_editing(app).inspect_err(|e| app.status(e.clone()))
 }
 
 /// Lay out type measured before the fonts changed ([`vectorcraft_engine::Session::poll_fonts`]). In a
@@ -1226,8 +1267,28 @@ fn try_end_typing(app: &mut VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy the Type tool's selected text (with `cut`, for a Cut, whose caller then deletes it).
+/// Copies or cuts the Type tool's selected text, returning whether it reached the clipboard.
 pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
+    copy_or_cut_text(app, cut).unwrap_or(false)
+}
+
+/// Checks that the Type tool's range fits in one frame of the document the panel previews on.
+pub(crate) fn check_panel_preview_text_range(app: &mut VectorcraftApp) -> Result<(), String> {
+    let panel_preview = app.text_preview
+        || font_menu::owns_preview(app)
+        || app.session.active().and_then(gesture_base).is_some()
+        || text_field_preview_gesture(app).is_some();
+    if panel_preview && text_editing_for_preview(app).is_none() && text_editing_shown(app).is_some() {
+        let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned();
+        app.status(message.clone());
+        return Err(message);
+    }
+    Ok(())
+}
+
+/// [`text_copy`], with a Cut's delete: the clipboard takes the text only once the delete succeeds. Returns the message
+/// the status bar shows when the edit is refused.
+pub(crate) fn copy_or_cut_text(app: &mut VectorcraftApp, cut: bool) -> Result<bool, String> {
     // Validate deferred typing before settling: other commands cancel a failed preview, but
     // Copy and Cut must leave it pending rather than read stale text or formatting.
     if app.session.tool_options().get("typing").and_then(Value::as_bool) == Some(true)
@@ -1244,25 +1305,40 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
                 if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
                     it.preview = Some((cmd, p));
                 }
-                app.status(e.to_string());
-                return false;
+                let message = e.to_string();
+                app.status(message.clone());
+                return Err(message);
             }
         }
     }
-    if try_end_typing(app).is_err() {
-        return false;
+    try_end_typing(app)?;
+    if cut {
+        let options = app.session.tool_options();
+        if app.session.tool_composing() || (options["start"] == options["end"] && text_story(app).is_none()) {
+            return Ok(false);
+        }
+        check_panel_preview_text_range(app)?;
+        text_editing_kept(app)?;
     }
-    let Some((id, a, b)) = app.session.active().and_then(|st| editing_in(app, &st.doc)) else { return false };
-    let story = text_story(app);
-    // An empty selection has nothing to copy, unless the story's text is in the other frames.
-    if a == b && (story.is_none() || app.session.active().is_none_or(|st| st.doc.story_text(id).is_empty())) {
-        return false;
-    }
-    // After Select All in threaded text: the whole story.
-    let range = story.is_none().then_some(a..b);
-    let Some(clip) = app.session.active().and_then(|st| Clipboard::of_type(st, id, range)) else { return false };
-    if cut && text_editing_kept(app).is_err() {
-        return false;
+    let Some(st) = app.session.active() else { return Ok(false) };
+    let baseline = st.interaction.as_ref().filter(|it| cut && it.dialog_preview);
+    let doc = baseline.map_or(&st.doc, |it| &it.doc);
+    let Some((id, a, b)) = editing_in(app, doc) else {
+        if baseline.is_some() && text_editing_shown(app).is_some() {
+            let message = vectorcraft_engine::TEXT_EDIT_OUTSIDE_ONE_FRAME.to_owned();
+            app.status(message.clone());
+            return Err(message);
+        }
+        return Ok(false);
+    };
+    let range = text_story(app).is_none().then_some(a..b);
+    let Some(clip) = Clipboard::of_type_in(doc, st.uid, id, range) else { return Ok(false) };
+    if cut {
+        let before = Arc::clone(doc);
+        text_key_result(app, ToolKey::Delete, Mods::default())?;
+        if app.session.active().is_none_or(|st| Arc::ptr_eq(&st.doc, &before)) {
+            return Ok(false);
+        }
     }
     app.session.clipboard = clip;
     // The desktop clipboard must own the same styled art as the internal clipboard. An egui
@@ -1273,19 +1349,31 @@ pub(crate) fn text_copy(app: &mut VectorcraftApp, cut: bool) -> bool {
     } else if let Some(ctx) = app.ui_ctx.clone() {
         ctx.copy_text(app.session.clipboard.text().unwrap_or_default());
     }
-    true
+    Ok(true)
 }
 
 pub(crate) fn text_key(app: &mut VectorcraftApp, k: ToolKey, m: Mods) {
-    let v = app.view_info();
-    if let Err(e) = app.session.tool_key(k, m, v) {
-        app.status(e.to_string());
+    // The status bar shows a refused key.
+    let _ = text_key_result(app, k, m);
+}
+
+/// [`text_key`], returning the message the status bar shows when the key is refused.
+pub(crate) fn text_key_result(app: &mut VectorcraftApp, k: ToolKey, m: Mods) -> Result<(), String> {
+    if matches!(k, ToolKey::Delete | ToolKey::Backspace) {
+        check_panel_preview_text_range(app)?;
     }
+    let v = app.view_info();
+    app.session.tool_key(k, m, v).map(|_| ()).map_err(|e| {
+        let message = e.to_string();
+        app.status(message.clone());
+        message
+    })
 }
 
 /// Pastes `s`, or with `None` the clipboard's text, into the type being edited. While another app holds the clipboard
-/// open, pastes nothing and returns the message the status bar shows.
+/// open, or when the edit is refused, pastes nothing and returns the message the status bar shows.
 pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: bool) -> Result<(), String> {
+    check_panel_preview_text_range(app)?;
     let s = match s {
         Some(text) => text,
         None if app.clipboard.readable_any_time() => {
@@ -1310,11 +1398,14 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
             app.session.set_tool_option("copy", &json!(*f));
         }
         let v = app.view_info();
-        if let Err(e) = app.session.tool_text(&s, v) {
-            app.status(e.to_string());
-        }
+        let result = app.session.tool_text(&s, v);
         // Only this paste takes the copied formatting: typing the same text does not.
         app.session.set_tool_option("copy", &json!([]));
+        if let Err(e) = result {
+            let message = e.to_string();
+            app.status(message.clone());
+            return Err(message);
+        }
     }
     Ok(())
 }
@@ -1330,8 +1421,8 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
             text_copy(app, false);
         }
         "edit.cut" => {
-            if text_copy(app, true) {
-                text_key(app, ToolKey::Delete, Mods::default());
+            if let Err(e) = copy_or_cut_text(app, true) {
+                return Some(Err(e));
             }
         }
         "edit.paste" | "edit.pasteWithoutFormatting" => {
@@ -1339,7 +1430,11 @@ pub(crate) fn intercept_text_command(app: &mut VectorcraftApp, id: &str) -> Opti
                 return Some(Err(e));
             }
         }
-        "edit.clear" => text_key(app, ToolKey::Delete, Mods::default()),
+        "edit.clear" => {
+            if let Err(e) = text_key_result(app, ToolKey::Delete, Mods::default()) {
+                return Some(Err(e));
+            }
+        }
         _ => return None,
     }
     app.sync_views();
@@ -1738,6 +1833,13 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
     hold.store(app, &before);
     let CharacterControlsOutput { picker, preview_family, preview_style, size_picker, preview_size, style_picker, preview_face_style, edits, .. } =
         out;
+    if edits.iter().any(|event| {
+        matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. })
+            && matches!(event.value(), Some(CharacterChange::Family(_) | CharacterChange::Style(_)))
+    }) && check_panel_preview_text_range(app).is_err()
+    {
+        return;
+    }
     if let Some(owner) = picker {
         font_menu::apply_preview(app, owner, preview_family, preview_style.as_deref());
     }
