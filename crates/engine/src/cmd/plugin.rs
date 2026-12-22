@@ -10,7 +10,9 @@
 //! exporters add a file format that `document.export` writes, and importers one that
 //! `document.open` reads (`fileio::plugin_formats`); a panel answers the events of its panel with
 //! `plugin.panelEvent`, its commands run as one `command.batch` (only those [`panel_may_run`]
-//! lets it run, with no file access).
+//! lets it run, with no file access). A script runs an installed object filter with `plugin.run`,
+//! as part of the run's one undo step, and no other command here
+//! ([`crate::script::refused_to_scripts`]).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
 //! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
@@ -129,6 +131,9 @@ pub fn describe(p: &Plugin) -> Value {
     }
     if !m.writes.is_empty() {
         v["writes"] = json!(m.writes);
+    }
+    if !m.delete_inputs.is_empty() {
+        v["deleteInputs"] = json!(m.delete_inputs);
     }
     if !m.context.is_empty() {
         v["context"] = json!(m.context);
@@ -597,7 +602,7 @@ impl FilterRun {
     fn finish(self, s: &mut Session, output: &[u8]) -> Result<Value> {
         let m = self.plugin.manifest();
         let may = m.permissions();
-        let out = objects::decode_output_writing(output, &self.input, &self.read_only, &m.write_kinds()).map_err(err)?;
+        let out = objects::decode_output_with_typed_edits(output, &self.input, &self.read_only, &m.write_kinds(), &m.delete_kinds()).map_err(err)?;
         if out.document_data.is_some() && !may.contains(&Permission::State) {
             return Err(not_granted(&m.name, Permission::State));
         }
@@ -1186,6 +1191,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
     (&["Type"], "Find Font…"),
+    (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),
     (&["Type"], "Bullets and Numbering"),
     (&["Type"], "Retype to Editable Text"),
@@ -1438,11 +1444,58 @@ const MAX_DATA_CHARS: usize = (32 << 20) / 3 * 4 + 4;
 /// JavaScript plug-in's manifest.
 pub const EXTS: &[&str] = &["wasm", vectorcraft_plugins::js::PACKAGE_EXT];
 
+/// The extension of the archives `plugin.install` and `plugin.inspect` read a plug-in from while
+/// the Look Inside ZIP Archives preference is on (desktop only).
+pub const ARCHIVE_EXT: &str = "zip";
+
+/// The error of a `.zip` `path` while the Look Inside ZIP Archives preference is off.
+pub const ARCHIVES_OFF: &str =
+    "`path` is a .zip archive: turn on Preferences › Plug-ins & Scratch Disks › Look Inside ZIP Archives to install a plug-in from one";
+
+/// Largest `.zip` archive read, in bytes.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ARCHIVE_BYTES: usize = 64 << 20;
+
+/// Most entries a `.zip` archive read may declare.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_ARCHIVE_ENTRIES: u64 = 4096;
+
+/// Does `path` name a `.zip` archive ([`ARCHIVE_EXT`], any letter case)?
+pub fn is_archive(path: &str) -> bool {
+    std::path::Path::new(path).extension().is_some_and(|x| x.eq_ignore_ascii_case(ARCHIVE_EXT))
+}
+
+/// The archive param `key` (`entry` or `archiveHash`) command `c`'s params give: `None` when it is
+/// left out (or null). Anything but a non-empty string is an error, which `rule` describes.
+fn archive_param<'a>(c: &str, p: &'a Value, key: &str, rule: &str) -> Result<Option<&'a str>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(e)) if !e.is_empty() => Ok(Some(e)),
+        Some(_) => Err(bad(c, rule)),
+    }
+}
+
 /// The plug-in module command `c`'s params give, loaded and checked, and its bytes: `path` (a
-/// `.wasm` file) or `dataBase64` (the module, with `name` shown as its source). A module that a
+/// `.wasm` file, a `.vcplugin` manifest, or with the Look Inside ZIP Archives preference on a
+/// `.zip` archive and the plug-in `entry` names in it, checked against `archiveHash` when given,
+/// [`load_archive`]) or `dataBase64` (the module, with `name` shown as its source). A module that a
 /// load in another place checked ([`Session::hand_in_checked_plugin`]) runs none of its code here.
 fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
-    match (str_param(p, "path").filter(|s| !s.is_empty()), str_param(p, "dataBase64")) {
+    let entry = archive_param(c, p, "entry", "`entry` must be the name of a .wasm or .vcplugin file in the .zip archive `path` gives")?;
+    let archive_hash = archive_param(c, p, "archiveHash", "`archiveHash` must be the SHA-256 of the .zip archive `path` gives")?;
+    let path = str_param(p, "path").filter(|s| !s.is_empty());
+    let data = str_param(p, "dataBase64");
+    if (entry.is_some() || archive_hash.is_some()) && (data.is_some() || !path.is_some_and(is_archive)) {
+        return Err(bad(c, "`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one"));
+    }
+    match (path, data) {
+        (Some(path), None) if is_archive(path) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !s.prefs.plugin_zip_archives {
+                return Err(bad(c, ARCHIVES_OFF));
+            }
+            load_archive(c, path, entry, archive_hash)
+        }
         (_, Some(data)) => {
             if data.len() > MAX_DATA_CHARS {
                 return Err(bad(c, "`dataBase64` is larger than the module limit"));
@@ -1943,6 +1996,167 @@ fn load_path(_: &str) -> Result<(Plugin, Vec<u8>)> {
     Err(EngineError::Other("installing from a path is not available on the web; pass the module as `dataBase64`".into()))
 }
 
+/// The `.zip` archive `path`, read whole: at most [`MAX_ARCHIVE_BYTES`], under automation read
+/// roots only inside them, and checked again once open, by its real path ([`opened_check`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_archive(path: &str) -> std::result::Result<Vec<u8>, String> {
+    crate::file_access::check_read(path)?;
+    let opened = opened_check(crate::file_access::ScopeHandle::capture());
+    registry::read_regular_file(std::path::Path::new(path), MAX_ARCHIVE_BYTES, &opened).map_err(|e| e.to_string())
+}
+
+/// The error of a `.zip` archive with two entries of one name, as stored or as decoded.
+#[cfg(not(target_arch = "wasm32"))]
+const DUPLICATE_NAME: &str = "the .zip archive holds two entries with one name";
+
+/// The entries of the `.zip` archive `bytes`, in the central directory's order, without those whose
+/// stored names contain backslashes. The names, the file types and the bytes of an install all come
+/// from this one listing, so an archive with several end records is checked and read through the
+/// same central directory. An archive that declares more than [`MAX_ARCHIVE_ENTRIES`] entries, or
+/// other than the number its directory holds, or that stores one name twice, is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn archive_entries(bytes: &[u8]) -> std::result::Result<Vec<craft_zip::lenient::ZipEntry>, String> {
+    const DAMAGED: &str = "the .zip archive's list of entries is damaged";
+    let show_error = |e: craft_zip::lenient::ZipError| permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+    let max = MAX_ARCHIVE_ENTRIES as usize;
+    let archive = craft_zip::lenient::parse(bytes, max).map_err(show_error)?;
+    if archive.declared_entries > MAX_ARCHIVE_ENTRIES {
+        return Err(format!("the .zip archive declares {} entries, more than {MAX_ARCHIVE_ENTRIES}", archive.declared_entries));
+    }
+    if archive.declared_entries != archive.entries.len() as u64 {
+        return Err(DAMAGED.into());
+    }
+    // The names as stored: the listing decodes them and replaces their backslashes.
+    let stored = craft_zip::lenient::file::directory_record_names(&mut std::io::Cursor::new(bytes), bytes.len() as u64, max).map_err(show_error)?;
+    if stored.len() != archive.entries.len() || stored.last().is_some_and(|last| record_follows(bytes, last.offset)) {
+        return Err(DAMAGED.into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    if !stored.iter().all(|record| seen.insert(record.name.as_slice())) {
+        return Err(DUPLICATE_NAME.into());
+    }
+    Ok(archive.entries.into_iter().zip(&stored).filter(|(_, record)| !record.name.contains(&b'\\')).map(|(entry, _)| entry).collect())
+}
+
+/// Does another central directory record follow the one at `offset` of the `.zip` archive `bytes`?
+#[cfg(not(target_arch = "wasm32"))]
+fn record_follows(bytes: &[u8], offset: u64) -> bool {
+    let Some(record) = usize::try_from(offset).ok().and_then(|at| bytes.get(at..)) else { return false };
+    // The record's fixed part is 46 bytes, with the lengths of its name, extra field and comment.
+    let length = |at: usize| record.get(at..).and_then(|b| b.first_chunk::<2>()).map_or(0, |b| usize::from(u16::from_le_bytes(*b)));
+    record.get(46 + length(28) + length(30) + length(32)..).is_some_and(|next| next.starts_with(b"PK\x01\x02"))
+}
+
+/// The plug-ins among an archive's `entries` ([`archive_entries`]): the names of its `.wasm` and
+/// `.vcplugin` file entries, in the archive's order. An archive with two entries of one decoded
+/// name, or a plug-in entry that is not a regular file, is refused. Entries whose names climb out of
+/// the archive (`..`, an absolute path, a drive) or hold AppleDouble metadata (a `__MACOSX`
+/// component or a file name starting with `._`) are left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn plugin_entries(entries: &[craft_zip::lenient::ZipEntry]) -> std::result::Result<Vec<String>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for entry in entries {
+        let name = entry.name.as_str();
+        if !seen.insert(name) {
+            return Err(DUPLICATE_NAME.into());
+        }
+        let mut parts = name.rsplit('/');
+        let file = parts.next().unwrap_or_default();
+        let metadata = file.starts_with("._") || file == "__MACOSX" || parts.any(|part| part == "__MACOSX");
+        if metadata || entry.is_dir || craft_zip::has_traversal_component(name) {
+            continue;
+        }
+        if !file.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e))) {
+            continue;
+        }
+        if entry.special_kind().is_some() {
+            let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
+            return Err(format!("the .zip archive's entry {shown} is not a regular file"));
+        }
+        out.push(name.to_string());
+    }
+    Ok(out)
+}
+
+/// The plug-ins the `.zip` archive at `path` holds, as `plugin.install`'s `entry` names them: its
+/// `.wasm` and `.vcplugin` file entries, in the archive's order ([`plugin_entries`]), and the
+/// archive's SHA-256, which `archiveHash` takes. Install Plug-in… asks which one to install when
+/// there are several. Desktop only.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn archive_plugins(path: &str) -> std::result::Result<(Vec<String>, String), String> {
+    let bytes = read_archive(path)?;
+    Ok((plugin_entries(&archive_entries(&bytes)?)?, permissions::sha256_hex(&bytes)))
+}
+
+/// The plug-in in the `.zip` archive `path` that `entry` names, for command `c`, and its module:
+/// a `.wasm` entry's bytes, or a `.vcplugin` entry's manifest with the text of the `.js` entry
+/// beside it that its `script` names ([`registry::js_package_bundle`]). The folder is taken from
+/// the slash-separated entry name. Without `entry`, the archive must hold one plug-in
+/// ([`plugin_entries`]). With `archive_hash`, an archive whose SHA-256 differs is refused. Each
+/// entry is found by its name in one listing ([`archive_entries`]), checked to be a regular file,
+/// and read up to its limit (the module limit, [`vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES`],
+/// [`vectorcraft_plugins::js::MAX_SCRIPT_BYTES`]). Its source is shown as the archive's path and
+/// the entry's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_archive(c: &str, path: &str, entry: Option<&str>, archive_hash: Option<&str>) -> Result<(Plugin, Vec<u8>)> {
+    let fail = |e: String| bad(c, format!("{}: {e}", shown_file(path)));
+    let bytes = read_archive(path).map_err(fail)?;
+    if archive_hash.is_some_and(|h| h != permissions::sha256_hex(&bytes)) {
+        return Err(fail("the archive doesn't have the SHA-256 `archiveHash` gives: nothing was read from it".into()));
+    }
+    let entries = archive_entries(&bytes).map_err(fail)?;
+    let plugins = plugin_entries(&entries).map_err(fail)?;
+    let name = match (entry, plugins.as_slice()) {
+        (Some(e), _) if plugins.iter().any(|n| n == e) => e.to_string(),
+        (Some(e), _) => {
+            let shown = permissions::display_text(e, permissions::MAX_SHOWN_FIELD);
+            return Err(fail(format!("the archive holds no .wasm or .vcplugin entry {shown}")));
+        }
+        (None, [only]) => only.clone(),
+        (None, []) => return Err(fail("the archive holds no .wasm or .vcplugin plug-in".into())),
+        (None, many) => {
+            const MAX_NAMES: usize = 8;
+            let names: Vec<_> = many.iter().take(MAX_NAMES).map(|name| permissions::display_text(name, permissions::MAX_SHOWN_FIELD)).collect();
+            let mut message = format!("the archive holds several plug-ins: give `entry` ({} total): {}", many.len(), names.join(", "));
+            if many.len() > MAX_NAMES {
+                message.push_str(&format!(" and {} more", many.len() - MAX_NAMES));
+            }
+            return Err(fail(message));
+        }
+    };
+    let limits = vectorcraft_plugins::Limits::default();
+    let read = |name: &str, max: usize| -> vectorcraft_plugins::Result<Vec<u8>> {
+        let io = |e: String| vectorcraft_plugins::Error::Io(e);
+        let shown = permissions::display_text(name, permissions::MAX_SHOWN_FIELD);
+        let entry = entries.iter().find(|e| e.name == name).ok_or_else(|| io(format!("the archive holds no entry {shown}")))?;
+        if entry.is_dir || entry.special_kind().is_some() {
+            return Err(io(format!("the archive's entry {shown} is not a regular file")));
+        }
+        craft_zip::lenient::read_entry(&bytes, entry, max as u64).map_err(|e| {
+            let detail = permissions::display_text(&e.to_string(), 4 * permissions::MAX_SHOWN_FIELD);
+            io(format!("{shown}: {detail}"))
+        })
+    };
+    let is_js_package = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(vectorcraft_plugins::js::PACKAGE_EXT));
+    let module = if is_js_package {
+        let manifest = read(&name, vectorcraft_plugins::manifest::MAX_MANIFEST_BYTES).map_err(err)?;
+        let folder = name.rfind('/').map_or("", |i| &name[..=i]);
+        let shown = permissions::display_text(&name, permissions::MAX_SHOWN_FIELD);
+        registry::js_package_bundle(&manifest, &shown, |script| read(&format!("{folder}{script}"), vectorcraft_plugins::js::MAX_SCRIPT_BYTES))
+            .map_err(err)?
+    } else {
+        read(&name, limits.max_module_bytes).map_err(err)?
+    };
+    let plugin = Plugin::load(&module, limits).map_err(err)?.with_source(format!("{path} › {name}"));
+    Ok((plugin, module))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_archive(c: &str, _: &str, _: Option<&str>, _: Option<&str>) -> Result<(Plugin, Vec<u8>)> {
+    Err(bad(c, "the web build does not read .zip archives"))
+}
+
 /// The plug-in folder last loaded, the plug-in store whose grants it was loaded with, what
 /// happened, the load whose report it is ([`FOLDER_LOADS`]), and whether a file failed because no
 /// loader thread was left to load it ([`vectorcraft_plugins::loader::NO_THREAD`]), so that the next
@@ -2177,7 +2391,8 @@ fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>,
 /// The check, in `scope`, of a plug-in file opened for reading, given the real path the system
 /// gives the open file ([`registry::OpenedCheck`]): a link put in place of a file after its path was
 /// checked is checked where it leads. A file the system fails to name is refused wherever reads
-/// are checked ([`crate::file_access::check_read_unnamed`]).
+/// are checked ([`crate::file_access::check_read_unnamed`]). A refusal names the real path by its
+/// file name ([`super::fileio::naming_refused`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn opened_check(
     scope: crate::file_access::ScopeHandle,
@@ -2185,7 +2400,9 @@ pub(crate) fn opened_check(
     move |real: Option<&std::path::Path>| {
         #[cfg(any(unix, windows))]
         return scope.clone().run(|| match real {
-            Some(real) => crate::file_access::check_read_real(real),
+            Some(real) => {
+                crate::file_access::check_read_real(real).map_err(|e| super::fileio::naming_refused(EngineError::Other(e), real).to_string())
+            }
             None => crate::file_access::check_read_unnamed(),
         });
         #[cfg(not(any(unix, windows)))]
@@ -2539,9 +2756,13 @@ fn retry(s: &mut Session, p: &Value) -> Result<Value> {
 /// Loads the stored plug-in `file` again → the id it installed with, or why it didn't.
 fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = std::path::Path::new(file);
-    // Under automation read roots, a file outside them is not read again, as a folder file isn't.
+    // Under automation read roots, a file outside them is not read again, as a folder file isn't:
+    // its path is checked here, and the file is checked again once open, by its real path
+    // ([`stored_file_check`], [`registry::opened_path`]).
     crate::file_access::check_read(file)?;
-    let installed = s.retry_stored_plugin(path);
+    // The reply gives the check's refusal of the open file as the check gave it; the store keeps
+    // [`RETRY_READ_REFUSED`].
+    let installed = s.retry_stored_plugin(path, stored_file_check())?;
     if let Some(why) = crate::store::stored_failure(path) {
         return Err(why);
     }
@@ -2554,6 +2775,29 @@ fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, Stri
         // Disabled, or replaced by another install of its id while it loaded.
         None => Err("it didn't install".into()),
     }
+}
+
+/// Why the plug-in store lists a stored file as failed when the read check of a `plugin.retry`
+/// refused the file it opened ([`stored_file_check`]). It names no path and no read root.
+#[cfg(not(target_arch = "wasm32"))]
+const RETRY_READ_REFUSED: &str = "a retry's read check refused the file it opened";
+
+/// [`opened_check`] in the scope in force now, as the check of a stored plug-in file that
+/// `plugin.retry` loads on a worker thread ([`crate::store::StoredFileCheck`]), given the open file
+/// and the path it was opened by ([`registry::check_opened`]). The store lists a refused file with
+/// [`RETRY_READ_REFUSED`], and the reply gives the check's own reason.
+#[cfg(not(target_arch = "wasm32"))]
+fn stored_file_check() -> crate::store::StoredFileCheck {
+    let opened = opened_check(crate::file_access::ScopeHandle::capture_now());
+    Arc::new(move |f: &std::fs::File, path: &std::path::Path| {
+        registry::check_opened(&opened, f, path).map_err(|why| (RETRY_READ_REFUSED.to_string(), why))
+    })
+}
+
+/// The web build opens no stored plug-in files.
+#[cfg(target_arch = "wasm32")]
+fn stored_file_check() -> crate::store::StoredFileCheck {
+    Arc::new(|_: &std::fs::File, _: &std::path::Path| Ok::<(), crate::store::StoredRefusal>(()))
 }
 
 /// Takes `path` out of the folder report's failed files: a stored module may also have failed in
@@ -2822,7 +3066,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 7), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
@@ -2840,7 +3084,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Plug-in",
             [],
             None,
-            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out; artwork on locked artboards is also excluded, except that selection runs, including explicit IDs, can include newly drawn artwork while it remains selected): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
+            "{id, params?: {…} (the plug-in's parameters; or give them as top-level keys; missing ones take their defaults, see plugin.info), ids?: [object id] (left out: the command or manifest inputScope, which defaults to selection; activeLayer and document can include unselected objects), useSelection?: bool (true limits a run with params and without ids to the current selection), …the plug-in's parameters as top-level keys} run an object filter on paths and compound paths in the resolved scope (inside selected groups and layers too; hidden or locked objects, and guide and clipping paths, compound paths that clip a clip group and paths inside a group that clips one are left out; artwork on locked artboards is also excluded, except that selection runs, including explicit IDs, can include newly drawn artwork while it remains selected): it may change, delete or add objects, as one undo step (an output that changes no object and no kept data records none and leaves the document unmodified); the result is selected, except the objects it locked or made guides. A filter whose manifest lists inputs (type, image, symbolInstance; it lists doc.read in permissions, so plugin.install needs grant) is also given the in-scope objects of those kinds to read, in paint order from the bottom, with at most 16 MiB of pixels and 16 MiB of type runs per run (an object that doesn't fit what the objects before it left comes with pixelsOmitted or truncated; an image that reaches the decoder counts toward the pixels even when decoding fails); every object counts toward the input's half of the plug-in's memory cap, ids, bounds, transforms and names included, and an object whose fields besides its pixels and runs don't fit fails the run with a memory-budget error naming it and its size (a path or compound path fails it with a memory-budget error for the resolved selection, layer, or document), and more than 100,000 of these objects fail it with an object-budget error: its output returns each as {id} or exactly as given (an image may leave out opacity), or the run is refused and nothing changes. A filter at api 3 whose manifest lists some of those kinds in writes (with doc.write) may return an object of such a kind with only the fields it changes: name and transform (6 numbers within ±4,000,000 that don't flatten it), type's text.runs ({text, style, inline?} with the native character attributes; inline graphics stay as they were; at most 4,096 runs, 4,096 paragraphs and 256 KiB of text; every number of every run's style in the range charStyle.new takes, fills and strokes with only the keys their type reads, and a style of its own needs a font family) and text.paragraphs (one style per paragraph, also when given as they were next to changed runs, each number in the range paraStyle.new takes, a custom Kinsoku set only one of the document's by name), an image's opacity (0 to 1), an instance's symbolId (a symbol in the document); any other field changed, or a value out of range, refuses the run naming the object and the field, and nothing changes. An API-9 filter with doc.write may explicitly delete a typed input whose kind appears in its deleteInputs manifest list by returning {id, delete: true} with no other fields. Leaving out a typed input still refuses the output. A filter using selection gets no objects if the selection is empty. Generators add objects to the current layer. A filter with a commandAllowlist runs the commands it names while it runs (vc_call, see docs/plugins.md): its calls and its output are one undo step, and a run that fails or makes a call that fails changes nothing → {plugin, ids, notice?, pluginName?} (notice: the text the output reports in its notice key once applied, escaped and cut at 200 characters; pluginName: the plug-in's name, with it)",
             has_doc,
             run
         ),
@@ -2858,7 +3102,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Install Plug-in",
             [],
             None,
-            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) (desktop) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source) (+ name?: shown as its source), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
+            "{path: a .wasm file or a JavaScript plug-in's .vcplugin manifest (read with the .js file its script names) or a .zip archive holding one (desktop with pluginZipArchives enabled, at most 64 MiB and 4096 entries. The entry and archiveHash options require a .zip path and are refused with dataBase64) | dataBase64: the module or a JavaScript plug-in as one JSON object (its manifest, with the script's text in source), entry?: the .wasm or .vcplugin entry name in the .zip archive (required when it contains several plug-ins. A .vcplugin entry's script is read from the same folder in the archive), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (an archive with other bytes is refused), replace?: bool (true once the user agreed: a module with other bytes than the plug-in installed with its id, or with none installed, one whose id has settings or a cache in the plug-in store, installs only with it, takes that plug-in's place and gets its settings and cache; false: one whose id is installed is refused; left out, the same module installs again), name?: file name (with dataBase64), allowHeavy?: bool (a filter whose manifest asks for a heavy budget, budget \"heavy\" in plugin.inspect, installs only with it), grant?: [permission] (a plug-in whose manifest lists permissions, needsApproval in plugin.inspect, installs only when grant holds every one of them; the grant is recorded with the module's hash and covers only that module, so a module with other bytes needs a new grant even when it lists the same permissions; installing a module that lists no permissions forgets the grant held for its id; a refused install keeps the grant, a failed write of the module to the plug-in store leaves the grant in the store, and a stored module that is disabled or not read in Safe Mode keeps the grant for its id; with a plug-in store attached, only the grants kept there count, and a grants.json without VectorCraft's MAC for that folder grants nothing; when the system key store can't be reached, the grant lasts for this session only; a request's allowHeavy and grant are refused unless the session was started with vectorcraft-cli --allow-plugin-grants: in the desktop app a person approves the install, see ui.installPlugin, and a module whose hash is already recorded, by a person's approval or by a grant accepted under that flag, needs no grant), hash?: string (the module's SHA-256 as plugin.inspect gave it: a module with other bytes is refused)} validate and install a plug-in for this session (with a plug-in store, the install waits while another window or process changes the store and writes the module and its grant before that window or process changes it again; when the store's disabled.lock can't be locked, nothing is installed) (a module whose commandAllowlist names a command no plug-in may call, such as one that reads or writes files, is refused) → its plugin.list entry, plus unknownCommands?: [id] (commandAllowlist ids no command has; a call of one fails)",
             always,
             install
         ),
@@ -2867,7 +3111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Inspect Plug-in",
             [],
             None,
-            "{path: a .wasm file or a .vcplugin manifest (desktop) | dataBase64: the module or a JavaScript plug-in's JSON, name?: the file name shown as its source (with dataBase64)} validate a plug-in without installing it, running none of its code → the plugin.list entry it would have, plus needsApproval: bool (true when it lists permissions no person has granted this very module, its bytes included: it then needs a person's approval, see plugin.install) and needsReplace: bool (true when it would take the place of another module with its id: plugin.install then needs replace: true), unknownCommands?: [id] (commandAllowlist ids no command has), refusedCommands?: [id] (commandAllowlist ids no plug-in may call: plugin.install refuses the module) and translations?: {language: {name?, params?, groups?, commands?}} (the manifest's translations as declared, when it gives any)",
+            "{path: a .wasm file or a .vcplugin manifest or a .zip archive holding one (desktop with pluginZipArchives enabled) | dataBase64: the module or a JavaScript plug-in's JSON, name?: the file name shown as its source (with dataBase64), entry?: the plug-in entry in the .zip archive (as plugin.install), archiveHash?: the lowercase hexadecimal SHA-256 of the .zip archive path names (as plugin.install)} validate a plug-in without installing it, running none of its code → the plugin.list entry it would have, plus needsApproval: bool (true when it lists permissions no person has granted this very module, its bytes included: it then needs a person's approval, see plugin.install) and needsReplace: bool (true when it would take the place of another module with its id: plugin.install then needs replace: true), unknownCommands?: [id] (commandAllowlist ids no command has), refusedCommands?: [id] (commandAllowlist ids no plug-in may call: plugin.install refuses the module) and translations?: {language: {name?, params?, groups?, commands?}} (the manifest's translations as declared, when it gives any)",
             always,
             inspect
         ),
@@ -2903,7 +3147,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retry Plug-in",
             [],
             None,
-            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them is not read and reports why; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
+            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
             always,
             retry
         ),
