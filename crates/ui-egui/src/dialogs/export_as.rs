@@ -49,14 +49,12 @@ pub(crate) fn write_sequence() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) -> bool {
+pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) {
     if let Some(use_artboards) = scope
         && app.ui.export_as_last.as_ref().is_none_or(|last| last.written < written)
     {
         app.ui.export_as_last = Some(LastExport { format: format.into(), use_artboards, written });
-        return true;
     }
-    false
 }
 
 /// The built-in formats Export As writes (the native format and `.ai` are Save As's).

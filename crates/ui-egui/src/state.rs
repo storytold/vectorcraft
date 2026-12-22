@@ -1146,6 +1146,10 @@ pub struct UiState {
     /// The SVG Options chosen last (`svg` object of the export/save commands; null: never used).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub svg_options: Value,
+    /// Direct confirmations invalidate pending Export As SVG defaults.
+    pub(crate) svg_options_generation: u64,
+    /// Recency of successful Export As SVG writes, independent of the overall export format.
+    pub(crate) svg_options_written: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) export_as_last: Option<crate::dialogs::export_as::LastExport>,
     /// File → Place: Link is on (the Place dialog remembers it).
@@ -1903,6 +1907,8 @@ impl Default for UiState {
             swatches_show_recent_colors: true,
             swatches_popup_show_recent_colors: true,
             svg_options: Value::Null,
+            svg_options_generation: 0,
+            svg_options_written: 0,
             export_as_last: None,
             place_link: true,
             place_import_options: true,

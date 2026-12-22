@@ -194,7 +194,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
         options.remove("range");
         Value::Object(options)
     });
-    let svg_before = svg_defaults.as_ref().map(|_| app.ui.svg_options.clone());
+    let svg_generation = app.ui.svg_options_generation;
     let params = expanded.as_ref().unwrap_or(params);
     // Background Export: encoded and written from this snapshot while editing goes on. The
     // encoder is told the file it writes (an exporter plug-in gets its name and extension).
@@ -307,12 +307,15 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             return Ok(json!({"pending": crate::dialogs::confirm::REPLACE_FILES}));
         }
         let written = r.as_object_mut().and_then(|out| out.remove("exportAsWrite")).and_then(|value| value.as_u64());
-        if let Some(written) = written
-            && crate::dialogs::export_as::remember(app, export_as_scope, f.id, written)
-            && let Some(options) = svg_defaults
-            && svg_before.as_ref() == Some(&app.ui.svg_options)
-        {
-            app.ui.svg_options = options;
+        if let Some(written) = written {
+            crate::dialogs::export_as::remember(app, export_as_scope, f.id, written);
+            if let Some(options) = svg_defaults
+                && svg_generation == app.ui.svg_options_generation
+                && written > app.ui.svg_options_written
+            {
+                app.ui.svg_options = options;
+                app.ui.svg_options_written = written;
+            }
         }
         let what = match r["files"].as_array() {
             Some(files) => format!("{} files", files.len()),

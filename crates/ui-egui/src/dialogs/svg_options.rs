@@ -289,6 +289,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
     }
     if app.export_as_scope.is_none() {
         app.ui.svg_options = last;
+        app.ui.svg_options_generation = app.ui.svg_options_generation.wrapping_add(1);
     }
     let export_as_scope = app.export_as_scope.map(|_| fields.bool("useArtboards").unwrap_or(false));
     let mut params = json!({ "svg": opts });
