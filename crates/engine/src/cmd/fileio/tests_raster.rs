@@ -983,48 +983,55 @@ fn exports_report_a_rasterize_band_fallback_in_a_recolored_symbol_instance() {
     assert_eq!(found, expected, "(artboard, (format, band warnings))");
 }
 
-/// PDF and EPS report a Rasterize band fallback for an image that starts less than 1 pt past the
-/// right edge of its artboard. Both write the objects within 1 pt of the page (EPS when stroke
-/// trimming is off, the default). SVG and EMF do not write it and do not report it.
+/// PDF reports a Rasterize band fallback for an image that starts less than 1 pt past the right
+/// edge of its artboard, as it writes the objects within 1 pt of the page. SVG and EMF do not write
+/// it and do not report it. The image the EPS flattener makes of the same art starts more than 1 pt
+/// past the edge: the EPS does not write or report it.
 #[test]
-fn pdf_and_eps_exports_report_a_rasterize_band_fallback_within_1_pt_of_the_page() {
+fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page() {
     let mut s = session(1100.0, 80.0, 1);
     let right = s.doc().unwrap().doc.artboards[0].rect.x1;
     s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    // The image reaches about 2 pt to the left of the art: it starts about 0.5 pt past the edge.
+    // The image reaches about 2 pt to the left of the art (the flattener's about 1.3 pt): it
+    // starts about 0.5 pt past the edge.
     s.execute("shape.rectangle", &json!({"x": right + 2.5, "y": 30, "width": 1000, "height": 1})).unwrap();
     s.execute("object.group", &json!({})).unwrap();
     // The group's 2400 ppi image is wider than the band limit.
     let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
     s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
     let found: Vec<_> = band_warnings_of_exports(&mut s, 0).into_iter().filter(|(format, _)| *format != "print").collect();
-    assert_eq!(found, [("svg", 0), ("emf", 0), ("eps", 1), ("pdf", 1)], "(format, band warnings)");
+    assert_eq!(found, [("svg", 0), ("emf", 0), ("eps", 0), ("pdf", 1)], "(format, band warnings)");
 }
 
-/// EPS reports a Rasterize band fallback for an image that starts less than 1 pt past the right
-/// edge of its artboard when stroke trimming is off and the EPS writes the objects within 1 pt of
-/// the page. With trimming on, the export crops the art to the page first and does not report it.
+/// EPS reports a Rasterize band fallback for a flattened image that starts less than 1 pt past the
+/// right edge of its artboard when stroke trimming is off and the EPS writes the objects within
+/// 1 pt of the page. It does not report an image that starts further away. With trimming on, the
+/// export crops the art to the page first and reports neither.
 #[test]
 fn eps_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_without_trimming() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
-    let mut s = session(1100.0, 80.0, 1);
-    let right = s.doc().unwrap().doc.artboards[0].rect.x1;
-    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
-    // The image reaches about 2 pt to the left of the art: it starts about 0.5 pt past the edge.
-    s.execute("shape.rectangle", &json!({"x": right + 2.5, "y": 30, "width": 1000, "height": 1})).unwrap();
-    s.execute("object.group", &json!({})).unwrap();
-    // The group's 2400 ppi image is wider than the band limit.
-    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
-    s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
-    let found = [true, false].map(|on| {
-        let p = json!({"format": "eps", "useArtboards": true, "artboard": 0, "previewFormat": "none", "thumbnails": false});
-        let out = with_trim_inner_lobes(on, || s.execute("document.export", &p)).unwrap();
-        (on, warnings_with(&out, BAND_FALLBACK))
-    });
-    assert_eq!(found, [(true, 0), (false, 1)], "(trimming, band warnings)");
+    let fallbacks = |past: f64| {
+        let mut s = session(1100.0, 80.0, 1);
+        let right = s.doc().unwrap().doc.artboards[0].rect.x1;
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": right + past, "y": 30, "width": 1000, "height": 1})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        // The group's 2400 ppi image is wider than the band limit.
+        let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+        s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+        [true, false].map(|on| {
+            let p = json!({"format": "eps", "useArtboards": true, "artboard": 0, "previewFormat": "none", "thumbnails": false});
+            let out = with_trim_inner_lobes(on, || s.execute("document.export", &p)).unwrap();
+            warnings_with(&out, BAND_FALLBACK)
+        })
+    };
+    // The flattener's 300 ppi image reaches about 1.3 pt to the left of the art: it starts about
+    // 0.7 pt and 1.7 pt past the edge.
+    let found = [2.0, 3.0].map(|past| (past, fallbacks(past)));
+    assert_eq!(found, [(2.0, [0, 1]), (3.0, [0, 0])], "(pt from the edge to the art, band warnings with trimming on and off)");
 }
 
 /// With stroke trimming on, the export leaves out a plain path whose Rasterize image does not
