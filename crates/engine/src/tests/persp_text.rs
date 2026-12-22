@@ -730,18 +730,24 @@ fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
 }
 
 /// Renumbering a warped inline graphic keeps the random Transform of its unlinked mask in place. A
-/// mask whose group has the random Transform, which cannot be baked, leaves the type editable.
+/// mask whose group has the random Transform, which cannot be baked, or whose random Transform makes
+/// fewer copies than it asks for leaves the type editable.
 #[test]
 fn outlining_warped_type_in_perspective_keeps_the_inline_masks_random_transform() {
+    let moves = json!({"moveH": 30, "moveV": 40, "random": true});
+    // The copies grow until one would reach past the effect's limit, which stops them early.
+    let grows = json!({"scaleH": 10_000, "scaleV": 10_000, "copies": 1000, "random": true});
     for command in ["type.createOutlines", "object.expand"] {
-        check_inline_masks_random_transform(false, command);
-        check_inline_masks_random_transform(true, command);
+        check_inline_masks_random_transform(false, &moves, true, command);
+        check_inline_masks_random_transform(true, &moves, false, command);
+        check_inline_masks_random_transform(false, &grows, false, command);
     }
 }
 
 /// [`outlining_warped_type_in_perspective_keeps_the_inline_masks_random_transform`] with the
-/// random Transform on a square or on a group that holds it, for `command`.
-fn check_inline_masks_random_transform(grouped: bool, command: &str) {
+/// random Transform `params` on a square or on a group that holds it, for `command`, which
+/// `outlines` the type or refuses.
+fn check_inline_masks_random_transform(grouped: bool, params: &serde_json::Value, outlines: bool, command: &str) {
     use vectorcraft_doc::{Effect, OpacityMask};
     use vectorcraft_render::effects;
 
@@ -749,11 +755,7 @@ fn check_inline_masks_random_transform(grouped: bool, command: &str) {
         let mut art = red_square(d);
         let square = red_square(d);
         let mut mask_art = if grouped { vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(square)]) } else { square };
-        mask_art.appearance.effects.push(Effect {
-            id: "distort.transform".into(),
-            params: json!({"moveH": 30, "moveV": 40, "random": true}),
-            visible: true,
-        });
+        mask_art.appearance.effects.push(Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
         let mut mask = OpacityMask::new(mask_art, true);
         mask.linked = false;
         art.extras_mut().mask = Some(Box::new(mask));
@@ -771,7 +773,7 @@ fn check_inline_masks_random_transform(grouped: bool, command: &str) {
         });
         mask.expect("the inline graphic has a mask")
     };
-    if grouped {
+    if !outlines {
         let undo = undo_len(&s);
         s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
         let err = s.execute(command, &json!({})).unwrap_err();
