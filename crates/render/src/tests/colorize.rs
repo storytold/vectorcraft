@@ -1967,7 +1967,7 @@ fn solo_plate_marks_in_the_paints_of_a_dynamic_instance_keep_their_color() {
         // Only the marks can leave anything on the Cyan plate.
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
         let part = if case.starts_with("character") {
-            let style = CharStyle { size: 40.0, ..Default::default() };
+            let style = CharStyle { size: 40.0, fill: white.clone(), ..Default::default() };
             Node::new(doc.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(10.0, 34.0), "H", style))))
         } else if case == "brushed stroke" {
             let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), Appearance::default());
