@@ -23,7 +23,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Find Similar Fonts to Download",
         [],
         None,
-        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
+        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split within the path limits, an outlined dot or accent goes with its outlined letter, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (selection or comparison limits left shapes uncompared, including paths left whole by splitting limits, skipped by the edge limit or too complex to measure)}, closest first; empty when no family looks alike or fewer than three different letters are selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
         super::fonts::has_searchable_text,
         retype_similar
     )]
@@ -37,7 +37,7 @@ const MAX_COUNT: usize = 50;
 const MAX_PARTS: usize = 512;
 /// The most parts grouped with their marks, before plain shapes are left out.
 const MAX_SCAN_PARTS: usize = 4096;
-/// The most flattened edges scanned and edge pairs compared across the selection.
+/// The shared budget for estimated flattening work, edge scans and edge comparisons.
 const MAX_EDGE_COMPARISONS: usize = 4_000_000;
 /// A part at most this much of another one's height can be its dot or accent.
 const MARK_HEIGHT: f64 = 0.4;
@@ -138,13 +138,24 @@ fn edges_cross(a: Line, b: Line) -> bool {
     det != 0.0 && (0.0..=1.0).contains(&(offset.cross(s) / det)) && (0.0..=1.0).contains(&(offset.cross(r) / det))
 }
 
-/// Rejoin contours whose outlines cross, reporting when the edge budget stops the search.
+/// Rejoin contours whose outlines cross. If the edge budget stops the search, discard the compound
+/// path's groups and report the limit.
 fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) -> Result<(Vec<BezPath>, bool)> {
     groups.retain(BezPath::is_finite);
     let bounds: Vec<_> = groups.iter().map(|path| path.bounding_box()).collect();
     let outlines = vec![OnceCell::new(); groups.len()];
-    let edges = |i: usize| {
-        outlines[i].get_or_init(|| {
+    let edges = |i: usize, edge_budget: &mut usize| -> Result<_> {
+        if let Some(edges) = outlines[i].get() {
+            return Ok(Some(edges));
+        }
+        let estimate = groups[i].elements().len().saturating_mul(8);
+        let Some(remaining) = edge_budget.checked_sub(estimate) else {
+            *edge_budget = 0;
+            return Ok(None);
+        };
+        *edge_budget = remaining;
+        cancel::check()?;
+        Ok(Some(outlines[i].get_or_init(|| {
             let mut edges = Vec::new();
             let (mut start, mut last) = (Point::ZERO, Point::ZERO);
             let mut push = |from, to| {
@@ -170,7 +181,7 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
             });
             push(last, start);
             edges
-        })
+        })))
     };
     let mut parents: Vec<_> = (0..groups.len()).collect();
     let root = |parents: &[usize], mut i: usize| {
@@ -179,9 +190,8 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
         }
         i
     };
-    let mut limited = false;
     let mut candidates = Vec::new();
-    'groups: for (i, a) in bounds.iter().enumerate() {
+    for (i, a) in bounds.iter().enumerate() {
         cancel::check()?;
         'pairs: for (j, b) in bounds[..i].iter().enumerate() {
             let overlap = a.intersect(*b);
@@ -191,16 +201,16 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
                 if left == right {
                     continue;
                 }
-                if *edge_budget == 0 {
-                    limited = true;
-                    break 'groups;
-                }
-                let (a_edges, b_edges) = (edges(i), edges(j));
+                let Some(a_edges) = edges(i, edge_budget)? else {
+                    return Ok((vec![], true));
+                };
+                let Some(b_edges) = edges(j, edge_budget)? else {
+                    return Ok((vec![], true));
+                };
                 let scan = a_edges.len() + b_edges.len();
                 if scan > *edge_budget {
                     *edge_budget = 0;
-                    limited = true;
-                    break 'groups;
+                    return Ok((vec![], true));
                 }
                 *edge_budget -= scan;
                 candidates.clear();
@@ -212,8 +222,7 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
                     }
                     for &other in &candidates {
                         if *edge_budget == 0 {
-                            limited = true;
-                            break 'groups;
+                            return Ok((vec![], true));
                         }
                         *edge_budget -= 1;
                         if edge_budget.is_multiple_of(1024) {
@@ -237,14 +246,18 @@ fn join_overlapping_groups(mut groups: Vec<BezPath>, edge_budget: &mut usize) ->
             groups[first].extend(path);
         }
     }
-    Ok((groups.into_iter().enumerate().filter_map(|(i, path)| (parents[i] == i).then_some(path)).collect(), limited))
+    Ok((groups.into_iter().enumerate().filter_map(|(i, path)| (parents[i] == i).then_some(path)).collect(), false))
 }
 
 /// How the letters of `pieces` look: compound paths of several letters split, dots and accents put
-/// with their letters, and what says nothing about a font left out. A cancel stops it between shapes.
+/// with their letters, and what says nothing about a font left out. A compound path whose groups
+/// cannot be resolved within the edge budget is skipped and reported as truncated.
 fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
+    letters_with_edge_budget(pieces, MAX_EDGE_COMPARISONS)
+}
+
+fn letters_with_edge_budget(pieces: &[Piece], mut edge_budget: usize) -> Result<(Vec<LetterShape>, bool)> {
     let mut budget = MAX_SPLIT_TOTAL_CONTOURS;
-    let mut edge_budget = MAX_EDGE_COMPARISONS;
     let mut parts: Vec<Part> = vec![];
     let mut truncated = false;
     'pieces: for piece in pieces {
@@ -254,7 +267,10 @@ fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
         truncated |= split_limited;
         let whole = groups.is_empty().then(|| piece.path.clone());
         let (groups, join_limited) = join_overlapping_groups(groups, &mut edge_budget)?;
-        truncated |= join_limited;
+        if join_limited {
+            truncated = true;
+            continue;
+        }
         for path in groups.into_iter().chain(whole) {
             let bounds = path.bounding_box();
             if bounds.width() > 0.0 && bounds.height() > 0.0 && path.is_finite() {
