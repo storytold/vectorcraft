@@ -1,5 +1,5 @@
 use super::para_style::ParaDirection;
-use super::{Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use super::{Affine, Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
 use crate::color::ContourGradient;
 
 /// Character attributes (the Character panel).
@@ -777,6 +777,37 @@ impl Default for CharStyle {
 impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
+    }
+    /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
+    /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
+    /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
+    /// takes the nearest placement, as an object's own paints do
+    /// ([`Appearance::transform_gradients`]).
+    pub fn transform_placed_paints(&mut self, a: Affine) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            match paint {
+                Paint::Gradient(g) => g.transform(a),
+                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::None | Paint::Solid { .. } => {}
+            }
+        }
+    }
+    /// Give the pattern tiles and placed gradients of the fill and stroke the exact places of
+    /// `other`'s where they are within rounding (1e-6 pt) of them, as mapping one paint through
+    /// different transforms leaves it, so that characters painted alike compare equal.
+    pub fn snap_placed_paints(&mut self, other: &CharStyle) {
+        for (paint, other) in [(&mut self.fill, &other.fill), (&mut self.stroke, &other.stroke)] {
+            match (paint, other) {
+                (Paint::Gradient(g), Paint::Gradient(o)) => crate::appearance::snap_gradient(g, o),
+                (Paint::Pattern { pattern, xf }, Paint::Pattern { pattern: name, xf: to }) if pattern == name => {
+                    let near = |i: usize, (a, b): (f64, f64)| (a - b).abs() <= if i < 4 { 1e-9 } else { 1e-6 };
+                    if xf.as_coeffs().into_iter().zip(to.as_coeffs()).enumerate().all(|(i, c)| near(i, c)) {
+                        *xf = *to;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     /// Keeps the size, leading, baseline shift and horizontal and vertical scales in range: a size
     /// or scale of 0 or less becomes the default new type takes (12 pt, 100%), a negative leading

@@ -1556,6 +1556,35 @@ fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
     }
 }
 
+/// Snapping takes the place of a paint within rounding of another's, and leaves one farther off, of
+/// another pattern or with a conic sweep the other way as it is.
+#[test]
+fn snapping_character_paints_joins_only_places_within_rounding() {
+    use crate::color::{Color, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let style = |pattern: &str, dx: f64, aspect: f64| {
+        let xf = Affine::translate((3.0 + dx, 5.0)) * Affine::rotate(0.4);
+        let mut conic =
+            GradientPaint::new(Gradient::new(GradientKind::Conic, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+        conic.geom = Some(GradientGeom { start: Point::new(2.0 + dx, -8.0), end: Point::new(30.0 + dx, -8.0), aspect, focal: None });
+        CharStyle { fill: Paint::Pattern { pattern: pattern.into(), xf }, stroke: Paint::Gradient(Box::new(conic)), ..Default::default() }
+    };
+    let to = style("Dots", 0.0, 1e-8);
+    let snapped = |mut s: CharStyle| {
+        s.snap_placed_paints(&to);
+        s
+    };
+    assert_ne!(style("Dots", 1e-9, 1e-8), to);
+    assert_eq!(snapped(style("Dots", 1e-9, 1e-8)), to);
+    for other in [style("Dots", 1e-3, 1e-8), style("Lines", 1e-3, 1e-8)] {
+        assert_eq!(snapped(other.clone()), other);
+    }
+    let named = style("Lines", 1e-9, 1e-8);
+    assert_eq!(snapped(named.clone()).fill, named.fill);
+    let mirrored = style("Dots", 0.0, -1e-8);
+    assert_eq!(snapped(mirrored.clone()).stroke, mirrored.stroke);
+}
+
 #[test]
 fn live_art_outset_includes_character_fill_contours() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
