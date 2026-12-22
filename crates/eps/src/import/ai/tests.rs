@@ -5193,6 +5193,7 @@ fn clipping_type_keeps_what_its_group_had() {
         let group = a[0].children().and_then(|c| c.last()).unwrap();
         assert!(group.children().is_some_and(|c| c.len() == 1 && slot_of(c[0].name.as_deref()) == Some(Some(4))), "{body}: {a:#?}");
         assert!(group.extras().mask.is_some() || !group.appearance.effects.is_empty(), "{body}: {group:#?}");
+        assert!(r.warnings.iter().any(|w| w.contains("doesn't clip the art")), "{body}: {:?}", r.warnings);
     }
 }
 

@@ -12,6 +12,10 @@ use vectorcraft_doc::{TextKind, TextObject, TextWrap};
 const FRAME_TRANSPARENCY: &str =
     "the frame of some type has a transparency of its own that its fill and stroke can't keep beside the type's: it shows differently";
 
+/// The note for type that ends a clipping group in groups whose place it can't take ([`Reader::ungrouped_type`]).
+const TYPE_UNCLIPPED: &str =
+    "some type in a group that has a style, or an opacity mask beside another, doesn't clip the art it is a clipping mask of";
+
 impl<'a> Reader<'a> {
     // ---- frames ----------------------------------------------------------------------------
 
@@ -240,12 +244,13 @@ impl<'a> Reader<'a> {
     /// in it, with what was written for those groups: their visibility, lock, transparency, opacity
     /// mask, text wrap and attributes, and a group's name where the type has none. `None` when
     /// `group` isn't such a group, or when a group has an appearance or there is more than one
-    /// opacity mask, which the type alone can't have.
+    /// opacity mask, which the type alone can't have: a note says that such type doesn't clip.
     fn ungrouped_type(&mut self, group: &Node) -> Option<Node> {
         let mut groups = vec![];
         let mut slot = group;
         while self.type_groups.contains(&slot.id) {
             if !slot.appearance.items.is_empty() || !slot.appearance.effects.is_empty() {
+                self.warn(TYPE_UNCLIPPED);
                 return None;
             }
             groups.push(slot);
@@ -256,6 +261,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         if groups.iter().chain([&slot]).filter(|n| n.extras().mask.is_some()).count() > 1 {
+            self.warn(TYPE_UNCLIPPED);
             return None;
         }
         let mut slot = slot.clone();
