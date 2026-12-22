@@ -44,17 +44,26 @@ fn outline(n: &Node, out: &mut PathData) {
 }
 
 /// Keep the contours of each group member together, so a member's holes remain holes
-/// but overlapping members can be united before measuring the text's line bands.
+/// but overlapping members can be united before measuring the text's line bands. The members
+/// of a clip group are the objects in its clipping path that clip.
 fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
-    if let NodeKind::Group { children, clip: false } = &n.kind {
-        for child in children.iter().filter(|child| child.visible) {
-            member_outline(child, out, ends);
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => {
+            for child in children.iter().filter(|child| child.visible) {
+                member_outline(child, out, ends);
+            }
         }
-    } else {
-        let start = out.subpaths.len();
-        outline(n, out);
-        if out.subpaths.len() > start {
-            ends.push(out.subpaths.len());
+        NodeKind::Group { children, clip: true } => {
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                member_outline(c, out, ends);
+            }
+        }
+        _ => {
+            let start = out.subpaths.len();
+            outline(n, out);
+            if out.subpaths.len() > start {
+                ends.push(out.subpaths.len());
+            }
         }
     }
 }
@@ -181,7 +190,7 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool) ->
                 let (anchors, subpaths) = outline_size(n);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
                 // A group can store at most one member boundary per subpath.
-                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { clip: false, .. }) { subpaths } else { 0 });
+                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { .. }) { subpaths } else { 0 });
                 if count_outlines {
                     total = total.saturating_add(units);
                 }
@@ -216,7 +225,7 @@ fn each_text_in<'a>(items: &[Item<'a>], mut f: impl FnMut(&'a Node, &[(&'a Node,
                 OUTLINES_MADE.with(|c| c.set(c.get() + 1));
                 let mut pd = PathData::default();
                 let mut member_ends = Vec::new();
-                if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                if matches!(n.kind, NodeKind::Group { .. }) {
                     member_outline(n, &mut pd, &mut member_ends);
                     member_ends.pop();
                 } else {

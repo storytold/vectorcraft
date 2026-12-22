@@ -772,6 +772,42 @@ fn a_clip_group_wraps_by_what_clips_in_its_clipping_path() {
     }
 }
 
+/// Each object that clips in a clip group's clipping path is a member of the wrap shape of its own,
+/// so where two overlap no hole is left for text. The clip group can be nested in a group or be the
+/// clipping path of another clip group.
+#[test]
+fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
+    use crate::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| {
+        let path = craft_geom::shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::default()))
+    };
+    let mask = |group: bool| {
+        let children = vec![square(101, 60.0), square(102, 70.0)];
+        let mut mask = if group { Node::group(NodeId(103), vec![]) } else { Node::layer(NodeId(103), "Mask", LayerColor::Preset(0)) };
+        *mask.children_mut().unwrap() = children;
+        Arc::new(mask)
+    };
+    let clip = |id: u64, path: Arc<Node>| Node::new(NodeId(id), NodeKind::Group { children: vec![path, square(id + 1, 60.0)], clip: true });
+    let nested = clip(106, Arc::new(clip(104, mask(true))));
+    let grouped = Node::group(NodeId(106), vec![Arc::new(clip(104, mask(true)))]);
+    for (case, mut source) in [("group", clip(104, mask(true))), ("layer", clip(104, mask(false))), ("nested", nested), ("grouped", grouped)] {
+        source.extras_mut().wrap = Some(TextWrap::default());
+        let mut d = Document::new(300.0, 300.0);
+        let layer = d.default_layer();
+        let frame = d.alloc_id();
+        d.insert(layer, usize::MAX, Node::new(frame, NodeKind::Text(Box::new(area_type())))).unwrap();
+        d.insert(layer, usize::MAX, source).unwrap();
+        assert_eq!(resolve_wrap(None, &mut d), vec![frame], "{case}");
+        let NodeKind::Text(t) = &d.node(frame).unwrap().kind else { panic!("the frame is area type") };
+        assert_eq!((t.wrap[0].path.subpaths.len(), t.wrap[0].member_ends.as_slice()), (2, [1].as_slice()), "{case}");
+        // Eight anchors, two subpaths, two possible member boundaries and the shape.
+        assert_eq!(wrap_copy_units(&d), 13, "{case}");
+    }
+}
+
 #[test]
 fn repainting_a_wrap_path_keeps_cached_shapes_at_the_work_limit() {
     use crate::{Appearance, Document, Node, NodeKind};

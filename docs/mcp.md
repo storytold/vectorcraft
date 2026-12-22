@@ -19306,8 +19306,8 @@ already are) adds no undo step and keeps redo.
 
 `text_wrap` and `object.textWrap.make` wrap area type around the union of a group's visible member shapes.
 Overlapping shapes remain excluded from the text and genuine uncovered holes stay available to the text.
-A clip group is wrapped by the objects in its clipping path that clip: symbol instances, guides and hidden members
-there keep no text away.
+A clip group is wrapped by the union of the objects in its clipping path that clip: symbol instances, guides and hidden
+members there keep no text away.
 For unusually complex groups, the layout can leave less room for text to stay within its geometry work limit.
 
 ### Vertical alignment
