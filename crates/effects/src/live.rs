@@ -183,10 +183,18 @@ mod tests {
         let (hidden, visible) = (doc(false), doc(true));
         assert_eq!(outline_object(Some(&hidden), &instance).map(|n| drawn(&n)), Some(1));
         // The square beside the instance gives the envelope its box.
-        let (alone, both) = (warp(vec![square(6, 40.0, true)]), warp(vec![square(6, 40.0, true), instance]));
+        let (alone, both) = (warp(vec![square(6, 40.0, true)]), warp(vec![square(6, 40.0, true), instance.clone()]));
         let art = expand_live_deep(Some(&hidden), &both);
         assert!(drawn(&art) > drawn(&expand_live_deep(Some(&hidden), &alone)), "{art:?}");
         assert_eq!(art, expand_live_deep(Some(&visible), &both));
+        // A hidden instance stays hidden, whatever the visibility of the art's root.
+        let mut off = Node::clone(&instance);
+        off.visible = false;
+        let off = warp(vec![square(6, 40.0, true), Arc::new(off)]);
+        for doc in [&hidden, &visible] {
+            let art = expand_live_deep(Some(doc), &off);
+            assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
+        }
     }
 
     #[test]
