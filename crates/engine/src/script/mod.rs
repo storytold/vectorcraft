@@ -1438,7 +1438,10 @@ fn raise_ids(s: &mut Session) {
         if let Some(&mark) = marks.get(&st.uid)
             && mark > st.doc.peek_next_id()
         {
+            let before = Arc::as_ptr(&st.doc);
             st.change_unsaved(|d| Arc::make_mut(d).raise_next_id(mark));
+            // Leaving symbol editing without an edit compares the entering step's state with the return's.
+            st.history.symbol_edit_return.rebind(before, &st.doc);
         }
     }
     s.script_high_water = marks;
