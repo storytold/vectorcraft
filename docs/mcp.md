@@ -24515,7 +24515,7 @@ art covers them. A blend mode other than Normal anywhere in the art sends every 
 The part of a stroke under see-through art is sampled and drawn below the dots. The sample keeps the whole stroke
 when another painted row is above it on the same object or a shadow needs it. When the dots are clipped, an object's
 Drop Shadow or Outer Glow is cast without its white strokes only when it is the only drawn leaf object in the sampled
-art and its fills are solid. A live object such as a blend, an object with Transform copies, and a symbol instance with appearance
+art and its fills are solid. A live object such as a blend, an object with Transform copies, a group with a fill or stroke of its own, type with inline graphics or a painted type path, and a symbol instance with appearance
 changes of its own count as several objects.
 A white stroke with a Drop Shadow or Outer Glow of its own is drawn as a stroke and also sampled with the art, which the
 effect needs. White strokes in groups, clip groups, type and symbols are kept the same way. These strokes are halftoned with the art:

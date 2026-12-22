@@ -9,13 +9,14 @@
 //! rendering, each optimised on its own.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use vectorcraft_doc::slices::SliceArea;
-use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeId, NodeKind, SliceKind};
+use vectorcraft_doc::{CellAlign, CellVAlign, Document, Node, NodeId, NodeKind, SliceKind};
 use vectorcraft_render::AntiAlias;
 use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
@@ -1323,11 +1324,25 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 /// The warning for white strokes left in halftone dots since the count was `before`, in the
 /// `written` areas of `doc` that the images show. Without an image there is none.
 fn written_strokes_warning(doc: &Document, written: &[Rect], before: u64) -> Option<&'static str> {
+    // The images leave template layers out.
+    fn drop_templates(layers: &mut Vec<Arc<Node>>) {
+        layers.retain(|l| !l.is_template());
+        for layer in layers.iter_mut().filter(|l| l.is_layer()) {
+            if let Some(children) = Arc::make_mut(layer).children_mut() {
+                drop_templates(children);
+            }
+        }
+    }
+
     if written.is_empty() {
         restore_uncut_strokes(before);
+    }
+    if uncut_strokes() == before {
         return None;
     }
-    super::fileio::uncut_strokes_warning_over(doc, written, false, before)
+    let mut doc = doc.clone();
+    drop_templates(&mut doc.layers);
+    super::fileio::uncut_strokes_warning_over(&doc, written, false, before)
 }
 
 /// Collect warnings for missing images, Rasterize resolution, and stroke lobes. The caller adds the

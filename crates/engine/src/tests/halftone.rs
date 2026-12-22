@@ -260,6 +260,25 @@ fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
     assert!(warned(&mut s, "none"));
 }
 
+#[test]
+fn a_web_export_gives_no_warning_about_white_strokes_on_a_template_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let halftone = s.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.clone();
+    let layer = s.execute("layer.new", &json!({"name": "Trace"})).unwrap()["id"].clone();
+    let copy = s.execute("shape.rectangle", &json!({"x": 120, "y": 120, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(copy)).unwrap().appearance = halftone;
+    let slice = s.execute("object.slice.create", &json!({"x": 100, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+    for template in [false, true] {
+        s.execute("layer.setProps", &json!({"id": layer, "template": template})).unwrap();
+        s.execute("object.slice.select", &json!({"slices": [slice]})).unwrap();
+        let result = s.execute("document.exportForWeb", &json!({"slices": "selected"})).unwrap();
+        assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), !template);
+    }
+}
+
 /// The dot path Vector Halftone makes from a gray square with `params`.
 fn dots_of(params: serde_json::Value) -> craft_geom::PathData {
     let mut s = session();

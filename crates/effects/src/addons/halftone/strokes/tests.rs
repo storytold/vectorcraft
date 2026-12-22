@@ -482,6 +482,19 @@ fn a_clipped_shadow_beside_later_see_through_art_keeps_the_white_stroke() {
 }
 
 #[test]
+fn a_clipped_shadow_over_the_fill_of_a_group_keeps_the_white_stroke() {
+    let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
+    n.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 10, "y": 0, "blur": 0})).unwrap());
+    for (rows, sampled) in [(vec![], false), (vec![fill(BLACK)], true)] {
+        let mut g = group(7, vec![n.clone()]);
+        g.appearance.items = rows;
+        let mut white = false;
+        apart(vec![g]).art.iter().for_each(|n| n.walk(&mut |n| white |= n.appearance.stroke().is_some_and(|s| is_white_paint(&s.paint))));
+        assert_eq!(white, sampled);
+    }
+}
+
+#[test]
 fn a_clipped_shadow_on_transform_copies_keeps_their_white_strokes() {
     let mut n = leaf(5, 0.0, vec![fill(BLACK), stroke(WHITE)]);
     n.appearance.effects.push(crate::new_effect("stylize.dropShadow", &json!({"x": 10, "y": 0, "blur": 0})).unwrap());
