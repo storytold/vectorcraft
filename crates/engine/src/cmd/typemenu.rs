@@ -863,7 +863,6 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let ending = plain.get(line.start..line.end).unwrap_or_default().trim_end_matches(['\n', '\u{2028}']);
     let blanks = &ending[ending.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')).len()..];
     let typed = !blanks.is_empty() && !blanks.contains('\t') && line.trailing < 0.0;
-    let spaces = if typed { (-line.trailing).max(0.0) } else { 0.0 };
     let (lo, hi) = (line.x0 - left, line.x1 - if typed { 0.0 } else { line.trailing } + right);
     let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
@@ -874,22 +873,22 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
     let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
-    // Area type counts those spaces as far as the frame has room, which moves a centred or
-    // right-aligned line back by its share of them: the frame moves on by as much.
-    let counted = spaces.min((room - (hi - lo)).max(0.0));
-    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
-    let sl = sl - back;
-    let frame = |depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
-    let start = frame(bottom - top);
-    let mut out = t.clone();
-    out.kind = TextKind::Area { frame: shapes::rectangle(start) };
-    out.dynamic_text = true;
-    refresh_bounds(&mut out);
+    let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
+    let block = |frame: Rect| {
+        let mut out = t.clone();
+        out.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+        out.dynamic_text = true;
+        refresh_bounds(&mut out);
+        out
+    };
+    // Area type counts those spaces as far as the frame has room, with Block's word gap, which
+    // moves a centred or right-aligned line back by its share of them: the frame moves on by as
+    // much. The share counted is read from the line as Block sets it in a frame deep enough for
+    // every line.
     // The lines fitted in one cell from the frame's top deep enough for all of them (every line at
     // the largest size Block sets), around any wrap shapes, give the depth the frame takes.
-    let mut probe = out.clone();
     let points = t.style_scale().map_or(1.0, |s| s.points).max(1e-12);
-    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + out.area.line_gap.abs()) / points;
+    let deep = (bottom - top) + (lay.lines.len() as f64 + 1.0) * 3.0 * (1296.0 + t.area.line_gap.abs()) / points;
     // Wrap shapes push lines on past them (an inverted one holds them inside it), so the cell also
     // reaches as far again as the farthest one reaches past the frame's top.
     let inv = lay.line_xf.inverse();
@@ -899,6 +898,18 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
             .filter_map(|w| w.path.bounds().map(|r| inv.transform_rect_bbox(r)).map(|r| (r.y1 - top).max(0.0) + 2.0 * w.wrap.offset.abs()))
             .filter(|d| d.is_finite())
             .fold(0.0, f64::max);
+    let counted = if typed {
+        let laid = vectorcraft_text::layout(db, &block(placed(sl, deep)));
+        laid.lines.iter().find(|l| l.start == widest).map_or(0.0, |l| (-l.trailing).max(0.0))
+    } else {
+        0.0
+    };
+    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
+    let sl = sl - back;
+    let frame = |depth: f64| placed(sl, depth);
+    let start = frame(bottom - top);
+    let mut out = block(start);
+    let mut probe = out.clone();
     probe.kind = TextKind::Area { frame: shapes::rectangle(frame(deep)) };
     if !wrap.is_empty() {
         refresh_bounds(&mut probe);
