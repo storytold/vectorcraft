@@ -1122,13 +1122,13 @@ fn an_editing_copy_with_template_sublayers_matches_the_page() {
         if n.name.as_deref() == Some("Notes") {
             let held = n.children().map_or(0, Vec::len);
             *notes = Some(notes.unwrap_or(0) + held);
-            return;
-        }
-        if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
-            boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
-        }
-        for c in n.children().into_iter().flatten() {
-            read(c, boxes, notes);
+        } else {
+            if let (NodeKind::Path { .. }, Some(b)) = (&n.kind, n.geometric_bounds()) {
+                boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 10.0).round() as i64));
+            }
+            for c in n.children().into_iter().flatten() {
+                read(c, boxes, notes);
+            }
         }
     }
     let open = |doc: &Document, format: &str| {
