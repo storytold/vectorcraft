@@ -23,6 +23,31 @@ pub(super) fn instanced(face: &FontFace, variations: Vec<Variation>, id: u32) ->
     Some(f)
 }
 
+/// The most coverage entries the mark glyph sets of a font's `GDEF` table may list in all.
+/// Harfrust reads each set's coverage table separately when it builds its shaping data, so many
+/// offsets to one large table multiply the work by the number of sets. A font has a few dozen sets
+/// of a few hundred glyphs: this is a thousand times that, and a font past it is not made a face.
+const MAX_MARK_SET_ENTRIES: u64 = 1 << 24;
+
+/// Whether the mark glyph sets of `font` are within [`MAX_MARK_SET_ENTRIES`].
+fn mark_sets_within_budget(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::layout::CoverageTable;
+    let Ok(gdef) = font.gdef() else { return true };
+    let Some(Ok(sets)) = gdef.mark_glyph_sets_def() else { return true };
+    let mut entries = 0u64;
+    for coverage in sets.coverages().iter().flatten() {
+        entries += match coverage {
+            CoverageTable::Format1(t) => u64::from(t.glyph_count()),
+            CoverageTable::Format2(t) => u64::from(t.range_count()),
+        };
+        if entries > MAX_MARK_SET_ENTRIES {
+            return false;
+        }
+    }
+    true
+}
+
 /// The face `index` of the font `bytes`, styled as `spec`, read from the file `path` when known. Its
 /// [`FontFace::file_stamp`] is `None`: a caller that read the bytes from `path` sets the stamp it
 /// took before reading them.
@@ -39,6 +64,9 @@ pub(super) fn make_face(bytes: FontBytes, index: u32, spec: FaceStyle, path: Opt
     let location = if variations.is_empty() { Location::default() } else { f.axes().location(variations.iter().map(|(t, v)| (Tag::new(t), *v))) };
     let m = f.metrics(Size::unscaled(), &location);
     let a = f.attributes();
+    if !mark_sets_within_budget(&f) {
+        return None;
+    }
     let hb = harfrust::FontRef::from_index(data, index).ok()?;
     let shaper = harfrust::ShaperData::new(&hb);
     let instance =
@@ -155,4 +183,59 @@ pub(super) fn style_distance(face: &FontFace, weight: f32, italic: bool) -> f32 
 /// [`style_distance`] for a face known only by its weight and slant (a cataloged face).
 pub(super) fn weight_distance(face_weight: f32, face_italic: bool, weight: f32, italic: bool) -> f32 {
     (face_weight - weight).abs() + if face_italic != italic { 250.0 } else { 0.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `font` with a `GDEF` table whose `sets` mark glyph sets all point at one coverage table of
+    /// 65,535 glyphs: a small file whose coverage work is `sets` times that.
+    fn with_mark_sets(font: &[u8], sets: u32) -> Vec<u8> {
+        let mut gdef = vec![0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 14];
+        gdef.extend(1u16.to_be_bytes());
+        gdef.extend((sets as u16).to_be_bytes());
+        let coverage_at = 4 + 4 * sets;
+        for _ in 0..sets {
+            gdef.extend(coverage_at.to_be_bytes());
+        }
+        gdef.extend(1u16.to_be_bytes());
+        gdef.extend(65_535u16.to_be_bytes());
+        gdef.extend((0..65_535u16).flat_map(u16::to_be_bytes));
+        let f = skrifa::FontRef::new(font).unwrap();
+        let mut tables: Vec<([u8; 4], Vec<u8>)> =
+            f.table_directory.table_records().iter().map(|r| (r.tag().to_be_bytes(), f.table_data(r.tag()).unwrap().as_bytes().to_vec())).collect();
+        tables.push((*b"GDEF", gdef));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let mut out = vec![0, 1, 0, 0];
+        out.extend((tables.len() as u16).to_be_bytes());
+        out.extend([0; 6]);
+        let mut at = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(tag);
+            out.extend(0u32.to_be_bytes());
+            out.extend((at as u32).to_be_bytes());
+            out.extend((data.len() as u32).to_be_bytes());
+            at += data.len().div_ceil(4) * 4;
+        }
+        for (_, data) in &tables {
+            out.extend(data);
+            out.resize(out.len().div_ceil(4) * 4, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn a_font_whose_mark_sets_multiply_one_coverage_table_is_not_a_face() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let info = FileFontInfo { family: "Mark Sets Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: 'A', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        let few = with_mark_sets(&font, 4);
+        assert!(mark_sets_within_budget(&skrifa::FontRef::new(&few).unwrap()), "a few sets are fine");
+        let many = with_mark_sets(&font, 400);
+        assert!(many.len() < 1 << 20, "the font itself stays small");
+        assert!(!mark_sets_within_budget(&skrifa::FontRef::new(&many).unwrap()), "400 sets of 65,535 glyphs are refused");
+    }
 }

@@ -727,12 +727,36 @@ impl FontDb {
                 continue;
             }
             let stamp = file_stamp(&p);
+            // A file read for an earlier character is not read again for one it does not cover.
+            let known = self
+                .sys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .coverage
+                .get(&p)
+                .filter(|(s, _)| *s == stamp)
+                .map(|(_, ranges)| Arc::clone(ranges));
+            if known.as_ref().is_some_and(|ranges| !super::names::ranges_hold(ranges, c)) {
+                continue;
+            }
+            let mut codes: Vec<u32> = vec![];
             for data in font_files(&p) {
-                let hit =
-                    enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
+                let mut hit = false;
+                for (i, _) in enumerate_faces(&data) {
+                    let Ok(f) = skrifa::FontRef::from_index(&data, i) else { continue };
+                    let charmap = f.charmap();
+                    hit |= charmap.map(c).is_some();
+                    if known.is_none() {
+                        codes.extend(charmap.mappings().map(|(code, _)| code));
+                    }
+                }
                 if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
+            }
+            if known.is_none() {
+                let ranges = Arc::new(super::names::code_ranges(codes));
+                self.sys.lock().unwrap_or_else(|e| e.into_inner()).coverage.insert(p, (stamp, ranges));
             }
         }
         let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());

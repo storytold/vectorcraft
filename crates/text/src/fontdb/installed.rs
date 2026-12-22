@@ -209,7 +209,7 @@ fn file_len(path: &Path) -> u64 {
 fn read_within(path: &Path, max_len: u64) -> Option<(Vec<u8>, u64)> {
     use std::io::Read;
     let mut data = Vec::new();
-    std::fs::File::open(path).ok()?.take(max_len.saturating_add(1)).read_to_end(&mut data).ok()?;
+    super::dirs::open_font_file(path).ok()?.take(max_len.saturating_add(1)).read_to_end(&mut data).ok()?;
     let n = data.len() as u64;
     Some((data, n))
 }

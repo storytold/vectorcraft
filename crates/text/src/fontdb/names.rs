@@ -10,6 +10,34 @@ pub(super) struct SysFallback {
     /// Characters that went on to read every cataloged font file (and found nothing, or a face).
     /// Each such search rereads the catalog, so only [`MAX_FILE_SEARCHES`] are made per scan.
     pub(super) file_searches: u32,
+    /// The characters each cataloged font file covers, as ranges of code points, kept with the
+    /// stamp of the file they were read from: a character that missed before is looked up here,
+    /// and only the files that cover it are read again.
+    pub(super) coverage: std::collections::HashMap<std::path::PathBuf, FileCoverage>,
+}
+
+/// A file's stamp when it was read, and the ranges of code points its faces cover.
+pub(super) type FileCoverage = (Option<super::face::FileStamp>, std::sync::Arc<Vec<(u32, u32)>>);
+
+/// Whether the sorted, disjoint inclusive `ranges` hold `c`.
+pub(super) fn ranges_hold(ranges: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    let at = ranges.partition_point(|&(_, hi)| hi < c);
+    ranges.get(at).is_some_and(|&(lo, _)| lo <= c)
+}
+
+/// `codes` (any order, repeats allowed) as sorted, disjoint inclusive ranges.
+pub(super) fn code_ranges(mut codes: Vec<u32>) -> Vec<(u32, u32)> {
+    codes.sort_unstable();
+    codes.dedup();
+    let mut out: Vec<(u32, u32)> = vec![];
+    for c in codes {
+        match out.last_mut() {
+            Some((_, hi)) if *hi + 1 == c => *hi = c,
+            _ => out.push((c, c)),
+        }
+    }
+    out
 }
 
 /// The most characters searched for in the font files themselves between two scans of the font
