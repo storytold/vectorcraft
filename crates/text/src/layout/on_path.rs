@@ -733,7 +733,9 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         };
         cx.out.overflow = true;
         sg = visual(fits);
-        arranged = arrange(&sg, true);
+        // The part that fits is placed with the tracking after its last character counted, as
+        // text that overflows is.
+        arranged = arrange(&sg, false);
     }
     let (judged_steps, judged_s0, judged_hung) = judged(&sg, &arranged);
     let fit = fitting(&judged_steps, judged_s0, judged_hung);

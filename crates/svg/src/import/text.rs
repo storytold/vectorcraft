@@ -1581,6 +1581,38 @@ impl Ctx {
                     s.clamp(0.0, 1.0)
                 }
             });
+            // A centred or right-aligned line on an open path that runs past the path's end only by
+            // the tracking after its last character (as VectorCraft writes tracked type it aligns
+            // without that tracking) keeps that character: read back left aligned, the character
+            // is kerned back by its tracking, so the line ends on the path and its glyphs stay
+            // where they are (kerning, unlike a change of tracking, shapes it with the character
+            // before). The end is met within the offset's precision. Left-to-right horizontal type
+            // only, whose last character is drawn last.
+            let left_to_right = !vertical && !rtl && cells.iter().all(|c| text_first_strong_rtl(&c.ch.to_string()) != Some(true));
+            let start = match cells.last_mut() {
+                Some(last)
+                    if anchor > 0.0
+                        && open
+                        && left_to_right
+                        && len > 0.0
+                        && last.style.tracking != 0.0
+                        && last.style.size > 0.0
+                        && start * len + width > len + 1e-6 =>
+                {
+                    let tracking = last.style.tracking / 1000.0 * last.style.size;
+                    last.kern -= tracking;
+                    let bare = advance(&point_text(&cells));
+                    if start * len + bare <= len + len * 1e-5 + 1e-4 {
+                        start.min((len - bare) / len)
+                    } else {
+                        if let Some(last) = cells.last_mut() {
+                            last.kern += tracking;
+                        }
+                        start
+                    }
+                }
+                _ => start,
+            };
             obj.kind = TextKind::OnPath { path, start, end: None };
             obj.xf = Affine::IDENTITY;
         } else if vertical {

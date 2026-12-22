@@ -447,7 +447,8 @@ fn text_on_path_roundtrip() {
 /// Centred and right-aligned type on a path anchors where the layout aligns it: the middle or the
 /// end of its span, wrapped on a closed path. It reads back drawn where it was. Tracked type is
 /// anchored by its whole advance, which a reader counts the tracking after its last character in
-/// and the layout leaves out of its alignment: on an open path the end can pass the path's end.
+/// and the layout leaves out of its alignment: on an open path the end can pass the path's end,
+/// and read back the last character keeps its place.
 #[test]
 fn aligned_text_on_path_anchors_within_its_span() {
     use craft_geom::Shape;
@@ -484,13 +485,43 @@ fn aligned_text_on_path_anchors_within_its_span() {
         let at = offset(&svg);
         let case = format!("{justify:?} at {start}, tracked {tracking}");
         assert!((at - expected).abs() < 2e-3, "{case}: {at}%, not {expected}%");
-        // Read back, type is left aligned where the reader starts it, and the tracking after the
-        // last character of right-aligned tracked type then runs past the path's end: it doesn't
-        // fit there, so that case isn't read back.
-        if path == &curve && !(tracking != 0.0 && justify == Justify::Right) {
+        if path == &curve {
             let r = import(&svg).unwrap();
             let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
             assert!(close_rect(drawn(t), before, 0.5), "{case}: {:?} {before:?}", drawn(t));
+        }
+    }
+    // Centred tracked type that nearly fills an open path, and right-aligned tracked type, end past
+    // it by part or all of the tracking after their last character; they read back with every
+    // character drawn where it was, also after a kerned pair ("VA").
+    for (text, justify, slack) in [("Aligned", Justify::Center, 2.8), ("LAVA", Justify::Center, 2.8), ("LAVA", Justify::Right, 1.0)] {
+        let style = CharStyle { size: 14.0, tracking: 400.0, ..CharStyle::default() };
+        let w: f64 = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject::point(Point::ZERO, text, style.clone()))
+            .glyphs
+            .iter()
+            .map(|g| g.advance)
+            .sum();
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((0.0, 100.0));
+        line.line_to((w + slack, 100.0));
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.kind = TextKind::OnPath { path: PathData::from_bezpath(&line), start: 0.0, end: None };
+        t.para.justify = justify;
+        let glyphs = |t: &TextObject| {
+            let l = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+            (l.overflow, l.glyphs.iter().map(|g| (g.byte, g.origin.x)).collect::<Vec<_>>())
+        };
+        let before = glyphs(&t);
+        let case = format!("{text} {justify:?}");
+        assert!(!before.0 && before.1.len() == text.len(), "{case}: the line fits: {before:?}");
+        let id = Document::new(200.0, 200.0).alloc_id();
+        let svg = export(&doc_with(vec![Node::new(id, NodeKind::Text(Box::new(t)))]), &ExportOptions::default());
+        let r = import(&svg).unwrap();
+        let NodeKind::Text(t) = &art(&r)[0].kind else { panic!() };
+        let after = glyphs(t);
+        assert!(!after.0 && after.1.len() == text.len(), "{case}: every character reads back: {after:?}");
+        for ((b, x), (_, y)) in before.1.iter().zip(&after.1) {
+            assert!((x - y).abs() < 0.01, "{case}, byte {b}: at {x}, read back at {y}");
         }
     }
 }

@@ -513,6 +513,23 @@ fn a_line_on_an_open_path_keeps_every_glyph_on_it() {
     );
 }
 
+/// Right-aligned type on a path that overflows is placed with the tracking after its last character
+/// counted, also when right-to-left text after it makes the line keep the start of its text.
+#[test]
+fn overflowing_type_on_a_path_counts_its_last_tracking() {
+    // 200/1000 of a 20 pt em after each letter.
+    let st = CharStyle { tracking: 200.0, ..style(20.0) };
+    let w = width(&point("WW", st.clone()));
+    let mut o = point("WWW\u{5d0}", st);
+    o.para.justify = Justify::Right;
+    o.kind = TextKind::OnPath { path: PathData::from_bezpath(&straight_path(w + 1.0)), start: 0.0, end: None };
+    let lay = layout(db(), &o);
+    assert!(lay.overflow && lay.glyphs.len() == 2 && lay.glyphs.iter().all(|g| g.byte < 2), "the first two W fit: {:?}", lay.lines);
+    let last = &lay.glyphs[1];
+    let end = last.origin.x + last.advance;
+    assert!((end - (w + 1.0)).abs() < 1e-6, "with its tracking, the second W ends {} from the path's end", end - w - 1.0);
+}
+
 /// With Spacing, type on a path is spaced from where the line starts: where it starts without the
 /// tracking after its last character when it fits, and with it when it doesn't.
 #[test]
