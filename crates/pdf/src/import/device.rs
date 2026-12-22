@@ -590,6 +590,13 @@ impl<'a> Device<'a> for Builder<'_> {
         if self.nested > 0 {
             return;
         }
+        // A span whose replacement names characters its glyphs in a kept font didn't draw: the
+        // kept font would draw them, so the line comes in as outlines (#13142).
+        if self.actual.ends_undrawn()
+            && let Some(line) = &mut self.text
+        {
+            line.file_conflict = true;
+        }
         // The runs gathered within a layer's sequence are its art: finish them before it ends.
         if self.marked.last().is_some_and(|(group, _)| group.is_some()) {
             self.flush();

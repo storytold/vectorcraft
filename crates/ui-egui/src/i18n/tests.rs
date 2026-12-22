@@ -1641,6 +1641,20 @@ fn untranslated_report_checks_the_profile_question_words() {
     let cs = lang("cs");
     assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
     assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
+    let gaps = framework_word_gaps(&catalog, cs);
+    for word in [
+        "The document \u{201c}{name}\u{201d} has an embedded color profile that does not match the current {mode} working space.",
+        "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile.",
+        "Working: {working}",
+        "Use the embedded profile ({profile})",
+        "Convert to the working space ({profile})",
+        "Discard the embedded profile (don't color manage)",
+        "Leave as is (don't color manage)",
+        "Assign working space",
+        "Assign profile:",
+    ] {
+        assert!(!gaps.contains(word), "Czech opening profile prompt leaves {word:?} untranslated");
+    }
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the
