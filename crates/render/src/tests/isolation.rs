@@ -312,6 +312,32 @@ fn corners_inside_and_after_expensive_symbol_art_keep_their_reach() {
     assert_eq!(past(&instance), past(&corner));
 }
 
+/// Hidden symbol art counts against the budget for preparing instance overrides.
+#[test]
+fn oversized_overridden_symbol_adds_no_reach_and_keeps_plain_corner_reach() {
+    let mut d = Document::new(100.0, 100.0);
+    let corner = sharp_corner(&mut d, 50.0, 0.01);
+    let mut unpainted = corner.clone();
+    unpainted.appearance.stroke_mut().unwrap().paint = Paint::None;
+    let mut children = vec![Arc::new(unpainted)];
+    children.extend((0..65_537).map(|_| {
+        let mut hidden = Node::group(d.alloc_id(), vec![]);
+        hidden.visible = false;
+        Arc::new(hidden)
+    }));
+    let art = Node::group(d.alloc_id(), children);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Large".into(), art: Arc::new(art) });
+    let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Large".into(), xf: Affine::IDENTITY });
+    instance.extras_mut().symbol_overrides =
+        vec![vectorcraft_doc::SymbolOverride { path: vec![0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+    let group = Node::group(d.alloc_id(), vec![Arc::new(instance.clone()), Arc::new(corner.clone())]);
+    let symbols = d.symbol_boxes();
+    let past = |n: &Node| crate::changed::widened_past_bounds(&symbols, n, 1.0).0;
+    assert!(past(&corner) > 0.0);
+    assert_eq!(past(&instance), 0.0, "the overridden art exceeds the copy budget");
+    assert_eq!(past(&group), past(&corner));
+}
+
 /// The reach of an inline graphic is measured again when its symbol changes: the text that shows it
 /// stays the same object.
 #[test]

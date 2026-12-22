@@ -419,7 +419,7 @@ pub(crate) fn widened_past_bounds(symbols: &SymbolBoxes, n: &Node, px: f64) -> (
 
 /// Whether the strokes in `n` are drawn at their stored widths, or wider at a distant zoom: it
 /// holds no effects and no live objects, which can change them. Returns `false` if the walk needs
-/// more than `nodes_left` nodes. Only the measuring walk spends the shared budget.
+/// more than `nodes_left` nodes. This check does not spend the shared budget.
 fn keeps_stroke_widths(n: &Node, mut nodes_left: usize) -> bool {
     walk_drawn_art(n, &mut |m| {
         if nodes_left == 0 {
@@ -440,6 +440,23 @@ fn walk_drawn_art<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> bool) -> bool
         _ => n.children().map_or(&[][..], |c| c.as_slice()),
     };
     children.iter().filter(|child| child.visible).all(|child| walk_drawn_art(child, f))
+}
+
+/// Charge the nodes that [`crate::instance_art`] can copy, including hidden art and opacity masks
+/// when `masks` is set for stroke scaling. Returns `false` with `left` exhausted if the art exceeds
+/// the budget.
+fn override_art_fits(n: &Node, masks: bool, left: &mut usize) -> bool {
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
+    if masks
+        && let Some(mask) = &n.extras().mask
+        && !override_art_fits(&mask.art, masks, left)
+    {
+        return false;
+    }
+    n.children().into_iter().flatten().all(|child| override_art_fits(child, masks, left))
 }
 
 /// Widened stroke reach at this zoom, and whether it depends on placement.
@@ -578,7 +595,14 @@ fn widened_reach(
             }
             let (r, depends) = symbols
                 .measure_art(name, |art| {
-                    let shown = overridden.map(|m| crate::instance_art(art, m));
+                    let shown = if let Some(m) = overridden {
+                        if !override_art_fits(art, scaled, &mut known.nodes_left) {
+                            return (0.0, false);
+                        }
+                        Some(crate::instance_art(art, m))
+                    } else {
+                        None
+                    };
                     let art = shown.as_ref().unwrap_or(art.as_ref());
                     let stored = stored && keeps_stroke_widths(art, known.nodes_left);
                     if let Some(map) = slice {
