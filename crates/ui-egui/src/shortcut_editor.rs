@@ -876,6 +876,73 @@ pub(crate) const KEY_ONLY_UI: [&str; 15] = [
     "ui.findFontsInFolder",
 ];
 
+/// The command that asks for the values that command `id` needs and a key press does not give,
+/// as the item in the menu bar, a panel's menu or a tool's options for the same job does.
+/// Returns `None` for a command without one. The four Save … Library commands open their
+/// dialogs; the four Other Library… commands, Import Data Sets…, Load Variable Library…, the text
+/// style loaders and Import SVG Filter… ask for a file; Unembed asks where to write the selected
+/// embedded images; Export for Screens, Save for Web, Export PDF
+/// (the Save PDF dialog), Document Setup, Package, Print Setup (Print), Placement Options, Gap
+/// Options, Define Perspective Grid, Move Plane (Perspective Plane Options), Layer Options…, Spot
+/// Colors, Adjust Color Balance… and Export Cut File (Cut…) open their dialogs; Symbol Options…
+/// opens on the Symbols panel's current symbol; Export Document, Export DXF and Export EPS open
+/// Export As, the last two on their format; Export CSS asks where to write the CSS; Save Document
+/// runs File › Save; and Eyedropper Options opens the Eyedropper tool's options.
+pub(crate) fn stand_in(id: &str) -> Option<craft::keymap::CommandRef> {
+    let (command, params) = match id {
+        "swatch.library.save" => ("ui.saveSwatchLibrary", Value::Null),
+        "graphicStyle.saveLibrary" => ("ui.saveGraphicStyleLibrary", Value::Null),
+        "brush.saveLibrary" => ("ui.saveBrushLibrary", Value::Null),
+        "symbol.saveLibrary" => ("ui.saveSymbolLibrary", Value::Null),
+        "swatch.library.load" => ("window.swatchLibrary.other", Value::Null),
+        "graphicStyle.loadLibrary" => ("window.graphicStyleLibrary.other", Value::Null),
+        "symbol.loadLibrary" => ("window.symbolLibrary.other", Value::Null),
+        "brush.loadLibrary" => ("window.brushLibrary.other", Value::Null),
+        "dataset.import" => ("ui.variables.importDataSets", Value::Null),
+        "variable.loadLibrary" => ("ui.variables.loadLibrary", Value::Null),
+        "charStyle.load" => ("ui.loadCharStyles", Value::Null),
+        "paraStyle.load" => ("ui.loadParaStyles", Value::Null),
+        "textStyle.loadAll" => ("ui.loadAllStyles", Value::Null),
+        "svgFilter.import" => ("ui.importSvgFilter", Value::Null),
+        "document.exportForScreens" => ("file.exportForScreens", Value::Null),
+        "document.exportForWeb" => ("file.saveForWeb", Value::Null),
+        "document.exportPdf" => ("file.export.pdf", Value::Null),
+        "document.setup" => ("file.documentSetup", Value::Null),
+        "file.package" => ("ui.packageDialog", Value::Null),
+        "print.setup" => ("file.print", Value::Null),
+        "links.placementOptions" => ("ui.placementOptionsDialog", Value::Null),
+        "links.unembed" => ("ui.links.unembed", Value::Null),
+        "livePaint.gapOptions" => ("ui.livePaintGapOptions", Value::Null),
+        "perspective.grid.define" => ("ui.perspectiveGridDialog", Value::Null),
+        "perspective.plane.move" => ("ui.perspectivePlane", Value::Null),
+        "layer.setProps" => ("ui.layerOptions", Value::Null),
+        "swatch.spotOptions" => ("ui.spotColors", Value::Null),
+        "edit.colors.adjustBalance" => ("ui.colorBalanceDialog", Value::Null),
+        "cut.export" => ("ui.cutDialog", Value::Null),
+        "symbol.options" => ("ui.symbolOptions", json!({"edit": true})),
+        "document.export" => ("file.exportAs", Value::Null),
+        "document.exportDxf" => ("file.exportAs", json!({"format": "dxf"})),
+        "document.exportEps" => ("file.exportAs", json!({"format": "eps"})),
+        "css.export" => ("css.exportFile", Value::Null),
+        "document.save" => ("file.save", Value::Null),
+        "eyedropper.setOptions" => ("tool.options", json!({"tool": "eyedropper"})),
+        _ => return None,
+    };
+    Some(craft::keymap::CommandRef::with_params(command, params))
+}
+
+/// What a key press that gives no params runs for command `id`: its [`stand_in`], or, for another
+/// command of [`NEEDS_A_PARAM`], the reason the press runs nothing. `None` for any other command,
+/// and for one that a Command Palette pick runs with no params ([`crate::palette::PICK_RUNS`]),
+/// which the press runs as it is.
+pub(crate) fn key_press_target(id: &str) -> Option<Result<craft::keymap::CommandRef, String>> {
+    if let Some(command) = stand_in(id) {
+        return Some(Ok(command));
+    }
+    (NEEDS_A_PARAM.contains(&id) && !crate::palette::PICK_RUNS.contains(&id))
+        .then(|| Err(format!("command `{id}` needs values, which a shortcut does not give")))
+}
+
 /// The (label, params) of each menu bar item, by command id.
 fn menu_bar_items() -> &'static HashMap<String, Vec<(String, Value)>> {
     static ITEMS: OnceLock<HashMap<String, Vec<(String, Value)>>> = OnceLock::new();
