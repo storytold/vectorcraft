@@ -495,6 +495,30 @@ fn a_make_outside_a_dialog_uses_committed_spacing() {
     s.cancel_interaction().unwrap();
 }
 
+#[test]
+fn a_discarded_dialog_preview_does_not_supply_the_last_settings() {
+    let mut s = session();
+    last_settings(&mut s, true);
+    shapes(&mut s);
+    let older = id_of(&s.execute("object.repeater.make", &json!({"spaceX": 7})).unwrap());
+    let (b, sq) = other_shapes(&mut s);
+    s.execute("object.repeater.make", &json!({"ids": [b.0, sq.0], "spaceX": 3})).unwrap();
+
+    s.begin_interaction("Repeater Adjustment").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog_preview = true;
+    s.preview("object.repeater.options", &json!({"ids": [older.0], "spaceX": 9})).unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.execute("edit.clear", &json!({"ids": [older.0]})).unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = false;
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.commit_interaction().unwrap();
+
+    let square = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    select(&mut s, &[boundary, square]);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["spaceX"], json!(3.0));
+}
+
 /// A Repeater made in a plug-in run counts once the run succeeds.
 #[test]
 fn a_make_inside_a_plugin_transaction_counts_once_it_succeeds() {

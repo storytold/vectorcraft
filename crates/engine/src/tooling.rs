@@ -2714,6 +2714,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
             it.clear_preview_commands();
+            it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
             st.restore_isolation(isolation, &undone, isolation_changes);
             crate::cmd::globaledit::follow_history(st);
