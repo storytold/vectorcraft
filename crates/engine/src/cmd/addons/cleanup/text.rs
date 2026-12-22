@@ -494,7 +494,7 @@ impl Piece {
             return Ok(None);
         }
         let mut t = (**t).clone();
-        t.try_scale_text_attributes()?;
+        t.try_scale_text_attributes_to_join()?;
         Ok(Self::from_scaled(d, id, t).map(|piece| (piece, node)))
     }
 

@@ -384,6 +384,30 @@ fn scale_text_attributes_reports_contour_refusals() {
     assert!(text(&s, plain).runs[0].style.size > 12.0);
 }
 
+/// A radial gradient fitted to unevenly scaled type is drawn as an ellipse, and Scale Text
+/// Attributes keeps that ellipse.
+#[test]
+fn scale_text_attributes_keeps_a_fitted_radial_gradient_as_drawn() {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let mut s = session();
+    let id = create(&mut s, 12.0);
+    let node = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    t.runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Radial, stops))));
+    s.execute("object.scale", &json!({"ids": [id.0], "sx": 300, "sy": 100})).unwrap();
+    let drawn = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().proxy_gradient(false, None).unwrap().1;
+    let (before, ellipse) = (text(&s, id), drawn(&s));
+    near(ellipse.aspect, 1.0 / 3.0);
+    s.execute("type.scaleTextAttributes", &json!({"ids": [id.0]})).unwrap();
+    let after = drawn(&s);
+    assert!(after.start.distance(ellipse.start) < 1e-8 && after.end.distance(ellipse.end) < 1e-8, "{after:?} != {ellipse:?}");
+    near(after.aspect, ellipse.aspect);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(text(&s, id), before);
+}
+
 /// Scaling type without its strokes keeps the character stroke's weight on the page, and Scale Text
 /// Attributes then keeps that weight and the size of the pattern tiles on the characters.
 #[test]
