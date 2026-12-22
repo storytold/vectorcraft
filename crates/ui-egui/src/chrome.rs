@@ -34,13 +34,13 @@ use hints::hint_segments;
 pub use hints::{HINT_SLOT, hint_bar, hint_strings};
 pub(crate) use hints::{hint_version, tool_hint};
 pub(crate) use status_bar::status_version;
-pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar};
+pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
 #[cfg(test)]
 use tabs::tab_title;
+pub(crate) use tabs::{TabClose, document_window_title, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
-pub(crate) use tabs::{document_window_title, show_document, window_tab};
 
 /// The application bar's height, in points (compact).
 pub const APP_BAR_HEIGHT: f32 = 32.0;
@@ -232,7 +232,10 @@ mod slot_tests {
 
     use serde_json::json;
 
-    use super::{HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_version, title_version};
+    use super::{
+        HINT_SLOT, StatusBarShow, app_bar, control_bar, control_version, hint_bar, hint_version, status_bar, status_readouts, status_version,
+        title_version,
+    };
     use crate::tests::panel_harness::Panel;
     use crate::{VectorcraftApp, menus};
 
@@ -245,6 +248,7 @@ mod slot_tests {
             .bottom(Slot::new(HINT_SLOT), |app| hint_version(app, &ctx), |ui, _, app| hint_bar(app, ui))
             .body(|_, _, _| {})
             .show(ui, app);
+        status_readouts(app, ui);
     }
 
     #[test]
@@ -408,6 +412,7 @@ mod slot_tests {
             .bottom(Slot::new(HINT_SLOT), |_| None, |ui, _, app| hint_bar(app, ui))
             .body(|_, _, _| {})
             .show(ui, app);
+        status_readouts(app, ui);
     }
 
     /// Both histories use their own app and layout caches from their first frame. The original

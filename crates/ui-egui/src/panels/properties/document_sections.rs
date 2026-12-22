@@ -76,13 +76,23 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// its controls keep their focus stops and accessibility nodes. Tests can show it directly instead, to compare where
 /// the memoized sections land with where direct ones do.
 pub(super) fn memoized<P: MemoProps>(id: &'static str, props: P, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
+    memoized_with_layout(id, props, None, section, ui);
+}
+
+/// [`memoized`] whose containers measure under the version `layout` instead of the key's: a section whose values change
+/// and whose rows stay starts from what its containers measured last. `None` measures under the key.
+pub(super) fn memoized_with_layout<P: MemoProps>(id: &'static str, props: P, layout: Option<u64>, section: fn(&mut P, &mut Ui), ui: &mut Ui) {
     #[cfg(test)]
     if tests::shown_directly() {
         let mut props = props;
         section(&mut props, ui);
         return;
     }
-    let _ = MemoView::new(id, props, section).shown_out_of_view().show(ui);
+    let view = MemoView::new(id, props, section).shown_out_of_view();
+    let _ = match layout {
+        Some(layout) => view.layout_version(layout).show(ui),
+        None => view.show(ui),
+    };
 }
 
 /// The Document section: its header and [`document_body`].
@@ -276,9 +286,17 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
+    quick_actions_buttons(ui);
+}
+
+/// The document's actions, shared with the standalone panel.
+pub(super) fn quick_actions_buttons(ui: &mut Ui) {
+    crate::custom_toolbars::icons::register_for(["file.documentSetup"]);
     Row::new().wrap(true).show(ui, |ui, _| {
-        for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
-            Button::command(CommandRef::new(command)).label(label).show(ui);
+        for (command, label, icon) in
+            [("file.documentSetup", tl!("Document Setup"), "dc-document-setup"), ("edit.preferences", tl!("Preferences"), "settings")]
+        {
+            Button::command(CommandRef::new(command)).label(label).icon(IconId::new(icon)).show(ui);
         }
     });
 }
@@ -311,6 +329,11 @@ pub(super) mod tests {
     /// Whether this thread shows the memoized sections, and the Appearance rows, directly.
     pub(in crate::panels::properties) fn shown_directly() -> bool {
         DIRECT.with(std::cell::Cell::get)
+    }
+
+    /// Makes this thread show the memoized sections directly with `direct`, and in their `MemoView`s without it.
+    pub(in crate::panels::properties) fn show_directly(direct: bool) {
+        DIRECT.with(|d| d.set(direct));
     }
 
     /// The runs of text the whole Properties panel paints with nothing selected, after idle frames that replay the

@@ -24,6 +24,7 @@
 //! has ([`vectorcraft_text::FontFace::glyph_categories`]): each shows the glyphs its features give,
 //! as Entire Font shows them.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ const RECENTLY_USED: &str = "Recently Used";
 pub(crate) type FoundKey = (u64, u64, NodeId, usize, u32);
 
 /// [`alternates_found`]'s cache slot in [`crate::caches::CanvasCache`].
-pub(crate) type Found = Option<(FoundKey, Option<ContextAlternates>)>;
+pub(crate) type Found = Option<(FoundKey, Option<Arc<ContextAlternates>>)>;
 
 /// What the faces that draw the selected text were read for: document uid and revision, the font
 /// database's generation, the Type tool's range and the selected stories.
@@ -99,10 +100,13 @@ fn current_category(app: &VectorcraftApp, cats: &[(String, String)]) -> String {
 /// character is set in the font.
 fn browsed_face(app: &VectorcraftApp) -> (String, String, Option<Arc<FontFace>>) {
     let db = FontDb::global();
-    let current = super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style));
     // The panel browses the current text's font unless another font was picked here.
-    let (family, style) =
-        app.ui.glyphs_font.clone().or(current).unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
+    let (family, style) = app
+        .ui
+        .glyphs_font
+        .clone()
+        .or_else(|| super::character::text_style(app).map(|(s, _)| (s.font_family, s.font_style)))
+        .unwrap_or_else(|| (vectorcraft_text::FALLBACK_FAMILY.to_string(), "Regular".to_string()));
     let face = selected_target(app)
         .filter(|t| t.style.font_family.eq_ignore_ascii_case(&family) && t.style.font_style.eq_ignore_ascii_case(&style))
         .and_then(|t| db.style_face(t.style))
@@ -494,12 +498,16 @@ impl GlyphSource for VcGlyphs {
 /// [`FontDb::menu_family_list`]) without the composite fonts (`composites`), which have no glyphs
 /// of their own, and with `current`, the family the panel shows, at the end when the menus leave
 /// it out (a hidden system family that a document uses).
-fn glyph_families(menu: &[String], composites: &[String], current: &str) -> Vec<String> {
-    let mut families: Vec<String> = menu.iter().filter(|f| !composites.contains(f)).cloned().collect();
+fn glyph_families<'a>(menu: &'a [String], composites: &[String], current: &str) -> Cow<'a, [String]> {
+    if composites.is_empty() && (current.is_empty() || menu.iter().any(|f| f.eq_ignore_ascii_case(current))) {
+        return Cow::Borrowed(menu);
+    }
+    let composite_names: HashSet<&str> = composites.iter().map(String::as_str).collect();
+    let mut families: Vec<String> = menu.iter().filter(|f| !composite_names.contains(f.as_str())).cloned().collect();
     if !current.is_empty() && !families.iter().any(|f| f.eq_ignore_ascii_case(current)) {
         families.push(current.to_string());
     }
-    families
+    Cow::Owned(families)
 }
 
 /// Browse and insert glyphs from the chosen font, with font controls below the glyph grid.
@@ -515,7 +523,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let (family, style) = source.font();
         (family.to_string(), style.to_string())
     };
-    let families = glyph_families(&db.menu_family_list(), &db.composite_font_names(), &family);
+    let menu = db.menu_family_list();
+    let families = glyph_families(&menu, &db.composite_font_names(), &family);
     let styles = db.styles(&family);
     let can_insert = can_insert(app);
     let mut panel =
@@ -908,7 +917,7 @@ struct FitTarget {
     family: String,
     available: bool,
     /// The alternates of the character in its word, from the face of its text.
-    found: Option<ContextAlternates>,
+    found: Option<Arc<ContextAlternates>>,
 }
 
 impl Fit {
@@ -1291,7 +1300,7 @@ fn unencoded_tip(face: &FontFace, gid: u32) -> String {
 /// The alternates of the character at `byte` of text `id` in its word, and the glyph it is drawn
 /// with ([`vectorcraft_text::alternates_in_context`]). Kept in the canvas cache until the
 /// document, the character or the face changes.
-fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<ContextAlternates> {
+fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<Arc<ContextAlternates>> {
     let state = app.session.active()?;
     let key: FoundKey = (state.uid, state.revision, id, byte, face_id);
     if let Some((cached, found)) = &app.canvas.glyphs_found
@@ -1299,10 +1308,14 @@ fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: 
     {
         return found.clone();
     }
-    let found = state.doc.node(id).and_then(|node| match &node.kind {
-        NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
-        _ => None,
-    });
+    let found = state
+        .doc
+        .node(id)
+        .and_then(|node| match &node.kind {
+            NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
+            _ => None,
+        })
+        .map(Arc::new);
     app.canvas.glyphs_found = Some((key, found.clone()));
     found
 }
@@ -1525,9 +1538,9 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<
         "ui.glyphs.useTextFont" => app.ui.glyphs_font = None,
         "ui.glyphs.show" => {
             let category = params.get("category").and_then(Value::as_str).ok_or("ui.glyphs.show needs a category")?;
-            let (_, _, face) = browsed_face(app);
             // A category the browsed font lacks is Entire Font.
-            let known = CATEGORIES.contains(&category) || categories(face.as_deref()).iter().any(|c| c.0 == category);
+            let known = CATEGORIES.contains(&category)
+                || browsed_face(app).2.is_some_and(|face| face.glyph_categories().iter().any(|c| c.kind.id() == category));
             app.ui.glyphs_panel.category = if known { category } else { ENTIRE_FONT }.to_string();
         }
         "ui.glyphs.glyphForm" => {

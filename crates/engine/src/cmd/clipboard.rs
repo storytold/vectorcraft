@@ -320,7 +320,12 @@ impl Clipboard {
     /// ([`Self::type_range`]) and as point type with the document resources it uses. `None` when
     /// there are no characters to copy.
     pub fn of_type(st: &DocState, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
-        let text = |id: NodeId| match &st.doc.node(id)?.kind {
+        Self::of_type_in(&st.doc, st.uid, id, range)
+    }
+
+    /// Copies type and its resources from the supplied document snapshot.
+    pub fn of_type_in(doc: &Document, uid: u64, id: NodeId, range: Option<std::ops::Range<usize>>) -> Option<Self> {
+        let text = |id: NodeId| match &doc.node(id)?.kind {
             NodeKind::Text(t) => Some(t),
             _ => None,
         };
@@ -329,7 +334,7 @@ impl Clipboard {
             Some(r) => copy(text(id)?, r.start, r.end),
             None => {
                 let mut all = TypeFragment::default();
-                for t in st.doc.story_of(id).into_iter().filter_map(text) {
+                for t in doc.story_of(id).into_iter().filter_map(text) {
                     all.append(copy(t, 0, usize::MAX));
                 }
                 all
@@ -342,9 +347,9 @@ impl Clipboard {
         t.runs = fragment.runs.clone();
         t.ruby = fragment.ruby.clone();
         t.set_paragraph_styles(fragment.paras.clone());
-        let mut clip = Self::gather(&st.doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
-        clip.source_doc = Some(st.uid);
-        clip.source_profiles = Some(super::colormgmt::effective_profiles(&st.doc));
+        let mut clip = Self::gather(doc, vec![Node::new(NodeId(1), NodeKind::Text(Box::new(t)))]);
+        clip.source_doc = Some(uid);
+        clip.source_profiles = Some(super::colormgmt::effective_profiles(doc));
         clip.type_range = Some(Arc::new(fragment));
         Some(clip)
     }
@@ -491,6 +496,16 @@ impl Clipboard {
         }
         d.layers = vec![Arc::new(layer)];
         d.fix_next_id();
+        // Symbol instances and inline graphics are placed with their symbols' natural sizes and
+        // 9-slice guides.
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
+        // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
+        // standard one, which older versions read.
+        if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
+            d.canvas = vectorcraft_doc::CanvasKind::Infinite;
+        }
         d
     }
 
@@ -541,11 +556,11 @@ impl Clipboard {
     /// colors of copied artboards) mapped by `conv`, as Document Color Mode maps a document's
     /// ([`super::colormgmt::convert_art_and_style_colors`]).
     /// Images keep their pixels.
-    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color) -> Self {
+    pub(crate) fn with_colors(&self, conv: &dyn Fn(&vectorcraft_color::Color) -> vectorcraft_color::Color, initialize_dimension_inks: bool) -> Self {
         let mut d = self.own_document();
         // Not the stand-in document's own artboard and Document Setup colors: only what the
         // clipboard carries is mapped.
-        super::colormgmt::convert_art_and_style_colors(&mut d, conv);
+        super::colormgmt::convert_art_and_style_colors(&mut d, conv, initialize_dimension_inks);
         let mut clip = self.with_document(&d);
         // The background colors of copied artboards map too.
         for a in &mut clip.artboards {

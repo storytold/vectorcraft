@@ -237,6 +237,66 @@ fn bucket_modifier_only_hover_updates_the_visible_cursor() {
     assert_eq!(shown(&mut app, egui::Modifiers::NONE), plain, "and letting go brings the bucket back");
 }
 
+#[test]
+fn puppet_turn_rehovers_only_after_a_canvas_release() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 100.0, "y": 100.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.select_tool("puppetWarp");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let view_info = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        app.session.pointer(&PointerEvent::new(kind, 110.0, 150.0), view_info).unwrap();
+    }
+    let view = app.canvas_view().unwrap();
+    let pin = view.to_screen(Point::new(110.0, 150.0));
+    let start = pin + egui::vec2(15.0, 0.0);
+    let end = pin + egui::vec2(0.0, 15.0);
+    let alt = egui::Modifiers::ALT;
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: alt };
+    let mut time = 1.0;
+    let mut pass = |app: &mut VectorcraftApp, events| {
+        time += 0.2;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| crate::canvas::show(app, ui));
+        out.textures_delta.clear();
+    };
+    let ring = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session.overlays(view).iter().any(|o| matches!(o, vectorcraft_tools::Overlay::Path { dashed: true, .. }))
+    };
+    pass(&mut app, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(start)]);
+    assert!(ring(&mut app), "the idle turn ring shows");
+    pass(&mut app, vec![button(start, true)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(end)]);
+    pass(&mut app, vec![button(end, false)]);
+    pass(&mut app, vec![]);
+    assert!(ring(&mut app), "release at a new valid point restores the idle ring without a pointer move");
+    pass(&mut app, vec![button(end, true)]);
+    pass(&mut app, vec![egui::Event::PointerMoved(start)]);
+    pass(
+        &mut app,
+        vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::ModifiersChanged(alt),
+        ],
+    );
+    pass(&mut app, vec![]);
+    assert!(ring(&mut app), "Alt pressed again after release restores the idle ring in the same frame");
+    pass(&mut app, vec![button(start, true)]);
+    let outside = view.rect.max + egui::vec2(20.0, 20.0);
+    pass(&mut app, vec![egui::Event::PointerMoved(outside), button(outside, false)]);
+    pass(&mut app, vec![]);
+    assert!(!ring(&mut app), "release outside the canvas restores no hover");
+}
+
 /// The Blob Brush's or the Eraser's tip outline at the pointer, as the canvas draws it this pass.
 fn shows_tip(app: &mut VectorcraftApp) -> bool {
     let view = app.view_info();

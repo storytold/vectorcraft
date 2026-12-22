@@ -1397,7 +1397,9 @@ impl<'a> Reader<'a> {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
-            let patterned = st.simple_pattern_fill || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
+            let patterned = st.simple_pattern_fill
+                || st.pattern_stroke
+                || st.items.iter().any(|item| matches!(item, crate::import::ai::style::StyleItem::Pattern { .. }));
             let scribbled =
                 patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
             if patterned && (scribbled || !st.plain) {
@@ -1462,16 +1464,27 @@ impl<'a> Reader<'a> {
         // Before the artboards are taken below: the pages are the artboards' and the art's box.
         let pages = self.pages_in_doc();
         self.check_symbols();
+        // A large canvas scale given after the first layer: the symbols' instances are already made.
+        if self.scales_symbol_type() {
+            return Err("its large canvas scale comes after symbols that hold type".into());
+        }
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
+        self.paint_slot_frames();
         super::on_path::apply(&mut self.doc, &self.on_path);
-        if super::assets::apply(&mut self.doc, &self.assets) {
+        let mut held = std::collections::HashSet::new();
+        fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
+            held.insert(n.id);
+            n.children().into_iter().flatten().for_each(|c| hold(c, held));
+        }
+        self.typed_envelopes.iter().flat_map(|e| e.before.iter().chain(&e.inner)).for_each(|n| hold(n, &mut held));
+        if super::assets::apply(&mut self.doc, &self.assets, &held) {
             self.warn(super::assets::CUT);
         }
         let mut doc = std::mem::replace(&mut self.doc, Document::new(1.0, 1.0));
         // A Large Canvas copy's symbols are at its art's scale too ([`Self::ensure_space`]), except
         // in data VectorCraft wrote.
-        if let Some(s) = self.large_canvas.filter(|s| *s != 1.0 && !self.symbols_own_size) {
+        if let Some(s) = self.symbol_scale() {
             crate::import::scale_symbols(&mut doc, s);
         }
         // The active artboard, when it is not the first (the default).
@@ -1662,6 +1675,7 @@ impl<'a> Reader<'a> {
             unread: self.unread,
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
+            slot_frames: self.slot_frames,
             type_clips: self.type_clips.clone(),
             restyled: self.restyled,
             placeholders: self.placeholders,

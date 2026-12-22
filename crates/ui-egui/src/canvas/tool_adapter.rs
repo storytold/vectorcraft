@@ -201,11 +201,13 @@ impl<'a> SessionTool<'a> {
     }
 
     /// Removes the first barrier for the delivered event, wherever it waits: the host delivers a pass's pointer events
-    /// before its keys. When that barrier led the queue, feeds keys up to the next barrier.
+    /// before its keys. When that barrier led the queue, feeds keys up to the next barrier. The event cancels the pastes
+    /// still being read.
     fn value_delivered(&mut self, barrier: super::value_box::ValueKey) {
         let typed = {
             let mut app = self.app();
-            let Some(at) = app.canvas.value_keys.iter().position(|key| key == &barrier) else { return };
+            super::value_box::cancel_pastes(&mut app);
+            let Some(at) = app.canvas.value_keys.iter().position(|key| key.matches_barrier(&barrier)) else { return };
             app.canvas.value_keys.remove(at);
             if at != 0 {
                 return;
@@ -517,6 +519,15 @@ impl CanvasTool for SessionTool<'_> {
         // The release goes to the session after the samples of its pass, which preview the stroke once before it.
         self.send_sample(up);
         self.send_samples();
+        // The Puppet tool drops its stale idle turn ring when a drag ends at a different point.
+        // Ask for a new hover only if the release is available to this canvas.
+        if pointer.button == craft::behavior::PointerButton::Primary && !given_up && !covered && cx.rect.contains(pointer.pos) {
+            let mut app = self.app();
+            if app.session.tool_id() == "puppetWarp" && app.session.tool_wants_rehover() {
+                app.canvas.tool_hover = ToolHover::Pending;
+                self.ctx.request_repaint();
+            }
+        }
         // The value box's keys after the release reach it now, before this pass's Enter or Escape.
         if pointer.button == craft::behavior::PointerButton::Primary {
             self.value_delivered(super::value_box::ValueKey::Pointer { pressed: false });
@@ -550,7 +561,7 @@ impl CanvasTool for SessionTool<'_> {
 
     fn hover(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let mut app = self.app();
-        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels);
+        app.canvas.tool_hover = ToolHover::picked(self.view, app.session.prefs.anchor_path_labels, tool_mods(pointer.mods, cx.held(Key::Space)));
         drop(app);
         self.send_samples();
         self.send(PointerKind::Move, pointer, cx);
@@ -1054,7 +1065,8 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let mut view = response.view.or(pass.view).or_else(|| pass.space.map(|s| s.view));
     let mut scrolled = false;
     if let (Some(v), Some(step)) = (view.as_mut(), response.scroll)
-        && Autoscroll::scroll_in(v, step, super::document_bounds(app.content_bounds())).is_some()
+        && Autoscroll::scroll_in(v, step, super::infinite_bounds(app.canvas_of(None)).unwrap_or_else(|| super::document_bounds(app.content_bounds())))
+            .is_some()
     {
         ui.ctx().request_repaint();
         // The body takes the reply's view as the one the canvas showed.
@@ -1088,7 +1100,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         }
     } else if let Some(view) = view {
         let settled = app.view_info();
-        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels);
+        let picked = ToolHover::picked(settled, app.session.prefs.anchor_path_labels, super::held_mods(ui.ctx()));
         if app.canvas.tool_hover != picked {
             app.canvas.tool_hover = ToolHover::Pending;
         }

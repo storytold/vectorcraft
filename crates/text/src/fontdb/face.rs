@@ -1,5 +1,5 @@
 use super::build::base_values;
-use super::names::{localized, name};
+use super::names::{all_names, localized, name, norm};
 use super::traits::{FaceKeys, FontTraits};
 use super::{Arc, GlyphId, HashMap, Location, LocationRef, MetadataProvider, Size, StringId};
 
@@ -227,6 +227,7 @@ pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileSt
 pub(super) enum FontBytes {
     Static(&'static [u8]),
     Owned(Arc<Vec<u8>>),
+    Shared(Arc<[u8]>),
 }
 
 /// One loaded font face.
@@ -359,6 +360,7 @@ impl FontFace {
         match &self.bytes {
             FontBytes::Static(b) => b,
             FontBytes::Owned(v) => v.as_slice(),
+            FontBytes::Shared(b) => b,
         }
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
@@ -631,20 +633,57 @@ impl FontFace {
         inside.then(|| carets.iter().rev().map(|y| top - y).collect())
     }
     /// Glyph `gid` set upright in vertical type, from the font's vertical metrics: (its advance down
-    /// the column, the height above the baseline of its vertical origin, the top of its cell), in
-    /// font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// the column, the height above the baseline of its vertical origin, which is the top of its
+    /// cell), in font units. The origin is the `VORG` table's, else the glyph's top plus its top side bearing.
+    /// At a variable font's non-default location both take their variation deltas unrounded. The
+    /// advance takes the `VVAR` table's advance height delta. The origin takes `VVAR`'s origin delta
+    /// with `VORG`, else the glyph's top at the location plus its top side bearing and `VVAR`'s
+    /// delta for it. A font without `VVAR` takes the advance delta from the `gvar` deltas of the
+    /// glyph's top and bottom phantom points, and a font whose `VVAR` has no top side bearing deltas
+    /// takes the origin from the top phantom point: the default top plus the top side bearing, moved
+    /// by its delta. A font with neither top side bearing deltas nor phantom points (`CFF2`
+    /// outlines) takes the glyph's top at the location plus its top side bearing
+    /// (<https://learn.microsoft.com/en-us/typography/opentype/spec/vvar>,
+    /// <https://learn.microsoft.com/en-us/typography/opentype/spec/gvar>).
     /// `None` when the font has no vertical metrics (`vhea`/`vmtx`), or they make no sense.
     pub fn vertical_glyph(&self, gid: u32) -> Option<(f64, f64)> {
         use skrifa::raw::TableProvider;
         let f = self.skrifa()?;
         let vmtx = f.vmtx().ok()?;
         let g = GlyphId::new(gid);
-        let advance = f64::from(vmtx.advance(g)?);
+        let coords = self.location.coords();
+        let varied = coords.iter().any(|c| c.to_f32() != 0.0);
+        let vvar = f.vvar().ok().filter(|_| varied);
+        // The deltas of the phantom points: the left side bearing's, the advance's, the top's and the
+        // bottom's, none for a glyph with no variation data (whose phantom points stay where they
+        // are while its components' outlines may move). Read once, and only when `VVAR` leaves a
+        // value out.
+        let phantom_deltas = std::cell::OnceCell::new();
+        let phantom = || {
+            *phantom_deltas.get_or_init(|| match (varied, f.gvar(), f.glyf(), f.loca(None)) {
+                (true, Ok(gvar), Ok(glyf), Ok(loca)) => {
+                    gvar.phantom_point_deltas(&glyf, &loca, coords, g).ok().map(|d| d.unwrap_or([Default::default(); 4]))
+                }
+                _ => None,
+            })
+        };
+        let advance_delta = match &vvar {
+            Some(v) => v.advance_delta(g, coords).map_or(0.0, |d| d.to_f64()),
+            None => phantom().map_or(0.0, |p| (p[2].y - p[3].y).to_f64()),
+        };
+        let advance = f64::from(vmtx.advance(g)?) + advance_delta;
+        let top_at = |location| f.glyph_metrics(Size::unscaled(), location).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
         let origin = match f.vorg() {
-            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)),
+            Ok(vorg) => f64::from(vorg.vertical_origin_y(g)) + vvar.as_ref().and_then(|v| v.v_origin_y_delta(g, coords)).map_or(0.0, |d| d.to_f64()),
             Err(_) => {
-                let top = f.glyph_metrics(Size::unscaled(), self.location()).bounds(g).map_or(self.ascent, |b| f64::from(b.y_max));
-                top + f64::from(vmtx.side_bearing(g)?)
+                let side_bearing = f64::from(vmtx.side_bearing(g)?);
+                match vvar.as_ref().and_then(|v| v.tsb_delta(g, coords)) {
+                    Some(d) => top_at(self.location()) + side_bearing + d.to_f64(),
+                    None => match phantom() {
+                        Some(p) => top_at(LocationRef::default()) + side_bearing + p[2].y.to_f64(),
+                        None => top_at(self.location()) + side_bearing,
+                    },
+                }
             }
         };
         let em = self.upem;
@@ -894,6 +933,90 @@ impl FontFace {
                 format!("{prefix}-{}", squeeze(&self.style))
             }
         }
+    }
+    /// The face's PostScript names with their original case and punctuation: name ID 6 for a
+    /// static face or a variable font's default face, and [`Self::postscript_name`] for a face
+    /// with instance coordinates. Variable faces also have `<prefix>-<style>` (the variations
+    /// PostScript name prefix, else the family, without spaces) and the matching `fvar` record's
+    /// names. The default face includes each default-coordinate instance's synthesized name and
+    /// PostScript name strings.
+    pub fn postscript_names(&self) -> Vec<String> {
+        let Some(font) = self.skrifa() else { return vec![] };
+        let at_default = self.variations.is_empty();
+        let mut names = if at_default { all_names(&font, StringId::POSTSCRIPT_NAME) } else { vec![self.postscript_name()] };
+        let axes = font.axes();
+        if !axes.is_empty() && axes.len() <= MAX_AXES {
+            let style = norm(&self.style);
+            let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).collect() };
+            let prefix = name(&font, &[StringId::VARIATIONS_POSTSCRIPT_NAME_PREFIX]).unwrap_or_else(|| self.family.clone());
+            let push_alias = |names: &mut Vec<String>, style: &str| {
+                let alias = format!("{}-{}", squeeze(&prefix), squeeze(style));
+                if !prefix.is_ascii() || !style.is_ascii() {
+                    // The scanner's normalized key keeps non-ASCII letters and digits.
+                    let original = format!("{prefix}-{style}");
+                    let key = norm(&original);
+                    if key != norm(&alias) && self.keys.postscript.contains(&key) && !names.contains(&original) {
+                        names.push(original);
+                    }
+                }
+                if !names.contains(&alias) {
+                    names.push(alias);
+                }
+            };
+            let mut ids = Vec::new();
+            for inst in font.named_instances().iter().take(MAX_INSTANCES) {
+                let mut coords = inst.user_coords();
+                let matches = axes.iter().all(|axis| {
+                    let tag = axis.tag().to_be_bytes();
+                    coords.next().is_some_and(|coord| {
+                        if at_default {
+                            (coord - axis.default_value()).abs() < 1e-3
+                        } else {
+                            self.variations.iter().any(|&(t, value)| t == tag && value == coord)
+                        }
+                    })
+                });
+                if !matches || coords.next().is_some() {
+                    continue;
+                }
+                let subfamily = name(&font, &[inst.subfamily_name_id()]);
+                if at_default {
+                    if let Some(subfamily) = subfamily {
+                        push_alias(&mut names, &subfamily);
+                    }
+                } else if !subfamily.is_some_and(|s| norm(&s) == style) {
+                    continue;
+                }
+                if let Some(id) = inst.postscript_name_id().filter(|id| !ids.contains(id)) {
+                    names.extend(all_names(&font, id));
+                    if !at_default {
+                        break;
+                    }
+                    ids.push(id);
+                }
+            }
+            push_alias(&mut names, &self.style);
+        }
+        names
+    }
+    /// The other PostScript names of a font built from several of a file's fonts
+    /// ([`crate::build_merged_file_font`]); none for a font built from one.
+    pub fn merged_postscript_names(&self) -> Vec<String> {
+        let Some(f) = self.skrifa() else { return vec![] };
+        (crate::file_font::MERGED_NAME_ID..)
+            .take(crate::file_font::MAX_MERGED_NAMES)
+            .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
+            .collect()
+    }
+    /// Glyph IDs mapped only to supply characters of ligatures in a synthesized file font.
+    pub fn file_ligature_components(&self) -> Option<std::ops::Range<u32>> {
+        use skrifa::raw::TableProvider;
+        let face = self.skrifa()?;
+        let table = face.table_data(skrifa::Tag::new(crate::file_font::LIGATURE_COMPONENTS_TAG))?;
+        let &[first_hi, first_lo, end_hi, end_lo] = table.as_bytes() else { return None };
+        let first = u16::from_be_bytes([first_hi, first_lo]);
+        let end = u16::from_be_bytes([end_hi, end_lo]);
+        (first != 0 && first < end && end <= face.maxp().ok()?.num_glyphs()).then_some(u32::from(first)..u32::from(end))
     }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {

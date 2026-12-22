@@ -52,6 +52,13 @@ pub(crate) struct AddonDialogs {
     pub(crate) tangent_radius: Option<super::pathtools::tangent_circle_radius::Open>,
 }
 
+impl AddonDialogs {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        let open = self.open.as_ref()?;
+        open.document.map(|(uid, _)| (open.id, uid))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Open {
     id: DialogId,

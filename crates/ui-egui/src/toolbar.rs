@@ -16,9 +16,9 @@ use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
-use craft::ui::docking::{DockGrid, GroupAt};
+use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
 use craft::ui::form::Field;
 use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
@@ -67,6 +67,21 @@ impl Owner {
             Owner::Tools => TOOLS.to_string(),
             Owner::Toolbar(id) => format!("toolbar:{id}"),
             Owner::Strip(parent, first) => strip_id(parent, first),
+        }
+    }
+
+    /// The name of the owner's rail and of its panel in the dock: a toolbar made with New Toolbar has its own, which
+    /// `toolbar` gives for its id, and a strip has its group's, such as Pen Tool Group after the group's first tool. The
+    /// bar that drags a strip is a button with this name, so it differs from the names of the strip's tool buttons.
+    /// `None` for a toolbar that is gone. A strip whose key names no tool has the name of the toolbar it was torn off.
+    pub(crate) fn name(&self, toolbar: &impl Fn(u32) -> Option<String>) -> Option<String> {
+        match self {
+            Owner::Tools => Some(tl!("Tools").to_string()),
+            Owner::Toolbar(id) => toolbar(*id),
+            Owner::Strip(parent, first) => match tool_info(first) {
+                Some(tool) => Some(crate::i18n::fmt(tl!("{tool} Group"), &[("tool", tl!(tool.label))])),
+                None => parent.name(toolbar),
+            },
         }
     }
 }
@@ -400,16 +415,27 @@ pub(crate) fn is_floating(app: &VectorcraftApp, toolbar: Option<&str>, key: &str
 }
 
 /// Float the group `first` of `owner` as a strip at `at`. Without `at` the strip opens at the canvas's corner, or,
-/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's.
+/// before a view has been laid out, beside `owner`'s docked rail, else beside the Tools panel's. A strip that was not
+/// open lays its tools out in one row under User Interface › Torn-Off Tool Groups in a Row, else in one column; an
+/// open strip keeps its layout.
 fn place_strip(app: &mut VectorcraftApp, owner: &Owner, first: &str, at: Option<Pos2>) -> Result<(), String> {
     let id = strip_id(owner, first);
+    let opening = !crate::panel_docking::layout_of(&app.ui).contains(&id);
     let at = at
         .or_else(|| app.canvas_view().map(|v| v.rect.min))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, &owner.panel()))
         .or_else(|| crate::panel_docking::float_origin_beside(app, &id, TOOLS))
         .unwrap_or(Pos2::ZERO);
     // A width of 0 leaves the window's width to the panel's grid.
-    crate::panel_docking::place_floating(app, &id, at, 0.0)
+    crate::panel_docking::place_floating(app, &id, at, 0.0)?;
+    let tools = strip_tools(app, owner, first).len();
+    if opening && app.session.prefs.tool_strips_in_row && tools > 1 {
+        // A column with a step for each tool lays them out side by side; the dock fits the window to that row.
+        let steps = u16::try_from(tools).unwrap_or(u16::MAX);
+        let ctx = app.ui_ctx.clone();
+        crate::panel_docking::apply(app, ctx.as_ref(), vec![Action::set_column_steps(id, steps)])?;
+    }
+    Ok(())
 }
 
 /// Float the toolbar group (of the current layout) holding `tool` as a strip of tool buttons, put
@@ -467,8 +493,109 @@ pub(crate) fn rail_view(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at:
     height
 }
 
+/// The version of what the docked rail of `owner` shows, as the dock asks for it: the column of the rail replays while
+/// it holds. It holds [`RailInputs`] and what the controls under the tools read. `None`, for a rail that runs in every
+/// pass, for a toolbar with command buttons: they show the states of any commands. While the Edit Toolbar drawer is
+/// open on the rail, which draws it, the version differs in every pass.
+pub(crate) fn rail_version(app: &VectorcraftApp, ctx: &egui::Context, owner: &Owner) -> Option<u64> {
+    let inputs = RailInputs::of(app, owner)?;
+    if inputs.editing {
+        return Some(crate::dock::every_pass(ctx));
+    }
+    let mut key = MemoKey::new();
+    inputs.key(&mut key);
+    match owner {
+        Owner::Tools => {
+            let show = app.ui.toolbar_show;
+            if show.fill_stroke {
+                key.write(&crate::panels::proxy_key(app, ctx).to_le_bytes());
+            }
+            if show.coloring {
+                ColorChips::of(app, &mut Vec::new()).key(&mut key);
+            }
+            // The columns follow the width of the dock column, which its place holds.
+            DrawModes::of(app, false, &mut Vec::new()).key(&mut key);
+            (app.ui.palette_open, crate::menus::enabled(app, "window.editToolbar")).key(&mut key);
+        }
+        Owner::Toolbar(id) => {
+            if !bar_of(&app.ui, *id)?.commands.is_empty() {
+                return None;
+            }
+        }
+        Owner::Strip(..) => {}
+    }
+    Some(crate::dock::version_of(&key))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread showed a rail, measuring runs left out.
+    pub(crate) static RAIL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What a rail shows besides the controls under its tools. [`show_rail`] draws from it and [`rail_version`] holds it.
+#[derive(MemoProps)]
+struct RailInputs {
+    /// The rail's name ([`Owner::name`]).
+    name: String,
+    #[memo_props(hash = "tool ids, captions and the language")]
+    source: SlotSource,
+    /// The tool each slot showed last.
+    last_used: LastUsed<String>,
+    /// The active tool.
+    current: &'static str,
+    #[memo_props(hash = "preferences: two flags and the icon set")]
+    cards: card::Cards,
+    /// The side flyouts and the drawer open on.
+    opens: Side,
+    /// The tool a Learn link located on this rail, which wears the mark.
+    located: Option<String>,
+    /// The located tool is still to be revealed.
+    reveal: bool,
+    density: RailDensity,
+    /// User Interface › Show Tool Group Labels.
+    captions: bool,
+    /// The Edit Toolbar drawer is open on the rail.
+    editing: bool,
+}
+
+impl RailInputs {
+    /// What the rail of `owner` shows now; `None` for a toolbar that is gone.
+    fn of(app: &VectorcraftApp, owner: &Owner) -> Option<RailInputs> {
+        let lang = crate::i18n::current();
+        let (source, last_used) = match owner {
+            Owner::Tools => (SlotSource { strip: false, lang, groups: slots(app) }, app.ui.tools_last_used.clone()),
+            Owner::Toolbar(id) => {
+                let bar = bar_of(&app.ui, *id)?;
+                let groups = groups_of(app, owner).into_iter().map(|g| (None, g)).collect();
+                (SlotSource { strip: false, lang, groups }, bar.last_used.clone())
+            }
+            // One slot per tool, so a strip has no flyouts. A group no longer in the toolbar draws
+            // nothing; `keep_strips` closes its panel.
+            Owner::Strip(parent, first) => {
+                let groups = vec![(None, strip_tools(app, parent, first))];
+                (SlotSource { strip: true, lang, groups }, Default::default())
+            }
+        };
+        let located = locate::wanted(&app.ui, &Home::Rail(owner));
+        Some(RailInputs {
+            name: owner.name(&|id| bar_of(&app.ui, id).map(|bar| bar.name.clone()))?,
+            source,
+            last_used,
+            current: app.session.tool_id(),
+            cards: card::Cards::new(app),
+            opens: opens(app, owner),
+            reveal: located.is_some() && locate::reveals(&app.ui),
+            located,
+            density: rail_density(app, owner),
+            captions: app.session.prefs.tool_group_labels,
+            editing: editing(app, owner),
+        })
+    }
+}
+
 /// The tool groups a rail's slots are built from, with the language their captions are in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SlotSource {
     /// A strip's slots hold one tool each.
     strip: bool,
@@ -524,41 +651,33 @@ impl RailModel {
 
 /// [`rail_view`] over `model`, the rail's own.
 fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, model: &mut RailModel) -> f32 {
-    let lang = crate::i18n::current();
-    let (source, last_used) = match &owner {
-        Owner::Tools => (SlotSource { strip: false, lang, groups: slots(app) }, app.ui.tools_last_used.clone()),
-        Owner::Toolbar(id) => {
-            let Some(bar) = bar_of(&app.ui, *id) else { return 0.0 };
-            let groups = groups_of(app, &owner).into_iter().map(|g| (None, g)).collect();
-            (SlotSource { strip: false, lang, groups }, bar.last_used.clone())
-        }
-        // One slot per tool, so a strip has no flyouts. A group no longer in the toolbar draws
-        // nothing; `keep_strips` closes its panel.
-        Owner::Strip(parent, first) => {
-            let groups = vec![(None, strip_tools(app, parent, first))];
-            (SlotSource { strip: true, lang, groups }, Default::default())
-        }
-    };
-    model.refresh(source, last_used);
-    let current = app.session.tool_id().to_string();
+    #[cfg(test)]
+    if matches!(at, GroupAt::Show(_)) && !craft::ui::runtime::measure::active(ui.ctx()) {
+        RAIL_RUNS.with(|n| n.set(n.get() + 1));
+    }
+    // What the rail reads of the app goes through `RailInputs`, so that its version holds it.
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
-    let cards = card::Cards::new(app);
+    let Some(inputs) = RailInputs::of(app, &owner) else { return 0.0 };
+    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
+    model.refresh(source, last_used);
+    let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
     let own_bar = !matches!(owner, Owner::Strip(..));
-    let opens = opens(app, &owner);
     // A Learn link's tool on this rail wears the mark; the pass that shows the rail scrolls its slot into view and opens
     // its flyout, once.
     let home = Home::Rail(&owner);
-    let located = locate::wanted(&app.ui, &home);
     let holds = |tool: &str| model.slots.iter().any(|slot| slot.tools.iter().any(|t| t.id == tool));
-    let reveal = matches!(at, GroupAt::Show(_)).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
+    // The dock also measures a column by showing it: such a run leaves the reveal, and what the rail reports, to the run
+    // that shows the rail.
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let reveal = (matches!(at, GroupAt::Show(_)) && !measuring).then(|| locate::take_reveal(&mut app.ui, &home, holds)).flatten();
     // The current tool in production's pressed fill, with no accent edge. A rail too short for its tools shows its
     // scroll bar with the pointer away too, so the hidden tools can be found.
-    let mut rail = ToolRail::new(tl!("Tools"), &model.slots, &current, &model.last_used)
+    let mut rail = ToolRail::new(name, &model.slots, &current, &model.last_used)
         .opens(opens)
         .tips(&cards)
         .active_look(ActiveLook::Pressed)
-        .density(rail_density(app, &owner))
+        .density(density)
         .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);
@@ -566,7 +685,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if let Some(tool) = &reveal {
         rail = rail.reveal(tool);
     }
-    if app.session.prefs.tool_group_labels {
+    if captions {
         rail = rail.captions();
     }
     // The Tools panel's controls under the tools scroll with them, so a short window shows more tools.
@@ -579,7 +698,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
             rail = rail.edit_toolbar(tl!("Edit Toolbar"));
         }
     }
-    if editing(app, &owner) {
+    if edited {
         rail = rail.editing();
     }
     let bar = match &owner {
@@ -587,6 +706,11 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         _ => None,
     };
     let measured = matches!(at, GroupAt::Measure(_));
+    // Where the dock shows the toolbar, for an Add Tool… menu that opens beside it.
+    let placed = match at {
+        GroupAt::Show(rect) => Some(rect),
+        GroupAt::Measure(_) => None,
+    };
     let mut tools_edit = None;
     let footer = |ui: &mut Ui, footer: RailFooter| {
         with_standard_place(ui, |ui| {
@@ -594,15 +718,24 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
                 bottom_controls(app, ui, footer);
                 tools_edit = search_and_edit_buttons(app, ui, footer);
             } else if let Some(id) = bar {
-                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured);
+                crate::custom_toolbars::add_menu(app, ui, id, footer.columns, measured, placed);
             }
         });
     };
     let rect = match at {
-        GroupAt::Measure(width) => return with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y,
+        GroupAt::Measure(width) => {
+            let height = with_rail_glyph(ui, |ui| rail.measure_rail(ui, width, footer)).y;
+            // The dock lays a group out at least a tab strip and its least body tall, while a strip's window is as tall
+            // as the measured rail: a strip of one row measures that tall too, so its window holds the whole group.
+            let sizes = DockSizes::of_scope(ui);
+            return if own_bar { height } else { height.max(sizes.strip + sizes.least) };
+        }
         GroupAt::Show(rect) => rect,
     };
     let mut out = with_rail_glyph(ui, |ui| rail.show_rail(ui, footer));
+    if measuring {
+        return rect.height();
+    }
     if tools_panel {
         // The native footer opener follows the same drawer, focus and customization path.
         out.edit_toolbar = tools_edit;
@@ -615,8 +748,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     if let Some(tool) = &out.double_clicked {
         double_click_options(app, tool);
     }
-    // A measuring pass of the rail reports the same click as the pass that shows it, and the command toggles the drawer.
-    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) && !craft::ui::runtime::measure::active(ui.ctx()) {
+    if out.edit_toolbar.as_ref().is_some_and(|button| button.clicked()) {
         let params = match &owner {
             Owner::Toolbar(id) => json!({ "toolbar": bar_of(&app.ui, *id).map(|bar| bar.name.clone()) }),
             _ => json!({}),
@@ -1065,7 +1197,7 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 /// click gets goes to the status line.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let show = app.ui.toolbar_show;
-    let lang = crate::i18n::current();
+    // What the controls read of the app is in `rail_version` too.
     // Each part is replayed while what it reads holds still and nothing reaches it (`MemoView`), so frames that change
     // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
     // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
@@ -1075,15 +1207,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {
         let mut clicked = Vec::new();
-        let chips = ColorChips {
-            paints: format!("{:?}\n{:?}", app.session.last_solid, app.session.last_gradient),
-            last_solid: app.session.last_solid,
-            last_gradient: app.session.last_gradient.clone(),
-            color: crate::panels::color_key(),
-            enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
-            lang,
-            picked: Outbox::new(&mut clicked),
-        };
+        let chips = ColorChips::of(app, &mut clicked);
         let _ = MemoView::new("rail-color-chips", chips, show_color_chips).shown_out_of_view().show(ui);
         match clicked.pop() {
             // Cmd/Ctrl-click on Gradient resets the gradient to White, Black.
@@ -1093,16 +1217,7 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         }
     }
     let mut run = Vec::new();
-    let current = DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode);
-    let modes = DrawModes {
-        two: footer.columns > 1,
-        current,
-        draw_mode: show.draw_mode,
-        draw_mode_enabled: crate::menus::enabled(app, "view.drawMode"),
-        screen_mode: show.screen_mode,
-        lang,
-        picked: Outbox::new(&mut run),
-    };
+    let modes = DrawModes::of(app, footer.columns > 1, &mut run);
     let _ = MemoView::new("rail-draw-modes", modes, show_draw_modes).shown_out_of_view().show(ui);
     if let Some((cmd, params)) = run.pop() {
         crate::panels::run_or_report(app, cmd, params);
@@ -1129,6 +1244,25 @@ struct ColorChips<'a> {
     lang: crate::i18n::Lang,
     /// The command of the chip clicked in the pass, and whether Cmd/Ctrl was held.
     picked: Outbox<'a, (&'static str, bool)>,
+}
+
+impl<'a> ColorChips<'a> {
+    /// The chips as `app` has them, reporting into `clicked`.
+    fn of(app: &VectorcraftApp, clicked: &'a mut Vec<(&'static str, bool)>) -> ColorChips<'a> {
+        let cmyk = crate::panels::color::cmyk_document(app);
+        let last_solid = app.session.last_solid;
+        ColorChips {
+            paints: format!("{cmyk}\n{last_solid:?}\n{:?}", app.session.last_gradient),
+            // The chip's indicator shows the nearest CMYK reproduction in a CMYK document; the
+            // command still applies the unmodified last solid colour.
+            last_solid: crate::panels::color::indicator_color(app, last_solid),
+            last_gradient: crate::panels::color::indicator_gradient(app, &app.session.last_gradient),
+            color: crate::panels::color_key(),
+            enabled: CHIP_COMMANDS.map(|cmd| crate::menus::control_enabled(app, cmd)),
+            lang: crate::i18n::current(),
+            picked: Outbox::new(clicked),
+        }
+    }
 }
 
 /// The rail's Color, Gradient and None chips, from [`ColorChips`].
@@ -1183,6 +1317,22 @@ struct DrawModes<'a> {
     lang: crate::i18n::Lang,
     /// The command and params of the button clicked in the pass.
     picked: Outbox<'a, (&'static str, Value)>,
+}
+
+impl<'a> DrawModes<'a> {
+    /// The buttons as `app` has them in a rail of two columns (`two`) or one, reporting into `run`.
+    fn of(app: &VectorcraftApp, two: bool, run: &'a mut Vec<(&'static str, Value)>) -> DrawModes<'a> {
+        let show = app.ui.toolbar_show;
+        DrawModes {
+            two,
+            current: DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode),
+            draw_mode: show.draw_mode,
+            draw_mode_enabled: crate::menus::enabled(app, "view.drawMode"),
+            screen_mode: show.screen_mode,
+            lang: crate::i18n::current(),
+            picked: Outbox::new(run),
+        }
+    }
 }
 
 /// The rail's drawing mode and screen mode buttons, from [`DrawModes`].

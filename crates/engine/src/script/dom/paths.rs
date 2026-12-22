@@ -19,7 +19,7 @@
 //! - A change to the geometry or paint of a path that is hidden or locked, or that is in a hidden
 //!   or locked layer or group, or that is on a locked artboard, throws `Cannot edit` with nothing
 //!   changed, and `pathItems.removeAll()` deletes nothing when one of the paths is on a locked
-//!   artboard. A point assigned whose x or y is more than `MAX_COORD` from the origin throws a
+//!   artboard. A point assigned whose x or y is past the document's coordinate limit throws a
 //!   range error when it is assigned.
 //! - A path in a compound path or compound shape reads that owner's paint, which the paint
 //!   commands change in its place, and a gradient that `filled = true` gives it is placed on that
@@ -124,13 +124,10 @@ fn protected(h: &super::Host, st: &DocState, id: NodeId) -> Option<HostError> {
     }
 }
 
-/// `p`, a point the script assigned, whose x and y must each be within [`crate::MAX_COORD`] of the origin.
-fn in_canvas(p: Point, what: &str) -> std::result::Result<Point, HostError> {
-    if p.x.abs() <= crate::MAX_COORD && p.y.abs() <= crate::MAX_COORD {
-        Ok(p)
-    } else {
-        Err(HostError::Range(format!("{what} is outside the canvas")))
-    }
+/// `p`, a point the script assigned, whose x and y must each be within `limit`, the coordinate
+/// limit of its document ([`vectorcraft_doc::Document::coord_limit`]), of the origin.
+fn in_canvas(p: Point, what: &str, limit: f64) -> std::result::Result<Point, HostError> {
+    if p.x.abs() <= limit && p.y.abs() <= limit { Ok(p) } else { Err(HostError::Range(format!("{what} is outside the canvas"))) }
 }
 
 /// The path `d` names, which must still be in its document.
@@ -1289,11 +1286,11 @@ fn path_set_entire(h: &super::Host, a: &[Data]) -> Answer {
         return Err(HostError::Range(format!("setEntirePath takes at most {MAX_POINTS} points")));
     }
     let script: Vec<[f64; 2]> = list.iter().map(|d| point(d, "each point")).collect::<std::result::Result<_, _>>()?;
-    let f = with_doc(h, item.doc, |_, st| frame(st))?;
+    let (f, limit) = with_doc(h, item.doc, |_, st| frame(st).map(|f| (f, st.doc.coord_limit())))?;
     let closed = is_closed(h, item)?;
     let c = h.dom.coords.get();
     let anchors: Vec<Anchor> =
-        script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point").map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
+        script.iter().map(|p| in_canvas(f.to_document(c, *p), "each point", limit).map(Anchor::corner)).collect::<std::result::Result<_, _>>()?;
     let subs = if anchors.is_empty() && !closed { Vec::new() } else { vec![SubPath::new(anchors, closed)] };
     write_path(h, item, subs)?;
     cut_points(h, item);
@@ -2038,8 +2035,8 @@ fn edit_point(h: &super::Host, a: &[Data], f: impl FnOnce(&mut Anchor)) -> Answe
 fn assigned_point(h: &super::Host, a: &[Data], what: &str) -> std::result::Result<Point, HostError> {
     let p = point(arg(a, 1), what)?;
     let (item, _) = this_point(h, a)?;
-    let fr = with_doc(h, item.doc, |_, st| frame(st))?;
-    in_canvas(fr.to_document(h.dom.coords.get(), p), what)
+    let (fr, limit) = with_doc(h, item.doc, |_, st| frame(st).map(|f| (f, st.doc.coord_limit())))?;
+    in_canvas(fr.to_document(h.dom.coords.get(), p), what, limit)
 }
 
 fn pt_anchor(h: &super::Host, a: &[Data]) -> Answer {

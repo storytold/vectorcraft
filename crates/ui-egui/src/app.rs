@@ -25,7 +25,7 @@ use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
 use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook, TabTitleWidth};
-use craft::ui::text::{NumberLook, NumberPrecision};
+use craft::ui::text::{NumberLook, NumberPrecision, NumberWheelSteps};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
 use vectorcraft_engine::cmd::toast::Level;
 
@@ -195,17 +195,23 @@ impl VectorcraftApp {
                 pointer_presses_at: None,
                 keys_at: None,
                 type_keys_at: None,
+                type_editor: None,
                 host_caps_lock: None,
                 theme_handle_side: None,
                 scroll_bar_strips: (0.0, 0.0),
                 committed_preview: false,
                 value_keys: vec![],
+                value_pastes: vec![],
+                value_edits: vec![],
+                value_copied: None,
+                value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
                 smooth_paths: None,
+                task_bar_members: Default::default(),
                 multi_color: None,
                 global_edit_count: None,
                 shape_angle: None,
@@ -216,6 +222,7 @@ impl VectorcraftApp {
                 trace_target: None,
                 attributes_info: None,
                 repeater_info: None,
+                repeater_make: None,
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,
@@ -307,6 +314,7 @@ impl VectorcraftApp {
             effect_dialogs: Default::default(),
             three_d_dialog: None,
             three_d: Default::default(),
+            export_as_scope: None,
             export_dialogs: Default::default(),
             cut_dialog: None,
             canceled_cut_worker: None,
@@ -326,6 +334,7 @@ impl VectorcraftApp {
             char_style_preview: Default::default(),
             para_style_preview: Default::default(),
             justification: None,
+            warichu: None,
             bullets_preview: Default::default(),
             pending_paste: None,
             link_asks: None,
@@ -387,6 +396,9 @@ impl VectorcraftApp {
         let s = &mut self.services;
         if let Some(read) = s.read.take() {
             s.read = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| read(p))));
+        }
+        if let Some(open) = s.open_reader.take() {
+            s.open_reader = Some(Box::new(move |p: &str| file_access::check_read(p).and_then(|()| open(p))));
         }
         if let Some(read_head) = s.read_head.take() {
             s.read_head = Some(Box::new(move |p: &str, max: usize| file_access::check_read(p).and_then(|()| read_head(p, max))));
@@ -475,6 +487,8 @@ impl VectorcraftApp {
         plugin_runs::poll(self);
         trace_runs::poll(self);
         crate::panels::concept_vector::poll(self);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
@@ -535,21 +549,35 @@ impl VectorcraftApp {
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.raw_input_with_removed_keys(ctx, raw, |_| {});
+        let modifiers = ctx.input_for(raw.viewport_id, |i| i.modifiers);
+        crate::canvas::value_box::note_keys(self, ctx, raw, modifiers);
     }
 
-    /// Reports the original indices of key events removed from this input.
+    /// Prepares input before Windows clipboard routing and reports the indices of removed keys.
     pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
+        // Before any of its keys is taken out.
+        menus::model::note_input(self, raw);
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
-        crate::canvas::value_box::note_keys(self, ctx, raw);
+        self.check_text_pastes(ctx, raw);
+    }
+
+    /// Saves the input that reached the Windows router's output, before the runtime filters it.
+    #[cfg(any(windows, test))]
+    pub fn remember_routed_value_input(ctx: &egui::Context, raw: &egui::RawInput) {
+        let mut raw = raw.clone();
+        let (time, modifiers) = ctx.input_for(raw.viewport_id, |input| (input.time, input.modifiers));
+        raw.time.get_or_insert_with(|| time + f64::from(raw.predicted_dt));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("vectorcraft.value-box.routed"), (raw, modifiers)));
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
-    /// frame fired run first, so the input reflects them; then the theme, the scale, the zoom
+    /// frame fired that did not run in its passes ([`Self::run_key_fired_in_pass`]) run first, so
+    /// the input reflects them; then the theme, the scale, the zoom
     /// stops and the scrub choice from the preferences, the command states and the host with
     /// the interface language.
     pub fn frame_input(&mut self, out: FrameOutput) -> FrameInput {
@@ -578,7 +606,7 @@ impl VectorcraftApp {
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
-            menus::model::refresh(self, &ctx);
+            menus::model::refresh_for_frame(self, &ctx);
         }
         font_menu::end_previews(self, &out.ended_previews);
         edits::end_removed(self, &out.removed_gestures);
@@ -594,7 +622,12 @@ impl VectorcraftApp {
         let native_ppp = self.ui_ctx.as_ref().map_or(1.0, |ctx| ctx.pixels_per_point() / ctx.zoom_factor());
         // The canvas steps through the zoom stops of the current window's display.
         // The runtime mirrors the interface, egui's own widgets included, when the root runs right to left.
-        let root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        let mut root = root_env(&self.session.prefs, native_ppp, self.print_ppi()).direction(self.ui_direction());
+        // The current window's document sets the zoom range: an infinite canvas zooms further.
+        let canvas = self.canvas_of(None);
+        if canvas.is_infinite() {
+            root.values.set(view::zoom_scheme(self.print_ppi(), native_ppp, canvas));
+        }
         FrameInput::new(root).commands(menus::model::command_input(self)).host(self.host.clone())
     }
 
@@ -633,9 +666,17 @@ impl VectorcraftApp {
     pub fn tick(&mut self, ctx: &egui::Context) {
         let confined = self.automation_scope(ctx);
         if let Err(msg) = file_access::confine(confined.as_ref(), || vectorcraft_engine::guard::catch_panic(|| self.tick_frame(ctx))) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
+    }
+
+    /// Shows the panic `msg`, which [`Self::tick`] or [`Self::ui`] caught, in the status bar. In this crate's
+    /// tests it fails the test.
+    fn caught_panic(&mut self, msg: &str) {
+        self.session.set_replaying(false);
+        self.status(format!("Internal error: {msg} (please report this bug)"));
+        #[cfg(test)]
+        crate::testing::fail_on_caught_panic(msg);
     }
 
     /// [`Self::tick`]'s work.
@@ -742,8 +783,8 @@ impl VectorcraftApp {
         if self.session.mark_missing_links_in_place() {
             ctx.request_repaint();
         }
-        crate::addons::select::link_status::refresh(self, now);
         if !self.background.jobs.is_empty()
+            || self.background.looking_up()
             || !self.opening.pending.is_empty()
             || !self.opening.converting.is_empty()
             || io::save::checks_pending(self)
@@ -768,6 +809,7 @@ impl VectorcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         crate::agents::sync(self, ctx);
         self.run_control(ctx);
+        crate::addons::select::link_status::refresh(self, now);
         // Plug-ins loading on other threads since launch install as their loads finish; until then
         // the host keeps coming back to look again, and once more when the last one installs, for
         // what waits for them. They install after the control requests are drained, so the frame
@@ -781,7 +823,12 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        self.session.poll_fonts();
+        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
+            self.status(warning);
+        }
+        // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
+        // same way. One that installs below is followed in the frame it asks for.
+        self.session.poll_plugin_art();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -812,10 +859,18 @@ impl VectorcraftApp {
         crate::workspaces::sync_units(self);
     }
 
+    /// A document that opened, closed or became active since Home was chosen replaces it.
+    pub(crate) fn clear_stale_home(&mut self) {
+        if self.ui.home.is_some_and(|key| key != menus::home_key(self)) {
+            self.ui.home = None;
+        }
+    }
+
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
     /// Window › Arrange › Tile is on) and the isolation bar over it. While the current document is
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
+        self.clear_stale_home();
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;
@@ -885,8 +940,14 @@ impl VectorcraftApp {
                 if cfg!(target_arch = "wasm32") {
                     crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
                 }
-                self.ui_frame(ui);
+                let pass = self.ui_frame(ui);
                 self.window_keys(&ctx);
+                // The commands this pass's keys fired run after the window's own keys, as they did in the next frame,
+                // and the pass egui runs again shows what they did. A Copy among them publishes its text now.
+                self.run_key_fired_in_pass(&ctx);
+                self.flush_clipboard_out();
+                self.note_presented(&ctx, pass);
+                self.note_paste_origin(&ctx);
                 io::save::after_ui(self, &ctx);
                 // A font folder problem that a font lookup found, in this pass or before, shows in
                 // the status bar once, in the next frame.
@@ -910,8 +971,7 @@ impl VectorcraftApp {
                 }
             })
         }) {
-            self.session.set_replaying(false);
-            self.status(format!("Internal error: {msg} (please report this bug)"));
+            self.caught_panic(&msg);
         }
         // After the pass's UI, which reads whether the pass carries injected input.
         self.poll_input(&ctx);
@@ -933,8 +993,9 @@ impl VectorcraftApp {
     }
 
     /// [`Self::ui`]'s work, inside its guard: the window's shell with its bars and the panels and
-    /// canvas, then the windows, dialogs and messages over them.
-    fn ui_frame(&mut self, ui: &mut egui::Ui) {
+    /// canvas, then the windows, dialogs and messages over them → the pass's start time and whether
+    /// it draws the last step of an action playing at Step by Step, for [`Self::note_presented`].
+    fn ui_frame(&mut self, ui: &mut egui::Ui) -> (f64, bool) {
         let ctx = ui.ctx().clone();
         // A copy made by injected input is not the user's: the clipboard keeps it inside the app.
         self.clipboard.set_synthetic(WindowHost::of(&ctx).injected_pass());
@@ -987,6 +1048,9 @@ impl VectorcraftApp {
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
+        // had there.
+        chrome::status_readouts(self, ui);
         crate::font_studio::show(self, ui);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
@@ -1039,18 +1103,23 @@ impl VectorcraftApp {
         self.flush_clipboard_out();
         crate::cursors::request_busy(self, &ctx);
         crate::cursors::trim_window_images(&ctx);
-        // A pass egui will discard and rerun is not a presented frame: it must not become the
-        // frame-time sample, and it must not issue a capture of what it drew.
+        // Last, over everything: the screen colour picker's loupe and capture windows.
+        screen_color::show(self, ui);
+        (t0, step_held)
+    }
+
+    /// After [`Self::ui_frame`] and the commands the pass's keys fired, `pass` being the pass's start time and
+    /// whether it draws the last step of an action playing at Step by Step: a pass egui will discard and rerun is not
+    /// a presented frame, so it does not become the frame-time sample and does not issue a capture of what it drew.
+    fn note_presented(&mut self, ctx: &egui::Context, (t0, step_held): (f64, bool)) {
         if !ctx.will_discard() {
             self.perf.frame_ms = monotonic_ms() - t0 + std::mem::take(&mut self.perf.early_events_ms);
-            self.issue_captures(&ctx);
+            self.issue_captures(ctx);
             // A hidden window's pass shows nothing, so the step waits for a pass the user sees.
-            if step_held && !self.viewport_hidden(&ctx) {
+            if step_held && !self.viewport_hidden(ctx) {
                 crate::panels::actions::playback_shown(self, ctx.cumulative_frame_nr());
             }
         }
-        // Last, over everything: the screen colour picker's loupe and capture windows.
-        screen_color::show(self, ui);
     }
 }
 
@@ -1093,12 +1162,14 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
     root.sizes = theme::app_sizes();
-    root.values.set(view::zoom_scheme(print, native_ppp));
+    root.values.set(view::zoom_scheme(print, native_ppp, vectorcraft_engine::doc::CanvasKind::Standard));
     root.values.set(if prefs.scrub_numeric_fields { ScrubDrags::LabelOnly } else { ScrubDrags::Off });
     // Number fields as production drew them: the value and its unit one run at the start ("720 pt"), percentages
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // Ordinary number fields land on their step grid when wheeled. Explicit precision and custom steppers keep their own rules.
+    root.values.set(NumberWheelSteps::Grid);
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
     // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for

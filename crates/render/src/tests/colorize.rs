@@ -124,6 +124,30 @@ fn an_opaque_colorized_image_draws_its_white_pixels_as_paper() {
     }
 }
 
+/// An opaque overprinting colorized image that Flatten Transparency made opaque draws its white
+/// pixel clear with Overprint Preview off; one opaque of its own (as a PDF image in one ink) keeps
+/// drawing it as paper.
+#[test]
+fn an_opaque_colorized_image_clear_on_screen_shows_the_band_below_its_white_pixels() {
+    let ink = Color::rgb(1.0, 0.0, 0.0);
+    for clear in [false, true] {
+        let mut d = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::solid(ink)));
+        let Some(id) = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id) else { panic!("the image") };
+        {
+            let mut e = d.node_mut(id).unwrap().extras_mut();
+            (e.colorize_opaque, e.colorize_overprint, e.colorize_clear_on_screen) = (true, true, clear);
+        }
+        let out = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { smooth_images: false, ..Default::default() });
+        assert_eq!(out.pixel(10, 10), [255, 0, 0, 255], "clear {clear}: the black pixel takes the color");
+        let white = if clear { [0, 255, 0, 255] } else { [255, 255, 255, 255] };
+        assert_eq!(out.pixel(30, 10), white, "clear {clear}: the white pixel");
+        // A raster export draws it opaque either way.
+        let png = RenderOptions { smooth_images: false, ..encode::RasterExportOptions::default().render_options(encode::RasterFormat::Png) };
+        let exported = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &png);
+        assert_eq!(exported.pixel(30, 10), [255, 255, 255, 255], "clear {clear}: the exported white pixel hides the band below");
+    }
+}
+
 /// Separations Preview shows an opaque spot-colorized image knocking out a cyan square under its
 /// white pixel as well as under its black one.
 #[test]
@@ -2140,6 +2164,83 @@ fn an_opaque_black_and_white_colorized_image_is_smoothed() {
     let draw = |opts: &RenderOptions| Renderer::new().render(&d, 40, 20, Affine::IDENTITY, opts).pixels;
     assert_eq!(draw(&RenderOptions::default()), draw(&soft), "smoothed as other images are");
     assert_ne!(draw(&RenderOptions::default()), draw(&nearest), "not drawn hard");
+}
+
+/// Flatten Transparency with Preserve Overprints makes a stencil opaque for printing, keeping its
+/// normal canvas behavior. A binary stencil should also retain the same magnified ink coverage
+/// in Overprint Preview and on each separate plate.
+#[test]
+fn a_flattened_overprinting_stencil_keeps_hard_pixels_in_print_previews() {
+    let ink = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    let mut original = doc(ImageBlob::new("image/png", gray_png()), Some(Paint::Solid { color: ink, swatch: Some("Ink".into()), tint: 1.0 }));
+    original.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    original.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    let children = original.layers[0].children().unwrap();
+    let (band, id) = (children[0].id, children[1].id);
+    original.node_mut(band).unwrap().appearance = Appearance::basic(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::None, 0.0).into();
+    original.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+    let mut flattened = original.clone();
+    {
+        let mut e = flattened.node_mut(id).unwrap().extras_mut();
+        (e.colorize_opaque, e.colorize_clear_on_screen) = (true, true);
+    }
+    let draw = |doc: &Document, opts: &RenderOptions| Renderer::new().render(doc, 40, 20, Affine::IDENTITY, opts).pixels;
+    for (label, opts) in [
+        ("screen", RenderOptions::default()),
+        ("overprint", RenderOptions { overprint_preview: true, ..Default::default() }),
+        ("spot", RenderOptions { smooth_images: true, ..separations(&["Ink"]) }),
+        ("cyan", RenderOptions { smooth_images: true, ..separations(&["Cyan"]) }),
+    ] {
+        for image_mips in [false, true] {
+            let opts = RenderOptions { image_mips, ..opts.clone() };
+            let expected = draw(&original, &opts);
+            assert!(draw(&flattened, &opts) == expected, "{label}, mips {image_mips}: ink coverage must match");
+            let kept = RenderOptions { kept_images_only: true, ..opts };
+            assert!(draw(&flattened, &kept) == expected, "{label}, mips {image_mips}: kept pixels retain hard coverage");
+        }
+    }
+    let soft = RenderOptions { overprint_preview: true, hard_image_masks: false, ..Default::default() };
+    let ordinary = RenderOptions { overprint_preview: true, ..Default::default() };
+    let reduced = |opts: &RenderOptions| Renderer::new().render(&flattened, 40, 20, Affine::scale_non_uniform(1.0, 0.03), opts).pixels;
+    assert_eq!(reduced(&ordinary), reduced(&soft), "reduced coverage still uses smoothing");
+    let mut exported = flattened.clone();
+    exported.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = false;
+    let export = RenderOptions { skip_templates: true, ..ordinary };
+    assert_eq!(draw(&flattened, &export), draw(&exported, &export), "ordinary raster exports keep their sampling");
+}
+
+/// Neither fractional source darkness nor partially opaque paper sources should take binary
+/// filtering, even if the black-and-white classification for the clear mask was already cached.
+#[test]
+fn a_flattened_stencil_with_partial_coverage_still_smooths() {
+    let ink = Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+    let gray_alpha = |alpha| {
+        let mut bytes = vec![];
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, 255, 255, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    };
+    let opts = RenderOptions { overprint_preview: true, ..Default::default() };
+    let nearest = RenderOptions { smooth_images: false, ..opts.clone() };
+    let draw = |doc: &Document, opts: &RenderOptions| Renderer::new().render(doc, 40, 20, Affine::IDENTITY, opts).pixels;
+    for (label, bytes) in [("gray", gray_png_of(2, 1, vec![64, 255])), ("partial paper alpha", gray_alpha(96)), ("clear paper alpha", gray_alpha(0))]
+    {
+        let mut d = doc(ImageBlob::new("image/png", bytes), ink.clone());
+        let id = d.layers[0].children().unwrap()[1].id;
+        d.node_mut(id).unwrap().extras_mut().colorize_overprint = true;
+        // Warm the clear mask's classification first. A partially transparent white pixel is
+        // binary as a clear mask, but only partly covers paper when the image is opaque.
+        let _ = draw(&d, &opts);
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let ordinary = draw(&d, &opts);
+        assert!(ordinary != draw(&d, &nearest), "{label}: ordinary opaque image is smoothed");
+        d.node_mut(id).unwrap().extras_mut().colorize_clear_on_screen = true;
+        assert!(draw(&d, &opts) == ordinary, "{label}: the marker does not make partial coverage binary");
+        let kept = RenderOptions { kept_images_only: true, ..opts.clone() };
+        assert!(draw(&d, &kept) == ordinary, "{label}: the kept classification is also correct");
+    }
 }
 
 /// A black-and-white colorized image stacked on one pixel grid with a grey one (the plates of a

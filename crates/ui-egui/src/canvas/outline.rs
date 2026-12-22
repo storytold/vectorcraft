@@ -196,7 +196,8 @@ fn overlay_points(n: &Node) -> usize {
         NodeKind::Image(_) | NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => 4,
         NodeKind::Mesh(m) => m.lines().anchor_count() + m.points.len(),
         NodeKind::Envelope { .. } => {
-            vectorcraft_doc::live::envelope_overlay(n).map_or(0, |(lines, grid)| lines.anchor_count() + grid.map_or(0, |g| g.points.len()))
+            let points = vectorcraft_doc::live::envelope_outline(n).map_or(0, |path| path.anchor_count());
+            vectorcraft_doc::live::envelope_overlay(n).map_or(0, |(lines, grid)| lines.anchor_count() + grid.map_or(points, |g| g.points.len()))
         }
         _ => 0,
     }
@@ -233,11 +234,15 @@ pub(super) fn hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vector
 /// ([`vectorcraft_doc::hit::HitOptions::clip_outlines`]), and with Select Inside Unfilled Shapes on,
 /// an unfilled closed path inside where nothing else is hit
 /// ([`vectorcraft_doc::hit::HitOptions::unfilled_interiors`]). Object Highlighting and a
-/// right-click's selection show and take what a click of those tools would.
+/// right-click's selection show and take what a click of those tools would, so a locked guide is
+/// passed over. The session keeps the last hit, which the Selection tool's hover shares
+/// ([`vectorcraft_engine::Session::selection_hit`]).
 pub(super) fn selection_hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vectorcraft_doc::hit::Hit> {
     let unfilled_interiors = app.session.prefs.select_inside_unfilled_shapes;
-    hit_with(app, p, zoom, |doc, p, opt| {
-        vectorcraft_doc::hit::hit_test(doc, p, vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, ..opt })
+    hit_with(app, p, zoom, |_, p, opt| {
+        let skip_guides = opt.skip_guides || app.session.guides_locked();
+        let opt = vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors, skip_guides, ..opt };
+        app.session.selection_hit(p, opt, app.ui.view.smart_guides)
     })
 }
 

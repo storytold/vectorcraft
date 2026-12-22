@@ -26,6 +26,7 @@ pub struct SourceEdit {
     pub id: Option<String>,
     pub class: Option<Vec<String>>,
     pub path: Option<SourcePathEdit>,
+    pub opacity: Option<SourceOpacityEdit>,
 }
 
 pub struct SourceChanges {
@@ -41,6 +42,7 @@ enum SourceAttribute {
     Id,
     Class,
     D,
+    Opacity,
 }
 
 impl SourceAttribute {
@@ -49,12 +51,13 @@ impl SourceAttribute {
             Self::Id => "id",
             Self::Class => "class",
             Self::D => "d",
+            Self::Opacity => "opacity",
         }
     }
 
     fn owner(self, element: Node<'_, '_>) -> Option<NodeId> {
         match self {
-            Self::Id | Self::Class => key(element),
+            Self::Id | Self::Class | Self::Opacity => key(element),
             Self::D if element.tag_name().name() == "path" => key(element).or_else(|| path_owner(element)),
             Self::D => None,
         }
@@ -65,6 +68,10 @@ impl SourceAttribute {
             Self::Id => first.unwrap_or_default() == second.unwrap_or_default(),
             Self::Class => first.unwrap_or_default().split_ascii_whitespace().eq(second.unwrap_or_default().split_ascii_whitespace()),
             Self::D => first == second,
+            Self::Opacity => parse_opacity(first)
+                .ok()
+                .zip(parse_opacity(second).ok())
+                .is_some_and(|(a, b)| crate::fmt_num(f64::from(a), 3) == crate::fmt_num(f64::from(b), 3)),
         }
     }
 }
@@ -85,6 +92,16 @@ impl SourcePatch {
     /// The object whose path geometry this patch records.
     pub fn path_target(&self) -> Option<NodeId> {
         (self.attribute == SourceAttribute::D).then_some(self.node)
+    }
+
+    /// The object whose native opacity this patch records.
+    pub fn opacity_target(&self) -> Option<NodeId> {
+        (self.attribute == SourceAttribute::Opacity).then_some(self.node)
+    }
+
+    /// The exact native value, independent of the precision of the SVG projection.
+    pub fn matches_committed_opacity(&self, actual: Option<f32>) -> bool {
+        self.opacity_target().is_none() || parse_opacity(self.after.as_deref()).is_ok_and(|expected| actual == Some(expected))
     }
 
     fn committed_path(&self, doc: &NativeDocument) -> Option<String> {
@@ -122,6 +139,61 @@ pub fn project(doc: &NativeDocument) -> Projection {
 pub struct SourcePathEdit {
     pub path: PathData,
     original: String,
+}
+
+pub struct SourceOpacityEdit {
+    pub value: f32,
+    original: Option<String>,
+}
+
+impl SourceOpacityEdit {
+    /// The marked element must show its object's native opacity.
+    pub fn matches_native(&self, opacity: f32) -> bool {
+        opacity_attribute(opacity) == self.original
+    }
+}
+
+fn opacity_attribute(opacity: f32) -> Option<String> {
+    (opacity < 1.0).then(|| crate::fmt_num(f64::from(opacity), 3))
+}
+
+fn parse_opacity(value: Option<&str>) -> Result<f32, String> {
+    let Some(value) = value.map(str::trim) else { return Ok(1.0) };
+    let (number, divisor) = value.strip_suffix('%').map_or((value, 1.0), |percent| (percent, 100.0));
+    number
+        .parse::<f64>()
+        .ok()
+        .map(|number| number / divisor)
+        .filter(|value| (0.0..=1.0).contains(value))
+        .map(|value| value as f32)
+        .ok_or_else(|| "Enter an opacity from 0 to 1 or from 0% to 100%".into())
+}
+
+/// Every edited opacity must still be represented by one marked element after native editing.
+pub fn check_opacity_projection(source: &str, patches: &[SourcePatch]) -> Result<(), String> {
+    let mut expected: HashMap<_, _> = patches.iter().filter_map(|patch| patch.opacity_target().map(|id| (id, patch))).collect();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let document = parse(source)?;
+    let mut seen = HashSet::new();
+    for element in document.descendants().filter(|node| node.is_element()) {
+        let Some(id) = key(element) else { continue };
+        if seen.contains(&id) {
+            return Err("An opacity edit no longer identifies one SVG object".into());
+        }
+        if let Some(patch) = expected.remove(&id) {
+            let value = opacity_attribute(parse_opacity(patch.after.as_deref())?);
+            if value.as_deref() != element.attribute("opacity") {
+                return Err("An edited object does not show its native opacity in SVG Source".into());
+            }
+            seen.insert(id);
+        }
+    }
+    if !expected.is_empty() {
+        return Err("An edited opacity no longer has an SVG object".into());
+    }
+    Ok(())
 }
 
 impl SourcePathEdit {
@@ -186,7 +258,7 @@ fn payload_text(node: Node<'_, '_>, include_space: bool) -> Vec<(usize, String)>
 
 fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
     node.attributes()
-        .filter(|a| a.namespace().is_some() || !(identity && matches!(a.name(), "id" | "class") || path && a.name() == "d"))
+        .filter(|a| a.namespace().is_some() || !(identity && matches!(a.name(), "id" | "class" | "opacity") || path && a.name() == "d"))
         .map(|a| ((a.namespace(), a.name()), a.value()))
         .collect()
 }
@@ -414,7 +486,7 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
             || payload_text(a, include_space) != payload_text(b, include_space)
             || other_attrs(a, edit_key.is_some(), path_key.is_some()) != other_attrs(b, edit_key.is_some(), path_key.is_some())
         {
-            return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
+            return Err("SVG Source can edit the ID, classes, opacity, and path data on existing objects".into());
         }
         parents.insert(a.id(), (b.id(), include_space));
         if let Some(id) = b.attribute("id").filter(|id| !id.is_empty())
@@ -438,6 +510,16 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
+        let opacity = if edit_key.is_some() && a.attribute("opacity") != b.attribute("opacity") {
+            let original = parse_opacity(a.attribute("opacity"))?;
+            let value = parse_opacity(b.attribute("opacity"))?;
+            // A native opacity just below 1 may project as opacity="1". Removing its attribute
+            // still restores full opacity, even when the projected number is already 1.
+            (original != value || b.attribute("opacity").is_none())
+                .then(|| SourceOpacityEdit { value, original: a.attribute("opacity").map(str::to_owned) })
+        } else {
+            None
+        };
         let path = different("d")
             // A change of path formatting alone keeps the native path, which can hold more precision than the projection.
             .filter(|value| a.tag_name().name() != "path" || !only_formatting_changed(a.attribute("d").unwrap_or_default(), value))
@@ -458,15 +540,20 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
                 Ok(SourcePathEdit { path, original: a.attribute("d").unwrap_or_default().to_owned() })
             })
             .transpose()?;
-        if id.is_some() || class.is_some() || path.is_some() {
-            let attribute_edits =
-                [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
+        if id.is_some() || class.is_some() || path.is_some() || opacity.is_some() {
+            let attribute_edits = [
+                (SourceAttribute::Id, id.is_some()),
+                (SourceAttribute::Class, class.is_some()),
+                (SourceAttribute::D, path.is_some()),
+                (SourceAttribute::Opacity, opacity.is_some()),
+            ];
             for (attribute, changed) in attribute_edits {
                 if changed {
                     let after = match attribute {
                         SourceAttribute::Id => id.as_ref().filter(|value| !value.is_empty()).cloned(),
                         SourceAttribute::Class => class.as_ref().filter(|classes| !classes.is_empty()).map(|classes| classes.join(" ")),
                         SourceAttribute::D => path.as_ref().map(|edit| crate::export::source_path_data(&edit.path)),
+                        SourceAttribute::Opacity => opacity.as_ref().filter(|edit| edit.value != 1.0).map(|edit| edit.value.to_string()),
                     };
                     let submitted_path = if attribute == SourceAttribute::D { different("d").map(str::to_owned) } else { None };
                     patches.push(SourcePatch { node, attribute, before: a.attribute(attribute.name()).map(str::to_owned), after, submitted_path });
@@ -477,8 +564,9 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
                 change.id = id.or(change.id.take());
                 change.class = class.or(change.class.take());
                 change.path = path.or(change.path.take());
+                change.opacity = opacity.or(change.opacity.take());
             } else {
-                changes.push(SourceEdit { node, id, class, path });
+                changes.push(SourceEdit { node, id, class, path, opacity });
             }
         }
     }
@@ -509,6 +597,10 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
     if patches.iter().any(|patch| patch.attribute != SourceAttribute::D && patch.submitted_path.is_some()) {
         return Err("Only SVG Source path edits can have submitted path data".into());
     }
+    for patch in patches.iter().filter(|patch| patch.attribute == SourceAttribute::Opacity) {
+        parse_opacity(patch.before.as_deref())?;
+        parse_opacity(patch.after.as_deref())?;
+    }
     let pending: HashMap<_, _> = patches.iter().map(|patch| ((patch.node, patch.attribute), patch)).collect();
     if pending.len() != patches.len() {
         return Err("The recorded SVG Source edit repeats a target attribute".into());
@@ -517,7 +609,7 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
     let mut seen = HashSet::new();
     let mut replacements = Vec::new();
     for element in document.descendants().filter(|node| node.is_element()) {
-        for attribute in [SourceAttribute::Id, SourceAttribute::Class, SourceAttribute::D] {
+        for attribute in [SourceAttribute::Id, SourceAttribute::Class, SourceAttribute::D, SourceAttribute::Opacity] {
             let Some(target) = attribute.owner(element).map(|node| (node, attribute)) else { continue };
             let Some(patch) = pending.get(&target) else { continue };
             let name = attribute.name();
@@ -527,7 +619,10 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
             let current = element.attribute_node(name);
             let value = current.map(|attr| attr.value());
             let needs_submitted_path = patch.submitted_path.is_some() && patch.after == patch.before;
-            if attribute.same_projected_value(value, patch.after.as_deref()) && !needs_submitted_path {
+            let needs_submitted_opacity = attribute == SourceAttribute::Opacity
+                && patch.before != patch.after
+                && attribute.same_projected_value(patch.before.as_deref(), patch.after.as_deref());
+            if attribute.same_projected_value(value, patch.after.as_deref()) && !needs_submitted_path && !needs_submitted_opacity {
                 continue;
             }
             if !attribute.same_projected_value(value, patch.before.as_deref()) {
@@ -701,7 +796,27 @@ mod tests {
         assert!(edit.path.is_some());
         assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
         assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
-        assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+        assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" fill-opacity=\"0.5\"")).is_err());
+    }
+
+    #[test]
+    fn opacity_edits_support_defaults_percentages_and_precise_recording() {
+        let original = SOURCE.replace("id=\"mark\"", "id=\"mark\" opacity=\"0.375\"");
+        let draft = original.replace("0.375\"", "37.5125%\"");
+        let edits = changes_with_ids(&original, &draft).unwrap();
+        assert_eq!(edits.edits[0].opacity.as_ref().unwrap().value, 0.375125);
+        assert_eq!(replay_changes(&original, &edits.patches).unwrap().edits[0].opacity.as_ref().unwrap().value, 0.375125);
+        assert!(changes(&original, &original.replace("0.375\"", "37.5%\"")).unwrap().is_empty());
+        assert_eq!(changes(&original, SOURCE).unwrap()[0].opacity.as_ref().unwrap().value, 1.0);
+        let rounded_full = SOURCE.replace("id=\"mark\"", "id=\"mark\" opacity=\"1\"");
+        assert_eq!(changes(&rounded_full, SOURCE).unwrap()[0].opacity.as_ref().unwrap().value, 1.0);
+        assert!(changes(SOURCE, &SOURCE.replace("id=\"mark\"", "id=\"mark\" opacity=\"100%\"")).unwrap().is_empty());
+        for invalid in ["", "NaN", "inf", "-0.01", "1.001", "101%", "inherit"] {
+            let invalid = original.replace("0.375\"", &format!("{invalid}\""));
+            assert!(changes(&original, &invalid).is_err());
+        }
+        assert!(changes(SOURCE, &SOURCE.replace("<svg ", "<svg opacity=\"0.5\" ")).is_err());
+        assert!(changes(SOURCE, &SOURCE.replace("id=\"mark\"", "id=\"mark\" style=\"opacity:0.5\"")).is_err());
     }
 
     #[test]
@@ -867,12 +982,12 @@ mod tests {
         let commented = original.replace(">ab<", ">a<!-- note -->b<").replace(">cd<", ">c<!-- note -->d<");
         assert_eq!(changes(original, &commented).unwrap().len(), 0);
         let changed = commented.replace("-->d", "-->x");
-        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(original, &changed).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
         let reordered = original.replace("ab<tspan>cd</tspan>ef", "a<tspan>cd</tspan>bef");
-        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(original, &reordered).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
         let moved = original.replace("ab<tspan>cd</tspan>ef", "<tspan>cd</tspan>ab<g/>ef");
         let original = original.replace("</tspan>ef", "</tspan><g/>ef");
-        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, and path data")));
+        assert!(changes(&original, &moved).is_err_and(|error| error.contains("can edit the ID, classes, opacity, and path data")));
     }
 
     #[test]

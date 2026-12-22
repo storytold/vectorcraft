@@ -22,13 +22,22 @@ fn app(background: bool) -> VectorcraftApp {
     app
 }
 
-/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path.
+/// `bytes` written to a fresh file named `name` in a folder of `test`'s own → its path. The file
+/// has an old modification time ([`crate::tests_folder::settle`]), so each link to it keeps the
+/// same time however long after the write it is read.
 fn saved(test: &str, name: &str, bytes: &[u8]) -> String {
     let dir = std::env::temp_dir().join(format!("vc-placing-{test}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
+    crate::tests_folder::settle(&path);
     path.to_string_lossy().into_owned()
+}
+
+/// Whether the active document has links and each one keeps its file's modification time.
+fn links_keep_times(app: &VectorcraftApp) -> bool {
+    let times = crate::tests_folder::link_times(&app.session.doc().unwrap().doc);
+    !times.is_empty() && times.iter().all(Option::is_some)
 }
 
 /// A `w` × `h` picture of one color in `format`.
@@ -204,6 +213,7 @@ fn a_file_read_off_the_ui_thread_places_as_one_read_at_once() {
         assert!(crate::opening::long_operation_busy(&app), "{name}");
         assert!(state(&app) == before, "{name}: nothing is placed until the file is read");
         placed(&mut app);
+        assert!(links_keep_times(&at_once), "{name}: the link's time does not depend on when the file is read");
         assert!(state(&app) == state(&at_once), "{name}: placed as at once");
         assert!(app.ui.status.is_empty(), "{name}: {}", app.ui.status);
         assert!(!crate::opening::long_operation_busy(&app), "{name}");
@@ -653,7 +663,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
                 app.services.clipboard_read_later = Some(Box::new(move |_| {
                     let mut reads = 0;
@@ -677,7 +687,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 }
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -685,7 +695,7 @@ fn canceling_a_completed_paste_keeps_clipboard_invalidation() {
                 poll(&mut app);
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "cached={cached}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -704,7 +714,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 app.clipboard = Clipboard::new(crate::tests::sysclip::write_refusing_clipboard("old text"));
                 app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
                 app.run("edit.copy", json!({})).unwrap();
-                let saved = app.field_paste_text();
+                let saved = app.field_paste_text().unwrap();
                 assert_ne!(saved.as_deref(), Some("old text"));
                 let (entered, started) = channel();
                 let (resume, release) = channel();
@@ -731,7 +741,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 started.recv().unwrap();
                 if newer_copy {
                     app.run("edit.copy", json!({})).unwrap();
-                    assert_eq!(app.field_paste_text(), saved);
+                    assert_eq!(app.field_paste_text().unwrap(), saved);
                 }
                 let before = state(&app);
                 assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
@@ -753,7 +763,7 @@ fn canceling_an_in_flight_paste_keeps_clipboard_invalidation() {
                 assert_eq!(app.ui.status, "Another message");
                 assert!(state(&app) == before, "canceling pastes nothing and records no undo step");
                 let expected = if outcome < 2 && !newer_copy && !disconnected { Some("old text".to_owned()) } else { saved };
-                assert_eq!(app.field_paste_text(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
+                assert_eq!(app.field_paste_text().unwrap(), expected, "disconnected={disconnected}, newer_copy={newer_copy}, outcome={outcome}");
             }
         }
     }
@@ -897,7 +907,7 @@ fn a_paste_while_another_app_holds_the_clipboard_open_says_so() {
         crate::background::wait_until(&mut app, |app| !app.clipboard_publishing.is_pending());
         assert!(!app.session.clipboard.is_empty());
         let before = state(&app);
-        let busy = "Couldn't paste from the clipboard: the clipboard is busy";
+        let busy = "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.";
         if user {
             crate::menus::invoke(&mut app, "edit.paste", json!({}));
         } else {
@@ -1042,7 +1052,7 @@ fn a_busy_picture_request_after_an_unreadable_bitmap_leaves_the_document_unchang
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 
@@ -1093,7 +1103,7 @@ fn a_picture_name_read_before_another_app_opens_the_clipboard_is_not_pasted_as_t
     crate::menus::invoke(&mut app, "edit.paste", json!({}));
     assert_eq!(app.placing.pending.len(), 1, "{}", app.ui.status);
     placed(&mut app);
-    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: the clipboard is busy");
+    assert_eq!(app.ui.status, "Couldn't paste from the clipboard: another app is using the clipboard. Try pasting again.");
     assert!(state(&app) == before, "nothing is pasted");
 }
 
@@ -2119,6 +2129,7 @@ fn the_place_cursors_clicks_read_their_files_off_the_ui_thread() {
         press(app, (100.0, 100.0), (180.0, 110.0));
     }
     placed(&mut app);
+    assert!(links_keep_times(&at_once), "the links' times do not depend on when the files are read");
     assert!(state(&app) == state(&at_once), "the drag places as at once");
     assert_eq!(names(&app), ["a.tif", "b.bmp"]);
     assert_eq!(app.session.tool_id(), at_once.session.tool_id());
@@ -2143,6 +2154,20 @@ fn the_place_dialogs_lines_are_read_off_the_ui_thread() {
         crate::place::fill_lines(&mut app, &d.files, &mut d.info)
     });
     assert!(!reading, "the lines were read");
+    assert_eq!(place_lines(&app), want);
+
+    // A canvas change must refresh the lines even after the first worker completed.
+    app.session.execute("document.setup", &json!({"canvas": "infinite"})).unwrap();
+    host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().unwrap();
+        d.info.fill("stale dimensions".into());
+        crate::place::fill_lines(&mut app, &d.files, &mut d.info);
+    });
+    crate::place::wait_lines(&mut app);
+    host.with(|h| {
+        let d = h.get_mut::<crate::dialogs::place::PlaceDialog>().unwrap();
+        assert!(!crate::place::fill_lines(&mut app, &d.files, &mut d.info));
+    });
     assert_eq!(place_lines(&app), want);
 }
 
