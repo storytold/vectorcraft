@@ -321,9 +321,9 @@ impl PointSnap {
         }
         if self.size_reference
             && let Some(size) = cx.snap_size_reference
-            && let Some(snapped) = snap_marked_size(bx.rect, handle, a, proportional, from_center, size, cx.tol(cx.snapping_tolerance))
+            && let Some((marked, held)) = snap_marked_size(bx.rect, handle, a, proportional, from_center, size, cx.tol(cx.snapping_tolerance))
         {
-            let mut guides = vec![];
+            let (snapped, mut guides) = self.snap_free_axis(cx, bx, handle, marked, held, from_center);
             if cx.alignment_guides {
                 let at = bx.to_doc() * (snapped * handle.pos(bx.rect));
                 let fixed = if from_center { bx.rect.center() } else { handle.opposite().pos(bx.rect) };
@@ -338,9 +338,43 @@ impl PointSnap {
             None => (a, vec![]),
         }
     }
+
+    /// `marked` with the axis a marked size leaves free snapped to the targets: a corner whose
+    /// width or height is `held` (x, y) resizes the other one as a drag of the side it moves does.
+    fn snap_free_axis(&self, cx: &ToolContext, bx: &OrientedBox, handle: Handle, marked: Affine, held: [bool; 2], from_center: bool) -> (Affine, Vec<Overlay>) {
+        let side = match (handle, held) {
+            (Handle::TopLeft | Handle::TopRight, [true, false]) => Handle::Top,
+            (Handle::BottomLeft | Handle::BottomRight, [true, false]) => Handle::Bottom,
+            (Handle::TopLeft | Handle::BottomLeft, [false, true]) => Handle::Left,
+            (Handle::TopRight | Handle::BottomRight, [false, true]) => Handle::Right,
+            _ => return (marked, vec![]),
+        };
+        let Some((targets, tol)) = self.shown(cx) else { return (marked, vec![]) };
+        let fixed = if from_center { bx.rect.center() } else { handle.opposite().pos(bx.rect) };
+        let about = |x: f64, y: f64| Affine::translate(fixed.to_vec2()) * Affine::scale_non_uniform(x, y) * Affine::translate(-fixed.to_vec2());
+        let [sx, _, _, sy, _, _] = marked.as_coeffs();
+        // The box at its marked size, which the side then resizes along the free axis alone.
+        let (hold, free) = if held[0] { (about(sx, 1.0), about(1.0, sy)) } else { (about(1.0, sy), about(sx, 1.0)) };
+        let r = bx.rect;
+        let at_size = OrientedBox { rect: hold.transform_rect_bbox(r), ..*bx };
+        let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).and_then(|g| {
+            if !cx.scale_strokes {
+                // Margins that keep their size have no place on a flipped box.
+                let n = at_size.rect;
+                let kept = Rect::new(n.x0 + g.rect.x0 - r.x0, n.y0 + g.rect.y0 - r.y0, n.x1 + g.rect.x1 - r.x1, n.y1 + g.rect.y1 - r.y1);
+                (sx > 0.0 && sy > 0.0).then_some((kept, true))
+            } else {
+                Some((hold.transform_rect_bbox(g.rect), false))
+            }
+        });
+        let (along, guides) = targets.snap_scale_edges(&at_size, edges, side, free, false, from_center, cx.tol(tol));
+        let [x, _, _, y, _, _] = along.as_coeffs();
+        (if held[0] { about(sx, y) } else { about(x, sy) }, guides)
+    }
 }
 
-/// Snap the moving handle within the tolerance, preserving flips and its fixed point.
+/// Snap the moving handle within the tolerance, preserving flips and its fixed point, with
+/// whether the width and the height are settled by it (both when `proportional`).
 fn snap_marked_size(
     rect: Rect,
     handle: Handle,
@@ -349,7 +383,7 @@ fn snap_marked_size(
     from_center: bool,
     size: [f64; 2],
     tolerance: f64,
-) -> Option<Affine> {
+) -> Option<(Affine, [bool; 2])> {
     let fixed = if from_center { rect.center() } else { handle.opposite().pos(rect) };
     let [sx, _, _, sy, _, _] = scale.as_coeffs();
     let (x, y) = handle.axes();
@@ -361,22 +395,23 @@ fn snap_marked_size(
     let next_x = candidate(sx, width, size[0], x);
     let next_y = candidate(sy, height, size[1], y);
     let distance = |nx: f64, ny: f64| Vec2::new((nx - sx) * d.x, (ny - sy) * d.y).hypot();
-    let [nx, ny] = if proportional {
-        [next_x, next_y]
+    let ([nx, ny], held) = if proportional {
+        let nearest = [next_x, next_y]
             .into_iter()
             .flatten()
             .map(|factor| [factor.abs().copysign(sx), factor.abs().copysign(sy)])
             .filter(|[nx, ny]| distance(*nx, *ny) <= tolerance)
-            .min_by(|[a, b], [c, d]| distance(*a, *b).total_cmp(&distance(*c, *d)))?
+            .min_by(|[a, b], [c, d]| distance(*a, *b).total_cmp(&distance(*c, *d)))?;
+        (nearest, [true; 2])
     } else {
         let nx = next_x.filter(|v| distance(*v, sy) <= tolerance);
         let ny = next_y.filter(|v| distance(sx, *v) <= tolerance);
         if nx.is_none() && ny.is_none() {
             return None;
         }
-        [nx.unwrap_or(sx), ny.unwrap_or(sy)]
+        ([nx.unwrap_or(sx), ny.unwrap_or(sy)], [nx.is_some(), ny.is_some()])
     };
-    Some(Affine::translate(fixed.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-fixed.to_vec2()))
+    Some((Affine::translate(fixed.to_vec2()) * Affine::scale_non_uniform(nx, ny) * Affine::translate(-fixed.to_vec2()), held))
 }
 
 /// The Construction Guides angle set new preferences start with.

@@ -1787,6 +1787,39 @@ fn a_drag_leaves_guide_objects_hidden_during_it_alone() {
     assert!((right(&hidden, &snap) - 312.0).abs() < 1e-9);
 }
 
+/// A corner whose width or height is at the marked size keeps it there while the other side lines
+/// up with the art, in whichever corner, and from the center.
+#[test]
+fn a_marked_size_on_one_axis_leaves_the_other_to_the_smart_guides() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let resize = |size: [f64; 2], handle: Handle, to: Point, from_center: bool| {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, handle, to, false, from_center);
+        PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, from_center).0.transform_rect_bbox(bx.rect)
+    };
+    let near = |got: Rect, want: Rect| {
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, not {want:?}");
+    };
+    // The width is marked, and the bottom goes to y = 320.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 318.5), false), Rect::new(100.0, 100.0, 260.0, 320.0));
+    near(resize([160.0, 40.0], Handle::BottomLeft, Point::new(41.0, 318.5), false), Rect::new(40.0, 100.0, 200.0, 320.0));
+    // The height is marked, and the right side goes to x = 310.
+    near(resize([40.0, 130.0], Handle::BottomRight, Point::new(308.5, 231.0), false), Rect::new(100.0, 100.0, 310.0, 230.0));
+    // From the center, the top mirrors the bottom.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(231.0, 318.5), true), Rect::new(70.0, -20.0, 230.0, 320.0));
+    // With no art near, the other side stays at the pointer.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 283.0), false), Rect::new(100.0, 100.0, 260.0, 283.0));
+}
+
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
 /// objects; hiding them stops both.
 #[test]
