@@ -2781,8 +2781,9 @@ struct DesignMasks {
 }
 
 impl DesignMasks {
-    /// List the masks of `n`, of everything under it and inside the art of those masks, where
-    /// `outer` is the scope around `n`. Returns whether one of them is a design's.
+    /// List the masks of `n`, of everything under it and inside the art of the masks that move,
+    /// where `outer` is the scope around `n`. The art of a mask that stays is not looked at, as
+    /// nothing in it moves. Returns whether one of the masks is a design's.
     fn find(&mut self, n: &Node, outer: MaskScope) -> bool {
         let scope = outer.at(n);
         let mut holds = false;
@@ -2790,7 +2791,9 @@ impl DesignMasks {
             holds = !m.linked && scope.moves(m);
             let ids = if holds { &mut self.design } else { &mut self.others };
             ids.insert((n.id, m.art.id));
-            holds |= self.find(&m.art, scope.mask_art());
+            if scope.moves(m) {
+                holds |= self.find(&m.art, scope.mask_art());
+            }
         }
         for c in n.children().into_iter().flatten() {
             holds |= self.find(c, scope);
@@ -2814,7 +2817,10 @@ impl DesignMasks {
             linked = !m.linked && scope.moves(m);
             m.linked |= linked;
             shared = linked && self.others.contains(&(owner, m.art.id));
-            self.link(&mut m.art, scope.mask_art());
+            // `holders` can list the art of a mask that stays when a mask that moves shares it.
+            if m.linked {
+                self.link(&mut m.art, scope.mask_art());
+            }
         }
         if linked {
             n.extras_mut().design_mask_link = self.run;
@@ -2844,11 +2850,11 @@ impl DesignMasks {
     }
 
     /// Add to `holders` where the objects are that [`Self::unlink`] changes, and those that hold
-    /// them. Returns whether `n` is one.
+    /// them, outside the art of masks that are not linked. Returns whether `n` is one.
     fn find_linked(&self, n: &Node, holders: &mut HashSet<*const Node>) -> bool {
         let mut holds = self.marked(n) || self.given.contains_key(&n.id);
-        if let Some(m) = n.extras().mask.as_deref() {
-            holds |= m.linked && self.design.contains(&(n.id, self.own_id(m.art.id)));
+        if let Some(m) = n.extras().mask.as_deref().filter(|m| m.linked) {
+            holds |= self.design.contains(&(n.id, self.own_id(m.art.id)));
             holds |= self.find_linked(&m.art, holders);
         }
         for c in n.children().into_iter().flatten() {

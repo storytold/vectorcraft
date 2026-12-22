@@ -1646,6 +1646,38 @@ fn unlinked_masks_of_live_art_in_a_designs_mask_only_follow_the_graph() {
     }
 }
 
+/// The linked mask of an image and the unlinked one of a group can share their art, a graph with a
+/// masked design copy. Only the image's mask follows a Transform effect; the other keeps the shared
+/// art with its Link settings.
+#[test]
+fn a_mask_that_stays_keeps_the_art_it_shares_with_one_that_moves() {
+    let graph = |id: u64| {
+        let mut copy = masked_by(white_square(id + 1), white_square(id + 2), false);
+        copy.extras_mut().graph_design_art = true;
+        let mut graph = Node::group(NodeId(id), vec![Arc::new(copy)]);
+        graph.extras_mut().graph = Some(Default::default());
+        Arc::new(graph)
+    };
+    let shared = graph(20);
+    let share = |mut n: Node, linked: bool| {
+        let mut mask = vectorcraft_doc::OpacityMask::new(white_square(0), true);
+        (mask.art, mask.linked) = (shared.clone(), linked);
+        n.extras_mut().mask = Some(Box::new(mask));
+        Arc::new(n)
+    };
+    let holder = Node::group(NodeId(3), vec![graph(30)]);
+    let mut group = Node::group(NodeId(1), vec![share(image_node(2), true), share(holder, false)]);
+    group.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 30})));
+    let art = evaluate_container(None, &group).unwrap();
+    let mask = |i: usize| &art.children().unwrap()[i].extras().mask.as_deref().unwrap().art;
+    assert_eq!(mask(1), &shared, "the art of the mask that stays");
+    let copy = &mask(0).children().unwrap()[0];
+    let design = copy.extras().mask.as_deref().unwrap();
+    assert!(!design.linked);
+    let moved = Some(Rect::new(30.0, 0.0, 40.0, 10.0));
+    assert_eq!((copy.geometric_bounds(), design.art.geometric_bounds()), (moved, moved), "the design's mask moves with the copy");
+}
+
 /// Reshaping a graph does not copy the art of the other unlinked masks around it, which stay where
 /// they are: the result shares it with the source.
 #[test]
