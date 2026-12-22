@@ -12,8 +12,9 @@
 use std::sync::LazyLock;
 
 use craft::ui::contract::{Bind, Show as _};
+use craft::ui::dialog::DialogHost;
 use craft::ui::display::{Shade, Text};
-use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, set_param_field};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
@@ -183,17 +184,7 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
         None
     };
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
-        let mut rows = params();
-        if let Some(sizes) = &sizes {
-            if let Some(format_row) = rows.first_mut() {
-                *format_row = format_row.clone().on_change(reset_raster_fields);
-            }
-            if let Some(format) = raster_format(fields) {
-                png_options::normalize(format.id, fields);
-                rows.push(Param::section(tl!("Format Options")));
-                rows.extend(png_options::raster_rows(format.id, false, sizes.selected(fields), fields));
-            }
-        }
+        let rows = dialog_rows(fields, sizes.as_ref());
         ParamDialog::new(KIND, tl!("Export As"), rows)
             .values(Bind::bound(fields))
             .below(|ui, fields| {
@@ -252,6 +243,55 @@ fn reset_raster_fields(fields: &mut DialogFields) {
         fields.set(key, value.clone());
     }
     fields.set("ppi", 72.0);
+}
+
+fn dialog_rows(fields: &mut DialogFields, sizes: Option<&RasterSizes>) -> Vec<Param> {
+    let mut rows = params();
+    if fields.contains("__rasterDefaults") {
+        if let Some(format_row) = rows.first_mut() {
+            *format_row = format_row.clone().on_change(reset_raster_fields);
+        }
+        if let Some(format) = raster_format(fields) {
+            png_options::normalize(format.id, fields);
+            rows.push(Param::section(tl!("Format Options")));
+            rows.extend(png_options::raster_rows(format.id, false, sizes.and_then(|size| size.selected(fields)), fields));
+        }
+    }
+    rows
+}
+
+/// Sets a batch against the rows each edit leaves behind. The generic host checks an entire batch
+/// against its opening row schema, which cannot describe a format selected partway through it.
+pub(crate) fn set_inline_batch(host: &mut DialogHost, request: &Value) -> Option<Result<Value, String>> {
+    if !request.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "fields")) {
+        return None;
+    }
+    let list = request.get("fields")?.as_array()?;
+    if list.len() < 2 || list.len() > craft::automation::dialogs::MAX_DIALOG_FIELDS {
+        return None;
+    }
+    let id = craft::automation::dialogs::dialog_id(host, request).ok()?;
+    let dialog = host.get_mut_by_id::<HostedParamDialog>(id)?;
+    let before = dialog.fields().clone();
+    if !before.contains("__rasterDefaults") {
+        return None;
+    }
+    let read = |item: &Value| Some((item.get("field")?.as_str()?.to_owned(), item.get("value").cloned().unwrap_or(Value::Null)));
+    let edits = list.iter().map(read).collect::<Option<Vec<_>>>()?;
+    let mut staged = before.clone();
+    for (field, value) in edits {
+        let rows = dialog_rows(&mut staged, None);
+        if let Err(error) = set_param_field(&rows, &mut staged, &field, value) {
+            return Some(Err(error));
+        }
+    }
+    for (key, _) in before.iter().filter(|(key, _)| !staged.contains(key)) {
+        dialog.clear_field(key);
+    }
+    for (key, value) in staged.iter().filter(|(key, value)| before.get(key) != Some(*value)) {
+        dialog.set_field(key, value.clone());
+    }
+    Some(Ok(Value::Null))
 }
 
 fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<(), String> {

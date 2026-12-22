@@ -428,6 +428,34 @@ fn export_as_can_apply_its_inline_raster_options_and_keep_format_defaults_separa
 }
 
 #[test]
+fn inline_raster_batch_checks_the_rows_of_the_new_format_atomically() {
+    let (mut app, written) = app(1);
+    app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
+    app.run("file.exportAs", json!({"format": "jpg", "useArtboards": true})).unwrap();
+
+    let batch = |app: &VectorcraftApp, last: Value| {
+        on_top(app, |host, _, id| {
+            super::export_as::set_inline_batch(
+                host,
+                &json!({"dialog": id.value().to_string(), "fields": [{"field": "format", "value": "png"}, last]}),
+            )
+            .expect("the inline dialog handled the batch")
+        })
+        .expect("the dialog is open")
+    };
+    set(&mut app, "quality", json!(60));
+    let before = fields(&app);
+    assert!(batch(&app, json!({"field": "quality", "value": 50})).is_err());
+    assert_eq!(fields(&app), before, "a rejected batch leaves the prior format and quality intact");
+
+    batch(&app, json!({"field": "interlaced", "value": true})).unwrap();
+    assert_eq!(fields(&app)["format"], "png");
+    assert_eq!(fields(&app)["interlaced"], true);
+    confirm(&mut app);
+    assert_eq!(written.borrow()[0].1[28], 1, "the file uses the option set with the format");
+}
+
+#[test]
 fn cancelling_the_inline_raster_destination_leaves_export_defaults_untouched() {
     let (mut app, written) = app(1);
     app.run("prefs.set", json!({"key": "exportAsRasterOptions", "value": true})).unwrap();
