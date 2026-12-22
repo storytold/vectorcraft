@@ -11603,11 +11603,10 @@ the preferences and work as `preset` in `object.flattenTransparency` (and anywhe
 
 ## Flattener Preview
 
-`flattener.preview {highlight?, overprints?, preset?, …options, ids?, trimInnerStrokeLobes?}` reports what flattening the document (or
-`ids`) would do without changing it. A report on the whole document leaves out the template sublayers inside a layer or
-group whose own appearance has a fill, stroke or effect that is not hidden, also when that fill or stroke is None. It can
-still count the visible art of other template layers. A report on `ids` leaves out no template sublayers. The command
-returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
+`flattener.preview {highlight?, overprints?, preset?, …options, ids?|id?, trimInnerStrokeLobes?}` reports what flattening the document (or
+`ids`, or one `id`) would do without changing it. A report on the whole document leaves the art of template layers and
+template sublayers out of its `counts`, its `regions` and their bounds. A report on `ids` can include the art of template
+layers. The command returns `counts` of transparent objects, all affected objects, patterns, outlined strokes and type, rasterized
 complex regions (areas the raster/vector balance rasterizes whole), all rasterized areas and flat-colour regions, plus
 `regions` with bounds for the requested `highlight`. Regions for objects in the live document also include an
 `id`. Generated Repeat copies include bounds alone. `overprints: "discard"` or `"simulate"` flatten without preserving overprints.

@@ -1085,6 +1085,11 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!(out.node(plain).unwrap().children().unwrap()[0].id, notes, "it keeps its place");
     assert_eq!(held(&d, notes), 1, "the document is not changed");
     assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "nothing is left to empty");
+    // Every template layer, with or without an appearance around it.
+    d.node_mut(art).unwrap().appearance.effects.clear();
+    let out = d.without_template_layers().into_owned();
+    assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 0, 2));
+    assert!(matches!(out.without_template_layers(), std::borrow::Cow::Borrowed(_)), "no template layer has art");
 }
 
 /// A group around a template layer that holds a square. → the group and the template layer.
@@ -1171,7 +1176,7 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
         d.set_symbol_nine_slice("Outer", Some(SymbolNineSlice::default()));
         let out = d.without_template_sublayers().into_owned();
         let emptied = &out.symbols[0].art.children().unwrap()[0];
-        assert!(emptied.children().unwrap().iter().all(|c| c.is_guide()), "shape {shape}: 9-slice guides");
+        assert_eq!(emptied.children().unwrap().iter().map(|c| c.is_guide()).collect::<Vec<_>>(), [true], "shape {shape}: 9-slice guides");
         let size = |d: &Document| d.symbol_boxes().art_bounds("Outer");
         assert_eq!(size(&d), Some(Rect::new(0.0, 0.0, 10.0, 10.0)));
         assert_eq!(size(&out), size(&d), "shape {shape}: the box that the guides cut");

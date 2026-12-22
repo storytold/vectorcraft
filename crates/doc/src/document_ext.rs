@@ -139,13 +139,24 @@ impl Document {
     /// round the art they held. The emptied layers stay in their places. Borrowed when there are none;
     /// other template layers stay as they are.
     pub fn without_template_sublayers(&self) -> std::borrow::Cow<'_, Document> {
+        self.with_templates_emptied(false)
+    }
+
+    /// The document with every template layer hidden and emptied, whether or not a layer or group
+    /// that holds it has an appearance, as [`Self::without_template_sublayers`] empties them. For a
+    /// caller that measures or counts the art, where no writer skips the template layers.
+    pub fn without_template_layers(&self) -> std::borrow::Cow<'_, Document> {
+        self.with_templates_emptied(true)
+    }
+
+    fn with_templates_emptied(&self, all: bool) -> std::borrow::Cow<'_, Document> {
         let (read, sliced) = self.appearance_symbols();
         let boxes = self.symbol_boxes();
         let first = self.layers.len();
         let emptied = |(i, n): (usize, &Arc<Node>)| {
             let symbol = i.checked_sub(first).and_then(|i| self.symbols.get(i)).map(|s| s.name.as_str());
             let is_in = |names: &HashSet<&str>| symbol.is_some_and(|name| names.contains(name));
-            with_template_sublayers_emptied(n, is_in(&read), is_in(&sliced).then_some(&boxes))
+            with_template_sublayers_emptied(n, all, is_in(&read), is_in(&sliced).then_some(&boxes))
         };
         let changed: Vec<Option<Arc<Node>>> = self.art_roots().enumerate().map(emptied).collect();
         if changed.iter().all(Option::is_none) {
@@ -187,7 +198,7 @@ impl Document {
     /// Hide and empty the template layers in `layers` as [`Self::without_template_sublayers`] does.
     pub fn empty_template_sublayers(layers: &mut [Arc<Node>]) {
         for layer in layers {
-            if let Some(new) = with_template_sublayers_emptied(layer, false, None) {
+            if let Some(new) = with_template_sublayers_emptied(layer, false, false, None) {
                 *layer = new;
             }
         }
@@ -416,13 +427,13 @@ fn with_symbols_inside<'a>(
 
 /// `n` with the template layers in it emptied as [`Document::without_template_sublayers`] does, or
 /// `None` when nothing changes. `read`: a layer or group that holds `n` has a visible fill, stroke
-/// or effect. `sliced`, the boxes of the symbols: 9-slice guides cut the box of the art `n` is in, so
-/// a visible template layer keeps its box, as a guide in place of its art. The clipping path of a
-/// clipping layer or group stays as it is.
-fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
+/// or effect. `all`: every template layer is to be emptied. `sliced`, the boxes of the symbols:
+/// 9-slice guides cut the box of the art `n` is in, so a visible template layer keeps its box, as a
+/// guide in place of its art. The clipping path of a clipping layer or group stays as it is.
+fn with_template_sublayers_emptied(n: &Arc<Node>, all: bool, read: bool, sliced: Option<&SymbolBoxes>) -> Option<Arc<Node>> {
     let children = n.children().map_or(&[][..], Vec::as_slice);
     if n.is_template() {
-        if !read || (!n.visible && children.is_empty()) {
+        if !(all || read) || (!n.visible && children.is_empty()) {
             return None;
         }
         let mut guide = None;
@@ -448,13 +459,13 @@ fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, sliced: Option<&Sy
         }
         return Some(Arc::new(empty));
     }
-    let mask = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, false, None));
+    let mask = n.extras().mask.as_deref().and_then(|m| with_template_sublayers_emptied(&m.art, all, false, None));
     let (paint, effect) = visible_appearance(n);
     let read = read || paint || effect;
     let clip = matches!(n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. });
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate().skip(usize::from(clip)) {
-        if let Some(new) = with_template_sublayers_emptied(c, read, sliced)
+        if let Some(new) = with_template_sublayers_emptied(c, all, read, sliced)
             && let Some(slot) = changed.get_or_insert_with(|| children.to_vec()).get_mut(i)
         {
             *slot = new;
