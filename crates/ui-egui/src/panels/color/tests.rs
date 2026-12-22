@@ -173,6 +173,38 @@ fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
     assert_eq!(target_now(&panel.app()).color(), Some(rgb));
 }
 
+/// In a CMYK document a recent chip draws an out-of-gamut color as its nearest CMYK color. It stays the selected chip of
+/// the edited color, and a click on it sets the stored color.
+#[test]
+fn a_cmyk_documents_recent_chip_draws_its_printable_color_and_sets_its_own() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+    use craft::ui::contract::Role;
+
+    let vivid = Color::rgb8(3, 7, 250);
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": vivid.to_hex(), "keepModel": true})).unwrap();
+    let printable = indicator_color(&app, vivid);
+    assert_ne!(printable.to_hex(), vivid.to_hex(), "the color is outside the CMYK gamut");
+    let name = srgba(&vivid).to_hex();
+
+    let mut panel = Panel::new(app, show);
+    let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
+    let [r, g, b, _] = printable.to_rgba8(1.0);
+    let drawn = panel.clipped_shapes().into_iter().any(|(_, shape)| {
+        matches!(shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(r, g, b) && chip.expand(0.5).contains_rect(rect.rect))
+    });
+    assert!(drawn, "the chip draws the printable color");
+    assert_eq!(panel.selected_role(&name, Role::LIST_BOX_OPTION), Some(true), "the chip of the edited color is selected");
+
+    panel.app().run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    panel.frame();
+    assert_eq!(previews_of(&mut panel, vivid), 0, "nothing draws the stored color");
+    panel.click_role(&name, Role::LIST_BOX_OPTION);
+    assert_eq!(target_now(&panel.app()).color(), Some(vivid));
+}
+
 /// A Lab recent chip sets its own L*a*b* values, also for a color outside sRGB, on selected art's fill and stroke and on
 /// the next object's paint.
 #[test]
@@ -263,6 +295,12 @@ fn printable_colors_are_mapped_once_for_each_color_settings() {
         assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), shown, "the other profile prints it differently")), 1);
     });
     cms::with_active(first, || assert_eq!(printable_color(true, rgb), shown, "the first settings show it as before"));
+}
+
+#[test]
+fn printable_display_preserves_alpha() {
+    let shown = Srgba { a: 0.375, ..Srgba::rgb(0.0, 0.0, 1.0) };
+    assert_eq!(printable_display(true, shown).a, shown.a);
 }
 
 /// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).

@@ -1,5 +1,5 @@
 use super::build::base_values;
-use super::names::{localized, name};
+use super::names::{all_names, localized, name, norm};
 use super::traits::{FaceKeys, FontTraits};
 use super::{Arc, GlyphId, HashMap, Location, LocationRef, MetadataProvider, Size, StringId};
 
@@ -933,6 +933,71 @@ impl FontFace {
                 format!("{prefix}-{}", squeeze(&self.style))
             }
         }
+    }
+    /// The face's PostScript names with their original case and punctuation: name ID 6 for a
+    /// static face or a variable font's default face, and [`Self::postscript_name`] for a face
+    /// with instance coordinates. Variable faces also have `<prefix>-<style>` (the variations
+    /// PostScript name prefix, else the family, without spaces) and the matching `fvar` record's
+    /// names. The default face includes each default-coordinate instance's synthesized name and
+    /// PostScript name strings.
+    pub fn postscript_names(&self) -> Vec<String> {
+        let Some(font) = self.skrifa() else { return vec![] };
+        let at_default = self.variations.is_empty();
+        let mut names = if at_default { all_names(&font, StringId::POSTSCRIPT_NAME) } else { vec![self.postscript_name()] };
+        let axes = font.axes();
+        if !axes.is_empty() && axes.len() <= MAX_AXES {
+            let style = norm(&self.style);
+            let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_graphic() && !"[](){}<>/%".contains(*c)).collect() };
+            let prefix = name(&font, &[StringId::VARIATIONS_POSTSCRIPT_NAME_PREFIX]).unwrap_or_else(|| self.family.clone());
+            let push_alias = |names: &mut Vec<String>, style: &str| {
+                let alias = format!("{}-{}", squeeze(&prefix), squeeze(style));
+                if !prefix.is_ascii() || !style.is_ascii() {
+                    // The scanner's normalized key keeps non-ASCII letters and digits.
+                    let original = format!("{prefix}-{style}");
+                    let key = norm(&original);
+                    if key != norm(&alias) && self.keys.postscript.contains(&key) && !names.contains(&original) {
+                        names.push(original);
+                    }
+                }
+                if !names.contains(&alias) {
+                    names.push(alias);
+                }
+            };
+            let mut ids = Vec::new();
+            for inst in font.named_instances().iter().take(MAX_INSTANCES) {
+                let mut coords = inst.user_coords();
+                let matches = axes.iter().all(|axis| {
+                    let tag = axis.tag().to_be_bytes();
+                    coords.next().is_some_and(|coord| {
+                        if at_default {
+                            (coord - axis.default_value()).abs() < 1e-3
+                        } else {
+                            self.variations.iter().any(|&(t, value)| t == tag && value == coord)
+                        }
+                    })
+                });
+                if !matches || coords.next().is_some() {
+                    continue;
+                }
+                let subfamily = name(&font, &[inst.subfamily_name_id()]);
+                if at_default {
+                    if let Some(subfamily) = subfamily {
+                        push_alias(&mut names, &subfamily);
+                    }
+                } else if !subfamily.is_some_and(|s| norm(&s) == style) {
+                    continue;
+                }
+                if let Some(id) = inst.postscript_name_id().filter(|id| !ids.contains(id)) {
+                    names.extend(all_names(&font, id));
+                    if !at_default {
+                        break;
+                    }
+                    ids.push(id);
+                }
+            }
+            push_alias(&mut names, &self.style);
+        }
+        names
     }
     /// The other PostScript names of a font built from several of a file's fonts
     /// ([`crate::build_merged_file_font`]); none for a font built from one.
