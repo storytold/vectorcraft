@@ -48,8 +48,8 @@ const WRAPPED: &[(&str, &str)] = &[
 /// Rename Artboards opens the Rename dialog for the selected artboards, New
 /// Symbol makes a symbol of the selection, Gradient Vector gives the selection the default
 /// gradient, Define Perspective Grid makes the document's grid, and Find Next goes on from the last
-/// Find and Replace search or opens its dialog, as its menu item does.
-const PICK_RUNS: &[&str] = &[
+/// Find and Replace search or opens its dialog, as its menu item does. A key press runs them too.
+pub(crate) const PICK_RUNS: &[&str] = &[
     "script.stop",
     "script.console.clear",
     "plugin.clearCache",

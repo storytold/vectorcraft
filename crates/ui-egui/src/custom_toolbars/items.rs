@@ -195,6 +195,17 @@ pub(super) fn retired(id: &str) -> bool {
     ["object.slice.select", "variable.highlight"].contains(&id)
 }
 
+/// The id of the button saved as `id`: that of the command that asks for the values of a command a
+/// click can't run without them ([`shortcut_editor::stand_in`]), when a toolbar can hold that
+/// command, and [`current_id`] for any other. A Save Swatch Library… button saved as
+/// `swatch.library.save` opens the Save Swatch Library dialog.
+pub(crate) fn saved_id(id: &str) -> String {
+    shortcut_editor::stand_in(id)
+        .map(|c| current_id(&crate::keymap::entry_key(&c)))
+        .filter(|stand_in| can_hold(stand_in))
+        .unwrap_or_else(|| current_id(id))
+}
+
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
 pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     match menu_bar_items().find(id) {

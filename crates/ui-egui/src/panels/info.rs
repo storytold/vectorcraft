@@ -225,17 +225,20 @@ fn shared_type(app: &VectorcraftApp) -> Option<SharedType> {
 /// object's first style, as the Character panel shows its size. None when an object is not type or
 /// two of them differ.
 fn read_shared_type(st: &DocState) -> Option<SharedType> {
-    let mut shared = None;
+    let mut shared: Option<SharedType> = None;
     for id in &st.selection.objects {
         let NodeKind::Text(tx) = &st.doc.node(*id)?.kind else { return None };
         let raw = tx.first_style();
         // The size in document points, as the Character panel shows it (#1034); a collapsed
         // transform has none, so the stored size stands.
         let cs = tx.effective_char_style(&raw).unwrap_or(raw);
-        let this = (format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking);
         match &shared {
-            None => shared = Some(this),
-            Some(first) if *first == this => {}
+            None => shared = Some((format!("{} {}", cs.font_family, cs.font_style), cs.size, cs.tracking)),
+            // Compare the same display label without formatting it anew for every selected object.
+            Some((font, size, tracking))
+                if font.strip_prefix(cs.font_family.as_str()).and_then(|suffix| suffix.strip_prefix(' ')) == Some(cs.font_style.as_str())
+                    && *size == cs.size
+                    && *tracking == cs.tracking => {}
             Some(_) => return None,
         }
     }

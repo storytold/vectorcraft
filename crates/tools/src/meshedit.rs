@@ -142,11 +142,12 @@ impl<'a> EditPoints<'a> {
     }
 
     /// Every point, in the order of their numbers.
-    fn each(&self) -> Box<dyn Iterator<Item = Point> + '_> {
-        match self {
-            Self::Grid(g) => Box::new(g.points.iter().map(|q| q.p)),
-            Self::Outline(path) => Box::new(path.anchors().map(|(.., a)| a.p)),
-        }
+    fn each(&self) -> impl Iterator<Item = Point> + '_ {
+        let (grid, outline) = match self {
+            Self::Grid(g) => (g.points.as_slice(), &[][..]),
+            Self::Outline(path) => (&[][..], path.subpaths.as_slice()),
+        };
+        grid.iter().map(|q| q.p).chain(outline.iter().flat_map(|sp| sp.anchors.iter().map(|a| a.p)))
     }
 
     /// The numbers of the points `keep` accepts.

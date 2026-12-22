@@ -440,19 +440,21 @@ fn image_pieces(children: &[std::sync::Arc<Node>]) -> bool {
 
 /// Art about to be written moved by `m.inverse()` (a symbol instance's): map what the canvas
 /// leaves on the page by `m` first, so it stays there. That is every pattern paint's placement
-/// and the art of unlinked opacity masks.
-fn pin_to_page(n: &mut Node, m: Affine) {
+/// and the art of the opacity masks that do not move with their objects, as `outer`, the scope
+/// around `n`, says.
+fn pin_to_page(n: &mut Node, m: Affine, outer: vectorcraft_doc::pattern::MaskScope) {
+    let scope = outer.at(n);
     vectorcraft_doc::pattern::transform_pattern_paints(n, m);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-        let linked = mask.linked;
+        let moves = scope.moves(mask);
         let art = std::sync::Arc::make_mut(&mut mask.art);
-        if !linked {
+        if !moves {
             art.transform(m, false);
         }
-        pin_to_page(art, m);
+        pin_to_page(art, m, scope.mask_art());
     }
     for c in n.children_mut().into_iter().flatten() {
-        pin_to_page(std::sync::Arc::make_mut(c), m);
+        pin_to_page(std::sync::Arc::make_mut(c), m, scope);
     }
 }
 
@@ -1651,7 +1653,7 @@ impl Writer<'_> {
                             self.instance_xf = Affine::IDENTITY;
                             self.stroke_instance_xf = stroke_xf * moved.inverse();
                         } else {
-                            pin_to_page(&mut art, moved.inverse());
+                            pin_to_page(&mut art, moved.inverse(), Default::default());
                         }
                     }
                     self.line(&format!("<g{id}{a}>"));
@@ -1855,6 +1857,29 @@ mod path_format_tests {
             .map(|name| TextRun::inline(InlineArt { symbol: (*name).into(), scale: 1.0, baseline_shift: 0.0, bounds: None }, style.clone()))
             .collect();
         Node::new(vectorcraft_doc::NodeId(0), NodeKind::Text(Box::new(text)))
+    }
+
+    /// In an instance's art, a graph's copy of a design keeps its unlinked mask over it, and an
+    /// unlinked mask outside a graph is held where it lies on the page.
+    #[test]
+    fn unlinked_masks_of_graph_design_copies_move_with_an_instance() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        for in_graph in [true, false] {
+            let mut mask = OpacityMask::new(square(3), true);
+            mask.linked = false;
+            let mut copy = square(2);
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut art = Node::group(NodeId(1), vec![Arc::new(copy)]);
+            art.extras_mut().graph = in_graph.then(Box::default);
+            pin_to_page(&mut art, Affine::translate((-40.0, 0.0)), Default::default());
+            let mask = &art.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+            let x = if in_graph { 0.0 } else { -40.0 };
+            assert_eq!(mask.geometric_bounds(), Some(Rect::new(x, 0.0, x + 10.0, 10.0)), "in a graph {in_graph}");
+        }
     }
 
     #[test]
