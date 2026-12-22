@@ -12,8 +12,6 @@
 //!
 //! `X!`/`X#` aren't publicly documented (the AI7 specification predates meshes).
 
-use std::collections::BTreeSet;
-
 use kurbo::{Affine, Point, Vec2};
 use vectorcraft_color::Color;
 use vectorcraft_color::cms::PROCESS_PLATES;
@@ -217,13 +215,15 @@ pub(super) struct MeshReader {
     pub patches: Vec<GradientMesh>,
     /// The points of [`Self::patches`].
     points: usize,
-    /// The inks its corners paint with, identified by name and whether they are spot inks.
-    /// Complete until the mesh mixes a spot ink with another one ([`Self::mixes_inks`]).
-    inks: BTreeSet<(String, bool)>,
-    /// The inks of the current `/CS` that are in [`Self::inks`], a bit for each place among them.
+    /// The first spot ink a corner paints with.
+    spot: Option<String>,
+    /// Whether any corner paints with a process ink.
+    process: bool,
+    /// Whether any corner paints with a spot ink other than [`Self::spot`].
+    second_spot: bool,
+    /// The inks of the current `/CS` already noted ([`Self::note_inks`]), a bit for each place
+    /// among them.
     noted: u32,
-    /// Whether any corner paints with a spot ink.
-    spot: bool,
     /// Something in it this doesn't read.
     pub unread: bool,
 }
@@ -292,29 +292,33 @@ impl MeshReader {
     }
 
     /// Note the inks a corner with the components `c` paints with, and give how many names that
-    /// copied. A name can be long and a mesh can have many corners, so an ink's name is copied once
-    /// for each `/CS`, and none is once the mesh mixes inks.
+    /// looked at. A name can be long and a mesh can have many corners, so an ink's name is looked at
+    /// once for each `/CS`, and none is once the mesh mixes inks. Only the first spot ink's is kept.
     fn note_inks(&mut self, c: &[f64]) -> usize {
         if self.mixes_inks() {
             return 0;
         }
-        let mut copied = 0;
+        let mut looked_at = 0;
         for (at, name, spot) in self.space.painted(c) {
             let bit = 1 << at;
-            if self.noted & bit == 0 {
-                self.noted |= bit;
-                self.spot |= spot;
-                self.inks.insert((name.to_string(), spot));
-                copied += 1;
+            if self.noted & bit != 0 {
+                continue;
+            }
+            self.noted |= bit;
+            looked_at += 1;
+            match &self.spot {
+                _ if !spot => self.process = true,
+                None => self.spot = Some(name.to_string()),
+                Some(first) => self.second_spot |= first != name,
             }
         }
-        copied
+        looked_at
     }
 
     /// Does the mesh mix a spot ink with another ink, at a corner or between corners? Its points
     /// have plain colors, so such a mix loses its inks.
     pub fn mixes_inks(&self) -> bool {
-        self.spot && self.inks.len() > 1
+        self.spot.is_some() && (self.process || self.second_spot)
     }
 
     /// The four corners of a patch, in the document.
@@ -1165,10 +1169,10 @@ mod tests {
         check(vec![rose, cyan], &[0.5, 1.0, 1.0], &[1.0, 0.0, 1.0], Color::cmyk(0.6, 0.6, 0.4, 0.2), Color::cmyk(1.0, 0.0, 0.0, 0.0));
     }
 
-    /// An ink's name is copied once for each color space however many corners it paints, and no name
-    /// is once the mesh mixes inks.
+    /// An ink's name is looked at once for each color space however many corners it paints, and no
+    /// name is once the mesh mixes inks.
     #[test]
-    fn an_inks_name_is_copied_once_for_each_color_space() {
+    fn an_inks_name_is_looked_at_once_for_each_color_space() {
         let ink = |name: &str, kind: &str| {
             let mut v: Vec<V> = [0.0, 1.0, 0.0, 0.0].map(V::Num).to_vec();
             v.extend([V::Name("DeviceCMYK".into()), V::Str(name.as_bytes().to_vec()), V::Name(kind.into())]);
