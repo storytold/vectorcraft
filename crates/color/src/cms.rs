@@ -1,14 +1,14 @@
 //! Colour management: working spaces, RGB ↔ CMYK ↔ Lab conversions with rendering intents,
 //! gamut checks and soft-proof transforms.
 //!
-//! * **RGB working spaces** are ICC matrix/shaper profiles via [`moxcms`] (sRGB, Wide Gamut RGB
+//! * **RGB working spaces** are ICC matrix/shaper profiles via [`craft_cms`] (sRGB, Wide Gamut RGB
 //!   (1998 primaries), Display P3, ProPhoto RGB) or user `.icc` files. Display output is sRGB;
 //!   the desktop canvas converts it into the display's own profile last, in the app.
 //! * **CMYK spaces:** [`GENERIC_CMYK`] is our own documented parametric press model
 //!   ([`generic`]); [`FOGRA51_CMYK`] and [`FOGRA52_CMYK`] are the same model computed from
 //!   Fogra's published characterization data ([`measured`]); [`DEVICE_CMYK`] is the old
 //!   profile-free formula (kept for exact legacy numbers);
-//!   any CMYK `.icc` the user loads goes through `moxcms` (LUT-based profiles).
+//!   any CMYK `.icc` the user loads goes through `craft-cms` (LUT-based profiles).
 //! * **Installed profiles:** the RGB and CMYK profiles in the operating system's color profile
 //!   folders are listed with the others once the app names the folders ([`installed`]).
 //! * The **active settings** are process-wide: the working settings (Edit → Color Settings), with
@@ -698,7 +698,7 @@ fn builtin_icc_bytes(name: &str) -> Result<Arc<[u8]>, CmsError> {
         return Ok(b.clone());
     }
     let bytes: Arc<[u8]> = if name == GRAY {
-        icc::encode(&icc::gray_profile(name))?
+        icc::encode(&icc::gray_profile(name))
     } else if BUILTIN_CMYK.contains(&name) {
         // The perceptual and saturation tables map the shadows with black-point compensation; the
         // colorimetric table is the inverse of the CMYK → Lab table, without it.
@@ -714,7 +714,7 @@ fn builtin_icc_bytes(name: &str) -> Result<Arc<[u8]>, CmsError> {
         };
         let to_lab = |c| cms.cmyk_to_lab(c);
         let shadows = |l| mapped.lab_to_cmyk(l, Intent::RelativeColorimetric);
-        icc::encode(&icc::cmyk_profile(name, paper, &copyright, to_lab, shadows, |l| cms.lab_to_cmyk(l, Intent::RelativeColorimetric)))?
+        icc::encode(&icc::cmyk_profile(name, paper, &copyright, to_lab, shadows, |l| cms.lab_to_cmyk(l, Intent::RelativeColorimetric))?)
     } else {
         icc::builtin_rgb_bytes(name)?
     }

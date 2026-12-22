@@ -1,7 +1,7 @@
 use super::*;
 
-fn parse(bytes: &[u8]) -> moxcms::ColorProfile {
-    moxcms::ColorProfile::new_from_slice(bytes).unwrap()
+fn parse(bytes: &[u8]) -> craft_cms::Profile {
+    craft_cms::Profile::parse(bytes).unwrap()
 }
 
 #[test]
@@ -19,7 +19,7 @@ fn builtin_rgb_spaces_encode_under_their_names() {
 fn cmyk_profiles_convert_like_the_cms() {
     for name in BUILTIN_CMYK {
         let bytes = icc_bytes(name).unwrap();
-        assert_eq!(parse(&bytes).color_space, moxcms::DataColorSpace::Cmyk);
+        assert_eq!(parse(&bytes).color_space, craft_cms::ColorSpace::Cmyk);
         let p = IccProfile::from_bytes(None, &bytes).unwrap();
         assert_eq!((p.name.as_str(), p.kind), (name, ProfileKind::Cmyk));
         // The encoded profile converts without black-point compensation, so compare without it.
@@ -82,9 +82,9 @@ fn cmyk_profiles_separate_saturated_inks_back_without_clipping_to_srgb() {
 fn cmyk_profiles_carry_their_paper_as_the_media_white() {
     let generic = generic::swop_like();
     let p = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    let white = p.media_white_point.unwrap();
+    let white = p.white_point;
     let paper = lab::lab_to_xyz(generic.paper);
-    for (got, want) in [white.x, white.y, white.z].iter().zip(paper) {
+    for (got, want) in white.iter().zip(paper) {
         assert!((*got - f64::from(want)).abs() < 2e-3, "{white:?} vs {paper:?}");
     }
 }
@@ -221,10 +221,9 @@ fn builtin_profiles_align_their_sizes_and_tags() {
             assert_eq!(off % 4, 0, "{name}: tag {i} at {off}");
             assert!(off + size <= icc.len());
         }
-        let back = moxcms::ColorProfile::new_from_slice(&icc).unwrap();
-        let orig = moxcms::ColorProfile::new_srgb();
+        let back = parse(&icc);
         if name == super::SRGB {
-            assert_eq!((back.red_colorant, back.green_colorant, back.blue_colorant), (orig.red_colorant, orig.green_colorant, orig.blue_colorant));
+            assert_eq!(back.matrix, craft_cms::builtin::srgb().matrix);
         }
     }
 }
@@ -242,11 +241,11 @@ fn cmyk_profiles_have_the_tags_of_an_output_profile() {
             assert!(tags.contains(&&want[..]), "{name}: no {}", String::from_utf8_lossy(want));
         }
         let p = parse(&icc);
-        assert!(p.lut_a_to_b_saturation.is_some() && p.lut_b_to_a_saturation.is_some() && p.gamut.is_some(), "{name}");
+        assert!(p.a2b[2].is_some() && p.b2a[2].is_some() && p.gamut.is_some(), "{name}");
     }
 }
 
-/// A profile whose localized-name records all point at one long string is refused before moxcms
+/// A profile whose localized-name records all point at one long string is refused before the parser
 /// copies each of them; a few short names pass.
 #[test]
 fn aliased_localized_names_are_refused() {
@@ -275,7 +274,7 @@ fn aliased_localized_names_are_refused() {
 }
 
 /// A tag table that lists one tag many times, every entry pointing at the same long text, is
-/// refused before moxcms decodes the text once per entry; distinct tags pass.
+/// refused before the parser decodes the text once per entry; distinct tags pass.
 #[test]
 fn repeated_tags_are_refused() {
     let profile = |sigs: &[&[u8; 4]], text: usize| {
@@ -393,39 +392,28 @@ fn assumed_srgb_and_tagged_srgb_match_in_the_shadows_of_a_loaded_press_profile()
 }
 
 fn raised_black_rgb() -> IccProfile {
-    use moxcms::{ColorProfile, DataColorSpace, LutMultidimensionalType, LutStore, LutWarehouse, Matrix3d, ProfileClass, ToneReprCurve, Vector3d};
+    use craft_cms::pipeline::Stage;
+    use craft_cms::profile::{Lut, LutKind};
 
-    let mut grid_points = [0; 16];
-    grid_points[..3].fill(2);
     // Each intent has a different black point, so reusing another intent's measurement is visible.
     let table = |black| {
         let clut = (0..8)
             .flat_map(|i| {
                 let rgb = [2, 1, 0].map(|bit| if (i >> bit) & 1 == 0 { black } else { 1.0 });
                 let lab = lab::srgb_to_lab(rgb);
-                [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0].map(|v| (v * 65_535.0).round() as u16)
+                [lab.l / 100.0, (lab.a + 128.0) / 255.0, (lab.b + 128.0) / 255.0]
             })
             .collect();
-        LutWarehouse::Multidimensional(LutMultidimensionalType {
-            num_input_channels: 3,
-            num_output_channels: 3,
-            grid_points,
-            clut: Some(LutStore::Store16(clut)),
-            a_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
-            b_curves: vec![ToneReprCurve::Parametric(vec![1.0]); 3],
-            m_curves: vec![],
-            matrix: Matrix3d::IDENTITY,
-            bias: Vector3d::default(),
-        })
+        let clut = craft_cms::Clut::new(vec![2; 3], 3, clut).unwrap();
+        let identity = || Stage::Curves(vec![craft_cms::Curve::Identity; 3]);
+        Some(Lut { kind: LutKind::Ab, inputs: 3, outputs: 3, stages: vec![identity(), Stage::Clut(clut), identity()] })
     };
-    let mut profile = ColorProfile::default();
-    profile.profile_class = ProfileClass::InputDevice;
-    profile.color_space = DataColorSpace::Rgb;
-    profile.pcs = DataColorSpace::Lab;
-    profile.white_point = moxcms::WHITE_POINT_D50.to_xyzd();
-    profile.lut_a_to_b_colorimetric = Some(table(0.35));
-    profile.lut_a_to_b_perceptual = Some(table(0.45));
-    profile.lut_a_to_b_saturation = Some(table(0.55));
+    let mut profile = craft_cms::builtin::srgb().clone();
+    profile.class = craft_cms::ProfileClass::Input;
+    profile.pcs = craft_cms::Pcs::Lab;
+    (profile.matrix, profile.trc) = (None, None);
+    profile.a2b = [table(0.45), table(0.35), table(0.55)];
+    let profile = profile.with_encoded_bytes();
     IccProfile::from_profile(None, profile).unwrap()
 }
 
@@ -441,10 +429,9 @@ fn a_forward_only_rgb_profile_is_a_source_of_tagged_colors() {
 fn untagged_srgb_converts_with_the_destination_intent_as_tagged_srgb_does() {
     // Tables that differ by intent, read as Lab to RGB.
     let mut profile = parse(&raised_black_rgb().bytes().unwrap());
-    profile.profile_class = moxcms::ProfileClass::DisplayDevice;
-    profile.lut_b_to_a_perceptual = profile.lut_a_to_b_perceptual.clone();
-    profile.lut_b_to_a_colorimetric = profile.lut_a_to_b_colorimetric.clone();
-    profile.lut_b_to_a_saturation = profile.lut_a_to_b_saturation.clone();
+    profile.class = craft_cms::ProfileClass::Display;
+    profile.b2a = profile.a2b.clone();
+    let profile = profile.with_encoded_bytes();
     let rgb = RgbSpace::Icc(Arc::new(IccProfile::from_profile(None, profile).unwrap()));
     let dest = Cms { rgb, ..Cms::new(&ColorSettings { intent: Intent::Perceptual, ..ColorSettings::default() }).unwrap() };
     let srgb = builtin_rgb_cache(SRGB).unwrap();
@@ -471,9 +458,8 @@ fn tagged_inks_outside_srgb_keep_their_color_in_a_builtin_press() {
 #[test]
 fn forward_only_inks_reach_device_cmyk_with_the_chosen_intent() {
     let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    profile.lut_b_to_a_perceptual = None;
-    profile.lut_b_to_a_colorimetric = None;
-    profile.lut_b_to_a_saturation = None;
+    profile.b2a = Default::default();
+    let profile = profile.with_encoded_bytes();
     let source = Arc::new(IccProfile::from_profile(None, profile).unwrap());
     let srgb = builtin_rgb_cache(SRGB).unwrap();
     let inks = [0.3, 0.2, 0.1, 0.2];
@@ -487,7 +473,8 @@ fn forward_only_inks_reach_device_cmyk_with_the_chosen_intent() {
 #[test]
 fn inks_whose_profile_lacks_the_intent_do_not_convert() {
     let mut profile = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
-    profile.lut_a_to_b_saturation = None;
+    profile.a2b[2] = None;
+    let profile = profile.with_encoded_bytes();
     let source = Arc::new(IccProfile::from_profile(None, profile).unwrap());
     let loaded = icc_bytes(GENERIC_CMYK).unwrap();
     for (intent, converts) in [(Intent::RelativeColorimetric, true), (Intent::Saturation, false)] {
@@ -547,8 +534,9 @@ fn tagged_raised_black_maps_to_builtin_press_black_with_intent_specific_bpc() {
 fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
     let source_bytes = icc_bytes(FOGRA51_CMYK).unwrap();
     let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    profile.lut_a_to_b_saturation = None;
-    let dest_bytes = icc::encode(&profile).unwrap();
+    profile.a2b[2] = None;
+    let profile = profile.with_encoded_bytes();
+    let dest_bytes = icc::encode(&profile);
     let loaded = |bytes, bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(bytes).unwrap();
     let source = loaded(&source_bytes, true);
     let dest = loaded(&dest_bytes, true);
@@ -571,9 +559,8 @@ fn missing_cmyk_saturation_readback_preserves_wide_gamut_conversion() {
 fn cmyk_conversion_keeps_the_direct_result_when_source_black_cannot_be_measured() {
     let bytes = icc_bytes(GENERIC_CMYK).unwrap();
     let mut forward_only = parse(&bytes);
-    forward_only.lut_b_to_a_perceptual = None;
-    forward_only.lut_b_to_a_colorimetric = None;
-    forward_only.lut_b_to_a_saturation = None;
+    forward_only.b2a = Default::default();
+    let forward_only = forward_only.with_encoded_bytes();
     let source = IccProfile::from_profile(None, forward_only).unwrap();
     let dest = IccProfile::from_bytes(None, &bytes).unwrap();
     let rel = Intent::RelativeColorimetric;
@@ -610,9 +597,10 @@ fn reloaded_generated_press_tables_map_tagged_black_without_a_second_destination
 #[test]
 fn a_cmyk_description_alone_does_not_disable_destination_compensation() {
     let mut profile = parse(&icc_bytes(GENERIC_CMYK).unwrap());
-    profile.lut_b_to_a_perceptual = profile.lut_b_to_a_colorimetric.clone();
-    profile.lut_b_to_a_saturation = profile.lut_b_to_a_colorimetric.clone();
-    let bytes = icc::encode(&profile).unwrap();
+    let colorimetric = profile.b2a[1].clone();
+    profile.b2a = [colorimetric.clone(), colorimetric.clone(), colorimetric];
+    let profile = profile.with_encoded_bytes();
+    let bytes = icc::encode(&profile);
     let loaded = |bpc| Cms::new(&ColorSettings { bpc, ..ColorSettings::default() }).unwrap().with_cmyk_icc(&bytes).unwrap();
     let srgb = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
     let (with_bpc, without_bpc) = (loaded(true), loaded(false));
@@ -696,4 +684,19 @@ fn black_point_compensation_applies_to_rgb_separation_through_a_loaded_cmyk_prof
     let (with, without) = (separate(&on), separate(&off));
     assert_ne!(with, without, "BPC changes how sRGB blue separates");
     assert!(with.iter().sum::<f32>() < without.iter().sum::<f32>(), "BPC separates sRGB blue with less total ink: {with:?} vs {without:?}");
+}
+
+/// Every dark gray separates to inks of its own. A lookup that quantizes its position on a
+/// linear-light axis gives neighbouring shadows the same inks, so a photo's darks print as bands.
+#[test]
+fn dark_grays_separate_to_distinct_inks() {
+    let bytes = craft_cms::Builtin::CoatedFogra39.profile().to_bytes();
+    let press = IccProfile::from_bytes(None, &bytes).unwrap();
+    let inks: std::collections::HashSet<[u8; 4]> = (0..=48u8)
+        .map(|level| {
+            let out = press.from_srgb_with_bpc([f32::from(level) / 255.0; 3], Intent::RelativeColorimetric, true).unwrap();
+            [0, 1, 2, 3].map(|i| (out[i] * 255.0).round() as u8)
+        })
+        .collect();
+    assert_eq!(inks.len(), 49, "sRGB grays 0 to 48 share inks");
 }
