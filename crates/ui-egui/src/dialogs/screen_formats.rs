@@ -32,6 +32,7 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
@@ -540,8 +541,8 @@ fn shown_format(fields: &Map<String, Value>) -> &'static str {
     SETTINGS.iter().map(|(id, _)| *id).find(|id| *id == wanted).unwrap_or("png")
 }
 
-/// Format Settings: the format `__settings` names (a format list switches it), the options of that
-/// format that apply to every row of it, then Done (which sets `__settings` to ""). `presets` are
+/// Format Settings shows the format `__settings` names (a format list switches it), its shared options,
+/// and Done (which sets `__settings` to ""). A row's own option takes precedence over the shared option. `presets` are
 /// the PDF preset names the PDF Preset list offers. Only an edit writes `settings`, so an untouched
 /// format keeps no keys. `drawn` gives the color a color row's swatch draws in place of its own. Returns the color
 /// picker a swatch press asks for with the format it is for; [`answer_color`] takes the picked color.
@@ -562,7 +563,10 @@ pub(crate) fn settings(
         } else if !value.as_str().is_some_and(|text| choices.iter().any(|choice| text.eq_ignore_ascii_case(choice)))
             && let Some(color) = color_value(value)
         {
-            *value = json!(color.to_hex());
+            *value = json!(match color {
+                Color::Rgb { r, g, b } => Srgba::rgb(r, g, b).to_hex(),
+                _ => color.to_hex(),
+            });
         }
     }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
@@ -829,6 +833,9 @@ mod tests {
         assert_eq!(previews_of(&mut panel, vivid), 1, "PNG writes the picked color");
         show_settings(&mut panel, "jpg", &[("background", VIVID), ("colorModel", "cmyk")]);
         assert_printed(&mut panel);
+        let picker = press_swatch(&mut panel, "Background Color:");
+        assert_eq!(picker.fields.unwrap()["color"], VIVID);
+        answer_picker(&mut panel, picker.id, None, false);
         show_settings(&mut panel, "jpg", &[("colorModel", "rgb")]);
         assert_eq!(previews_of(&mut panel, vivid), 1, "an RGB JPEG writes the picked color");
         assert_eq!(fields(&panel)["settings"]["jpg"]["background"], VIVID);

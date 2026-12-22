@@ -257,16 +257,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
 
 /// Load Texture follows the layer within its gallery opening while it keeps the filter that asked.
 fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, number: u64) {
-    effect::pick_texture(app, Owner::Free, move |app, _, fields| {
+    let current = move |app: &VectorcraftApp| {
         let live = app.effect_dialogs.gallery.as_ref().is_some_and(|open| {
             Arc::ptr_eq(&opening, &open.opening) && app.session.documents().iter().any(|doc| (doc.uid, doc.reverts) == open.source)
         });
-        if !live {
-            return;
-        }
+        live && app.dialogs().is_some_and(|dialogs| {
+            dialogs.with(|host| {
+                host.get_by_id::<EffectGalleryDialog>(id)
+                    .is_some_and(|dialog| Arc::ptr_eq(&opening, &dialog.opening) && dialog.texturing.iter().any(|(waiting, _)| *waiting == number))
+            })
+        })
+    };
+    effect::pick_texture_while(app, Owner::Free, current, move |app, _, fields| {
         let Some(dialogs) = app.dialogs() else { return };
         dialogs.with(|host| {
-            if let Some(dialog) = host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&opening, &dialog.opening)) {
+            if let Some(dialog) = host.get_mut_by_id::<EffectGalleryDialog>(id) {
                 dialog.answer_texture(number, fields);
             }
         });
@@ -1270,6 +1275,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn texture_png(width: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(width, 4, image::Rgba([40, 60, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    }
+
     #[test]
     fn texture_replies_go_to_their_own_layers() {
         use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
@@ -1293,19 +1306,21 @@ mod tests {
         }
         assert_eq!(picker.requests().len(), 2);
 
-        let png = |width| {
-            let mut bytes = Vec::new();
-            image::RgbaImage::from_pixel(width, 4, image::Rgba([40, 60, 90, 255]))
-                .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-                .unwrap();
-            bytes
-        };
+        let read_fields = || dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let before = read_fields();
         // The newest request is answered first.
-        picker.answer_contents(&[("second.png", &png(8))]);
-        picker.answer_contents(&[("first.png", &png(6))]);
+        picker.answer_contents(&[("second.png", &texture_png(8))]);
+        crate::file_asks::poll(&mut app);
+        let after_second = read_fields();
+        assert_eq!(after_second["effects"][0], before["effects"][0]);
+        let params = &after_second["effects"][1]["params"];
+        assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((8, 4)));
+        assert_eq!(params["texture"], "loaded");
+
+        picker.answer_contents(&[("first.png", &texture_png(6))]);
         crate::file_asks::poll(&mut app);
 
-        let fields = dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let fields = read_fields();
         for (row, width) in [6, 8].into_iter().enumerate() {
             let params = &fields["effects"][row]["params"];
             assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((width, 4)));
@@ -1320,9 +1335,9 @@ mod tests {
         dialogs.with(|host| {
             let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
             let before = dialog.json_fields().unwrap();
-            dialog.answer_texture(first, super::effect::texture_fields(&png(6)).unwrap());
+            dialog.answer_texture(first, super::effect::texture_fields(&texture_png(6)).unwrap());
             assert_eq!(dialog.json_fields().unwrap(), before);
-            dialog.answer_texture(second, super::effect::texture_fields(&png(8)).unwrap());
+            dialog.answer_texture(second, super::effect::texture_fields(&texture_png(8)).unwrap());
             let fields = dialog.json_fields().unwrap();
             let params = &fields["effects"][0]["params"];
             assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((8, 4)));
@@ -1418,9 +1433,11 @@ mod tests {
         let ctx = panel.ctx().clone();
         let dialogs = panel.app().dialogs().unwrap();
         let before = layer_colors(&panel);
-        assert_eq!(before[0], before[1], "both layers start in the filter's color");
+        assert_eq!(before, [Some("#4da6ff".to_owned()), Some("#4da6ff".to_owned())]);
 
         let picker = press_swatch(&mut panel);
+        let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
+        assert_eq!(opened.fields.unwrap()["color"], "#4da6ff");
         dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
         assert!(dialogs.with(|host| host.cancel_by_id(&ctx, picker)));
         panel.frame();
@@ -1476,6 +1493,45 @@ mod tests {
 
         pick(&mut panel, picker, "#204060");
         assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
+    }
+
+    #[test]
+    fn a_failed_field_batch_keeps_the_texture_request() {
+        use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
+
+        let (mut app, ctx, _) = drawing();
+        let picker = crate::tests::picks::scripted(&mut app);
+        let dialogs = app.dialogs().unwrap();
+        let browse = || {
+            dialogs.with(|host| {
+                let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+                let layer = &dialog.session.effects[dialog.selected];
+                dialog.asked = Some((layer.id, layer.filter.clone()));
+            });
+        };
+
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        let requests = picker.requests().len();
+        browse();
+        set(&app, &ctx, "filter", json!("distort.glass"));
+        frame(&mut app, &ctx);
+        assert_eq!(picker.requests().len(), requests);
+
+        set(&app, &ctx, "filter", json!("artistic.roughPastels"));
+        browse();
+        frame(&mut app, &ctx);
+        assert_eq!(picker.requests().len(), requests + 1);
+
+        let fields = [("filter".to_owned(), json!("distort.glass")), ("unknown".to_owned(), json!(true))];
+        let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
+        assert_eq!(refusal, "unknown field `unknown`");
+
+        picker.answer_contents(&[("texture.png", &texture_png(6))]);
+        crate::file_asks::poll(&mut app);
+        let fields = dialogs.with(|host| host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap().json_fields().unwrap());
+        let params = &fields["effects"][0]["params"];
+        assert_eq!(params[TEXTURE_IMAGE].as_str().and_then(texture).map(|t| t.size()), Some((6, 4)));
+        assert_eq!(params["texture"], "loaded");
     }
 
     #[test]

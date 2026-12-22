@@ -185,11 +185,11 @@ fn generic_row(cx: &EffectCx, key: &str, default: &Value, relative: bool) -> Opt
         }
         Value::String(text) => match options() {
             Some(list) => Param::new(key, label, ParamKind::choice(list, Some(text.clone()))),
-            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(None)),
+            None if text.starts_with('#') => Param::new(key, label, ParamKind::color(super::form::color_in(default))),
             None if text.contains('\n') => Param::new(key, label, ParamKind::text(text.clone())).multiline(6),
             None => Param::new(key, label, ParamKind::text(text.clone())),
         },
-        Value::Object(_) => Param::new(key, label, ParamKind::color(None)),
+        Value::Object(_) => Param::new(key, label, ParamKind::color(super::form::color_in(default))),
         _ => return None,
     })
 }
