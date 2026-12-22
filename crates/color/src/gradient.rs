@@ -1144,14 +1144,16 @@ impl GradientGeom {
         let mirror = det < 0.0;
         // The determinant of the mapped vector and the mapped extent across it, divided by
         // `len2` · 2^(2 `exp`), a squared length. The determinant is that of `a` times the vector's
-        // squared length times the aspect. The powers of two are added up apart from the digits and
-        // applied to the aspect in three parts, so that no factor is rounded to 0 or infinity on
-        // the way.
+        // squared length times the aspect. The digits of every factor, the aspect's included, are
+        // multiplied first, and the sum of their powers of two is applied to the product in three
+        // parts, so that nothing is rounded to 0 or infinity on the way.
         let before = self.aspect;
         let det_over = |len2: f64, exp: i32| {
-            let along = exponent(vec_size(u));
-            let e = det_exp + 2 * (along - exp);
-            before * pow2(e / 3) * pow2(e / 3) * pow2(e - 2 * (e / 3)) * (det * (u / pow2(along)).hypot2() / len2)
+            let (along, size) = (exponent(vec_size(u)), exponent(before));
+            let digits = before / pow2(size) * (det * (u / pow2(along)).hypot2() / len2);
+            let top = exponent(digits);
+            let e = det_exp + 2 * (along - exp) + size + top;
+            digits / pow2(top) * pow2(e / 3) * pow2(e / 3) * pow2(e - 2 * (e / 3))
         };
         // The mapped extent across `lu`, the mapped vector, as a fraction of the length of `lu`.
         let across = |lu: Vec2| {

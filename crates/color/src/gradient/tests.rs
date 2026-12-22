@@ -530,6 +530,25 @@ fn huge_vectors_keep_their_placement_in_every_kind() {
     assert!(flat.is_mirrored() && close(flat.end, Point::new(-1.0, 0.0)), "{flat:?}");
 }
 
+/// An aspect that one factor of the map alone would take past the largest or below the smallest `f64`.
+#[test]
+fn an_aspect_near_the_limits_of_a_number_is_scaled_once() {
+    // The mapped aspect is 0.96 times the smallest `f64`, which rounds to that number.
+    let smallest = f64::from_bits(1);
+    for kind in [GradientKind::Radial, GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1.0, 1.0), aspect: smallest, focal: None };
+        g.transform(Affine::scale_non_uniform(2.0, 1.5), kind);
+        assert!(close(g.end, Point::new(2.0, 1.5)) && g.aspect == smallest, "{kind:?}: {g:?}");
+    }
+    // A flat map that shortens the vector 2^52 times. The extent across the mapped vector is 0.
+    let short = 2f64.powi(-26);
+    for kind in [GradientKind::Conic, GradientKind::Diamond] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e8, -1e8 + short), aspect: 1e280, focal: None };
+        g.transform(Affine::new([1.0, 1.0, 1.0, 1.0, 0.0, 0.0]), kind);
+        assert_eq!((g.end, g.aspect), (Point::new(short, short), 0.0), "{kind:?}");
+    }
+}
+
 #[test]
 fn a_radial_squashed_to_a_sliver_keeps_its_levels_and_scales_back() {
     let circle = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };
