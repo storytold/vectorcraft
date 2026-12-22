@@ -353,6 +353,7 @@ pub fn rail_panel(id: &str) -> Option<(&'static str, &'static str, &'static str)
 
 /// Panels that live as collapsed icons in the dock (Essentials Classic).
 pub const ICON_PANELS: &[(&str, &str, &str)] = &[
+    (crate::panels::properties::QUICK_ACTIONS_ID, "Quick Actions", "dc-actions"),
     ("color", "Color", "palette"),
     ("colorGuide", "Color Guide", "dc-color-guide"),
     ("swatches", "Swatches", "swatch-book"),
@@ -422,7 +423,7 @@ pub const ICON_PANEL_GROUPS: &[&[&str]] = &[
     &["color", "colorGuide"],
     &["swatches", "brushes", "symbols", "patternOptions"],
     &["stroke", "gradient", "transparency"],
-    &["appearance", "graphicStyles"],
+    &["appearance", "graphicStyles", "attributes"],
     &["artboards"],
     &["transform", "align", "pathfinder"],
     &["character", "paragraph", "glyphs"],

@@ -137,6 +137,8 @@ fn home_holds_back_edit_original_for_a_selected_link() {
     use vectorcraft_doc::{ImageObject, LinkInfo, Node, NodeKind};
 
     let mut app = app_with_doc();
+    let files = crate::tests_folder::Folder::new("home-edit-original");
+    let path = files.file("linked.png", b"linked image");
     let id = app
         .session
         .edit("Place linked image", |doc, _| {
@@ -145,7 +147,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
                 width: 1,
                 height: 1,
                 xf: craft_geom::Affine::scale(1.0),
-                link: Some(LinkInfo::new("linked.png")),
+                link: Some(LinkInfo::new(&path)),
                 placement: Default::default(),
                 pixels: None,
             };
@@ -155,6 +157,7 @@ fn home_holds_back_edit_original_for_a_selected_link() {
         })
         .unwrap();
     app.run("select.all", json!({})).unwrap();
+    crate::addons::select::link_status::refresh(&mut app, 0.0);
 
     let params = json!({});
     let menu_enabled = |app: &VectorcraftApp, id: &str| crate::menus::shown_state(app, id, &params).map(|(enabled, _)| enabled);
@@ -396,7 +399,7 @@ fn home_builtin_template_details_survive_a_saved_name_collision() {
     let caption = format!("{}, {}", builtin.name, builtin.size_label());
     assert!(home.shows(&caption), "Home describes the built-in A4 settings, not the saved preset");
     assert!(home.in_view(&caption), "the built-in card is visible");
-    assert!(!home.shows(&format!("{}, {}", saved.name, saved.size_label())), "the saved preset does not replace Home's built-in card");
+    assert!(home.shows(&format!("{} (Saved), {}", saved.name, saved.size_label())), "the saved preset has its own card");
 }
 
 #[test]
@@ -422,6 +425,21 @@ fn home_builtin_template_activation_survives_a_saved_name_collision() {
     let doc = &app.session.active().expect("the named preset creates another document").doc;
     let page = doc.artboards[0].rect;
     assert_eq!((page.width(), page.height()), (saved.width, saved.height), "ordinary preset-name lookup still prefers the saved preset");
+}
+
+#[test]
+fn home_saved_template_activation_uses_the_saved_category() {
+    let (mut home, _, saved) = home_with_a_saved_a4();
+    let caption = format!("{} (Saved), {}", saved.name, saved.size_label());
+    home.click(&caption);
+    let app = home.app();
+    assert_eq!(app.session.documents().len(), 1);
+    let doc = &app.session.active().expect("the saved card makes a document").doc;
+    let page = doc.artboards[0].rect;
+    assert_eq!((page.width(), page.height(), doc.units, doc.color_mode), (saved.width, saved.height, saved.units, saved.color_mode));
+    let (_, params) = app.session.journal.iter().rev().find(|(command, _)| command == "file.new").expect("the saved card journals file.new");
+    assert_eq!(params["presetCategory"], "Saved");
+    assert_eq!(params["preset"], saved.name);
 }
 
 /// Where one frame of the whole window `size` big painted Home's title, after `events`.

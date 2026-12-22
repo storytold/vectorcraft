@@ -1,0 +1,1 @@
+Type › Create Outlines on type that clips a group or layer keeps the area it clips to: its letters alone, or with geometry effects, the region they make, bars included. The type's underline, strikethrough, strokes, fills and painted frame become art of the group or layer, drawn where the canvas drew them.

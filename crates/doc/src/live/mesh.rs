@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
@@ -1982,51 +1984,77 @@ impl GradientMesh {
 
     /// Mesh tool Alt-click: delete the mesh lines through point `index` (interior lines only).
     pub fn remove_point_lines(&mut self, index: usize) -> bool {
+        self.remove_lines_through(&BTreeSet::from([index]))
+    }
+
+    /// Delete the interior mesh lines through the points `points`: each point's row and column,
+    /// except where they are the mesh's border. False, changing nothing, when there are none (only
+    /// corners are named), when an index is past the last point and for a malformed mesh.
+    pub fn remove_lines_through(&mut self, points: &BTreeSet<usize>) -> bool {
         // A mesh from a file may not have the points its rows and columns need: it is indexed below.
-        if !self.is_valid() || index >= self.points.len() {
+        if !self.is_valid() || points.last().is_none_or(|i| *i >= self.points.len()) {
             return false;
         }
-        let w = self.cols as usize + 1;
-        let (r, c) = (index / w, index % w);
-        let mut changed = false;
-        if r > 0 && r < self.rows as usize {
-            // Merge the edges above and below: keep the outer handles.
-            for cc in 0..w {
-                let above = self.idx(r - 1, cc);
-                let below = self.idx(r + 1, cc);
-                let mid = self.idx(r, cc);
-                let (pa, pb, m) = (self.points[above].p, self.points[below].p, &self.points[mid]);
-                let hm = (m.p, m.handles[H_UP], m.handles[H_DOWN]);
-                let (down, up) = merged_handles((pa, self.points[above].handles[H_DOWN]), hm, (pb, self.points[below].handles[H_UP]));
-                self.points[above].handles[H_DOWN] = down;
-                self.points[below].handles[H_UP] = up;
-            }
-            self.points.drain(r * w..(r + 1) * w);
-            self.rows -= 1;
-            changed = true;
+        let (rows, cols) = (self.rows as usize, self.cols as usize);
+        let w = cols + 1;
+        let gone_rows: BTreeSet<usize> = points.iter().map(|i| i / w).filter(|r| *r > 0 && *r < rows).collect();
+        let gone_cols: BTreeSet<usize> = points.iter().map(|i| i % w).filter(|c| *c > 0 && *c < cols).collect();
+        if gone_rows.is_empty() && gone_cols.is_empty() {
+            return false;
         }
-        let w = self.cols as usize + 1;
-        if c > 0 && c < self.cols as usize {
-            let rows = self.rows as usize;
-            for rr in 0..=rows {
-                let (l, rt) = (rr * w + c - 1, rr * w + c + 1);
-                let (pl, pr, m) = (self.points[l].p, self.points[rt].p, &self.points[rr * w + c]);
-                let hm = (m.p, m.handles[H_LEFT], m.handles[H_RIGHT]);
-                let (right, left) = merged_handles((pl, self.points[l].handles[H_RIGHT]), hm, (pr, self.points[rt].handles[H_LEFT]));
-                self.points[l].handles[H_RIGHT] = right;
-                self.points[rt].handles[H_LEFT] = left;
+        for (above, below) in lines_around(&gone_rows) {
+            for c in (0..w).filter(|c| !gone_cols.contains(c)) {
+                self.merge_edge_run(above * w + c, below * w + c, w, (H_DOWN, H_UP));
             }
-            let mut k = 0;
-            self.points.retain(|_| {
-                let keep = k % w != c;
-                k += 1;
-                keep
-            });
-            self.cols -= 1;
-            changed = true;
         }
-        changed
+        for (left, right) in lines_around(&gone_cols) {
+            for r in (0..=rows).filter(|r| !gone_rows.contains(r)) {
+                self.merge_edge_run(r * w + left, r * w + right, 1, (H_RIGHT, H_LEFT));
+            }
+        }
+        let mut k = 0;
+        self.points.retain(|_| {
+            let keep = !gone_rows.contains(&(k / w)) && !gone_cols.contains(&(k % w));
+            k += 1;
+            keep
+        });
+        self.rows -= gone_rows.len() as u32;
+        self.cols -= gone_cols.len() as u32;
+        true
     }
+
+    /// Replace the edges between the retained endpoints `first` and `last` with one edge.
+    fn merge_edge_run(&mut self, first: usize, last: usize, stride: usize, (ahead, back): (usize, usize)) {
+        let (start, end) = (&self.points[first], &self.points[last]);
+        let (from_start, from_end) = if last - first == 2 * stride {
+            let middle = &self.points[first + stride];
+            merged_handles((start.p, start.handles[ahead]), (middle.p, middle.handles[back], middle.handles[ahead]), (end.p, end.handles[back]))
+        } else {
+            let pieces: Vec<_> = (first..last)
+                .step_by(stride)
+                .map(|index| {
+                    let (a, b) = (&self.points[index], &self.points[index + stride]);
+                    CubicBez::new(a.p, a.p + a.handles[ahead], b.p + b.handles[back], b.p)
+                })
+                .collect();
+            one_curve(&pieces).map_or_else(|| ((end.p - start.p) / 3.0, (start.p - end.p) / 3.0), |curve| (curve.p1 - curve.p0, curve.p2 - curve.p3))
+        };
+        self.points[first].handles[ahead] = from_start;
+        self.points[last].handles[back] = from_end;
+    }
+}
+
+/// The two retained lines around each run of removed lines.
+fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut lines = gone.iter().copied().peekable();
+    std::iter::from_fn(move || {
+        let first = lines.next()?;
+        let mut last = first;
+        while lines.next_if_eq(&(last + 1)).is_some() {
+            last += 1;
+        }
+        Some((first - 1, last + 1))
+    })
 }
 
 // =====================================================================================

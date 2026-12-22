@@ -239,8 +239,7 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         (!Arc::ptr_eq(&art, &m.art)).then_some(art)
     });
     let mut slots = vec![];
-    // Children's new ids by their old ones, for an Objects on Path group, which names its path and
-    // members by id. An id another child keeps still names that child.
+    // Children's new ids by their old ones. An id another child keeps still names that child.
     let mut renamed = std::collections::HashMap::new();
     let mut kept = HashSet::new();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
@@ -277,9 +276,14 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         }
     });
     if !renamed.is_empty()
-        && let Some(on_path) = node.extras_if_any().and_then(|e| e.objects_on_path.as_mut())
+        && let Some(extras) = node.extras_if_any()
     {
-        on_path.rename(&renamed);
+        if let Some(bounds) = &mut extras.clip_paint_bounds {
+            bounds.rename(&renamed);
+        }
+        if let Some(on_path) = &mut extras.objects_on_path {
+            on_path.rename(&renamed);
+        }
     }
     if let Some((old, made)) = traced {
         let mut previous = vec![];
