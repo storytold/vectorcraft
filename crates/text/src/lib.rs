@@ -73,7 +73,7 @@ use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
 pub use shape::{
     aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
-    repeat_base, shaped_texts, spacing_scale,
+    repeat_base, shaped_texts, spacing_scale, upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 
@@ -192,6 +192,11 @@ pub struct PositionedGlyph {
     pub xf: Affine,
     /// True when the logical leading edge is the glyph’s right edge.
     pub rtl: bool,
+    /// Vertical type: the glyph stands upright in a cell of its own down the column, which its
+    /// Vertical Scale measures, its tracking and kerning included ([`upright_spacing_scale`]).
+    /// False for a glyph lying on its side, a tate-chu-yoko glyph, a combining mark in another
+    /// glyph's cell and an inline graphic.
+    pub upright: bool,
     /// How much wider than its font draws it the glyph is drawn by its paragraph's Glyph Scaling
     /// (Justification…), Desired and justification together: 1 at 100%. Horizontal Scale isn't
     /// included.

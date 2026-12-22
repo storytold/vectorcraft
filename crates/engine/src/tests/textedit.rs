@@ -490,6 +490,36 @@ fn horizontally_scaled_pair_reads_as_the_kerning_that_keeps_it() {
     assert!((moved - s.prefs.tracking_increment * 0.05).abs() < 0.01, "V moves by half a kerning increment at 100%: {moved}");
 }
 
+/// Letters standing upright in vertical type are kerned in the em at their Vertical Scale
+/// (`vectorcraft_text::upright_spacing_scale`): the font's pair reads as the same thousandths of an
+/// em at any scale, and a step moves V down by the increment in that em.
+#[test]
+fn an_upright_scaled_pair_reads_and_steps_in_the_em_down_the_column() {
+    use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(pair_kerning_font().unwrap());
+    let drawn_v = |t: &TextObject| vectorcraft_text::layout(db, t).glyphs.iter().find(|g| g.byte == 1).unwrap().xf.as_coeffs()[5];
+    let mut reads = Vec::new();
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let mut s = session();
+        let p = json!({"x": 10, "y": 10, "text": "AV", "size": 100, "font": PAIR_KERNING_FAMILY, "vertical": true});
+        let id = NodeId(s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap());
+        let scales = json!({"id": id.0, "start": 0, "end": 2, "hScale": h_scale, "vScale": v_scale, "standardVerticalRoman": true});
+        s.execute("text.setRangeStyle", &scales).unwrap();
+        let before = obj(&s, id);
+        assert!(before.vertical);
+        reads.push(crate::cmd::effective_kerning(db, &before, &vectorcraft_text::layout(db, &before), 0, 1));
+
+        s.execute("type.step", &json!({"id": id.0, "start": 1, "end": 1, "attribute": "kerning", "by": 1})).unwrap();
+        let moved = drawn_v(&obj(&s, id)) - drawn_v(&before);
+        let want = s.prefs.tracking_increment * 0.1 * v_scale / 100.0;
+        assert!((moved - want).abs() < 0.01, "{h_scale}% wide, {v_scale}% high: V moves {moved}, not {want}");
+    }
+    assert!(reads[0] < -1.0, "the font closes A-V up: {reads:?}");
+    assert!(reads.iter().all(|r| (r - reads[0]).abs() < 0.01), "one value at every scale: {reads:?}");
+}
+
 #[test]
 fn effective_auto_kerning_at_area_line_end_survives_unkerned_wrap() {
     use vectorcraft_text::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};

@@ -20755,6 +20755,10 @@ replacing that pair's automatic correction while tracking remains additive. Choo
 `"auto"` clears existing manual pair values in the text it applies to. New text and files without an Optical setting use Auto. The Character
 panel offers both automatic modes.
 
+Manual kerning, tracking and Insert Aki are thousandths of the em at the Horizontal Scale in horizontal type. In
+vertical type a character that stands upright takes them at its Vertical Scale, which also sets its length down the
+column: at 50% each is half as long. Characters lying on their side take them at the unscaled em there.
+
 ## Small Caps, Superscript and Subscript
 `text.setFormat {smallCaps, position}` (the selected type, or `ids`) and `text.setRangeStyle {id, start, end, smallCaps,
 position}` (a range) set what the Character panel's Small Caps, Superscript and Subscript buttons and menu items set.

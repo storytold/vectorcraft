@@ -59,8 +59,12 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
-    /// Em used for character spacing, unscaled in vertical type.
+    /// The em the glyph's spacing was shaped in, unscaled in vertical type. Mojikumi's space
+    /// between Japanese and Latin text is a share of it.
     pub spacing_em: f64,
+    /// The tracking, manual kerning, space before a line's first character and Insert Aki `adv`
+    /// holds as shaped, in points: on the last glyph of its cluster, 0 on the others.
+    pub spacing: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
     /// Character rotation in degrees (counter-clockwise).
@@ -235,6 +239,20 @@ impl SGlyph {
     pub fn is_letter(&self) -> bool {
         crate::hyphen::is_word_char(self.ch)
     }
+    /// Vertical type, before anything else moves the glyph along the line: take its tracking,
+    /// manual kerning, space before a line's first character and Insert Aki `k` times
+    /// ([`upright_spacing_scale`]).
+    pub fn scale_spacing(&mut self, k: f64) {
+        if k == 1.0 {
+            return;
+        }
+        self.adv += self.spacing * (k - 1.0);
+        self.spacing *= k;
+        self.tracking *= k;
+        self.aki *= k;
+        self.aki_shift *= k;
+        self.kern_shift *= k;
+    }
     /// Vertical type: a tate-chu-yoko glyph after its block's first, sharing that glyph's cell.
     pub fn continues_tcy(&self) -> bool {
         self.tcy.is_some_and(|t| t.pen > 0.0)
@@ -257,6 +275,7 @@ pub(crate) fn hyphen_glyph(g: &SGlyph) -> SGlyph {
     h.gid = gid;
     h.adv = g.face.advance(gid) * g.sx;
     h.tracking = 0.0;
+    h.spacing = 0.0;
     h.dx = 0.0;
     h.dy = 0.0;
     h.kern_shift = 0.0;
@@ -660,11 +679,25 @@ pub(crate) fn cap_x_heights(face: Option<&FontFace>, st: &CharStyle) -> (f64, f6
 /// much as at 100%, as the page of users' `.ai` files spaces such type (and as PDF scales its
 /// character and word spacing by its horizontal scaling, ISO 32000-1 §9.4.4). Baking a horizontal
 /// scale of the type's transform into the Horizontal Scale then keeps the spacing. In vertical
-/// type, whose advances down the column don't all take the Horizontal Scale, the em itself: 1. A
-/// scale that isn't a positive number counts as 100%.
+/// type, for characters lying on their side, tate-chu-yoko and inline graphics, the em itself: 1.
+/// Characters standing upright there take [`upright_spacing_scale`]. A scale that isn't a positive
+/// number counts as 100%.
 pub fn spacing_scale(st: &CharStyle, vertical: bool) -> f64 {
-    let hs = st.h_scale / 100.0;
-    if vertical || !(hs.is_finite() && hs > 0.0) { 1.0 } else { hs }
+    if vertical { 1.0 } else { scale_share(st.h_scale) }
+}
+
+/// The share of the em that tracking, manual kerning, the space before a line's first character and
+/// Insert Aki are measured in for a character in style `st` standing upright in vertical type
+/// ([`crate::PositionedGlyph::upright`]): the Vertical Scale, which draws its height down the
+/// column. A scale that isn't a positive number counts as 100%.
+pub fn upright_spacing_scale(st: &CharStyle) -> f64 {
+    scale_share(st.v_scale)
+}
+
+/// A scale of `percent` as a share of 1; 1 for one that isn't a positive number.
+fn scale_share(percent: f64) -> f64 {
+    let share = percent / 100.0;
+    if share.is_finite() && share > 0.0 { share } else { 1.0 }
 }
 
 /// Shape `text[range]`, where `runs` gives each run's byte range in `text` and style, `inlines`
@@ -828,6 +861,7 @@ fn space_before(text: &str, byte: usize, st: &CharStyle, spacing_em: f64) -> f64
 /// The space before the character at `byte` of `text` in style `st`, in points, as the layout sets
 /// it ([`CharStyle::kerning_before`]): its thousandths of the em the character is set in, when it
 /// starts a line by itself, else 0. For writers that place a line's first character themselves.
+/// `vertical`: it lies on its side in vertical type ([`spacing_scale`]).
 pub fn line_start_space(text: &str, byte: usize, st: &CharStyle, vertical: bool) -> f64 {
     let small = st.small_caps.is_some() && !st.all_caps && text.get(byte..).and_then(|s| s.chars().next()).is_some_and(char::is_lowercase);
     space_before(text, byte, st, glyph_size(st, small) * spacing_scale(st, vertical))
@@ -843,7 +877,8 @@ fn aki(st: &CharStyle, spacing_em: f64) -> (f64, f64) {
 
 /// The Insert Aki before and after the character at `byte` of `text` in style `st`, in points, as
 /// the layout sets it ([`CharStyle::aki_left`]): its thousandths of the em the character is set in.
-/// For writers that place characters themselves.
+/// For writers that place characters themselves. `vertical`: it lies on its side in vertical type
+/// ([`spacing_scale`]).
 pub fn aki_space(text: &str, byte: usize, st: &CharStyle, vertical: bool) -> (f64, f64) {
     let small = st.small_caps.is_some() && !st.all_caps && text.get(byte..).and_then(|s| s.chars().next()).is_some_and(char::is_lowercase);
     aki(st, glyph_size(st, small) * spacing_scale(st, vertical))
@@ -1656,6 +1691,7 @@ fn inline_glyph(
         sx: if km.is_finite() { km * vs } else { 0.0 },
         sy: if km.is_finite() { km * vs } else { 0.0 },
         spacing_em,
+        spacing: if adv.is_finite() { adv - width } else { 0.0 },
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
         ascent: ascent.max(mid + h * 0.5),
@@ -1786,7 +1822,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     let hs = st.h_scale / 100.0;
     let vs = st.v_scale / 100.0;
     // The em the tracking and manual kerning are thousandths of: in horizontal type, as the
-    // Horizontal Scale draws it ([`spacing_scale`]; the runs shaped together share the scale).
+    // Horizontal Scale draws it ([`spacing_scale`]; the runs shaped together share the scale). In
+    // vertical type the layout scales them once it knows which characters stand upright.
     let spacing_em = size * spacing_scale(st, feats.vertical);
     let ascent = face.ascent * km * vs;
     let descent = face.descent * km * vs;
@@ -2140,7 +2177,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             None => gid,
         };
         let mut kern_shift = 0.0;
-        let mut tracked = 0.0;
+        let (mut tracked, mut spacing) = (0.0, 0.0);
         let (mut aki_shift, mut aki_in_adv) = (0.0, 0.0);
         let invisible = ch == SOFT_HYPHEN || ch == '\u{2028}';
         if invisible {
@@ -2164,7 +2201,8 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             if last_in_cluster {
                 tracked = gst.tracking / 1000.0 * spacing_em;
                 aki_in_adv = aki_left + aki_right;
-                adv += tracked + manual_kern + before + aki_in_adv;
+                spacing = tracked + manual_kern + before + aki_in_adv;
+                adv += spacing;
             }
         }
         out.push(SGlyph {
@@ -2185,6 +2223,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             sx: k * hs,
             sy: k * vs,
             spacing_em,
+            spacing,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
             ascent,

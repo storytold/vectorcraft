@@ -1,11 +1,12 @@
 use super::bidi::{is_rtl, para_bidi_with, visual_order};
 use super::breaking::{
     KinsokuRules, Metrics, PUSH_IN_SQUEEZE, Pen, break_line, candidates, drawn_after_tab, drawn_width, hangs, leader_outline, optical_hangs,
-    optical_hangs_rtl, optical_punct, optical_share, roman_share, squeeze_em, tab_advance, word_width,
+    optical_hangs_rtl, optical_punct, optical_share, roman_share, tab_advance, word_width,
 };
 use super::region::Region;
 use super::vertical::{
-    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, glyph_em, halve_punctuation, punct_half, space_japanese_and_latin,
+    EM_CENTER, MojikumiRules, align_shift, compress_punctuation, dot_quarter, em_along, glyph_em, halve_punctuation, punct_half,
+    space_japanese_and_latin,
 };
 use super::{
     Affine, BidiInfo, Burasagari, CharStyle, Ctx, EPS, Flex, Justify, KinsokuShoriType, LeadingModel, LineFit, LineInfo, ListMarker, ParaStyle,
@@ -95,7 +96,7 @@ fn compose_para(
     // the space before it.
     let start_credit = |i: usize| {
         let flush = !rtl && MojikumiRules::of(para.mojikumi).flush_start;
-        sg.get(i).filter(|g| flush && g.lead <= 0.0).and_then(|g| punct_half(g, Punct::Opening)).unwrap_or(0.0)
+        sg.get(i).filter(|g| flush && g.lead <= 0.0).and_then(|g| punct_half(g, Punct::Opening, cx.vertical)).unwrap_or(0.0)
     };
     let mut sim = pen.clone();
     let mut widths = vec![];
@@ -297,9 +298,9 @@ fn prepare_paragraph<'a, 'text>(
     let (before_roman, after_roman) = para.mojikumi_roman_spacing();
     let rules = MojikumiRules { wakan: before_roman != 0 || after_roman != 0, ..MojikumiRules::of(para.mojikumi) };
     let mut compressed = if rules.half {
-        halve_punctuation(&mut sg)
+        halve_punctuation(&mut sg, cx.vertical)
     } else if rules.share {
-        compress_punctuation(&mut sg)
+        compress_punctuation(&mut sg, cx.vertical)
     } else {
         vec![]
     };
@@ -351,8 +352,11 @@ fn prepare_paragraph<'a, 'text>(
     }
     // A line fits when it fits as it is set: with its last character narrowed by Mojikumi.
     let end_rules = rules.at_line_end(rtl);
-    let line_end =
-        if end_rules.trims_line_end() { (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k)).collect() } else { vec![] };
+    let line_end = if end_rules.trims_line_end() {
+        (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k, cx.vertical)).collect()
+    } else {
+        vec![]
+    };
     let composed = compose_para(cx, &sg, &flex, &line_end, para, pen, rtl, continued);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
@@ -449,7 +453,7 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
         && MojikumiRules::of(para.mojikumi).flush_start
         && let Some(glyph) = sg.get_mut(*i)
         && glyph.lead <= 0.0
-        && let Some(half) = punct_half(glyph, Punct::Opening)
+        && let Some(half) = punct_half(glyph, Punct::Opening, cx.vertical)
     {
         glyph.adv -= half;
         glyph.lead += half;
@@ -725,12 +729,13 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
 /// is set half width, and with [`MojikumiRules::dot_end`] a middle dot loses the quarter em after
 /// it, unless the glyph already lost that space (`compressed`); no Japanese–Latin space (`wakan`)
 /// is left after the line's last character. Never more than the glyph's advance, and 0 for an
-/// advance or a space that is not finite.
-pub(super) fn line_end_trim(sg: &[SGlyph], compressed: &[bool], wakan: &[f64], rules: MojikumiRules, k: usize) -> f64 {
+/// advance or a space that is not finite. `vertical`: the line is a column of vertical type
+/// ([`punct_half`]).
+pub(super) fn line_end_trim(sg: &[SGlyph], compressed: &[bool], wakan: &[f64], rules: MojikumiRules, k: usize, vertical: bool) -> f64 {
     let Some(g) = sg.get(k) else { return 0.0 };
     let lost = compressed.get(k).copied().unwrap_or(false);
-    let half = (!lost && rules.half_end).then(|| punct_half(g, Punct::Closing)).flatten();
-    let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g)).flatten());
+    let half = (!lost && rules.half_end).then(|| punct_half(g, Punct::Closing, vertical)).flatten();
+    let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g, vertical)).flatten());
     let trim = half.unwrap_or(0.0) + wakan.get(k).copied().unwrap_or(0.0);
     if trim.is_finite() && g.adv.is_finite() { trim.min(g.adv).max(0.0) } else { 0.0 }
 }
@@ -754,7 +759,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
     let end_trim = trimmed
         .checked_sub(1)
         .filter(|&k| k >= index && rules.trims_line_end())
-        .map_or(0.0, |k| line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k));
+        .map_or(0.0, |k| line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k, cx.vertical));
     let line_start = sg.get(index).map_or(paragraph.pr.start, |g| g.byte);
     let line_end = sg.get(position.end).map_or(paragraph.pr.end, |g| g.byte);
     let order = visual_order(paragraph.bidi.as_ref().filter(|_| !cx.vertical), paragraph.pr.start, line_start..line_end, &sg[index..position.end]);
@@ -1088,7 +1093,7 @@ fn may_squeeze(g: &SGlyph) -> bool {
 
 // How much a pushed-in line's `squeeze` adds to the CJK gap after `g`.
 fn squeeze_after(g: &SGlyph, squeeze: f64, vertical: bool) -> f64 {
-    if may_squeeze(g) { squeeze * squeeze_em(g, vertical) } else { 0.0 }
+    if may_squeeze(g) { squeeze * em_along(g, vertical) } else { 0.0 }
 }
 
 // What justification may change of glyph `j`: nothing of a `held` glyph, and no glyph
@@ -1178,7 +1183,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     if pushed_in {
         let ems: f64 = (line.index..line.body)
             .filter(|&j| free(j) && is_cjk_gap(j, held, (&after, &begun), line.index, sg) && may_squeeze(&sg[j]))
-            .map(|j| squeeze_em(&sg[j], cx.vertical))
+            .map(|j| em_along(&sg[j], cx.vertical))
             .sum();
         if ems > EPS {
             squeeze = ((room - width) / ems).max(-PUSH_IN_SQUEEZE);

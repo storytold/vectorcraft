@@ -1,5 +1,5 @@
 use super::region::Region;
-use super::vertical::stands_upright;
+use super::vertical::em_along;
 use super::{
     Affine, BezPath, Breakpoint, Burasagari, EPS, FirstBaseline, FontDb, HyphenationOptions, Kinsoku, KinsokuShoriType, LeadingModel, ParaStyle,
     SGlyph, hyphen_glyph, is_cjk, no_line_end, no_line_start, points_for, soft_line_start,
@@ -955,7 +955,7 @@ const PUSH_IN_RUN: usize = 16;
 /// neither does a line holding a tab or right-to-left text, nor one where the characters taken in
 /// reach a space after a character that may not end a line. With `hanging` (Optical Margin
 /// Alignment or Roman Hanging Punctuation), the gaps that hanging punctuation keeps open are not
-/// counted. `vertical`: the line is a column of vertical type ([`squeeze_em`]). Both lines are
+/// counted. `vertical`: the line is a column of vertical type ([`em_along`]). Both lines are
 /// measured with their last character set as narrow as `line_end` sets it ([`break_line`]).
 #[allow(clippy::too_many_arguments)]
 fn push_in(
@@ -1022,7 +1022,7 @@ fn push_in(
                 || (a + 2 == last && punct(last - 1))
                 || (a + 3 == last && punct(last - 2) && quote(last - 1)))
     };
-    let room: f64 = (i..end - 1).filter(|&a| closes(g, a, end) && !may_hang(a)).map(|a| PUSH_IN_SQUEEZE * squeeze_em(&g[a], vertical)).sum();
+    let room: f64 = (i..end - 1).filter(|&a| closes(g, a, end) && !may_hang(a)).map(|a| PUSH_IN_SQUEEZE * em_along(&g[a], vertical)).sum();
     if x - line_end_credit(g, line_end, last) - width > room + EPS {
         return None;
     }
@@ -1033,7 +1033,7 @@ fn push_in(
         }
         let set = if kept > i { line_end_credit(g, line_end, kept) } else { 0.0 };
         let short = width - (g[i..kept].iter().map(|h| h.adv).sum::<f64>() - set);
-        if short <= squeeze_em(before, vertical) + EPS {
+        if short <= em_along(before, vertical) + EPS {
             return None;
         }
     }
@@ -1063,14 +1063,6 @@ fn closes(g: &[SGlyph], a: usize, end: usize) -> bool {
         && p.ch != '\t'
         && !n.continues_block()
         && (is_cjk(p.ch) || is_cjk(n.ch))
-}
-
-/// The em a push-in measures in, along the line: `g`'s em at its Horizontal Scale, as Mojikumi's
-/// spacing is, or at its Vertical Scale when it stands upright in vertical type and the font's
-/// vertical metrics set its length down the column ([`super::vertical::upright_cell`]).
-pub(super) fn squeeze_em(g: &SGlyph, vertical: bool) -> f64 {
-    let down_the_column = vertical && stands_upright(g) && g.face.vertical_glyph(g.gid).is_some();
-    g.face.units_per_em() * if down_the_column { g.sy } else { g.sx }
 }
 
 #[cfg(test)]

@@ -357,6 +357,7 @@ fn on_a_downward_vertical_path_glyphs_sit_where_vertical_point_type_sets_them() 
             run("L", CharStyle { h_scale: 150.0, ..plain.clone() }),
             run("L", CharStyle { baseline_shift: 3.0, ..plain.clone() }),
             run("q\u{301}x", CharStyle { standard_vertical_roman: true, ..plain.clone() }),
+            run("§§", CharStyle { v_scale: 60.0, tracking: 100.0, aki_left: 50.0, ..plain.clone() }),
             run("§", plain),
         ]
     };
@@ -667,8 +668,135 @@ fn tracking_spaces_upright_marks_without_moving_them_off_the_centre_line() {
     assert!((step - 24.0).abs() < 1e-6, "one em plus 200/1000 em of tracking: {step}");
 }
 
-/// Vertical type keeps its tracking in thousandths of the em itself at any Horizontal Scale
-/// (`spacing_scale`): its advances down the column don't all take the scale.
+/// The distance from each upright letter of "HHHH" in style `st` to the next, down the column.
+fn upright_steps(db: &FontDb, st: CharStyle) -> Vec<f64> {
+    let l = layout(db, &vertical_styled("HHHH", CharStyle { standard_vertical_roman: true, ..st }));
+    (0..3).map(|i| ink(&l, i + 1).center().y - ink(&l, i).center().y).collect()
+}
+
+/// Letters standing upright in vertical type follow each other by their height: an em at the
+/// Vertical Scale and the tracking in that same em, at any Horizontal Scale. Tracking closer than
+/// the letters are wide leaves them their cells.
+#[test]
+fn upright_letters_are_spaced_by_their_vertical_scale() {
+    for (h_scale, v_scale, tracking, want) in [
+        (100.0, 100.0, 0.0, 100.0),
+        (50.0, 100.0, 0.0, 100.0),
+        (200.0, 100.0, 0.0, 100.0),
+        (100.0, 50.0, 0.0, 50.0),
+        (100.0, 250.0, 0.0, 250.0),
+        (50.0, 100.0, -50.0, 95.0),
+        (100.0, 50.0, -50.0, 47.5),
+        (100.0, 50.0, 200.0, 60.0),
+        (100.0, 100.0, -800.0, 20.0),
+        (100.0, 50.0, -800.0, 10.0),
+    ] {
+        let steps = upright_steps(FontDb::global(), CharStyle { size: 100.0, h_scale, v_scale, tracking, ..CharStyle::default() });
+        assert!(steps.iter().all(|s| (s - want).abs() < 1e-6), "{h_scale}% wide, {v_scale}% high, tracking {tracking}: {steps:?}, not {want}");
+    }
+}
+
+/// A scaled upright letter is drawn as the plain one is, scaled about its place: across the column
+/// from the column's center line by the Horizontal Scale, and down it from its cell's top by the
+/// Vertical Scale. A superscript stays in its own shorter cell the same way.
+#[test]
+fn a_scaled_upright_letter_keeps_its_place_in_its_cell() {
+    use vectorcraft_doc::{CharPosition, ScriptMetrics};
+    let text = "Hg§Å";
+    let lay = |st: CharStyle| layout(FontDb::global(), &vertical_styled(text, CharStyle { size: 20.0, standard_vertical_roman: true, ..st }));
+    let plain = lay(CharStyle::default());
+    assert_own_cells(&plain, text, 0.5);
+    let below = |l: &TextLayout, i: usize| (ink(l, i).y0 - l.glyphs[i].origin.y, ink(l, i).y1 - l.glyphs[i].origin.y);
+    for (h_scale, v_scale) in [(50.0, 100.0), (250.0, 100.0), (100.0, 50.0), (100.0, 250.0), (60.0, 150.0)] {
+        let scaled = lay(CharStyle { h_scale, v_scale, ..CharStyle::default() });
+        let (h, v) = (h_scale / 100.0, v_scale / 100.0);
+        for i in 0..plain.glyphs.len() {
+            let (p, s) = (ink(&plain, i), ink(&scaled, i));
+            assert!((s.x0 - p.x0 * h).abs() < 1e-6 && (s.x1 - p.x1 * h).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} across: {p:?} {s:?}");
+            let (p, s) = (below(&plain, i), below(&scaled, i));
+            assert!((s.0 - p.0 * v).abs() < 1e-6 && (s.1 - p.1 * v).abs() < 1e-6, "{h_scale}×{v_scale}, glyph {i} down: {p:?} {s:?}");
+        }
+    }
+    let metrics = ScriptMetrics { size: 50.0, ..ScriptMetrics::DEFAULT };
+    let small = lay(CharStyle { position: CharPosition::Superscript(metrics), ..CharStyle::default() });
+    for i in 0..plain.glyphs.len() {
+        let (p, s) = (below(&plain, i), below(&small, i));
+        assert!((s.0 - p.0 * 0.5).abs() < 1e-6 && (s.1 - p.1 * 0.5).abs() < 1e-6, "superscript glyph {i} down: {p:?} {s:?}");
+    }
+}
+
+/// Every space an upright letter takes along the column is in the em at its Vertical Scale: manual
+/// kerning, the space before the column's first character and Insert Aki on both sides of it. A
+/// letter lying on its side keeps its spacing in the unscaled em.
+#[test]
+fn an_upright_letters_kerning_and_aki_take_its_vertical_scale() {
+    let base = CharStyle { size: 100.0, v_scale: 50.0, ..CharStyle::default() };
+    let spaced = CharStyle { tracking: 20.0, kerning: Some(200.0), kerning_before: 300.0, aki_left: 100.0, aki_right: 40.0, ..base.clone() };
+    let unkerned = CharStyle { kerning: Some(0.0), ..base };
+    for (upright, em) in [(true, 50.0), (false, 100.0)] {
+        let lay = |st: &CharStyle| layout(FontDb::global(), &vertical_styled("HH", CharStyle { standard_vertical_roman: upright, ..st.clone() }));
+        let (plain, l) = (lay(&unkerned), lay(&spaced));
+        assert_eq!(plain.glyphs.iter().map(|g| g.upright).collect::<Vec<_>>(), [upright; 2]);
+        let more = l.glyphs[0].advance - plain.glyphs[0].advance;
+        assert!((more - 0.66 * em).abs() < 1e-6, "upright {upright}: {more}");
+        let moved = ink(&l, 0).y0 - ink(&plain, 0).y0;
+        assert!((moved - 0.4 * em).abs() < 1e-6, "upright {upright}: the space before the letter: {moved}");
+    }
+}
+
+/// The font's own pair kerning between upright letters follows their Vertical Scale too, and not
+/// their Horizontal Scale.
+#[test]
+fn upright_pair_kerning_takes_the_vertical_scale() {
+    use crate::test_fonts::{PAIR_KERNING_FAMILY, pair_kerning_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(pair_kerning_font().unwrap());
+    let pair = |h_scale: f64, v_scale: f64| {
+        let st = CharStyle {
+            font_family: PAIR_KERNING_FAMILY.into(),
+            size: 100.0,
+            h_scale,
+            v_scale,
+            standard_vertical_roman: true,
+            ..CharStyle::default()
+        };
+        let advance = |st: CharStyle| layout(&db, &vertical_styled("AV", st)).glyphs[0].advance;
+        advance(st.clone()) - advance(CharStyle { kerning: Some(0.0), ..st })
+    };
+    let plain = pair(100.0, 100.0);
+    assert!(plain < -1.0, "the font closes A-V up: {plain}");
+    for (h_scale, v_scale) in [(50.0, 100.0), (100.0, 50.0), (200.0, 150.0)] {
+        let scaled = pair(h_scale, v_scale);
+        assert!((scaled - plain * v_scale / 100.0).abs() < 1e-3, "{h_scale}% wide, {v_scale}% high: {scaled}, {plain} unscaled");
+    }
+}
+
+/// An upright character marked Tate-chu-yoko takes the block's one em of the column at any scale,
+/// not a cell of its own on top of it.
+#[test]
+fn an_upright_character_in_a_tate_chu_yoko_block_takes_the_blocks_em() {
+    for (h_scale, v_scale) in [(100.0, 100.0), (50.0, 100.0), (100.0, 50.0)] {
+        let st = CharStyle { size: 20.0, h_scale, v_scale, tate_chu_yoko: true, ..CharStyle::default() };
+        let l = layout(FontDb::global(), &vertical_styled("§", st));
+        assert!((l.glyphs[0].advance - 20.0).abs() < 1e-6 && !l.glyphs[0].upright, "{h_scale}×{v_scale}: {}", l.glyphs[0].advance);
+        assert!(ink(&l, 0).center().x.abs() < 1.5, "centered on the column: {:?}", ink(&l, 0));
+    }
+}
+
+/// In a font with vertical metrics, whose cells took the Vertical Scale already, the tracking takes
+/// it as well.
+#[test]
+fn tracking_takes_the_vertical_scale_with_the_fonts_vertical_metrics() {
+    use crate::test_fonts::{VERTICAL_FAMILY, vertical_font};
+    let db = FontDb::with_font_dirs(vec![]);
+    db.add_font(vertical_font(true).unwrap());
+    let st = CharStyle { size: 100.0, v_scale: 50.0, tracking: 100.0, font_family: VERTICAL_FAMILY.into(), ..CharStyle::default() };
+    let steps = upright_steps(&db, st);
+    assert!(steps.iter().all(|s| (s - 55.0).abs() < 0.01), "one em and 100/1000 of it at 50%: {steps:?}");
+}
+
+/// Upright characters keep their tracking in thousandths of the unscaled em at any Horizontal
+/// Scale, which draws them across the column (`upright_spacing_scale`).
 #[test]
 fn vertical_tracking_keeps_the_em_at_any_horizontal_scale() {
     let step = |h_scale: f64, tracking: f64| {
