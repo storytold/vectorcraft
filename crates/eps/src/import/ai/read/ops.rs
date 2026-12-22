@@ -1059,9 +1059,10 @@ fn holds_type(n: &Node) -> bool {
     slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_type(c))
 }
 
-/// Add to `out` the ids of the text slots in `n` that show when `n` does.
+/// Add to `out` the ids of the text slots in `n` that show when `n` does: not hidden, nor fully
+/// transparent.
 fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
-    for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+    for c in n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0) {
         if slot_of(c.name.as_deref()).is_some() {
             out.push(c.id);
         } else {

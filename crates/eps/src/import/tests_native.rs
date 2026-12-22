@@ -10760,11 +10760,12 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
     let (styled, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
     assert!(matches!(styled.as_slice(), [(t, n)] if t == "Bang" && *n > 0), "{styled:?} {notes:?}");
     assert!(!noted, "{notes:?}");
-    // The style unread: the type comes in without it, and the note says so.
+    // The style unread: the type comes in without it, and the note says so. Saving over the file
+    // would lose the style, as the note says.
     let (tag, noted, notes) = read("Made Up Effect", &copies_look());
     let (plain, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
     assert!(matches!(plain.as_slice(), [(t, n)] if t == "Bang" && *n < styled[0].1), "{plain:?} {notes:?}");
-    assert!(noted, "{notes:?}");
+    assert!(noted && crate::is_loss(crate::import::ai::TYPE_STYLE_UNREAD), "{notes:?}");
     // The style unread, its drawing beside the characters' copy, also as a compound path that the copy
     // is in: the drawing stays with the square, and there is nothing to note.
     let drawn = drawn_look();
@@ -10780,11 +10781,15 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
 #[test]
 fn type_in_a_symbol_that_lost_its_look_is_not_noted_beside_other_type_that_comes_in() {
     // GUARDS: which type is beside the copy is known by the ids of the symbol's art in the
-    // document, not by those it was read with.
-    for (other, texts, expected) in
-        [(text_object(1), &["Bang", "Side"][..], false), (format!("1 Xw\n{}0 Xw\n", text_object(1)), &["Bang", "Side"], true)]
-    {
-        let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), commented(&text_object(0)));
+    // document, not by those it was read with. Hidden or fully transparent type draws nothing beside it.
+    let texts = ["Bang", "Side"];
+    for (other, expected) in [
+        (text_object(1), false),
+        (format!("1 Xw\n{}0 Xw\n", text_object(1)), true),
+        (format!("0 0 0 0 0 Xy\n{}", text_object(1)), true),
+        (format!("0 0.5 0 0 0 Xy\n{}", text_object(1)), false),
+    ] {
+        let body = format!("u\n{}{other}U\n0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), commented(&text_object(0)));
         let (tag, noted, notes) = open_symbol_type(&rim_style("Made Up Effect"), &body);
         let (found, _) = tag.unwrap_or_else(|| panic!("{other}: the symbol was left out: {notes:?}"));
         let mut came_in: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
