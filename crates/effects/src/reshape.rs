@@ -1147,7 +1147,8 @@ thread_local! {
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
     /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
     /// mask in one, out ([`placed_inline`], [`noting_refusals`], [`note_inlines_past_depth`],
-    /// [`note_inline_instance_past_depth`]) since [`with_complete_inlines`] last cleared it.
+    /// [`note_inline_instance_past_depth`], [`note_inline_art_left`]) since
+    /// [`with_complete_inlines`] last cleared it.
     static INLINES_DROPPED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1162,7 +1163,13 @@ fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
 /// Record a dropped graphic ([`INLINES_DROPPED`]) for a symbol instance at the depth limit of nested
 /// symbols, when it is in an inline graphic being placed ([`InlineFrame`]).
 fn note_inline_instance_past_depth() {
-    if INLINES.get().0 > 0 {
+    note_inline_art_left(|| true);
+}
+
+/// Record a dropped graphic ([`INLINES_DROPPED`]) when an inline graphic is being placed
+/// ([`InlineFrame`]) and `left` finds art in it that a limit left as it was.
+pub(crate) fn note_inline_art_left(left: impl FnOnce() -> bool) {
+    if INLINES.get().0 > 0 && !INLINES_DROPPED.get() && left() {
         INLINES_DROPPED.set(true);
     }
 }
@@ -2301,19 +2308,26 @@ fn one_piece(n: &Node) -> Node {
     Node::group(n.id, vec![Arc::new(one)])
 }
 
+/// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
+/// stroke that paints, [`own_effects_art`] applies?
+pub(crate) fn has_own_effects_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+        && (crate::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())))
+        && !n.extras().mask.as_ref().is_some_and(|m| m.linked)
+        && !crate::has_solid(n)
+        && !crate::has_revolve(n)
+}
+
 /// Path or compound path `n` with its own geometry effects applied, as the art it draws: with
 /// geometry effects in a visible fill or stroke of its own, a group of one path for each fill and
 /// stroke, its effects and that fill's or stroke's applied ([`crate::bake_type_appearance`]);
 /// otherwise a group with `n`'s id holding the path reshaped by its effects ([`reshape_leaves`]).
 /// The art keeps `n`'s id, name, visibility, transparency, opacity mask and raster effects. `None`
 /// for a guide, for other kinds of objects, for a path with a linked opacity mask or a 3D effect,
-/// and when `n` has no visible geometry effect of its own or in a visible fill or stroke.
+/// and when `n` has no visible geometry effect of its own or in a visible fill or stroke
+/// ([`has_own_effects_art`]).
 pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
-        || n.extras().mask.as_ref().is_some_and(|m| m.linked)
-        || crate::has_solid(n)
-        || crate::has_revolve(n)
-    {
+    if !has_own_effects_art(n) {
         return None;
     }
     if let Some(t) = copied_raster_at(n) {
@@ -2324,9 +2338,6 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
         return crate::bake_type_appearance(doc, n).map(|art| Node { knockout: vectorcraft_doc::Knockout::Off, ..art });
     }
     let fx = geometry_effects(n);
-    if fx.is_empty() {
-        return None;
-    }
     let mut art = one_piece(n);
     let carry = reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
     transform_items(&mut art, doc);
@@ -5691,6 +5702,76 @@ mod inline_frame_tests {
             assert_eq!(live, usize::from(!complete), "{nested} nested");
             assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
             assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
+        }
+    }
+
+    /// An object in an inline graphic nested too deep for its geometry effect to be applied before
+    /// the type's makes the art incomplete.
+    #[test]
+    fn an_inline_effect_past_the_nesting_limit_is_incomplete() {
+        // The graphic and each instance in it are a group, so the last depth leaves the square out.
+        let depth = vectorcraft_doc::depth::MAX_DEPTH;
+        for (nested, turned, complete) in [(depth - 1, true, true), (depth, false, true), (depth, true, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            if turned {
+                square.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30.0}), visible: true });
+            }
+            doc.symbols.push(Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false });
+            for i in 0..nested {
+                let kind = NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY };
+                let art = Arc::new(Node::new(doc.alloc_id(), kind));
+                doc.symbols.push(Symbol { name: format!("S{}", i + 1), art, dynamic: false });
+            }
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(format!("S{nested}")), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            assert!(reshape(Some(&doc), &n, None).is_some(), "{nested} nested, turned: {turned}");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "{nested} nested, turned: {turned}");
+            assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), complete, "{nested} nested, turned: {turned}");
+        }
+    }
+
+    /// An object in an inline graphic, or in a clipping path in it, that the member limit leaves with
+    /// its geometry effect makes the art incomplete; one without an effect, a hidden one or a guide
+    /// does not.
+    #[test]
+    fn an_inline_effect_past_the_member_limit_is_incomplete() {
+        let turn = || Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30.0}), visible: true };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for turned in [false, true] {
+            for (case, clips, skipped) in
+                [("member", false, false), ("clipping path", true, false), ("hidden member", false, true), ("guide in a clipping path", true, true)]
+            {
+                let mut changed = square(1);
+                match &mut changed.kind {
+                    NodeKind::Path { guide, .. } if clips => *guide = skipped,
+                    _ => changed.visible = !skipped,
+                }
+                if turned {
+                    changed.appearance.effects.push(turn());
+                }
+                // The limit stops the walk at the member before `changed`.
+                let mut art = if clips {
+                    let clip = Node::group(NodeId(2), vec![Arc::new(square(3)), Arc::new(changed)]);
+                    let mut clipped = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(square(5))]);
+                    clipped.set_clips(true);
+                    clipped
+                } else {
+                    Node::group(NodeId(4), vec![Arc::new(square(3)), Arc::new(changed)])
+                };
+                let mut spent = |inline: bool| {
+                    let _frame = inline.then(|| InlineFrame::enter().unwrap());
+                    with_complete_inlines(|| {
+                        crate::group::with_members_spent(|| crate::group::members_as_drawn(None, &mut art));
+                        Some(square(6))
+                    })
+                    .is_some()
+                };
+                assert_eq!(spent(true), !turned || skipped, "{case}, turned: {turned}");
+                assert!(spent(false), "{case}, turned: {turned}, outside an inline graphic");
+            }
         }
     }
 
