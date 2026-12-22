@@ -387,6 +387,18 @@ mod tests {
     }
 
     #[test]
+    fn envelopes_charge_the_masks_of_separated_clipping_type() {
+        let doc = Document::new(100.0, 100.0);
+        let clip = painted_type();
+        assert_nested_masks_are_charged(&clip, &|n| expanded_live_group(Some(&doc), n));
+        // The evaluation for effects on an envelope takes the paint apart too.
+        assert_nested_masks_are_charged(&clip, &|n| crate::reshape::evaluated(Some(&doc), n));
+        let one = nested_through_masks(&clip, 1);
+        let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 1000).unwrap();
+        assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
+    #[test]
     fn envelopes_keep_what_clipping_type_paints() {
         let doc = Document::new(100.0, 100.0);
         let mut moved = painted_type();
