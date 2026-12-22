@@ -259,6 +259,9 @@ impl<'a> Reader<'a> {
             return None;
         }
         let mut slot = slot.clone();
+        if self.painted_frames.contains_key(&slot.id) {
+            self.ungrouped_looks.insert(slot.id, look_of(&slot));
+        }
         // From the innermost group out.
         for g in groups.into_iter().rev() {
             slot.visible &= g.visible;
@@ -1210,9 +1213,11 @@ impl Reader<'_> {
     /// The slot of each text object with a painted frame becomes an empty text object in that frame,
     /// painted as its type path ([`TextObject::type_path_paint`]): the import gives the paint to the
     /// type that fills the slot. The frame shows with the transparency the text object ends up with;
-    /// one that its own art sets differently goes on its fill and stroke.
+    /// one that its own art sets differently goes on its fill and stroke. For type that took the place
+    /// of its groups, that is the transparency it had in them: theirs is over the frame and the type both.
     pub(super) fn paint_slot_frames(&mut self) {
         let mut frames = std::mem::take(&mut self.painted_frames);
+        let looks = std::mem::take(&mut self.ungrouped_looks);
         if frames.is_empty() {
             return;
         }
@@ -1221,10 +1226,11 @@ impl Reader<'_> {
             let (Some((frame, own)), Some(slot)) = (frames.remove(&id), self.doc.node_mut_at(&at)) else { continue };
             let NodeKind::Path { path, .. } = frame.kind else { continue };
             let mut paint = (*frame.appearance).clone();
-            if own && (frame.opacity, frame.blend) != (slot.opacity, slot.blend) {
+            let look = looks.get(&id).copied().unwrap_or_else(|| look_of(slot));
+            if own && (frame.opacity, frame.blend) != (look.0, look.1) {
                 // A fill and a stroke that are see-through one by one show each other where they
                 // overlap, and in a text object that is see-through as a whole they can't be less so.
-                let opaque = (slot.opacity, slot.blend, slot.isolate, slot.knockout_shape) == (1.0, BlendMode::Normal, false, false);
+                let opaque = look == (1.0, BlendMode::Normal, false, false);
                 differs |= !opaque || paint.items.len() > 1;
                 for item in paint.items.iter_mut().filter(|_| opaque) {
                     let (opacity, blend) = match item {
@@ -1243,6 +1249,11 @@ impl Reader<'_> {
             self.warn(FRAME_TRANSPARENCY);
         }
     }
+}
+
+/// The transparency of `n`: its opacity, blending mode, isolation and knockout shape.
+fn look_of(n: &Node) -> (f32, BlendMode, bool, bool) {
+    (n.opacity, n.blend, n.isolate, n.knockout_shape)
 }
 
 /// Is `n` the slot of type that the file's art holds (not of type that a look draws)?

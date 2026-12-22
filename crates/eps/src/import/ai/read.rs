@@ -751,6 +751,9 @@ struct Reader<'a> {
     painted_frame: Option<(Node, bool)>,
     /// [`Self::painted_frame`] of each text object, by its slot's id.
     painted_frames: HashMap<NodeId, (Node, bool)>,
+    /// The transparency (opacity, blending mode, isolation and knockout shape) that each text object of
+    /// `painted_frames` had before it took on its groups' ([`Self::ungrouped_type`]), by its slot's id.
+    ungrouped_looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
@@ -1007,6 +1010,7 @@ impl<'a> Reader<'a> {
             slot_names: HashMap::new(),
             painted_frame: None,
             painted_frames: HashMap::new(),
+            ungrouped_looks: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
             type_groups: HashSet::new(),
