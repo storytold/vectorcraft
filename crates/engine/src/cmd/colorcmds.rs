@@ -509,8 +509,10 @@ impl<'a> Recolor<'a> {
         {
             // Black printed beside a spot ink goes with the link: the stop keeps the color it shows,
             // which `links` then maps.
-            for s in g.gradient.stops.iter_mut().filter(|s| s.plates.is_some_and(|[_, _, _, k]| k > 0.0)) {
-                s.swatch = None;
+            for s in &mut g.gradient.stops {
+                if s.swatch.as_deref() != Some(swatch::REGISTRATION) && s.plates.is_some_and(|[_, _, _, k]| k > 0.0) {
+                    s.swatch = None;
+                }
             }
         }
         match p {

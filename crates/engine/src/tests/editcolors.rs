@@ -882,6 +882,20 @@ fn convert_to_cmy_unlinks_only_the_swatches_that_print_black() {
     let Paint::Gradient(g) = fill(&s, ids[0]) else { panic!("a gradient") };
     let links: Vec<_> = g.gradient.stops.iter().map(|st| (st.swatch.as_deref(), st.plates)).collect();
     assert_eq!(links, [(Some("Bright"), Some([0.0; 4])), (None, None)]);
+
+    // [Registration] keeps its stop, plates included.
+    let mut g = vectorcraft_color::Gradient::default();
+    let stop = &mut g.stops[1];
+    (stop.color, stop.swatch, stop.plates) = (Color::cmyk(1.0, 1.0, 1.0, 1.0), Some("[Registration]".into()), Some([0.0, 0.0, 0.0, 0.5]));
+    let registration = stop.clone();
+    s.edit("Fill", |d, _| {
+        d.node_mut(ids[0]).unwrap().appearance.set_fill(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(g))));
+        Ok(())
+    })
+    .unwrap();
+    s.execute("edit.colors.toCMY", &json!({"ids": [ids[0].0]})).unwrap();
+    let Paint::Gradient(g) = fill(&s, ids[0]) else { panic!("a gradient") };
+    assert_eq!(g.gradient.stops[1], registration);
 }
 
 /// Convert to CMY stores an opaque RGB image and a CMYK image as CMYK images with no black, keeping
