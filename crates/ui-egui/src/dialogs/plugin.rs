@@ -930,12 +930,13 @@ pub fn try_open_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option
         return None;
     }
     let (plugin, c) = vectorcraft_engine::cmd::plugin::command_of(id)?;
-    if let Err(error) = vectorcraft_engine::cmd::plugin::validate_filter_ids(p, id) {
+    let m = plugin.manifest().for_command(&c);
+    let selection_dialog = !c.params.is_empty() && m.input_scope.is_selection() && p.get("ids").is_some_and(Value::is_null);
+    if !selection_dialog && let Err(error) = vectorcraft_engine::cmd::plugin::validate_filter_ids(p, id) {
         return Some(Err(error.to_string()));
     }
     let doc = app.session.active().map(|st| st.uid).filter(|_| !c.params.is_empty())?;
-    let ids = p.get("ids").cloned();
-    let m = plugin.manifest().for_command(&c);
+    let ids = p.get("ids").filter(|_| !selection_dialog).cloned();
     let defaults = m.defaults();
     let run = FilterTarget { command: Some(id.to_string()), ids, doc };
     Some(open_filter(app, &plugin, m, Some(run), c.shown_label().to_string(), defaults))

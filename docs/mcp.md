@@ -21591,6 +21591,7 @@ command, and a run that traps or runs out of its instruction budget returns an e
 name and the command's label and leaves the document and the undo history as they were. For `plugin.run` and plug-in
 commands, omit `ids` to use the declared scope. Direct calls require an array when `ids` is present. Saved steps with
 `ids: null` use the current selection.
+For a selection-scoped plug-in command, `ui.paramDialog` and `ui.menu.invoke` also accept `ids: null` when opening its dialog.
 
 Safe Mode starts VectorCraft without plug-ins: `vectorcraft --safe-mode`, `vectorcraft-cli --safe-mode <subcommand>`, or
 the choice the desktop app offers when the last launch stopped while a plug-in was loading (Disable and Continue, Start
