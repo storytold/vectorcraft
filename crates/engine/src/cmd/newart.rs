@@ -712,26 +712,13 @@ pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
     PaintDefaults { fill: appearance.fill_paint(), stroke: appearance.stroke_paint(), ..Default::default() }
 }
 
-/// Initialize the shipped template for a newly created document, while preserving any user choice.
+/// Initialize new art to the newly created document's default style (white fill, 1 pt black
+/// stroke in the document's color mode, no graphic style link, no effects, full opacity and
+/// Normal blend mode — or the profile's redefined Default Graphic Style), matching Illustrator
+/// instead of carrying the previous document's paints, styles, or effects into the new document.
 pub(crate) fn initialize_for_new_document(s: &mut Session) {
-    let Some(st) = s.active() else { return };
-    let mode = st.doc.color_mode;
-    if redefined_default_style(&st.doc).is_some() {
+    if s.active().is_some() {
         reset(s);
-    } else if !s.paint.patterns.has_choices()
-        && !s.paint.inherited
-        && s.paint.style.is_none()
-        && s.paint.opacity == 1.0
-        && s.paint.blend == BlendMode::Normal
-        && s.paint.appearance.as_ref().is_none_or(Appearance::is_basic)
-        && [ColorMode::Rgb, ColorMode::Cmyk].into_iter().any(|mode| {
-            let defaults = default_paints(mode);
-            s.paint.fill == defaults.fill && s.paint.stroke == defaults.stroke
-        })
-    {
-        let defaults = default_paints(mode);
-        s.paint.fill = defaults.fill;
-        s.paint.stroke = defaults.stroke;
     }
 }
 

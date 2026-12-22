@@ -15586,8 +15586,9 @@ strokes, and effects at full opacity. The new art has no link to the style. `pai
 sets the new art defaults and selected artwork to that style. For each targeted text object, `paint.default` sets
 every run to a black fill in the document's color mode and removes the stroke. The profile's [Normal Character Style] sets the default
 for new type.
-With the shipped style, `file.new` updates untouched paints to white and a 1 pt black stroke in the document's
-color mode and preserves explicit paint choices. It also updates the older shipped style stored in a profile.
+With the shipped style, `file.new` resets new art to white fill and a 1 pt black stroke in the document's color mode
+(no graphic style link, no effects, full opacity, Normal blend mode), matching Illustrator instead of carrying the
+previous document's fill, stroke, style or effects into the new document.
 To set a profile to no fill and a 0.25 pt red stroke, edit it with `file.newProfiles.edit`, draw and select a path
 with that fill and stroke, run `graphicStyle.redefine {name: "Default Graphic Style"}`, delete the path, and save.
 

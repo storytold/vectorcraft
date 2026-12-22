@@ -1113,42 +1113,91 @@ fn only_inherited_profile_text_keeps_its_implicit_normal_fill() {
 }
 
 #[test]
-fn a_changed_stroke_weight_keeps_its_weight_and_adopts_default_print_colors() {
+fn a_new_document_resets_stroke_weight_and_adopts_default_print_colors() {
     use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     s.execute("stroke.set", &json!({"weight": 3})).unwrap();
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
     let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
-    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(3.0)));
+    assert_eq!(look(&s, id), (Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Some(1.0)));
 }
 
 #[test]
-fn a_new_document_keeps_even_an_explicit_choice_of_the_shipped_rgb_paints() {
+fn a_new_document_resets_explicit_rgb_paints_to_the_new_color_mode_defaults() {
+    use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
     let rgb = vectorcraft_tools::PaintDefaults::default();
+    let cmyk_white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let cmyk_black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
     s.execute("paint.setFill", &json!({"color": "#ffffff", "keepModel": true})).unwrap();
     s.execute("paint.setStroke", &json!({"color": "#000000", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
-    assert_eq!((&s.paint.fill, &s.paint.stroke), (&rgb.fill, &rgb.stroke));
+    assert_eq!((&s.paint.fill, &s.paint.stroke), (&cmyk_white, &cmyk_black));
     let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap();
-    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (rgb.fill, rgb.stroke, Some(1.0)));
-    s.execute("paint.default", &json!({})).unwrap();
-    let explicit = s.paint.clone();
+    assert_eq!(look(&s, rect["id"].as_u64().unwrap()), (cmyk_white, cmyk_black, Some(1.0)));
     s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
-    assert_eq!(s.paint, explicit, "an explicit default reset is carried like the other chosen paints");
+    assert_eq!(s.paint, rgb);
 }
 
 #[test]
-fn a_new_document_does_not_replace_the_stand_in_for_a_kept_pattern() {
-    use vectorcraft_color::Paint;
+fn a_new_document_resets_a_previous_pattern_fill_to_default() {
+    use vectorcraft_color::{Color, Paint};
     let mut s = new_doc(json!({"colorMode": "rgb"}));
-    let white = s.paint.fill.clone();
+    let cmyk_white = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0));
     s.execute("swatch.library.add", &json!({"library": "geometric-patterns", "names": ["Polka Dots"], "apply": "fill"})).unwrap();
     assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
     s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
-    assert_eq!(s.paint.fill, white, "the pattern's previous paint is kept even when it equals the shipped default");
-    assert!(s.set_active(0));
-    assert!(matches!(&s.paint.fill, Paint::Pattern { pattern, .. } if pattern == "Polka Dots"));
+    assert_eq!(s.paint.fill, cmyk_white);
+    assert_eq!(s.paint.stroke_width, 1.0);
+}
+
+#[test]
+fn a_new_document_resets_styles_effects_and_inherited_appearance() {
+    use vectorcraft_color::{BlendMode, Color, Paint};
+    let mut s = new_doc(json!({"colorMode": "rgb"}));
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 5, "cap": "round", "dash": [4, 2]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow"})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50, "blend": "multiply"})).unwrap();
+    s.execute("graphicStyle.new", &json!({"name": "Shadowed"})).unwrap();
+    s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    assert!(s.paint.inherited);
+
+    // New RGB document resets paints, stroke options, style link, effects, opacity, blend mode and inherited state.
+    s.execute("file.new", &json!({"colorMode": "rgb"})).unwrap();
+    let expected = vectorcraft_tools::PaintDefaults::default();
+    assert_eq!(s.paint.fill, expected.fill);
+    assert_eq!(s.paint.stroke, expected.stroke);
+    assert_eq!(s.paint.stroke_width, 1.0);
+    assert!(s.paint.appearance.is_none());
+    assert!(s.paint.style.is_none());
+    assert_eq!(s.paint.opacity, 1.0);
+    assert_eq!(s.paint.blend, BlendMode::Normal);
+    assert!(!s.paint.inherited);
+    let fresh = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 60, "height": 60})).unwrap()["id"].as_u64().unwrap();
+    let node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(fresh)).cloned().unwrap();
+    assert_eq!(look(&s, fresh), (Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), Some(1.0)));
+    assert!(node.appearance.effects.is_empty());
+    assert!(node.extras().graphic_style.is_none());
+    assert_eq!(node.opacity, 1.0);
+    assert_eq!(node.blend, BlendMode::Normal);
+    assert_eq!(node.appearance.stroke().map(|st| st.cap), Some(vectorcraft_doc::LineCap::Butt));
+    assert!(node.appearance.stroke().is_some_and(|st| st.dash.is_none()));
+
+    // With a graphic style applied while nothing is selected, a new CMYK document still resets to CMYK defaults.
+    s.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00aa00"})).unwrap();
+    s.execute("graphicStyle.apply", &json!({"name": "Red"})).unwrap();
+    s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+    assert_eq!(s.paint.fill, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    assert_eq!(s.paint.stroke, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    assert_eq!(s.paint.stroke_width, 1.0);
+    assert!(s.paint.style.is_none());
+    assert!(s.paint.appearance.is_none());
 }
 
 #[test]
@@ -1311,16 +1360,16 @@ fn a_redefined_default_graphic_style_in_a_profile_is_the_default_fill_and_stroke
     // The new art is not linked to the style.
     assert!(s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().extras().graphic_style.is_none());
 
-    // A profile with the shipped style, here converted to CMYK, leaves the fill and stroke the user chose.
+    // A profile with the shipped style resets new art to white fill and 1 pt black stroke in its color mode.
     s.execute("select.none", &json!({})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#00ff00", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({"profile": "Mobile", "colorMode": "cmyk"})).unwrap();
     assert_eq!(s.doc().unwrap().doc.color_mode, ColorMode::Cmyk);
-    assert_eq!(s.paint.fill, green);
-    // So does a document without a profile, and Default Fill and Stroke there gives white and 1 pt black.
+    assert_ne!(s.paint.fill, green);
+    assert_eq!(s.paint.stroke_width, 1.0);
+    // So does a document without a profile.
+    s.execute("paint.setFill", &json!({"color": "#00ff00", "keepModel": true})).unwrap();
     s.execute("file.new", &json!({})).unwrap();
-    assert_eq!(s.paint.fill, green);
-    s.execute("paint.default", &json!({})).unwrap();
     assert_eq!(s.paint, vectorcraft_tools::PaintDefaults::default());
 }
 
