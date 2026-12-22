@@ -681,6 +681,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
         panel::Event::Document if !m.panel_events.contains(&PanelEvent::Document) => {
             return Err(bad(C, format!("{} doesn't ask for document events (`panelEvents` in its manifest)", m.name)));
         }
+        panel::Event::Theme { .. } if !m.panel_events.contains(&PanelEvent::Theme) => {
+            return Err(bad(C, format!("{} doesn't ask for theme events (`panelEvents` in its manifest)", m.name)));
+        }
         event => event,
     };
     let values = match p.get("values") {
@@ -698,7 +701,7 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     // commands is, so the commands it answers with act on what it was given. While a run holds
     // the documents, its edit stays open (its commands are refused below), and so does the edit
     // when the event is automatic, whose answer runs no commands.
-    if !matches!(event, panel::Event::Selection | panel::Event::Document) && !s.plugin_calls_open() {
+    if !matches!(event, panel::Event::Selection | panel::Event::Document | panel::Event::Theme { .. }) && !s.plugin_calls_open() {
         s.settle_for_plugin_run()?;
     }
     let state = s.panel_states.get(&m.id).filter(|(at, _)| *at == removed).map(|(_, v)| v.clone()).unwrap_or(Value::Null);
@@ -719,6 +722,9 @@ fn panel_event(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if event == panel::Event::Document && !answer.commands.is_empty() {
         return Err(bad(C, format!("{} may not run commands in answer to a document event: they could change the document again", m.name)));
+    }
+    if matches!(event, panel::Event::Theme { .. }) && !answer.commands.is_empty() {
+        return Err(bad(C, format!("{} may not run commands in answer to a theme event", m.name)));
     }
     if let Some((c, why)) = answer.commands.iter().find_map(|c| super::plugin_call::panel_refuses(m, &c.command, &c.params).map(|why| (c, why))) {
         let (name, command) =
@@ -963,6 +969,7 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
         |label: &str| label_key(label) == key || SWITCHING_LABELS.contains(&label) && other_state(label).is_some_and(|o| label_key(&o) == key);
     if super::command_specs().iter().any(|s| s.menu == place.path && reads_like(s.label))
         || DESKTOP_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
+        || cfg!(target_arch = "wasm32") && WEB_MENU_ITEMS.iter().any(|(path, label)| *path == place.path && label_key(label) == key)
     {
         return None;
     }
@@ -988,6 +995,9 @@ fn find_place(p: &Plugin, c: &Command) -> Option<&'static [&'static str]> {
     }
     Some(place.path)
 }
+
+/// Additional labels reserved by the browser's built-in menus.
+pub const WEB_MENU_ITEMS: &[(&[&str], &str)] = &[(&["Type"], "Add Font Files…")];
 
 /// The labels of the desktop app's own items (not engine commands) in the menus of
 /// [`vectorcraft_plugins::manifest::MENU_PLACES`], with both labels of an item that switches
@@ -2617,7 +2627,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plug-in Panel Event",
             [],
             None,
-            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\"|\"document\" (automatic events only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are), artboard?: index (the active artboard; the app passes it, and the answer's command.batch gets it as its artboard)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with fileAccess false, so neither the answer nor a replay of its journal entry reads or writes a file. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action, and an answer with commands is refused while a filter's run holds the documents. Numeric panel items may request widget: slider at API level 6, with finite increasing min and max; the host validates these controls before it accepts commands or state. A slider sends a change only when its edit commits → {plugin, panel: what it shows, results: the batch's results}",
+            "{id: a panel plug-in (kind \"panel\"), event: {type: \"open\"|\"click\"|\"change\"|\"file\"|\"selection\"|\"document\"|\"theme\" (theme takes a boolean dark; automatic events only to a panel whose manifest asks for it in `panelEvents`, and its answer runs no commands), target?: the field's id (click, change, file), value?: its new value (change), name?: the picked file's name, without its folder, and dataBase64?: its bytes, at most 4 MiB (file)}, values?: {field id: value} (the panel's fields as they are), artboard?: index (the active artboard; the app passes it, and the answer's command.batch gets it as its artboard)} run the panel's answer to the event: it is given the event, what it kept at its last event and the values, with the permission doc.read the selected paths and compound paths, and with state the data it keeps with the document, and returns what its panel shows, what it keeps and commands to run, which run as one command.batch (one undo step; one that fails rolls them all back, and the panel then keeps what it kept) with fileAccess false, so neither the answer nor a replay of its journal entry reads or writes a file. A panel runs only the commands its manifest's commandAllowlist names, each a command a plug-in may call, with params that name no file and no plug-in: one other refuses them all. A panel event runs on its own, not as a step of a command.batch or an action, and an answer with commands is refused while a filter's run holds the documents. Numeric panel items may request widget: slider at API level 6, with finite increasing min and max; the host validates these controls before it accepts commands or state. A slider sends a change only when its edit commits → {plugin, panel: what it shows, results: the batch's results}",
             always,
             panel_event
         ),

@@ -118,22 +118,27 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     let mut hits: Vec<(NodeId, BTreeSet<AnchorRef>)> = vec![];
     let mut inside: Vec<(NodeId, usize)> = vec![];
     let reads = |n: &Node| EditPoints::may_be_on(n) || matches!(n.kind, NodeKind::Path { guide, .. } if cx.guides || !guide);
+    let editable = cx.doc.editable();
     walk_drawn(cx.doc, cx.isolation, reads, |n, drawn, m| {
+        // Evaluate eligibility only for art touched by the loop, once per object even when many
+        // of its mesh points or both its path and mesh points are picked.
+        let mut allowed = None;
+        let mut eligible = || *allowed.get_or_insert_with(|| editable(n.id) && cx.doc.is_visible(n.id));
         if let Some(points) = EditPoints::drawn_by(n, m) {
-            inside.extend(points.filter(|q| point_in_polygon(poly, q)).into_iter().map(|i| (n.id, i)));
+            let indices = points.filter(|q| point_in_polygon(poly, q));
+            if !indices.is_empty() && eligible() {
+                inside.extend(indices.into_iter().map(|i| (n.id, i)));
+            }
         }
         if let Some(path) = drawn.path_data() {
             let v: BTreeSet<AnchorRef> = path.anchors().filter(|(_, _, a)| point_in_polygon(poly, a.p)).map(|(s, i, _)| (s, i)).collect();
-            if !v.is_empty() {
+            if !v.is_empty() && eligible() {
                 hits.push((n.id, v));
             }
         }
     });
-    let editable = cx.doc.editable();
-    hits.retain(|(id, _)| editable(*id) && cx.doc.is_visible(*id));
     // The mesh points inside the loop are picked, and their meshes selected whole;
     // Alt deselects a mesh only when it loses its last picked point.
-    inside.retain(|(id, _)| editable(*id) && cx.doc.is_visible(*id));
     // A mesh selected only through a group around it stays selected when none of its points was
     // picked: the loop takes nothing of it away.
     let kept: BTreeSet<NodeId> = inside.iter().map(|(id, _)| *id).filter(|id| sub && !cx.selection.contains(*id) && !mesh.picks(*id)).collect();
@@ -399,6 +404,44 @@ mod tests {
             lookups
         };
         assert_eq!(lookups(40), lookups(1));
+    }
+
+    #[test]
+    fn lasso_hit_eligibility_keeps_locked_and_hidden_art_out() {
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        let mesh = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(20.0 + u * 20.0, 20.0 + v * 20.0), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        let mut expected = Vec::new();
+        let mut mesh_ids = Vec::new();
+        for (locked, visible) in [(false, true), (true, true), (false, false)] {
+            let path_id = d.alloc_id();
+            let mut path = Node::path(path_id, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default_art());
+            path.locked = locked;
+            path.visible = visible;
+            d.insert(Some(layer), usize::MAX, path).unwrap();
+            let mesh_id = d.alloc_id();
+            let mut node = Node::new(mesh_id, NodeKind::Mesh(mesh.clone()));
+            node.locked = locked;
+            node.visible = visible;
+            d.insert(Some(layer), usize::MAX, node).unwrap();
+            mesh_ids.push(mesh_id);
+            if !locked && visible {
+                expected.extend([path_id.0, mesh_id.0]);
+            }
+        }
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let mut picked = MeshEdit::default();
+        let poly = [Point::new(10.0, 10.0), Point::new(50.0, 10.0), Point::new(50.0, 50.0), Point::new(10.0, 50.0)];
+        let actions = lasso_select(&c, &mut picked, &poly, false, false);
+        let [Action::Exec(_, params)] = actions.as_slice() else { panic!("{actions:?}") };
+        let ids: Vec<u64> = params["items"].as_array().unwrap().iter().filter_map(|item| item["id"].as_u64()).collect();
+        assert_eq!(ids, expected);
+        assert!(picked.picks(mesh_ids[0]));
+        assert!(!picked.picks(mesh_ids[1]) && !picked.picks(mesh_ids[2]));
     }
 
     #[test]

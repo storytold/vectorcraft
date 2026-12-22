@@ -286,6 +286,11 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
+    quick_actions_buttons(ui);
+}
+
+/// The document's actions, shared with the standalone panel.
+pub(super) fn quick_actions_buttons(ui: &mut Ui) {
     Row::new().wrap(true).show(ui, |ui, _| {
         for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
             Button::command(CommandRef::new(command)).label(label).show(ui);

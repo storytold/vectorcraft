@@ -1092,6 +1092,7 @@ impl DimensionTool {
             source,
             orientation: Orientation::Aligned,
             moved: None,
+            inks: Default::default(),
         }
     }
     /// The dimension a target gives when dragged from.

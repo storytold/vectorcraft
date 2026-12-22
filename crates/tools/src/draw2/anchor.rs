@@ -365,6 +365,8 @@ impl NearestKey {
 pub struct AnchorTool {
     id: &'static str,
     state: State,
+    /// The visible direction handle under the pointer in the current document and view.
+    handle_hover: Option<crate::guides::HandleHover>,
     /// Smart guides of the handle being dragged, and what it snaps to.
     guides: Vec<Overlay>,
     snap: HandleSnap,
@@ -385,6 +387,16 @@ pub struct AnchorTool {
 }
 
 impl AnchorTool {
+    fn update_handle_hover(&mut self, cx: &ToolContext, p: Point) {
+        if matches!(self.state, State::Idle)
+            && cx.smart_guides
+            && cx.anchor_path_labels
+            && let Some(q) = Self::hovered_handle(cx, p)
+        {
+            self.handle_hover = Some(crate::guides::HandleHover::new(cx, q));
+        }
+    }
+
     pub fn new(id: &str) -> Self {
         let id: &'static str = match id {
             "deleteAnchor" => "deleteAnchor",
@@ -395,6 +407,7 @@ impl AnchorTool {
         Self {
             id,
             state: State::Idle,
+            handle_hover: None,
             guides: vec![],
             snap: HandleSnap::default(),
             scissors_snap: DrawSnap::default(),
@@ -685,20 +698,25 @@ impl AnchorTool {
 
     /// Nearest point of this eligible spine, in document coordinates.
     fn spine_point(path: &craft_geom::PathData, p: Point, tol: f64) -> Option<usize> {
-        path.anchors()
-            .filter(|(si, _, a)| *si == 0 && a.p.distance(p) <= tol)
-            .min_by(|a, b| a.2.p.distance(p).total_cmp(&b.2.p.distance(p)))
-            .map(|(_, ai, _)| ai)
+        path.subpaths
+            .first()?
+            .anchors
+            .iter()
+            .enumerate()
+            .map(|(ai, a)| (ai, a.p.distance(p)))
+            .filter(|(_, distance)| *distance <= tol)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(ai, _)| ai)
     }
 
     /// Nearest shown handle, only when closer than its own anchor (short handles).
     fn spine_handle(cx: &ToolContext, path: &craft_geom::PathData, p: Point, tol: f64) -> Option<(usize, bool)> {
-        let anchors: Vec<_> = path.anchors().filter(|(si, _, _)| *si == 0).collect();
+        let anchors = &path.subpaths.first()?.anchors;
         if !cx.handles_multiple && anchors.len() > 1 {
             return None;
         }
         let mut best: Option<((usize, bool), f64)> = None;
-        for (_, ai, a) in anchors {
+        for (ai, a) in anchors.iter().enumerate() {
             for (out, has, h) in [(true, a.has_out(), a.h_out), (false, a.has_in(), a.h_in)] {
                 let d = h.distance(p);
                 if has && d <= tol && d < a.p.distance(p) && best.is_none_or(|b| d < b.1) {
@@ -749,6 +767,26 @@ impl AnchorTool {
             }
         }
         target
+    }
+
+    /// Only the handle that Anchor Point would actually edit gets the hover label. Avoid a full
+    /// path hit-test when the pointer is not near any shown handle.
+    pub(crate) fn hovered_handle(cx: &ToolContext, p: Point) -> Option<Point> {
+        let point = cx.point_tol();
+        let spines = crate::direct::selected_spines(cx);
+        if hit_handle_over(cx, p, point, || anchor_owners(cx)).is_none()
+            && !spines.iter().any(|(_, path)| Self::spine_handle(cx, path, p, point).is_some())
+        {
+            return None;
+        }
+        let (a, out) = match Self::press_target(cx, p) {
+            State::Handle { id, si, ai, out, .. } => (drawn::anchor(cx.doc, id, si, ai)?, out),
+            State::SpineHandle { id, ai, out, .. } => {
+                (spines.iter().find(|(blend, _)| *blend == id)?.1.subpaths.first()?.anchors.get(ai).copied()?, out)
+            }
+            _ => return None,
+        };
+        Some(if out { a.h_out } else { a.h_in })
     }
 
     /// Unlike Direct Selection, Anchor Point has no remembered focus after a
@@ -885,6 +923,7 @@ impl Tool for AnchorTool {
         if began { vec![Action::Cancel] } else { vec![] }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        self.handle_hover = None;
         let p = ev.pos;
         if self.id == "scissors" && ev.mods.alt {
             self.clear_scissors_snap();
@@ -916,6 +955,10 @@ impl Tool for AnchorTool {
                 vec![]
             }
             ("scissors", PointerKind::Down) => self.scissors_press(cx, ev),
+            ("anchorPoint", PointerKind::Move) => {
+                self.update_handle_hover(cx, p);
+                vec![]
+            }
             ("anchorPoint", PointerKind::Down) => {
                 self.space_resume = None;
                 self.state = Self::press_target(cx, p);
@@ -1122,12 +1165,14 @@ impl Tool for AnchorTool {
         }
     }
     fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.handle_hover = None;
         self.clear_scissors_snap();
     }
     fn wants_rehover(&self) -> bool {
         self.id == "scissors" && self.scissors_hover.is_some()
     }
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
+        self.handle_hover = None;
         self.clear_scissors_snap();
         self.measure = None;
         let st = std::mem::replace(&mut self.state, State::Idle);
@@ -1150,6 +1195,11 @@ impl Tool for AnchorTool {
         }
         if matches!(self.state, State::Handle { .. }) {
             out.extend(self.guides.iter().cloned());
+        }
+        if matches!(self.state, State::Idle)
+            && let Some(label) = self.handle_hover.and_then(|hover| hover.label(cx))
+        {
+            out.push(label);
         }
         if self.id == "scissors"
             && let Some(h) = self.current_scissors_hover(cx)
