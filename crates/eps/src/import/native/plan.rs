@@ -1338,9 +1338,11 @@ fn reserve_threaded_matches_with_usage<'a>(
     (result, usage)
 }
 
-/// Reserve single remaining words in competing holders. Copies with equal candidate sets and
-/// compatible repaint bounds consume one occurrence. Multiword or unresolved allocations are
-/// unchecked instead of spending another object's known occurrence.
+/// Reserve the remaining words in competing holders. Copies with equal candidate sets and
+/// compatible repaint bounds consume one occurrence. Each word of a multiword object is a demand
+/// of its own among the holders that hold its piece, after the single words: the object is matched
+/// only when every one of its words has an occurrence, and only then are they spent. Unresolved
+/// allocations are unchecked instead of spending another object's known occurrence.
 fn reserve_competing_words<'a>(
     words: &[Vec<&'a (String, At)>],
     eligible: &[Vec<usize>],
@@ -1356,6 +1358,10 @@ fn reserve_competing_words<'a>(
     let mut usage = Vec::new();
     let allocated = (|| {
         let mut by_word = std::collections::BTreeMap::<&str, Vec<WordDemand<'_>>>::new();
+        // The words of multiword objects, each with its object, and the objects short of a word.
+        let mut several = std::collections::BTreeMap::<&str, Vec<(usize, WordDemand<'_>)>>::new();
+        let mut several_objects = vec![];
+        let mut short = std::collections::HashSet::<usize>::new();
         let mut ambiguous_words = std::collections::HashSet::<&str>::new();
         let mut staged = StagedRepaints::new();
         for (j, object_words) in words.iter().enumerate() {
@@ -1363,11 +1369,16 @@ fn reserve_competing_words<'a>(
                 continue;
             }
             if object_words.len() != 1 {
-                // A multiword allocation may need backtracking across several capacities. Do not
-                // spend any occurrence on it, but a word absent from all possible holders is a
+                // A multiword allocation is all or nothing: its words are allocated after the single
+                // words, and a shortage among them leaves it unchecked, never unmatched, as another
+                // allocation might have fitted it. A word absent from all possible holders is a
                 // confirmed omission even without that allocation.
                 if every_word_has_a_candidate(object_words, &eligible[j], spelled, holders.map(|holders| holders[j]), budget)? {
                     ambiguous_words.extend(object_words.iter().map(|(word, _)| word.as_str()));
+                    for (word, demand) in word_demands(object_words, &eligible[j], holders.map(|holders| holders[j]), budget)? {
+                        several.entry(word).or_default().push((j, demand));
+                    }
+                    several_objects.push(j);
                 } else {
                     result[j] = ThreadReservation::Unmatched;
                 }
@@ -1416,7 +1427,11 @@ fn reserve_competing_words<'a>(
                 });
             }
         }
-        for (word, mut demands) in by_word {
+        let repainted = repainted_objects(&several, &by_word, eligible, initial, budget)?;
+        let all_words: std::collections::BTreeSet<&str> = by_word.keys().chain(several.keys()).copied().collect();
+        let mut allocations = vec![];
+        for word in all_words {
+            let mut demands = by_word.remove(word).unwrap_or_default();
             let direct_count = demands.len();
             if let Some(needs) = join_needs.get(word) {
                 for slots in needs {
@@ -1424,26 +1439,32 @@ fn reserve_competing_words<'a>(
                     demands.push(WordDemand { objects: vec![], slots: slots.clone(), look: None, bounds: None });
                 }
             }
-            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, initial)?;
-            let assigned = assign_with_join_needs(&mut demands, direct_count, &capacities, budget)?;
-            for (demand, slot) in demands.iter().zip(&assigned) {
-                for &object in &demand.objects {
-                    if slot.is_some() {
-                        result[object] = ThreadReservation::Matched;
-                    } else if demand.slots.is_empty() || !ambiguous_words.contains(word) {
-                        result[object] = ThreadReservation::Unmatched;
-                    }
-                }
+            // The multiword objects' words come last: they are measured with the others, but only
+            // fill what the single words and the joined words leave, through augmenting paths
+            // that never unassign them, so those are assigned exactly as without them.
+            let mut owners = vec![];
+            for (object, demand) in several.remove(word).unwrap_or_default().into_iter().filter(|(object, _)| !repainted.contains(object)) {
+                owners.push(object);
+                demands.push(demand);
             }
-            if initial.is_some() {
-                let mut used = std::collections::HashMap::<usize, usize>::new();
-                for (demand, slot) in demands.iter().zip(assigned).filter_map(|(demand, slot)| Some((demand, slot?))) {
-                    let n = used.entry(slot).or_default();
-                    let place = demand.look.zip(demand.bounds).map(|(look, bounds)| (look, bounds.min, bounds));
-                    *budget = budget.checked_sub(place.map_or(1, |(look, _, _)| look.len().max(1)))?;
-                    usage.push(AssignedOccurrence { slot, word, end: Some(*ends.get(&slot)?.get(*n)?), place });
-                    *n += 1;
-                }
+            let (capacities, ends) = competing_capacities(&mut demands, word, spelled, budget, initial)?;
+            let several_demands = demands.split_off(demands.len() - owners.len());
+            let (mut assigned, joined) = assign_with_join_needs(&mut demands, direct_count, &capacities, budget)?;
+            settle_single_words(&demands[..direct_count], &assigned, ambiguous_words.contains(word), &mut result);
+            let first = assign_several(&mut demands, several_demands, &mut assigned, joined.then_some(direct_count), &capacities, budget)?;
+            short.extend(assigned[first..].iter().zip(&owners).filter(|(slot, _)| slot.is_none()).map(|(_, object)| *object));
+            let owners: Vec<_> = std::iter::repeat_n(None, first).chain(owners.into_iter().map(Some)).collect();
+            allocations.push((word, demands, assigned, owners, ends));
+        }
+        short.extend(repainted);
+        for object in several_objects {
+            if !short.contains(&object) {
+                result[object] = ThreadReservation::Matched;
+            }
+        }
+        if initial.is_some() {
+            for allocation in allocations {
+                spend_assigned(allocation, &short, &mut usage, budget)?;
             }
         }
         Some(())
@@ -1460,26 +1481,151 @@ fn reserve_competing_words<'a>(
     (result, usage)
 }
 
+/// The single words' objects of `demands`, by whether each demand is `assigned` a holder: matched,
+/// or unmatched where the word had no holder or no other grouping of its copies could change that
+/// (`ambiguous`).
+fn settle_single_words(demands: &[WordDemand<'_>], assigned: &[Option<usize>], ambiguous: bool, result: &mut [ThreadReservation]) {
+    for (demand, slot) in demands.iter().zip(assigned) {
+        for &object in &demand.objects {
+            if slot.is_some() {
+                result[object] = ThreadReservation::Matched;
+            } else if demand.slots.is_empty() || !ambiguous {
+                result[object] = ThreadReservation::Unmatched;
+            }
+        }
+    }
+}
+
+/// A word of a multiword object and its demand: the eligible holders that hold its piece.
+fn word_demands<'a>(
+    object_words: &[&'a (String, At)],
+    eligible: &[usize],
+    holders: Option<&[PageHolder]>,
+    budget: &mut usize,
+) -> Option<Vec<(&'a str, WordDemand<'a>)>> {
+    let mut demands = vec![];
+    for &(word, at) in object_words {
+        let mut slots = vec![];
+        for &slot in eligible {
+            if let Some(holders) = holders {
+                *budget = budget.checked_sub(holders.len())?;
+                if !holders.iter().any(|page| page.holder.slot == slot && page.covers(at)) {
+                    continue;
+                }
+            }
+            slots.push(slot);
+        }
+        let bounds = at.cell().map(|c| PlaceBounds { min: c, max: c });
+        demands.push((word.as_str(), WordDemand { objects: vec![], slots, look: at.look.as_ref(), bounds }));
+    }
+    Some(demands)
+}
+
+/// The multiword objects a word of which may repaint another copy of it (drawn alike, at a
+/// neighbouring place: one of the single words, another multiword object's or its own, or an
+/// occurrence accepted before this allocation, in `initial`): it might share that copy's
+/// occurrence, so such an object stays unchecked rather than spend a second one.
+fn repainted_objects(
+    several: &std::collections::BTreeMap<&str, Vec<(usize, WordDemand<'_>)>>,
+    by_word: &std::collections::BTreeMap<&str, Vec<WordDemand<'_>>>,
+    eligible: &[Vec<usize>],
+    initial: Option<&std::collections::HashMap<usize, Takes>>,
+    budget: &mut usize,
+) -> Option<std::collections::HashSet<usize>> {
+    let near = |a: Cell, b: Cell| (a.0 - b.0).abs() <= 2 && (a.1 - b.1).abs() <= 2;
+    let mut repainted = std::collections::HashSet::new();
+    for (&word, list) in several {
+        for (k, (object, demand)) in list.iter().enumerate() {
+            let (Some(look), Some(cell)) = (demand.look, demand.bounds.map(|b| b.min)) else { continue };
+            let singles = by_word.get(word).into_iter().flatten().map(|d| (d.look, d.bounds));
+            let others = list.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, (_, d))| (d.look, d.bounds));
+            let mut seen = false;
+            for (other, bounds) in singles.chain(others) {
+                *budget = budget.checked_sub(look.len().max(1))?;
+                seen |= other == Some(look) && bounds.is_some_and(|b| near(b.min, cell) || near(b.max, cell));
+            }
+            for slot in &eligible[*object] {
+                let Some(groups) = initial.and_then(|t| t.get(slot)).and_then(|t| t.0.get(word)).and_then(|t| t.places.get(look)) else {
+                    continue;
+                };
+                *budget = budget.checked_sub(groups.len().max(1))?;
+                seen |= groups.keys().any(|&anchor| near(anchor, cell));
+            }
+            if seen {
+                repainted.insert(*object);
+            }
+        }
+    }
+    Some(repainted)
+}
+
+/// Add the multiword objects' demands for a word after the others in `demands`, already
+/// `assigned`, and fill what those leave. The joined words' demands, kept assigned meanwhile so
+/// that their occurrences stay theirs, start at `joined` and are dropped after. Where the
+/// multiword demands start.
+fn assign_several<'a>(
+    demands: &mut Vec<WordDemand<'a>>,
+    several: Vec<WordDemand<'a>>,
+    assigned: &mut Vec<Option<usize>>,
+    joined: Option<usize>,
+    capacities: &std::collections::HashMap<usize, usize>,
+    budget: &mut usize,
+) -> Option<usize> {
+    let first = demands.len();
+    demands.extend(several);
+    assign_more(demands, first, capacities, assigned, budget)?;
+    let Some(joined) = joined else { return Some(first) };
+    demands.drain(joined..first);
+    assigned.drain(joined..first);
+    Some(joined)
+}
+
+/// One word's allocation: its demands, the holder each is assigned, the multiword object each is
+/// a word of, if any, and where each holder's occurrences of it end.
+type WordAllocation<'a> = (&'a str, Vec<WordDemand<'a>>, Vec<Option<usize>>, Vec<Option<usize>>, std::collections::HashMap<usize, Vec<usize>>);
+
+/// Spend the occurrences assigned to a word, but none of those given to a multiword object `short`
+/// of another word.
+fn spend_assigned<'a>(
+    (word, demands, assigned, owners, ends): WordAllocation<'a>,
+    short: &std::collections::HashSet<usize>,
+    usage: &mut Vec<AssignedOccurrence<'a>>,
+    budget: &mut usize,
+) -> Option<()> {
+    let mut used = std::collections::HashMap::<usize, usize>::new();
+    for ((demand, slot), owner) in demands.iter().zip(assigned).zip(owners) {
+        let Some(slot) = slot.filter(|_| owner.is_none_or(|object| !short.contains(&object))) else { continue };
+        let n = used.entry(slot).or_default();
+        let place = demand.look.zip(demand.bounds).map(|(look, bounds)| (look, bounds.min, bounds));
+        *budget = budget.checked_sub(place.map_or(1, |(look, _, _)| look.len().max(1)))?;
+        usage.push(AssignedOccurrence { slot, word, end: Some(*ends.get(&slot)?.get(*n)?), place });
+        *n += 1;
+    }
+    Some(())
+}
+
 /// Try an assignment that leaves every tentative joined object's direct demand
 /// available. Commit only the original single-word groups. If this complete
 /// assignment is impossible (including a potential repaint of a tentative
 /// demand), retain the original competing allocation and its shortage checks.
+/// Where it is complete, the joined demands stay in `demands`, assigned, so that
+/// later demands can't take what they hold; the flag says so, and the caller
+/// drops them after.
 fn assign_with_join_needs(
     demands: &mut Vec<WordDemand<'_>>,
     direct_count: usize,
     capacities: &std::collections::HashMap<usize, usize>,
     budget: &mut usize,
-) -> Option<Vec<Option<usize>>> {
+) -> Option<(Vec<Option<usize>>, bool)> {
     let mut assigned = assign_all_demands(demands, capacities, budget)?;
     if demands.len() > direct_count {
-        let complete = assigned.iter().all(Option::is_some);
-        demands.truncate(direct_count);
-        assigned.truncate(direct_count);
-        if !complete {
-            assigned = assign_all_demands(demands, capacities, budget)?;
+        if assigned.iter().all(Option::is_some) {
+            return Some((assigned, true));
         }
+        demands.truncate(direct_count);
+        assigned = assign_all_demands(demands, capacities, budget)?;
     }
-    Some(assigned)
+    Some((assigned, false))
 }
 
 fn assign_all_demands(
@@ -1493,6 +1639,29 @@ fn assign_all_demands(
         assign_demand(group, demands, capacities, &mut assigned, &mut occupants, budget)?;
     }
     Some(assigned)
+}
+
+/// Assign the demands from `first` on to holders with remaining capacity, after those before it,
+/// moving earlier assignments along alternating paths but never unassigning one.
+fn assign_more(
+    demands: &[WordDemand<'_>],
+    first: usize,
+    capacities: &std::collections::HashMap<usize, usize>,
+    assigned: &mut Vec<Option<usize>>,
+    budget: &mut usize,
+) -> Option<()> {
+    let mut occupants = std::collections::HashMap::<usize, Vec<usize>>::new();
+    for (group, slot) in assigned.iter().enumerate() {
+        if let Some(slot) = slot {
+            *budget = budget.checked_sub(1)?;
+            occupants.entry(*slot).or_default().push(group);
+        }
+    }
+    assigned.resize(demands.len(), None);
+    for group in first..demands.len() {
+        assign_demand(group, demands, capacities, assigned, &mut occupants, budget)?;
+    }
+    Some(())
 }
 
 /// Independently check each remaining word of a multiword object, without allocating any occurrences.
@@ -3953,6 +4122,42 @@ mod tests {
         assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT || w == PAGE_TYPE_UNCHECKED), "{warn:?}");
     }
 
+    /// A piece of the page's type with several words that the frames of two threaded stories both
+    /// hold (a roster column drawn as one string) takes its words from their occurrences: it is
+    /// matched when they suffice, and stays unchecked, not left out, when they don't.
+    #[test]
+    fn competing_threaded_holders_match_a_piece_of_several_words() {
+        let frame = |id, s, r| {
+            let mut t = TextObject::point(Point::ZERO, s, CharStyle { size: 12.0, ..CharStyle::default() });
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(r) };
+            Some((Box::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t)))), Some(r)))
+        };
+        let wide = Rect::new(0.0, 0.0, 200.0, 100.0);
+        let narrow = Rect::new(10.0, 30.0, 150.0, 65.0);
+        let tail_a = Rect::new(0.0, 200.0, 200.0, 240.0);
+        let tail_b = Rect::new(0.0, 300.0, 200.0, 340.0);
+        let infos: Vec<_> = (0..2).flat_map(|story| (0..2).map(move |frame| slot_info(Some(story), frame))).collect();
+        let make = || vec![frame(1, "ONE TWO", wide), frame(2, "", tail_a), frame(3, "ONE TWO", narrow), frame(4, "", tail_b)];
+        let page = |id, x| {
+            let mut piece = text(id, "ONE TWO");
+            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+            t.xf = Affine::translate((x, 50.0));
+            vec![Arc::new(piece)]
+        };
+        let shown = [page(10, 20.0), page(11, 24.0)];
+        let mut warn = vec![];
+        made_only(&infos, &[None, None], make(), [&shown, &[]], &mut warn);
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT || w == PAGE_TYPE_UNCHECKED), "{warn:?}");
+        // Three copies where the frames spell the words twice: one is short, which another
+        // allocation can't rule out.
+        let shown = [page(10, 20.0), page(11, 24.0), page(12, 28.0)];
+        let mut warn = vec![];
+        made_only(&infos, &[None, None], make(), [&shown, &[]], &mut warn);
+        assert!(warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{warn:?}");
+        assert!(!warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT), "{warn:?}");
+    }
+
     #[test]
     fn unknown_holder_does_not_spend_another_frames_known_occurrence() {
         let frame = |id, s: &str, r| {
@@ -4028,6 +4233,55 @@ mod tests {
         let mut budget = 1000;
         let result = reserve_threaded_matches(&words, &eligible, &[0, 1, 2], &spelled, &mut budget);
         assert!(matches!(result.as_slice(), [ThreadReservation::Unmatched, ThreadReservation::Matched, ThreadReservation::Unmatched]));
+    }
+
+    /// Two copies of a piece of several words, each holder spelling its words once: apart, each
+    /// copy takes one holder's words; painted again in one place, they don't take both.
+    #[test]
+    fn a_piece_of_several_words_painted_again_does_not_spend_a_second_occurrence() {
+        let at = |x: f64| At {
+            piece: 0,
+            byte: 0,
+            len: 3,
+            start: Some(Point::new(x, 50.0)),
+            look: Some(vec![(0, 0, [0; 4], [0; 2])]),
+            glyph_positions: vec![],
+        };
+        let copies = |second: f64| {
+            [
+                vec![("one".to_owned(), at(20.0)), ("two".to_owned(), at(40.0))],
+                vec![("one".to_owned(), at(second)), ("two".to_owned(), at(second + 20.0))],
+            ]
+        };
+        let eligible = [vec![0, 1], vec![0, 1]];
+        let spelled = vec!["onetwo".to_owned(); 2];
+        let apart = copies(220.0);
+        let words: Vec<Vec<_>> = apart.iter().map(|p| p.iter().collect()).collect();
+        let mut budget = 1000;
+        let result = reserve_threaded_matches(&words, &eligible, &[0, 1], &spelled, &mut budget);
+        assert!(matches!(result.as_slice(), [ThreadReservation::Matched, ThreadReservation::Matched]));
+        let again = copies(20.0);
+        let words: Vec<Vec<_>> = again.iter().map(|p| p.iter().collect()).collect();
+        let mut budget = 1000;
+        let result = reserve_threaded_matches(&words, &eligible, &[0, 1], &spelled, &mut budget);
+        assert!(!result.contains(&ThreadReservation::Matched), "a repaint took a second occurrence");
+    }
+
+    /// A word that another piece of the page needs, joined to the next holder's first word, keeps
+    /// its occurrence: a piece of several words takes the same word from another holder.
+    #[test]
+    fn a_piece_of_several_words_leaves_a_joined_word_its_occurrence() {
+        let at = At { piece: 0, byte: 0, len: 1, start: None, look: None, glyph_positions: vec![] };
+        let placed = [("w".to_owned(), at.clone()), ("x".to_owned(), at)];
+        let words = [placed.iter().collect::<Vec<_>>()];
+        let spelled = ["w".to_owned(), "wx".to_owned()];
+        let join_needs: JoinNeeds = [("w", vec![vec![0]])].into_iter().collect();
+        let initial = std::collections::HashMap::new();
+        let mut budget = 1000;
+        let (result, usage) = reserve_competing_words(&words, &[vec![0, 1]], &spelled, &mut budget, Some(&initial), None, &join_needs);
+        assert!(matches!(result.as_slice(), [ThreadReservation::Matched]));
+        assert!(usage.iter().any(|u| u.word == "w" && u.slot == 1), "the piece took its word from the other holder");
+        assert!(!usage.iter().any(|u| u.word == "w" && u.slot == 0), "the joined word's occurrence was spent");
     }
 
     #[test]
