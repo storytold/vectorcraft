@@ -3769,7 +3769,7 @@ fn lookup_prepares_only_requested_mounted_brushes() {
 }
 
 /// When a document tells a placed file's swatches from its own, the file's brushes link their
-/// colors as the rest of its art does: to a private name for a swatch only the file defines, and
+/// colors as the rest of its art does: to a free private name for a swatch only the file defines, and
 /// to none for a swatch the document defines differently. A library kept for the same file
 /// without that is not reused.
 #[test]
@@ -3816,6 +3816,7 @@ fn mounted_brushes_link_swatches_as_the_art_of_their_file() {
     stroke.brush = Some(name.clone());
     stroke.brush_placement = Some(Arc::from(p.key.as_str()));
     let own = "placed:brush-swatches/swatch/Own";
+    let mut taken = host.clone();
     for (doc, expected) in [(&mut host, [Some("Own"), Some("Clash"), Some("Same")]), (&mut separate, [Some(own), None, Some("Same")])] {
         doc.mount_placed_resources([p.clone()]);
         let expected = expected.map(|link| link.map(str::to_owned));
@@ -3824,6 +3825,18 @@ fn mounted_brushes_link_swatches_as_the_art_of_their_file() {
         assert_eq!(links(&library[&name]), expected);
     }
     assert!(host.mounted_brush_identity() != separate.mounted_brush_identity());
+
+    // A document with a swatch of that private name keeps it, and the brush links to the file's.
+    taken.swatches.push(spot(own, Color::WHITE));
+    taken.separate_placed_swatches();
+    taken.mount_placed_resources([p.clone()]);
+    let found = links(&BrushLookup::default().stroke(&taken, &stroke).unwrap());
+    let (_, library) = mounted_libraries(&taken).next().unwrap();
+    assert_eq!(links(&library[&name]), found);
+    let linked = found[0].as_deref().unwrap();
+    assert_ne!(linked, own);
+    assert_eq!(taken.swatch(linked), Some(&spot(linked, Color::BLACK)));
+    assert_eq!(taken.swatch(own), Some(&spot(own, Color::WHITE)));
 }
 
 #[test]

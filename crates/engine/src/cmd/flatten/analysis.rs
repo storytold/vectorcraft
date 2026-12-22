@@ -480,7 +480,7 @@ impl Scratch {
             }
         }
         let prepare = self.prepared_placements.insert(p.key.clone());
-        let links = PlacedSwatchLinks::new(&read.doc, &p.key, self.alias_swatches, |w| self.doc.swatch(&w.name).map(|ours| ours == w));
+        let links = PlacedSwatchLinks::new(&read.doc, &p.key, &self.doc, self.alias_swatches, |w| self.doc.swatch(&w.name).map(|ours| ours == w));
         if links.changes() {
             let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| links.relink(link);
             // Dependencies use this file's aliases and conflict policy too, never the mounted

@@ -3291,6 +3291,52 @@ fn flattening_a_placed_document_keeps_its_links_to_swatches_that_agree() {
     assert!(changed(&before, &picture(&s)) < 0.005);
 }
 
+/// Flattening gives a swatch that only the placed file defines a private name for a while. A swatch
+/// of the document that has such a name keeps its definition and the links of the document's art.
+#[test]
+fn flattening_a_placed_document_keeps_links_to_a_swatch_with_a_private_name() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-flatten-private-name");
+    let spot = |name: &str, c: Color| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true };
+    let linked = |w: &vectorcraft_color::Swatch| match &w.paint {
+        Paint::Solid { color, .. } => Paint::Solid { color: *color, swatch: Some(w.name.clone()), tint: 1.0 },
+        paint => panic!("not a solid color: {paint:?}"),
+    };
+    let gold = spot("Gold", Color::rgb8(200, 160, 30));
+    let src = dir.file("gold.vectorcraft");
+    strips_source(&src, std::slice::from_ref(&gold), &[linked(&gold)], 1.0);
+    for effect in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let own = spot(&format!("placed:{}/swatch/Gold", placed(&s, id).key), Color::rgb8(0, 80, 0));
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.swatches.push(own.clone());
+        let bar = d.alloc_id();
+        let look = Appearance::basic(linked(&own), Paint::None, 0.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::path(bar, shapes::rectangle(Rect::new(160.0, 100.0, 260.0, 110.0)), look)).unwrap();
+        if effect {
+            s.execute("effect.apply", &json!({"ids": [id.0], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
+        }
+        // It covers the right part of the bar and of the placed document.
+        let over = see_through_rect(&mut s, 240.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [bar.0, id.0, over], "balance": 100})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        assert!(!doc.has_placed(), "effect {effect}");
+        let mut links = std::collections::BTreeSet::new();
+        doc.walk(|n| {
+            for i in &n.appearance.items {
+                if let Paint::Solid { swatch: Some(name), .. } = i.paint() {
+                    links.insert(name.clone());
+                }
+            }
+        });
+        assert_eq!(links, [gold.name.clone(), own.name.clone()].into(), "effect {effect}");
+        assert_eq!(doc.swatch("Gold"), Some(&gold), "effect {effect}");
+        assert_eq!(doc.swatch(&own.name), Some(&own), "effect {effect}");
+    }
+}
+
 /// Art that a geometry effect or an envelope makes of a placed document keeps the links that the
 /// placed document's own art keeps: to a swatch only the file defines, which joins the document,
 /// and not to one the document defines differently. A Repeat, whose copies are placed documents,
@@ -3390,8 +3436,10 @@ fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_
     };
     let kinds = ["path", "symbol", "tile"];
     let made = ["own effect", "group effect", "envelope"];
-    for ((kind, made), nested) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| [(c, false), (c, true)]) {
-        let case = format!("{kind}, {made}, nested {nested}");
+    // Whether the file is placed in another placed file, and whether the document has a "Band" too.
+    let places = [(false, true), (true, true), (true, false)];
+    for ((kind, made), (nested, same_name)) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| places.map(|p| (c, p))) {
+        let case = format!("{kind}, {made}, nested {nested}, brush of that name {same_name}");
         let mut d = Document::new(100.0, 50.0);
         d.swatches.extend([spot("Gold", gold), spot("Mint", mint)]);
         // The brush is 40 pt across: gold along the first half of a stroke and mint along the other.
@@ -3422,12 +3470,12 @@ fn flattening_a_reshaped_placed_document_paints_its_strokes_with_the_brushes_of_
             write(&src, &vectorcraft_format::save_file(&outer.doc().unwrap().doc));
         }
         let mut s = session();
-        // The document has a Mint of its own, of another color, and in half of the cases a red brush
-        // named as the file's.
+        // The document has a Mint of its own, of another color, and may have a red brush named as the
+        // file's.
         let own = spot("Mint", Color::rgb8(0, 80, 0));
         let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         host.swatches.push(own.clone());
-        if !nested {
+        if same_name {
             let art = Node::path(host.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)), look(RED));
             vectorcraft_brush::store(host, &[band(art)]);
         }
