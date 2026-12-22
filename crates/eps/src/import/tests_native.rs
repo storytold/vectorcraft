@@ -10766,9 +10766,15 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
     let (plain, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
     assert!(matches!(plain.as_slice(), [(t, n)] if t == "Bang" && *n < styled[0].1), "{plain:?} {notes:?}");
     assert!(noted && crate::is_loss(crate::import::ai::TYPE_STYLE_UNREAD), "{notes:?}");
+    let drawn = drawn_look();
+    // If the rectangle is fully transparent, the type's lost style is noted.
+    let transparent = drawn.replace("0 0 1 0 k\n", "0 0 0 0 0 Xy\n0 0 1 0 k\n") + "0 1 0 0 0 Xy\n";
+    let (tag, noted, notes) = read("Made Up Effect", &transparent);
+    let (kept, paths) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
+    assert!(matches!(kept.as_slice(), [(t, _)] if t == "Bang") && paths == 2, "{kept:?} {paths} {notes:?}");
+    assert!(noted, "{notes:?}");
     // The style unread, its drawing beside the characters' copy, also as a compound path that the copy
     // is in: the drawing stays with the square, and there is nothing to note.
-    let drawn = drawn_look();
     let compound = drawn.replacen("u\n", "u\n*u\n", 1).replacen("f\nU\n", "f\n*U\nU\n", 1);
     for look in [drawn, compound] {
         let (tag, noted, notes) = read("Made Up Effect", &look);

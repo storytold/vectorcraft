@@ -993,7 +993,7 @@ impl<'a> Reader<'a> {
             // other type, carried the style's fills, strokes or effects, now left out. Which type
             // comes in is known once the slots are filled: an object around this one may still go
             // or stay, and a slot's story may be missing.
-            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
+            let lost = type_copies > 1 || (type_copies == 1 && !draws_shown(look));
             if lost {
                 let mut beside = vec![];
                 if type_copies == 1 {
@@ -1993,6 +1993,15 @@ fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && draws(c, hidden)),
         (NodeKind::Path { .. }, _) => paints,
         _ => true,
+    }
+}
+
+/// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups,
+/// regardless of `n`'s own opacity.
+fn draws_shown(n: &Node) -> bool {
+    match (&n.kind, n.children()) {
+        (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
+        _ => draws(n, &HashSet::new()),
     }
 }
 
