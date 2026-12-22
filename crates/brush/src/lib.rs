@@ -61,6 +61,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    pub fn takes_width_profile(&self) -> bool {
+        matches!(self, Self::Art(_) | Self::Pattern(_))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             BrushKind::Calligraphic(_) => "Calligraphic",
@@ -1902,12 +1906,9 @@ pub fn has_brush(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
 }
 
-/// Does `stroke` draw with a brush of `lib` (the document's [`library`])? [`stroke_pieces`] sizes
-/// brush art from the brush and the stroke weight and does not read the stroke's width profile, so
-/// the profile does not change what such a stroke draws. A stroke without a brush, or one that
-/// names a brush `lib` lacks, draws a plain stroke, which follows the profile.
+/// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
-    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
+    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
 }
 
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any

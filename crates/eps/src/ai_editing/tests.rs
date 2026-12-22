@@ -947,6 +947,52 @@ fn layers_have_fourteen_operands() {
     assert!(text.contains("%AI5_BeginLayer\n0 1 0 0 1 0 1 -1 10 200 30 0 70 0 Lb\n(Sub) Ln\n"), "{text}");
 }
 
+/// A template layer comes back as one, and an ordinary layer that is dimmed and doesn't print as an
+/// ordinary layer, at the top, as a sublayer and in a symbol's group.
+#[test]
+fn template_layers_are_told_from_dimmed_layers_that_do_not_print() {
+    let layers = |doc: &mut Document| -> Vec<Arc<Node>> {
+        let mut layer = |name: &str, dim: Option<u8>, is_template: bool| {
+            let square =
+                Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(solid(BRAND), Paint::None, 0.0));
+            let mut n = Node::layer(doc.alloc_id(), name, LayerColor::Preset(0));
+            if let NodeKind::Layer { template, printable, dim_images, children, .. } = &mut n.kind {
+                (*template, *printable, *dim_images) = (is_template, is_template, dim);
+                children.push(Arc::new(square));
+            }
+            Arc::new(n)
+        };
+        vec![layer("Notes", None, true), layer("Draft", Some(30), false)]
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let mut holder = Node::layer(doc.alloc_id(), "Holder", LayerColor::Preset(1));
+    *holder.children_mut().unwrap() = layers(&mut doc);
+    let held = layers(&mut doc);
+    let art = Arc::new(Node::group(doc.alloc_id(), held));
+    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+    doc.layers = layers(&mut doc);
+    doc.layers.push(Arc::new(holder));
+
+    let back = read_back(&doc);
+    let options = |roots: &[Arc<Node>]| {
+        let mut found = vec![];
+        for root in roots {
+            root.walk(&mut |n| {
+                if let NodeKind::Layer { template, printable, dim_images, .. } = n.kind
+                    && n.name.as_deref() != Some("Holder")
+                {
+                    found.push((n.name.clone().unwrap_or_default(), template, printable, dim_images));
+                }
+            });
+        }
+        found
+    };
+    let want = [("Notes".to_string(), true, false, Some(50)), ("Draft".to_string(), false, false, Some(30))];
+    assert_eq!(options(&back.layers[..2]), want, "at the top");
+    assert_eq!(options(&back.layers[2..]), want, "sublayers");
+    assert_eq!(options(std::slice::from_ref(&back.symbols[0].art)), want, "in a symbol");
+}
+
 #[test]
 fn layers_are_named_as_xml_ids_after_their_names() {
     let mut doc = sample();
@@ -1875,6 +1921,196 @@ fn a_layer_with_crop_marks_keeps_its_art_and_gets_the_marks() {
         let marks = members[1].visual_bounds().unwrap();
         assert!(marks.x0 < at.x0 - 1.0 && marks.x1 > at.x1 + 1.0, "clipping {clipping}: {marks:?}");
     }
+}
+
+/// A layer dressed by `look` (red `fill`, or a Transform effect with those params) that holds a
+/// green square and the template sublayer `Notes`, which holds a blue square when `drawn`.
+fn dressed(doc: &mut Document, look: Option<serde_json::Value>, drawn: bool) -> Node {
+    let mut square = |r: Rect, c: Color| Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(solid(c), Paint::None, 0.0));
+    let green = square(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+    let blue = square(Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+    let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+        *template = true;
+        children.extend(drawn.then(|| Arc::new(blue)));
+    }
+    let mut art = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+    *art.children_mut().unwrap() = vec![Arc::new(green), Arc::new(notes)];
+    match look {
+        None => art.appearance.set_fill(solid(Color::rgb(1.0, 0.0, 0.0))),
+        Some(params) => art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }),
+    }
+    art
+}
+
+/// The boxes of the paths in `n` that print, in order, to a hundredth of a point, and the layers
+/// that don't print.
+fn printed_boxes(n: &Arc<Node>) -> (Vec<[i64; 4]>, Vec<Arc<Node>>) {
+    fn walk(n: &Arc<Node>, boxes: &mut Vec<[i64; 4]>, kept: &mut Vec<Arc<Node>>) {
+        if matches!(n.kind, NodeKind::Layer { printable: false, .. }) {
+            return kept.push(n.clone());
+        }
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            boxes.push([b.x0, b.y0, b.x1, b.y1].map(|v| (v * 100.0).round() as i64));
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, boxes, kept);
+        }
+    }
+    let (mut boxes, mut kept) = (vec![], vec![]);
+    walk(n, &mut boxes, &mut kept);
+    (boxes, kept)
+}
+
+/// A layer's own fill and geometry effects are written as the pages draw them, without the art of
+/// its template sublayers, on the layers and in a symbol's art. The template sublayer keeps its art.
+#[test]
+fn a_layers_appearance_is_written_without_its_template_sublayers() {
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    let copies = serde_json::json!({"moveH": 5, "copies": 2});
+    // Each look and the template's blue square as the canvas shows it: in its place, scaled about the
+    // center of all the layer's art, (45, 35), and the copy farthest from the original.
+    let looks = [(None, [6000, 4000, 8000, 6000]), (Some(half), [5250, 3750, 6250, 4750]), (Some(copies), [7000, 4000, 9000, 6000])];
+    for (look, blue) in looks {
+        for in_symbol in [false, true] {
+            let read = |drawn: bool| {
+                let mut doc = Document::new(100.0, 80.0);
+                let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+                if in_symbol {
+                    doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art });
+                } else {
+                    doc.layers = vec![art];
+                }
+                let back = read_back(&doc);
+                printed_boxes(if in_symbol { &back.symbols[0].art } else { &back.layers[0] })
+            };
+            let ((boxes, kept), (without, _)) = (read(true), read(false));
+            assert_eq!(boxes, without, "{look:?}, in a symbol {in_symbol}: the art that prints");
+            if look.is_none() {
+                let green = [1000, 1000, 3000, 3000];
+                assert_eq!(boxes, [green, green], "in a symbol {in_symbol}: the layer's fill and the square");
+            }
+            let [notes] = kept.as_slice() else { panic!("{look:?}, in a symbol {in_symbol}: {} layers that don't print", kept.len()) };
+            assert!(notes.is_template() && notes.visible && notes.name.as_deref() == Some("Notes"), "{look:?}, in a symbol {in_symbol}");
+            let held: Vec<_> = notes.children().unwrap().iter().flat_map(|c| printed_boxes(c).0).collect();
+            assert_eq!(held, [blue], "{look:?}, in a symbol {in_symbol}: the template's art");
+        }
+    }
+}
+
+/// A layer with a fill or an effect inside a template layer, also one that is itself in a filled
+/// layer: its own template sublayer keeps its art, and the layer's appearance is baked without it.
+#[test]
+fn template_sublayers_inside_a_template_layer_keep_their_art() {
+    /// The boxes of the paths in `n`, in order: those outside the layer `Notes`, then those in it.
+    fn boxes(n: &Node, in_notes: bool, found: &mut [Vec<[f64; 4]>; 2]) {
+        let in_notes = in_notes || n.name.as_deref() == Some("Notes");
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            found[usize::from(in_notes)].push([b.x0, b.y0, b.x1, b.y1]);
+        }
+        for c in n.children().into_iter().flatten() {
+            boxes(c, in_notes, found);
+        }
+    }
+    let half = serde_json::json!({"scaleH": 50, "scaleV": 50});
+    // The template layer inside a layer that a Transform effect scales keeps its art together.
+    let mut doc = Document::new(100.0, 80.0);
+    let art = Arc::new(dressed(&mut doc, None, true));
+    let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+    if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+        (*children, *template) = (vec![art], true);
+    }
+    let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+    around.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: half.clone(), visible: true });
+    *around.children_mut().unwrap() = vec![Arc::new(outer)];
+    doc.layers = vec![Arc::new(around)];
+    let mut found = [vec![], vec![]];
+    boxes(&baked(&doc).unwrap().layers[0], false, &mut found);
+    // The green square comes before the layer's fill, which also paints the shape of the blue one.
+    let (green, blue) = (found[0].first().unwrap(), found[1].last().unwrap());
+    let apart = [blue[0] - green[0], blue[1] - green[1]];
+    assert!((apart[0] - 25.0).abs() < 1e-6 && (apart[1] - 15.0).abs() < 1e-6, "the squares at half their distance: {apart:?}");
+
+    for (look, in_filled) in [(None, false), (Some(half.clone()), false), (None, true), (Some(half), true)] {
+        let [[art, notes], [without, empty]] = [true, false].map(|drawn| {
+            let mut doc = Document::new(100.0, 80.0);
+            let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+            let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+            if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+                (*children, *template) = (vec![art], true);
+            }
+            if in_filled {
+                let mut around = Node::layer(doc.alloc_id(), "Around", LayerColor::Preset(0));
+                around.appearance.set_fill(solid(Color::rgb(1.0, 1.0, 0.0)));
+                *around.children_mut().unwrap() = vec![Arc::new(outer)];
+                outer = around;
+            }
+            doc.layers = vec![Arc::new(outer)];
+            let baked = baked(&doc).unwrap();
+            let mut found = [vec![], vec![]];
+            boxes(&baked.layers[0], false, &mut found);
+            found
+        });
+        assert!(!art.is_empty(), "{look:?}, in a filled layer {in_filled}: the layer's art");
+        assert_eq!(art, without, "{look:?}, in a filled layer {in_filled}: the layer's appearance");
+        assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}, in a filled layer {in_filled}: the template sublayer's art");
+        // The Transform scales the square about the center of all the layer's art, (45, 35).
+        let blue = if look.is_none() { [60.0, 40.0, 80.0, 60.0] } else { [52.5, 37.5, 62.5, 47.5] };
+        assert_eq!(notes, [blue], "{look:?}, in a filled layer {in_filled}: the template sublayer's square");
+    }
+}
+
+/// The template sublayer of a filled layer keeps its art inside an Intertwine object, whose members keep
+/// their order.
+#[test]
+fn a_template_sublayer_in_an_intertwine_object_keeps_its_art() {
+    let mut doc = Document::new(100.0, 80.0);
+    let mut art = dressed(&mut doc, None, true);
+    let members = std::mem::take(art.children_mut().unwrap());
+    let ids: Vec<NodeId> = members.iter().map(|n| n.id).collect();
+    let twined = Node::new(doc.alloc_id(), NodeKind::Intertwine { children: members });
+    let id = twined.id;
+    art.children_mut().unwrap().push(Arc::new(twined));
+    doc.layers = vec![Arc::new(art)];
+    let baked = baked(&doc).unwrap();
+    let held = baked.node(id).unwrap().children().unwrap();
+    assert_eq!(held.iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    assert!(held[1].is_template() && held[1].visible, "the template sublayer");
+    let art: Vec<_> = held[1].children().unwrap().iter().map(|n| n.geometric_bounds()).collect();
+    assert_eq!(art, [Some(Rect::new(60.0, 40.0, 80.0, 60.0))], "the template sublayer's art");
+}
+
+/// The objects of a template sublayer that is put back have ids that no other object has, and the
+/// layers of a template layer beside it, a hidden one without art included, stay.
+#[test]
+fn template_sublayers_put_back_keep_the_ids_apart() {
+    let template = |doc: &mut Document, visible: bool, held: Vec<Arc<Node>>| {
+        let mut n = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(2));
+        n.visible = visible;
+        if let NodeKind::Layer { children, template, .. } = &mut n.kind {
+            (*children, *template) = (held, true);
+        }
+        Arc::new(n)
+    };
+    let mut doc = Document::new(100.0, 80.0);
+    let art = dressed(&mut doc, Some(serde_json::json!({"moveH": 5, "copies": 2})), true);
+    let notes = art.children().unwrap()[1].id;
+    let empty = template(&mut doc, false, vec![]);
+    let beside = template(&mut doc, true, vec![empty.clone()]);
+    doc.layers = vec![Arc::new(art), beside.clone()];
+    let baked = baked(&doc).unwrap();
+    let (mut ids, mut objects, mut templates) = (HashSet::new(), 0, vec![]);
+    baked.walk(|n| {
+        ids.insert(n.id);
+        objects += 1;
+        if n.is_template() {
+            templates.push((n.id, n.visible));
+        }
+    });
+    assert_eq!(ids.len(), objects);
+    assert_eq!(templates, [(notes, true), (beside.id, true), (empty.id, false)]);
 }
 
 #[test]
@@ -3498,6 +3734,97 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{:?}", out.warnings);
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
+}
+
+/// A symbol instance in a pattern's tile is measured by its symbol's art: the pattern is written as
+/// a definition when that art is within the tile, and as its tiles when it reaches past it or when
+/// the instance adds a stroke that does.
+#[test]
+fn a_pattern_with_an_instance_is_defined_only_when_the_symbols_art_fits_the_tile() {
+    let fits = Rect::new(0.0, 0.0, 25.0, 25.0);
+    for (art, stroked, defined) in [(fits, false, true), (Rect::new(-10.0, -10.0, 40.0, 10.0), false, false), (fits, true, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let leaf = square(&mut doc, art, Color::rgb(1.0, 0.0, 0.0));
+        doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+        let mut placed = instance(&mut doc, "Leaf", Affine::translate((15.0, 15.0)));
+        if stroked {
+            let stroke = Some(solid(Color::rgb(0.0, 0.0, 1.0)));
+            placed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke, ..Default::default() }];
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), defined, "{art:?} {stroked}");
+        if !defined {
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{art:?} {stroked}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{art:?} {stroked}: {:?}", out.warnings);
+            let red = paint(&solid(Color::rgb(1.0, 0.0, 0.0)));
+            let mut found = false;
+            read_back(&doc).walk(|n| found |= n.appearance.items.iter().any(|i| paint(i.paint()) == red));
+            assert!(found, "{art:?} {stroked}: the tiles' red art is missing");
+        }
+    }
+}
+
+/// A brushed stroke in a pattern's tile, drawn there or in a symbol's art, is measured by its
+/// brush's art: the pattern is written as a definition when that art is within the tile, and as its
+/// tiles when it reaches past it, even when the brushed stroke is a hidden group member.
+#[test]
+fn a_pattern_with_a_brushed_stroke_is_defined_only_when_the_brushs_art_fits_the_tile() {
+    for (size, in_symbol, hidden) in [(10.0, false, false), (60.0, false, false), (10.0, true, false), (60.0, true, false), (60.0, false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = square(&mut doc, Rect::new(0.0, 0.0, size, size), LEAF);
+        let scatter = vectorcraft_brush::Scatter {
+            art,
+            size: (100.0, 100.0),
+            spacing: (50.0, 50.0),
+            scatter: (0.0, 0.0),
+            rotation: (0.0, 0.0),
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        };
+        let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let look = Appearance::basic(Paint::None, solid(Color::BLACK), 1.0);
+        let mut drawn = Node::path(doc.alloc_id(), shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), look);
+        drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+        if in_symbol {
+            doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(drawn), dynamic: false });
+            drawn = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        }
+        if hidden {
+            drawn.visible = false;
+            drawn = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), size == 10.0, "{size} {in_symbol} {hidden}");
+        if size != 10.0 {
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{size} {in_symbol} {hidden}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{size} {in_symbol} {hidden}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let art = back.layers[0].children().unwrap();
+            assert!(
+                matches!(art.as_slice(), [n] if matches!(&n.kind, NodeKind::Group { children, .. } if children.len() > 1)),
+                "{size} {in_symbol} {hidden}: {art:?}"
+            );
+            if !hidden {
+                let leaf = paint(&solid(LEAF));
+                let mut found = false;
+                back.walk(|n| found |= n.appearance.items.iter().any(|i| paint(i.paint()) == leaf));
+                assert!(found, "{size} {in_symbol}: the tiles' brush art is missing");
+            }
+        }
+    }
 }
 
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
@@ -6595,14 +6922,17 @@ fn type_that_keeps_a_postscript_name_is_written_under_it() {
     let kept: Vec<(&str, &str, Option<&str>)> =
         t.runs.iter().map(|r| (r.text.as_str(), r.style.font_family.as_str(), r.style.font_postscript.as_deref())).collect();
     assert_eq!(kept, [("Kept", "Keptsave Ink", Some("KeptsaveInk-Regular")), ("Own", "Keptsave Ink", None)]);
-    // A kept name the reader doesn't keep again (its family isn't installed here) is reported lost.
+    // A kept name in a family that isn't installed is kept again when the family and style don't give
+    // it back; one that they do, which the reader doesn't keep, is reported lost.
     let mut lost = runs_doc(&[("Lost", "Keptlost Ink", None)]);
     let lossy = |d: &Document| export_ai_editing(d, &opts()).unwrap().warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES);
     assert!(!lossy(&lost), "without a kept name");
-    let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
-    let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-    t.runs[0].style.font_postscript = Some("KeptlostInk-Regular".into());
-    assert!(lossy(&lost), "with a kept name the reader drops");
+    for (name, dropped) in [("KeptlostInk-Regular", false), ("KeptlostInk", true)] {
+        let n = Arc::make_mut(&mut Arc::make_mut(&mut lost.layers[0]).children_mut().unwrap()[0]);
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.font_postscript = Some(name.into());
+        assert_eq!(lossy(&lost), dropped, "with the kept name {name}");
+    }
     // Type with Variable Font settings is written in the face it is drawn in, and the kept name is
     // reported lost.
     let n = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
@@ -16632,8 +16962,8 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, start points, a kept contour start other than the one
-/// the keys match best (a kept start that is the best one comes back live), an opacity mask, an
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
@@ -16691,6 +17021,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("live", Box::new(live)),
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
+        ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),

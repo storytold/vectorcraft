@@ -693,6 +693,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "symbol.unused",
     "symbol.update",
     "text.areaOptions",
+    "text.compareFonts",
     "text.convertListToText",
     "text.create",
     "text.createInPath",
@@ -704,6 +705,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "text.glyphAlternates",
     "text.glyphCategories",
     "text.insertInline",
+    "text.keepFont",
     "text.missingFonts",
     "text.replaceFont",
     "text.reshapeArea",
@@ -833,4 +835,6 @@ pub(super) const DENIED: &[&str] = &[
     "threeD.bevels.edit",
     "threeD.bevels.list",
     "type.compositeFonts.set",
+    "type.mojikumiSets.list",
+    "type.mojikumiSets.set",
 ];

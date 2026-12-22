@@ -43,6 +43,7 @@ impl Kind {
                 let mut attrs = s.attrs.clone();
                 if self == Kind::Para {
                     kinsoku_pair(&mut attrs);
+                    mojikumi_pair(&mut attrs);
                 }
                 Some(attrs)
             }
@@ -55,6 +56,8 @@ impl Kind {
 /// The two keys of Kinsoku Set: a built-in set (`kinsoku`) and a custom set (`kinsoku_set`), which
 /// goes with Hard.
 const KINSOKU: [&str; 2] = ["kinsoku", "kinsoku_set"];
+const MOJIKUMI: [&str; 2] = ["mojikumi", "mojikumi_set"];
+const PARAGRAPH_SETS: [[&str; 2]; 2] = [KINSOKU, MOJIKUMI];
 
 /// Paragraph style attributes `attrs` with Kinsoku Set as one attribute: one that gives only
 /// `kinsoku` gets no custom set, and one that gives only `kinsoku_set` gets Hard beside it.
@@ -67,6 +70,20 @@ fn kinsoku_pair(attrs: &mut Map<String, Value>) {
             attrs.insert(KINSOKU[0].into(), json!(vectorcraft_doc::Kinsoku::Hard));
         }
         _ => {}
+    }
+}
+
+/// A preset and a custom Mojikumi set replace each other. A style with a custom set keeps its base
+/// preset beside it, while a preset-only style clears the existing custom set when it is applied.
+fn mojikumi_pair(attrs: &mut Map<String, Value>) {
+    if let Some(set) = attrs.get(MOJIKUMI[1]) {
+        if !attrs.contains_key(MOJIKUMI[0])
+            && let Some(base) = set.get("base").cloned()
+        {
+            attrs.insert(MOJIKUMI[0].into(), base);
+        }
+    } else if attrs.contains_key(MOJIKUMI[0]) {
+        attrs.insert(MOJIKUMI[1].into(), Value::Null);
     }
 }
 
@@ -336,8 +353,8 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
     // Starts from every key `cur` writes, so values no style sets (a glyph choice) are kept.
     let Some(mut m) = to_map(cur) else { return cur.clone() };
     m.extend(attrs(cur));
-    let pair = |m: &Map<String, Value>| KINSOKU.map(|k| m.get(k).cloned());
-    let own = pair(&m);
+    let pair = |m: &Map<String, Value>, keys: [&str; 2]| keys.map(|k| m.get(k).cloned());
+    let own = PARAGRAPH_SETS.map(|keys| pair(&m, keys));
     for (k, v) in new {
         if m.get(k) == old.get(k).or_else(|| old_base.get(k)) {
             m.insert(k.clone(), v.clone());
@@ -351,19 +368,21 @@ fn restyle<T: Serialize + DeserializeOwned + Clone>(
             m.insert(k.clone(), base_value.clone());
         }
     }
-    // Kinsoku Set's two keys change together: a paragraph whose Kinsoku Set is not the old
-    // style's keeps its own.
-    let has = |m: &Map<String, Value>| KINSOKU.iter().any(|k| m.contains_key(*k));
-    if has(old) || has(new) {
-        let follows = pair(if has(old) { old } else { old_base }) == own;
+    // A paragraph's preset and custom set change together, unless the paragraph overrides its style.
+    for (keys, own) in PARAGRAPH_SETS.into_iter().zip(own) {
+        let has = |m: &Map<String, Value>| keys.iter().any(|&k| m.contains_key(k));
+        if !has(old) && !has(new) {
+            continue;
+        }
+        let follows = pair(if has(old) { old } else { old_base }, keys) == own;
         let to = if !follows {
             own
         } else if has(new) {
-            pair(new)
+            pair(new, keys)
         } else {
-            pair(base)
+            pair(base, keys)
         };
-        for (k, v) in KINSOKU.into_iter().zip(to) {
+        for (k, v) in keys.into_iter().zip(to) {
             match v {
                 Some(v) => m.insert(k.to_string(), v),
                 None => m.remove(k),
@@ -731,18 +750,24 @@ fn attrs_param(d: &Document, p: &Value, kind: Kind, verb: &str, kept: Option<&Ma
                         st.kinsoku_set =
                             Some(found.ok_or_else(|| bad(&c, format!("`kinsoku_set`: the document has no Kinsoku set named `{name}`")))?);
                     }
+                    if let Some(set) = &st.mojikumi_set
+                        && kept.and_then(|k| k.get("mojikumi_set")) != m.get("mojikumi_set")
+                    {
+                        let name = set.name.to_lowercase();
+                        let found = d.mojikumi_sets.iter().find(|candidate| candidate.name.to_lowercase() == name);
+                        let found = found.ok_or_else(|| bad(&c, format!("`mojikumi_set`: the document has no Mojikumi set named `{}`", set.name)))?;
+                        st.mojikumi = found.base;
+                        st.mojikumi_set = Some(std::sync::Arc::new(found.clone()));
+                    }
                     para_attrs(&st)
                 }
             };
             let mut out: Map<String, Value> = m.keys().filter_map(|k| full.get(k).map(|v| (k.clone(), v.clone()))).collect();
-            // A paragraph style giving one key of Kinsoku Set keeps both, so applying it replaces a
-            // paragraph's custom set or built-in set.
+            // A style giving one key of a set keeps both, so application replaces the active set.
             if kind == Kind::Para {
-                for k in KINSOKU {
-                    if KINSOKU.iter().any(|g| m.contains_key(*g))
-                        && let Some(v) = full.get(k)
-                    {
-                        out.insert(k.into(), v.clone());
+                for keys in PARAGRAPH_SETS {
+                    if keys.iter().any(|&key| m.contains_key(key)) {
+                        out.extend(keys.into_iter().filter_map(|key| full.get(key).map(|value| (key.into(), value.clone()))));
                     }
                 }
             }

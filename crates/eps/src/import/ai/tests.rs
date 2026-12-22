@@ -7,8 +7,10 @@ use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, Unit};
+use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
+use crate::import::tests_native::cut_art;
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -1249,6 +1251,75 @@ fn a_pattern_whose_art_starts_with_a_dash_array_is_read() {
     let def = format!("%AI3_BeginPattern: (Dash)\n(Dash) 0 0 8 8 []0 d\n{}f\nE\n%AI3_EndPattern\n", rect_path(0.0, 0.0, 8.0, 8.0));
     let s = read_ok(&format!("{def}{}", layer("")));
     assert_eq!(s.doc.pattern("Dash").map(|p| p.art.len()), Some(1));
+}
+
+/// A definition's tile masks its art (#13838): a black square past the tile's right edge isn't drawn
+/// over the orange square of the next tile, in either form of a definition. The pattern draws as
+/// the one without the black square does, whose art stays as it is, and still does once saved, as a
+/// definition again, and reopened.
+#[test]
+fn a_definitions_art_past_its_tile_is_not_drawn_over_the_next_tile() {
+    let filled = format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 200.0, 80.0));
+    let operators = |past: &str| {
+        let pattern = format!(
+            "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 40 40\n%_0 A\n%_0 0 m\n%_40 0 L\n%_40 40 L\n%_0 40 L\n%_n\n\
+             %_0 .5 1 0 k\n%_10 10 m\n%_30 10 L\n%_30 30 L\n%_10 30 L\n%_f\n{past}E\n%AI3_EndPattern\n"
+        );
+        read_ok(&format!("{pattern}{}", layer(&filled))).doc
+    };
+    let version_7 = |past: &str| {
+        let layers = format!("(0 O 0 R 0 .5 1 0 k 0 0 0 1 K) @\n(\r5 5 m\r15 5 L\r15 15 L\r5 15 L\rf\r) &\n{past}");
+        pattern_read7(&pattern7("Dots", &layers), &pattern_layer7("Art", &filled)).doc
+    };
+    let black = "%_0 0 0 1 k\n%_40 0 m\n%_80 0 L\n%_80 40 L\n%_40 40 L\n%_f\n";
+    let black_7 = "(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r20 0 m\r40 0 L\r40 20 L\r20 20 L\rf\r) &\n";
+    let forms = [("operators", operators(""), operators(black), (60, 80)), ("version 7", version_7(""), version_7(black_7), (30, 90))];
+    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0) };
+    for (form, plain, past, (x, y)) in forms {
+        let plain_art = &plain.pattern("Dots").unwrap().art;
+        assert!(plain_art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{form}: {plain_art:#?}");
+        assert_eq!(cut_art(past.pattern("Dots").unwrap()).len(), plain_art.len() + 1, "{form}");
+        let want = render_artboard(&plain);
+        let orange = want.over_white(x, y);
+        assert!(orange[0] > 200 && orange[2] < 100, "{form}: {orange:?}");
+        assert!(diff(&want, &render_artboard(&past)).max <= 2, "{form}");
+
+        let (private, _) = crate::ai_editing::private_data(&past, &opts).unwrap();
+        let program = crate::ai_editing::export_ai_editing(&past, &opts).unwrap().program;
+        assert!(String::from_utf8_lossy(&program).contains("%AI3_BeginPattern: (Dots)"), "{form}: a definition");
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        cut_art(back.pattern("Dots").unwrap());
+        assert!(diff(&want, &render_artboard(&back)).max <= 2, "{form}, saved and reopened");
+    }
+}
+
+/// Hidden art, including a hidden member of a group, must stay within the tile when shown.
+#[test]
+fn a_definitions_hidden_art_past_its_tile_is_cut_at_the_edge() {
+    let inside = format!("{RED}{}f\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let outside = format!("1 Xw\n{}f\n0 Xw\n", rect_path(12.0, 2.0, 18.0, 8.0));
+    for grouped in [false, true] {
+        let art = if grouped { format!("u\n{inside}{outside}U\n") } else { format!("{inside}{outside}") };
+        let pattern = format!("%AI3_BeginPattern: (P)\n(P) 0 0 10 10\n0 A\n0 Xw\n{art}E\n%AI3_EndPattern\n");
+        let doc = read_ok(&format!("{pattern}{}", layer(""))).doc;
+        let cut = cut_art(doc.pattern("P").unwrap());
+        let members = if grouped { cut[0].children().unwrap().as_slice() } else { cut };
+        assert_eq!(members.len(), 2);
+        assert!(members[0].visible && !members[1].visible);
+    }
+}
+
+/// The tile cuts the paint of its art's strokes too: a 4-point line down x = 1 of a 20-point tile
+/// paints up to x = 3, and nothing at the right edge of the tile before it.
+#[test]
+fn a_definitions_stroke_past_its_tile_is_cut_at_the_edge() {
+    let pattern =
+        "%AI3_BeginPattern: (Rules)\n(Rules) 0 0 20 20\n0 A\n0 Xw\n0 0 0 1 K\n0 J 0 j 4 w 4 M []0 d\n1 0 m\n1 20 L\nS\nE\n%AI3_EndPattern\n";
+    let filled = format!("(Rules) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 200.0, 80.0));
+    let doc = read_ok(&format!("{pattern}{}", layer(&filled))).doc;
+    let image = render_artboard(&doc);
+    assert!(image.over_white(21, 50)[0] < 100, "the line: {:?}", image.over_white(21, 50));
+    assert_eq!(image.over_white(39, 50), [255; 3], "the line of the next tile");
 }
 
 /// Editing data in the version 7 form: `%AI5_FileFormat 2.0`, the art size around the template
@@ -6352,6 +6423,9 @@ fn legacy_manual_pair_kerning_is_kept() {
     // Inside a run, the character before it takes the value alone.
     let runs = legacy_kerning(&point_type("(WAVE) Tx\n0 50 Tk", "S"));
     assert_eq!(runs, [(s("WAV"), None, 0.0), (s("E"), Some(50.0), 0.0), (s("S"), None, 0.0)]);
+    // A kanji and its variation selector take the kerning together.
+    let art = point_type("(\\223\\372\\214\\256) Tx\n0 50 Tk", "A").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+    assert_eq!(legacy_kerning(&art), [(s("日"), None, 0.0), (s("鍵\u{e0100}"), Some(50.0), 0.0), (s("A"), None, 0.0)]);
     // `autoKern` 1 gives the pair the automatic kerning, whatever its value.
     let runs = legacy_kerning(&point_type("0 TA\n(AV) Tx\n1 -50 Tk", "A"));
     assert_eq!(runs, [(s("A"), Some(0.0), 0.0), (s("V"), None, 0.0), (s("A"), Some(0.0), 0.0)]);
@@ -8032,6 +8106,67 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     assert_ne!(paths[0].id, paths[1].id);
 }
 
+/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
+/// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
+/// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
+/// placed file that shows only its preview.
+#[test]
+fn art_that_loses_its_mixed_inks_is_noted() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let foreign_pdf = |inks: &str, resources: &str, content: &str| {
+        let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
+        let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
+        let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+        pdf_with(&[page], &[function], None)
+    };
+    let foreign = |pdf: &[u8]| {
+        let data = ascii85_comment_lines(pdf);
+        layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
+    };
+    let solid = |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
+    // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
+    // the art is placed.
+    let gradient = |inks: &str, from: &str, to: &str| {
+        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
+        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
+        let pdf = foreign_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q");
+        let r = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)), "{inks} {from} to {to}: {:?}", r.warnings);
+        foreign(&pdf)
+    };
+    let mesh = |other: &str| {
+        let corners: String =
+            [(0, 0), (0, 40), (40, 40), (40, 0)].iter().map(|(x, y)| format!("%_[{other} 0.5 1 {x} {y} {x} {y} 1 {x} {y} 1] /N X#\n")).collect();
+        let inks = "[1 0 0 0 /DeviceCMYK (Harbor) /Separation] [0 1 0 0 /DeviceCMYK (Berry) /Separation] 2 /NChannel";
+        format!("/Mesh X!\n%_[{inks}] /CS X#\n%_[0 0] /P X#\n{corners}%_0 /E X#\n/End X!\n")
+    };
+    let pattern = |art: &str| format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 40 40\n%_0 A\n%_0 Xw\n%_0 Ae\n{art}E\n%AI3_EndPattern\n{}", layer(""));
+    let symbol = |art: &str| format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Patch", art, 5)), layer(""));
+    let brush = |art: &str, kept: bool| {
+        let object = if kept { plugin_object(ART_BRUSH, "Ribbon", RIBBON) } else { String::new() };
+        format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{art}%AI8_EndBrushPattern\n{object}{}", layer(""))
+    };
+    for (what, body, other) in [
+        ("a placed PDF", solid("0.5 1"), solid("0 1")),
+        ("a placed PDF's gradient between inks", gradient("/Harbor /Berry", "1 0", "0 1"), gradient("/Harbor /Berry", "0 0", "0 1")),
+        ("a placed PDF's gradient over a plate", gradient("/Cyan /Harbor", "0.3 0.5", "0.3 1"), gradient("/Cyan /Harbor", "0 0.5", "0 1")),
+        ("a mesh", layer(&mesh("0.5")), layer(&mesh("0"))),
+        ("a pattern's mesh", pattern(&mesh("0.5")), pattern(&mesh("0"))),
+        ("a symbol's mesh", symbol(&mesh("0.5")), symbol(&mesh("0"))),
+        ("a brush's mesh", brush(&mesh("0.5"), true), brush(&mesh("0.5"), false)),
+    ] {
+        let r = read_ok(&body);
+        assert!(r.mixed_inks, "{what}: {:?} {:?}", r.warnings, r.doc);
+        assert!(!read_ok(&other).mixed_inks, "{what}");
+    }
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    let r = read(&placed(true, "[5 0 0 -5 0 200]", "/pics/shape.eps", Some(&preview), "")).unwrap();
+    assert!(r.mixed_inks, "a placed file showing its preview: {:?}", r.warnings);
+    let (_, _, _, r) = one_placed(&placed_eps_file(&red_eps(80, 50, "\n")));
+    assert!(!r.mixed_inks, "a placed EPS with included bytes: {:?}", r.warnings);
+}
+
 /// The usual placement, `/RTransform` `1 0 0 -1 …`, doesn't mirror (with the origin's flip its
 /// determinant is positive), so the art shows upright, as the file's own PDF part draws it: the
 /// PDF's top (red) at the top. Bounds
@@ -8917,14 +9052,15 @@ fn assert_blue_square(node: &Node) {
 }
 
 /// An object in a pattern's art with an art style the file defines comes in as itself, as in a
-/// symbol's art, whichever section comes first.
+/// symbol's art, whichever section comes first. Its drop shadow reaches past the tile, which cuts
+/// it.
 #[test]
 fn an_object_in_a_patterns_art_with_a_style_this_reads_comes_in_as_itself() {
     let pattern = format!("%AI3_BeginPattern: (P)\n(P) 0 0 10 10\n0 A\n0 Xw\n{}E\n%AI3_EndPattern\n", styled_square("Blue"));
     for body in [format!("{ART_STYLES}{pattern}{}", layer("")), format!("{pattern}{ART_STYLES}{}", layer(""))] {
         let r = read_ok(&body);
         let def = r.doc.pattern("P").unwrap_or_else(|| panic!("{:?} {:?}", r.unread, r.warnings));
-        let [square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+        let [square] = cut_art(def) else { panic!("{:#?}", def.art) };
         assert_blue_square(square);
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     }
@@ -8937,7 +9073,7 @@ fn an_object_in_a_version_7_patterns_tile_with_a_style_this_reads_comes_in_as_it
     let layers = format!("(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r{tile}) &\n");
     let s = pattern_read7(&format!("{ART_STYLES}{}", pattern7("Grid", &layers)), &pattern_layer7("Art", ""));
     let def = s.doc.pattern("Grid").unwrap_or_else(|| panic!("{:?} {:?}", s.unread, s.warnings));
-    let [square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+    let [square] = cut_art(def) else { panic!("{:#?}", def.art) };
     assert_blue_square(square);
 }
 
@@ -10341,6 +10477,21 @@ fn a_styled_object_inside_a_drawn_look_survives_it() {
     assert_eq!(fill(&inner[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
     let shadow = &inner[0].appearance.effects[0];
     assert_eq!((shadow.id.as_str(), shadow.params["x"].as_f64(), shadow.params["y"].as_f64()), ("stylize.dropShadow", Some(3.0), Some(4.0)));
+}
+
+#[test]
+fn a_styled_compound_path_inside_a_drawn_look_keeps_its_subpaths() {
+    // GUARDS: the compound path survived the enclosing look's strip, but its subpaths, also read on
+    // `%_` lines, were removed.
+    let ring = format!("*u\n{}f\n{}f\n*U\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(3.0, 3.0, 7.0, 7.0));
+    let hidden_ring = ring.trim_end().replace('\n', "\n%_");
+    let art_ = format!("0 Ae\nu\n0 Ae\nu\n{RED}{ring}U\n%_{hidden_ring}\n1 (Blue) XW\nU\n%_0 Ae\n%_u\n%_{hidden_ring}\n%_U\n1 (Outer) XW\n");
+    let r = read_ok(&format!("{ART_STYLES}{}", layer(&art_)));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("one drawn look: {a:#?}") };
+    let [object] = look.children().unwrap().as_slice() else { panic!("the styled object alone: {look:#?}") };
+    assert!(matches!(&object.kind, NodeKind::Compound { children, .. } if children.len() == 2), "{object:#?}");
+    assert_eq!(fill(object).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
 }
 
 /// An object whose style's Drop Shadow has Darkness (`csrc` 1, `dark` 50) comes in as itself with

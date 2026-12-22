@@ -22,8 +22,8 @@ const MOST: f64 = MAX_COORD;
 /// The room left past what a definition gives, for flattened curves and rounded sizes.
 const SLACK: f64 = 8.0;
 
-/// The largest tangent of half the turn at a corner that gets an automatic corner tile: sharper
-/// turns get none (`warp::auto_corner`), as `1 + cos(turn)` is below 1e-3 there.
+/// The largest tangent of half the turn that corner tiles are placed by. A sharper turn, where
+/// `1 + cos(turn)` is below 1e-3, gets no automatic corner tile and moves other tiles no farther.
 const SHARPEST: f64 = 44.73;
 
 /// Art holding symbols nested this many deep adds no more room.
@@ -83,7 +83,8 @@ impl Room {
 
 /// How far brush art can paint past the visual box of `n`, when `n` has a visible brushed stroke
 /// with a paint: what the definitions of its brushes give ([`room`]), and at least `16 × w + 8`,
-/// where `w` is the widest stroke of `n` (at least 1). 0 when it has none, as a brushed stroke
+/// where `w` is the widest stroke of `n` (at least 1), at the widest its width profile makes it
+/// when its brush follows the profile. 0 when it has none, as a brushed stroke
 /// without a paint draws no brush art. Drawable type-path strokes count too. A brush the document
 /// lacks draws a plain stroke, so only the least room is left for it. This is the room the renderer
 /// and the exports leave for brush art when they cull.
@@ -93,8 +94,13 @@ pub fn reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
     if !rows.into_iter().flatten().any(|a| painted_brushes(a).next().is_some()) {
         return 0.0;
     }
-    let w = rows.into_iter().flatten().flat_map(strokes).map(|s| s.width).fold(1.0, f64::max);
+    let w = rows.into_iter().flatten().flat_map(strokes).map(|s| s.width * widening(s)).fold(1.0, f64::max);
     room(symbols, n).reach(w)
+}
+
+/// The most the width profile of `stroke` widens the art of a brush that follows it, and at least 1.
+fn widening(stroke: &StrokeLayer) -> f64 {
+    if stroke.brush_uses_width_profile { stroke.profile_max().max(1.0) } else { 1.0 }
 }
 
 /// The largest [`reach`] of `n` and of the objects in it: the members of its groups, layers and
@@ -258,13 +264,13 @@ fn stroke_room(symbols: &SymbolBoxes, n: &Node, stroke: &StrokeLayer) -> Room {
     let Some(found) = measured(symbols, stroke) else { return Room::default() };
     let Some(m) = found.as_ref() else { return Room::default() };
     let brush = with_stroke_settings(&m.brush, stroke);
-    let w = stroke_weight(stroke);
+    let w = stroke_weight(stroke) * if brush.kind.takes_width_profile() { widening(stroke) } else { 1.0 };
     match &brush.kind {
         BrushKind::Calligraphic(c) => Room { fixed: nib_radius(c) * w, ..Default::default() },
         BrushKind::Bristle(b) => Room { fixed: bristle_radius(b, w), ..Default::default() },
         BrushKind::Art(a) => m.main.map_or(Room::default(), |tile| art_room(a, tile, w, n)),
         BrushKind::Scatter(s) => m.main.map_or(Room::default(), |tile| Room { fixed: scatter_radius(s, tile) * w, ..Default::default() }),
-        BrushKind::Pattern(p) => m.main.map_or(Room::default(), |side| pattern_room(p, m, side, w, n)),
+        BrushKind::Pattern(p) => m.main.map_or(Room::default(), |side| pattern_room(p, m, side, (w, stroke.brush_uses_width_profile), n)),
     }
 }
 
@@ -310,7 +316,9 @@ fn art_room(a: &ArtBrush, tile: Tile, w: f64, n: &Node) -> Room {
     }
 }
 
-fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, w: f64, n: &Node) -> Room {
+/// The room for pattern brush `p` at stroke weight `w` along the path of `n`. `profiled`: a width
+/// profile sets the width of its tiles, and `w` is the weight at its widest.
+fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64, bool), n: &Node) -> Room {
     let (light, heavy) = p.scale_range();
     let k = p.scale.max(light).max(heavy).max(1.0) / 100.0 * w;
     let spacing = p.spacing.max(0.0) / 100.0;
@@ -326,16 +334,25 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, w: f64, n: &Node) ->
     if side.overhang() > 0.0 {
         room.length = side.overhang() * path_length(n) / (20_000.0 * side.width.max(1e-9));
     }
-    for tile in [m.outer_corner, m.inner_corner].into_iter().flatten() {
-        room.fixed = room.fixed.max(tile.radius() * k);
+    let corners = [m.outer_corner, m.inner_corner].into_iter().flatten();
+    if let Some(radius) = corners.map(Tile::radius).reduce(f64::max) {
+        room.fixed = room.fixed.max(radius * k);
+        // A width profile that is wider on one side moves the corner tile, and the ends of the runs
+        // that meet it, to where the shifted side tiles cross: farther the sharper the turn.
+        if profiled {
+            let shift = side.across * k / 2.0;
+            room.fixed += shift;
+            room.corner = shift * sharpest_corner(n);
+            room.corner_most = shift * SHARPEST;
+        }
     }
     // An automatic corner runs the side tile to the diagonal of the corner, farther the sharper
     // the turn.
     if [p.outer_source, p.inner_source].into_iter().flatten().any(|source| source != CornerSource::None) {
         room.fixed = room.fixed.max(side.across * k + side.width * k / 2.0 + side.overhang() * k);
         let miter = side.across * k * (2.0 + 3.0 * side.overhang() / side.width.max(1e-9));
-        room.corner = miter * sharpest_corner(n);
-        room.corner_most = miter * SHARPEST;
+        room.corner = room.corner.max(miter * sharpest_corner(n));
+        room.corner_most = room.corner_most.max(miter * SHARPEST);
     }
     room
 }
@@ -347,18 +364,16 @@ fn follows_stored_path(n: &Node) -> bool {
     plain && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !n.is_compound_shape()
 }
 
-/// The tangent of half the turn at the sharpest corner of `n`'s path that an automatic corner tile
-/// covers: 0 without corners, and [`SHARPEST`] when the path the strokes follow is not stored.
+/// The tangent of half the turn at the sharpest corner of `n`'s path, as corner tiles are placed by
+/// it: 0 without corners, less again where the path turns back on itself, and [`SHARPEST`] when the
+/// path the strokes follow is not stored.
 fn sharpest_corner(n: &Node) -> f64 {
     let Some(bp) = node_bezpath(n).filter(|_| follows_stored_path(n)) else { return SHARPEST };
     let mut most = 0.0f64;
     for t in track::tracks(&bp, TRACK_TOL) {
         for (i, _) in t.corner_positions() {
             let (a, b) = t.in_out(i);
-            let along = 1.0 + a.dot(b);
-            if along >= 1e-3 {
-                most = most.max(a.cross(b).abs() / along);
-            }
+            most = most.max(a.cross(b).abs() / (1.0 + a.dot(b)).max(1e-3));
         }
     }
     most.min(SHARPEST)
