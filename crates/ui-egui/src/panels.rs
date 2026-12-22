@@ -37,12 +37,14 @@ pub(crate) mod memo;
 pub mod navigator;
 pub mod opentype;
 pub mod paragraph;
+pub mod path_length;
 pub mod pathfinder;
 pub mod pattern_options;
 pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
+pub(crate) mod rename_key;
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
@@ -601,6 +603,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "pathfinder" => pathfinder::show(app, ui),
         blend::ID => blend::show(app, ui),
         "transform" => transform::show(app, ui),
+        path_length::ID => path_length::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
         "info" => info::show(app, ui),
@@ -1669,6 +1672,18 @@ pub(crate) fn held_size<R>(ui: &mut Ui, held: &mut HeldSize, body: impl FnOnce(&
     out
 }
 
+/// Whether `ui` runs only to measure its content, which a container (a panel's group in the dock) does before the run
+/// that shows it. The framework scrolls to no row, opens no name field and moves no key focus in such a run.
+pub(crate) fn measuring(ui: &Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+/// Takes the one-time request in `slot` (a row to scroll to, a name field to open) in the run that shows the panel. A
+/// [`measuring`] run leaves it for that run.
+pub(crate) fn take_request<T: Default>(ui: &Ui, slot: &mut T) -> T {
+    if measuring(ui) { T::default() } else { std::mem::take(slot) }
+}
+
 /// Where a live control's gesture stands this pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Live {
@@ -1704,13 +1719,17 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
     }
     let setup = app.begin_interaction(label);
     if setup.is_ok() {
+        let taking_over = app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview && label != it.label);
+        if taking_over {
+            app.session.move_dialog_text_place_to_base();
+        }
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
             // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
             // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
             // any panel's drag.
-            if it.dialog_preview && label != it.label {
+            if taking_over {
                 it.label = label.to_string();
                 it.dialog = false;
                 it.dialog_preview = false;

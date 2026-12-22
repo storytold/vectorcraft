@@ -265,6 +265,9 @@ const TARGET_RESOLUTION: u32 = 800;
 /// The gridlines' gray: VectorCraft's default grid color (200 of 255).
 const GRID_GRAY: f64 = 200.0 / 255.0;
 
+/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
+pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
+
 /// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
 /// VectorCraft and the format's app, and holds no version number; the version is written on its
 /// own in `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]). The reader reads the symbols of data with
@@ -360,6 +363,12 @@ fn export_held_inner(
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
+        // The art of an opacity mask that isn't linked to its object is written at its own size, a
+        // graph design copy's too: the reader doesn't scale it with the layers. The layers' symbol
+        // instances are written as the symbols' art, placed at the reduced scale.
+        for n in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+            unmark_design_copies(n);
+        }
         crate::import::scale_document(&mut d, 1.0 / scale, true);
         // Symbol and pattern art is placed without scaling its strokes, so its strokes and effects
         // are scaled here.
@@ -399,9 +408,11 @@ fn export_held_inner(
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
+    w.mask_canvas_scale = scale;
     for layer in &doc.layers {
         w.layer(layer);
     }
+    w.mask_canvas_scale = 1.0;
     if w.wrapped_type_cut() {
         return export_held_inner(source, o, max_objects, false, eps_page);
     }
@@ -685,6 +696,28 @@ fn canvas_scale(doc: &Document) -> f64 {
     let all = doc.artboards.iter().map(|ab| ab.rect).filter(|r| r.is_finite()).reduce(|a, b| a.union(b));
     let room = f64::from(CANVAS_SIZE) - 2.0;
     if all.is_some_and(|r| r.width() > room || r.height() > room) { LARGE_CANVAS_SCALE } else { 1.0 }
+}
+
+/// Takes the mark of a graph design's copy ([`vectorcraft_doc::NodeExtras::graph_design_art`]) off
+/// `n` and the objects in it, opacity masks' art included: a transform of a graph in `n` then leaves
+/// the copies' unlinked opacity masks in place, as it leaves other objects'. Only the objects on the
+/// way to a marked one are copied.
+fn unmark_design_copies(n: &mut Arc<Node>) {
+    let mut holds = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= c.extras().graph_design_art);
+    if !holds {
+        return;
+    }
+    let n = Arc::make_mut(n);
+    if let Some(e) = n.extras_if_any() {
+        e.graph_design_art = false;
+        if let Some(mask) = e.mask.as_mut() {
+            unmark_design_copies(&mut mask.art);
+        }
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        unmark_design_copies(c);
+    }
 }
 
 /// The strokes and effects of `n` and of what it holds, `k` times as large.

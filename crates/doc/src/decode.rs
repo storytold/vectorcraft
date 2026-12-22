@@ -71,13 +71,18 @@ fn decoded_image(mut img: craft_image_codecs::Image) -> Result<DecodedImage, cra
 /// pixels can't be decoded (a cut-short file, or one the decoder refuses as a decompression bomb).
 pub fn decode_within(bytes: &[u8], max: u64) -> Result<Option<DecodedImage>, craft_image_codecs::CodecError> {
     let format = craft_image_codecs::detect(bytes).ok_or(craft_image_codecs::CodecError::UnknownFormat)?;
-    let (w, h, per_pixel) =
-        decoded_layout(bytes, format).ok_or_else(|| craft_image_codecs::CodecError::InvalidImage("the image's size can't be read".into()))?;
-    let pixels = u64::from(w) * u64::from(h);
-    if pixels.saturating_mul(per_pixel) > max || pixels.saturating_mul(4) > max {
+    if exceeds_decode_limit(bytes, format, max)? {
         return Ok(None);
     }
     decode_image(format, bytes, max).map(Some)
+}
+
+/// Whether the samples or RGBA pixels would exceed the decode allowance.
+pub(crate) fn exceeds_decode_limit(bytes: &[u8], format: craft_image_codecs::Format, max: u64) -> Result<bool, craft_image_codecs::CodecError> {
+    let (w, h, per_pixel) =
+        decoded_layout(bytes, format).ok_or_else(|| craft_image_codecs::CodecError::InvalidImage("the image's size can't be read".into()))?;
+    let pixels = u64::from(w) * u64::from(h);
+    Ok(pixels.saturating_mul(per_pixel) > max || pixels.saturating_mul(4) > max)
 }
 
 /// A decoded image as the image crate's: 8- and 16-bit gray, gray and alpha, RGB and RGBA as they

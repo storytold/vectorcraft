@@ -100,6 +100,9 @@ pub fn roughen(path: &PathData, b: Rect, p: &Value, max: usize) -> PathData {
             let mut places = vec![];
             for (i, &coarse) in (0..sp.segment_count()).zip(&mut lens) {
                 let k = pieces(coarse, spacing, MAX_ROUGHEN_POINTS);
+                if k <= 1 {
+                    continue;
+                }
                 let c = sp.segment(i);
                 let len = c.arclen(ROUGHEN_ARCLEN_ACCURACY);
                 if len > 1e-9 && len.is_finite() {

@@ -241,7 +241,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     let Some(uid) = app.session.active().map(|st| st.uid) else { return };
     // The reveal and the rename are requests: the pass that takes them sends them, and a second pass
-    // in the frame sends none, as the panel acts on each once.
+    // in the frame sends none, as the panel acts on each once. A measuring run neither scrolls nor
+    // opens the name field, so both go back after it for the run that shows the panel.
+    let request = app.session.active().and_then(|st| st.layers_reveal);
     let reveal = reveal_for(app);
     let rename = app.ui.layers_ui.rename.take();
     let mut filter = app.ui.layers_ui.filter.clone();
@@ -305,6 +307,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         anchors.insert(uid, *id);
     }
     app.ui.layers_ui.focused = output.focused;
+    let pending = request.filter(|_| !output.requests_taken);
+    if !output.requests_taken {
+        app.ui.layers_ui.rename = rename;
+        if let Some(st) = app.session.active_mut() {
+            st.layers_reveal = pending;
+        }
+    }
     rows::apply(app, output.events);
     let clicks = art.into_iter().chain(target).map(|(_, (command, _))| command);
     for (c, p) in footer.into_iter().chain(picks).chain(clicks) {
@@ -315,7 +324,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(st) = app.session.active_mut()
         && matches!(st.layers_reveal, Some(LayersReveal::Selected(_)))
     {
-        st.layers_reveal = None;
+        st.layers_reveal = pending;
     }
 }
 

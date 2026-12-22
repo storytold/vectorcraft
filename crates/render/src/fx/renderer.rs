@@ -150,7 +150,7 @@ impl Renderer {
                     self.image_left_out = self.image_left_out.map(|_| true);
                 }
                 let p = f.view * e.anchor;
-                let (charge, cropped) = (e.charge, e.view.map(|v| v.served(f.view)));
+                let (charge, cropped) = (e.charge.clone(), e.view.map(|v| v.served(f.view)));
                 let hit = (e.image.clone(), (p.x + e.rel.0).round(), (p.y + e.rel.1).round(), e.scale, e.moved, cropped, false, false);
                 self.repeat_raster_work(content, &charge);
                 left_out_at = charge.left_out_at();
@@ -868,10 +868,16 @@ impl Renderer {
     /// Whether the frame has room for the art of `a` when it is a symbol instance, charged to the
     /// frame's symbol budget as an instance without effects is (`draw_node`): an instance whose
     /// effects reshape its art draws through here, and nested instances would otherwise expand
-    /// without a limit. True for any other object.
+    /// without a limit. Art placed through the symbol's 9-slice guides
+    /// ([`vectorcraft_doc::Document::place_symbol_art`]) is charged by the most objects placing it
+    /// can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), since the art made for the
+    /// instance ([`Self::fx_art`]) does not tell how many it holds. True for any other object.
     pub(crate) fn charge_fx_instance(&mut self, symbols: &SymbolBoxes, a: &Node) -> bool {
-        let NodeKind::SymbolInstance { symbol, .. } = &a.kind else { return true };
-        let count = symbols.symbol(symbol).map_or(0, |s| s.art.count() as u64);
+        let NodeKind::SymbolInstance { symbol, xf } = &a.kind else { return true };
+        let count = symbols.symbol(symbol).map_or(0, |s| match symbols.slice_map(symbol, *xf) {
+            Some(map) => map.most_placed_with(&crate::brush_fx::instance_art(&s.art, a), symbols),
+            None => s.art.count() as u64,
+        });
         let mut used = self.symbol_nodes;
         let room = vectorcraft_doc::charge_symbol_art(&mut used, count, || ((), count)).is_some();
         if room {

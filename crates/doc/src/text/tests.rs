@@ -911,6 +911,38 @@ fn area_anchors_move_in_document_space() {
     assert_eq!(t, before);
 }
 
+/// The bounds of area type and type on a path that their transform turns or slants are those of
+/// their frame or path on the document, not their own box turned or slanted.
+#[test]
+fn transformed_type_bounds_follow_its_frame_or_path() {
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    let diagonal = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 100.0)], false)]);
+    let triangle = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true)]);
+    // A curve, and a lone anchor off to its side.
+    let (start, end) = (Point::ZERO, Point::new(100.0, 100.0));
+    let curve =
+        [craft_geom::Anchor::with_handles(start, start, Point::new(100.0, 0.0)), craft_geom::Anchor::with_handles(end, Point::new(0.0, 100.0), end)];
+    let lone = craft_geom::SubPath::new(vec![craft_geom::Anchor::corner(Point::new(100.0, 0.0))], false);
+    let curve = PathData::new(vec![craft_geom::SubPath::new(curve.to_vec(), false), lone]);
+    let on_path = |path| TextKind::OnPath { path, start: 0.0, end: None };
+    let kinds = [on_path(diagonal), on_path(curve), TextKind::Area { frame: triangle }];
+    // Turned, and slanted along one axis or the other.
+    let turns =
+        [Affine::rotate(std::f64::consts::FRAC_PI_4), Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Affine::new([1.0, 0.5, 0.0, 1.0, 0.0, 0.0])];
+    for kind in kinds {
+        t.kind = kind;
+        for xf in turns {
+            t.xf = xf;
+            let (bounds, drawn) = (t.bounds().unwrap(), t.type_path_outline().unwrap().bounds().unwrap());
+            let off = [bounds.x0 - drawn.x0, bounds.y0 - drawn.y0, bounds.x1 - drawn.x1, bounds.y1 - drawn.y1];
+            assert!(off.iter().all(|v| v.abs() < 1e-9), "{xf:?}: {bounds:?}, not {drawn:?}");
+        }
+        // A move and a scale carry the box as it is.
+        t.xf = Affine::translate((10.0, 20.0)) * Affine::scale_non_uniform(2.0, 3.0);
+        assert_eq!(t.bounds(), Some(Rect::new(10.0, 20.0, 210.0, 320.0)));
+    }
+}
+
 /// Type on an open path may start before the path's start: the start is kept, saved and read back,
 /// while the start bracket stays at the path's start. On a closed path, and for a start that is not
 /// finite, the start is the start bracket as before.
@@ -1273,6 +1305,72 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
         let baked = &text.runs[0].style;
         assert_eq!((baked.size, baked.h_scale), (expected.size, expected.h_scale));
         assert_eq!((&baked.fill, &baked.stroke), (&style.fill, &style.stroke));
+    }
+}
+
+/// Character paints and strokes are drawn in text space, through the object's transform: baking the
+/// scale into the characters keeps their tiles, placed gradients, weights and dashes as they are
+/// drawn. A gradient without a place of its own still fits the type.
+#[test]
+fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
+    use crate::color::{Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let gradient = |kind| GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let tile = Affine::translate((3.0, 5.0)) * Affine::rotate(0.4);
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: tile };
+    let (start, end, at) = (Point::new(2.0, -8.0), Point::new(30.0, -8.0), Point::new(6.0, -4.0));
+    let mut placed = gradient(GradientKind::Linear);
+    placed.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+    let mut points = gradient(GradientKind::Freeform);
+    points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
+    let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
+    let (placed, points) = (Paint::Gradient(Box::new(placed)), Paint::Gradient(Box::new(points)));
+    let paints = [(pattern.clone(), placed.clone()), (placed, pattern), (points, fitted.clone())];
+
+    for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.runs = paints
+            .iter()
+            .map(|(fill, stroke)| {
+                let dash = Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false };
+                let style =
+                    CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 2.0, stroke_dash: Some(dash), ..Default::default() };
+                TextRun::new("Type", style)
+            })
+            .collect();
+        text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+        let before = text.clone();
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+
+        let near = |a: Point, b: Point| assert!(a.distance(b) < 1e-9, "{a:?} != {b:?} at {sx}x{sy}");
+        let same = |was: &Paint, now: &Paint| match (was, now) {
+            (Paint::Pattern { xf: was, .. }, Paint::Pattern { xf: now, .. }) => {
+                for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+                    near(text.xf * *now * p, before.xf * *was * p);
+                }
+            }
+            (Paint::Gradient(was), Paint::Gradient(now)) => {
+                assert_eq!(was.geom.is_some(), now.geom.is_some());
+                if let (Some(was), Some(now)) = (was.geom, now.geom) {
+                    near(text.xf * now.start, before.xf * was.start);
+                    near(text.xf * now.end, before.xf * was.end);
+                }
+                assert_eq!(was.freeform.is_some(), now.freeform.is_some());
+                if let (Some(was), Some(now)) = (&was.freeform, &now.freeform) {
+                    near(text.xf * now.points[0].at, before.xf * was.points[0].at);
+                }
+            }
+            _ => panic!("the kind of paint changed"),
+        };
+        let drawn = (sx * sy).sqrt();
+        for (was, now) in before.runs.iter().map(|r| &r.style).zip(text.runs.iter().map(|r| &r.style)) {
+            same(&was.fill, &now.fill);
+            same(&was.stroke, &now.stroke);
+            assert!((now.stroke_width - was.stroke_width * drawn).abs() < 1e-9, "{} at {sx}x{sy}", now.stroke_width);
+            let (was, now) = (was.stroke_dash.as_ref().unwrap(), now.stroke_dash.as_ref().unwrap());
+            assert!((now.pattern[0] - was.pattern[0] * drawn).abs() < 1e-9 && (now.offset - was.offset * drawn).abs() < 1e-9);
+        }
+        assert_eq!(text.runs[2].style.stroke, fitted);
     }
 }
 

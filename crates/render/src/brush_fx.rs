@@ -210,7 +210,7 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
 /// of symbol instance `n`: `16 × w + 8`, where `w` is the widest stroke (at least 1) of `n` when it
 /// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::brush_width`]) or the pieces live-effect plug-ins paint for them
+/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
 /// ([`crate::fx::painted_brush_width`]), and 0 when neither has one. An instance that scales the
 /// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
 /// is [`vectorcraft_brush::reach`], which the exports leave too.
@@ -218,8 +218,8 @@ pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let own = vectorcraft_brush::reach(n);
     let art = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => {
-            let widths = symbols.brush_width(symbol).into_iter().chain(crate::fx::painted_brush_width(symbols, symbol));
-            widths.reduce(f64::max).map(|w| (w * n.art_stroke_scale()).max(1.0))
+            let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
+            symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max).map(|w| w.max(1.0))
         }
         _ => None,
     };
@@ -294,7 +294,8 @@ impl Renderer {
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
-            self.group(ctx, f, crate::group::Composite { blend, opacity: st.opacity, blends, ..Default::default() }, &mut draw);
+            let editor_marks = f.editor_probe.is_some() && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
+            self.group(ctx, f, crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, ..Default::default() }, &mut draw);
         } else {
             draw(self, ctx, f);
         }
@@ -426,6 +427,32 @@ mod tests {
         doc.drop_placed_resources();
         assert_eq!(ordinary, cache.library_key(&doc, 7));
         assert!(cache.stroke(&st).is_none());
+    }
+
+    #[test]
+    fn a_brushed_clipping_path_pads_only_the_instance_that_paints_it() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{NodeKind, Symbol, SymbolOverride};
+
+        let mut d = Document::new(200.0, 200.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::None, 4.0);
+        ap.stroke_mut().unwrap().brush = Some("10 pt. Oval".into());
+        let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 0.0, 110.0, 10.0)), ap);
+        let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        let shown = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let art = Node::group(d.alloc_id(), vec![Arc::new(shown), Arc::new(clip)]);
+        d.symbols.push(Symbol { dynamic: true, name: "Brushed mask".into(), art: Arc::new(art) });
+        let plain = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Brushed mask".into(), xf: Affine::IDENTITY });
+        let mut painted = plain.clone();
+        painted.extras_mut().symbol_overrides =
+            vec![SymbolOverride { path: vec![1, 0], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() }];
+        let symbols = d.symbol_boxes();
+        assert_eq!(super::pad(&symbols, &plain), 0.0);
+        assert_eq!(super::pad(&symbols, &painted), 72.0, "16 × the 4 pt stroke + 8");
     }
 
     #[test]

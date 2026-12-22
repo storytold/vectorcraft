@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Spine",
             ["Object", "Blend"],
             None,
-            "{} use the selected path as the spine of the selected blend (the path is consumed); a blend made without a spine gets this one",
+            "{} use the selected path as the spine of the selected blend (the path is consumed); a blend made without a spine gets this one; a path whose first subpath has no length, such as one of a single anchor, is an error and stays in the document",
             can_replace_spine,
             blend_replace_spine
         ),

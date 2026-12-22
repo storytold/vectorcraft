@@ -37,8 +37,8 @@ pub(super) fn design_frame(art: &Node) -> Option<Rect> {
 /// Fresh ids. `None` for art with no area.
 pub(super) fn fit_design(d: &mut Document, art: &Node, cell: Rect) -> Option<Arc<Node>> {
     let a = fit_affine(design_frame(art)?, cell);
-    // Strokes, effects and pattern tiles scale with the art.
-    let art = crate::cmd::place::transformed(art.clone(), a);
+    // Strokes, effects, pattern tiles and unlinked opacity masks scale with the art.
+    let art = crate::cmd::place::placed(art.clone(), a);
     Some(Arc::new(d.reid(&art)))
 }
 
