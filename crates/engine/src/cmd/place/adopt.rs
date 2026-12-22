@@ -658,6 +658,48 @@ fn matching_alias_swatch(source: &Swatch, candidate: &Swatch) -> bool {
     *candidate == Swatch { name: candidate.name.clone(), ..source.clone() }
 }
 
+/// Share the swatches of `dst` that differ from those of `src` only in the links that a copy
+/// drops or renames: a tint or gradient whose base swatch `dst` defines differently.
+fn share_relinked_swatches(dst: &Document, src: &Document, used: &Used, swatches: &mut Renames) {
+    let same = |a: &Swatch, b: &Swatch| (a.global, a.spot) == (b.global, b.spot);
+    let mut waiting: Vec<_> = used
+        .swatches
+        .iter()
+        .rev()
+        .filter(|name| matches!(swatches.get(*name), Some((None, _))))
+        .filter_map(|name| Some((name, src.swatch(name)?, dst.swatch(name)?)))
+        .filter(|(_, a, b)| same(a, b))
+        .collect();
+    // A swatch is compared after those it links to; swatches that link to each other stay dropped.
+    // A gradient swatch's paint can name the swatch itself.
+    let mut undecided: BTreeSet<&String> = waiting.iter().map(|(name, ..)| *name).collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain(|(name, incoming, held)| {
+            let (mut paint, mut early) = (incoming.paint.clone(), false);
+            paint_refs(&mut paint, &mut |r| {
+                let Ref::Swatch(link) = r else { return };
+                let Some(base) = link.as_ref().filter(|base| *base != *name) else { return };
+                early |= undecided.contains(base);
+                if let Some((new, _)) = swatches.get(base) {
+                    *link = new.clone();
+                }
+            });
+            if early {
+                return true;
+            }
+            undecided.remove(*name);
+            if paint == held.paint {
+                swatches.insert((*name).clone(), (Some((*name).clone()), false));
+            }
+            false
+        });
+        if waiting.len() == before {
+            break;
+        }
+    }
+}
+
 fn placed_plate_aliases(
     dst: &Document,
     src: &Document,
@@ -944,7 +986,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let mut patterns = names(&used.patterns, |n| src.pattern(n), |n| dst.pattern(n), |a, b| same_pattern(dst, a, b), |c| dst.pattern(c).is_some());
     // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
     // leave their linked colors as unlinked colors.
-    let swatches: Renames = used
+    let mut swatches: Renames = used
         .swatches
         .iter()
         .filter_map(|n| {
@@ -958,6 +1000,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             Some((n.clone(), entry))
         })
         .collect();
+    share_relinked_swatches(dst, src, &used, &mut swatches);
     // A brush whose art uses a resource that moves to another name isn't the document's brush of
     // that name, whatever it looks like.
     let moved = |map: &Renames, k: &str| map.get(k).is_some_and(|(new, _)| new.as_deref() != Some(k));
@@ -1005,7 +1048,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
     }
 
-    if aliased || !rasters.is_empty() || symbols.values().any(|(_, copy)| *copy) {
+    if aliased || !rasters.is_empty() || [&symbols, &patterns, &brushes].into_iter().flat_map(|map| map.values()).any(|(_, copy)| *copy) {
         reuse_remapped_resources(
             dst,
             src,
@@ -1080,6 +1123,128 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod linked_swatch_tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Gradient, GradientPaint};
+    use vectorcraft_doc::{Appearance, NodeId, pattern::pattern_paint};
+
+    const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+
+    fn linked(name: &str) -> Paint {
+        Paint::Solid { color: RED, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    /// Gradient swatch `name`, whose first stop links to `base`.
+    fn gradient(name: &str, base: &str) -> Paint {
+        let mut paint = GradientPaint::new(Gradient::default());
+        paint.gradient.stops[0].set_color(RED, Some((base.into(), 1.0)));
+        paint.swatch = Some(name.into());
+        Paint::Gradient(Box::new(paint))
+    }
+
+    fn filled(id: u64, fill: Paint) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    fn fill(n: &Node) -> &Paint {
+        &n.appearance.fill().unwrap().paint
+    }
+
+    /// A document with global swatches of `paints`.
+    fn holding(paints: &[(&str, Paint)]) -> Document {
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.extend(paints.iter().map(|(name, paint)| Swatch { name: (*name).into(), paint: paint.clone(), global: true, spot: false }));
+        d
+    }
+
+    /// A file with a tint and a gradient linked to its red `Ink`, and a gradient linked to the tint.
+    fn file() -> Document {
+        holding(&[("Ink", Paint::solid(RED)), ("Tint", linked("Ink")), ("Fade", gradient("Fade", "Ink")), ("Blend", gradient("Blend", "Tint"))])
+    }
+
+    /// A pattern and a brush whose art links to a swatch that the document defines differently, or
+    /// to one that comes in without its base, join once: placing the file again uses them, also
+    /// when the document has others of their names.
+    #[test]
+    fn placing_again_adds_no_copy_of_a_pattern_or_brush_whose_art_lost_a_link() {
+        let resources = |d: &mut Document, art: Node| {
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art.clone())]));
+            let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Nib".into(), kind }]);
+        };
+        for (case, paint) in [("solid", linked("Ink")), ("tint", linked("Tint")), ("gradient", gradient("Fade", "Ink"))] {
+            let mut source = file();
+            resources(&mut source, filled(900, paint));
+            for (held, tile, nib) in [(false, "Tile", "Nib"), (true, "Tile 2", "Nib 2")] {
+                let mut target = holding(&[("Ink", Paint::solid(Color::BLACK))]);
+                vectorcraft_brush::store(&mut target, &[]);
+                if held {
+                    resources(&mut target, filled(900, Paint::solid(Color::BLACK)));
+                }
+                for time in 1..=3 {
+                    // Each is placed on its own, so that neither makes the other share its copy.
+                    let mut tiled = [filled(1, pattern_paint("Tile"))];
+                    adopt(&mut target, &source, &mut tiled, "file.place").unwrap();
+                    assert_eq!(fill(&tiled[0]), &pattern_paint(tile), "{case}, time {time}");
+                    let mut brushed = [filled(2, Paint::None)];
+                    brushed[0].appearance.set_stroke(Paint::solid(RED));
+                    brushed[0].appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+                    adopt(&mut target, &source, &mut brushed, "file.place").unwrap();
+                    assert_eq!(brushed[0].appearance.stroke().unwrap().brush.as_deref(), Some(nib), "{case}, time {time}");
+                    let want = if held { 2 } else { 1 };
+                    assert_eq!((target.patterns.len(), vectorcraft_brush::library(&target).len()), (want, want), "{case}, time {time}");
+                }
+            }
+        }
+    }
+
+    /// A swatch that links to one the document defines differently comes in without that link. Art
+    /// placed again keeps its link to the swatch.
+    #[test]
+    fn placing_again_shares_swatches_that_came_in_without_their_base() {
+        let source = file();
+        let mut target = holding(&[("Ink", Paint::solid(Color::BLACK))]);
+        let mut first = None;
+        for time in 1..=3 {
+            let paints = [linked("Tint"), gradient("Fade", "Ink"), gradient("Blend", "Tint")];
+            let mut placed = paints.map(|paint| filled(1, paint));
+            adopt(&mut target, &source, &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[0]), &linked("Tint"), "time {time}");
+            let Paint::Gradient(fade) = fill(&placed[1]) else { panic!("a gradient") };
+            assert_eq!((fade.swatch.as_deref(), fade.gradient.stops[0].swatch.as_deref()), (Some("Fade"), None), "time {time}");
+            assert_eq!(fill(&placed[2]), &gradient("Blend", "Tint"), "time {time}");
+            assert_eq!(target.swatch("Ink").map(|w| &w.paint), Some(&Paint::solid(Color::BLACK)), "time {time}");
+            let now = target.swatches.clone();
+            assert_eq!(first.get_or_insert_with(|| now.clone()), &now, "time {time}");
+        }
+    }
+
+    /// A swatch is compared with the links it gets once the swatches it links to are settled,
+    /// whatever order the art names them in: a `Blend` without a link to the shared `Tint` is
+    /// another swatch.
+    #[test]
+    fn a_swatch_is_compared_after_the_swatches_it_links_to() {
+        let mut unlinked = gradient("Blend", "Tint");
+        unlinked.map_links(&mut |_, link, _| link.take().is_some());
+        let held = [("Ink", Paint::solid(Color::BLACK)), ("Tint", Paint::solid(RED)), ("Blend", unlinked)];
+        let art = [filled(1, linked("Tint")), filled(2, gradient("Blend", "Tint"))];
+        for [tint, blend] in [[0, 1], [1, 0]] {
+            let mut target = holding(&held);
+            let mut placed = art.clone();
+            if tint == 1 {
+                placed.reverse();
+            }
+            adopt(&mut target, &file(), &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[tint]), &linked("Tint"), "tint at {tint}");
+            let Paint::Gradient(g) = fill(&placed[blend]) else { panic!("a gradient") };
+            assert_eq!(g.swatch, None, "tint at {tint}");
+            assert_eq!(target.swatches, holding(&held).swatches, "tint at {tint}");
+        }
+    }
 }
 
 #[cfg(test)]
