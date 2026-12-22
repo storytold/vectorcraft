@@ -33,6 +33,7 @@ craft-codepage = { workspace = true }
 craft-docpath = { workspace = true }
 craft-font-store = { workspace = true }
 craft-font-features = { workspace = true }
+craft-font-cff2 = { workspace = true }
 craft-font-cmap = { workspace = true }
 craft-font-color = { workspace = true }
 craft-font-metrics = { workspace = true }

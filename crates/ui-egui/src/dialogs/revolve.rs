@@ -738,7 +738,7 @@ pub(super) fn set_light_value(fields: &mut DialogFields, key: &str, value: Value
 fn light_color_row() -> Param {
     Param::custom("lightColor", tl!("Color"), |ui, fields, cx| {
         let color = fields.text("lightColor").and_then(Srgba::from_hex).unwrap_or(Srgba::rgb(1.0, 1.0, 1.0));
-        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).show(ui);
+        let swatch = Swatch::new(tl!("Color"), color).tooltip(tl!("Color")).drawn(cx.drawn_color(color)).show(ui);
         if swatch.clicked {
             cx.pick_color("__lightPick", color);
         }
@@ -786,7 +786,11 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
                 // The light's rows share the page's label column, and in the dialog their sliders stand under their
                 // captions as the page's do, so their controls start where the page's do.
                 let sliders = if place == Place::Dialog { SliderFieldLayout::Stacked } else { SliderFieldLayout::Inline };
-                let out = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders).show(ui);
+                let mut rows = ParamRows::new(tl!("Light Settings"), &settings, Bind::bound(&mut selected)).joined(true).sliders(sliders);
+                if let Some(drawn) = cx.drawn_colors() {
+                    rows = rows.drawn_colors(drawn);
+                }
+                let out = rows.show(ui);
                 cx.gesture(&out.events);
                 if light_record(&selected) != before {
                     store_selected(fields, &selected);
