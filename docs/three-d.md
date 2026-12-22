@@ -557,7 +557,8 @@ the options dialog as well as in the panel, while the surface is Diffuse or Plas
 [lighting options](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=272) of
 the classic 3D dialogs describe. Their lights have no color, so every sun is white. The light rings on the
 artboard stay available in the dialog. **Add Light** adds a light at the front center of the sphere (Rotation
-0°, Height 90°) with 80% Intensity, VectorCraft's own value, and **Delete Light** removes the selected light and is unavailable while one light is left.
+0°, Height 90°) with 80% Intensity, VectorCraft's own value, and **Delete Light** removes the selected light and
+is unavailable while one light is left.
 
 ### Light settings
 
