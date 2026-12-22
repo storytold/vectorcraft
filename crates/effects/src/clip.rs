@@ -331,39 +331,102 @@ fn keep_clipping_path(n: &mut Node) {
     }
 }
 
-/// `n`, a clipping path or part of one, with the live objects it clips by ([`clip_members`])
-/// expanded, one level at a time so that the art behind the clipping path of a nested clip group is
-/// removed before it expands ([`keep_clipping_path`]). Hidden members stay, as a group's bounds take
-/// them in. A Pathfinder operation and a compound shape combine all the art in them, so they expand
-/// whole. The generated art is charged to `reserve`; `None` after a refusal.
-fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
-    use vectorcraft_doc::live::{Hooks, charge_generated, expand_deep_hooks, expanded_group_hooks, is_live};
+/// `n`, a group or layer with a Pathfinder operation or compound shape, with its hidden members that
+/// hold live art emptied, so that nothing expands art which that operation leaves out. Hidden members
+/// of a group inside it that has effects, fills or strokes stay: its bounds can take them in. `None`
+/// when `n` has none to empty.
+fn without_hidden_operands(n: &Node) -> Option<Node> {
+    let mut art: Option<Node> = None;
+    for (i, child) in n.children()?.iter().enumerate() {
+        let emptied = if !child.visible {
+            let mut expandable = false;
+            child.walk(&mut |c| expandable |= expands(c));
+            expandable.then(|| {
+                let mut empty = Node::group(child.id, vec![]);
+                empty.visible = false;
+                empty
+            })
+        } else if matches!(child.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+            && child.appearance.effects.is_empty()
+            && child.appearance.items.is_empty()
+        {
+            without_hidden_operands(child)
+        } else {
+            None
+        };
+        if let Some(emptied) = emptied
+            && let Some(slot) = art.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = std::sync::Arc::new(emptied);
+        }
+    }
+    art
+}
 
+/// Does the Pathfinder operation or compound shape of `n` leave out its hidden members? A Trap
+/// effect and an operation past its budget keep them, and they count in the bounds around them.
+fn leaves_out_hidden(n: &Node) -> bool {
+    let mut hidden = false;
+    let outline = |c: &Node| crate::outline_object(None, c);
+    for made in crate::pathfinder_children(None, n, Some(&outline)).into_iter().flatten() {
+        made.walk(&mut |c| hidden |= !c.visible);
+    }
+    !hidden
+}
+
+/// Is `n` a live object, or a distorted image without fills, strokes and effects of its own?
+fn expands(n: &Node) -> bool {
+    vectorcraft_doc::live::is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty())
+}
+
+/// `n` expanded by one level with its generated art charged to `reserve`, or `None` when it does not
+/// expand ([`expands`]).
+fn expand_level(n: &Node, without_masks: bool, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
+    use vectorcraft_doc::live::{Hooks, expanded_group_hooks};
+
+    let hooks = Hooks { outline: Some(&crate::reshape::outline_text), without_masks, reserve: Some(reserve), ..Default::default() };
+    expands(n).then(|| expanded_group_hooks(n, hooks))
+}
+
+/// Charge to `reserve` the art that evaluating `n` without it generates. It expands one level at a
+/// time, as a deep expansion under a reserve skips the hidden members. `false` after a refusal.
+fn charge_expansion(n: &Node, reserve: &dyn Fn(usize) -> bool) -> bool {
+    if !reserve(0) {
+        return false;
+    }
+    let art = expand_level(n, false, reserve);
+    art.as_ref().unwrap_or(n).children().into_iter().flatten().all(|c| charge_expansion(c, reserve)) && reserve(0)
+}
+
+/// Expand the live members of `n`, removing the art behind nested clipping paths before expansion
+/// ([`keep_clipping_path`]). Hidden members expand and stay hidden for the group's bounds.
+/// A Pathfinder operation or compound shape keeps its art for container evaluation after charging
+/// its expansion. The generated art is charged to `reserve`; `None` after a refusal.
+fn expand_clip_members(n: &Node, reserve: &dyn Fn(usize) -> bool) -> Option<Node> {
     if !reserve(0) {
         return None;
     }
-    let hooks = Hooks { outline: Some(&crate::reshape::outline_text), without_masks: true, reserve: Some(reserve), ..Default::default() };
     if crate::has_pathfinder(n) {
-        let art = expand_deep_hooks(n, hooks);
-        return reserve(0).then_some(art);
+        if let Some(art) = without_hidden_operands(n) {
+            if !charge_expansion(&art, reserve) {
+                return None;
+            }
+            if leaves_out_hidden(&art) {
+                return Some(art);
+            }
+        }
+        return charge_expansion(n, reserve).then(|| n.clone());
     }
-    let mut art = if is_live(n) || (n.is_distorted_image() && n.appearance.items.is_empty() && n.appearance.effects.is_empty()) {
-        let expanded = expanded_group_hooks(n, hooks);
-        if !reserve(0) {
-            return None;
-        }
-        if !charge_generated(expanded.count()) {
-            return Some(Node::group(n.id, vec![]));
-        }
-        expanded
-    } else {
-        n.clone()
+    let mut art = match expand_level(n, true, reserve) {
+        Some(_) if !reserve(0) => return None,
+        Some(art) if !vectorcraft_doc::live::charge_generated(art.count()) => return Some(Node::group(n.id, vec![])),
+        Some(art) => art,
+        None => n.clone(),
     };
     keep_clipping_path(&mut art);
-    let members: Vec<_> = clip_members(&art).map(|(i, c)| (i, c.clone())).collect();
     if let Some(children) = art.children_mut() {
-        for (i, child) in members {
-            children[i] = std::sync::Arc::new(expand_clip_members(&child, reserve)?);
+        for child in children {
+            *child = std::sync::Arc::new(expand_clip_members(child, reserve)?);
         }
     }
     Some(art)
@@ -403,11 +466,13 @@ impl Around {
 /// ([`crate::reshape::note_inline_art_left`]). In the art of a live object (`in_live`), a placed
 /// document clips by its art instead of its frame ([`ClipHooks::in_live`]). Under a group's or
 /// layer's geometry effect, live clipping members with source effects become paths of their regions
-/// before the container evaluates their art without the clipping hooks. With `reserve`, live members
-/// without geometry effects also expand before container evaluation, so their generated art counts
-/// against the allowance. Nested clip groups there lose the art they clip ([`keep_clipping_path`])
-/// where it adds nothing ([`Around::Reshaped`]). The live art it generates is charged to `reserve`,
-/// and it gives `None` after a refusal.
+/// ([`Around::Reshaped`]). Under a Pathfinder operation or compound shape ([`Around::Combined`]),
+/// live members with geometry effects become their art, including clipped contents. With `reserve`,
+/// Combined live members charge their expansion before container evaluation. Reshaped members
+/// without geometry effects expand with only the clipping paths of nested clip groups
+/// ([`keep_clipping_path`]). Hidden members and any clipped art retained for container evaluation
+/// also charge their expansion, but the hidden members a Pathfinder operation leaves out lose their
+/// live art ([`without_hidden_operands`]). A refusal gives `None`.
 fn clip_effects_applied(
     n: &Node,
     items: bool,
@@ -420,25 +485,47 @@ fn clip_effects_applied(
         return None;
     }
     if around != Around::Plain && vectorcraft_doc::live::is_live(n) {
+        if around == Around::Combined {
+            if reserve.is_some_and(|charge| !charge_expansion(n, charge)) {
+                return None;
+            }
+            return if crate::has_geometry(&n.appearance.effects) || live_source_has_effects(n) {
+                crate::group::shape_art(None, n, Some(&|c: &Node| crate::outline_object(None, c)))
+            } else {
+                None
+            };
+        }
         if live_source_has_effects(n) {
             return live_clip_region_reserving(n, reserve);
         }
         if let Some(charge) = reserve
             && !crate::has_geometry(&n.appearance.effects)
         {
-            use vectorcraft_doc::live::{Hooks, MAX_GENERATED, expand_deep_hooks, with_generation_budget};
-            if around == Around::Combined {
-                let hooks = Hooks { outline: Some(&crate::reshape::outline_text), reserve, ..Default::default() };
-                let art = expand_deep_hooks(n, hooks);
-                return charge(0).then_some(art);
-            }
+            use vectorcraft_doc::live::{MAX_GENERATED, with_generation_budget};
             return with_generation_budget(MAX_GENERATED, || expand_clip_members(n, charge));
         }
     }
+    let (whole, outside) = (n, around);
     let around = around.members_of(n);
     let mut m: Option<Node> = None;
+    let mut emptied = false;
     if around == Around::Reshaped && reserve.is_some() && matches!(n.kind, NodeKind::Group { clip: true, .. }) {
         keep_clipping_path(m.insert(n.clone()));
+    } else if around == Around::Combined && reserve.is_some() && crate::has_pathfinder(n) {
+        m = without_hidden_operands(n);
+        emptied = m.is_some();
+    }
+    let source = m.clone();
+    let n = source.as_ref().unwrap_or(n);
+    if let Some(charge) = reserve
+        && around != Around::Plain
+        && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+    {
+        let visited: Vec<usize> = clip_members(n).map(|(i, _)| i).collect();
+        let mut unvisited = n.children().into_iter().flatten().enumerate().filter(|(i, _)| visited.binary_search(i).is_err());
+        if !unvisited.all(|(_, child)| charge_expansion(child, charge)) {
+            return None;
+        }
     }
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
@@ -457,6 +544,14 @@ fn clip_effects_applied(
         if reserve.is_some_and(|charge| !charge(0)) {
             return None;
         }
+    }
+    if emptied && !m.as_ref().is_some_and(leaves_out_hidden) {
+        // The hidden members take part after all: `n` evaluates as without `reserve`, once charged.
+        return if reserve.is_some_and(|charge| !charge_expansion(whole, charge)) {
+            None
+        } else {
+            clip_effects_applied(whole, items, take, in_live, outside, None)
+        };
     }
     let items = items
         && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })

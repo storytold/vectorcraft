@@ -6019,6 +6019,78 @@ mod row_effect_transfer_tests {
     }
 
     #[test]
+    fn print_row_art_reserves_unvisited_live_members_under_group_effects() {
+        use craft_geom::Shape;
+        use vectorcraft_doc::{BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+        let doc = Document::new(100.0, 100.0);
+        let key = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), Appearance::default_art()));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1000), ..Default::default() });
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(1, 0.0), key(2, 20.0)], spec });
+        let mut hidden = blend.clone();
+        hidden.visible = false;
+        let members = vec![key(4, 0.0), Arc::new(hidden)];
+        let single_copy = |id, source| {
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+            (*rows, *cols) = (1, 1);
+            Node::new(NodeId(id), NodeKind::Repeat(repeat))
+        };
+        let nested = single_copy(6, Node::group(NodeId(5), members.clone()));
+        let clipped = Node::new(NodeId(7), NodeKind::Group { children: vec![key(4, 0.0), Arc::new(blend)], clip: true });
+        let mut united = Node::group(NodeId(8), vec![Arc::new(clipped)]);
+        united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        // Unite leaves out hidden members, so their art is not made.
+        let mut united_hidden = Node::group(NodeId(13), members.clone());
+        united_hidden.appearance.effects = united.appearance.effects.clone();
+        // A hidden member of a group with its own effect counts in the box that effect scales about.
+        let mut far = (*key(14, 40.0)).clone();
+        far.visible = false;
+        let mut scaled = Node::group(NodeId(15), vec![key(4, 0.0), Arc::new(far)]);
+        scaled.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 50}), visible: true });
+        let mut united_scaled = Node::group(NodeId(16), vec![Arc::new(scaled)]);
+        united_scaled.appearance.effects = united.appearance.effects.clone();
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+
+        for (case, members, fits) in [
+            ("hidden", members, false),
+            ("repeated hidden", vec![Arc::new(nested)], false),
+            ("combined clipped", vec![Arc::new(united)], false),
+            ("combined hidden", vec![Arc::new(united_hidden)], true),
+            ("combined hidden bounds", vec![Arc::new(united_scaled)], true),
+        ] {
+            let mut group = Node::group(NodeId(9), members);
+            group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 5}), visible: true });
+            let clip = single_copy(10, group);
+            let (expected, _) = crate::clip_outline(&clip).unwrap();
+            let art = Node::new(NodeId(12), NodeKind::Group { children: vec![Arc::new(clip), key(11, 5.0)], clip: true });
+            for budget in [100_usize, 100000] {
+                let remaining = Cell::new(budget);
+                let reserve = |nodes| {
+                    let Some(left) = remaining.get().checked_sub(nodes) else { return false };
+                    remaining.set(left);
+                    true
+                };
+                let result = evaluate_row_art(&art, transfer.print_transfer(&reserve, &|_, _, _, _| None));
+                if budget == 100 && !fits {
+                    assert!(result.is_none(), "{case}: blend steps exceed the print allowance");
+                } else {
+                    let result = result.unwrap();
+                    let clip = &result.children().unwrap()[0];
+                    assert!(clip.path_data().is_some(), "{case}");
+                    let (actual, _) = crate::clip_outline(clip).unwrap();
+                    let (p, q) = (actual.bounding_box(), expected.bounding_box());
+                    for d in [p.x0 - q.x0, p.y0 - q.y0, p.x1 - q.x1, p.y1 - q.y1] {
+                        assert!(d.abs() < 1e-3, "{case}: {p:?} and {q:?}");
+                    }
+                    assert!((actual.area().abs() - expected.area().abs()).abs() < 0.1, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn print_outline_refuses_run_paths_before_placing_later_inline_art() {
         use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextRun};
 

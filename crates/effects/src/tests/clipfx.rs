@@ -543,6 +543,79 @@ fn single_repeat(clip: Node) -> Node {
     Node::new(NodeId(21), NodeKind::Repeat(spec))
 }
 
+#[test]
+fn pathfinder_combines_clipped_repeat_contents_before_a_group_transform() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let move_down = fx("distort.transform", json!({"moveV": 5}));
+    let move_right = fx("distort.transform", json!({"moveH": 30}));
+    for (case, source_effect, repeat_effect, y0, y1) in
+        [("plain", false, false, 0.0, 10.0), ("source effect", true, false, 0.0, 15.0), ("repeat effect", false, true, 5.0, 15.0)]
+    {
+        let mut clip = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        clip.set_clipping_path(true);
+        if source_effect {
+            clip.appearance.effects.push(move_down.clone());
+        }
+        let art = Node::path(
+            NodeId(2),
+            shapes::rectangle(Rect::new(5.0, 0.0, 15.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let source = Node::new(NodeId(3), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        let mut spec = RepeatSpec::grid(vec![Arc::new(source)], 20.0, 20.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+        (*rows, *cols) = (1, 1);
+        let mut repeat = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        if repeat_effect {
+            repeat.appearance.effects.push(move_down.clone());
+        }
+        for nested in [false, true] {
+            let mut group = Node::group(NodeId(5), vec![Arc::new(repeat.clone())]);
+            group.appearance.effects.push(fx("pathfinder.add", json!({})));
+            if nested {
+                group = Node::group(NodeId(6), vec![Arc::new(group)]);
+            }
+            group.appearance.effects.push(move_right.clone());
+            // Unite covers both rectangles, including the art behind the clip.
+            let expected = Rect::new(30.0, y0, 45.0, y1);
+            let unlimited = |_: usize| true;
+            for (reserving, outline) in [(false, clip_outline(&group)), (true, crate::clip::clip_outline_reserving(&group, Some(&unlimited)))] {
+                let region = outline.expect("the united art clips").0.bounding_box();
+                assert!(near_rect(region, expected), "{case}, nested {nested}, reserving {reserving}: {region:?}, expected {expected:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hidden_live_members_a_pathfinder_keeps_count_in_the_reserved_bounds() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let rect = |id, x| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), black))
+    };
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let mut hidden = Node::new(NodeId(3), NodeKind::Blend { children: vec![rect(1, 80.0), rect(2, 90.0)], spec });
+    hidden.visible = false;
+    // 200 rectangles over each other have 19,900 overlapping pairs.
+    let past = 200_usize;
+    assert!(past * (past - 1) / 2 > crate::group::PATHFINDER_MAX_OVERLAPS);
+    for (effect, copies) in [("pathfinder.add", past), (crate::trap::TRAP, 1)] {
+        let mut members: Vec<Arc<Node>> = (0..copies).map(|i| rect(100 + i as u64, 0.0)).collect();
+        members.push(Arc::new(hidden.clone()));
+        let mut combined = Node::group(NodeId(4), members);
+        combined.appearance.effects.push(fx(effect, json!({})));
+        let mut group = Node::group(NodeId(5), vec![Arc::new(combined)]);
+        group.appearance.effects.push(fx("distort.transform", json!({"scaleH": 50})));
+        let unlimited = |_: usize| true;
+        let drawn = clip_outline(&group).expect("the rectangles clip").0.bounding_box();
+        let reserved = crate::clip::clip_outline_reserving(&group, Some(&unlimited)).expect("the rectangles clip").0.bounding_box();
+        assert!(near_rect(reserved, drawn), "{effect}: {reserved:?}, drawn {drawn:?}");
+    }
+}
+
 /// Asserts that a Transform effect on the clip group of `clip`, on a group around it or on a group
 /// around a repeat of it moves the region of `clip`, on the canvas and in a direct export.
 fn assert_region_moves_with_the_groups_around_it(clip: &Node, what: &str) {
