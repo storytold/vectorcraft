@@ -84,6 +84,7 @@ fn the_window_menu_and_the_symbols_panel_open_symbol_libraries() {
             json!("weather-icons"),
             json!("nature-icons"),
             json!("media-controls"),
+            json!("element-icons"),
             json!("currency-tokens"),
             json!("world-props"),
             json!("party-roles"),
