@@ -102,8 +102,8 @@ fn shown_type_takes_the_face_of_its_exact_postscript_name() {
 /// unless the font record's version is that face's. Type keeps the name and uses the split family
 /// and style when they resolve exactly, or the normalized match when the file or installed name
 /// omits punctuation (#12937). A case change or subset prefix still identifies the face. With no
-/// installed fallback, no name is kept. A variable font's named instance is the face only under
-/// one of its own names.
+/// installed fallback, a name is kept only when the split family and style don't give it back. A
+/// variable font's named instance is the face only under one of its own names.
 #[test]
 fn a_name_that_differs_in_punctuation_alone_is_kept_as_another_font() {
     use vectorcraft_text::test_fonts::{VARIABLE_FAMILY, named_copy, variable_font};
@@ -118,6 +118,11 @@ fn a_name_that_differs_in_punctuation_alone_is_kept_as_another_font() {
     assert_eq!(font("KeptnameSansBold", None), face);
     assert_eq!(font("keptnamesansbold", None), face);
     assert_eq!(font("KeptnameNowhere-Bold", None).3, None);
+    let nowhere = |style: &str, name: &str| ("Keptname Nowhere".to_string(), style.to_string(), None, Some(name.to_string()));
+    assert_eq!(font("ABCDEF+KeptnameNowherePS-BoldMT", None), nowhere("Bold", "KeptnameNowherePS-BoldMT"));
+    assert_eq!(font("KeptnameNowhere-Regular", None), nowhere("Regular", "KeptnameNowhere-Regular"));
+    // Not a PostScript name: the family and style as a `.ai` save joins them.
+    assert_eq!(font("Keptname Nowhere-Bold", None).3, None);
 
     assert_eq!(FontDb::global().add_font(named_copy(false, ("Splitname Display", "Regular", "1.0", "SplitnameSansBold")).unwrap()), 1);
     assert_eq!(FontDb::global().add_font(named_copy(false, ("Splitname Sans", "Bold", "1.0", "SplitnameSans-Heavy")).unwrap()), 1);

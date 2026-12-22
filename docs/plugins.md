@@ -41,9 +41,9 @@ The existing plug-in interface includes dedicated dockable panels, native number
 | `plugin.info` | `{"id"}` | One plug-in: the `plugin.list` entry plus `manifest`, `defaults` and `lastError` (a live effect's last failure). |
 | `plugin.run` | `{"id", "params"?: {…}, "ids"?: [...]}` (plug-in params may also be top-level keys) | Runs an object filter on the selection (or `ids`; an `ids` that is not a list of object ids is an error). One undo step; the result is selected, except the objects it locked or made guides. An output that changes no object and none of the data it keeps with the document ([`documentData`](#output)) records no undo step and leaves the document unmodified. |
 | `plugin.panelEvent` | `{"id", "event": {"type": "open"\|"click"\|"change"\|"file"\|"selection"\|"document", "target"?, "value"?, "name"?, "dataBase64"?}, "values"?: {…}}` | Hands a [panel](#panels) an event (`target` names the field for `click`, `change` and `file`; `value` is a `change`'s new value; `name` and `dataBase64` are a `file` event's file name and bytes; `selection` and `document` go only to a panel that asks for them and refuse returned commands) and runs the commands it returns. → `{plugin, panel, results}` |
-| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop) or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
+| `plugin.install` | `{"path": "/x/y.wasm"}` or a [JavaScript filter's](#javascript-filters) `.vcplugin` (desktop), or a `.zip` holding one with optional `entry` and `archiveHash` when Look Inside ZIP Archives is on (desktop), or `{"dataBase64": "…", "name"?}`, `"replace"?: bool`, `"allowHeavy": bool = false`, `"grant"?: [permission]`, `"hash"?: "sha256 hex"` | Validates and installs a module; returns its `plugin.list` entry. The desktop app and `vectorcraft-cli` keep it in the `Plug-ins` folder next to the preferences, so it is installed again after a restart (#2541). A module with other bytes than the plug-in installed with its id, or, with none installed, one whose id has [settings and a cache](#settings-and-cache) in the `Plug-ins` folder, installs only with `replace: true`, once the user agreed; it takes that plug-in's place and gets its settings and cache. The same module installs again without `replace`, and `replace: false` refuses a module whose id is installed. A [heavy filter](#heavy-filters) installs only with `allowHeavy: true`. A plug-in whose manifest lists [permissions](#permissions) installs only when `grant` lists every one of them, unless a grant is already recorded for a module with the same SHA-256. A request's `grant` and `allowHeavy` are refused except in a session started with `vectorcraft-cli --allow-plugin-grants`. With `hash`, a module whose SHA-256 differs is refused. `archiveHash` is the lowercase hexadecimal SHA-256 of the entire archive. Both archive options require a `.zip` path without `dataBase64`. A module whose `commandAllowlist` lists a command no plug-in may call is refused; ids no command has are listed as `unknownCommands` ([command calls](#command-calls)). |
 | `plugin.capabilities` | `{}` | Reports supported manifest API levels, the WebAssembly ABI version, plug-in kinds, permission names, events and WebAssembly host imports. Works without an open document or an installed module. Use `plugin.inspect` to validate a specific module. A supported permission name does not grant that permission. |
-| `plugin.inspect` | as `plugin.install`: `{"path"}` or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
+| `plugin.inspect` | as `plugin.install`: `{"path"}` with optional `entry` and `archiveHash` for `.zip` archives, or `{"dataBase64", "name"?}` | Validates a module without installing it; returns the `plugin.list` entry it would have, plus `needsApproval` (true when installing it needs a person's approval), `needsReplace` (true when `plugin.install` needs `replace: true`), and the `commandAllowlist` ids no command has (`unknownCommands`) and those no plug-in may call (`refusedCommands`). |
 | `plugin.remove` | `{"id"}` | Uninstalls, and deletes it from the `Plug-ins` folder with its [settings and cache](#settings-and-cache). |
 | `plugin.clearCache` | `{"id"?}` | Deletes every entry in the [cache](#settings-and-cache) of plug-in `id`, or of every installed plug-in; settings stay. Returns `{"cleared": [id], "bytesFreed"}`. |
 | `plugin.reload` | `{"path"?: "folder"}` (default: the preference folder) | Installs every `*.wasm` and `*.vcplugin` in a folder, the first 1,000 by file name; a bad module is reported and skipped, and so are an entry that is not a regular file, a heavy filter and a plug-in whose permissions the user hasn't granted (nobody was asked). Returns `{"folder", "loaded", "failed": [{file, error}], "leftOut"}`; `leftOut` counts the `*.wasm` and `*.vcplugin` files past the first 1,000, which were not tried. |
@@ -71,6 +71,9 @@ removed elsewhere while they loaded are not listed.
 same permission and budget checks. A folder file's row in the folder report then moves to `loaded`, or keeps its new
 error. Each row of the reply says whether this retry installed the file. Under automation read roots, a file outside
 them is not read again and stays listed, and its row says why, naming the file and its folder by their names.
+A file is checked again by its real path once it is open, so a link put in its place is not read where it leads outside
+them. `plugin.list` then lists a file of the `Plug-ins` folder with a reason that names no path. FreeBSD does not give
+the path of an open file, so there the path is looked up again and must lead to the open file, or the file is not read.
 Installing or removing a plug-in whose module is stored in a file that didn't load, or a later load that installs it,
 takes that file off the list. In Safe Mode `plugin.retry` returns an error. Object › Plug-ins › Plug-ins That Didn't
 Load… lists the files by name with why, and its Retry All loads them again under the read roots the list opened
@@ -124,7 +127,7 @@ Plug-ins**; live effects under **Effect › Plug-ins** and in the Appearance pan
 parameters gets a dialog generated from its schema (numbers, whole numbers, checkboxes, dropdowns, text, lists
 of numbers and colors, labelled, explained and sorted into sections as its manifest says) with a live preview; without
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
-else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
+else with its defaults; a [script's](#object-filters-in-scripts) runs don't change them. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
 **Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
 Switching to a different document closes the dialog.
@@ -132,7 +135,8 @@ Once a filter has run they read **Apply** followed by the filter's name and the 
 ellipsis. A run counts once it succeeds: from its menu item, its dialog's OK, a shortcut, `plugin.run` or a
 `command.batch` step (each such step in the order the batch ran them, so the last one runs again), an Action Batch (`action.batch`) step once a file or data set
 ran it, and a background run once its
-result is applied. A preview, Cancel, a failed or canceled run, a plug-in's own commands and live effects don't count,
+result is applied. A preview, Cancel, a failed or canceled run, a filter that a
+[script](#object-filters-in-scripts) ran, a plug-in's own commands and live effects don't count,
 and neither does a batch step whose filter the batch installed when a later step of the batch installs or removes
 that same plug-in, or reloads plug-ins. Both items are grayed out with no document open, before any filter ran, and once the filter that
 ran last was removed, installed again (the same module too) or no longer takes those parameters as they are;
@@ -326,6 +330,24 @@ Plug-ins are installed **per process**, not per document. Documents store a live
 (`{"id": "plugin.<id>", "params": {…}}`): while the plug-in is installed it is drawn, exported and expanded; without it
 the object is drawn as if the effect weren't there, and the record is kept for when the plug-in comes back.
 
+### Object filters in scripts
+
+A script runs an installed object filter with `vc.run`, as in
+`vc.run('plugin.run', {id: 'org.vectorcraft.example.desaturate', params: {amount: 50}})`, and an action that
+`app.doScript` plays may hold a `plugin.run` step. `plugin.run` takes the parameters and returns the result that it
+does outside a script. These are VectorCraft's own rules:
+
+- The filter's changes, the edits of the commands it calls included, belong to the script run's one undo step. A run
+  of the filter that fails puts its own changes back and throws an error the script can catch. An error that ends the
+  script puts back everything the run changed in the documents.
+- The filter does what its granted permissions allow and nothing more. A script can't install, approve, turn on or
+  off, or remove a plug-in, and it can't run the other `plugin.*` commands, a plug-in's own commands
+  (`plugin.<plug-in id>.<command id>`) included.
+- [Settings and cache](#settings-and-cache) that the filter wrote stay written when the script fails or its step is
+  undone, as they do when a `plugin.run` outside a script is undone.
+- A filter that a script ran doesn't count for **Apply Last Filter** and **Last Filter…**, which keep the filter they
+  had, and the filter's own dialog doesn't open with the parameters the script gave.
+
 ### Panels
 
 A panel plug-in (`"kind": "panel"`) answers each event of its panel through `plugin.panelEvent`. With `doc.read` it is
@@ -513,7 +535,8 @@ how much there is only once the run has ended.
   changed meanwhile: then nothing changes, and the status bar says to run it again. On the web it runs in a worker of
   its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
-  its `notifications/cancelled` stops it.
+  its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
+  the script can't be stopped in it until the filter ends.
 
 ### The web build
 
@@ -695,7 +718,8 @@ capability model proposed for PhotoCraft plug-ins
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
   information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds);
   `5`, which adds a live effect's [overlay](#output); `6`, which adds numeric panel sliders; and `7`, which adds
-  filter and command [input scopes](#input). A higher level is refused. `plugin.list` and `plugin.info` give it
+  filter and command [input scopes](#input). Level `9` adds [explicit deletion of typed filter inputs](#deleting-typed-filter-inputs).
+  A higher level is refused. `plugin.list` and `plugin.info` give it
   as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
@@ -1087,6 +1111,9 @@ or the document's contents.
   on another kind, below `api` 3, or without `doc.write` in `permissions`, is refused when the plug-in is installed.
   Hosts from before `api` 3 refuse the manifest. A host at `api` 3 that doesn't read `writes` installs the filter,
   ignores the key and keeps everything the filter reads read-only, so an output that changes those objects is refused.
+- `deleteInputs` (filters at `api` 9 or later): the typed kinds among `inputs` that the filter may
+  [explicitly delete](#deleting-typed-filter-inputs). Each kind can appear once, and the filter needs
+  `doc.read` and `doc.write`.
 - `context` (filters, and live effects with `commands`, at `api` 3 only): the parts of the active document a run reads
   in `_context.document`, any of `"settings"`, `"artboards"`, `"layers"` and `"swatches"`, each at most once
   (`"context": ["artboards", "layers"]`). Left out or `[]`, a run gets none, as before. An unknown, repeated or wrongly
@@ -1422,10 +1449,19 @@ exactly as given, or with the fields it changes; a field it leaves out keeps its
   Symbol does.
 
 Every other field, including `type`, `bounds`, `text.kind` and an image's pixels, stays read-only, and objects of these
-kinds can't be added or left out. A changed read-only field or a value out of range refuses the whole output, naming
+kinds can't be added or left out. To remove one, see [deleting typed filter inputs](#deleting-typed-filter-inputs). A changed read-only field or a value out of range refuses the whole output, naming
 the object and the field (`objects[2] (id 18).opacity: must be a number from 0 to 1`), and the document and undo history
 stay as they were. The changes of one run are one undo step, with the type laid out again; an output that changes
 nothing records no undo step. The host never reads or gives a linked image's file when a filter writes.
+
+### Deleting typed filter inputs
+
+A filter at API level 9 can declare `deleteInputs` for the types of input it may delete, such as
+`"deleteInputs": ["type", "image", "symbolInstance"]`. These kinds must also appear in `inputs`, and
+the user must grant both `doc.read` and `doc.write`. To delete one, return an entry such as
+`{"id": 17, "delete": true}` in the `objects` array. The ID must belong to a typed object the current
+run received and must appear exactly once. Omitting a typed object or combining deletion with edits
+refuses the entire filter output. A successful run applies deletions and other changes as one undo step.
 
 ### Document information
 
@@ -1884,7 +1920,14 @@ existing modules load as before; a module's own manifest may not give `"js"`. A 
 `commands` or `events`, so it has no `commandAllowlist` and no `events`.
 
 `plugin.install {path}` and `plugin.inspect {path}` take the `.vcplugin` file, and File › Open and `plugin.reload`
-install it like a `.wasm` file. The host refuses a manifest without `script`, with `source`, or with a `runtime` other
+install it like a `.wasm` file. With Preferences › Plug-ins & Scratch Disks › Plug-ins › Look Inside ZIP Archives on
+(off by default), Install Plug-in… also offers `.zip` files, and `plugin.install {path, entry?, archiveHash?}` and
+`plugin.inspect {path, entry?, archiveHash?}` read a `.wasm` or `.vcplugin` entry of a `.zip` archive of at most 64 MiB and 4,096
+entries, with a `.vcplugin` entry's script from the same folder of the archive. `entry` names the plug-in when the
+archive holds several, and Install Plug-in… then asks which one to install. `archiveHash` checks the lowercase hexadecimal SHA-256 of the
+whole archive, while `hash` checks the plug-in module. Both archive options require a `.zip` path without `dataBase64`.
+The module read from the archive is
+approved and stored like a plug-in file. The host refuses a manifest without `script`, with `source`, or with a `runtime` other
 than `"js"`, and refuses a manifest file over 64 KiB or a script over 8 MiB by its size before reading it; under
 automation read roots the script must be inside them too. The host reads the two files into one JSON object, the
 manifest with the script's text in `source`: `plugin.install {dataBase64}` takes that object, the `Plug-ins` folder keeps
@@ -1926,5 +1969,3 @@ per change of their input, parameters or paints (results are cached), not per fr
   paints itself, and placed importer files that stay linked to their source file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
-- Scripts can't run object filters (`plugin.*` commands are refused there), so a script doesn't change what Apply
-  Last Filter runs.

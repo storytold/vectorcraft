@@ -1308,6 +1308,72 @@ fn baking_non_uniform_text_scale_keeps_clear_character_contour_paint() {
     }
 }
 
+/// Character paints and strokes are drawn in text space, through the object's transform: baking the
+/// scale into the characters keeps their tiles, placed gradients, weights and dashes as they are
+/// drawn. A gradient without a place of its own still fits the type.
+#[test]
+fn baking_text_scale_keeps_character_paints_and_strokes_as_drawn() {
+    use crate::color::{Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let gradient = |kind| GradientPaint::new(Gradient::new(kind, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]));
+    let tile = Affine::translate((3.0, 5.0)) * Affine::rotate(0.4);
+    let pattern = Paint::Pattern { pattern: "Dots".into(), xf: tile };
+    let (start, end, at) = (Point::new(2.0, -8.0), Point::new(30.0, -8.0), Point::new(6.0, -4.0));
+    let mut placed = gradient(GradientKind::Linear);
+    placed.geom = Some(GradientGeom { start, end, aspect: 1.0, focal: None });
+    let mut points = gradient(GradientKind::Freeform);
+    points.freeform = Some(Freeform { points: vec![FreeformPoint::new(at, Color::BLACK)], ..Default::default() });
+    let fitted = Paint::Gradient(Box::new(gradient(GradientKind::Radial)));
+    let (placed, points) = (Paint::Gradient(Box::new(placed)), Paint::Gradient(Box::new(points)));
+    let paints = [(pattern.clone(), placed.clone()), (placed, pattern), (points, fitted.clone())];
+
+    for (sx, sy) in [(2.0, 2.0), (3.0, 0.5)] {
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.runs = paints
+            .iter()
+            .map(|(fill, stroke)| {
+                let dash = Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false };
+                let style =
+                    CharStyle { fill: fill.clone(), stroke: stroke.clone(), stroke_width: 2.0, stroke_dash: Some(dash), ..Default::default() };
+                TextRun::new("Type", style)
+            })
+            .collect();
+        text.xf = Affine::translate((40.0, 60.0)) * Affine::rotate(0.3) * Affine::scale_non_uniform(sx, sy);
+        let before = text.clone();
+        assert_eq!(text.try_scale_text_attributes(), Ok(true));
+
+        let near = |a: Point, b: Point| assert!(a.distance(b) < 1e-9, "{a:?} != {b:?} at {sx}x{sy}");
+        let same = |was: &Paint, now: &Paint| match (was, now) {
+            (Paint::Pattern { xf: was, .. }, Paint::Pattern { xf: now, .. }) => {
+                for p in [Point::ZERO, Point::new(10.0, 0.0), Point::new(0.0, 10.0)] {
+                    near(text.xf * *now * p, before.xf * *was * p);
+                }
+            }
+            (Paint::Gradient(was), Paint::Gradient(now)) => {
+                assert_eq!(was.geom.is_some(), now.geom.is_some());
+                if let (Some(was), Some(now)) = (was.geom, now.geom) {
+                    near(text.xf * now.start, before.xf * was.start);
+                    near(text.xf * now.end, before.xf * was.end);
+                }
+                assert_eq!(was.freeform.is_some(), now.freeform.is_some());
+                if let (Some(was), Some(now)) = (&was.freeform, &now.freeform) {
+                    near(text.xf * now.points[0].at, before.xf * was.points[0].at);
+                }
+            }
+            _ => panic!("the kind of paint changed"),
+        };
+        let drawn = (sx * sy).sqrt();
+        for (was, now) in before.runs.iter().map(|r| &r.style).zip(text.runs.iter().map(|r| &r.style)) {
+            same(&was.fill, &now.fill);
+            same(&was.stroke, &now.stroke);
+            assert!((now.stroke_width - was.stroke_width * drawn).abs() < 1e-9, "{} at {sx}x{sy}", now.stroke_width);
+            let (was, now) = (was.stroke_dash.as_ref().unwrap(), now.stroke_dash.as_ref().unwrap());
+            assert!((now.pattern[0] - was.pattern[0] * drawn).abs() < 1e-9 && (now.offset - was.offset * drawn).abs() < 1e-9);
+        }
+        assert_eq!(text.runs[2].style.stroke, fitted);
+    }
+}
+
 #[test]
 fn live_art_outset_includes_character_fill_contours() {
     use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use craft_image_codecs::PngCompression;
 use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind};
+use vectorcraft_render::DecodeFailures;
 
 use super::{ShadowCache, Which};
 
@@ -16,6 +17,10 @@ pub(super) struct FlattenReport {
     pub shadow_cache: Option<ShadowCache>,
     requested_ppi: f64,
     reductions: Vec<Reduction>,
+    /// The images that failed to decode in the raster effects of each object that lost any.
+    pub lost: Vec<(NodeId, DecodeFailures)>,
+    /// The images that staging makes for later effects to draw.
+    pub staged_images: Vec<ImageBlob>,
     /// Ids from here on are the flattening's own (split appearance items, groups under shadows).
     first_new_id: u64,
     pub svg_previews: Option<SvgPreviews>,
@@ -93,6 +98,8 @@ impl FlattenReport {
             shadow_cache: None,
             requested_ppi: super::effects_scale(doc) * 72.0,
             reductions: vec![],
+            lost: vec![],
+            staged_images: vec![],
             first_new_id: doc.peek_next_id(),
             svg_previews: None,
         }
@@ -151,22 +158,35 @@ impl FlattenReport {
         }
     }
 
-    pub fn checkpoint(&self) -> usize {
-        self.reductions.len()
+    /// Note the images that failed to decode since [`vectorcraft_render::decode_failures`] was
+    /// `before`, while the raster effects of `original` were drawn.
+    pub fn record_lost(&mut self, original: &Node, before: u64) {
+        let lost = DecodeFailures::since(before);
+        if lost.any() {
+            self.lost.push((original.id, lost));
+        }
     }
 
-    /// Give the reductions recorded since `checkpoint` on pieces the flattening made to `original`,
-    /// a document object (the innermost one, as the walk returns from it).
-    pub fn attribute_since(&mut self, checkpoint: usize, original: &Node) {
+    /// How many reductions and objects with lost images are recorded.
+    pub fn checkpoint(&self) -> (usize, usize) {
+        (self.reductions.len(), self.lost.len())
+    }
+
+    /// Give the reductions and lost images recorded since `checkpoint` on pieces the flattening
+    /// made to `original`, a document object (the innermost one, as the walk returns from it).
+    pub fn attribute_since(&mut self, (reductions, lost): (usize, usize), original: &Node) {
         let first_new_id = self.first_new_id;
         if original.id.0 >= first_new_id {
             return;
         }
-        for reduction in self.reductions.iter_mut().skip(checkpoint) {
+        for reduction in self.reductions.iter_mut().skip(reductions) {
             if reduction.id.0 >= first_new_id {
                 reduction.id = original.id;
                 reduction.name.clone_from(&original.name);
             }
+        }
+        for (id, _) in self.lost.iter_mut().skip(lost).filter(|(id, _)| id.0 >= first_new_id) {
+            *id = original.id;
         }
     }
 
@@ -239,7 +259,7 @@ mod tests {
         let mut report = FlattenReport::new(Which::All, &doc);
 
         report.record(&generated, &image(36.0));
-        report.attribute_since(0, original);
+        report.attribute_since((0, 0), original);
 
         let warnings = report.warnings();
         assert_eq!(warnings.len(), 1);
