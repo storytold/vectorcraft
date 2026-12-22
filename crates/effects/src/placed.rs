@@ -73,11 +73,11 @@ pub(crate) fn file_art(doc: &Document, file: &FileArt<'_>, outline: OutlineHook,
 }
 
 /// The art of a placed document that live evaluation gives as it is, its effects live. They follow
-/// the placement: raster effects as they follow a Transform effect
-/// ([`crate::raster::follow_contents`]), the moves of Transform effects with the art, and the
-/// distances of the other effects by its mean scale. Symbol instances stay live, except those that
-/// placing alone would draw differently ([`symbols_to_place`]): with a document, they become their
-/// art. `None` for art that placing alone draws right.
+/// the placement: raster effects as they follow a Transform effect, Transform and Twist effects with
+/// the art ([`follow_effects`]), and the distances of the other effects by its mean scale. Symbol
+/// instances stay live, except those that placing alone would draw differently
+/// ([`symbols_to_place`]): with a document, they become their art where [`LiveInstances`] can
+/// replace them. `None` for art that placing alone draws right.
 pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Node> {
     let resized = resized(file);
     let sized = resized && holds_sized_effect(&file.read.art);
@@ -101,7 +101,7 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
     if resized {
-        follow_placement(&mut art, file.xf.with_translation(Vec2::ZERO), Affine::IDENTITY);
+        follow_placement(&mut art, file.xf.with_translation(Vec2::ZERO), Later::NONE);
     }
     Some(art)
 }
@@ -201,56 +201,213 @@ impl LiveInstances<'_> {
 
 /// Scales the distances of the effects that [`follow_placement`] leaves alone.
 fn scale_for_placement(e: &mut Effect, s: f64) {
-    if e.id != "distort.transform" {
+    if e.id != TRANSFORM {
         crate::reshape::scale_unfollowed(e, s);
     }
 }
 
-/// Maps the move of each Transform effect in `effects` by `a`, accounting for the later effects
-/// in the list and the enclosing transforms in `outer` as in [`crate::raster::follow_contents`].
-fn follow_moves(effects: &mut [Effect], a: Affine, outer: Affine) {
-    let mut after = Some(Affine::IDENTITY);
-    for e in effects.iter_mut().rev().filter(|e| e.id == "distort.transform") {
-        let b = outer * after.unwrap_or(Affine::IDENTITY);
-        after = after.and_then(|b| crate::raster::transform_step(e).map(|s| b * s));
-        let det = b.determinant();
-        let c = if b == Affine::IDENTITY || !(det.is_finite() && det.abs() > 1e-12) { a } else { b.inverse() * a * b };
-        if !c.is_finite() {
-            continue;
+const TRANSFORM: &str = "distort.transform";
+
+/// How close, relative to their largest coefficient, two linear maps are taken as the same.
+const SAME: f64 = 1e-9;
+
+/// What the Transform effects that apply after an effect do to it: the linear part of their maps in
+/// the file, and once they follow the placement.
+#[derive(Clone, Copy)]
+pub(crate) struct Later {
+    file: Affine,
+    placed: Affine,
+}
+
+impl Later {
+    pub(crate) const NONE: Self = Self { file: Affine::IDENTITY, placed: Affine::IDENTITY };
+
+    /// These effects after those of `inner`.
+    fn after(self, inner: Self) -> Self {
+        Self { file: self.file * inner.file, placed: self.placed * inner.placed }
+    }
+
+    /// The linear map an effect before them takes to draw, once they have transformed it, as `a`
+    /// places what it drew in the file. `a` itself where they follow the placement exactly.
+    fn placement(self, a: Affine) -> Affine {
+        let det = self.placed.determinant();
+        if !(det.is_finite() && det.abs() > 1e-12) {
+            return a;
         }
-        let p = crate::merged_params(&e.id, &e.params);
-        let moved = |key| crate::util::num(&p, key, 0.0);
-        let offset = c * Point::new(moved("moveH"), moved("moveV"));
-        if offset.x.is_finite() && offset.y.is_finite() {
-            if !e.params.is_object() {
-                e.params = serde_json::json!({});
+        let c = self.placed.inverse() * a * self.file;
+        if same_linear(c, a) { a } else { c }
+    }
+}
+
+/// Makes the raster, Transform and Twist effects of `effects` follow `a`, the linear part of the
+/// placement. `outer` is what the Transform effects of the objects around them do to them.
+pub(crate) fn follow_effects(effects: &mut [Effect], a: Affine, outer: Later) {
+    // `None` once a Transform effect with copies or random moves holds the effects before it back.
+    let mut after = Some(Later::NONE);
+    for e in effects.iter_mut().rev() {
+        let later = outer.after(after.unwrap_or(Later::NONE));
+        let c = later.placement(a);
+        if e.id == TRANSFORM {
+            let file = crate::raster::transform_step(e);
+            follow_transform_effect(e, a, c);
+            let step = file.zip(crate::raster::transform_step(e)).map(|(file, placed)| Later { file, placed });
+            after = after.zip(step).map(|(after, step)| after.after(step));
+        } else if e.id == "distort.twist" {
+            if a.determinant() < 0.0 {
+                let angle = crate::util::num(&crate::merged_params(&e.id, &e.params), "angle", 10.0);
+                set_params(e, [("angle", 0.0 - angle)]);
             }
-            e.params["moveH"] = serde_json::json!(offset.x);
-            e.params["moveV"] = serde_json::json!(offset.y);
+        } else if c.is_finite() {
+            crate::raster::follow_transform(e, c, later.placed);
         }
     }
 }
 
-/// Makes the raster effects and the moves of the Transform effects in `n`, its opacity masks
-/// included, follow `a`, the linear part of the placement. `up` is what the Transform effects of
-/// the objects around `n` do to its effects.
-fn follow_placement(n: &mut Node, a: Affine, up: Affine) {
+/// Sets the finite numbers of `values` in the parameters of `e`.
+fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
+    if !e.params.is_object() {
+        e.params = serde_json::json!({});
+    }
+    for (key, value) in values.into_iter().filter(|(_, v)| v.is_finite()) {
+        e.params[key] = serde_json::json!(value);
+    }
+}
+
+/// Makes Transform effect `e` follow `a`, the linear part of the placement: it scales, turns and
+/// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
+/// its reference point is placed at, and its move takes `moves`.
+fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
+    let p = crate::merged_params(&e.id, &e.params);
+    let num = |key, default| crate::util::num(&p, key, default);
+    let flag = |key| crate::util::flag(&p, key, false);
+    let offset = moves * Point::new(num("moveH", 0.0), num("moveV", 0.0));
+    set_params(e, [("moveH", offset.x), ("moveV", offset.y)]);
+    let limit = crate::distort::MAX_SCALE;
+    let turn = Turn {
+        rotate: num("rotate", 0.0),
+        scale: [num("scaleH", 100.0).clamp(-limit, limit), num("scaleV", 100.0).clamp(-limit, limit)],
+        reflect: [flag("reflectX"), flag("reflectY")],
+    };
+    let placed = turn.placed(a, flag("random"));
+    if placed != turn {
+        set_params(e, [("rotate", placed.rotate), ("scaleH", placed.scale[0]), ("scaleV", placed.scale[1])]);
+        e.params["reflectX"] = serde_json::json!(placed.reflect[0]);
+        e.params["reflectY"] = serde_json::json!(placed.reflect[1]);
+    }
+    // The bounds of the art keep their corners under reflections and quarter turns only.
+    if keeps_axes(a) || swaps_axes(a) {
+        let at = num("reference", 4.0).clamp(0.0, 8.0) as usize;
+        let to = a * Point::new((at % 3) as f64 - 1.0, (at / 3) as f64 - 1.0);
+        let near = SAME * largest(a);
+        let step = |v: f64| if v.abs() <= near { 1 } else { usize::from(v > 0.0) * 2 };
+        let placed = step(to.y) * 3 + step(to.x);
+        if placed != at {
+            e.params["reference"] = serde_json::json!(placed);
+        }
+    }
+}
+
+/// The turn of a Transform effect in degrees counterclockwise, after its scales in percent and its
+/// reflections, each across and down.
+#[derive(Clone, Copy, PartialEq)]
+struct Turn {
+    rotate: f64,
+    scale: [f64; 2],
+    reflect: [bool; 2],
+}
+
+impl Turn {
+    fn linear(self) -> Affine {
+        let [x, y] = self.signed();
+        Affine::rotate(-self.rotate.to_radians()) * Affine::scale_non_uniform(x, y)
+    }
+
+    /// The scale factors, negative where the art flips.
+    fn signed(self) -> [f64; 2] {
+        let factor = |i: usize| self.scale[i] / 100.0 * if self.reflect[i] { -1.0 } else { 1.0 };
+        [factor(0), factor(1)]
+    }
+
+    /// The turn that does to art placed by `a` what this one does to the art of the file. A placement
+    /// that stretches one axis more than the other, or is turned by other than quarter turns, can
+    /// need a skew, which a Transform effect does not have: the turn then follows only the
+    /// reflection and quarter turn of `a`. So does that of an effect with `random` on, which
+    /// applies a share of each value.
+    fn placed(self, a: Affine, random: bool) -> Self {
+        let mut t = self;
+        if a.determinant() < 0.0 {
+            t.rotate = 0.0 - t.rotate;
+        }
+        if swaps_axes(a) {
+            t.scale.swap(0, 1);
+            t.reflect.swap(0, 1);
+        }
+        let want = a * self.linear() * a.inverse();
+        if random || !want.is_finite() || same_linear(want, t.linear()) {
+            return t;
+        }
+        let [ux, uy, vx, vy, _, _] = want.as_coeffs();
+        let (u, v) = (Vec2::new(ux, uy), Vec2::new(vx, vy));
+        if u.dot(v).abs() > SAME * (u.hypot2() + v.hypot2()) {
+            return t;
+        }
+        // The longer axis gives the turn: the other may have no length.
+        let [x, y] = t.signed();
+        let axis = if u.hypot2() >= v.hypot2() { u * x.signum() } else { Vec2::new(v.y, -v.x) * y.signum() };
+        let exact = Self {
+            rotate: -axis.y.atan2(axis.x).to_degrees(),
+            scale: [(u.hypot() * 100.0).copysign(t.scale[0]), (v.hypot() * 100.0).copysign(t.scale[1])],
+            reflect: t.reflect,
+        };
+        let fits = exact.scale.iter().all(|s| s.abs() <= crate::distort::MAX_SCALE);
+        if fits && same_linear(want, exact.linear()) { exact } else { t }
+    }
+}
+
+/// The largest absolute coefficient of the linear part of `a`.
+fn largest(a: Affine) -> f64 {
+    a.as_coeffs().iter().take(4).fold(0.0, |most: f64, v| most.max(v.abs()))
+}
+
+/// Whether the linear parts of `a` and `b` differ by rounding only.
+fn same_linear(a: Affine, b: Affine) -> bool {
+    let near = SAME * largest(a).max(largest(b));
+    a.as_coeffs().iter().zip(b.as_coeffs()).take(4).all(|(x, y)| (x - y).abs() <= near)
+}
+
+/// Whether `a` keeps horizontal lines horizontal and vertical lines vertical.
+fn keeps_axes(a: Affine) -> bool {
+    let [_, b, c, _, _, _] = a.as_coeffs();
+    b.abs().max(c.abs()) <= SAME * largest(a)
+}
+
+/// Whether `a` makes horizontal lines vertical and vertical lines horizontal.
+fn swaps_axes(a: Affine) -> bool {
+    let [a0, _, _, d, _, _] = a.as_coeffs();
+    a0.abs().max(d.abs()) <= SAME * largest(a)
+}
+
+/// Makes the raster, Transform and Twist effects in `n`, its opacity masks included, follow `a`, the
+/// linear part of the placement ([`follow_effects`]). `up` is what the Transform effects of the
+/// objects around `n` do to its effects.
+fn follow_placement(n: &mut Node, a: Affine, up: Later) {
     if !holds_sized_effect(n) {
         return;
     }
-    let below = crate::raster::contents_step(&n.appearance.effects).map_or(up, |s| up * s);
+    let step = |n: &Node| crate::raster::contents_step(&n.appearance.effects).unwrap_or(Affine::IDENTITY);
+    let file = step(n);
     // The appearance is shared until it changes.
-    if !n.appearance.effects.is_empty() || n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
-        let look = &mut *n.appearance;
-        crate::raster::follow_contents(&mut look.effects, a, up);
-        follow_moves(&mut look.effects, a, up);
-        for item in &mut look.items {
-            crate::raster::follow_contents(item.effects_mut(), a, below);
-            follow_moves(item.effects_mut(), a, below);
+    if !n.appearance.effects.is_empty() {
+        follow_effects(&mut n.appearance.effects, a, up);
+    }
+    let below = up.after(Later { file, placed: step(n) });
+    if n.appearance.items.iter().any(|i| !i.effects().is_empty()) {
+        for item in &mut n.appearance.items {
+            follow_effects(item.effects_mut(), a, below);
         }
     }
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        follow_placement(Arc::make_mut(&mut mask.art), a, Affine::IDENTITY);
+        follow_placement(Arc::make_mut(&mut mask.art), a, Later::NONE);
     }
     for c in n.children_mut().into_iter().flatten() {
         follow_placement(Arc::make_mut(c), a, below);

@@ -821,7 +821,7 @@ impl Drop for LaterGroups {
 /// it ([`pixel::turned_directions`]; `later` is the map `e` still goes through when it is drawn,
 /// before the Transform effects of the groups around it in [`LATER_GROUPS`]). Effects that
 /// [`follows`] leaves out stay as they are.
-fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
+pub(crate) fn follow_transform(e: &mut Effect, a: Affine, later: Affine) {
     if !follows(&e.id) {
         return;
     }

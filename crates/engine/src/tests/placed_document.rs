@@ -3254,35 +3254,128 @@ fn transform_moves_in_live_art_of_a_placed_document_follow_the_placement() {
     }
 }
 
-/// A horizontal move followed by a quarter turn stays 5 pt long under a horizontal stretch.
+/// The live art of the document at `src` placed by `xf`.
+fn live_art_placed_by(src: &str, xf: craft_geom::Affine) -> Node {
+    let mut s = session();
+    let id = place(&mut s, src);
+    let doc = s.doc().unwrap().doc.with_placed_art();
+    let mut n = doc.node(id).unwrap().clone();
+    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+    p.xf = xf;
+    vectorcraft_render::effects::expand_live_deep(Some(&doc), &n)
+}
+
+/// A Transform effect that turns and stretches a placed document's art about its top left corner
+/// turns the other way in reflected art, stretches the other axis in art turned by 90 degrees, and
+/// keeps to the corner that was the top left one.
+#[test]
+fn transform_turns_in_live_art_of_a_placed_document_follow_the_placement() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-turning");
+    let keys = ["rotate", "scaleH", "scaleV", "reference"];
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    let params = json!({"rotate": 30, "scaleH": 150, "scaleV": 100, "reference": 0});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let src = dir.file("turning.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+    for (xf, want) in [
+        (craft_geom::Affine::scale_non_uniform(-1.0, 1.0), [-30.0, 150.0, 100.0, 2.0]),
+        (craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]), [30.0, 100.0, 150.0, 2.0]),
+        (craft_geom::Affine::scale(1.6), [30.0, 150.0, 100.0, 0.0]),
+    ] {
+        let mut found = vec![];
+        live_art_placed_by(&src, xf).walk(&mut |n| found.extend(n.appearance.effects.iter().map(|e| keys.map(|k| e.params[k].as_f64().unwrap()))));
+        assert_eq!(found, [want], "{xf:?}");
+    }
+}
+
+/// The move of a Transform effect in a group that another one turns ends where the placement takes
+/// it: after a quarter turn, which follows a horizontal stretch by swapping it to the other axis,
+/// and after an eighth of a turn, which cannot follow it.
 #[test]
 fn transform_moves_in_live_placed_art_follow_later_transforms() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-live-transform-turned");
-    let mut d = Document::new(100.0, 50.0);
-    let mut child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
-    child.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
-    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
-    group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true });
-    let src = dir.file("turned.vectorcraft");
-    write_with_effect(&src, d, group, "path");
-    let mut s = session();
-    let id = place(&mut s, &src);
-    let doc = s.doc().unwrap().doc.with_placed_art();
-    let mut n = doc.node(id).unwrap().clone();
-    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
-    p.xf = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
-    let shown = vectorcraft_render::effects::expand_live_deep(Some(&doc), &n);
-    let mut found = vec![];
-    shown.walk(&mut |n| {
-        if matches!(n.kind, NodeKind::Path { .. }) {
+    for (rotate, group_scale, want) in [(90, [25.0, 400.0], [20.0, 0.0]), (45, [100.0, 100.0], [12.5, 7.5])] {
+        let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+        let mut d = Document::new(100.0, 50.0);
+        let mut child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+        child.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+        group.appearance.effects.push(effect(json!({"rotate": rotate, "scaleH": 100, "scaleV": 100})));
+        let src = dir.file(&format!("turned-{rotate}.vectorcraft"));
+        write_with_effect(&src, d, group, "path");
+        let shown = live_art_placed_by(&src, craft_geom::Affine::scale_non_uniform(4.0, 1.0));
+        let (mut moves, mut scales) = (vec![], vec![]);
+        shown.walk(&mut |n| {
             for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
-                found.push(["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap()));
+                let read = |keys: [&str; 2]| keys.map(|k| e.params[k].as_f64().unwrap());
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    moves.push(read(["moveH", "moveV"]));
+                } else {
+                    scales.push(read(["scaleH", "scaleV"]));
+                }
+            }
+        });
+        let close = |got: &[[f64; 2]], want: [f64; 2]| got.len() == 1 && got[0].iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6);
+        assert!(close(&moves, want), "{rotate}: {moves:?}, expected {want:?}");
+        assert!(close(&scales, group_scale), "{rotate}: {scales:?}, expected {group_scale:?}");
+    }
+}
+
+/// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill
+/// or an unlinked opacity mask, or shows another symbol whose art has a shadow: at 160%, each
+/// takes the scale.
+#[test]
+fn symbols_that_depend_on_the_placement_are_given_as_their_art_in_live_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-symbol-art");
+    for kind in ["pattern", "mask", "nested"] {
+        let mut d = Document::new(100.0, 50.0);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+        match kind {
+            "pattern" => {
+                let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look(BLUE));
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+                *art.appearance = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0);
+            }
+            "mask" => {
+                let white = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 10.0, 70.0, 40.0)), look([255; 3]));
+                let mut mask = vectorcraft_doc::OpacityMask::new(white, true);
+                mask.linked = false;
+                art.extras_mut().mask = Some(Box::new(mask));
+            }
+            _ => {
+                let params = json!({"x": 5, "y": 5, "blur": 5});
+                art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(art) });
+                art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: craft_geom::Affine::IDENTITY });
             }
         }
-    });
-    assert_eq!(found.len(), 1);
-    assert!((found[0][0] - 5.0).abs() < 1e-6 && found[0][1].abs() < 1e-6, "{found:?}");
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, "symbol");
+        let shown = live_art_placed_by(&src, craft_geom::Affine::scale(1.6));
+        // The scale of the pattern tiles, the left edge and width of the mask, or the shadow's offset.
+        let mut found = vec![];
+        shown.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::SymbolInstance { .. }), "{kind}: an instance is left");
+            if let Some(Paint::Pattern { xf, .. }) = n.appearance.fill().map(|f| &f.paint) {
+                found.push(xf.as_coeffs()[0]);
+            }
+            if let Some(mask) = &n.extras().mask {
+                let (mask, art) = (mask.art.geometric_bounds().unwrap(), n.geometric_bounds().unwrap());
+                found.extend([mask.x0 - art.x0, mask.width()]);
+            }
+            found.extend(n.appearance.effects.iter().map(|e| e.params["x"].as_f64().unwrap()));
+        });
+        let want: &[f64] = match kind {
+            "pattern" => &[1.6],
+            "mask" => &[16.0, 80.0],
+            _ => &[8.0],
+        };
+        assert!(found.len() == want.len() && found.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{kind}: {found:?}");
+    }
 }
 
 /// A symbol instance in an opacity mask of a placed file, on an object or in a symbol's art, masks

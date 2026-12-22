@@ -190,7 +190,7 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
 }
 
 /// Largest scale (%) and move (pt) the Transform effect takes.
-const MAX_SCALE: f64 = 100_000.0;
+pub(crate) const MAX_SCALE: f64 = 100_000.0;
 const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
 const MAX_REACH: f64 = 1.0e9;

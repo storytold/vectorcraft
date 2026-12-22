@@ -8,6 +8,7 @@ mod clipfx;
 mod imageoutline;
 mod loneanchor;
 mod painted;
+mod placedfx;
 mod rasterfollow;
 mod scale;
 mod solidcontext;
