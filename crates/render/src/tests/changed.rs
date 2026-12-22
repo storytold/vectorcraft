@@ -940,3 +940,309 @@ fn an_edit_to_the_instance_symbol_editing_came_from_changes_nothing_on_screen() 
     r.render(&old, W, H, view(), &export);
     assert!(matches!(r.changed(&old, &new, &export), Changed::Area(_)), "an export draws it");
 }
+
+/// `doc` with each of `ids` moved by `by`.
+fn moved_by(doc: &Document, ids: &[NodeId], by: (f64, f64)) -> Document {
+    let mut new = doc.clone();
+    for &id in ids {
+        new.node_mut(id).unwrap().transform(Affine::translate(by), false);
+    }
+    new
+}
+
+/// Objects that draw the same wherever they are, moved by one distance, are a rigid move: the
+/// outermost objects that moved, in the order they are drawn, and the distance. A group moved
+/// whole is one object, at half opacity too. Nothing moved is a move of no objects.
+#[test]
+fn objects_moved_by_one_distance_are_a_rigid_move() {
+    let (old, [loose, _, _, _, other]) = document();
+    let moved = moved_rigidly(&old, &moved_by(&old, &[other, loose], (7.0, 3.0))).expect("a rigid move");
+    assert_eq!(moved.ids, [loose, other], "in the order they are drawn");
+    assert!((moved.by - Vec2::new(7.0, 3.0)).hypot() < 1e-9, "{:?}", moved.by);
+    let group = old.layers[0].children().unwrap()[1].id;
+    let whole = moved_rigidly(&old, &moved_by(&old, &[group], (-4.0, 2.0))).map(|m| m.ids);
+    assert_eq!(whole, Some(vec![group]), "the group at half opacity moved whole");
+    assert_eq!(moved_rigidly(&old, &old.clone()).map(|m| m.ids), Some(vec![]), "nothing moved");
+}
+
+/// A move is not rigid when what moved draws differently elsewhere or with the art below it (a
+/// drop shadow, Multiply), when it is in a group that does not draw its members as they are (at
+/// half opacity, or clipped), when objects moved by different distances, when anything else
+/// changed, and in a CMYK document.
+#[test]
+fn a_move_that_draws_differently_elsewhere_is_not_rigid() {
+    let (old, [loose, member, clipped, shadowed, other]) = document();
+    let mut multiply = old.clone();
+    multiply.node_mut(loose).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    let mut apart = moved_by(&old, &[loose], (7.0, 3.0));
+    apart.node_mut(other).unwrap().transform(Affine::translate((7.0, 4.0)), false);
+    let mut recolored = moved_by(&old, &[loose], (7.0, 3.0));
+    *recolored.node_mut(other).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0);
+    let mut cmyk = old.clone();
+    cmyk.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut isolated = old.clone();
+    let group = isolated.parent_of(member).unwrap();
+    let g = isolated.node_mut(group).unwrap();
+    (g.opacity, g.isolate) = (1.0, true);
+    let cases = [
+        ("a member of an isolated group", isolated.clone(), moved_by(&isolated, &[member], (7.0, 3.0))),
+        ("a drop shadow", old.clone(), moved_by(&old, &[shadowed], (7.0, 3.0))),
+        ("Multiply", multiply.clone(), moved_by(&multiply, &[loose], (7.0, 3.0))),
+        ("a member of a group at half opacity", old.clone(), moved_by(&old, &[member], (7.0, 3.0))),
+        ("clipped art", old.clone(), moved_by(&old, &[clipped], (7.0, 3.0))),
+        ("two distances", old.clone(), apart),
+        ("another change", old.clone(), recolored),
+        ("CMYK", cmyk.clone(), moved_by(&cmyk, &[loose], (7.0, 3.0))),
+    ];
+    let rigid: Vec<&str> = cases.iter().filter(|(_, a, b)| moved_rigidly(a, b).is_some()).map(|(name, ..)| *name).collect();
+    assert!(rigid.is_empty(), "taken as rigid moves: {rigid:?}");
+}
+
+/// The objects of a rigid move drawn on their own over the document without them give the pixels
+/// of the document drawn whole, within two levels where their anti-aliased edges are rounded once
+/// more. The document without them keeps every other object as it was. What the move covers is
+/// measured with each object drawn after the first one that moved and did not move itself: the
+/// members of the group at half opacity one by one, the clip group, the shadowed object and the
+/// last object, and nothing after the last object.
+#[test]
+fn a_rigid_move_drawn_over_the_document_without_it_is_the_document() {
+    let (old, [loose, _, _, _, other]) = document();
+    let opts = RenderOptions::default();
+    for (ids, after) in [(vec![other], 0), (vec![loose], 5)] {
+        let new = moved_by(&old, &ids, (0.0, -3.0));
+        let moved = moved_rigidly(&old, &new).expect("a rigid move");
+        let DrawnAround { art, above, stacked } = Renderer::new().drawn_around(&new, &moved, &opts, 1.0 / 1.37);
+        assert!(!stacked, "{ids:?} is opaque");
+        let art = art.expect("the objects that moved draw");
+        let bounds = new.node(ids[0]).and_then(Node::geometric_bounds).expect("bounds");
+        assert!(art.contains(bounds.center()) && art.width() >= bounds.width(), "{ids:?}: {art:?} covers {bounds:?}");
+        assert_eq!(above.len(), after, "{ids:?}: {above:?}");
+        let without = moved.without(&new);
+        let kept: Vec<bool> =
+            new.layers[0].children().unwrap().iter().zip(without.layers[0].children().unwrap()).map(|(a, b)| Arc::ptr_eq(a, b)).collect();
+        assert_eq!(kept.iter().filter(|k| !**k).count(), 1, "{ids:?}: only the object that moved changes: {kept:?}");
+        let back = Renderer::new().render(&without, W, H, view(), &opts);
+        let alone = RenderOptions { hidden: moved.others(&new), ..opts.clone() };
+        let layer = Renderer::new().render(&new, W, H, view(), &alone);
+        let whole = Renderer::new().render(&new, W, H, view(), &opts);
+        let mut off = 0;
+        for ((s, d), w) in layer.pixels.as_chunks::<4>().0.iter().zip(back.pixels.as_chunks::<4>().0).zip(whole.pixels.as_chunks::<4>().0) {
+            let keep = 255 - u32::from(s[3]);
+            for i in 0..4 {
+                let over = u32::from(s[i]) + (u32::from(d[i]) * keep + 127) / 255;
+                off = off.max(over.min(255).abs_diff(u32::from(w[i])));
+            }
+        }
+        assert!(off <= 2, "{ids:?}: drawn over the rest, the objects differ from the whole by {off} levels");
+    }
+}
+
+/// A stretched hairline fits in the drag bounds of type drawn directly or in a symbol instance.
+#[test]
+fn drag_bounds_cover_a_hairline_on_stretched_type() {
+    let mut old = Document::new(110.0, 80.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(5.0, 5.0, 25.0, 20.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let style = vectorcraft_doc::text::CharStyle {
+        size: 40.0,
+        stroke: Paint::solid(Color::BLACK),
+        stroke_width: 0.01,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let mut t = vectorcraft_doc::text::TextObject::point(Point::ZERO, "A", style);
+    let ink = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().expect("the type has ink");
+    t.cached_bounds = Some(ink);
+    let xf = Affine::translate((60.0 - 64.0 * ink.x0, 60.0)) * Affine::scale_non_uniform(64.0, 1.0 / 64.0);
+
+    for as_symbol in [false, true] {
+        let mut old = old.clone();
+        let mut t = t.clone();
+        let art = if as_symbol {
+            let text = Node::new(old.alloc_id(), NodeKind::Text(Box::new(t)));
+            old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art: Arc::new(text) });
+            let plain = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::translate((200.0, 60.0)) });
+            old.insert(Some(layer), 1, plain).unwrap();
+            Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf })
+        } else {
+            t.xf = xf;
+            Node::new(old.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        old.insert(Some(layer), usize::MAX, art).unwrap();
+        assert_drag_bounds_cover_leftmost_ink(&old, below, 1.0);
+    }
+}
+
+/// The tip of a hairline miter on an area type frame fits in the drag bounds at a distant zoom.
+#[test]
+fn drag_bounds_cover_a_hairline_on_a_type_path() {
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let mut t = vectorcraft_doc::text::TextObject::point(Point::ZERO, "", Default::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: PathData::single(SubPath::new(anchors, true)) };
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    t.type_path_paint = Some(Box::new(appearance));
+    old.insert(Some(layer), 1, Node::new(NodeId(0), NodeKind::Text(Box::new(t)))).unwrap();
+    assert_drag_bounds_cover_leftmost_ink(&old, below, 100.0);
+}
+
+/// Check the last object above the moved rectangle against its rendered left edge.
+fn assert_drag_bounds_cover_leftmost_ink(old: &Document, below: NodeId, px: f64) {
+    let new = moved_by(old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(old, &new).unwrap();
+    let mut r = Renderer::new();
+    let view = Affine::scale(1.0 / px);
+    let around = r.drawn_around(&new, &moved, &RenderOptions::default(), px);
+    let bounds = view.transform_rect_bbox(*around.above.last().unwrap());
+    let alone = RenderOptions { hidden: [below].into_iter().collect(), ..Default::default() };
+    let rendered = r.render(&new, W, H, view, &alone);
+    let inked = rendered.pixels.as_chunks::<4>().0.iter().enumerate().filter(|(_, rgba)| rgba[3] != 0);
+    let leftmost = inked.map(|(i, _)| i % W as usize).min().expect("the type draws") as f64;
+    assert!(bounds.x0 <= leftmost + 1.0, "the type draws from x {leftmost}, outside {bounds:?}");
+}
+
+/// The rendered tip of a hairline miter fits in the drag bounds at a distant zoom, both when the
+/// path moves and when it draws above the moved art.
+#[test]
+fn drag_bounds_cover_a_hairline_miter_at_a_distant_zoom() {
+    let mut old = Document::new(16000.0, 12000.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(1000.0, 1000.0, 2000.0, 2000.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let anchors = [(8000.0, 3750.0), (4000.0, 4000.0), (8000.0, 4250.0)].into_iter().map(|(x, y)| Anchor::corner(Point::new(x, y))).collect();
+    let path = PathData::single(SubPath::new(anchors, false));
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.01);
+    let stroke = appearance.stroke_mut().unwrap();
+    stroke.join = vectorcraft_doc::LineJoin::Miter;
+    stroke.miter_limit = 20.0;
+    let miter = Node::path(old.alloc_id(), path, appearance);
+    let miter = old.insert(Some(layer), 1, miter).unwrap();
+
+    let px = 100.0;
+    let view = Affine::scale(1.0 / px);
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    for id in [miter, below] {
+        let new = moved_by(&old, &[id], (100.0, 0.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = r.drawn_around(&new, &moved, &opts, px);
+        let bounds = if id == miter { around.art.unwrap() } else { around.above[0] };
+        let device = view.transform_rect_bbox(bounds).inflate(1.0, 1.0);
+        let pixels = Rect::new(device.x0.floor(), device.y0.floor(), device.x1.ceil(), device.y1.ceil());
+        let alone = RenderOptions { hidden: [below].into_iter().collect(), ..opts.clone() };
+        let rendered = r.render(&new, W, H, view, &alone);
+        let leftmost = rendered
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, rgba)| rgba[3] != 0)
+            .map(|(i, _)| Point::new((i % W as usize) as f64 + 0.5, (i / W as usize) as f64 + 0.5))
+            .min_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("the hairline draws");
+        assert!(pixels.contains(leftmost), "moved {id:?}: the rendered miter tip at {leftmost:?} lies outside {pixels:?}");
+    }
+}
+
+/// What is drawn after the moved art is measured with the document's symbols as they are now: an
+/// instance this renderer measured before its symbol grew is measured again.
+#[test]
+fn an_instance_over_moved_art_is_measured_again_when_its_symbol_changes() {
+    let mut old = Document::new(W as f64, H as f64);
+    let l = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(5.0, 5.0, 25.0, 25.0), Color::BLACK);
+    let below = old.insert(Some(l), usize::MAX, below).unwrap();
+    let art = rect(&mut old, Rect::new(60.0, 20.0, 70.0, 30.0), Color::WHITE);
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+    let inst = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    old.insert(Some(l), usize::MAX, inst).unwrap();
+    let mut r = Renderer::new();
+    let mut above = |old: &Document| {
+        let new = moved_by(old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(old, &new).expect("a rigid move");
+        let above = r.drawn_around(&new, &moved, &RenderOptions::default(), 1.0).above;
+        assert_eq!(above.len(), 1, "the instance: {above:?}");
+        above[0]
+    };
+    let small = above(&old);
+    let mut grown = old.clone();
+    let art = rect(&mut grown, Rect::new(10.0, 10.0, 90.0, 60.0), Color::WHITE);
+    grown.symbols[0].art = Arc::new(art);
+    let big = above(&grown);
+    assert!(!small.contains(Point::new(15.0, 15.0)) && big.contains(Point::new(15.0, 15.0)), "{small:?}, then {big:?}");
+}
+
+/// Moved art is stacked when three of its translucent paints share a point: three objects at half
+/// opacity, or one with a translucent fill and a member of a group among them. Two that overlap,
+/// three apart from each other, three opaque ones, and three in a group that is itself at half
+/// opacity, which draws as one, are not stacked. Nor are three of which one is hidden.
+#[test]
+fn moved_art_is_stacked_when_three_translucent_paints_share_a_point() {
+    let stacked = |x: [f64; 3], change: &dyn Fn(&mut [Node; 3]), group: Option<f32>| {
+        let mut d = Document::new(110.0, 80.0);
+        let l = d.layers[0].id;
+        let mut nodes = x.map(|x| rect(&mut d, Rect::new(x, 5.0, x + 20.0, 25.0), Color::BLACK));
+        change(&mut nodes);
+        let mut ids: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+        if let Some(opacity) = group {
+            let mut g = Node::new(d.alloc_id(), NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false });
+            g.opacity = opacity;
+            ids = vec![g.id];
+            d.insert(Some(l), 0, g).unwrap();
+        } else {
+            for n in nodes {
+                d.insert(Some(l), usize::MAX, n).unwrap();
+            }
+        }
+        let new = moved_by(&d, &ids, (4.0, 3.0));
+        let moved = moved_rigidly(&d, &new).expect("a rigid move");
+        Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0).stacked
+    };
+    let half = |nodes: &mut [Node; 3]| nodes.iter_mut().for_each(|n| n.opacity = 0.5);
+    let faded_fill = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[1].opacity = 1.0;
+        for i in &mut nodes[1].appearance.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(f) = i {
+                f.opacity = 0.5;
+            }
+        }
+    };
+    let one_hidden = |nodes: &mut [Node; 3]| {
+        half(nodes);
+        nodes[2].visible = false;
+    };
+    // Faded rows that draw nothing: a fill without paint, one at no opacity and a stroke of no width.
+    let unpainted = |nodes: &mut [Node; 3]| {
+        for n in nodes {
+            let mut empty = vectorcraft_doc::FillLayer::new(Paint::None);
+            empty.opacity = 0.5;
+            let mut clear = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+            clear.opacity = 0.0;
+            let mut thin = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            thin.opacity = 0.5;
+            n.appearance.items.extend([
+                vectorcraft_doc::AppearanceItem::Fill(empty),
+                vectorcraft_doc::AppearanceItem::Fill(clear),
+                vectorcraft_doc::AppearanceItem::Stroke(thin),
+            ]);
+        }
+    };
+    let (over, apart) = ([5.0, 10.0, 15.0], [5.0, 40.0, 75.0]);
+    assert!(!stacked(over, &unpainted, None), "rows that draw nothing");
+    assert!(stacked(over, &half, None), "three at half opacity");
+    assert!(stacked(over, &faded_fill, Some(1.0)), "three in a group, one by its fill");
+    assert!(!stacked([5.0, 10.0, 75.0], &half, None), "two overlap");
+    assert!(!stacked(apart, &half, None), "apart");
+    assert!(!stacked(over, &|_| {}, None), "opaque");
+    assert!(!stacked(over, &half, Some(0.5)), "a group at half opacity draws as one");
+    assert!(!stacked(over, &one_hidden, Some(1.0)), "one is hidden");
+}

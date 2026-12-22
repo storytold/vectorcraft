@@ -1,11 +1,12 @@
 //! What draws differently after an edit, or once placed documents' bitmaps are ready, so a view
 //! can draw again only there.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
+use craft_geom::{Affine, Point, Rect, Vec2};
+use vectorcraft_color::BlendMode;
+use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Knockout, Node, NodeExtras, NodeId, NodeKind, SymbolBoxes};
 
 use crate::placed_document::{LayerMode, enter_layer};
 
@@ -162,6 +163,287 @@ pub fn view_pixels(area: Rect, view: Affine, w: u32, h: u32) -> Option<[u32; 4]>
     let (x0, y0) = (r.x0.floor().max(0.0), r.y0.floor().max(0.0));
     let (x1, y1) = (r.x1.ceil().min(f64::from(w)), r.y1.ceil().min(f64::from(h)));
     (x1 > x0 && y1 > y0).then_some([x0 as u32, y0 as u32, x1 as u32, y1 as u32])
+}
+
+/// The objects that moved between two versions of a document, all by the same distance, when that
+/// is all that changed ([`moved_rigidly`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    /// The objects that moved, the outermost of them, in the order they are drawn. Empty when
+    /// nothing moved.
+    pub ids: Vec<NodeId>,
+    /// How far they moved, in points.
+    pub by: Vec2,
+    /// The groups and layers that hold them ([`passes_through`]).
+    within: HashSet<NodeId>,
+}
+
+impl Moved {
+    /// The objects of `doc` to leave out to draw only what moved: each layer that holds none of it,
+    /// and each other member of the groups and layers that hold it.
+    pub fn others(&self, doc: &Document) -> HashSet<NodeId> {
+        let moved: HashSet<NodeId> = self.ids.iter().copied().collect();
+        let mut others = HashSet::new();
+        let mut held: Vec<&[Arc<Node>]> = vec![&doc.layers];
+        while let Some(nodes) = held.pop() {
+            for n in nodes.iter().filter(|n| !moved.contains(&n.id)) {
+                match members(n).filter(|_| self.within.contains(&n.id)) {
+                    Some(m) => held.push(m),
+                    None => {
+                        others.insert(n.id);
+                    }
+                }
+            }
+        }
+        others
+    }
+
+    /// `doc` without the objects that moved: each of them hidden where [`moved_rigidly`] found it.
+    /// The objects that did not move stay as they are in `doc`, so a renderer that drew them keeps
+    /// what it made for them.
+    pub fn without(&self, doc: &Document) -> Document {
+        let moved: HashSet<NodeId> = self.ids.iter().copied().collect();
+        let mut out = doc.clone();
+        hide_moved(&mut out.layers, &moved, &self.within);
+        out
+    }
+}
+
+/// Hide each of `nodes` that `moved` holds, and those among the members of the groups and layers
+/// `within` holds ([`Moved::without`]).
+fn hide_moved(nodes: &mut [Arc<Node>], moved: &HashSet<NodeId>, within: &HashSet<NodeId>) {
+    for n in nodes {
+        if moved.contains(&n.id) {
+            Arc::make_mut(n).visible = false;
+        } else if within.contains(&n.id)
+            && members(n).is_some()
+            && let Some(children) = Arc::make_mut(n).children_mut()
+        {
+            hide_moved(children, moved, within);
+        }
+    }
+}
+
+/// What moved in `new` since `old`, the version before an edit, when only that changed: objects
+/// that each moved as a whole, all by the same distance, and draw the same wherever they are (a
+/// path, compound path or group painted with solid colors in Normal mode, without effects:
+/// [`draws_alone`]), held in groups and layers that draw their members each on their own and as
+/// they are ([`passes_through`]). None when anything else changed, outside an RGB document, while a
+/// pattern, an opacity mask or a symbol is edited, and when the page is a knockout group.
+pub fn moved_rigidly(old: &Document, new: &Document) -> Option<Moved> {
+    if new.color_mode != ColorMode::Rgb
+        || new.pattern_edit.is_some()
+        || new.mask_edit.is_some()
+        || new.symbol_edit.is_some()
+        || new.page_knockout
+        || !old.same_outside_layers(new)
+    {
+        return None;
+    }
+    let mut rigid = Rigid { ids: Vec::new(), within: HashSet::new(), by: Distance::default() };
+    rigid.children(&old.layers, &new.layers)?;
+    Some(Moved { ids: rigid.ids, by: rigid.by.0.unwrap_or(Vec2::ZERO), within: rigid.within })
+}
+
+/// What a document draws with the objects that moved in it and after them
+/// ([`crate::Renderer::drawn_around`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawnAround {
+    /// The box of what moved. None when it draws nothing.
+    pub art: Option<Rect>,
+    /// The box of each object that did not move, drawn after the first object that did.
+    pub above: Vec<Rect>,
+    /// More than two translucent paints of what moved draw over each other somewhere, by their
+    /// boxes, or there are more than 256 of them. Drawn on their own first and then over the rest,
+    /// they are rounded to whole levels in another order than in the document drawn whole, and with
+    /// each more paint over a point the two can differ more there.
+    pub stacked: bool,
+}
+
+impl crate::Renderer {
+    /// What is drawn where `moved` moved to in `doc` ([`DrawnAround`]), measured as this renderer
+    /// draws `doc` with `opts` at `px` points per device pixel, where it draws thin strokes wider.
+    /// The members of a group or layer that draws them each on their own ([`members`]) are measured
+    /// one by one, except those of an Image Trace object. The objects `opts` leaves out are not
+    /// measured. What was measured before plug-ins, symbols, fonts or placed files changed is
+    /// measured again, as a render does.
+    pub fn drawn_around(&mut self, doc: &Document, moved: &Moved, opts: &crate::RenderOptions, px: f64) -> DrawnAround {
+        let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+        self.check_plugins(doc);
+        self.check_symbols(doc);
+        // What is measured here is held to be drawn with `opts`.
+        self.draft_three_d(opts.three_d_draft);
+        self.measuring = true;
+        let symbols = doc.symbol_boxes();
+        // Measured as the frames with `opts` draw ([`crate::Renderer::cross_placed`]).
+        let _mode =
+            LayerMode { options: opts.dim_templates && !opts.skip_templates, outline: opts.outline, images: doc.setup.outline_images }.enter();
+        let mut around = Around {
+            moved: moved.ids.iter().copied().collect(),
+            within: &moved.within,
+            px,
+            symbol_reach: SymbolReach::default(),
+            art: None,
+            above: Vec::new(),
+            translucent: Translucent::default(),
+            seen: false,
+        };
+        self.drawn_around_in(&symbols, doc, opts, &doc.layers, &mut around);
+        DrawnAround { art: around.art, above: around.above, stacked: around.translucent.stacked }
+    }
+
+    /// The box of `n` (`Renderer::bounds_of`), grown by how far its strokes can paint past it
+    /// where they are drawn wider than they are stored ([`widened_reach`]).
+    fn drawn_box(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) -> Option<Rect> {
+        let b = self.bounds_of(symbols, n)?;
+        let stored = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !crate::fx::has_fx(n) && !crate::fx::has_object_fx(n);
+        let (reach, _) = widened_reach(n, stored, symbols, around.px, Affine::IDENTITY, &mut around.symbol_reach);
+        Some(b.inflate(reach, reach))
+    }
+
+    /// Add to [`Around::translucent`] the box of each paint of `n`, an object that moved, that draws
+    /// translucent over what is below it: one for an object below full opacity, which draws as a
+    /// whole, else one for each of its fills and strokes below full opacity, and those of a group's
+    /// members.
+    fn translucent_in(&mut self, symbols: &SymbolBoxes, n: &Arc<Node>, around: &mut Around) {
+        if !n.visible || around.translucent.stacked {
+            return;
+        }
+        let paints = if n.opacity < 1.0 {
+            1
+        } else {
+            if let NodeKind::Group { children, .. } = &n.kind {
+                for c in children {
+                    self.translucent_in(symbols, c, around);
+                }
+            }
+            let paints = |i: &&AppearanceItem| i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0);
+            n.appearance.items.iter().filter(paints).filter(|i| i.opacity() > 0.0 && i.opacity() < 1.0).count()
+        };
+        if paints > 0
+            && let Some(b) = self.drawn_box(symbols, n, around)
+        {
+            for _ in 0..paints {
+                around.translucent.add(b);
+            }
+        }
+    }
+
+    /// [`Self::drawn_around`] of `nodes`, objects of `doc`, into `around`.
+    fn drawn_around_in(&mut self, symbols: &SymbolBoxes, doc: &Document, opts: &crate::RenderOptions, nodes: &[Arc<Node>], around: &mut Around) {
+        for n in nodes {
+            if crate::node_checks::left_out(opts, doc, n) {
+                continue;
+            }
+            // A layer is measured in the mode its Layer Options draw it in.
+            let _mode = enter_layer(n);
+            if around.moved.contains(&n.id) {
+                around.seen = true;
+                around.art = craft_geom::union_opt(around.art, self.drawn_box(symbols, n, around));
+                self.translucent_in(symbols, n, around);
+            } else if let Some(m) = members(n).filter(|_| around.within.contains(&n.id) || around.seen && n.extras().trace.is_none()) {
+                self.drawn_around_in(symbols, doc, opts, m, around);
+            } else if around.seen
+                && let Some(b) = self.drawn_box(symbols, n, around)
+            {
+                around.above.push(b);
+            }
+        }
+    }
+}
+
+/// The largest miter limit a stroke takes: what a brush's art, which is not looked up, is held to
+/// draw with ([`widened_reach`]).
+const MOST_MITER: f64 = 500.0;
+
+/// Reach by symbol name and linear placement. A key of None covers every placement.
+#[derive(Default)]
+struct SymbolReach {
+    by_name: HashMap<String, HashMap<Option<[u64; 4]>, f64>>,
+    measured: usize,
+}
+
+/// Limit the work when nested instances show the same art at many different placements.
+const MOST_SYMBOL_REACHES: usize = 4096;
+
+/// A finite reach too large to draw in drag layers.
+const UNMEASURED_REACH: f64 = f64::MAX / 4.0;
+
+/// How far past the bounds of `n` its strokes can paint, in points, where the renderer draws them
+/// wider than they are stored, so they show at `px` points per device pixel
+/// (`renderer::min_display_width`), and whether that reach depends on placement.
+fn widened_reach(n: &Node, stored: bool, symbols: &SymbolBoxes, px: f64, xf: Affine, known: &mut SymbolReach) -> (f64, bool) {
+    use crate::renderer::{crop_reach, min_display_width};
+
+    let mut reach: f64 = 0.0;
+    let mut depends_on_placement = false;
+    let mut shown = Vec::new();
+    n.walk_art(&mut |m| {
+        reach = reach.max(path_reach(&m.appearance, stored, px));
+        match &m.kind {
+            NodeKind::Text(t) => {
+                if m.extras().perspective.is_none()
+                    && let Some(appearance) = t.type_path_appearance()
+                {
+                    reach = reach.max(path_reach(appearance, false, px));
+                }
+                let text_xf = xf * t.xf;
+                let [a, b, c, d, ..] = text_xf.as_coeffs();
+                let scale = a.hypot(c).max(b.hypot(d));
+                for run in t.runs.iter().filter(|r| r.style.has_stroke()) {
+                    depends_on_placement = true;
+                    let stroke = run.style.stroke_layer();
+                    // An outside stroke reaches its whole width from the glyphs.
+                    let width = (2.0 * stroke.width).max(min_display_width(&stroke, px, text_xf)) * scale;
+                    reach = reach.max(crop_reach(&stroke, width, px, 0.0).min(UNMEASURED_REACH));
+                }
+            }
+            NodeKind::SymbolInstance { symbol, xf } => shown.push((symbol.as_str(), *xf)),
+            _ => {}
+        }
+    });
+    for (name, instance) in shown {
+        let by_xf = known.by_name.get(name);
+        if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&None)) {
+            reach = reach.max(*r);
+            continue;
+        }
+        let xf = (xf * instance).with_translation(Vec2::ZERO);
+        let [a, b, c, d, ..] = xf.as_coeffs();
+        let key = Some([a, b, c, d].map(f64::to_bits));
+        let (of_symbol, depends) = if let Some(r) = by_xf.and_then(|by_xf| by_xf.get(&key)) {
+            (*r, true)
+        } else {
+            if known.measured >= MOST_SYMBOL_REACHES {
+                return (UNMEASURED_REACH, true);
+            }
+            known.measured += 1;
+            let (r, depends) = symbols
+                .measure_art(name, |art| widened_reach(art, false, symbols, px, xf, known))
+                .unwrap_or_else(|| (if symbols.symbol(name).is_some() { UNMEASURED_REACH } else { 0.0 }, false));
+            known.by_name.entry(name.to_owned()).or_default().insert(if depends { key } else { None }, r);
+            (r, depends)
+        };
+        reach = reach.max(of_symbol);
+        depends_on_placement |= depends;
+    }
+    (reach, depends_on_placement)
+}
+
+/// Reach of widened path strokes. Placement transforms their geometry before they are stroked.
+fn path_reach(appearance: &Appearance, stored: bool, px: f64) -> f64 {
+    use crate::renderer::{crop_reach, min_display_width};
+
+    let mut reach: f64 = 0.0;
+    for item in &appearance.items {
+        let AppearanceItem::Stroke(st) = item else { continue };
+        if !st.visible || st.paint.is_none() || stored && st.brush.is_none() && st.width >= min_display_width(st, px, Affine::IDENTITY) {
+            continue;
+        }
+        // The least width a stroke is drawn at is half a pixel.
+        reach = reach.max(if st.brush.is_some() { px / 4.0 * MOST_MITER } else { crop_reach(st, px / 2.0, px, 0.0) });
+    }
+    reach
 }
 
 /// [`changed`] in progress: the symbols' boxes of both versions, the area so far, the renderer
@@ -469,4 +751,218 @@ fn moved_in(a: &craft_geom::PathData, b: &craft_geom::PathData) -> Option<(Optio
         }
     }
     Some((area, moved, anchors))
+}
+
+/// How far apart, in points, two distances may be for [`moved_rigidly`] to take them as one move,
+/// and the shortest move it counts.
+const SAME_MOVE: f64 = 1e-6;
+
+/// [`moved_rigidly`] in progress: the objects found to move, the groups and layers that hold them,
+/// and how far they moved.
+struct Rigid {
+    ids: Vec<NodeId>,
+    within: HashSet<NodeId>,
+    by: Distance,
+}
+
+impl Rigid {
+    /// Members in the same order, by id, compare one by one: each is the same, moved as a whole
+    /// ([`moved_whole`]), or a group or layer that passes its members through ([`passes_through`])
+    /// and changed only in them. None otherwise.
+    fn children(&mut self, old: &[Arc<Node>], new: &[Arc<Node>]) -> Option<()> {
+        if old.len() != new.len() {
+            return None;
+        }
+        for (a, b) in old.iter().zip(new) {
+            if Arc::ptr_eq(a, b) {
+                continue;
+            }
+            if a.id != b.id {
+                return None;
+            }
+            let mut by = Distance::default();
+            if moved_whole(a, b, &mut by) {
+                // An object that moved by less than SAME_MOVE draws where it was.
+                if let Some(d) = by.0.filter(|d| d.hypot() > SAME_MOVE) {
+                    if !self.by.take(d) {
+                        return None;
+                    }
+                    self.ids.push(b.id);
+                }
+            } else if passes_through(b) && same_but_members(a, b) {
+                self.within.insert(b.id);
+                self.children(members(a)?, members(b)?)?;
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
+/// The one distance by which every anchor and handle compared moved, once one has been compared.
+#[derive(Default)]
+struct Distance(Option<Vec2>);
+
+impl Distance {
+    /// Take `d` as the distance: false when another one, farther than [`SAME_MOVE`] from it, was
+    /// taken before.
+    fn take(&mut self, d: Vec2) -> bool {
+        match self.0 {
+            Some(e) => (d - e).hypot() <= SAME_MOVE,
+            None => {
+                self.0 = Some(d);
+                true
+            }
+        }
+    }
+
+    /// Did each anchor and handle of `a` move by the distance ([`Self::take`]) in `b`, a path with
+    /// as many subpaths, each with as many anchors of the same kinds, closed or open as before?
+    /// False when a coordinate is not finite or larger in size than [`MOVED_LIMIT`].
+    fn paths(&mut self, a: &craft_geom::PathData, b: &craft_geom::PathData) -> bool {
+        let near = |p: Point| p.x.abs() <= MOVED_LIMIT && p.y.abs() <= MOVED_LIMIT;
+        a.subpaths.len() == b.subpaths.len()
+            && a.subpaths.iter().zip(&b.subpaths).all(|(x, y)| {
+                x.closed == y.closed
+                    && x.anchors.len() == y.anchors.len()
+                    && x.anchors.iter().zip(y.anchors.iter()).all(|(p, q)| {
+                        p.kind == q.kind
+                            && [(p.p, q.p), (p.h_in, q.h_in), (p.h_out, q.h_out)].into_iter().all(|(u, v)| near(u) && near(v) && self.take(v - u))
+                    })
+            })
+    }
+}
+
+/// Did `a` move as a whole to become `b`, each anchor and handle of its paths by the distance in
+/// `by` ([`Distance::take`]), with nothing else that draws changed? A path, compound path or group
+/// that draws the same wherever it is ([`draws_alone`]), whose members did the same.
+fn moved_whole(a: &Node, b: &Node, by: &mut Distance) -> bool {
+    let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras: _ } = a;
+    let same = *id == b.id
+        && *name == b.name
+        && *visible == b.visible
+        && *locked == b.locked
+        && *opacity == b.opacity
+        && *blend == b.blend
+        && *isolate == b.isolate
+        && *knockout == b.knockout
+        && *knockout_shape == b.knockout_shape
+        && *appearance == b.appearance
+        && *bbox_angle == b.bbox_angle
+        && draws_alone(b)
+        && plain_extras(a.extras())
+        && clip_marks(a.extras()) == clip_marks(b.extras());
+    same && match (kind, &b.kind) {
+        (
+            NodeKind::Path { path: p, rule: r, live: l, clipping: c, guide: g },
+            NodeKind::Path { path: q, rule: s, live: m, clipping: d, guide: h },
+        ) => {
+            // The renderer draws a live shape's path, not its parameters.
+            r == s && l.is_some() == m.is_some() && c == d && g == h && by.paths(p, q)
+        }
+        (NodeKind::Compound { children: c, rule: r }, NodeKind::Compound { children: d, rule: s }) => r == s && members_moved(c, d, by),
+        (NodeKind::Group { children: c, clip: r }, NodeKind::Group { children: d, clip: s }) => r == s && members_moved(c, d, by),
+        _ => false,
+    }
+}
+
+/// Did each of `old` move as a whole to become the member of `new` in its place ([`moved_whole`])?
+fn members_moved(old: &[Arc<Node>], new: &[Arc<Node>], by: &mut Distance) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(a, b)| moved_whole(a, b, by))
+}
+
+/// Does `n` draw the same wherever it is, and over what is below it as it draws on its own: in
+/// Normal mode, not as a knockout group, without a Pathfinder effect, painted with solid colors in
+/// Normal mode without effects ([`local_paint`]), and without extras that draw it from other
+/// objects or other objects from it ([`plain_extras`])?
+fn draws_alone(n: &Node) -> bool {
+    n.blend == BlendMode::Normal
+        && n.knockout != Knockout::On
+        && !crate::effects::has_pathfinder(n)
+        && local_paint(n)
+        && n.appearance.items.iter().all(|i| i.blend() == BlendMode::Normal)
+        && plain_extras(n.extras())
+}
+
+/// Does the group or layer `n` draw its members as if it were not there: each on its own
+/// ([`members`]), over what is below them, fully opaque in Normal mode, not isolated and not as a
+/// knockout group, without fills, strokes or effects of its own and without extras that draw from
+/// its members ([`plain_extras`])?
+fn passes_through(n: &Node) -> bool {
+    members(n).is_some()
+        && !n.isolate
+        && n.opacity >= 1.0
+        && n.blend == BlendMode::Normal
+        && n.knockout != Knockout::On
+        && n.appearance.items.is_empty()
+        && n.appearance.effects.is_empty()
+        && plain_extras(n.extras())
+}
+
+/// Are `e` the extras of an object that draws as its kind and appearance say, wherever it is: none
+/// but those that draw nothing (a layer's automatic name, the graphic style last applied, the
+/// Attributes panel's, Align to Pixel Grid and the frame of its ports) and the marks of a clipping
+/// path and of a clip group ([`clip_marks`])?
+fn plain_extras(e: &NodeExtras) -> bool {
+    *e == NodeExtras {
+        auto_layer_name: e.auto_layer_name,
+        graphic_style: e.graphic_style,
+        attrs: e.attrs.clone(),
+        pixel_aligned: e.pixel_aligned,
+        port_frame: e.port_frame,
+        port_segment_delta: e.port_segment_delta,
+        clip_intersect: e.clip_intersect,
+        clip_wrapper: e.clip_wrapper,
+        clipping: e.clipping,
+        ..NodeExtras::default()
+    }
+}
+
+/// The marks in `e` of a clipping path and of a clip group made by Object › Clipping Mask › Make,
+/// which move with the art they clip.
+fn clip_marks(e: &NodeExtras) -> (bool, bool, bool) {
+    (e.clip_intersect, e.clip_wrapper, e.clipping)
+}
+
+/// [`crate::Renderer::drawn_around`] in progress: what moved and the groups and layers that hold
+/// it ([`Moved`]), the box of what moved so far, the boxes of the objects drawn after it, the
+/// translucent paints of what moved, and whether an object that moved has been passed.
+struct Around<'a> {
+    moved: HashSet<NodeId>,
+    within: &'a HashSet<NodeId>,
+    /// Points per device pixel of the frame measured for, and what [`widened_reach`] knows of the
+    /// symbols at it.
+    px: f64,
+    symbol_reach: SymbolReach,
+    art: Option<Rect>,
+    above: Vec<Rect>,
+    translucent: Translucent,
+    seen: bool,
+}
+
+/// The most translucent paints [`Translucent`] compares. It takes more of them as stacked.
+const MOST_TRANSLUCENT: usize = 256;
+
+/// The boxes of the translucent paints that moved, added one by one, until more than two of them
+/// share a point.
+#[derive(Default)]
+struct Translucent {
+    /// Each box added.
+    once: Vec<Rect>,
+    /// The parts two of them share, which share no point with each other.
+    twice: Vec<Rect>,
+    /// Three of them share a point, or there are more than [`MOST_TRANSLUCENT`].
+    stacked: bool,
+}
+
+impl Translucent {
+    fn add(&mut self, b: Rect) {
+        if self.stacked || self.once.len() >= MOST_TRANSLUCENT || self.twice.iter().any(|t| t.overlaps(b)) {
+            self.stacked = true;
+            return;
+        }
+        self.twice.extend(self.once.iter().filter(|o| o.overlaps(b)).map(|o| o.intersect(b)));
+        self.once.push(b);
+    }
 }

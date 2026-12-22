@@ -3705,6 +3705,92 @@ fn a_drag_over_a_wide_blur() {
     }
 }
 
+/// A Selection tool drag of a group of flat rectangles at 300%, with its frames on the render
+/// worker, renders the canvas once, at the first frame of the drag: the frame without the group and
+/// the group on its own. The later frames of the drag draw the group over that frame without
+/// rendering. The frame after the drag renders whole and is what a fresh renderer draws. The worker
+/// is a controlled one ([`WorkerSide`]).
+#[test]
+fn a_drag_of_flat_art_renders_the_canvas_once_on_the_worker() {
+    keeping_color_settings(a_drag_of_flat_art_on_the_worker);
+}
+
+fn a_drag_of_flat_art_on_the_worker() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true; // no worker until the test's own
+    app.ui.view.smart_guides = false;
+    let back = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 400, "height": 300})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [back], "color": "#d0d4d8"})).unwrap();
+    let mut ids = vec![];
+    for (x, color) in [(60, "#c02040"), (130, "#2040c0"), (200, "#20a040"), (270, "#e0a020")] {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 80, "width": 60, "height": 140})).unwrap()["id"].clone();
+        app.run("paint.setFill", json!({"ids": [id], "color": color})).unwrap();
+        ids.push(id);
+    }
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    // One headless frame with `events` → the art's raster it uploaded, None when it uploaded none.
+    let frame = |app: &mut VectorcraftApp, events: Vec<egui::Event>| -> Option<Vec<Color32>> {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1440.0, 870.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| show(app, ui));
+        let art = app.canvas.texture.as_ref().map(|t| t.id());
+        let px = out.textures_delta.set.iter().find(|e| Some(*e.0) == art).and_then(|e| e.1.last()).map(|d| {
+            let egui::ImageData::Color(img) = &d.image;
+            img.pixels.clone()
+        });
+        out.textures_delta.clear();
+        px
+    };
+    frame(&mut app, vec![]);
+    if let Some(vm) = app.view_mut() {
+        (vm.zoom, vm.center) = (3.0, Point::new(230.0, 150.0));
+    }
+    let (worker, mut side) = WorkerSide::start();
+    app.canvas.worker = Some(worker);
+    app.canvas.last_ms = 50.0;
+    // One frame with `events`, then each frame it queued on the worker rendered and shown → for each
+    // of those, whether it is a frame of a drag, and the whole frames and layers it rendered; and the
+    // art's raster the last frame uploaded.
+    let mut run = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+        let mut shown = frame(app, events);
+        let mut renders: Vec<(bool, usize, usize)> = vec![];
+        for _ in 0..8 {
+            let Ok(job) = side.jobs.try_recv() else { break };
+            let dragging = job.key.dragging;
+            let counts = || (super::raster::WHOLE_RENDERS.get(), super::raster::LAYER_RENDERS.get());
+            let before = counts();
+            let done = crate::render_worker::render(&mut side.renderer, &mut side.kept, job);
+            let after = counts();
+            side.done.send(crate::render_worker::Done { ms: 50.0, ..done }).unwrap();
+            renders.push((dragging, after.0 - before.0, after.1 - before.1));
+            shown = frame(app, vec![]);
+        }
+        (renders, shown)
+    };
+    run(&mut app, vec![]);
+    assert!(app.canvas.from_worker, "the worker drew the frame shown");
+    let at = app.canvas_view().unwrap().rect.center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    run(&mut app, vec![egui::Event::PointerMoved(at)]);
+    run(&mut app, vec![button(at, true)]);
+    for step in [1.0, 2.0, 3.0, 4.0] {
+        let (renders, _) = run(&mut app, vec![egui::Event::PointerMoved(at - vec2(13.0, 7.0) * step)]);
+        let rendered: (bool, usize, usize) = if step == 1.0 { (true, 1, 1) } else { (true, 0, 0) };
+        assert_eq!(renders, [rendered], "step {step}: the drag's frame on the worker, and the whole frames and layers it rendered");
+    }
+    let (renders, after) = run(&mut app, vec![button(at - vec2(52.0, 28.0), false)]);
+    assert_eq!(renders, [(false, 1, 0)], "the frame after the drag renders whole");
+    let after = after.expect("the frame after the drag is shown");
+    app.canvas.worker = None;
+    app.canvas.renderer = vectorcraft_render::Renderer::new();
+    app.canvas.key = None;
+    let fresh = frame(&mut app, vec![]);
+    assert!(fresh.as_ref() == Some(&after), "the frame after the drag is what a fresh renderer draws: {}", differing(&after, fresh.as_deref()));
+}
+
 /// An interaction's whole frames (here after a new zoom) stay on the worker once it drew the frame
 /// shown, however fast that frame was: the worker's renderer keeps the effect rasters that made it
 /// fast, and this thread's renderer, without them, would draw the next frame slowly. Without a
@@ -9434,6 +9520,355 @@ fn worker_frames_match_a_fresh_render() {
         } else {
             assert!(pixels == whole.pixels.as_slice(), "{name}");
         }
+    }
+}
+
+/// A document for the render worker's drag tests, 256 × 128 pt: a gray backdrop, a red rectangle,
+/// a blue one at half opacity, and in a second layer above, a green one; the ids of the red, blue
+/// and green rectangles.
+fn drag_doc() -> (vectorcraft_doc::Document, [vectorcraft_doc::NodeId; 3]) {
+    use vectorcraft_color::{Color, Paint};
+    let add = |d: &mut vectorcraft_doc::Document, layer, r: craft_geom::Rect, color: Color| {
+        let id = d.alloc_id();
+        let n = Node::path(id, craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::basic(Paint::solid(color), Paint::None, 1.0));
+        d.insert(Some(layer), usize::MAX, n).unwrap()
+    };
+    let tall = |x: f64| craft_geom::Rect::new(x, 16.0, x + 64.0, 112.0);
+    let mut d = vectorcraft_doc::Document::new(256.0, 128.0);
+    let bottom = d.layers[0].id;
+    add(&mut d, bottom, craft_geom::Rect::new(0.0, 0.0, 256.0, 128.0), Color::rgb(0.8, 0.8, 0.8));
+    let red = add(&mut d, bottom, tall(16.0), Color::rgb(0.9, 0.1, 0.1));
+    let blue = add(&mut d, bottom, tall(96.0), Color::rgb(0.1, 0.2, 0.9));
+    d.node_mut(blue).unwrap().opacity = 0.5;
+    let top = d.add_layer(Some("Top"));
+    let green = add(&mut d, top, tall(176.0), Color::rgb(0.1, 0.7, 0.2));
+    (d, [red, blue, green])
+}
+
+/// `doc` with each of `ids` moved by `by` points.
+fn moved_in(doc: &vectorcraft_doc::Document, ids: &[vectorcraft_doc::NodeId], by: (f64, f64)) -> std::sync::Arc<vectorcraft_doc::Document> {
+    let mut d = doc.clone();
+    for &id in ids {
+        d.node_mut(id).unwrap().transform(Affine::translate(by), false);
+    }
+    std::sync::Arc::new(d)
+}
+
+/// A job for the render worker of a frame of a tool's drag over `doc` at `revision`: [`pan_job`]
+/// at `pan`, while interacting and dragging. The pan puts the art's edges between device pixels.
+fn drag_job(doc: &std::sync::Arc<vectorcraft_doc::Document>, key: &CacheKey, revision: u64, pan: (f64, f64)) -> crate::render_worker::Job {
+    let mut job = pan_job(doc, &CacheKey { revision, interacting: true, dragging: true, ..key.clone() }, pan);
+    (job.opts.interacting, job.opts.dragging) = (true, true);
+    job
+}
+
+/// The whole frames and the layers of moved objects [`render_job`] renders for `job`, whether the
+/// frame counts as copied, and how far its pixels are from a fresh render of the job, at most.
+fn drag_step(
+    r: &mut vectorcraft_render::Renderer,
+    kept: &mut Option<crate::canvas::KeptFrame>,
+    job: &crate::render_worker::Job,
+) -> (usize, usize, bool, u8) {
+    let counts = || (super::raster::WHOLE_RENDERS.get(), super::raster::LAYER_RENDERS.get());
+    let before = counts();
+    let frame = render_job(r, kept, job);
+    let after = counts();
+    let whole = vectorcraft_render::Renderer::new().render(&job.doc, job.w, job.h, job.view, &job.opts);
+    let pixels: &[u8] = bytemuck::cast_slice(&frame.img.pixels);
+    assert_eq!(pixels.len(), whole.pixels.len(), "the frame's size");
+    let off = pixels.iter().zip(&whole.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    (after.0 - before.0, after.1 - before.1, frame.reused, off)
+}
+
+/// The layer of moved art holds the part of it within the frame and an eighth of the frame round
+/// it. There is none for art farther away, or where the frame and the part together are over the
+/// most bytes kept: on a 3840 × 2160 frame, art that fills the frame gets one, and art that reaches
+/// past the frame on every side does not.
+#[test]
+fn a_drag_layer_and_its_frame_together_stay_within_the_bytes_kept() {
+    use super::raster::drag_part;
+
+    assert_eq!(drag_part(80, 64, [-20, -20, 100, 84]), Some([-10, -8, 90, 72]), "cut to the margin");
+    assert_eq!(drag_part(80, 64, [91, 0, 100, 64]), None, "past the margin");
+    assert_eq!(drag_part(3840, 2160, [0, 0, 3840, 2160]), Some([0, 0, 3840, 2160]), "fills the frame");
+    assert_eq!(drag_part(3840, 2160, [-500, -500, 4340, 2660]), None, "over the most bytes kept");
+}
+
+/// A drag that only moves flat art renders the canvas once, at its first frame on the render
+/// worker: the frame without the moved rectangle and the rectangle on its own. Each later frame
+/// draws that rectangle over that frame where it has moved to, within two levels of a fresh render
+/// (the rectangle is at half opacity, and its edges lie between device pixels), without rendering.
+/// A frame where it shows under the rectangle of the layer above renders whole, and the frames
+/// after it draw from the layers again. The frame after the drag renders whole, as a fresh
+/// renderer draws it.
+#[test]
+fn a_drag_that_only_moves_flat_art_renders_the_canvas_once() {
+    keeping_color_settings(a_drag_renders_once);
+}
+
+fn a_drag_renders_once() {
+    let (_, key) = pan_doc();
+    let (doc, [_, blue, _]) = drag_doc();
+    let pan = (0.5, 0.25);
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, pan));
+    let mut steps = vec![];
+    for (k, by) in [(1, (2.0, 3.0)), (2, (4.0, 6.0)), (3, (40.0, 0.0)), (4, (6.0, 9.0)), (5, (8.0, 12.0))] {
+        let job = drag_job(&moved_in(&doc, &[blue], by), &key, key.revision + k, pan);
+        steps.push(drag_step(&mut r, &mut kept, &job));
+    }
+    let shape: Vec<(usize, usize, bool)> = steps.iter().map(|&(w, l, reused, _)| (w, l, reused)).collect();
+    assert_eq!(
+        shape,
+        [(1, 1, true), (0, 0, true), (1, 0, false), (0, 0, true), (0, 0, true)],
+        "the first frame renders the layers, a frame under the green rectangle renders whole, the others render nothing"
+    );
+    let off: Vec<u8> = steps.iter().map(|s| s.3).collect();
+    assert!(off.iter().all(|&d| d <= 2) && off[2] == 0, "levels from a fresh render: {off:?}");
+    let end = pan_job(&moved_in(&doc, &[blue], (8.0, 12.0)), &CacheKey { revision: key.revision + 6, ..key.clone() }, pan);
+    assert_eq!(drag_step(&mut r, &mut kept, &end), (1, 0, false, 0), "the frame after the drag renders whole");
+}
+
+/// A drag gets its layers once the background stacks are ready.
+#[test]
+fn a_drag_gets_its_layers_after_deferred_stacks() {
+    use vectorcraft_color::{Color, Paint};
+
+    keeping_color_settings(|| {
+        let (_, key) = pan_doc();
+        let mut doc = crate::testing::two_stacks();
+        let layer = doc.layers[0].id;
+        let rect = Node::path(
+            doc.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(150.0, 20.0, 170.0, 40.0)),
+            vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let id = doc.insert(Some(layer), usize::MAX, rect).unwrap();
+        let doc = std::sync::Arc::new(doc);
+        let mut r = vectorcraft_render::Renderer::new();
+        let mut kept = None;
+        render_job(&mut r, &mut kept, &pan_job(&doc, &key, (-128.0, 0.0)));
+
+        let job = drag_job(&moved_in(&doc, &[id], (2.0, 0.0)), &key, key.revision + 1, (0.0, 0.0));
+        let whole = super::raster::WHOLE_RENDERS.get();
+        let layers = super::raster::LAYER_RENDERS.get();
+        let budget = super::raster::TEST_STACK_BUDGET.replace(400 * 400 * 2);
+        let first = render_job(&mut r, &mut kept, &job);
+        super::raster::TEST_STACK_BUDGET.set(budget);
+        assert_eq!(super::raster::WHOLE_RENDERS.get() - whole, 2, "the background and then the whole frame render");
+        assert!(!first.reused && super::raster::LAYER_RENDERS.get() == layers, "the background leaves stacks for later");
+
+        let job = drag_job(&moved_in(&doc, &[id], (4.0, 0.0)), &key, key.revision + 2, (0.0, 0.0));
+        let next = render_job(&mut r, &mut kept, &job);
+        assert!(next.reused && !next.deferred, "the next drag frame uses layers");
+        assert_eq!(super::raster::LAYER_RENDERS.get(), layers + 1);
+    });
+}
+
+/// A drag of art whose layer would hold too many bytes renders whole, without measuring the art
+/// again, until little enough of it is in the frame.
+#[test]
+fn a_drag_over_the_most_bytes_gets_layers_once_it_fits() {
+    keeping_color_settings(a_drag_that_comes_to_fit);
+}
+
+fn a_drag_that_comes_to_fit() {
+    let (_, key) = pan_doc();
+    let (doc, [_, blue, _]) = drag_doc();
+    let pan = (0.5, 0.25);
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, pan));
+    // Room for the frame and 4,000 pixels of the rectangle, which is 64 × 96.
+    super::raster::TEST_LAYER_BYTES.set((256 * 128 + 4000) * 4);
+    let mut steps = vec![];
+    for (k, y) in [(1, 2.0), (2, 4.0), (3, 80.0), (4, 78.0)] {
+        let before = super::raster::DRAG_MEASURES.get();
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &drag_job(&moved_in(&doc, &[blue], (0.0, y)), &key, key.revision + k, pan));
+        assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+        steps.push((super::raster::DRAG_MEASURES.get() - before, whole, layers, reused));
+    }
+    super::raster::TEST_LAYER_BYTES.set(64 << 20);
+    assert_eq!(steps, [(1, 1, 0, false), (0, 1, 0, false), (1, 1, 1, true), (0, 0, 0, true)], "measured, whole frames, layers and copied, by frame");
+}
+
+/// A drag that pauses renders its frame whole once it is still, and keeps no copy of that frame next
+/// to the layers. The next frame of the drag draws from the layers, also over art that draws for the
+/// frame's size: an inner glow that runs past the frame's edge.
+#[test]
+fn a_paused_drag_renders_whole_and_goes_on_from_its_layers() {
+    keeping_color_settings(a_drag_pauses);
+}
+
+fn a_drag_pauses() {
+    let (_, key) = pan_doc();
+    let (doc, [red, blue, _]) = drag_doc();
+    let mut glow = (*moved_in(&doc, &[red], (-30.0, 0.0))).clone();
+    let inner_glow = vectorcraft_doc::Effect { id: "stylize.innerGlow".into(), params: json!({"blur": 8}), visible: true };
+    glow.node_mut(red).unwrap().appearance.effects.push(inner_glow);
+    let pan = (0.5, 0.25);
+    for (name, doc, view_sized) in [("flat art", doc, false), ("an inner glow", glow, true)] {
+        let job = |k: u64, by| drag_job(&moved_in(&doc, &[blue], by), &key, key.revision + k, pan);
+        let mut r = vectorcraft_render::Renderer::new();
+        let mut kept = None;
+        render_job(&mut r, &mut kept, &drag_job(&std::sync::Arc::new(doc.clone()), &key, key.revision, pan));
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job(1, (2.0, 3.0)));
+        assert_eq!((whole, layers, reused), (1, 1, true), "{name}: the first frame");
+        let still = crate::render_worker::Job { may_copy: false, ..job(1, (2.0, 3.0)) };
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &still);
+        assert_eq!((whole, layers, reused), (1, 0, false), "{name}: the paused frame");
+        assert_eq!(r.stats.view_sized > 0, view_sized, "{name}: drawn for the frame's size");
+        assert!(kept.as_ref().is_some_and(|k| k.pixels.is_none()), "{name}: no copy of the frame is kept with the layers");
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job(2, (4.0, 6.0)));
+        assert_eq!((whole, layers, reused), (0, 0, true), "{name}: the frame after the pause");
+        assert!(off <= 2, "{name}: {off} levels from a fresh render");
+    }
+}
+
+/// A drag of art that draws with what is below it, or differently where it is, renders each frame
+/// whole: a rectangle with a drop shadow, and one in Multiply.
+#[test]
+fn a_drag_of_art_with_an_effect_or_a_blending_mode_renders_each_frame_whole() {
+    keeping_color_settings(a_drag_of_blending_art);
+}
+
+fn a_drag_of_blending_art() {
+    let (_, key) = pan_doc();
+    let (plain, [_, blue, _]) = drag_doc();
+    let mut shadowed = plain.clone();
+    shadowed.node_mut(blue).unwrap().appearance.effects.push(vectorcraft_doc::Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 6.0, "y": 6.0, "blur": 4.0, "opacity": 75.0}),
+        visible: true,
+    });
+    let mut multiply = plain.clone();
+    multiply.node_mut(blue).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+    for (name, doc) in [("a drop shadow", shadowed), ("Multiply", multiply)] {
+        let mut r = vectorcraft_render::Renderer::new();
+        let mut kept = None;
+        render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
+        for k in 1..=3 {
+            let job = drag_job(&moved_in(&doc, &[blue], (2.0 * k as f64, 3.0 * k as f64)), &key, key.revision + k, (0.0, 0.0));
+            let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job);
+            assert_eq!((whole, layers, reused), (1, 0, false), "{name}, frame {k}");
+        }
+    }
+}
+
+/// A drag that starts under an object that does not move measures the art once and renders each
+/// frame whole until the art is clear of that object. The frame that shows it clear measures it
+/// again and renders the layers, and the next one draws from them.
+#[test]
+fn a_drag_that_starts_under_other_art_is_measured_once_until_it_is_clear() {
+    keeping_color_settings(a_drag_from_under);
+}
+
+fn a_drag_from_under() {
+    let (_, key) = pan_doc();
+    let (doc, [_, blue, _]) = drag_doc();
+    let pan = (0.5, 0.25);
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&moved_in(&doc, &[blue], (50.0, 0.0)), &key, pan));
+    let mut steps = vec![];
+    for (k, x) in [(1, 45.0), (2, 40.0), (3, 35.0), (4, 5.0), (5, 2.0)] {
+        let before = super::raster::DRAG_MEASURES.get();
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &drag_job(&moved_in(&doc, &[blue], (x, 0.0)), &key, key.revision + k, pan));
+        assert!(off <= 2, "frame {k}: {off} levels from a fresh render");
+        steps.push((super::raster::DRAG_MEASURES.get() - before, whole, layers, reused));
+    }
+    assert_eq!(
+        steps,
+        [(1, 1, 0, false), (0, 1, 0, false), (0, 1, 0, false), (1, 1, 1, true), (0, 0, 0, true)],
+        "measured, whole frames, layers and copied, by frame"
+    );
+}
+
+/// A drag of three objects at half opacity over each other renders each frame whole: drawn on their
+/// own first, they would be rounded in another order. They are measured once, and once more after a
+/// zoom.
+#[test]
+fn a_drag_of_three_translucent_objects_over_each_other_renders_each_frame_whole() {
+    keeping_color_settings(a_drag_of_a_translucent_stack);
+}
+
+fn a_drag_of_a_translucent_stack() {
+    let (_, key) = pan_doc();
+    let (doc, ids) = drag_doc();
+    let [red, blue, green] = ids;
+    let mut doc = (*moved_in(&moved_in(&doc, &[red], (76.0, 0.0)), &[green], (-76.0, 0.0))).clone();
+    for id in [red, blue, green] {
+        doc.node_mut(id).unwrap().opacity = 0.5;
+    }
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
+    let before = super::raster::DRAG_MEASURES.get();
+    // Two frames, one after a scroll, and two after a zoom: how often each measured the objects.
+    let mut measured = vec![];
+    for (k, pan, zoom) in [(1, 0.0, 1.0), (2, 0.0, 1.0), (3, 10.5, 1.0), (4, 10.5, 2.0), (5, 10.5, 2.0)] {
+        let mut job = drag_job(&moved_in(&doc, &ids, (2.0 * k as f64, 3.0 * k as f64)), &key, key.revision + k, (pan, 0.0));
+        job.key.zoom *= zoom;
+        job.view *= Affine::scale(zoom);
+        let (whole, layers, reused, _) = drag_step(&mut r, &mut kept, &job);
+        assert_eq!((whole, layers, reused), (1, 0, false), "frame {k}");
+        measured.push(super::raster::DRAG_MEASURES.get() - before);
+    }
+    assert_eq!(measured, [1, 1, 1, 2, 2], "measured once, and once more after the zoom");
+}
+
+/// The layers of a drag follow the view and the document: a scroll and a zoom during the drag
+/// render new layers once, and the frames after them draw from those; an undo of an earlier edit
+/// renders whole, and the next frame renders new layers from it. Objects moved in two layers are
+/// drawn together.
+#[test]
+fn drag_layers_follow_a_scroll_a_zoom_an_undo_and_two_layers() {
+    keeping_color_settings(drag_layers_follow);
+}
+
+fn drag_layers_follow() {
+    let (_, key) = pan_doc();
+    let (doc, [red, blue, green]) = drag_doc();
+    let mut recolored = doc.clone();
+    *recolored.node_mut(red).unwrap().appearance = vectorcraft_doc::Appearance::basic(
+        vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.5, 0.0, 0.5)),
+        vectorcraft_color::Paint::None,
+        1.0,
+    );
+    let zoomed = |mut job: crate::render_worker::Job| {
+        job.key.zoom = 2.0;
+        job.view *= Affine::scale(2.0);
+        job
+    };
+    let (rev, still, scrolled) = (key.revision, (0.5, 0.25), (10.5, -3.75));
+    let steps: Vec<(&str, crate::render_worker::Job, (usize, usize, bool))> = vec![
+        ("first", drag_job(&moved_in(&doc, &[blue], (2.0, 3.0)), &key, rev + 1, still), (1, 1, true)),
+        ("scroll", drag_job(&moved_in(&doc, &[blue], (4.0, 6.0)), &key, rev + 2, scrolled), (1, 1, true)),
+        ("after the scroll", drag_job(&moved_in(&doc, &[blue], (6.0, 6.0)), &key, rev + 3, scrolled), (0, 0, true)),
+        ("undo", drag_job(&moved_in(&recolored, &[blue], (8.0, 9.0)), &key, rev + 4, scrolled), (1, 0, false)),
+        ("after the undo", drag_job(&moved_in(&recolored, &[blue], (8.0, 12.0)), &key, rev + 5, scrolled), (1, 1, true)),
+        ("next", drag_job(&moved_in(&recolored, &[blue], (6.0, 12.0)), &key, rev + 6, scrolled), (0, 0, true)),
+        ("zoom", zoomed(drag_job(&moved_in(&recolored, &[blue], (6.0, 9.0)), &key, rev + 7, still)), (1, 1, true)),
+        ("after the zoom", zoomed(drag_job(&moved_in(&recolored, &[blue], (8.0, 9.0)), &key, rev + 8, still)), (0, 0, true)),
+    ];
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.5, 0.25)));
+    for (name, job, expected) in steps {
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+        assert_eq!((whole, layers, reused), expected, "{name}");
+        assert!(off <= 2, "{name}: {off} levels from a fresh render");
+    }
+    let mut r = vectorcraft_render::Renderer::new();
+    let mut kept = None;
+    render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.5, 0.25)));
+    for (k, by) in [(1, (2.0, -3.0)), (2, (-4.0, -6.0))] {
+        let job = drag_job(&moved_in(&doc, &[blue, green], by), &key, rev + k, (0.5, 0.25));
+        let (whole, layers, reused, off) = drag_step(&mut r, &mut kept, &job);
+        let expected = if k == 1 { (1, 1, true) } else { (0, 0, true) };
+        assert_eq!((whole, layers, reused), expected, "two layers, frame {k}");
+        assert!(off <= 2, "two layers, frame {k}: {off} levels from a fresh render");
     }
 }
 

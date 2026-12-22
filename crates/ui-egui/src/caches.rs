@@ -106,9 +106,9 @@ pub struct CanvasCache {
     pub view_sized_bounds: Option<craft_geom::Rect>,
     /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
     pub(crate) patch_renderer: Option<PatchCache>,
-    /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
-    /// (seconds, egui's input time): it renders whole once it has been shown for
-    /// [`canvas::STILL_SECS`] with the view unmoved.
+    /// The frame shown holds pixels the worker copied from its last frame, or drew from a drag's
+    /// layers ([`canvas::render_job`]), and when it was shown (seconds, egui's input time): it
+    /// renders whole once it has been shown for [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
     /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
     pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
