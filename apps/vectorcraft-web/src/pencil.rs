@@ -236,19 +236,16 @@ impl Pointers {
                         self.press(id, pos, button, e.modifiers);
                     }
                     "pointermove" if self.pen == Some(id) => {
-                        // The positions the pen reported between two events (up to 240 a second
-                        // on an iPad), each with its pressure and wheel, so fast strokes keep
-                        // their curve.
-                        for &Coalesced { pos: at, pressure, tangential, pose } in coalesced.iter().take(coalesced.len().saturating_sub(1)) {
+                        // A dispatched move can summarize its coalesced readings. Each actual
+                        // reading keeps its own position, pressure and pose.
+                        let fallback = [Coalesced { pos, pressure: e.pressure.clamp(0.0, 1.0), tangential: e.tangential, pose: e.pose }];
+                        let readings = if coalesced.is_empty() { &fallback[..] } else { coalesced };
+                        for &Coalesced { pos: at, pressure, tangential, pose } in readings {
                             let wheel = self.wheel(id, tangential);
                             self.pen_sample(pressure, wheel, pose);
                             self.touch(PEN_DEVICE, id, TouchPhase::Move, at, Some(pressure));
                             self.events.push(Event::PointerMoved(at));
                         }
-                        let wheel = self.wheel(id, e.tangential);
-                        self.pen_sample(e.pressure, wheel, e.pose);
-                        self.touch(PEN_DEVICE, id, TouchPhase::Move, pos, force);
-                        self.events.push(Event::PointerMoved(pos));
                     }
                     // Hovering (Apple Pencil hover): the pointer follows without pressing.
                     "pointermove" => {
@@ -650,8 +647,8 @@ mod tests {
         reset();
     }
 
-    /// The positions a fast stroke's event coalesced each get a reading with their own wheel and
-    /// pressure, in order, before their move, and the event's own position comes last with its own.
+    /// Each coalesced reading contributes its own pose, wheel and pressure. The parent
+    /// event supplies a reading only when there are no coalesced readings.
     #[test]
     fn coalesced_moves_keep_their_wheel() {
         reset();
@@ -661,20 +658,22 @@ mod tests {
         let coalesced = [
             Coalesced { pos: a, pressure: 0.3, tangential: -0.5, pose: Pose { tilt: [-20, 30], twist: 45 } },
             Coalesced { pos: b, pressure: 0.4, tangential: 0.5, pose: Pose { tilt: [40, -15], twist: 270 } },
-            Coalesced { pos: c, pressure: 0.5, tangential: 0.75, pose: Pose::default() },
+            Coalesced { pos: c, pressure: 0.5, tangential: 0.75, pose: Pose { tilt: [5, -45], twist: 135 } },
         ];
         let movement = Input { pose: Pose { tilt: [10, 20], twist: 90 }, ..pen_at(-1, 1.0) };
         assert!(p.feed("pointermove", &movement, c, &coalesced, true));
+        let d = Pos2::new(7.0, 8.0);
+        assert!(p.feed("pointermove", &movement, d, &[], true));
         let moved: Vec<Pos2> = p.take().into_iter().filter_map(|e| if let Event::PointerMoved(at) = e { Some(at) } else { None }).collect();
         let kept = std::mem::take(&mut p.readings);
-        assert_eq!(moved, [Pos2::ZERO, a, b, c]);
-        assert_eq!(kept.iter().map(|s| s.wheel).collect::<Vec<_>>(), [Some(0.0), Some(0.25), Some(0.75), Some(1.0)]);
-        assert_eq!(kept.iter().map(|s| s.pressure).collect::<Vec<_>>(), [0.6, 0.3, 0.4, 0.6], "each move keeps its pressure too");
+        assert_eq!(moved, [Pos2::ZERO, a, b, c, d]);
+        assert_eq!(kept.iter().map(|s| s.wheel).collect::<Vec<_>>(), [Some(0.0), Some(0.25), Some(0.75), Some(0.875), Some(1.0)]);
+        assert_eq!(kept.iter().map(|s| s.pressure).collect::<Vec<_>>(), [0.6, 0.3, 0.4, 0.5, 0.6], "each move keeps its pressure too");
         assert_eq!(
             kept.iter().map(|s| s.tilt).collect::<Vec<_>>(),
-            [[0.0, 0.0], [-20.0_f32, 30.0], [40.0, -15.0], [10.0, 20.0]].map(|axes| axes.map(f32::to_radians))
+            [[0.0, 0.0], [-20.0_f32, 30.0], [40.0, -15.0], [5.0, -45.0], [10.0, 20.0]].map(|axes| axes.map(f32::to_radians))
         );
-        assert_eq!(kept.iter().map(|s| s.rotation).collect::<Vec<_>>(), [0.0_f32, 45.0, 270.0, 90.0].map(f32::to_radians));
+        assert_eq!(kept.iter().map(|s| s.rotation).collect::<Vec<_>>(), [0.0_f32, 45.0, 270.0, 135.0, 90.0].map(f32::to_radians));
         reset();
     }
 
