@@ -101,6 +101,8 @@ fn process_tag() -> u64 {
 pub struct Clipboard {
     /// The copied objects in paint order (document coordinates).
     pub nodes: Vec<Node>,
+    /// Complete ordered text threads whose frames are all in the copied nodes.
+    pub text_threads: Vec<Vec<NodeId>>,
     /// Blobs of the images the objects show, by key.
     pub images: BTreeMap<String, ImageBlob>,
     /// Symbols the objects place (also inside other symbols and patterns).
@@ -141,8 +143,9 @@ pub struct Clipboard {
     /// [`Self::nodes`]: a pasted set packs from it.
     pub set_densities: BTreeMap<NodeId, Value>,
     /// The RGB and CMYK profiles the objects' colors showed through in the document they were
-    /// copied from (its assigned profiles, else the working spaces then), by name; none for objects
-    /// from outside an open document. Paste compares them with the destination's
+    /// copied from (its assigned profiles, else the working spaces then), by name. Shared copies
+    /// that have already been converted carry the profiles their colors were decoded into.
+    /// Paste compares them with the destination's
     /// ([`super::colormgmt::paste_mismatches`]).
     pub source_profiles: Option<[String; 2]>,
     /// The colors were converted for this paste ([`super::colormgmt::paste_profiles`]): back in the
@@ -495,6 +498,7 @@ impl Clipboard {
             *ch = self.nodes.iter().cloned().map(Arc::new).collect();
         }
         d.layers = vec![Arc::new(layer)];
+        d.text_threads = self.text_threads.clone();
         d.fix_next_id();
         // Symbol instances and inline graphics are placed with their symbols' natural sizes and
         // 9-slice guides.
@@ -528,6 +532,7 @@ impl Clipboard {
         let nodes = d.layers.first().and_then(|l| l.children()).map(|ch| ch.iter().map(|n| (**n).clone()).collect()).unwrap_or_default();
         Self {
             nodes,
+            text_threads: d.text_threads.clone(),
             symbols: d.symbols.clone(),
             patterns: d.patterns.clone(),
             swatches: d.swatches.to_vec(),

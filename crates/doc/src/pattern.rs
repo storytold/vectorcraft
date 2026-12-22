@@ -445,23 +445,83 @@ impl PatternDef {
 pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>) {
     let scaling = scaling.into();
     n.transform(m, scaling);
-    place_unlinked_masks(n, m, scaling);
+    place_unlinked_masks(n, m, scaling, MaskScope::default());
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included.
-pub(crate) fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) {
+/// inside mask art included, after [`Node::transform`] moved `n`. Masks that it moved stay
+/// ([`MaskScope`]).
+fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+    let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let linked = mask.linked;
+        let moved = scope.moves(mask);
         let art = Arc::make_mut(&mut mask.art);
-        // A linked mask's art moved with `n`; an unlinked one's moves here.
-        if !linked {
+        if !moved {
             art.transform(m, scaling);
         }
-        place_unlinked_masks(art, m, scaling);
+        place_unlinked_masks(art, m, scaling, scope.mask_art());
     }
     for c in n.children_mut().into_iter().flatten() {
-        place_unlinked_masks(Arc::make_mut(c), m, scaling);
+        place_unlinked_masks(Arc::make_mut(c), m, scaling, scope);
+    }
+}
+
+/// Which opacity masks [`Node::transform`] moves with an object, for a walk from the object it
+/// transforms down through its children and mask art. It moves the linked masks and, in a graph,
+/// every mask of the copies of its marker and column designs: a graph draws a design's art and
+/// masks together, so a copy's unlinked masks stay unlinked and follow the graph. A copy outside a
+/// graph (the graph was ungrouped) and a copy transformed on its own leave their unlinked masks in
+/// place, as other objects do.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MaskScope {
+    /// The objects around are in a graph.
+    graph: bool,
+    /// The objects around are in a graph's copy of a design.
+    design: bool,
+}
+
+impl MaskScope {
+    /// The scope of a graph's children.
+    pub const GRAPH: Self = Self { graph: true, design: false };
+
+    /// The scope of `n`'s own mask and children, where `self` is the scope around `n`.
+    pub fn at(self, n: &Node) -> Self {
+        let e = n.extras();
+        Self { graph: self.graph || e.graph.is_some(), design: self.design || (self.graph && e.graph_design_art) }
+    }
+
+    /// Whether the mask of an object in this scope moves with the object.
+    pub fn moves(self, mask: &crate::OpacityMask) -> bool {
+        mask.linked || self.design
+    }
+
+    /// The scope around the art of a mask in this scope.
+    pub fn mask_art(self) -> Self {
+        if self.design { self } else { Self::default() }
+    }
+
+    /// Transform `n`, taken from this scope, as a transform of the object the scope starts at
+    /// moves it.
+    pub fn transform(self, n: &mut Node, a: Affine, scaling: impl Into<crate::node::Scaling>) {
+        let scaling = scaling.into();
+        n.transform(a, scaling);
+        if self.design {
+            place_unlinked_masks(n, a, scaling, Self::default());
+        } else if self.graph {
+            place_design_masks(n, a, scaling);
+        }
+    }
+}
+
+/// Transform the unlinked masks of the design copies in `n`, art of a graph that
+/// [`Node::transform`] moved by `a` without the graph around it. A graph in `n` moved its own.
+pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: crate::node::Scaling) {
+    if n.extras().graph_design_art {
+        place_unlinked_masks(n, a, scaling, MaskScope::default());
+    } else if n.extras().graph.is_none() {
+        for c in n.children_mut().into_iter().flatten() {
+            place_design_masks(Arc::make_mut(c), a, scaling);
+        }
     }
 }
 
@@ -581,34 +641,39 @@ pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
     })
 }
 
-/// Whether the node, its descendants or recursively linked opacity-mask artwork uses a
-/// pattern fill or stroke that follows a transform of the node.
+/// Whether the node, its descendants or the art of the opacity masks that move with them
+/// ([`MaskScope`]) uses a pattern fill or stroke that follows a transform of the node.
 pub fn uses_pattern_with_linked_masks(n: &Node) -> bool {
-    let mut uses = false;
-    n.walk(&mut |c| {
-        if !uses {
-            uses = uses_pattern(c, None) || c.extras().mask.as_deref().is_some_and(|m| m.linked && uses_pattern_with_linked_masks(&m.art));
-        }
-    });
-    uses
+    fn uses(n: &Node, outer: MaskScope) -> bool {
+        let scope = outer.at(n);
+        uses_pattern(n, None)
+            || n.extras().mask.as_deref().is_some_and(|m| scope.moves(m) && uses(&m.art, scope.mask_art()))
+            || n.children().into_iter().flatten().any(|c| uses(c, scope))
+    }
+    uses(n, MaskScope::default())
 }
 
 /// Transform Patterns without Transform Objects: `m` moves the pattern tiles of `n` and of
-/// everything inside it, the art of a linked opacity mask included, and the art stays where it is.
-/// A generated art object keeps the move, so its art drawn again has its tiles moved too.
+/// everything inside it, the art of the opacity masks that move with it ([`MaskScope`]) included,
+/// and the art stays where it is. A generated art object keeps the move, so its art drawn again has
+/// its tiles moved too.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
-    transform_pattern_paints(n, m);
-    if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
-        g.pattern_transform = m * g.pattern_transform;
+    fn transform(n: &mut Node, m: Affine, outer: MaskScope) {
+        let scope = outer.at(n);
+        transform_pattern_paints(n, m);
+        if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
+            g.pattern_transform = m * g.pattern_transform;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            transform(Arc::make_mut(c), m, scope);
+        }
+        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
+            && scope.moves(mask)
+        {
+            transform(Arc::make_mut(&mut mask.art), m, scope.mask_art());
+        }
     }
-    for c in n.children_mut().into_iter().flatten() {
-        transform_patterns_only(Arc::make_mut(c), m);
-    }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && mask.linked
-    {
-        transform_patterns_only(Arc::make_mut(&mut mask.art), m);
-    }
+    transform(n, m, MaskScope::default());
 }
 
 /// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
@@ -4545,6 +4610,90 @@ mod tests {
                 assert!((mask.center() - art.center()).hypot() < 1e-9, "the mask moves with its copy: {art:?} {mask:?}");
                 assert!(!m.linked, "the mask stays unlinked");
             }
+        }
+    }
+
+    /// A 10 pt square at (`x`, 0) with an unlinked mask of the same shape, whose art has one too;
+    /// with `design`, a graph's copy of a design.
+    fn masked_square(x: f64, design: bool) -> Node {
+        let mut art = (*sq(x, 0.0, 10.0)).clone();
+        for _ in 0..2 {
+            let mut mask = crate::node::OpacityMask::new(art, true);
+            mask.linked = false;
+            art = (*sq(x, 0.0, 10.0)).clone();
+            art.extras_mut().mask = Some(Box::new(mask));
+        }
+        art.extras_mut().graph_design_art = design;
+        art
+    }
+
+    /// Where `n`, its mask's art and the art of the mask in that lie, from the left.
+    fn mask_lefts(n: &Node) -> [f64; 3] {
+        let mask = &n.extras().mask.as_ref().unwrap().art;
+        let inner = &mask.extras().mask.as_ref().unwrap().art;
+        [n, &**mask, &**inner].map(|n| n.geometric_bounds().unwrap().x0)
+    }
+
+    #[test]
+    fn graphs_carry_the_unlinked_masks_of_their_design_copies() {
+        let group = |children: Vec<Node>| {
+            Node::new(crate::NodeId(0), NodeKind::Group { children: children.into_iter().map(Arc::new).collect(), clip: false })
+        };
+        let mut graph = group(vec![group(vec![masked_square(0.0, true)]), masked_square(20.0, false)]);
+        let ungrouped = graph.clone();
+        graph.extras_mut().graph = Some(Box::default());
+        let lefts = |n: &Node| {
+            let c = n.children().unwrap();
+            [mask_lefts(&c[0].children().unwrap()[0]), mask_lefts(&c[1])]
+        };
+        let moved = |n: &Node, place: bool| {
+            let mut n = n.clone();
+            let by = Affine::translate((100.0, 0.0));
+            if place {
+                place_art(&mut n, by, false);
+            } else {
+                n.transform(by, false);
+            }
+            lefts(&n)
+        };
+        // The masks of the design's copy move with the graph, once; another object's stay.
+        assert_eq!(moved(&graph, false), [[100.0; 3], [120.0, 20.0, 20.0]]);
+        assert_eq!(moved(&graph, true), [[100.0; 3], [120.0; 3]]);
+        // A graph in a design's copy, or in a group of a graph, moves its copies' masks once too.
+        for flagged in [false, true] {
+            let mut held = graph.clone();
+            held.extras_mut().graph_design_art = flagged;
+            let mut outer = group(vec![held]);
+            outer.extras_mut().graph = Some(Box::default());
+            outer.transform(Affine::translate((100.0, 0.0)), false);
+            let plain = if flagged { [120.0; 3] } else { [120.0, 20.0, 20.0] };
+            assert_eq!(lefts(&outer.children().unwrap()[0]), [[100.0; 3], plain], "flagged {flagged}");
+        }
+        // Out of a graph the copy's masks stay, as any unlinked mask does.
+        assert_eq!(moved(&ungrouped, false), [[100.0, 0.0, 0.0], [120.0, 20.0, 20.0]]);
+        assert_eq!(moved(&ungrouped, true), [[100.0; 3], [120.0; 3]]);
+    }
+
+    /// A pattern fill in the unlinked mask of a graph's design copy follows a transform of the graph's
+    /// patterns, and counts as one that does; outside a graph it does neither.
+    #[test]
+    fn graphs_carry_the_patterns_in_the_unlinked_masks_of_their_design_copies() {
+        for in_graph in [true, false] {
+            let mut art = (*sq(0.0, 0.0, 10.0)).clone();
+            art.appearance.set_fill(pattern_paint("tiles"));
+            let mut mask = crate::node::OpacityMask::new(art, true);
+            mask.linked = false;
+            let mut copy = (*sq(0.0, 0.0, 10.0)).clone();
+            copy.extras_mut().mask = Some(Box::new(mask));
+            copy.extras_mut().graph_design_art = true;
+            let mut n = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(copy)], clip: false });
+            n.extras_mut().graph = in_graph.then(Box::default);
+            assert_eq!(uses_pattern_with_linked_masks(&n), in_graph);
+            let by = Affine::translate((100.0, 0.0));
+            transform_patterns_only(&mut n, by);
+            let fill = n.children().unwrap()[0].extras().mask.as_ref().unwrap().art.appearance.fill_paint();
+            let want = if in_graph { by } else { Affine::IDENTITY };
+            assert_eq!(fill, Paint::Pattern { pattern: "tiles".into(), xf: want }, "in a graph {in_graph}");
         }
     }
 
