@@ -361,16 +361,27 @@ fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, in
     if !cmyk {
         return dialog;
     }
-    // Each swatch is mapped from the display color the picker opened with, which a pick takes. `None`: an ink or a gray,
-    // which prints as it is.
+    // Keep Lab components through separation. The displayed sRGB can clip an out-of-gamut Lab color.
     let display = |swatch: &vectorcraft_color::Swatch| {
         let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (srgba(&color), OnceLock::<Srgba>::new())))
+        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (color, srgba(&color), OnceLock::<Srgba>::new())))
     };
     let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
     let gamut = inks.map(|inks| gamut_of(inks.clone()));
+    let profiles = inks.cloned();
     dialog.swatches_drawn(move |at| {
-        let (shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
+        let (color, shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
+        if matches!(color, Color::Lab { .. }) {
+            return Some(*mapped.get_or_init(|| {
+                let profiles = profiles.clone().unwrap_or_else(cms::active);
+                if !profiles.out_of_gamut(color) {
+                    return *shown;
+                }
+                let [c, m, y, k] = profiles.to_cmyk(color, profiles.settings().intent);
+                let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+                Srgba::rgb(r, g, b)
+            }));
+        }
         Some(match &gamut {
             Some(gamut) => *mapped.get_or_init(|| {
                 #[cfg(test)]
@@ -749,7 +760,8 @@ fn draws_printable_swatches(dialogs: &craft::ui::shell::WindowDialogs, parent: D
             ) => false,
             Some("jpgOptions" | "tiffOptions" | "psdOptions" | "bmpOptions" | "tgaOptions") => h
                 .get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(parent)
-                .is_some_and(|dialog| dialog.fields().text("colorModel") == Some("cmyk")),
+                .and_then(|dialog| dialog.fields().text("colorModel"))
+                .is_some_and(|model| model.eq_ignore_ascii_case("cmyk")),
             Some(super::artboard_options::KIND) => cmyk_document && key != super::artboard_options::GUIDE_LABEL,
             _ => cmyk_document,
         }
