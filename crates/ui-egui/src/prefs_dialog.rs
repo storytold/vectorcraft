@@ -122,6 +122,8 @@ pub(crate) struct SettingsHost {
     edit_original: bool,
     host_save_in_place: bool,
     web: bool,
+    /// Whether the host prints.
+    prints: bool,
     mac_modifiers: bool,
     language_packs: bool,
     export_for_screens_extended: bool,
@@ -140,6 +142,7 @@ pub(crate) fn settings_host(app: &VectorcraftApp) -> SettingsHost {
         edit_original: model::shown_here(app, "editOriginal"),
         host_save_in_place: model::shown_here(app, "hostSaveInPlace"),
         web: crate::io::is_web(app),
+        prints: app.services.print.is_some(),
         mac_modifiers: crate::keymap::platform().is_mac(),
         language_packs: !crate::language_packs::setting_names().is_empty(),
         export_for_screens_extended: app.session.prefs.export_for_screens_extended,

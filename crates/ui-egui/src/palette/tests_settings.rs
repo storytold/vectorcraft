@@ -229,6 +229,7 @@ fn east_asian_options_rebuild_the_kept_paragraph_entries() {
         out.textures_delta.clear();
         let built = built.expect("the pass ran");
         let id = "panel:paragraph#Mojikumi Set";
+        assert_eq!(built.by_id.contains_key("panel:character#Tsume"), on, "a row the shared editor draws");
         built.by_id.contains_key(id).then(|| label(&built, id))
     };
     assert_eq!(shown(false), None);
@@ -248,11 +249,29 @@ fn indic_and_extended_export_options_rebuild_the_kept_entries() {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| built = Some(kept_build(&mut app, ui)));
         out.textures_delta.clear();
         let built = built.expect("the pass ran");
-        ["panel:paragraph#Insert Kashidas", "file.exportForScreens#Export Preset", "file.exportForScreens#Create Sub-folders"]
-            .map(|id| built.by_id.contains_key(id))
+        let ids = [
+            "panel:paragraph#Insert Kashidas",
+            "panel:character#Vertical Diacritic Position",
+            "file.exportForScreens#Export Preset",
+            "file.exportForScreens#Create Sub-folders",
+        ];
+        ids.map(|id| built.by_id.contains_key(id))
     };
-    assert_eq!(listed(false), [false, false, true]);
-    assert_eq!(listed(true), [true, true, false]);
+    assert_eq!(listed(false), [false, false, false, true]);
+    assert_eq!(listed(true), [true, true, true, false]);
+}
+
+/// A host that saves by downloading has no folder to pick in Package or Export for Screens.
+#[test]
+fn a_host_that_downloads_lists_no_folder_rows() {
+    let mut app = listing();
+    let folders = |app: &VectorcraftApp| {
+        let built = built_for(app);
+        ["ui.packageDialog#Location", "file.exportForScreens#Export to", "ui.packageDialog#Folder Name"].map(|id| built.by_id.contains_key(id))
+    };
+    assert_eq!(folders(&app), [true, true, true]);
+    app.services.download = Some(Box::new(|_, _| Ok(())));
+    assert_eq!(folders(&app), [false, false, true]);
 }
 
 /// The shared Find dialog's own checkboxes are listed with the ones the app adds to it.

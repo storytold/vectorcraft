@@ -881,7 +881,7 @@ fn light_rows(classic: bool) -> Vec<Param> {
 const LIGHTS_ROW: &str = "lights";
 
 /// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
-/// lights with the rings on the artboard) and the selected light's six settings.
+/// lights with the rings on the artboard) and the selected light's settings.
 pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
     let settings = light_rows(classic);
     Param::custom(LIGHTS_ROW, tl!("Lights"), move |ui, fields, cx| {
