@@ -1165,7 +1165,7 @@ impl Document {
     }
 
     /// Tell the swatches of placed files apart from this document's own, as it holds them now, in
-    /// the art and resources mounted from here on ([`PlacedSwatchLinks`]): effects and live objects
+    /// the art and resources mounted from here on ([`PlacedSwatchLinks`]): effects and envelopes
     /// replace a placed document with its art, which no longer tells whose swatches its colors name.
     /// The files' own definitions are in [`Self::private_placed_swatches`].
     pub fn separate_placed_swatches(&mut self) {

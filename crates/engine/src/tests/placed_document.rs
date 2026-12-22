@@ -3291,9 +3291,10 @@ fn flattening_a_placed_document_keeps_its_links_to_swatches_that_agree() {
     assert!(changed(&before, &picture(&s)) < 0.005);
 }
 
-/// Art that a geometry effect or a live object makes of a placed document keeps the links that the
+/// Art that a geometry effect or an envelope makes of a placed document keeps the links that the
 /// placed document's own art keeps: to a swatch only the file defines, which joins the document,
-/// and not to one the document defines differently.
+/// and not to one the document defines differently. A Repeat, whose copies are placed documents,
+/// gives the same links.
 #[test]
 fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3301,7 +3302,8 @@ fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree(
     let spot = |name: &str, c: Color| vectorcraft_color::Swatch { name: name.into(), paint: Paint::solid(c), global: true, spot: true };
     let (gold, mint) = (Color::rgb8(200, 160, 30), Color::rgb8(60, 200, 150));
     let kinds = ["path", "symbol"];
-    let made = ["own effect", "group effect", "repeat"];
+    let made = ["own effect", "group effect", "envelope", "repeat"];
+    let mut flattened = std::collections::BTreeMap::new();
     for ((kind, made), nested) in kinds.into_iter().flat_map(|k| made.map(|m| (k, m))).flat_map(|c| [(c, false), (c, true)]) {
         let case = format!("{kind}, {made}, nested {nested}");
         let mut d = Document::new(100.0, 50.0);
@@ -3325,13 +3327,18 @@ fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree(
         let own = spot("Mint", Color::rgb8(0, 80, 0));
         Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(own.clone());
         let mut id = place(&mut s, &src).0;
-        if made == "repeat" {
-            id = s.execute("object.repeat.grid", &json!({"ids": [id], "rows": 1, "cols": 2})).unwrap()["id"].as_u64().unwrap();
-        } else {
-            if made == "group effect" {
-                s.execute("select.set", &json!({"ids": [id]})).unwrap();
-                id = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
-            }
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        // The live object or group around the placed document, if any.
+        let around = match made {
+            "group effect" => Some(("object.group", json!({}))),
+            "envelope" => Some(("object.envelope.makeWithWarp", json!({"style": "arch", "bend": 0}))),
+            "repeat" => Some(("object.repeat.grid", json!({"rows": 1, "cols": 2}))),
+            _ => None,
+        };
+        if let Some((command, params)) = around {
+            id = s.execute(command, &params).unwrap()["id"].as_u64().unwrap();
+        }
+        if made.ends_with("effect") {
             s.execute("effect.apply", &json!({"ids": [id], "item": null, "effect": "distort.transform", "params": {"moveH": 10}})).unwrap();
         }
         let over = see_through_rect(&mut s, 240.0);
@@ -3350,7 +3357,17 @@ fn flattening_a_reshaped_placed_document_keeps_its_links_to_swatches_that_agree(
         assert_eq!(links.into_iter().collect::<Vec<_>>(), ["Gold"], "{case}: the Mint strip keeps its color, unlinked");
         assert_eq!(doc.swatch("Gold"), Some(&spot("Gold", gold)), "{case}: the swatch joins the document");
         assert_eq!(doc.swatch("Mint"), Some(&own), "{case}");
-        assert!(changed(&before, &picture(&s)) < 0.005, "{case}");
+        // The strips meet at x 200, or at x 210 where the effect moves them. The rectangle starts at x 240.
+        let after = picture(&s);
+        // The canvas draws Repeat copies and reshaped non-nested paths correctly.
+        let reference_case = kind == "path" && !nested;
+        let expected = if made == "repeat" || reference_case { &before } else { &flattened[made] };
+        assert!(changed(expected, &after) < 0.005, "{case}");
+        let strips = (picture_at(&after, 180, 150), picture_at(&after, 225, 150));
+        assert!(near(strips.0, [200, 160, 30]) && near(strips.1, [60, 200, 150]), "{case}: {strips:?}");
+        if reference_case {
+            flattened.insert(made, after);
+        }
     }
 }
 

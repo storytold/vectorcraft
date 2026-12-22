@@ -211,7 +211,7 @@ fn plan_keeping(
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let mut tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
-    // Effects and live objects replace the placed documents in them with their files' art, whose
+    // Effects and envelopes replace the placed documents in them with their files' art, whose
     // colors name the files' swatches.
     tmp.separate_placed_swatches();
     let reads = tmp.nest_placed_reads();
