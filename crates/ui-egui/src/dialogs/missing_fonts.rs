@@ -543,7 +543,7 @@ pub(crate) fn open_next(app: &mut VectorcraftApp) {
 /// Run what `answer` asks, and open the dialog again when it stays open (a search or a download
 /// starts or stops, or the action failed: the status bar says why).
 fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
-    state.search_folder = None;
+    let search_folder = state.search_folder.take();
     state.discard = false;
     state.beside.asked = None;
     let done = match act {

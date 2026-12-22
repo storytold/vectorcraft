@@ -130,12 +130,7 @@ struct AnySize {
 
 impl AnySize {
     fn new(wanted: &[WantedFont], bytes: u64) -> Self {
-        Self {
-            fonts: FontFiles::new(wanted),
-            bytes: AtomicU64::new(bytes),
-            spent: AtomicBool::new(false),
-            failures: Mutex::default(),
-        }
+        Self { fonts: FontFiles::new(wanted), bytes: AtomicU64::new(bytes), spent: AtomicBool::new(false), failures: Mutex::default() }
     }
 
     fn failures(&self) -> MutexGuard<'_, Vec<(PathBuf, &'static str)>> {
