@@ -11,10 +11,10 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Scaling};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
-use super::super::super::edit::copy_above;
+use super::super::super::edit::{copy_above, outermost, refuse_symbol_part};
 use super::super::super::menucmds::whole_or;
 use super::super::super::object::{self, same_corner_anchor};
-use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
+use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, given, has_doc, has_selection};
 use crate::{EngineError, Result, Session};
 
 /// The undo step's name and the command's label.
@@ -272,8 +272,14 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// The editable parametric shapes cut as a slice among `ids` (else the selection), each with its
 /// slice reversed and the outline that gives; refused when there are none.
 fn reversed_slices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, ParametricShape, PathData)>> {
-    let roots = checked_ids_or_selection(s, p, cmd)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let roots = if given(p, "ids").is_some() {
+        checked_ids_or_selection(s, p, cmd)?
+    } else {
+        refuse_symbol_part(s)?;
+        outermost(&st.doc, st.selection.objects.clone())
+    };
+    let d = &st.doc;
     let mut seen = std::collections::HashSet::new();
     let mut found = vec![];
     for id in roots.into_iter().filter(|id| seen.insert(*id)) {

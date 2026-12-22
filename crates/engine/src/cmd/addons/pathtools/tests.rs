@@ -1218,6 +1218,33 @@ fn reverse_slice_swaps_the_start_and_end_of_each_sliced_shape_in_one_step() {
 }
 
 #[test]
+fn slice_commands_use_the_selected_compound_member() {
+    let mut s = session();
+    let member = id_of(
+        &s.execute(
+            "addon.pathtools.shape.create",
+            &json!({"kind":"ellipse","center":[200,150],"width":100,"height":60,"sliceStart":0,"sliceEnd":90}),
+        )
+        .unwrap(),
+    );
+    select(&mut s, &[member]);
+    let compound = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    select(&mut s, &[member]);
+
+    let reversed = s.execute("addon.pathtools.shape.reverseSlice", &json!({})).unwrap();
+    assert_eq!(reversed["ids"], json!([member.0]));
+    assert_eq!(shape_of(&s, member).map(|g| (g.slice_start, g.slice_end)), Some((90.0, 0.0)));
+
+    let duplicated = s.execute("addon.pathtools.shape.duplicateReverseSlice", &json!({})).unwrap();
+    let copy = NodeId(duplicated["ids"][0].as_u64().unwrap());
+    let st = s.doc().unwrap();
+    let children = st.doc.node(compound).unwrap().children().unwrap();
+    assert_eq!(children.iter().map(|child| child.id).collect::<Vec<_>>(), [member, copy]);
+    assert_eq!(st.selection.objects, [copy]);
+    assert_eq!(shape_of(&s, copy).map(|g| (g.slice_start, g.slice_end)), Some((0.0, 90.0)));
+}
+
+#[test]
 fn duplicate_and_reverse_slice_adds_the_other_part_above_each_shape_in_one_step() {
     let mut s = session();
     let e = id_of(
