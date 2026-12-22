@@ -18387,8 +18387,10 @@ Without `path` the files come back as `{name, dataBase64}`. As in the raster exp
 couldn't be decoded and is missing from the image; the files are written all the same.
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
-`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no field for the
-key and keeps the remembered value (`webExport.settings`).
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no checkbox for
+the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
+the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
+`webExport.settings` and open the dialog again.
 
 Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
 dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
