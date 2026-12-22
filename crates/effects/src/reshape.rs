@@ -1080,10 +1080,10 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// `art`, the art of the symbol that an inline graphic of type `id` shows, placed by `xf` with its
 /// strokes scaled, as a group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
 /// symbol instances and live objects in it given as their art, the type in it outlined and its
-/// members' own geometry effects applied. An instance of a missing symbol, or of one that holds an
-/// instance of itself, stays as it is. Nested placements charge `frame` for their own art.
-/// `None` when the art has more objects than `frame`, the placement limit
-/// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
+/// members' own geometry effects applied. An instance of a missing symbol, one of a symbol that
+/// holds an instance of itself, and one in a clipping path stay as they are. Nested placements
+/// charge `frame` for their own art. `None` when the art has more objects than `frame`, the
+/// placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
 /// leaves the instance's art out. A live object that would make more objects than live evaluation
 /// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. Each of these records a
@@ -1465,10 +1465,11 @@ impl SymbolNodes {
 /// transparency. The live objects and symbol instances inside that art are given as their art in
 /// turn, except an instance of a symbol that holds an instance of itself, of a symbol nested
 /// more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep, or whose art would take `nodes` past
-/// [`SYMBOL_ART_MAX_NODES`], which stays as it is. With [`outline_text`], symbol instances stay as
-/// they are. Type in the clipping path of a clip group that an envelope maps is outlined without its
-/// frame and inline graphics, laid out with the room they take, so the group clips to its letters.
-/// What clipping type paints becomes art beside that region ([`separate_clipping_text_paint`]).
+/// [`SYMBOL_ART_MAX_NODES`], which stays as it is. An instance in a clipping path, which adds
+/// nothing to the region, stays as well, and with [`outline_text`] every instance does. Type in
+/// the clipping path of a clip group that an envelope maps is outlined without its frame and
+/// inline graphics, laid out with the room they take, so the group clips to its letters. What
+/// clipping type paints becomes art beside that region ([`separate_clipping_text_paint`]).
 pub(crate) fn evaluated_with(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes) -> Node {
     resolved(doc, n, outline, nodes, &[])
 }
@@ -1533,11 +1534,14 @@ fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symbol
     Some(resolved(doc, &art, outline, nodes, &inside))
 }
 
-/// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. `shown`
-/// names the symbols whose art `n` is in, outermost first.
+/// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. An instance
+/// in the clipping path of a clip group or clipping layer stays: it adds nothing to the region
+/// ([`Node::clip_shapes`]), which its art would widen. `shown` names the symbols whose art `n` is
+/// in, outermost first.
 fn instances_as_art(doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) {
+    let clipping_path = usize::from(n.clips());
     let Some(ch) = n.children_mut() else { return };
-    for c in ch.iter_mut() {
+    for c in ch.iter_mut().skip(clipping_path) {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if let Some(mut o) = art_of(doc, c, outline, nodes, shown) {
                 o.name = c.name.clone();
@@ -5668,6 +5672,52 @@ mod inline_frame_tests {
             let boxes = |n: &Node| n.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap()).collect::<Vec<_>>();
             assert_eq!(boxes(clip).len(), 2);
             assert_eq!(boxes(fill), boxes(clip));
+        }
+    }
+
+    /// A symbol instance in a clipping path in an inline graphic does not widen the region, in an
+    /// envelope and without one, while one among the clipped art becomes its symbol's art.
+    #[test]
+    fn an_instance_in_an_inline_clipping_path_adds_nothing_to_the_region() {
+        for enveloped in [true, false] {
+            let (mut doc, n) = type_with_envelope(|doc| {
+                let square = |doc: &mut Document| {
+                    let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                    Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()))
+                };
+                let wide = |doc: &mut Document| {
+                    let xf = Affine::IDENTITY;
+                    Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf }))
+                };
+                let clip = vec![square(doc), wide(doc)];
+                let clip = Arc::new(Node::group(doc.alloc_id(), clip));
+                let members = vec![clip, square(doc), wide(doc)];
+                let mut group = Node::group(doc.alloc_id(), members);
+                group.set_clips(true);
+                group
+            });
+            if !enveloped {
+                let symbol = doc.symbols.iter_mut().find(|s| s.name == "Envelope").unwrap();
+                symbol.art = symbol.art.children().unwrap()[0].clone();
+            }
+            let art = outline_art(Some(&doc), &n, None).unwrap();
+            let mut clips = vec![];
+            art.walk(&mut |c| {
+                if c.clips() {
+                    clips.push(c.clone());
+                }
+            });
+            let [group] = &clips[..] else { panic!("one clip group, not {}", clips.len()) };
+            let paths = |n: &Node| {
+                let mut found = 0;
+                n.walk(&mut |c| found += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+                found
+            };
+            let [clip, square, wide] = group.children().unwrap().as_slice() else { panic!("three members: {group:?}") };
+            assert_eq!([paths(clip), paths(square), paths(wide)], [1, 1, 1], "enveloped: {enveloped}");
+            let region = crate::clip_outline(clip).unwrap().0;
+            let width = craft_geom::Shape::bounding_box(&region).width();
+            assert!(width < 0.5 * wide.geometric_bounds().unwrap().width(), "enveloped: {enveloped}, {width} pt wide");
         }
     }
 

@@ -85,6 +85,31 @@ fn an_expanded_clipping_path_keeps_its_region() {
     assert!(expanded_clip(&Node::group(NodeId(6), vec![Arc::new(hidden)])).is_none());
 }
 
+/// A symbol instance in the clipping path of opacity mask art, alone or in a Repeat, adds nothing
+/// to the region where the instances in the mask become art, and one among the clipped art becomes
+/// its symbol's art.
+#[test]
+fn an_instance_in_a_masks_clipping_path_adds_nothing_to_the_region() {
+    let instance = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: craft_geom::Affine::IDENTITY }));
+    let mut doc = Document::new(400.0, 400.0);
+    let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    let wide = Node::path(NodeId(20), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)), look);
+    doc.symbols.push(vectorcraft_doc::Symbol { name: "Wide".into(), art: Arc::new(wide), dynamic: false });
+    let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![instance(5)], 20.0, 20.0)));
+    for (what, member) in [("instance", instance(3)), ("repeat", Arc::new(repeat))] {
+        let clip = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![])), member]);
+        let mut art = clip_group(6, clip);
+        art.children_mut().unwrap().push(instance(7));
+        let mut n = clipping_path(8, vec![]);
+        n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+        let mut left = 1_000;
+        crate::draw_mask_art(&doc, &mut n, &mut left);
+        let members = n.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
+        assert_eq!(bounds(&members[0]), Rect::new(50.0, 50.0, 150.0, 150.0), "{what}");
+        assert!(matches!(members[2].kind, NodeKind::Group { .. }), "{what}: the clipped instance becomes art: {:?}", members[2]);
+    }
+}
+
 /// A brushed stroke of a clipping path becomes its brush art beside the region.
 #[test]
 fn expand_art_expands_a_clipping_paths_brushed_stroke() {

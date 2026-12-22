@@ -111,8 +111,10 @@ fn masks_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Symb
 /// Replaces the visible symbol instances in `n` by the art they draw, and the visible live objects
 /// that hold instances or geometry effects by their evaluated art. Applies the geometry effects of the
 /// members of each replacement before recursively replacing its instances, so effects around
-/// an instance leave its art as the canvas draws it. `nodes` limits replacements, and `shown` names
-/// the enclosing symbols.
+/// an instance leave its art as the canvas draws it. The clipping path of a clip group or clipping
+/// layer stays as it is: instances add nothing to the region it clips to, and the effects of the
+/// members of a live object don't reshape that region ([`crate::clip_outline`]). `nodes` limits
+/// replacements, and `shown` names the enclosing symbols.
 fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String], depth: usize) {
     if nodes.left() == 0 || !n.visible || depth >= vectorcraft_doc::depth::MAX_DEPTH {
         return;
@@ -149,8 +151,9 @@ fn members_as_art(doc: &Document, n: &mut Node, outline: OutlineHook, nodes: &Sy
         crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, shown, depth + 1);
         *n = art;
-    } else if let Some(children) = n.children_mut() {
-        for c in children.iter_mut().filter(|c| c.visible) {
+    } else {
+        let clipping_path = usize::from(n.clips());
+        for c in n.children_mut().into_iter().flatten().skip(clipping_path).filter(|c| c.visible) {
             members_as_art(doc, Arc::make_mut(c), outline, nodes, shown, depth + 1);
         }
     }

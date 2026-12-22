@@ -146,10 +146,11 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
-/// the art it draws, and type and symbol instances as their art through `hook`. Past
-/// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
-/// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
-/// pieces name are looked up in `doc` ([`shape_art`]).
+/// the art it draws, and type and symbol instances as their art through `hook`. A symbol instance
+/// in a clipping path, which draws nothing and does not clip, adds nothing, and neither do
+/// further instances past [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol
+/// art. The swatches and patterns that live-effect plug-ins painting their pieces name are looked
+/// up in `doc` ([`shape_art`]).
 pub fn member_leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Vec<Node> {
     let mut out = vec![];
     leaves(doc, n, hook, &SymbolNodes::default(), &mut out);
@@ -182,7 +183,12 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
             None => {
-                for c in children {
+                let region = |m: &Node| if matches!(m.kind, NodeKind::SymbolInstance { .. }) { None } else { hook?(m) };
+                let clipping_path = usize::from(n.clips());
+                for c in children.iter().take(clipping_path) {
+                    leaves(doc, c, hook.is_some().then_some(&region as OutlineHook), nodes, out);
+                }
+                for c in children.iter().skip(clipping_path) {
                     leaves(doc, c, hook, nodes, out);
                 }
             }
