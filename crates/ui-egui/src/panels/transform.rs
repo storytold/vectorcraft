@@ -186,6 +186,8 @@ pub struct PanelReference {
     /// none of the box's nine points, as on a sheared instance, or on one turned by an angle that is
     /// not a multiple of 90° in the box square to the page).
     shift: Vec2,
+    /// Whether the page reference is a projected symbol registration point.
+    projected: bool,
 }
 
 impl PanelReference {
@@ -195,9 +197,9 @@ impl PanelReference {
     }
 
     /// The `origin` of `object.setBounds` that keeps [`Self::point`] in place while the selection is sized; `None`
-    /// when the point is the box's own reference point, which `object.setBounds` keeps.
+    /// when the point is the box's own unprojected reference point, which `object.setBounds` keeps.
     fn kept_origin(&self) -> Option<serde_json::Value> {
-        (self.shift != Vec2::ZERO).then(|| self.origin())
+        (self.shift != Vec2::ZERO || self.projected).then(|| self.origin())
     }
 
     /// The `origin` param of the rotations, shears and reflections: [`Self::point`].
@@ -214,15 +216,15 @@ impl PanelReference {
 /// the box square to the page ([`VectorcraftApp::selection_page_box`]); the rotations, shears and flips go
 /// by the bounding box, which turns with the art, so a selection turned and turned back is where it was.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
-    let Some(q) = symbol_registration(app) else {
+    let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
-        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO };
+        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO, projected: false };
     };
     // The nearest of the box's nine points, measured in the box's own frame.
     let (local, r) = (bx.to_local(q), bx.rect);
     let third = |v: f64, start: f64, len: f64| if len > 1e-9 { ((v - start) / len * 2.0).round().clamp(0.0, 2.0) as usize } else { 1 };
     let index = third(local.y, r.y0, r.height()) * 3 + third(local.x, r.x0, r.width());
-    PanelReference { index, point: q, shift: q - bx.reference_point(index) }
+    PanelReference { index, point: q, shift: q - bx.reference_point(index), projected }
 }
 
 /// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
@@ -241,19 +243,16 @@ fn gesture_origin(app: &mut VectorcraftApp) -> Value {
 }
 
 /// Where the registration point of the one selected symbol instance is on the page, while Use
-/// Registration Point for Symbol is on: the point of the symbol's art box on the 9-point grid,
-/// placed by the instance's transform.
-fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
+/// Registration Point for Symbol is on ([`vectorcraft_doc::Document::instance_registration_point`]).
+fn symbol_registration(app: &VectorcraftApp) -> Option<(Point, bool)> {
     if !app.session.prefs.use_registration_point_for_symbol {
         return None;
     }
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let shown = drawn_object(&st.doc, *id)?;
-    let NodeKind::SymbolInstance { symbol, xf } = &shown.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
-    let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    let (flat, projected) = st.doc.instance_registration_points(&shown, &st.doc.symbol_boxes())?;
+    Some((projected.unwrap_or(flat), projected.is_some() && st.selection.anchors.is_empty()))
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the
