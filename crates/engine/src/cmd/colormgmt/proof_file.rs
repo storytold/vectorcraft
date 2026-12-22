@@ -13,7 +13,7 @@ use vectorcraft_color::cms::{self, Intent, ProofSetup, ProofTarget};
 use vectorcraft_render::proof;
 
 use super::super::{EngineError, fileio};
-use super::{Result, Session, bad, setup_params, store_view, text_param, view_json};
+use super::{Result, Session, bad, carried_target, setup_params, store_view, text_param, view_json};
 
 /// The extension of a proof setup file.
 pub const EXT: &str = "vcproof";
@@ -87,6 +87,11 @@ fn setup_name<'a>(name: &'a str, cmd: &str) -> Result<&'a str> {
 /// `Ok` when `t` is a device a custom proof setup can simulate and its profile is loaded.
 fn check_device(t: &ProofTarget) -> std::result::Result<(), String> {
     let loaded = |name: &str, kind| cms::profile(name).is_some_and(|k| k.kind == kind);
+    if let Some(name) = carried_target(t) {
+        return Err(format!(
+            "the device to simulate is the profile `{name}`, which only an open document carries: load its file with color.loadProfile"
+        ));
+    }
     match t {
         ProofTarget::WorkingCmyk => Ok(()),
         ProofTarget::Cmyk(name) if loaded(name, cms::ProfileKind::Cmyk) => Ok(()),

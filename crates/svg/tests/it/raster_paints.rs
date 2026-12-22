@@ -267,6 +267,33 @@ fn perceptual_gradients_are_images_and_classic_ones_stay_vector() {
     assert!(!svg.contains("<image ") && svg.matches("<linearGradient").count() == 2, "{svg}");
 }
 
+/// Two shapes of one size with the same gradient drawn as pixels, linear or contour, have the
+/// same pixels: the file holds one image, and each shape draws it where it is.
+#[test]
+fn shapes_with_the_same_gradient_pixels_share_one_image() {
+    use vectorcraft_color::{ContourGradient, GradientMethod, GradientStop};
+    let contour = GradientPaint {
+        contour: Some(ContourGradient::default()),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]))
+    };
+    for paint in [blue_yellow(GradientMethod::Perceptual), Paint::Gradient(Box::new(contour))] {
+        let square = |x: f64| {
+            let shape = shapes::rectangle(Rect::new(x, 32.0, x + 64.0, 96.0));
+            Node::path(NodeId(0), shape, Appearance::basic(paint.clone(), Paint::None, 0.0))
+        };
+        // One pixel a point, so both squares sample the gradient at exactly the same places.
+        let mut d = doc_with(square(16.0));
+        d.raster_effects_ppi = 72.0;
+        let mut second = square(112.0);
+        second.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, second).unwrap();
+        let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
+        assert_eq!((svg.matches("<image ").count(), svg.matches("<use x=").count()), (1, 2), "{svg}");
+        let back = import(&svg).unwrap();
+        assert_similar(&render_artboard(&d), &render_artboard(&back), 12.0, 0.01);
+    }
+}
+
 /// SVG gradients mix linearly: a fill and a stroke mixed around the hue wheel are written as
 /// images of the gradient, as the canvas mixes them. Red to blue passes through green one way
 /// around the wheel and through magenta the other way.

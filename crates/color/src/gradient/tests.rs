@@ -10,6 +10,295 @@ fn sample_endpoints_and_mid() {
     assert!((mid - 0.5).abs() < 1e-5);
 }
 
+/// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
+fn two_swatches(a: Color, b: Color) -> Gradient {
+    let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };
+    Gradient::new(GradientKind::Linear, vec![stop(a, "First", 0.0), stop(b, "Second", 1.0)])
+}
+
+/// The largest difference between two colors' channels.
+fn apart<const N: usize>(a: [f32; N], b: [f32; N]) -> f32 {
+    a.into_iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+}
+
+#[test]
+fn two_spot_inks_multiply_what_they_let_through() {
+    let orange = [1.0, 0.3, 0.0];
+    let g = two_swatches(Color::rgb(orange[0], orange[1], orange[2]), Color::BLACK);
+    let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+    for v in [0.0, 0.1, 0.25, 0.5, 0.8, 1.0] {
+        // Orange at tint 1 - v, under black at tint v.
+        let want = orange.map(|c| (1.0 - (1.0 - c) * (1.0 - v)) * (1.0 - v));
+        let got = mixed.sample(v).0.to_rgb();
+        assert!(apart(got, want) < 1.0 / 255.0, "at {v}: {got:?} against {want:?}");
+    }
+    assert!(mixed.stops.len() <= 2 + 63, "{} stops", mixed.stops.len());
+    assert_eq!((&mixed.stops[0].swatch, &mixed.stops[mixed.stops.len() - 1]), (&g.stops[0].swatch, &g.stops[1]), "the ends stay linked");
+    assert_eq!(mixed.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "a mixed gradient has no two inks side by side");
+}
+
+#[test]
+fn spot_mixes_follow_the_clamped_midpoint() {
+    let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let half = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap().sample(0.5).0.to_rgb();
+    for midpoint in [0.0, 1.0, -0.5] {
+        g.stops[0].midpoint = midpoint;
+        let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        assert!(mixed.stops.len() > 2, "midpoint {midpoint}: no stops were added");
+        assert!(mixed.stops.windows(2).all(|w| w[0].offset < w[1].offset), "midpoint {midpoint}: stops are out of order");
+        let got = mixed.sample(midpoint.clamp(0.01, 0.99)).0.to_rgb();
+        assert!(apart(got, half) < 0.01, "midpoint {midpoint}: {got:?} against {half:?}");
+    }
+}
+
+/// CMYK stops overlap ink by ink, their process plates mix evenly beside the spot inks, and the
+/// opacity mixes evenly through the midpoint.
+#[test]
+fn two_spot_inks_overlap_in_cmyk_beside_their_process_plates() {
+    let mut g = two_swatches(Color::cmyk(0.0, 1.0, 0.0, 0.4), Color::cmyk(0.0, 0.5, 1.0, 0.6));
+    g.stops[0].plates = Some([0.0, 0.0, 0.0, 0.4]);
+    g.stops[1].plates = Some([0.0, 0.0, 0.0, 0.6]);
+    (g.stops[0].midpoint, g.stops[1].opacity) = (0.25, 0.0);
+    let (color, opacity) = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap().sample_keep_model(0.25);
+    let want = [0.0, 1.0 - 0.5 * 0.75, 0.5, 0.5];
+    assert!(apart(color.to_cmyk(), want) < 1.0 / 255.0, "{color:?} against {want:?}");
+    assert!((opacity - 0.5).abs() < 0.01, "{opacity}");
+}
+
+/// A full process plate hides the spot ink over it at the stop; between the stops, where the plate
+/// fades, the ink shows at its tint.
+#[test]
+fn a_spot_ink_under_a_full_process_plate_shows_as_the_plate_fades() {
+    // Half a tint of 80% magenta, printed with the whole magenta plate, to a yellow ink.
+    let mut g = two_swatches(Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 1.0, 0.0));
+    g.stops[0].plates = Some([0.0, 1.0, 0.0, 0.0]);
+    g.stops[0].tint = 0.5;
+    let ink = |name: &str| Some(if name == "First" { Color::cmyk(0.0, 0.8, 0.0, 0.0) } else { Color::cmyk(0.0, 0.0, 1.0, 0.0) });
+    let middle = g.with_spot_mixes(ink, SpotMix::Color).unwrap().sample_keep_model(0.5).0;
+    let want = [0.0, 1.0 - 0.5 * (1.0 - 0.4 * 0.5), 0.5, 0.0];
+    assert!(apart(middle.to_cmyk(), want) < 1.0 / 255.0, "{middle:?} against {want:?}");
+}
+
+/// The proof applies the process plates and paper to the overlapping spot inks once.
+#[test]
+fn two_spot_inks_overlap_on_a_proofs_plates_and_paper() {
+    // Paper lets 90% of the light through and full black 50%.
+    let proof = |[_, _, _, k]: [f32; 4]| [0.9 - 0.4 * k; 3];
+    let middle = |plates| {
+        let mut g = two_swatches(Color::rgb(0.9, 0.45, 0.0), Color::rgb(0.45, 0.45, 0.45));
+        if plates {
+            // The same inks over all of the black.
+            g = two_swatches(Color::rgb(0.5, 0.25, 0.0), Color::rgb(0.25, 0.25, 0.25));
+            g.stops.iter_mut().for_each(|s| s.plates = Some([0.0, 0.0, 0.0, 1.0]));
+        }
+        g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb()
+    };
+    // Half of (1, 0.5, 0) under half of (0.5, 0.5, 0.5).
+    let ink = [0.75, 0.75 * 0.75, 0.5 * 0.75];
+    for (plates, under) in [(false, 0.9), (true, 0.5)] {
+        let (got, want) = (middle(plates), ink.map(|c| c * under));
+        assert!(apart(got, want) < 1.0 / 255.0, "plates {plates}: {got:?} against {want:?}");
+    }
+}
+
+#[test]
+fn proof_converts_process_plates_after_mixing_their_amounts() {
+    let proof = |[_, _, _, k]: [f32; 4]| [0.9 - 0.4 * k * k; 3];
+    let mut g = two_swatches(Color::rgb(0.9, 0.45, 0.0), Color::rgb(0.25, 0.25, 0.25));
+    g.stops[1].plates = Some([0.0, 0.0, 0.0, 1.0]);
+
+    let got = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb();
+    let [under, ..] = proof([0.0, 0.0, 0.0, 0.5]);
+    // Half of (1, 0.5, 0) under half of (0.5, 0.5, 0.5) over the proof of half black.
+    let want = [0.75, 0.75 * 0.75, 0.5 * 0.75].map(|c| c * under);
+    assert!(apart(got, want) < 1.0 / 255.0, "{got:?} against {want:?}");
+}
+
+#[test]
+fn proof_reveals_a_hidden_spot_ink_at_its_display_rgb_tint() {
+    let ink = Color::cmyk(1.0, 1.0, 1.0, 1.0);
+    let tint = ink.to_rgb().map(|s| 1.0 - 0.5 * (1.0 - s));
+    let tolerance = 1.0 / 255.0;
+    assert!(apart(tint, ink.tinted(0.5).to_rgb()) > tolerance);
+
+    let proof = |[_, _, _, k]: [f32; 4]| [1.0 - k; 3];
+    let mut g = two_swatches(Color::BLACK, Color::WHITE);
+    g.stops[0].plates = Some([0.0, 0.0, 0.0, 1.0]);
+    g.stops[0].tint = 0.5;
+    let inks = |name: &str| Some(if name == "First" { ink } else { Color::WHITE });
+    let got = g.with_spot_mixes(inks, SpotMix::Proof(&proof)).unwrap().sample(0.5).0.to_rgb();
+    // Half of the tinted spot ink prints over the proof of half black.
+    let want = tint.map(|s| 0.5 * (1.0 - 0.5 * (1.0 - s)));
+    assert!(apart(got, want) < tolerance, "{got:?} against {want:?}");
+}
+
+/// A piece cut for ink planes starts and ends with the amounts of ink the gradient has there.
+#[test]
+fn a_span_in_inks_keeps_the_inks_at_its_ends() {
+    let stop = |at, m, k| GradientStop::new(at, Color::cmyk(0.0, m, 0.0, k));
+    let mut g = Gradient::new(GradientKind::Linear, vec![stop(0.0, 1.0, 0.0), stop(1.0, 0.0, 1.0)]);
+    let ends = |s: Gradient| (s.stops[0].color, s.stops[s.stops.len() - 1].color);
+    let (from, to) = ends(g.span_in_inks(0.75, 0.25));
+    assert_eq!((from, to), (Color::cmyk(0.0, 0.25, 0.0, 0.75), Color::cmyk(0.0, 0.75, 0.0, 0.25)));
+    g.method = GradientMethod::Perceptual;
+    assert_eq!(g.span_in_inks(0.25, 0.75), g.span(0.25, 0.75), "a Perceptual gradient mixes in display colors");
+}
+
+/// `SpotMix::Inks` separates the stops of a document drawn in CMYK, whatever model they are in.
+#[test]
+fn two_spot_inks_overlap_in_the_given_inks() {
+    let g = two_swatches(Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let red = [0.0, 1.0, 1.0, 0.0];
+    let blue = [1.0, 0.8, 0.0, 0.0];
+    let inks = |c: &Color| match *c {
+        Color::Cmyk { c, m, y, k } => [c, m, y, k],
+        Color::Rgb { r, .. } if r > 0.5 => red,
+        _ => blue,
+    };
+    let mixed = g.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Inks(&inks)).unwrap();
+    let overlap = |v: f32| std::array::from_fn(|i| 1.0 - (1.0 - red[i] * (1.0 - v)) * (1.0 - blue[i] * v));
+    let middle = mixed.sample_keep_model(0.5).0;
+    let want = overlap(0.5);
+    assert!(matches!(middle, Color::Cmyk { .. }) && apart(middle.to_cmyk(), want) < 1.0 / 255.0, "{middle:?} against {want:?}");
+    let (stops, i) = insert_stop(&g, 0.01, Some(&mixed), true);
+    let added = stops[i].color;
+    let want = overlap(0.01);
+    assert!(matches!(added, Color::Cmyk { .. }) && apart(added.to_cmyk(), want) < 1.0 / 255.0, "{added:?} against {want:?}");
+}
+
+#[test]
+fn only_two_spot_inks_side_by_side_in_a_classic_gradient_are_mixed() {
+    let g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let white = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::WHITE);
+    assert_eq!(g.with_spot_mixes(|name| (name == "First").then_some(Color::BLACK), SpotMix::Color), None, "a spot ink and a process swatch");
+    assert_eq!(white.with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "a mix that is a straight line");
+    let with = |change: fn(&mut Gradient)| {
+        let mut g = g.clone();
+        change(&mut g);
+        g
+    };
+    for (what, plain) in [
+        ("an unlinked stop", with(|g| g.stops[1].swatch = None)),
+        ("two tints of one ink", with(|g| g.stops[1].swatch = Some("First".into()))),
+        ("a sharp step", with(|g| g.stops[1].offset = 0.0)),
+        ("a Freeform gradient", with(|g| g.kind = GradientKind::Freeform)),
+        ("a Perceptual gradient", with(|g| g.method = GradientMethod::Perceptual)),
+        ("a gradient around the hue wheel", with(|g| g.method = GradientMethod::HueClockwise)),
+    ] {
+        assert!(!plain.links_two_inks(), "{what}");
+        assert_eq!(plain.with_spot_mixes(|_| panic!("{what}: no swatch is looked up"), SpotMix::Color), None, "{what}");
+    }
+}
+
+/// A stop between two others is in two segments, and stops share swatches: each name is looked up
+/// once, since a lookup can search the whole document.
+#[test]
+fn spot_mixes_look_each_swatch_up_once() {
+    let mut g = two_swatches(Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let ends = g.stops.clone();
+    g.stops = (0..8).map(|i| GradientStop { offset: i as f32 / 8.0, ..ends[i % 2].clone() }).collect();
+    g.stops.push(GradientStop { offset: 1.0, swatch: Some("Process".into()), ..ends[0].clone() });
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ink = |name: &str| {
+        asked.borrow_mut().push(name.to_string());
+        (name != "Process").then_some(Color::BLACK)
+    };
+    let mixed = g.with_spot_mixes(ink, SpotMix::Color).unwrap();
+    assert!(mixed.stops.len() >= 9 + 7, "every segment between the two inks is mixed: {} stops", mixed.stops.len());
+    assert_eq!(asked.into_inner(), ["First", "Second", "Process"]);
+}
+
+/// Between two stops a few float steps apart, an added stop whose offset rounds to one of theirs is
+/// left out, so each of the two stops keeps its color at its own offset.
+#[test]
+fn added_stops_leave_close_stops_their_offsets() {
+    let (orange, black) = (Color::rgb(1.0, 0.3, 0.0), Color::BLACK);
+    let steps = |n: u32| f32::from_bits(0.5f32.to_bits() + n);
+    let close = |mut g: Gradient, n| {
+        (g.stops[0].offset, g.stops[1].offset) = (0.5, steps(n));
+        g
+    };
+    // Whether `offsets` are the two stops' own and others strictly between them.
+    let clear = |offsets: &[f32], n| {
+        let between = &offsets[1..offsets.len() - 1];
+        assert!(offsets[0] == 0.5 && offsets[offsets.len() - 1] == steps(n), "{n} steps: {offsets:?}");
+        assert!(between.iter().all(|t| 0.5 < *t && *t < steps(n)), "{n} steps: {offsets:?}");
+        assert_eq!(between.is_empty(), n == 1, "{n} steps: {offsets:?}");
+        assert!(offsets.is_sorted_by(|a, b| a < b), "{n} steps: one stop at each offset, {offsets:?}");
+    };
+
+    let spots = |n| close(two_swatches(orange, black), n);
+    assert_eq!(spots(1).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color), None, "no offset between the stops");
+    for n in [2, 8] {
+        let mixed = spots(n).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        clear(&mixed.stops.iter().map(|s| s.offset).collect::<Vec<_>>(), n);
+        assert!(apart(mixed.sample(steps(n)).0.to_rgb(), [0.0; 3]) < 1e-6, "{n} steps: black at its own stop");
+    }
+
+    for method in [GradientMethod::Perceptual, GradientMethod::HueClockwise] {
+        for n in [1, 2, 8] {
+            let g = close(two_stops(orange, Color::rgb(0.0, 0.0, 1.0), method), n);
+            clear(&g.expanded().map(|s| s.0).collect::<Vec<_>>(), n);
+            let Some(mixes) = g.ink_mixes() else {
+                assert_eq!(method, GradientMethod::HueClockwise);
+                continue;
+            };
+            clear(&mixes.iter().map(|m| m.0).collect::<Vec<_>>(), n);
+        }
+    }
+}
+
+/// Between close stops, where many mix positions round to one offset, the added stops show the mix
+/// at every offset: at their own and between them.
+#[test]
+fn added_stops_between_close_stops_show_the_mix_at_every_offset() {
+    let orange = Color::rgb(1.0, 0.3, 0.0);
+    // The position in the mix, 0..1, of a stop `k` of `n` float steps past the first stop.
+    let position = |k: u32, n: u32, m: f32| {
+        let (u, m) = (k as f32 / n as f32, m.clamp(0.01, 0.99));
+        if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
+    };
+    for (n, midpoint) in [(2, 0.5), (3, 0.5), (8, 0.5), (109, 0.5), (2, 0.3), (8, 0.3), (16, 0.3), (800, 1.0)] {
+        let close = |mut g: Gradient| {
+            (g.stops[0].offset, g.stops[1].offset) = (0.5, f32::from_bits(0.5f32.to_bits() + n));
+            (g.stops[0].midpoint, g.stops[1].opacity) = (midpoint, 0.0);
+            g
+        };
+        let at = |t: f32| position(t.to_bits() - 0.5f32.to_bits(), n, midpoint);
+        // Every offset from the first stop to the second.
+        let offsets = (0..=n).map(|k| f32::from_bits(0.5f32.to_bits() + k));
+
+        let mixed = close(two_swatches(orange, Color::BLACK)).with_spot_mixes(|_| Some(Color::BLACK), SpotMix::Color).unwrap();
+        for t in offsets.clone() {
+            let v = at(t);
+            // Orange at tint 1 - v, under black at tint v.
+            let want = [1.0, 0.3, 0.0].map(|c| (1.0 - (1.0 - c) * (1.0 - v)) * (1.0 - v));
+            let (color, opacity) = mixed.sample(t);
+            assert!(apart(color.to_rgb(), want) < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: {color:?} against {want:?}");
+            assert!((opacity - (1.0 - v)).abs() < 0.01, "spot inks, {n} steps, midpoint {midpoint}, at {v}: opacity {opacity}");
+        }
+
+        let (red, yellow, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(1.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (a, b, method) in [(orange, blue, GradientMethod::Perceptual), (red, yellow, GradientMethod::HueClockwise)] {
+            let g = close(two_stops(a, b, method));
+            let ramp = Ramp::new(&g, &Color::to_rgb);
+            for t in offsets.clone() {
+                let ([r, gr, bl, opacity], (want, _)) = (ramp.at(t), g.sample(t));
+                assert!(
+                    apart([r, gr, bl], want.to_rgb()) < 0.02,
+                    "{method:?}, {n} steps, midpoint {midpoint}, at {t}: {r} {gr} {bl} against {want:?}"
+                );
+                assert!((opacity - (1.0 - at(t))).abs() < 0.01, "{method:?}, {n} steps, midpoint {midpoint}, at {t}: opacity {opacity}");
+            }
+            assert_eq!(g.expanded().filter(|s| s.3.is_some()).count(), usize::from(midpoint != 0.5), "{method:?}, {n} steps: one midpoint stop");
+            let mut straight = close(two_stops(a, a, method));
+            assert!(midpoint != 0.5 || straight.expanded().count() == 3, "{method:?}, {n} steps: one stop added to an even fade");
+            straight.stops[1].opacity = 1.0;
+            assert_eq!(straight.expanded().count(), 3, "{method:?}, {n} steps, midpoint {midpoint}: one stop added to one color");
+        }
+    }
+}
+
 /// Stops that already mix as inks stay as they are; others become their curve's stops, separated
 /// into inks, mixed linearly in them, with the opacities kept.
 #[test]
@@ -485,14 +774,33 @@ fn g3() -> Gradient {
 #[test]
 fn insert_samples_color_and_sorts() {
     let g = Gradient::default();
-    let (stops, i) = insert_stop(&g, 0.25);
+    let (stops, i) = insert_stop(&g, 0.25, None, false);
     assert_eq!(stops.len(), 3);
     assert_eq!(i, 1);
     let r = stops[1].color.to_rgb()[0];
     assert!((r - 0.75).abs() < 1e-4, "sampled {r}");
-    let (stops, i) = insert_stop(&g, 2.0);
+    let (stops, i) = insert_stop(&g, 2.0, None, false);
     assert_eq!(i, 2);
     assert_eq!(stops[2].offset, 1.0);
+}
+
+#[test]
+fn insert_samples_the_shown_gradient_and_keeps_the_stored_stops() {
+    let g = Gradient::default();
+    let mut shown = Gradient::new(
+        GradientKind::Linear,
+        vec![GradientStop::new(0.0, Color::cmyk(1.0, 0.0, 0.0, 0.0)), GradientStop::new(1.0, Color::cmyk(0.0, 1.0, 0.0, 0.0))],
+    );
+    shown.stops[0].opacity = 0.2;
+    shown.stops[1].opacity = 0.8;
+    let at = 0.25;
+    let (color, opacity) = shown.sample_keep_model(at);
+    assert_ne!((color, opacity), g.sample(at));
+
+    let (stops, i) = insert_stop(&g, at, Some(&shown), true);
+
+    assert_eq!(i, 1);
+    assert_eq!(stops, vec![g.stops[0].clone(), GradientStop { opacity, ..GradientStop::new(at, color) }, g.stops[1].clone()]);
 }
 
 #[test]
@@ -989,7 +1297,7 @@ fn hue_methods_take_hues_within_half_a_color_level_as_one() {
         for (a, b) in ramps {
             let g = two_stops(a, b, method);
             for at in [0.21, 0.5, 0.83] {
-                let (stops, i) = insert_stop(&g, at);
+                let (stops, i) = insert_stop(&g, at, None, false);
                 assert_eq!((stops.len(), i), (3, 1));
                 let with = Gradient { stops, ..g.clone() };
                 for k in 0..=200 {

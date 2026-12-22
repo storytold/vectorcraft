@@ -203,6 +203,77 @@ fn a_mask_region_keeps_the_shadows_of_the_masked_art() {
     }
 }
 
+/// An opacity mask applies to an object with its effects, as on the canvas: it cuts off the drop
+/// shadow that falls outside it, and a feather softens the object's edges, not the mask's. The file
+/// reopens looking the same.
+#[test]
+fn an_opacity_mask_cuts_the_effects_of_its_object() {
+    let white = [255; 3];
+    let red = [255, 0, 0];
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = fx("stylize.dropShadow", serde_json::json!({"x": 15, "y": 15, "blur": 2, "opacity": 100}));
+    let feather = fx("stylize.feather", serde_json::json!({"radius": 8}));
+    // The object, the right edge of its clipping mask, and the color at some points (`None`: the
+    // shadow's). Without the mask the shadow covers 25 to 45 both ways.
+    for (effect, bounds, mask_right, points) in [
+        (shadow, Rect::new(10.0, 10.0, 30.0, 30.0), 35.0, [((15, 15), Some(red)), ((31, 40), None), ((38, 40), Some(white))]),
+        (feather, Rect::new(5.0, 5.0, 55.0, 55.0), 30.0, [((28, 30), Some(red)), ((29, 30), Some(red)), ((32, 30), Some(white))]),
+    ] {
+        let mut d = Document::new(60.0, 60.0);
+        let mut square = rect(&mut d, bounds, red);
+        square.appearance.effects.push(effect.clone());
+        let art = rect(&mut d, Rect::new(0.0, 0.0, mask_right, 60.0), white);
+        square.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        add(&mut d, square);
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(imported_paths(&svg), 1, "{}:\n{svg}", effect.id);
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        let (canvas, written, reopened) = (render_artboard(&d), resvg_render(&svg, 60, 60), render_artboard(&back));
+        for ((x, y), want) in points {
+            let c = canvas.over_white(x, y);
+            match want {
+                Some(want) => assert!(within(c, want, 3), "{} at {x},{y}: canvas {c:?}", effect.id),
+                None => assert!(c[0] < 100, "{} at {x},{y}: the shadow shows inside the mask: {c:?}", effect.id),
+            }
+            for (what, image) in [("svg", &written), ("reopened", &reopened)] {
+                let p = image.over_white(x, y);
+                assert!(within(c, p, 3), "{} at {x},{y}: canvas {c:?}, {what} {p:?}\n{svg}", effect.id);
+            }
+        }
+    }
+}
+
+/// The blend mode of an object with an opacity mask applies to the art below it, with and without
+/// effects: it is on the mask's group, which isolates the art in it.
+#[test]
+fn a_masked_object_blends_with_the_art_below() {
+    let yellow = [255, 255, 0];
+    for shadowed in [false, true] {
+        for opacity in [1.0, 0.5] {
+            let mut d = Document::new(40.0, 20.0);
+            let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), yellow);
+            let mut blue = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [0, 0, 255]);
+            (blue.blend, blue.opacity) = (BlendMode::Multiply, opacity);
+            if shadowed {
+                blue.appearance.effects.push(drop_shadow());
+            }
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [255; 3]);
+            blue.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            add(&mut d, below);
+            add(&mut d, blue);
+            let svg = export(&d, &ExportOptions::default());
+            let back = vectorcraft_svg::import(&svg).unwrap();
+            // Blue multiplied by yellow is black, over the yellow at the object's opacity.
+            let half = (255.0 * (1.0 - opacity)).round() as u8;
+            for (what, image) in [("canvas", render_artboard(&d)), ("svg", resvg_render(&svg, 40, 20)), ("reopened", render_artboard(&back))] {
+                let (inside, outside) = (image.over_white(10, 10), image.over_white(30, 10));
+                assert!(within(inside, [half, half, 0], 3), "shadowed {shadowed}, opacity {opacity}, {what}: {inside:?}\n{svg}");
+                assert!(within(outside, yellow, 3), "shadowed {shadowed}, opacity {opacity}, {what}: {outside:?}\n{svg}");
+            }
+        }
+    }
+}
+
 fn drop_shadow() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),
@@ -295,8 +366,7 @@ fn a_masked_group_spans_effects_of_differently_painted_nested_symbols() {
 /// A masked group whose content holds a raster effect (a drop shadow, blur, glow or feather, which
 /// paint past the shapes) starts with a hidden, unpainted rectangle over the mask's region, so that
 /// a reader that draws a masked group only inside the box of its shapes still draws it. Art without
-/// one gets none, brushed strokes (written as shapes) included, nor does an object whose own shadow
-/// is drawn outside the mask. Import leaves the rectangle out.
+/// one gets none, brushed strokes (written as shapes) included. Import leaves the rectangle out.
 #[test]
 fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
     // How the red square sits under the mask.
@@ -318,7 +388,7 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
     for (case, shadowed, want) in [
         (InGroup, true, true),
         (InGroup, false, false),
-        (Alone, true, false),
+        (Alone, true, true),
         (Alone, false, false),
         (InNestedGroup, true, true),
         (FillEffect, true, true),
