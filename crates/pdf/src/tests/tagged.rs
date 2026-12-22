@@ -280,17 +280,35 @@ fn mixed_direction_text_starting_before_a_path_has_actual_text() {
     assert_eq!(p.actual.as_deref(), Some("שלו end"));
 }
 
+/// The craft-fonts face of Noto Sans Arabic; `None`, with a note, when it isn't in the build.
+fn arabic() -> Option<String> {
+    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
+    let face = vectorcraft_text::FontDb::global().face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic");
+    if face.is_none() {
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: the test needs Noto Sans Arabic");
+    }
+    face.map(|f| f.family.clone())
+}
+
+#[test]
+fn a_mark_painted_apart_from_its_letter_is_read_once() {
+    let Some(family) = arabic() else { return };
+    let st = CharStyle { font_family: family, size: 24.0, ..style() };
+    let mut t = TextObject::point(Point::new(60.0, 60.0), "\u{628}", st.clone());
+    t.runs.push(TextRun::new("\u{64E}", CharStyle { fill: Paint::solid(Color::Rgb { r: 1.0, g: 0.0, b: 0.0 }), ..st }));
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    assert!(layout.glyphs.windows(2).any(|g| g[0].byte == g[1].byte && g[0].run != g[1].run), "the letter and its mark share a cluster");
+    let paragraphs = read(&tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({})));
+    assert_eq!(paragraphs.iter().map(|p| p.actual.as_deref()).collect::<Vec<_>>(), [Some("\u{628}\u{64E}")]);
+}
+
 #[test]
 fn bent_text_on_a_path_has_actual_text() {
     let db = vectorcraft_text::FontDb::global();
-    let bundled = vectorcraft_text::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans Arabic" && f.style == "Regular");
-    let Some(face) = db.face("Noto Sans Arabic", "Regular").filter(|f| bundled && f.family == "Noto Sans Arabic") else {
-        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-        eprintln!("SKIPPED: bent text needs Noto Sans Arabic");
-        return;
-    };
+    let Some(family) = arabic() else { return };
     let text = "AبB";
-    let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: face.family.clone(), size: 24.0, ..style() });
+    let mut t = TextObject::point(Point::ZERO, text, CharStyle { font_family: family, size: 24.0, ..style() });
     let mut arc = kurbo::BezPath::new();
     arc.move_to((40.0, 200.0));
     arc.curve_to((100.0, 80.0), (260.0, 80.0), (320.0, 200.0));

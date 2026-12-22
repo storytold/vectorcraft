@@ -705,19 +705,20 @@ fn break_hyphen(g: &vectorcraft_text::PositionedGlyph) -> Option<std::ops::Range
     BREAK_HYPHENS.char_indices().find(|&(_, c)| face.glyph_for(c) == g.gid).map(|(i, c)| i..i + c.len_utf8())
 }
 
-/// Whether the drawn glyphs are written in character order in a single pass per run.
+/// Whether the drawn glyphs are written in character order in a single pass per run, no two runs
+/// drawing glyphs of the same characters (a harakat painted apart from its letter).
 fn glyphs_in_reading_order(layout: &TextLayout, runs: usize) -> bool {
     let glyphs = ByRun::new(&layout.glyphs, runs, |g| g.run);
-    let mut previous = 0;
+    let mut previous = None;
     for (_, g) in (0..runs).flat_map(|i| glyphs.of(i)).filter(|(_, g)| !g.off_path) {
         if g.bend.is_some() {
             return false;
         }
         if g.len > 0 {
-            if g.byte < previous {
+            if previous.is_some_and(|(byte, run)| g.byte < byte || (g.byte == byte && g.run != run)) {
                 return false;
             }
-            previous = g.byte;
+            previous = Some((g.byte, g.run));
         }
     }
     true

@@ -2867,10 +2867,13 @@ the stack to the top, and the frames of threaded text on one page together, in t
 painted stands. Type in an inline graphic belongs to the paragraph around it. When some of a type object's characters
 are drawn as outlines (`outlineText`, a font that can't be embedded, ruby or warichu in it, characters with only a
 stroke), are written out of character order or in separate passes along a curved path, or stand in an inline graphic,
-or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those),
+or when it is painted with a brush or with a pattern that is written as its tiles (the export warns about those), or an
+Arabic or Hebrew mark is painted apart from its letter,
 its paragraph spells them out in `/ActualText`, without ruby readings and overset text. Type in an opacity mask, a
 pattern tile or brush art isn't in the tree, nor are links. Type that a geometry effect turned into paths, or that a
 raster effect such as Rasterize or a blur turned into an image, is an artifact, and no warning names it. Type that draws nothing has no paragraph. Type that cannot be marked is left out of the tree with a warning.
+Type that crosses an artboard's edge has a paragraph on each page that shows part of it, and where `/ActualText` spells
+it out, each has all its characters.
 There are no heading levels, and a type object is one paragraph however many it holds. PDF 1.3, `pdfX1a` and `pdfX3`
 files refuse tagging. PDF presets do not keep it: `pdf.preset.save` refuses `tagged`, even when it is `false`, and saves
 nothing, so give `tagged` to the export instead. `tagged` refuses `null`. A tagged file isn't checked against an
