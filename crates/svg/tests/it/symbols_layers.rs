@@ -685,10 +685,13 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
 /// second is left out. With a small mask both are written. One such instance over a square in a
 /// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. Of
+/// with the count it was written with: after another such instance, it is left out of both. The
+/// same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
 /// past the limit, is written as its own art without the instance.
+/// An omitted opacity mask still counts toward its knockout shape's symbol budget.
 #[test]
 fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
@@ -717,6 +720,24 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "masked" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 20.0, 160.0, 120.0)), Appearance::default());
+            square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let beside = panel(&mut d, 40.0);
+            let mut top = Node::group(d.alloc_id(), vec![square.into(), beside.into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "own_mask" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut top = Node::group(d.alloc_id(), vec![panel(&mut d, 40.0).into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            top.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
         } else if layout == "outer" {
             let art = Node::group(d.alloc_id(), vec![panel(&mut d, 20.0).into()]);
             d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
@@ -737,6 +758,13 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let svg = export(&doc(1_000, &[20.0], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 9);
+    for layout in ["masked", "own_mask"] {
+        for (mask_objects, clip_paths) in [(2, 27), (1_000, 9)] {
+            let svg = export(&doc(mask_objects, &[], layout), &ExportOptions::default());
+            assert_eq!(svg.matches("<mask").count(), 2, "{layout}: {mask_objects}");
+            assert_eq!(svg.matches("<clipPath").count(), clip_paths, "{layout}: {mask_objects}");
+        }
+    }
     let svg = export(&doc(2, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     assert_eq!(svg.matches("<clipPath").count(), 9);
