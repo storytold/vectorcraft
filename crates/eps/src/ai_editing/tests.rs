@@ -1995,6 +1995,43 @@ fn a_layers_appearance_is_written_without_its_template_sublayers() {
     }
 }
 
+/// A layer with a fill or an effect inside a template layer: its own template sublayer keeps its
+/// art, and the layer's appearance is baked without it.
+#[test]
+fn template_sublayers_inside_a_template_layer_keep_their_art() {
+    /// The boxes of the paths in `n`, in order: those outside the layer `Notes`, then those in it.
+    fn boxes(n: &Node, in_notes: bool, found: &mut [Vec<[f64; 4]>; 2]) {
+        let in_notes = in_notes || n.name.as_deref() == Some("Notes");
+        if let NodeKind::Path { .. } = &n.kind {
+            let b = n.geometric_bounds().unwrap();
+            found[usize::from(in_notes)].push([b.x0, b.y0, b.x1, b.y1]);
+        }
+        for c in n.children().into_iter().flatten() {
+            boxes(c, in_notes, found);
+        }
+    }
+    for look in [None, Some(serde_json::json!({"scaleH": 50, "scaleV": 50}))] {
+        let [[art, notes], [without, empty]] = [true, false].map(|drawn| {
+            let mut doc = Document::new(100.0, 80.0);
+            let art = Arc::new(dressed(&mut doc, look.clone(), drawn));
+            let mut outer = Node::layer(doc.alloc_id(), "Outer", LayerColor::Preset(2));
+            if let NodeKind::Layer { children, template, .. } = &mut outer.kind {
+                (*children, *template) = (vec![art], true);
+            }
+            doc.layers = vec![Arc::new(outer)];
+            let baked = baked(&doc).unwrap();
+            let mut found = [vec![], vec![]];
+            boxes(&baked.layers[0], false, &mut found);
+            found
+        });
+        assert_eq!(art, without, "{look:?}: the layer's appearance");
+        assert_eq!((notes.len(), empty.len()), (1, 0), "{look:?}: the template sublayer's art");
+        if look.is_none() {
+            assert_eq!(notes, [[60.0, 40.0, 80.0, 60.0]]);
+        }
+    }
+}
+
 /// The objects of a template sublayer that is put back have ids that no other object has, and the
 /// layers of a template layer beside it, a hidden one without art included, stay.
 #[test]

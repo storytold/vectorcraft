@@ -521,14 +521,11 @@ impl Templates<'_> {
         n.is_template() && !n.visible && n.children().is_none_or(|c| c.is_empty())
     }
 
-    /// Keep the outermost template layers in `n` that have an id under `end`: baking gives the
-    /// copies an effect makes ids from there on.
+    /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking
+    /// gives the copies an effect makes ids from there on.
     fn find(&mut self, n: &Arc<Node>, end: u64) {
-        if n.is_template() {
-            if n.id.0 < end {
-                self.layers.entry(n.id).or_insert_with(|| n.clone());
-            }
-            return;
+        if n.is_template() && n.id.0 < end {
+            self.layers.entry(n.id).or_insert_with(|| n.clone());
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } = &n.kind {
             for c in children {
@@ -549,11 +546,9 @@ impl Templates<'_> {
     }
 
     /// `n` with each emptied template layer in it replaced by the layer kept under its id, and
-    /// without the others; `None` when it holds none. Other template layers stay as they are.
+    /// without the others; `None` when it holds none. Another template layer keeps its art, which
+    /// can hold emptied ones.
     fn put_back(&mut self, n: &Node) -> Option<Arc<Node>> {
-        if n.is_template() {
-            return None;
-        }
         let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &n.kind else { return None };
         let mut any = false;
         let mut held = Vec::with_capacity(children.len());
