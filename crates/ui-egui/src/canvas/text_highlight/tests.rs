@@ -90,9 +90,10 @@ fn length(region: &Region) -> f32 {
 }
 
 /// Every point of the canvas inside a quad is in one triangle, and every other point is in none. No line around the
-/// region runs through the inside of a quad.
+/// region runs through the inside of a quad, except where a quad is cut off [`BEYOND`] the canvas.
 fn assert_covered_once(quads: &[[Point; 4]]) {
     let region = region(quads);
+    let cut = CANVAS.expand(BEYOND as f32);
     let triangles: Vec<[Point; 3]> = region.triangles.iter().map(|t| t.map(|p| Point::new(f64::from(p.x), f64::from(p.y)))).collect();
     // The steps keep the points off the edges of the quads.
     for (i, j) in (0..61).flat_map(|i| (0..53).map(move |j| (i, j))) {
@@ -104,7 +105,11 @@ fn assert_covered_once(quads: &[[Point; 4]]) {
         let middle = Point::new(f64::from(a.x + b.x) / 2.0, f64::from(a.y + b.y) / 2.0);
         // A little off the line on both sides, so a point on a quad's own edge does not count.
         let off = Vec2::new(f64::from(a.y - b.y), f64::from(b.x - a.x)).normalize() * 0.02;
-        assert!(!quads.iter().any(|q| inside(q, middle + off) && inside(q, middle - off)), "{a:?} to {b:?} in {quads:?}");
+        let through = quads.iter().any(|q| inside(q, middle + off) && inside(q, middle - off));
+        let sides = [(a.x, b.x, cut.left()), (a.x, b.x, cut.right()), (a.y, b.y, cut.top()), (a.y, b.y, cut.bottom())];
+        let along_cut = sides.iter().any(|(a, b, side)| (a - side).abs().max((b - side).abs()) < TOUCH as f32);
+        let within_cut = [*a, *b].iter().all(|p| cut.expand(TOUCH as f32).contains(*p));
+        assert!(!through || (along_cut && within_cut), "{a:?} to {b:?} in {quads:?}");
     }
 }
 
