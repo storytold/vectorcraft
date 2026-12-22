@@ -1439,12 +1439,12 @@ const MAX_DATA_CHARS: usize = (32 << 20) / 3 * 4 + 4;
 pub const EXTS: &[&str] = &["wasm", vectorcraft_plugins::js::PACKAGE_EXT];
 
 /// The extension of the archives `plugin.install` and `plugin.inspect` read a plug-in from while
-/// the Look Inside .zip Archives preference is on (desktop only).
+/// the Look Inside ZIP Archives preference is on (desktop only).
 pub const ARCHIVE_EXT: &str = "zip";
 
-/// The error of a `.zip` `path` while the Look Inside .zip Archives preference is off.
+/// The error of a `.zip` `path` while the Look Inside ZIP Archives preference is off.
 pub const ARCHIVES_OFF: &str =
-    "`path` is a .zip archive: turn on Preferences › Plug-ins & Scratch Disks › Look Inside .zip Archives to install a plug-in from one";
+    "`path` is a .zip archive: turn on Preferences › Plug-ins & Scratch Disks › Look Inside ZIP Archives to install a plug-in from one";
 
 /// Largest `.zip` archive read, in bytes.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1470,7 +1470,7 @@ fn archive_param<'a>(c: &str, p: &'a Value, key: &str, rule: &str) -> Result<Opt
 }
 
 /// The plug-in module command `c`'s params give, loaded and checked, and its bytes: `path` (a
-/// `.wasm` file, a `.vcplugin` manifest, or with the Look Inside .zip Archives preference on a
+/// `.wasm` file, a `.vcplugin` manifest, or with the Look Inside ZIP Archives preference on a
 /// `.zip` archive and the plug-in `entry` names in it, checked against `archiveHash` when given,
 /// [`load_archive`]) or `dataBase64` (the module, with `name` shown as its source). A module that a
 /// load in another place checked ([`Session::hand_in_checked_plugin`]) runs none of its code here.

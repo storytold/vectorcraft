@@ -1,5 +1,5 @@
 //! Install Plug-in from Archive: the plug-ins a `.zip` archive holds, in a list, for Install Plug-in… to install the
-//! one picked ([`open`]). It opens while the Look Inside .zip Archives preference is on and the archive holds more
+//! one picked ([`open`]). It opens while the Look Inside ZIP Archives preference is on and the archive holds more
 //! than one `.wasm` or `.vcplugin` plug-in. Install goes on as Install Plug-in… does with a plug-in file, its
 //! approval included; Cancel installs nothing.
 //!

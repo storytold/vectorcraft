@@ -1,5 +1,5 @@
 //! Plug-ins installed from a `.zip` archive (#13034): `plugin.install` and `plugin.inspect` read a `.wasm` or
-//! `.vcplugin` entry of an archive while the Look Inside .zip Archives preference is on, and refuse the archive
+//! `.vcplugin` entry of an archive while the Look Inside ZIP Archives preference is on, and refuse the archive
 //! while it is off.
 
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ fn file(name: &str, bytes: &[u8]) -> String {
     path.display().to_string()
 }
 
-/// A session with the Look Inside .zip Archives preference set to `on`.
+/// A session with the Look Inside ZIP Archives preference set to `on`.
 fn session(on: bool) -> Session {
     let mut s = Session::new();
     s.execute("prefs.set", &json!({"key": "pluginZipArchives", "value": on})).unwrap();

@@ -372,7 +372,7 @@ fn ask_open_many_or_contents(
 
 /// Object › Plug-ins › Install Plug-in…: installs the module `p` gives (`path`, or `dataBase64`
 /// with `name`), else a picked `.wasm` (the web's file picker hands the file to [`open_bytes`],
-/// which installs it) → [`install_module`]'s result. With the Look Inside .zip Archives preference
+/// which installs it) → [`install_module`]'s result. With the Look Inside ZIP Archives preference
 /// on, the desktop picker also offers `.zip` files ([`install_or_ask_entry`]).
 pub fn install_plugin(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let given = |k: &str| p.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
@@ -387,7 +387,7 @@ pub fn install_plugin(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Stri
 }
 
 /// The extensions Install Plug-in…'s picker offers: the plug-in files, and on the desktop `.zip`
-/// while the Look Inside .zip Archives preference is on.
+/// while the Look Inside ZIP Archives preference is on.
 pub(crate) fn plugin_exts(app: &VectorcraftApp) -> Vec<&'static str> {
     let mut exts = vectorcraft_engine::cmd::plugin::EXTS.to_vec();
     if cfg!(not(target_arch = "wasm32")) && app.session.prefs.plugin_zip_archives {

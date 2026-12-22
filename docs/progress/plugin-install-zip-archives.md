@@ -1,6 +1,6 @@
 # Installing plug-ins from .zip archives (#13034)
 
-Preferences › Plug-ins & Scratch Disks › Plug-ins › Look Inside .zip Archives (`pluginZipArchives`) is off by
+Preferences › Plug-ins & Scratch Disks › Plug-ins › Look Inside ZIP Archives (`pluginZipArchives`) is off by
 default. While it is on, Object › Plug-ins › Install Plug-in… on the desktop also offers `.zip` files.
 `plugin.install` and `plugin.inspect` take a `.zip` `path` with an optional `entry` that names the `.wasm` or
 `.vcplugin` entry to install. An archive with one plug-in installs it, and one with several opens Install Plug-in

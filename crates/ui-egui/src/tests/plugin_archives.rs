@@ -1,4 +1,4 @@
-//! Install Plug-in… with the Look Inside .zip Archives preference (#13034): the picker offers `.zip` files only
+//! Install Plug-in… with the Look Inside ZIP Archives preference (#13034): the picker offers `.zip` files only
 //! while the preference is on, and an archive with several plug-ins asks which one to install
 //! (dialog `pluginArchive`).
 
@@ -37,7 +37,7 @@ fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
     crate::dialogs::plugin_archive::pump(app, ui.ctx());
 }
 
-/// An app with a document and the Look Inside .zip Archives preference set to `on`.
+/// An app with a document and the Look Inside ZIP Archives preference set to `on`.
 fn app(on: bool) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
