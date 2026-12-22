@@ -451,3 +451,136 @@ fn no_type_is_measured_while_the_warning_is_off() {
         assert_eq!(EDGE_OUTLINES.get() > 0, on, "type measured: {}", EDGE_OUTLINES.get());
     }
 }
+
+/// The bounds of the glyphs of type `id`, where it lies.
+fn glyphs(s: &Session, id: NodeId) -> craft_geom::Rect {
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    vectorcraft_render::effects::outline_text(n).and_then(|o| o.geometric_bounds()).unwrap()
+}
+
+/// What object `id` paints, its effects applied.
+fn painted(s: &Session, id: NodeId) -> craft_geom::Rect {
+    let d = &s.doc().unwrap().doc;
+    vectorcraft_render::painted_bounds(d, d.node(id).unwrap()).unwrap()
+}
+
+/// Groups `ids` and gives the group `effect` with `params`. → the group.
+fn group_with(s: &mut Session, ids: &[NodeId], effect: &str, params: Value) -> NodeId {
+    s.execute("select.set", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": effect, "params": params, "item": null})).unwrap();
+    group
+}
+
+/// Type in a group that its Transform effect scales is judged where the group draws it: type over
+/// the edge where it lies but drawn inside is left alone, type off the artboard where it lies but
+/// drawn over the edge is named.
+#[test]
+fn type_in_a_scaled_group_is_judged_where_the_group_draws_it() {
+    let mut s = session();
+    let over = point(&mut s, 100.0, 60.0, "This line is too long");
+    let w = glyphs(&s, over).width();
+    assert!(100.0 + w > 310.0 && 100.0 + w / 2.0 < 290.0, "over the edge, inside at half its size: {w}");
+    let off = point(&mut s, 0.0, 150.0, "Fits");
+    let at = glyphs(&s, off);
+    s.execute("object.move", &json!({"ids": [off.0], "dx": 500.0 - at.center().x, "dy": 0})).unwrap();
+    assert!(glyphs(&s, off).x0 > 310.0, "off the artboard: {:?}", glyphs(&s, off));
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(over)]);
+    // Half the size from the group's top left corner: the first line inside, the word over the edge.
+    let group = group_with(&mut s, &[over, off], "distort.transform", json!({"scaleH": 50, "scaleV": 50, "reference": 0}));
+    assert!(painted(&s, group).x1 > 300.0, "the group still crosses the edge: {:?}", painted(&s, group));
+    for (format, options) in cropping() {
+        assert_eq!(edge_warnings(&mut s, format, options.clone()), [one(off)], "{format} {options}");
+    }
+}
+
+/// Type in a group that a warp bends over the top edge is named, as the group draws it there.
+#[test]
+fn type_in_a_warped_group_is_judged_where_the_group_draws_it() {
+    let mut s = session();
+    let id = point(&mut s, 50.0, 30.0, "Warped type");
+    let top = glyphs(&s, id).y0;
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 4.0 - top})).unwrap();
+    assert!(glyphs(&s, id).y0 > 2.0, "inside where it lies: {:?}", glyphs(&s, id));
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), Vec::<String>::new());
+    let group = group_with(&mut s, &[id], "warp.arc", json!({"bend": 100}));
+    assert!(painted(&s, group).y0 < 0.0, "the arc bends it over the top edge: {:?}", painted(&s, group));
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
+    assert_eq!(edge_warnings(&mut s, "png", json!({})), [one(id)]);
+}
+
+/// Warped type (an envelope made with a warp) is judged where the envelope draws it.
+#[test]
+fn warped_type_is_judged_where_the_envelope_draws_it() {
+    let mut s = session();
+    let id = point(&mut s, 50.0, 30.0, "Warped type");
+    let top = glyphs(&s, id).y0;
+    s.execute("object.move", &json!({"ids": [id.0], "dx": 0, "dy": 4.0 - top})).unwrap();
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), Vec::<String>::new());
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 100})).unwrap());
+    assert!(painted(&s, envelope).y0 < 0.0, "the arc bends it over the top edge: {:?}", painted(&s, envelope));
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
+    assert_eq!(edge_warnings(&mut s, "png", json!({})), [one(id)]);
+}
+
+/// Area type's painted frame is not type: a filled frame past the edge with every letter inside
+/// it is left alone, with or without a geometry effect of the type's own.
+#[test]
+fn a_painted_frame_past_the_edge_is_left_out() {
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 40, "text": "Short", "size": 24, "area": {"width": 400, "height": 60}})).unwrap());
+    s.edit("Paint the frame", |d, _| {
+        let vectorcraft_doc::NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("area type") };
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0)));
+        Ok(())
+    })
+    .unwrap();
+    assert!(painted(&s, id).x1 > 400.0, "the frame paints past the edge: {:?}", painted(&s, id));
+    for (format, options) in cropping() {
+        assert_eq!(edge_warnings(&mut s, format, options.clone()), Vec::<String>::new(), "{format} {options}");
+    }
+    // Drawn through its own Transform effect, 2 pt to the left.
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": -2}, "item": null})).unwrap();
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), Vec::<String>::new());
+    assert_eq!(edge_warnings(&mut s, "png", json!({})), Vec::<String>::new());
+    // A word longer than the artboard is wide still crosses it.
+    s.execute("text.setText", &json!({"id": id.0, "text": "Overlongwordthatrunsfarpasttheedge"})).unwrap();
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
+}
+
+/// A clipping path that ends past the edge between two words shows neither past it: each glyph is
+/// cut by the clipping path on its own, not one box round them all.
+#[test]
+fn a_clipping_path_is_judged_against_each_glyph() {
+    let mut s = session();
+    let id = point(&mut s, 0.0, 100.0, "H          H");
+    let contours = |s: &Session| {
+        let t = match &s.doc().unwrap().doc.node(id).unwrap().kind {
+            vectorcraft_doc::NodeKind::Text(t) => (**t).clone(),
+            k => panic!("not text: {k:?}"),
+        };
+        let outline = crate::cmd::pathops::text_outline(&t);
+        outline.subpaths.iter().filter_map(|sub| craft_geom::PathData::new(vec![sub.clone()]).bounds()).collect::<Vec<_>>()
+    };
+    // The first H ends 10 pt before the edge, the second starts 15 pt past it at least.
+    let dx = 290.0 - contours(&s)[0].x1;
+    s.execute("object.move", &json!({"ids": [id.0], "dx": dx, "dy": 0})).unwrap();
+    let c = contours(&s);
+    assert!(c.iter().all(|b| b.x1 < 295.0 || b.x0 > 315.0), "nothing between 295 and 315: {c:?}");
+    assert!(c.iter().any(|b| b.x0 > 315.0), "{c:?}");
+    // The clipping path ends at 310, between the two letters.
+    let mask = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 50, "width": 300, "height": 100})).unwrap());
+    s.execute("select.set", &json!({"ids": [id.0, mask.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    for (format, options) in cropping() {
+        assert_eq!(edge_warnings(&mut s, format, options.clone()), Vec::<String>::new(), "{format} {options}");
+    }
+    // Moved 100 pt to the right, it shows the second H past the edge as well.
+    s.execute("object.move", &json!({"ids": [mask.0], "dx": 100, "dy": 0})).unwrap();
+    assert_eq!(edge_warnings(&mut s, "pdf", json!({})), [one(id)]);
+}

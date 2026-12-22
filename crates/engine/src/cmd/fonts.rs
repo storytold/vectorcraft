@@ -633,13 +633,22 @@ thread_local! {
 
 /// Runs `f` with the exports it makes warning about type over the edges of their pages (`on`) or
 /// not, and puts the earlier setting back. Every command runs inside it with the preference
-/// ([`crate::Prefs::warn_type_over_artboard_edge`]); a frontend that measures an export's warnings
-/// outside a command (a render for an agent) runs it there too.
+/// ([`crate::Prefs::warn_type_over_artboard_edge`]); an export encoded outside a command (Export
+/// As, Export for Screens, Show in Browser, a Background Export or Save) runs its encode in it with
+/// the preference as it was when the export was prepared, and so does a frontend that measures an
+/// export's warnings itself (a render for an agent).
 pub fn checking_type_edges<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    let outer = TYPE_EDGES.replace(on);
-    let r = f();
-    TYPE_EDGES.set(outer);
-    r
+    /// Puts the enclosing setting back when `f` returns or unwinds.
+    struct Restore(bool);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TYPE_EDGES.set(self.0);
+        }
+    }
+
+    let _restore = Restore(TYPE_EDGES.replace(on));
+    f()
 }
 
 /// Text warnings for an output area, including text rasterized before its writer lays it out.
@@ -696,6 +705,9 @@ struct Printed<'a> {
     /// around it move it. Both are for `cut`.
     clips: Vec<Clip>,
     shift: Vec2,
+    /// The group, layer or live object around the object walked that draws it elsewhere than it
+    /// lies, as it draws it (the outermost one), for `cut`.
+    drawn: Option<std::rc::Rc<Drawn>>,
     /// The symbols and patterns whose art was walked.
     symbols: BTreeSet<(String, bool, bool, bool, bool)>,
     patterns: BTreeSet<(String, bool, bool, bool, bool)>,
@@ -884,6 +896,7 @@ impl<'a> Printed<'a> {
             cut: BTreeSet::new(),
             clips: Vec::new(),
             shift: Vec2::ZERO,
+            drawn: None,
             symbols: BTreeSet::new(),
             patterns: BTreeSet::new(),
             preflight: None,
@@ -909,13 +922,13 @@ impl<'a> Printed<'a> {
     /// art of a symbol, opacity mask, pattern or placed document, in brush pieces, or in a live
     /// object) all of them but those outside the clipping path of a clip group.
     fn node(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
-        let previous = (self.owner, self.pages, self.clips.len(), self.shift);
+        let previous = (self.owner, self.pages, self.clips.len(), self.shift, self.drawn.clone());
         if self.own {
             self.owner = Some(n.id);
         }
         self.node_contents(n, areas, false);
         self.clips.truncate(previous.2);
-        (self.owner, self.pages, self.shift) = (previous.0, previous.1, previous.3);
+        (self.owner, self.pages, self.shift, self.drawn) = (previous.0, previous.1, previous.3, previous.4);
     }
 
     fn node_contents(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>, force_root: bool) {
@@ -1147,6 +1160,9 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let offset = print_move(n);
+                if moved && offset.is_none() {
+                    self.enter_drawn(n);
+                }
                 self.enter_container(offset, children, *clip);
                 if moved && (own_paint || offset.is_none()) {
                     self.children(children, None);
@@ -1166,6 +1182,10 @@ impl<'a> Printed<'a> {
                 }
             }
             _ => {
+                // A blend, envelope or Repeat draws its art elsewhere than it lies.
+                if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
+                    self.enter_live(n);
+                }
                 self.children(n.children().map(Vec::as_slice).unwrap_or_default(), None);
             }
         }
@@ -1292,9 +1312,10 @@ impl<'a> Printed<'a> {
     }
 
     /// Nothing in art that paints wholly inside or outside each page (its painted `bounds`) is cut
-    /// by a page's edge: the walk below it checks no pages.
+    /// by a page's edge: the walk below it checks no pages. Below a container that draws its art
+    /// elsewhere ([`Printed::drawn`]) the bounds are where the art lies, so they say nothing.
     fn leave_pages_not_crossed_by(&mut self, bounds: Option<Rect>) {
-        if self.own && bounds.is_some_and(|b| !self.crosses_a_page(b + self.shift)) {
+        if self.own && self.drawn.is_none() && bounds.is_some_and(|b| !self.crosses_a_page(b + self.shift)) {
             self.pages = &[];
         }
     }
@@ -1306,10 +1327,36 @@ impl<'a> Printed<'a> {
         }
     }
 
+    /// Inside group or layer `n` whose own effects do more than move it (scale, turn, warp…): the
+    /// type below it is measured in the art `n` draws ([`vectorcraft_render::effects::evaluate_container`]),
+    /// unless a container around it already draws it. A container whose effects leave its members
+    /// where they are (a drop shadow) gives no art.
+    fn enter_drawn(&mut self, n: &Node) {
+        if !self.own || self.pages.is_empty() || self.drawn.is_some() {
+            return;
+        }
+        if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(self.d), n) {
+            self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift }));
+        }
+    }
+
+    /// Inside live object `n` (a blend, envelope or Repeat): the type below it is measured in the art
+    /// it draws ([`vectorcraft_render::effects::expand_live_for_drawing`]), where that art keeps the
+    /// type's id; type it doesn't find there isn't measured.
+    fn enter_live(&mut self, n: &Node) {
+        if !self.own || self.pages.is_empty() || self.drawn.is_some() {
+            return;
+        }
+        let art = vectorcraft_render::effects::expand_live_for_drawing(Some(self.d), n);
+        let art = Node::group(n.id, art.into_iter().map(Arc::new).collect());
+        self.drawn = Some(std::rc::Rc::new(Drawn { art, shift: self.shift }));
+    }
+
     /// Inside a group or layer moved by `offset` (its own effects), whose first child clips the
-    /// rest when `clip`: its art is drawn moved, and cut by that clipping path.
+    /// rest when `clip`: its art is drawn moved, and cut by that clipping path. Below a container
+    /// that draws its art elsewhere, its art holds the moves and clipping paths.
     fn enter_container(&mut self, offset: Option<Vec2>, children: &[Arc<Node>], clip: bool) {
-        if self.own {
+        if self.own && self.drawn.is_none() {
             self.shift += offset.unwrap_or(Vec2::ZERO);
             self.clips.extend(children.first().filter(|_| clip).map(|path| Clip { path: path.clone(), shift: self.shift }));
         }
@@ -1318,29 +1365,75 @@ impl<'a> Printed<'a> {
     /// Whether box `b`, where it is drawn, meets one of the pages without lying inside it: that
     /// page cuts it off (also when another page holds it).
     fn crosses_a_page(&self, b: Rect) -> bool {
-        // Edges that touch a page's edge aren't cut by it.
-        const SLACK: f64 = 0.01;
-        self.pages.iter().any(|p| b.intersect(*p).area() > 0.0 && !p.inflate(SLACK, SLACK).contains_rect(b))
+        self.pages.iter().any(|p| cut_by(*p, &[b]))
     }
 
     /// Whether the glyphs of type `n` that show inside the clipping paths around it run over the
     /// edge of one of the pages: its outlines with its own geometry effects applied, as the
-    /// renderer draws them, each run's path with the strokes of that run.
+    /// renderer draws them, each run's path with the strokes of that run, without its painted
+    /// frame. Below a container that draws its art elsewhere, its outlines where that art has them.
     fn runs_over_a_page(&self, n: &Node) -> bool {
-        // What type paints holds its glyphs: no outlines are built for type that paints wholly
-        // inside or outside each page.
-        if self.pages.is_empty()
-            || !vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| self.crosses_a_page(b + self.shift))
-        {
+        if self.pages.is_empty() {
             return false;
+        }
+        let framed = has_painted_frame(n);
+        let mut found = Vec::new();
+        match &self.drawn {
+            Some(drawn) => self.find_drawn(&drawn.art, n.id, framed, drawn.shift, &mut Vec::new(), &mut found),
+            None => {
+                // What type paints holds its glyphs: no outlines are built for type that paints
+                // wholly inside or outside each page.
+                if !vectorcraft_render::painted_bounds_with(&self.boxes.unmeasured(), n).is_some_and(|b| self.crosses_a_page(b + self.shift)) {
+                    return false;
+                }
+                let Some(art) = type_art(self.d, n) else { return false };
+                found.push((glyph_pieces(&art, framed, self.shift), Vec::new()));
+            }
         }
         #[cfg(test)]
         EDGE_OUTLINES.with(|count| count.set(count.get() + 1));
-        let fx = vectorcraft_render::effects::reshape(Some(self.d), n, None);
-        let Some(art) = fx.or_else(|| vectorcraft_render::effects::outline_text(n)) else { return false };
-        let Some(ink) = ink_bounds(&art) else { return false };
-        let ink = ink + self.shift;
-        self.crosses_a_page(ink) && self.clips.iter().try_fold(ink, |b, c| c.shown(b)).is_some_and(|b| self.crosses_a_page(b))
+        let all = found.iter().flat_map(|(pieces, _)| pieces).copied().reduce(|a, b| a.union(b));
+        // Type wholly inside or outside each page isn't cut, whatever clips it.
+        if !all.is_some_and(|b| self.crosses_a_page(b)) {
+            return false;
+        }
+        let mut shown = Vec::new();
+        for (pieces, inner) in &found {
+            let clips: Vec<&Clip> = self.clips.iter().chain(inner).collect();
+            if clips.is_empty() {
+                shown.extend(pieces.iter().copied().reduce(|a, b| a.union(b)));
+            } else {
+                // Each glyph on its own: a clipping path that ends past the edge between two words
+                // shows neither of them past it.
+                shown.extend(pieces.iter().filter_map(|piece| clips.iter().try_fold(*piece, |b, c| c.shown(b))));
+            }
+        }
+        self.pages.iter().any(|p| cut_by(*p, &shown))
+    }
+
+    /// The glyphs of type `id` (painted frame left out when `framed`) in `art`, the art a container
+    /// draws, moved by `shift`: for each place `art` draws them, their pieces ([`glyph_pieces`]) with
+    /// the clipping paths around them there (`clips`, those of the containers walked into).
+    fn find_drawn(&self, art: &Node, id: NodeId, framed: bool, shift: Vec2, clips: &mut Vec<Clip>, found: &mut Vec<(Vec<Rect>, Vec<Clip>)>) {
+        if !art.visible {
+            return;
+        }
+        if art.id == id {
+            let outlines = match art.kind {
+                NodeKind::Text(_) => type_art(self.d, art),
+                _ => Some(art.clone()),
+            };
+            found.extend(outlines.map(|o| (glyph_pieces(&o, framed, shift), clips.clone())));
+            return;
+        }
+        if let NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } = &art.kind {
+            let depth = clips.len();
+            clips.extend(children.first().filter(|_| *clip).map(|path| Clip { path: path.clone(), shift }));
+            for c in children {
+                self.find_drawn(c, id, framed, shift, clips, found);
+            }
+            clips.truncate(depth);
+        }
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.
@@ -1355,8 +1448,69 @@ thread_local! {
     pub(crate) static EDGE_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A group or layer whose own effects draw its members elsewhere than they lie, or a live object,
+/// as it draws them ([`Printed::enter_drawn`], [`Printed::enter_live`]: type outlined, with its
+/// id), and how far the effects of the containers around it move it.
+struct Drawn {
+    art: Node,
+    shift: Vec2,
+}
+
+/// Whether page `p` cuts off art drawn in `boxes`: one of them meets it, and it doesn't hold them
+/// all.
+fn cut_by(p: Rect, boxes: &[Rect]) -> bool {
+    // Edges that touch a page's edge aren't cut by it.
+    const SLACK: f64 = 0.01;
+    boxes.iter().any(|b| b.intersect(p).area() > 0.0) && boxes.iter().any(|b| !p.inflate(SLACK, SLACK).contains_rect(*b))
+}
+
+/// Type `n` as the renderer draws it: with its own geometry effects applied, else outlined.
+fn type_art(d: &Document, n: &Node) -> Option<Node> {
+    vectorcraft_render::effects::reshape(Some(d), n, None).or_else(|| vectorcraft_render::effects::outline_text(n))
+}
+
+/// Whether the outlines of type `n` hold its painted frame (area type's frame, type on a path's
+/// path): the first piece of the group of its outlines, as [`vectorcraft_render::effects::outline_text`]
+/// adds it.
+fn has_painted_frame(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Text(t) if n.extras().perspective.is_none()
+        && t.type_path_outline().is_some()
+        && t.type_path_appearance().is_some_and(|ap| ap.items.iter().any(vectorcraft_render::effects::paints)))
+}
+
+/// The boxes that the glyphs in `art` (type's outlines, [`type_art`]) paint, moved by `shift`: one
+/// for each subpath of each path (each glyph's contour) with what the path's strokes paint round
+/// it, their miter spikes included. Other art (a colour glyph's image) by its bounds. With `framed`
+/// the first piece of a group of type's outlines, the painted frame, is left out.
+fn glyph_pieces(art: &Node, framed: bool, shift: Vec2) -> Vec<Rect> {
+    fn add(art: &Node, framed: bool, out: &mut Vec<Rect>) {
+        if let Some(children) = art.children().filter(|_| !matches!(art.kind, NodeKind::Compound { .. })) {
+            let frame = framed && art.extras().type_outlines;
+            for c in children.iter().skip(usize::from(frame)) {
+                add(c, framed && !frame, out);
+            }
+            return;
+        }
+        let Some((path, _)) = super::pathops::node_path(art) else {
+            out.extend(art.geometric_bounds());
+            return;
+        };
+        let strokes: Vec<_> = art.appearance.painted_strokes().collect();
+        for sub in &path.subpaths {
+            let one = PathData::new(vec![sub.clone()]);
+            let Some(glyph) = one.bounds() else { continue };
+            let bp = (!strokes.is_empty()).then(|| one.to_bezpath());
+            out.push(bp.map_or(glyph, |bp| strokes.iter().fold(glyph, |b, st| b.union(st.bounds_on(&bp, glyph)))));
+        }
+    }
+    let mut out = Vec::new();
+    add(art, framed, &mut out);
+    out.into_iter().map(|b| b + shift).collect()
+}
+
 /// A clip group's clipping path, as [`Printed`] judges what it shows, and how far the effects of
 /// the containers around it move it.
+#[derive(Clone)]
 struct Clip {
     path: Arc<Node>,
     shift: Vec2,
@@ -1380,23 +1534,6 @@ impl Clip {
             Err(_) => Some(b),
         }
     }
-}
-
-/// The box that the paths in `art` (type's outlines, [`vectorcraft_render::effects::outline_text`])
-/// paint: each path with what its own strokes paint round it, their miter spikes included. Other
-/// art (a colour glyph's image) by its bounds.
-fn ink_bounds(art: &Node) -> Option<Rect> {
-    if let Some(children) = art.children().filter(|_| !matches!(art.kind, NodeKind::Compound { .. })) {
-        return children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, ink_bounds(c)));
-    }
-    let Some((path, _)) = super::pathops::node_path(art) else { return art.geometric_bounds() };
-    let glyphs = path.bounds()?;
-    let mut strokes = art.appearance.painted_strokes().peekable();
-    if strokes.peek().is_none() {
-        return Some(glyphs);
-    }
-    let bp = path.to_bezpath();
-    Some(strokes.fold(glyphs, |b, st| b.union(st.bounds_on(&bp, glyphs))))
 }
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and

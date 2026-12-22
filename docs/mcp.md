@@ -19486,9 +19486,10 @@ chosen artboards draw all of them. A PDF leaves out the layers that don't print 
 With the File Handling preference `warnTypeOverArtboardEdge` on (`prefs.set`; off by default), the exports that crop to
 pages or artboards (PDF, HP-GL, EMF, the raster formats, and EPS and SVG of chosen artboards) also give the ids of
 the type whose glyphs run over the edge of an artboard they are drawn on, where the part past the edge isn't drawn. The
-type is measured as drawn: its own effects applied, each run with its own stroke. A PDF with printer's marks measures
-against the bleed box, where it clips the art. WMF and CMX write the art past the edge too and give no such warning. Type
-wholly off every artboard, or cut only by its own clipping path, is left out of it. With the preference off, no type is
+type is measured as drawn: its own effects applied, where the group, envelope, blend or Repeat around it draws it, each
+run with its own stroke, and without its painted frame. A PDF with printer's marks measures against the bleed box, where
+it clips the art. WMF and CMX write the art past the edge too and give no such warning. Type wholly off every artboard,
+or cut only by its own clipping path (each glyph against it), is left out of it. With the preference off, no type is
 measured.
 
 ```json

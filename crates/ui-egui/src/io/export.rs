@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use vectorcraft_engine::cmd::fileio::ScreenExport;
+use vectorcraft_engine::cmd::rasterfx::checking_type_edges;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
 use super::save::{
@@ -103,6 +104,7 @@ fn export_with_crop(
     let checked = fileio::expand_export_presets(&app.session, "file.exportAs", f, &params).map_err(|e| e.to_string())?;
     fileio::check_linked_scripts("file.exportAs", f.id, st, &checked).map_err(|e| e.to_string())?;
     let trim_inner_lobes = trims_inner_lobes();
+    let type_edges = app.session.prefs.warn_type_over_artboard_edge;
     let (doc, crop_lobe_fallback) = if selection {
         let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id == "txt")));
         (std::sync::Arc::new(crop.map_err(|e| e.to_string())?.0), fallback)
@@ -124,7 +126,7 @@ fn export_with_crop(
         std::borrow::Cow::Borrowed(_) => None,
         std::borrow::Cow::Owned(options) => Some(options),
     };
-    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at };
+    let export = Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at };
     export_path(app, path, f, move |app, path| write_export(app, export, path))
 }
 
@@ -157,6 +159,9 @@ struct Export {
     doc: std::sync::Arc<vectorcraft_doc::Document>,
     /// The stroke trimming setting when the export's document was captured.
     trim_inner_lobes: bool,
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge when the export's document was
+    /// captured.
+    type_edges: bool,
     /// Whether measuring the selection crop used an outline that kept its inner lobes.
     crop_lobe_fallback: bool,
     own_title: bool,
@@ -168,7 +173,7 @@ struct Export {
 /// The rest of an [`export`] once its file is known: the questions about replacing files, then
 /// the write.
 fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Result<Value, String> {
-    let Export { f, selection, params, expanded, doc, trim_inner_lobes, crop_lobe_fallback, own_title, uid, made_at } = export;
+    let Export { f, selection, params, expanded, doc, trim_inner_lobes, type_edges, crop_lobe_fallback, own_title, uid, made_at } = export;
     let params = &params;
     let mut again = params.clone();
     if let Some(o) = again.as_object_mut() {
@@ -220,8 +225,9 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
     let rerun = with_path(&again, &path);
     // The question whether the export may replace files is asked under the request's scope.
     let asked_access = (vectorcraft_engine::file_access::ScopeHandle::capture(), app.automation_asked());
-    let encode =
-        move |doc: &vectorcraft_doc::Document, params: &Value| with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all(doc, f.id, params));
+    let encode = move |doc: &vectorcraft_doc::Document, params: &Value| {
+        checking_type_edges(type_edges, || with_trim_inner_lobes(trim_inner_lobes, || fileio::encode_all(doc, f.id, params)))
+    };
     let encoded = if selection && made_at.is_recording(app) && !is_web(app) {
         Some(progress::scope(&reporting, || encode(&doc, &params)).map_err(|e| e.to_string())?)
     } else {

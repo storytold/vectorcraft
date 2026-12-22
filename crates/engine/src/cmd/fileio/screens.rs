@@ -1273,6 +1273,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let crop = rows.iter().any(|r| r.format.id != "pdf");
     let trim_inner_lobes = trims_inner_lobes();
+    let type_edges = s.prefs.warn_type_over_artboard_edge;
     let (items, crop_lobe_fallback) =
         with_trim_inner_lobes(trim_inner_lobes, || with_lobe_fallback(|| items(&doc, &o, selection, &selected, &naming.filename, crop, true)));
     let items = items?;
@@ -1331,6 +1332,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
         items,
         unused,
         trim_inner_lobes,
+        type_edges,
         crop_lobe_fallback,
         hidden: None,
         ungrown,
@@ -1442,6 +1444,9 @@ pub struct ScreenExport {
     unused: Vec<String>,
     /// Whether to trim inner stroke lobes, as set when the export was prepared.
     trim_inner_lobes: bool,
+    /// Whether the files warn about type over an artboard's edge, as File Handling › Warn When
+    /// Type Runs Over an Artboard's Edge was set when the export was prepared.
+    type_edges: bool,
     /// Whether evaluating art for a crop kept a stroke's inner lobes.
     crop_lobe_fallback: bool,
     /// The export folder and the name the request that prepared the export may see it by, when the
@@ -1552,7 +1557,8 @@ impl ScreenExport {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
         // A refusal names `assets.export` when that command prepared the export, as its reply does.
-        let r = with_trim_inner_lobes(self.trim_inner_lobes, || encode_and_write(self, writer))
+        let (trim, edges) = (self.trim_inner_lobes, self.type_edges);
+        let r = crate::cmd::fonts::checking_type_edges(edges, || with_trim_inner_lobes(trim, || encode_and_write(self, writer)))
             .map_err(|e| if cmd == C { e } else { crate::cmd::assets::of_cmd(cmd, e) });
         match hidden {
             Some((folder, name)) => {
