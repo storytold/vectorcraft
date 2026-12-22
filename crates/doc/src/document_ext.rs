@@ -405,14 +405,19 @@ impl Document {
     /// pattern definition that pattern editing's Cancel puts back (opacity-mask art included), and
     /// in the brush definitions.
     pub fn live_stars_to_paths(&mut self) {
-        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Star { .. }), "star");
+        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Star { .. }), "star", |_| None);
     }
 
     /// Make every live heart, arrow and gear a plain path of the outline it draws, for a save that
     /// versions before live figures read, where [`Document::live_stars_to_paths`] makes stars
-    /// plain.
+    /// plain. The path keeps the figure's frame for its connector ports, so they stay on the
+    /// outline where they were.
     pub fn live_figures_to_paths(&mut self) {
-        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Figure { .. }), "figure");
+        let frame = |l: &LiveShape| match l {
+            LiveShape::Figure { xf, .. } if xf.is_finite() && xf.inverse().is_finite() => Some(*xf),
+            _ => None,
+        };
+        self.live_shapes_to_paths(|l| matches!(l, LiveShape::Figure { .. }), "figure", frame);
     }
 
     /// Whether any live heart, arrow or gear is where [`Document::live_figures_to_paths`] looks.
@@ -433,14 +438,19 @@ impl Document {
     }
 
     /// Make every path whose live shape `is` holds a plain path, as [`Document::live_stars_to_paths`]
-    /// says; `tag` is the shape's name in a file.
-    fn live_shapes_to_paths(&mut self, is: impl Fn(&LiveShape) -> bool, tag: &str) {
+    /// says; `tag` is the shape's name in a file, and `frame` the port frame the path keeps.
+    fn live_shapes_to_paths(&mut self, is: impl Fn(&LiveShape) -> bool, tag: &str, frame: impl Fn(&LiveShape) -> Option<craft_geom::Affine>) {
         let wants = |n: &Node| n.live_shape().is_some_and(&is);
         let mut plain = |n: &mut Node| {
+            let mut kept = None;
             if let NodeKind::Path { live, .. } = &mut n.kind
-                && live.as_deref().is_some_and(&is)
+                && let Some(l) = live.as_deref().filter(|l| is(l))
             {
+                kept = frame(l);
                 *live = None;
+            }
+            if kept.is_some() {
+                n.extras_mut().port_frame = kept;
             }
         };
         let roots = self
