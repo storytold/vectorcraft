@@ -156,6 +156,10 @@ impl StackDialog for RunQuestion {
     fn preview_color(&mut self, key: &str, color: Option<craft::theme::Srgba>) {
         self.0.preview_color(key, color);
     }
+
+    fn drawn_colors(&mut self, drawn: Option<craft::ui::dialog::DrawnColors>) {
+        self.0.drawn_colors(drawn);
+    }
 }
 
 /// The question a run asks when it has added a great deal.
