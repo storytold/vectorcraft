@@ -3123,6 +3123,168 @@ fn an_effect_on_a_placed_document_keeps_the_scale_of_its_symbols_strokes() {
     }
 }
 
+/// Live evaluation gives the art of a placed document at 160% on its own, in an envelope and in a
+/// blend at that scale: a 4 pt stroke is 6.4 pt wide and a shadow 5 pt away is 8 pt away, on a path
+/// of the file and in a symbol's art. A symbol without effects takes the scale on its instance.
+#[test]
+fn live_art_of_a_placed_document_takes_its_scale() {
+    use vectorcraft_render::effects;
+
+    /// The stroke widths and the horizontal shadow offsets in `n`, the art of its symbols included.
+    fn measure(doc: &Document, n: &Node, out: &mut (Vec<f64>, Vec<f64>)) {
+        out.1.extend(n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").filter_map(|e| e.params["x"].as_f64()));
+        match &n.kind {
+            NodeKind::SymbolInstance { .. } => measure(doc, &effects::outline_object(Some(doc), n).unwrap(), out),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.0.extend(n.appearance.stroke().map(|s| s.width)),
+            _ => n.children().into_iter().flatten().for_each(|c| measure(doc, c, out)),
+        }
+    }
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-scale");
+    for kind in ["path", "symbol", "plain symbol"] {
+        let mut d = Document::new(100.0, 50.0);
+        let paint = |[r, g, b]: [u8; 3]| Paint::solid(Color::rgb8(r, g, b));
+        let look = Appearance::basic(paint(RED), paint(BLUE), 4.0);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look);
+        if kind != "plain symbol" {
+            let params = json!({"x": 5, "y": 5, "blur": 5});
+            art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        }
+        let src = dir.file(&format!("{kind}.vectorcraft"));
+        write_with_effect(&src, d, art, kind);
+        for (holder, copies) in [("alone", 1), ("envelope", 1), ("blend", 3)] {
+            let mut s = session();
+            let mut ids = vec![place(&mut s, &src).0];
+            if holder == "blend" {
+                let r = s.execute("file.place", &json!({"path": src, "at": [200, 230]})).unwrap();
+                ids.push(r["ids"][0].as_u64().unwrap());
+            }
+            s.execute("select.set", &json!({"ids": ids})).unwrap();
+            s.execute("object.scale", &json!({"sx": 160})).unwrap();
+            let id = match holder {
+                "envelope" => {
+                    let r = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+                    // The strokes and effects stay on the bent art.
+                    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+                    r["id"].as_u64().unwrap()
+                }
+                "blend" => s.execute("object.blend.make", &json!({"ids": ids, "steps": 1})).unwrap()["id"].as_u64().unwrap(),
+                _ => ids[0],
+            };
+            let doc = s.doc().unwrap().doc.with_placed_art();
+            let shown = effects::expand_live_deep(Some(&doc), doc.node(NodeId(id)).unwrap());
+            let mut found = (vec![], vec![]);
+            measure(&doc, &shown, &mut found);
+            let (widths, shadows) = found;
+            assert!(widths.len() == copies && widths.iter().all(|w| (w - 6.4).abs() < 1e-6), "{kind}, {holder}: {widths:?}");
+            let shadowed = if kind == "plain symbol" { 0 } else { copies };
+            assert!(shadows.len() == shadowed && shadows.iter().all(|x| (x - 8.0).abs() < 1e-6), "{kind}, {holder}: {shadows:?}");
+        }
+    }
+}
+
+/// A shadow in a placed document follows a placement that turns its art or stretches one side of it.
+#[test]
+fn a_shadow_in_live_art_of_a_placed_document_follows_the_placement() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-shadow");
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    let params = json!({"x": 5, "y": 3, "blur": 4});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+    let src = dir.file("shadow.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]);
+    // The blur takes the mean scale: 1 under a turn and 2 under a stretch by 4.
+    for (xf, want) in [(quarter_turn, [-3.0, 5.0, 4.0]), (craft_geom::Affine::scale_non_uniform(4.0, 1.0), [20.0, 3.0, 8.0])] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let doc = s.doc().unwrap().doc.with_placed_art();
+        let mut n = doc.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = xf;
+        let shown = vectorcraft_render::effects::expand_live_deep(Some(&doc), &n);
+        let mut found = vec![];
+        shown.walk(&mut |n| found.extend(n.appearance.effects.iter().map(|e| ["x", "y", "blur"].map(|k| e.params[k].as_f64().unwrap()))));
+        assert_eq!(found.len(), 1, "{xf:?}");
+        assert!(found[0].iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6), "{xf:?}: {found:?}, expected {want:?}");
+    }
+}
+
+/// Transform moves in live placed art follow a turn, stretch or reflection on objects, paints and masks.
+#[test]
+fn transform_moves_in_live_art_of_a_placed_document_follow_the_placement() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-transform");
+    let mut d = Document::new(100.0, 50.0);
+    let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "moveV": 3}), visible: true };
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), Appearance::default_art());
+    art.appearance.effects.push(effect.clone());
+    for item in &mut art.appearance.items {
+        item.effects_mut().push(effect.clone());
+    }
+    let mut mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look(RED));
+    mask.appearance.effects.push(effect);
+    art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+    let src = dir.file("transform.vectorcraft");
+    write_with_effect(&src, d, art, "path");
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 0.0]);
+    for (xf, want) in [
+        (quarter_turn, [-3.0, 5.0]),
+        (craft_geom::Affine::scale_non_uniform(4.0, 1.0), [20.0, 3.0]),
+        (craft_geom::Affine::scale_non_uniform(-1.0, 1.0), [-5.0, 3.0]),
+    ] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let doc = s.doc().unwrap().doc.with_placed_art();
+        let mut n = doc.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = xf;
+        let shown = vectorcraft_render::effects::expand_live_deep(Some(&doc), &n);
+        let mut found = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(&shown, &mut |n| {
+            let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+            for e in effects.filter(|e| e.id == "distort.transform") {
+                found.push(["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap()));
+            }
+        });
+        assert_eq!(found.len(), 4, "{xf:?}");
+        assert!(found.iter().all(|got| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6)), "{xf:?}: {found:?}");
+    }
+}
+
+/// A horizontal move followed by a quarter turn stays 5 pt long under a horizontal stretch.
+#[test]
+fn transform_moves_in_live_placed_art_follow_later_transforms() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-transform-turned");
+    let mut d = Document::new(100.0, 50.0);
+    let mut child = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    child.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(child)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true });
+    let src = dir.file("turned.vectorcraft");
+    write_with_effect(&src, d, group, "path");
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let doc = s.doc().unwrap().doc.with_placed_art();
+    let mut n = doc.node(id).unwrap().clone();
+    let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+    p.xf = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+    let shown = vectorcraft_render::effects::expand_live_deep(Some(&doc), &n);
+    let mut found = vec![];
+    shown.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            for e in n.appearance.effects.iter().filter(|e| e.id == "distort.transform") {
+                found.push(["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap()));
+            }
+        }
+    });
+    assert_eq!(found.len(), 1);
+    assert!((found[0][0] - 5.0).abs() < 1e-6 && found[0][1].abs() < 1e-6, "{found:?}");
+}
+
 /// A symbol instance in an opacity mask of a placed file, on an object or in a symbol's art, masks
 /// flattened art as it does the canvas: a 10 pt stroke in its art shows 16 pt at 160%.
 #[test]

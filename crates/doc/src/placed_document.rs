@@ -206,12 +206,12 @@ impl PlacedDocument {
     }
 
     /// Read `e`'s art placed as this object `n` shows it (`n`'s id), its resources renamed with
-    /// `prefix`. Its unlinked opacity masks move with it: the canvas draws the file's art and masks
-    /// together, under the placement.
+    /// `prefix`. Its unlinked opacity masks move with it, and the strokes in the art of its symbols
+    /// scale with it: the canvas draws the file's art, symbols and masks together, under the placement.
     fn art_node(&self, n: &Node, e: &ReadDocument, m: Affine, prefix: &str, brush_owner: Option<&str>) -> Node {
         let mut g = (*e.art).clone();
         rename_resources(&mut g, prefix, brush_owner);
-        crate::pattern::place_art(&mut g, m, true);
+        crate::pattern::place_art(&mut g, m, crate::Scaling { strokes: true, symbol_art_strokes: true, ..Default::default() });
         each_mut(&mut g, &mut |c| crate::pattern::transform_pattern_paints(c, m));
         g.id = n.id;
         g

@@ -4,13 +4,13 @@
 //! ([`outline_text`]); symbol instances as their symbol's art; with Distort Appearance strokes and
 //! geometry effects bend with the art ([`bake_appearance`]), except type's strokes, which paint
 //! along its bent outlines at their own weight ([`bake_type_appearance`], #6644); with Distort
-//! Pattern Fills the pattern tiles do.
+//! Pattern Fills the pattern tiles do; the effects in a placed document's art follow its placement.
 
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
-use vectorcraft_doc::placed_document::rebase_materialized_art;
+use vectorcraft_doc::placed_document::{FileArt, rebase_materialized_art};
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
@@ -69,12 +69,14 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     let tiles = |name: &str, xf: Affine, region: Rect| doc?.pattern(name)?.instances_in_for_warp(xf, region);
     let appearance = |n: &Node| bake_appearance(doc, n);
     let type_appearance = |n: &Node| bake_type_appearance(doc, n);
+    let placed_art = |file: &FileArt<'_>| crate::placed::live_art(doc, file);
     f(Hooks {
         outline: Some(&outline),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         pattern: Some(&tiles),
         symbols: doc,
+        placed_art: Some(&placed_art),
         ..Default::default()
     })
 }

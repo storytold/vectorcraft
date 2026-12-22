@@ -678,7 +678,7 @@ pub(crate) fn holds_back(e: &Effect) -> bool {
 /// when it is a visible Transform effect that moves the art once, the identity when it is no
 /// Transform effect, is hidden or has Transform Objects off (the art stays where it is), and `None`
 /// when it makes copies or moves at random.
-fn transform_step(e: &Effect) -> Option<Affine> {
+pub(crate) fn transform_step(e: &Effect) -> Option<Affine> {
     if e.id != "distort.transform" || !e.visible {
         return Some(Affine::IDENTITY);
     }
