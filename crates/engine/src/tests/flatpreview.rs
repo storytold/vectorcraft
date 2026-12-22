@@ -179,3 +179,40 @@ fn a_report_on_the_document_leaves_out_template_layers() {
     s.edit("Remove", |d, _| Ok(d.remove(NodeId(shown))?)).unwrap();
     assert_eq!(preview(&mut s, json!({}))["counts"]["transparentObjects"], 0);
 }
+
+/// A transparent instance of a symbol counts when the symbol has art outside its template
+/// sublayers, also through the instances in the symbol's own art.
+#[test]
+fn a_report_on_the_document_leaves_out_instances_of_template_art() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, LayerColor, Node, NodeKind, Symbol};
+
+    for (template, nested) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut s = session();
+        s.edit("Art", |d, _| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0));
+            let square = Node::path(d.alloc_id(), path, Appearance::default_art());
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { template: is_template, .. } = &mut notes.kind {
+                *is_template = template;
+            }
+            notes.children_mut().unwrap().push(Arc::new(square));
+            let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+            art.children_mut().unwrap().push(Arc::new(notes));
+            d.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(art), dynamic: false });
+            let mut instance = |symbol: &str| {
+                let xf = craft_geom::Affine::IDENTITY;
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let (inner, mut shown) = (instance("Inner"), instance(if nested { "Outer" } else { "Inner" }));
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(inner), dynamic: false });
+            shown.opacity = 0.5;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, shown)?;
+            Ok(())
+        })
+        .unwrap();
+        let counted = &preview(&mut s, json!({}))["counts"]["transparentObjects"];
+        assert_eq!(*counted, json!(u32::from(!template)), "template sublayer: {template}, nested: {nested}");
+    }
+}
