@@ -72,7 +72,8 @@ fn tool_shortcut_in(chord: &dyn Fn(&craft::keymap::CommandRef) -> Option<craft::
 /// command, a shortcut or the UI language), keeping the query, the results' order and the selected
 /// result. A command result takes its menu item's current label and place (Show Grid becomes Hide
 /// Grid), and leaves the results when no menu lists it any more, such as a recent file that was
-/// removed.
+/// removed. A tool result takes the tool's current label, and leaves the results when the plug-in
+/// that adds the tool was removed.
 fn refresh(app: &mut VectorcraftApp) {
     let stamp = menus::model::state_key(app, None);
     if app.ui.discover.current_for == Some(stamp) {
@@ -91,6 +92,8 @@ fn refresh(app: &mut VectorcraftApp) {
     for (index, mut hit) in std::mem::take(&mut app.ui.discover.results).into_iter().enumerate() {
         match hit.kind {
             "tool" => {
+                let Some(tool) = vectorcraft_tools::tool_info(&hit.id) else { continue };
+                hit.english_label = tool.label.into();
                 hit.label = crate::i18n::tr(lang, &hit.english_label).into();
                 hit.shortcut = tool_shortcut(app, &hit.id);
             }

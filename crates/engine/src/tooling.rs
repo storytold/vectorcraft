@@ -1156,6 +1156,26 @@ impl Session {
         }
     }
 
+    /// Is a gesture with a plug-in's tool in progress, seen from outside the tool's own actions and
+    /// previews? What it draws is kept only by its release.
+    pub(crate) fn plugin_tool_gesture(&self) -> bool {
+        !self.in_tool_actions && !self.previewing && self.tool.busy() && vectorcraft_tools::plugin_tool::plugin_id(self.tool.id()).is_some()
+    }
+
+    /// Has the history moved, or another document become active, since the last event of the
+    /// [`Self::plugin_tool_gesture`] in progress? The gesture then ends with nothing.
+    pub(crate) fn plugin_tool_gesture_outdated(&self) -> bool {
+        self.plugin_tool_gesture() && self.tool_step.is_some_and(|seen| Some(seen) != self.history_step())
+    }
+
+    /// Take back the [`Self::plugin_tool_gesture`] in progress and its preview; the rest of the drag
+    /// and its release do nothing.
+    pub(crate) fn drop_plugin_tool_gesture(&mut self) {
+        if let Err(e) = self.drop_tool_press(self.last_view) {
+            log::warn!("dropping the gesture of a plug-in's tool: {e}");
+        }
+    }
+
     /// Drop the press in progress (a long touch, a canceled touch, a second finger): nothing it
     /// began is kept. Its interaction is undone, the tool drops the press ([`Tool::drop_press`]:
     /// Escape, as during a drag, for most tools), and a release returns the tool to rest. Of what

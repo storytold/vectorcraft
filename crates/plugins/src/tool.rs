@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::generate::strict;
-use crate::objects::{check_point, declined, decode_value, out_err, printable};
+use crate::objects::{OutObject, check_point, declined, decode_value, out_err, printable};
 use crate::permissions::Permission;
 use crate::{Error, Kind, Limits, Plugin, Result};
 
@@ -104,6 +104,10 @@ pub const MAX_FAILURES: u32 = 3;
 
 /// The keys a tool's output may have.
 const OUTPUT_KEYS: &[&str] = &["objects", "guides", "state", "error"];
+
+/// The keys an object of a tool's output may have: the ones an object it is given has, `bounds`
+/// (which changes nothing) included, and the ones only an output has.
+const OBJECT_KEYS: &[&str] = &["id", "type", "name", "path", "fillRule", "fills", "strokes", "effects", "opacity", "guide", "locked", "bounds"];
 
 /// The keys a guide may have.
 const GUIDE_KEYS: &[&str] = &["points", "closed", "dashed"];
@@ -201,7 +205,7 @@ pub struct Guide {
 /// What a tool answered, checked.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Answer {
-    /// The objects to add or change, as the tool wrote them: JSON that [`crate::objects::decode`]
+    /// The objects to add or change, as the tool wrote them: JSON that [`decode_objects`]
     /// takes.
     pub objects: Vec<Value>,
     /// The ids of the objects among them that were in the document.
@@ -241,8 +245,8 @@ pub(crate) fn limits(limits: &Limits) -> Limits {
 }
 
 /// The options of tool `plugin` with `params` set over the `saved` ones: `params` is checked
-/// strictly (a name the manifest doesn't declare, a value of the wrong type and a number outside
-/// its range are errors), the saved values it still declares fill in the rest, brought into range,
+/// strictly (a name the manifest doesn't declare, `null`, a value of the wrong type and a number
+/// outside its range are errors), the saved values it still declares fill in the rest, brought into range,
 /// and the others take their defaults.
 pub fn resolve(plugin: &Plugin, saved: &Map<String, Value>, params: &Value) -> Result<Map<String, Value>> {
     let m = plugin.manifest();
@@ -251,6 +255,9 @@ pub fn resolve(plugin: &Plugin, saved: &Map<String, Value>, params: &Value) -> R
     }
     let Value::Object(given) = params else { return Err(Error::Params("plug-in parameters must be a JSON object".into())) };
     strict(m, given)?;
+    if let Some((k, _)) = given.iter().find(|(_, v)| v.is_null()) {
+        return Err(Error::Params(format!("`{k}` must have a value; leave it out to keep the one it has")));
+    }
     let mut merged: Map<String, Value> =
         saved.iter().filter(|(k, _)| m.params.iter().any(|(name, _)| name == *k)).map(|(k, v)| (k.clone(), v.clone())).collect();
     merged.extend(given.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -349,7 +356,7 @@ pub fn decode(bytes: &[u8]) -> Result<Answer> {
         if v.get("objects").and_then(Value::as_array).is_some_and(|l| l.len() > MAX_OUTPUT_OBJECTS) {
             return Err(Error::Output(format!("at most {MAX_OUTPUT_OBJECTS} `objects`")));
         }
-        let objects = decode_value(&v)?;
+        let objects = decode_objects(&v)?;
         let mut ids: Vec<NodeId> = Vec::new();
         let mut seen: HashSet<NodeId> = HashSet::new();
         for (i, o) in objects.iter().enumerate() {
@@ -380,6 +387,17 @@ pub fn decode(bytes: &[u8]) -> Result<Answer> {
         _ => Vec::new(),
     };
     Ok(Answer { objects, ids, guides, state, handed: Vec::new() })
+}
+
+/// The `objects` of `v`, a tool's output or the params of the command that applies one: read as a
+/// filter's are, and refused when one has a key that isn't among [`OBJECT_KEYS`].
+pub fn decode_objects(v: &Value) -> Result<Vec<OutObject>> {
+    for (i, o) in v.get("objects").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        if let Some(key) = o.as_object().and_then(|o| o.keys().find(|k| !OBJECT_KEYS.contains(&k.as_str()))) {
+            return Err(out_err(&format!("objects[{i}]"), format!("an object has no `{}`", printable(&json!(key), 64))));
+        }
+    }
+    decode_value(v)
 }
 
 /// The `guides` of a tool's output.
@@ -540,6 +558,7 @@ mod tests {
             (r#"{"objects":{}}"#, "objects"),
             (r#"{"objects":[1]}"#, "JSON object"),
             (r#"{"objects":[{"opacity":1}]}"#, "a new object needs a `path`"),
+            (r#"{"objects":[{"id":7},{"id":8,"opactiy":0.5}]}"#, "objects[1]: an object has no `opactiy`"),
             (r#"{"objects":[{"id":7},{"id":7}]}"#, "7 is listed twice"),
             (r#"{"objects":[{"path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[1e9,0]}]}]}}]}"#, "out of range"),
             (r#"{"guides":{}}"#, "`guides` must be a list"),

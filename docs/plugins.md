@@ -481,8 +481,9 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
   clicks). Moving without the button held sends nothing. A `doubleClick` is a gesture of one event.
 - `press` and `pos`: where the button was pressed and where the pointer is, in points, y down. They are the pointer's own
   position: nothing is snapped to guides, the grid or objects.
-- `modifiers`: `alt` is Option on macOS, and `cmd` is Command on macOS and Ctrl elsewhere. `pressure`: 0 to 1, 1 for a
-  mouse.
+- `modifiers`: `alt` is Option on macOS, and `cmd` is Command on macOS and Ctrl elsewhere. A press made with `cmd` held
+  goes to a selection tool, as with the built-in drawing tools, and sends the plug-in nothing until the next press, so
+  `cmd` is true only when the key was pressed after the button. `pressure`: 0 to 1, 1 for a mouse.
 - `steps`: arrow keys pressed since the press, Right less Left and Up less Down.
 - `tolerance`: how near the pointer counts as on something at the current zoom, in points. `moved` turns true once the
   pointer was farther than that from the press, and stays true: a click is an `up` with `moved` false.

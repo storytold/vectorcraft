@@ -1429,6 +1429,7 @@ impl Session {
             self.clear_deferred_overlay_cache();
             return;
         }
+        let gesture_ends = self.plugin_tool_gesture_outdated();
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
@@ -1475,7 +1476,8 @@ impl Session {
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
-        let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
+        // A gesture of a plug-in's tool ends when the command edited the document, so its preview is not applied to it.
+        let again = it.preview.clone().filter(|_| active && !gesture_ends && (previewed || (field && !it.preview_queued)));
         let warn_on_snap = it.preview_warn_on_snap;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.

@@ -355,11 +355,14 @@ impl Tool for PluginTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         match ev.kind {
             PointerKind::Down => self.press(cx, EventKind::Down, ev),
+            // With Cmd held its presses went to a selection tool.
+            PointerKind::DoubleClick if ev.mods.cmd => vec![],
             PointerKind::DoubleClick => self.press(cx, EventKind::DoubleClick, ev),
             PointerKind::Drag => {
                 let Some(next) = self.next(cx, EventKind::Drag, ev) else { return vec![] };
-                // Nothing the plug-in is told has changed since its last event.
-                if self.drag.as_ref().is_some_and(|d| !d.moved_on && Gesture { kind: EventKind::Drag, ..d.last } == next) {
+                // Nothing the plug-in is told has changed since its last event, and it is still the one pressed with.
+                let same = |d: &Drag| !d.moved_on && Gesture { kind: EventKind::Drag, ..d.last } == next;
+                if self.drag.as_ref().is_some_and(|d| same(d) && self.plugin().is_ok_and(|p| p.serial() == d.serial)) {
                     return vec![];
                 }
                 self.event(cx, next)
@@ -602,6 +605,9 @@ mod tests {
         assert_eq!((&t.state.1["event"]["type"], &t.state.1["event"]["steps"]), (&json!("doubleClick"), &json!([0, 0])));
         assert!(!t.busy());
         let kept = t.state.1.clone();
+        let cmd = PointerEvent { mods: Mods { cmd: true, ..Mods::default() }, ..ev(PointerKind::DoubleClick, 9.0, 9.0) };
+        t.pointer(&cx, &cmd);
+        assert_eq!(t.state.1, kept, "a double-click with Cmd is a selection tool's");
         t.pointer(&cx, &ev(PointerKind::Down, 5.0, 5.0));
         t.key(&cx, ToolKey::Escape, Mods::default());
         assert_eq!(t.state.1, kept, "a canceled gesture is forgotten");
@@ -738,6 +744,10 @@ mod tests {
         let replaced = t.pointer(&cx, &ev(PointerKind::Drag, 9.0, 9.0));
         assert!(names(&replaced) == ["cancel", "status"] && status(&replaced).contains("was replaced"), "{replaced:?}");
         t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
+        answering("tools.gone", json!({}), &answers);
+        let still = t.pointer(&cx, &ev(PointerKind::Drag, 1.0, 1.0));
+        assert!(names(&still) == ["cancel", "status"] && status(&still).contains("was replaced"), "the pointer didn't move: {still:?}");
+        t.pointer(&cx, &ev(PointerKind::Down, 1.0, 1.0));
         registry::remove("tools.gone");
         let gone = t.pointer(&cx, &ev(PointerKind::Up, 9.0, 9.0));
         assert_eq!(names(&gone), ["cancel", "status"]);
@@ -769,7 +779,13 @@ mod tests {
         t.set_option(PARAMS, &json!({"count": 5}));
         t.set_option(PARAMS, &json!({"on": true}));
         assert_eq!(t.options(), json!({"params": {"count": 5, "on": true}}), "the others stay");
-        for (bad, says) in [(json!({"count": 10}), "count"), (json!({"size": 1}), "size"), (json!({"on": 1}), "on"), (json!(3), "object")] {
+        for (bad, says) in [
+            (json!({"count": 10}), "count"),
+            (json!({"count": null}), "`count` must have a value"),
+            (json!({"size": 1}), "size"),
+            (json!({"on": 1}), "on"),
+            (json!(3), "object"),
+        ] {
             assert!(t.check_option(PARAMS, &bad).unwrap_err().contains(says), "{bad}");
         }
         assert!(t.check_option("count", &json!(3)).is_err() && t.check_option(PARAMS, &json!({"count": 2})).is_ok());

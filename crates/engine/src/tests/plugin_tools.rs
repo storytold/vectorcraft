@@ -192,6 +192,52 @@ fn escape_undo_and_a_tool_switch_keep_nothing() {
     }
 }
 
+/// A command from outside that edits the document or moves its history ends the gesture at once: the
+/// preview goes, the command keeps its own effect and the rest of the drag does nothing.
+#[test]
+fn an_outside_edit_ends_the_gesture_at_once() {
+    let mut s = session();
+    let id = square(&mut s);
+    run(&mut s, "object.move", json!({"ids": [id.0], "dx": 5, "dy": 0}));
+    let drawn = objects(&[triangle(10.0, 10.0)]);
+    choose(&mut s, "engine.tool.outside", &[("down", &drawn), ("drag", &drawn), ("up", &drawn)]);
+    let press = |s: &mut Session| {
+        send(s, PointerKind::Down, 100.0, 100.0);
+        send(s, PointerKind::Drag, 150.0, 120.0);
+        assert!(s.tool_busy() && s.in_interaction());
+    };
+    let release = |s: &mut Session| {
+        send(s, PointerKind::Drag, 160.0, 120.0);
+        send(s, PointerKind::Up, 160.0, 120.0);
+    };
+    let moved = steps(&s);
+    press(&mut s);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(!s.tool_busy() && !s.in_interaction());
+    assert_eq!((paths(&s).len(), steps(&s).len()), (1, moved.len() - 1), "Undo takes back the step before the gesture");
+    release(&mut s);
+    assert_eq!(steps(&s).len(), moved.len() - 1);
+    press(&mut s);
+    run(&mut s, "edit.redo", json!({}));
+    assert!(!s.tool_busy() && !s.in_interaction());
+    assert_eq!((paths(&s).len(), steps(&s)), (1, moved.clone()), "the step to redo was kept");
+    release(&mut s);
+    assert_eq!(steps(&s), moved);
+
+    press(&mut s);
+    run(&mut s, "object.move", json!({"ids": [id.0], "dx": 5, "dy": 0}));
+    assert!(!s.tool_busy() && !s.in_interaction());
+    assert_eq!((paths(&s).len(), steps(&s).len()), (1, moved.len() + 1), "the edit stays and the preview goes");
+    release(&mut s);
+    assert_eq!((paths(&s).len(), steps(&s).len()), (1, moved.len() + 1));
+    // A command that edits nothing leaves it.
+    press(&mut s);
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    assert!(s.tool_busy() && s.in_interaction() && paths(&s).len() == 2);
+    release(&mut s);
+    assert_eq!((paths(&s).len(), steps(&s).len()), (2, moved.len() + 2));
+}
+
 /// A plug-in that stops, or returns what the document can't take, ends the gesture: the preview is
 /// taken back, the reason shows and the document stays as it was.
 #[test]
@@ -248,6 +294,7 @@ fn the_command_refuses_what_the_tool_may_not_change() {
         (json!({"id": "engine.tool.none", "objects": []}), "engine.tool.none"),
         (json!({"id": "engine.tool.command"}), "`objects`"),
         (json!({"id": "engine.tool.command", "objects": {}}), "`objects`"),
+        (json!({"id": "engine.tool.command", "objects": [{"id": id.0, "opactiy": 0.5}]}), "no `opactiy`"),
     ] {
         let e = s.execute("plugin.toolEdit", &p).unwrap_err().to_string();
         assert!(e.contains(says), "{p}: {e}");

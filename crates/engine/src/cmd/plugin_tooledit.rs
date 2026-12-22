@@ -36,8 +36,7 @@ fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     if given.is_empty() {
         return Ok(json!({"plugin": m.id, "ids": []}));
     }
-    let given = serde_json::to_vec(&json!({"objects": given})).map_err(|e| bad(COMMAND, e.to_string()))?;
-    let out = objects::decode(&given).map_err(|e| bad(COMMAND, e.to_string()))?;
+    let out = vectorcraft_plugins::tool::decode_objects(&json!({"objects": given})).map_err(|e| bad(COMMAND, e.to_string()))?;
 
     let st = s.doc()?;
     let changed: Vec<NodeId> = out.iter().filter_map(|o| o.id).collect();
