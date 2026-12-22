@@ -35,24 +35,44 @@ pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Opti
     {
         return Err(invalid());
     }
-    let st = s.active().ok_or_else(invalid)?;
-    let ids = &st.selection.objects;
-    if ids.is_empty()
-        || ids.iter().any(|id| st.doc.is_graph_design_art(*id) || !st.doc.node(*id).is_some_and(super::select::has_selectable_type_path))
-    {
-        return Err(invalid());
-    }
+    let ids = replayable_frames(s).ok_or_else(invalid)?;
+    // The gradient commands leave out the art of graph designs, as `gradient_targets` does live.
+    let gradient = cmd == "paint.setGradientGeom" || cmd.starts_with("paint.freeform.");
+    let kept = |id: &NodeId| !gradient || s.active().is_some_and(|st| !st.doc.is_graph_design_art(*id));
     if p.get("recordedSingleTypePath") == Some(&Value::Bool(true)) && ids.len() != 1 {
         return Err(super::bad(cmd, "the saved point edit needs exactly one text frame selected"));
     }
-    Ok(Some(ids.clone()))
+    if let Some(at) = p.get("recordedTypePathAt") {
+        let id = at.as_u64().and_then(|at| usize::try_from(at).ok()).and_then(|at| ids.get(at)).copied().filter(kept);
+        let id = id.ok_or_else(|| super::bad(cmd, "the saved point edit needs an editable text frame at the same place in the selection"))?;
+        return Ok(Some(vec![id]));
+    }
+    let ids: Vec<NodeId> = ids.iter().copied().filter(kept).collect();
+    if ids.is_empty() { Err(invalid()) } else { Ok(Some(ids)) }
 }
 
-/// Keep the frame target and the resolved row in the saved step independently of UI selection.
+/// The selected objects when a recorded frame edit can address them: one or more objects, each
+/// with a selectable type path.
+pub(crate) fn replayable_frames(s: &Session) -> Option<&[NodeId]> {
+    let st = s.active()?;
+    let ids = st.selection.objects.as_slice();
+    let frame = |id: &NodeId| st.doc.node(*id).is_some_and(super::select::has_selectable_type_path);
+    (!ids.is_empty() && ids.iter().all(frame)).then_some(ids)
+}
+
+/// Keep the frame target and the resolved row in the saved step independently of UI selection. With
+/// `aligned` and no `item`, the row was resolved by its literal index in every frame, and the step
+/// says so.
 pub(crate) fn note_frame_edit(s: &mut Session, p: &Value, row: Option<usize>, stroke: Option<bool>) {
+    if replayable_frames(s).is_none() {
+        return;
+    }
     s.note_journal("recordedTypePath", Value::Bool(true));
     if p.get("item").is_none() {
         s.note_journal("item", row.map_or(Value::Null, |index| serde_json::json!(index)));
+        if p.get("aligned") == Some(&Value::Bool(true)) {
+            s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
+        }
     }
     if let Some(stroke) = stroke {
         s.note_journal("stroke", Value::Bool(stroke));
@@ -85,6 +105,8 @@ fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
 /// every one of `ids`, is an error of command `cmd`.
 pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<Option<usize>> {
     let index = match p.get("item") {
+        // The journal keeps no null, so a recorded frame edit without a row edited the topmost one.
+        None if s.replaying() && p.get("recordedTypePath") == Some(&Value::Bool(true)) => return Ok(None),
         None => {
             let active = s.appearance_item().filter(|index| {
                 s.active().is_some_and(|st| {

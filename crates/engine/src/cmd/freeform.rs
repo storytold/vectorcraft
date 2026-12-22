@@ -431,6 +431,26 @@ fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
     Ok(params)
 }
 
+/// Keep point `i` of the displayed frame's row as the target of the saved step: the one selected
+/// frame, or with several selected the one at the same place in the selection.
+fn note_point_edit(s: &mut Session, p: &Value, i: usize, cmd: &str) -> Result<()> {
+    let Some(ids) = super::typepath::replayable_frames(s) else { return Ok(()) };
+    let several = ids.len() > 1;
+    let Some(at) = ids.iter().position(|id| p["typePath"] == id.0) else { return Ok(()) };
+    if several {
+        s.note_journal("recordedTypePathAt", json!(at));
+    } else {
+        s.note_journal("recordedSingleTypePath", Value::Bool(true));
+    }
+    s.note_journal("recordedTypePath", Value::Bool(true));
+    s.note_journal("index", json!(i));
+    s.note_journal("item", p["item"].clone());
+    let item = super::gradient::gradient_item_target(s, p, cmd)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+    s.note_journal("stroke", json!(stroke));
+    Ok(())
+}
+
 fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.setPoint";
     let implicit_frame = p.get("typePath").is_none();
@@ -438,13 +458,7 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &params;
     let i = point_index(s, p, C)?;
     if implicit_frame && p.get("typePath").is_some() {
-        s.note_journal("recordedTypePath", Value::Bool(true));
-        s.note_journal("recordedSingleTypePath", Value::Bool(true));
-        s.note_journal("index", json!(i));
-        s.note_journal("item", p["item"].clone());
-        let item = super::gradient::gradient_item_target(s, p, C)?;
-        let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
-        s.note_journal("stroke", json!(stroke));
+        note_point_edit(s, p, i, C)?;
     }
     super::paint::check_keep_model(p, C)?;
     let mode = super::gradient::color_mode(p).map_err(|e| bad(C, e))?;
@@ -473,13 +487,7 @@ fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     let p = &params;
     let i = point_index(s, p, C)?;
     if implicit_frame && p.get("typePath").is_some() {
-        s.note_journal("recordedTypePath", Value::Bool(true));
-        s.note_journal("recordedSingleTypePath", Value::Bool(true));
-        s.note_journal("index", json!(i));
-        s.note_journal("item", p["item"].clone());
-        let item = super::gradient::gradient_item_target(s, p, C)?;
-        let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
-        s.note_journal("stroke", json!(stroke));
+        note_point_edit(s, p, i, C)?;
     }
     let selected = s.freeform_point;
     let saved = s.press_point;

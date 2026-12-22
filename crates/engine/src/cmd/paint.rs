@@ -1423,10 +1423,6 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         };
         let row = type_paths.first().and_then(|id| rows.get(id).copied().flatten());
         super::typepath::note_frame_edit(s, p, row, Some(!fill));
-        if p.get("item").is_none() && p.get("aligned") == Some(&Value::Bool(true)) {
-            // An implicit row was resolved by its literal index across all frames.
-            s.note_journal("recordedLiteralTypePathRow", Value::Bool(true));
-        }
         if opacity.is_some() && paint.is_none() && !has_type_path_paint(s, &rows, fill) {
             return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
         }
