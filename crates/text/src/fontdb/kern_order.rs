@@ -36,12 +36,18 @@ static COPIES: Mutex<Vec<Weak<SortedKern>>> = Mutex::new(Vec::new());
 /// difference: the shaper can still kern text in a script `GPOS` does not kern by the `kern` table.
 pub(super) fn for_shaping(bytes: &FontBytes, font: &skrifa::FontRef<'_>) -> Option<Arc<SortedKern>> {
     unsorted_pairs(font).next()?;
-    let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
-    copies.retain(|copy| copy.strong_count() > 0);
-    if let Some(copy) = copies.iter().filter_map(Weak::upgrade).find(|copy| std::ptr::eq(copy.file.as_slice(), bytes.as_slice())) {
+    let kept =
+        |copies: &[Weak<SortedKern>]| copies.iter().filter_map(Weak::upgrade).find(|copy| std::ptr::eq(copy.file.as_slice(), bytes.as_slice()));
+    if let Some(copy) = kept(&COPIES.lock().unwrap_or_else(PoisonError::into_inner)) {
         return Some(copy);
     }
+    // Made without the lock held: other threads keep loading fonts meanwhile.
     let copy = Arc::new(SortedKern { file: bytes.clone(), data: with_sorted_pairs(bytes.as_slice()) });
+    let mut copies = COPIES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(made) = kept(&copies) {
+        return Some(made);
+    }
+    copies.retain(|copy| copy.strong_count() > 0);
     copies.push(Arc::downgrade(&copy));
     Some(copy)
 }
