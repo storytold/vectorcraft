@@ -440,6 +440,47 @@ fn direct_selection_picks_keys_and_edits_update_the_blend_live() {
     assert_ne!(before, after, "the step redraws with the key's new colour");
 }
 
+/// With Select Blends and Envelopes by Artwork on, a text key of an isolated blend hits on the art
+/// of its inline graphics, nested ones included, and not in the spaces between its characters.
+#[test]
+fn a_text_key_hits_on_its_inline_graphics_by_artwork() {
+    use vectorcraft_doc::hit::{HitOptions, hit_test};
+    use vectorcraft_doc::text::{InlineArt, TextRun};
+    use vectorcraft_doc::{Appearance, CharStyle, Symbol, TextObject};
+
+    let inline_text = |symbol: &str| {
+        let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new(symbol), CharStyle::default())];
+        Node::new(NodeId(1), NodeKind::Text(Box::new(text)))
+    };
+    let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let square = Node::path(NodeId(1), square, Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0));
+    let symbols = [("Painted", square), ("Nested", inline_text("Painted")), ("Cycle", inline_text("Cycle"))];
+    for (symbol, draws) in [("Painted", true), ("Nested", true), ("Cycle", false)] {
+        let mut s = session();
+        let [key, other] =
+            [10, 300].map(|x| id_of(&s.execute("text.create", &json!({"x": x, "y": 100, "text": "          I", "size": 12})).unwrap()));
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.symbols.extend(symbols.iter().map(|(name, art)| Symbol { name: (*name).into(), art: Arc::new(art.clone()), dynamic: false }));
+        for id in [key, other] {
+            let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+            text.runs.insert(0, TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+        }
+        let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [key.0, other.0], "steps": 1})).unwrap());
+        let by_art = HitOptions { tol: 0.25, scope: Some(blend), painted_live_art_only: true, ..Default::default() };
+        // A graphic is as tall as the font size and centered on the capitals. Nested type is measured
+        // by its line, which is taller than the graphic in it, so the nested square is drawn about
+        // 9 pt wide from x = 10, and the square itself 12 pt wide.
+        let at = |x, opt| hit_test(&s.doc().unwrap().doc, Point::new(x, 96.0), opt).map(|hit| hit.leaf);
+        assert_eq!(at(14.0, by_art), draws.then_some(key), "{symbol}: on the inline graphic");
+        if draws {
+            let bounds = HitOptions { painted_live_art_only: false, ..by_art };
+            assert_eq!(at(30.0, bounds), Some(key), "{symbol}: the space is in the text's bounds");
+            assert_eq!(at(30.0, by_art), None, "{symbol}: in the space");
+        }
+    }
+}
+
 #[test]
 fn key_anchors_round_trip() {
     let mut s = session();
