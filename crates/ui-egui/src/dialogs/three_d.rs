@@ -97,11 +97,11 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
     }
 }
 
-/// The labels of the settings on every page of 3D effect `effect`'s dialog, in English and in `lang`, for the effect's
-/// default values.
-pub(crate) fn setting_names(app: &VectorcraftApp, lang: Lang, effect: &str) -> Vec<(String, String)> {
+/// The labels of the settings `place` shows for 3D effect `effect`, in English and in `lang`, for the effect's default
+/// values ([`revolve::setting_labels`]).
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: Lang, effect: &str, place: Place) -> Vec<(String, String)> {
     let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(effect) else { return Vec::new() };
-    let labels = |lang| in_language(lang, || revolve::setting_labels(&data(app, Some(effect), &defaults), &defaults));
+    let labels = |lang| in_language(lang, || revolve::setting_labels(&data(app, Some(effect), &defaults), &defaults, place));
     labels(Lang::EN).into_iter().zip(labels(lang)).collect()
 }
 

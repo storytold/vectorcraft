@@ -316,6 +316,8 @@ fn a_3d_effect_lists_the_settings_of_every_page() {
     assert!(!has("effect:threeD.extrude#Bevel"), "a heading is no setting");
     assert!(has("effect:threeD.extrude#Shadow Bounds"), "shown while Shadows is on, which is off at first");
     assert!(has("panel:threeD#Roughness") && has("panel:threeD#Metallic"), "the panel's Materials page");
+    assert!(has("panel:threeD#Bevel Shape") && has("panel:threeD#Revolve angle"), "the panel shows each 3D effect's settings");
+    assert!(has("effect:threeD.revolve#Show axis") && !has("panel:threeD#Show axis"), "only the dialog has the axis");
     assert!(!has("effect:threeD.extrude#Roughness"), "the dialog has no Materials page");
     assert!(has("effect:threeD.classicExtrude#Highlight Size"));
     assert!(has("effect:threeD.classicExtrude#Light behind the object"));
@@ -355,10 +357,29 @@ fn a_toolbars_search_finds_a_near_spelling_with_settings_listed() {
     assert_eq!(found(true), without);
 }
 
-/// The fields of Scale and Shear are named by their dialogs' keys.
+/// A label that several rows of a dialog have is shown after the heading of its group.
 #[test]
-fn the_transform_dialogs_list_their_fields() {
+fn a_label_that_needs_its_heading_is_shown_with_it() {
+    let app = listing();
+    let built = built_for(&app);
+    for setting in ["Profile Mismatches: Ask When Opening", "Profile Mismatches: Ask When Pasting", "Missing Profiles: Ask When Opening"] {
+        assert_eq!(label(&built, &format!("edit.colorSettings#{setting}")), format!("{setting}, in Color Settings"));
+    }
+    assert!(ranked(&built, "ask when pasting").iter().any(|found| found == "edit.colorSettings#Profile Mismatches: Ask When Pasting"));
+    assert!(!built.by_id.contains_key("edit.colorSettings#Missing Profiles"), "a heading is no setting");
+
+    let french = Lang::from_code("fr").unwrap();
+    let entries = super::super::entries(&app, french);
+    let shown = entry(&entries, "edit.colorSettings#Missing Profiles: Ask When Opening").label().as_str();
+    let words = ["Missing Profiles:", "Ask When Opening"].map(|english| tr(french, english));
+    assert!(shown.starts_with(&words.join(" ")) && words[1] != "Ask When Opening", "{shown}");
+}
+
+/// The fields of Scale, Shear and Offset Path are named by their dialogs' keys.
+#[test]
+fn the_dialogs_that_name_fields_by_key_list_them() {
     let built = built_for(&listing());
+    assert_eq!(label(&built, "object.path.offsetPath#Miter Limit"), "Miter Limit, in Offset Path");
     assert_eq!(label(&built, "object.scale#Horizontal %"), "Horizontal %, in Scale");
     assert_eq!(label(&built, "object.shear#Axis"), "Axis, in Shear");
 }
@@ -412,6 +433,7 @@ fn the_tables_name_only_windows_and_labels_that_exist() {
     let written = crate::i18n::tests::tl_literals();
     let panels = PANELS.iter().map(|(panel, labels)| (format!("panel:{panel}"), *labels));
     let dialogs = DIALOGS.iter().map(|dialog| (dialog.command.to_string(), dialog.labels));
+    let grouped = DIALOGS.iter().flat_map(|dialog| dialog.groups.iter().map(|(heading, labels)| (dialog.command, *heading, *labels)));
     let shared = SHARED.iter().map(|(target, _)| (target.to_string(), &[][..]));
     let parameters = PARAMETERS.iter().map(|(command, ..)| (command.to_string(), &[][..]));
     let mut stale = Vec::new();
@@ -420,6 +442,10 @@ fn the_tables_name_only_windows_and_labels_that_exist() {
             stale.push(target.clone());
         }
         stale.extend(labels.iter().filter(|label| !written.contains(**label)).map(|label| format!("{target}: {label}")));
+    }
+    for (command, heading, labels) in grouped {
+        let words = std::iter::once(&heading).chain(labels);
+        stale.extend(words.filter(|word| !written.contains(**word)).map(|word| format!("{command}: {word}")));
     }
     for (command, _, keys) in PARAMETERS {
         stale.extend(keys.iter().filter(|key| !crate::dialogs::command::takes(command, key)).map(|key| format!("{command}: {key}")));
