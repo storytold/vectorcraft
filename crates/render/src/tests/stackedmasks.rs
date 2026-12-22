@@ -310,6 +310,31 @@ fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
     assert!(close(got, [127.5, 252.5, 127.5], 4.0), "yellow and cyan share each pixel in one frame: {got:?}");
 }
 
+/// A frame that draws only the stacks made ([`Renderer::set_made_stacks_only`]) spends nothing and
+/// leaves out the images of a stack whose pixels are not made, enlarged or shrunk. With them made,
+/// it draws what any other frame draws.
+#[test]
+fn a_frame_of_made_stacks_only_makes_none() {
+    let opts = RenderOptions::default();
+    for (px, blue) in [(1.0, 0.71), (16.0, 0.73)] {
+        let d = stacked(64, &[(Color::rgb(0.9, 0.12, blue), 0), (Color::rgb(0.1, 0.22, blue), 1)]);
+        let mut r = Renderer::new();
+        r.set_made_stacks_only(true);
+        r.set_stack_spent(7);
+        let left_out = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (2, 7), "{px} px/pt");
+        assert!(close(left_out, GRAY.map(f64::from), 1.0), "{px} px/pt: neither image is drawn: {left_out:?}");
+
+        r.set_made_stacks_only(false);
+        let made = mean_by(&mut r, &d, px, &opts);
+        assert!(r.stack_work() > 7, "{px} px/pt: the stack is made");
+        r.set_made_stacks_only(true);
+        let again = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (0, 7), "{px} px/pt");
+        assert_eq!(again, made, "{px} px/pt");
+    }
+}
+
 /// On the ink planes, the K plane's stacks past the frame's budget are counted too, and a renderer
 /// with no budget (a CMYK export) makes them on both planes.
 #[test]

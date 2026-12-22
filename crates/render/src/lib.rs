@@ -444,6 +444,8 @@ pub struct Renderer {
     stack_budget: u64,
     /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
     stack_spent: u64,
+    /// Whether the frames draw only the stacks whose pixels are made ([`Self::set_made_stacks_only`]).
+    made_stacks_only: bool,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,

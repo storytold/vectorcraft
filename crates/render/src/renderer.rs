@@ -198,6 +198,7 @@ impl Renderer {
             stack_work: 0,
             stack_budget: u64::MAX,
             stack_spent: 0,
+            made_stacks_only: false,
             #[cfg(test)]
             stack_member_keys: 0,
             #[cfg(test)]
@@ -566,6 +567,14 @@ impl Renderer {
     /// [`Self::stack_work`] after each of them, and 0 before the next view.
     pub fn set_stack_spent(&mut self, spent: u64) {
         self.stack_spent = spent;
+    }
+
+    /// Whether the frames drawn from now on use only the stacks' pixels made already. The images of
+    /// any other stack are left out, not decoded for it, and counted in
+    /// [`FrameStats::stacks_deferred`], and nothing is spent of the budget: such a frame is only
+    /// for use when that count is 0.
+    pub fn set_made_stacks_only(&mut self, only: bool) {
+        self.made_stacks_only = only;
     }
 
     /// What the last frame used of its budget ([`Self::set_stack_budget`]), with what was used

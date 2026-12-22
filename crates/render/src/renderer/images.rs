@@ -170,11 +170,15 @@ impl Renderer {
         let stack = self.stacked.take().filter(|_| tint.is_some());
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
         let in_stack = stack.is_some();
+        let deferred = self.stats.stacks_deferred;
         let (stacked, hard) = match (stack, tint.clone()) {
             (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
             (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
             _ => (None, false),
         };
+        if self.made_stacks_only && self.stats.stacks_deferred > deferred {
+            return;
+        }
         // With `kept_images_only`, an image still to be decoded: it draws as a light box, not as
         // an undecoded image.
         let mut pending = false;
@@ -372,7 +376,7 @@ impl Renderer {
         if let Some(keys) = self.stack_keys(f.doc, stack) {
             let &(_, (w, h)) = keys.own.get(stack.at)?;
             let level = mip_level(m, w, h).max(1);
-            if f.opts.kept_images_only {
+            if f.opts.kept_images_only && !self.made_stacks_only {
                 let s = images::store();
                 return (1..=level)
                     .rev()
@@ -388,6 +392,10 @@ impl Renderer {
                 return None;
             }
             charged = true;
+        } else if self.made_stacks_only {
+            // An image never decoded is in no stack made.
+            self.stats.stacks_deferred += 1;
+            return None;
         } else if f.opts.kept_images_only {
             return None;
         }
@@ -491,6 +499,13 @@ impl Renderer {
                     entry.1 = stamp;
                     Some(entry.0)
                 }
+                None if self.made_stacks_only => {
+                    let undecodable = self.noted_undecodable(f.doc, &shown.key, shown.pixels.as_deref());
+                    if !undecodable {
+                        self.defer_bilevel(stack);
+                    }
+                    undecodable.then_some(false)
+                }
                 None if f.opts.kept_images_only => None,
                 None => match self.image_pixmap(f.doc, &shown.key, shown.pixels.as_deref(), embedded, false, false) {
                     Some((mut k, pm)) if self.charge_stack_work(u64::from(pm.width()) * u64::from(pm.height())) => {
@@ -500,12 +515,7 @@ impl Renderer {
                         Some(b)
                     }
                     Some(_) => {
-                        self.stats.stacks_deferred += 1;
-                        if self.rasterize_band.is_none()
-                            && let Some(memo) = self.stack_memo(stack)
-                        {
-                            memo.deferred = stamp;
-                        }
+                        self.defer_bilevel(stack);
                         None
                     }
                     // Pixels that can never be had are not black and white; pixels with no room to
@@ -533,6 +543,18 @@ impl Renderer {
         all
     }
 
+    /// Count an image of `stack` drawn before [`Self::stack_bilevel`] knows its answer, which this
+    /// frame does not look for again.
+    fn defer_bilevel(&mut self, stack: &crate::stacked::Stack) {
+        self.stats.stacks_deferred += 1;
+        let stamp = self.stamp;
+        if self.rasterize_band.is_none()
+            && let Some(memo) = self.stack_memo(stack)
+        {
+            memo.deferred = stamp;
+        }
+    }
+
     /// The key of the decoded pixels of `shown`, the image of stack member `n`, and their size
     /// ([`Self::image_key`]); counted in tests.
     pub(crate) fn stack_member_key(
@@ -550,9 +572,11 @@ impl Renderer {
 
     /// Spend `work` (pixels read) of the frame's budget for making stacks' pixels
     /// ([`Self::stack_budget`]): `false`, spending nothing, when it would pass the budget and some
-    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work.
+    /// was spent already or a Rasterize band is being drawn. Other draws admit the first work. A
+    /// frame that draws only the stacks made ([`Self::set_made_stacks_only`]) spends nothing.
     pub(crate) fn charge_stack_work(&mut self, work: u64) -> bool {
-        if (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget {
+        let past = (self.stack_work > 0 || self.rasterize_band.is_some()) && self.stack_work.saturating_add(work) > self.stack_budget;
+        if past || self.made_stacks_only {
             self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
             return false;
         }
