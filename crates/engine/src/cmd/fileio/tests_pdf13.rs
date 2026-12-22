@@ -412,7 +412,7 @@ fn a_half_opaque_fill_without_an_area_leaves_no_soft_mask() {
     assert_eq!(transparency(&pdf), Vec::<&str>::new());
     assert!(!String::from_utf8_lossy(&pdf).contains("/Subtype/Image"));
     let read = vectorcraft_pdf::import(&pdf).unwrap();
-    assert!(render(&read).pixel(30, 30)[..3].iter().all(|v| *v < 60), "the square stays");
+    assert!(render(&read).pixel(30, 30)[..3].iter().max().is_some_and(|v| *v < 60), "the square stays");
 }
 
 #[test]
