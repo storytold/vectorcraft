@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeKind, swatches::walk_with_masks};
-use vectorcraft_text::{DocumentFont, FontDb, FontFace, WantedFont, WantedFonts};
+use vectorcraft_text::{DocumentFont, DocumentFontFile, FontDb, FontFace, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Rules, Visitor};
 use super::fontfiles::{self, FontFiles, MAX_FONT_FILE, TOO_LARGE};
@@ -544,10 +544,17 @@ pub(crate) fn snapshot_fonts(st: &DocState) -> Option<Arc<DocumentFonts>> {
     if db.has_document_faces() {
         let drawn = drawn_document_faces(st, false, |id| db.is_document_face(id));
         if !drawn.is_empty() {
-            DocumentFonts::extend(&mut held, |db, to| db.share_snapshot_fonts(to, &drawn));
+            share_with_snapshot(&mut held, &drawn);
         }
     }
     held
+}
+
+/// Let the snapshot `held` keep the faces `ids`, by copies of their files the caller may read where
+/// there are any: the snapshot may still give out those once the documents that use them close.
+fn share_with_snapshot(held: &mut Option<Arc<DocumentFonts>>, ids: &HashSet<u32>) {
+    let allowed = |file: &DocumentFontFile| openfont::may_give(&file.path, file.real.as_deref());
+    DocumentFonts::extend(held, |db, to| db.share_snapshot_fonts(to, ids, allowed));
 }
 
 /// Keep the faces of every open document, for work that also reads the documents `st` places: their
@@ -556,7 +563,7 @@ pub(crate) fn snapshot_every_font(st: &DocState) -> Option<Arc<DocumentFonts>> {
     let mut held = st.document_fonts.clone();
     let ids = FontDb::global().document_face_ids();
     if !ids.is_empty() {
-        DocumentFonts::extend(&mut held, |db, to| db.share_snapshot_fonts(to, &ids));
+        share_with_snapshot(&mut held, &ids);
     }
     held
 }
@@ -891,6 +898,34 @@ mod tests {
         assert!(confine(Some(&swapped.roots), || fontfiles::may_copy(&inside[0].1)));
     }
 
+    /// A document's use of the font file at `path` of `swapped`.
+    #[cfg(unix)]
+    fn use_file(swapped: &Swapped, path: &Path) -> Arc<DocumentFonts> {
+        let mut held = None;
+        hold(&mut held, vec![swapped.search.faces_of(path, &[0], &mut 0).unwrap()[0].1.clone()]);
+        held.unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_keeps_the_copy_its_caller_may_read_when_that_document_closes() {
+        use crate::file_access::confine;
+
+        let _fonts = crate::adding_fonts();
+        let swapped = Swapped::new("document-font-snapshot", "Beside Snapshot Copy Sans");
+        let outside = swapped.dir.join("outside/a.ttf");
+        std::fs::copy(&swapped.path, &outside).unwrap();
+        // The copy outside the read roots is the first in use.
+        let (first, second) = (use_file(&swapped, &outside), use_file(&swapped, &swapped.path));
+        let face = FontDb::global().document_faces_of(first.user)[0].clone();
+        let mut snapshot = Some(first.clone());
+        confine(Some(&swapped.roots), || share_with_snapshot(&mut snapshot, &HashSet::from([face.id()])));
+        drop(second);
+        assert!(confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
+        drop(snapshot);
+        assert!(!confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_closed_documents_copy_inside_the_read_roots_does_not_give_out_anothers_outside() {
@@ -900,12 +935,7 @@ mod tests {
         let swapped = Swapped::new("document-font-released", "Beside Released Copy Sans");
         let outside = swapped.dir.join("outside/a.ttf");
         std::fs::copy(&swapped.path, &outside).unwrap();
-        let use_file = |path: &Path| {
-            let mut held = None;
-            hold(&mut held, vec![swapped.search.faces_of(path, &[0], &mut 0).unwrap()[0].1.clone()]);
-            held.unwrap()
-        };
-        let (first, second) = (use_file(&swapped.path), use_file(&outside));
+        let (first, second) = (use_file(&swapped, &swapped.path), use_file(&swapped, &outside));
         let face = FontDb::global().document_faces_of(second.user)[0].clone();
         assert_eq!(face.path(), Some(swapped.path.as_path()), "the documents share the face of the first file");
         assert!(confine(Some(&swapped.roots), || fontfiles::may_copy(&face)));

@@ -199,24 +199,24 @@ impl FontDb {
     /// Let the document numbered `to` also use the faces `ids` of the document numbered `from`: its
     /// type is drawn in them, and they stay when `from` closes. The available fonts don't change.
     pub fn share_document_fonts(&self, from: u64, to: u64, ids: &HashSet<u32>) {
-        self.share_document_faces(Some(from), to, ids);
-    }
-
-    /// Keep the document faces `ids` available for a snapshot, regardless of who loaded them.
-    pub fn share_snapshot_fonts(&self, to: u64, ids: &HashSet<u32>) {
-        self.share_document_faces(None, to, ids);
-    }
-
-    fn share_document_faces(&self, from: Option<u64>, to: u64, ids: &HashSet<u32>) {
-        for held in self.write_documents().iter_mut() {
-            if ids.contains(&held.face.id)
-                && !held.users.contains_key(&to)
-                && let Some(file) = match from {
-                    Some(from) => held.users.get(&from),
-                    None => held.users.values().next(),
-                }
+        for held in self.write_documents().iter_mut().filter(|held| ids.contains(&held.face.id)) {
+            if !held.users.contains_key(&to)
+                && let Some(file) = held.users.get(&from).cloned()
             {
-                held.users.insert(to, file.clone());
+                held.users.insert(to, file);
+            }
+        }
+    }
+
+    /// Keep the document faces `ids` available for the snapshot numbered `to`, regardless of who
+    /// loaded them. Of the copies documents use of a face, the snapshot keeps the first that `allowed`
+    /// accepts, its own before the others', or else any. `allowed` must not call the font database.
+    pub fn share_snapshot_fonts(&self, to: u64, ids: &HashSet<u32>, allowed: impl Fn(&DocumentFontFile) -> bool) {
+        for held in self.write_documents().iter_mut().filter(|held| ids.contains(&held.face.id)) {
+            let mut copies = held.users.get(&to).into_iter().chain(held.users.values());
+            let any = copies.clone().next();
+            if let Some(file) = copies.find(|file| allowed(file)).or(any).cloned() {
+                held.users.insert(to, file);
             }
         }
     }
