@@ -20756,11 +20756,16 @@ replacing that pair's automatic correction while tracking remains additive. Choo
 panel offers both automatic modes.
 
 A `tracking` below -20 or above 55 on a range drops standard ligatures from that range only, except on characters
-with an explicit `liga` or `clig` tag, and Auto kerning still applies between the range and the characters beside it.
+with an explicit `liga` or `clig` tag, and Auto kerning still applies between the range and the characters beside it,
+except where the font would form a ligature across the edge of the range (below).
+Text from an opened PDF that keeps the file's embedded font also keeps the ligatures the file drew, without such a tag,
+until an edit of its OpenType features replaces those settings.
 `featureChanges: ["liga"]` in `text.setRangeStyle` or `text.setStyle` sets that `liga` tag, and later tracking changes
 keep it. `features: ["liga"]` does not set it: that list stores only differences from the defaults, and `liga` is on
 by default. Neither parameter accepts `clig`, which an opened file can hold. No ligature forms across a change of
-tracking, whatever the values and the features. The two limits are VectorCraft's own values.
+tracking, whatever the values and the features. Where the font would still form one there, for example after an `f`
+with an explicit `liga` tag, the characters on the two sides of the change are set apart, without the font's kerning
+between them. The two limits are VectorCraft's own values.
 
 ## Small Caps, Superscript and Subscript
 `text.setFormat {smallCaps, position}` (the selected type, or `ids`) and `text.setRangeStyle {id, start, end, smallCaps,
