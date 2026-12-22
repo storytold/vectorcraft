@@ -788,10 +788,12 @@ fn probe_with_plates(g: &Group, base: LinkBase, scanned: Option<&BTreeSet<NodeId
     (if same { Status::Ok } else { Status::Modified }, Some(f))
 }
 
+/// A file [`probe`] read: its real path, size and time.
+type ProbedFile = (String, u64, Option<u64>);
+
 thread_local! {
-    /// The hash of each file [`probe`] read within the operation holding a [`ProbeReads`], by the file
-    /// (its real path, size and time) it read.
-    static PROBED: std::cell::RefCell<Option<BTreeMap<(String, u64, Option<u64>), String>>> = const { std::cell::RefCell::new(None) };
+    /// The hash of each file [`probe`] read within the operation holding a [`ProbeReads`].
+    static PROBED: std::cell::RefCell<Option<BTreeMap<ProbedFile, String>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -809,7 +811,7 @@ impl ProbeReads {
         Self(PROBED.with(|p| p.borrow_mut().replace(BTreeMap::new()).is_none()))
     }
 
-    fn key(f: &Found) -> (String, u64, Option<u64>) {
+    fn key(f: &Found) -> ProbedFile {
         let real = std::fs::canonicalize(&f.path).map_or_else(|_| f.path.clone(), |p| p.to_string_lossy().into_owned());
         (real, f.size, f.modified)
     }
