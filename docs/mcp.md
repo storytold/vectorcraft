@@ -21619,7 +21619,7 @@ With `params` present and `ids` omitted, set `useSelection: true` to run on the 
 A parameter of type `file` (API level 8, permission `files.read`) takes only `[]`: a person chooses the files in the
 plug-in's dialog, so `plugin.run` and plug-in commands sent here read none. In the dialog that `plugin.dialog {id}` opens,
 `ui.dialog.set` clears such a field with `[]` and refuses any other value, and a confirm or injected input can neither
-choose files nor press OK once files are chosen ([plug-ins](plugins.md#chosen-files-api-level-8)).
+choose files nor press OK while a field that is shown has files ([plug-ins](plugins.md#chosen-files-api-level-8)).
 `plugin.capabilities {}` gives each host import's lowest API level as `minApi`.
 Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork

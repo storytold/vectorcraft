@@ -957,7 +957,8 @@ in the order they were chosen:
 {"data": [{"handle": 1, "name": "sales.csv", "size": 20480}], "_context": {"mode": "filter"}}
 ```
 
-The list is empty when no file was chosen. A name has no folder, no control or bidirectional characters, and at most
+The list is empty when no file was chosen, and when `visibleWhen` hides the row as OK is pressed, whatever was chosen
+before. A name has no folder, no control or bidirectional characters, and at most
 255 characters. The plug-in is never told where a file is.
 
 | Import | Signature | Meaning |
@@ -969,18 +970,22 @@ since the run began, `-2` when the buffer doesn't lie inside the module's memory
 `-4` for a negative offset, `-5` when the run would have read more than 64 MiB of its files, and `-6` when reading the
 file failed or the file is now shorter than when it was chosen. A read that returns `-1` to `-5` copies nothing. Read a
 file longer than 16 MiB in parts; of a file longer than 64 MiB, one run can read 64 MiB. The bytes cost one instruction
-of the run's budget for every 64, and Cancel and the time budget are checked with each MiB.
+of the run's budget for every 64. A read that returns `-6` counts in full toward the 64 MiB and the budget. Cancel and
+the time budget are checked before each MiB, so a read that the system holds up, as on a network drive that stopped
+answering, ends only once the system answers.
 
-- **The files are for that run only.** A handle works in the run it was given to and in no other one. Nothing keeps the
+- **The files are for that run only.** A handle has a meaning only in the run it was given to: another run's handles
+  start at 1 again and name that run's own files. Nothing keeps the
   files: Preview is left out of a dialog with a `file` parameter, Apply Last Filter opens the dialog again for such a
   filter, and each dialog starts without files. When the plug-in is removed or replaced while its dialog is open, the
-  dialog closes and drops them.
+  dialog closes and drops them. While its run goes on, the read it is making finishes and every later one returns `-1`.
 - **Only a person chooses them, and only a person's OK runs the plug-in with them.** `plugin.run`, plug-in commands,
   actions, scripts and MCP take only `[]` for the parameter, so a run they start reads no file. In the dialog,
-  `ui.dialog.set` takes only `[]`, which clears the row. Choose File… and, once files are chosen, OK are refused for
+  `ui.dialog.set` takes only `[]`, which clears the row. Choose File… and, while a row that is shown has files, OK are refused for
   `ui.dialog.confirm`, MCP's `answer_dialog` and injected input (`ui.key`, `ui.click`), and the dialog stays open.
 - **What can't be chosen.** A folder, a link, a device, and VectorCraft's own data: its settings folder, its plug-in
-  store and its recovery copies, also under another name of the same file. A file is refused when the system can't tell
+  store and the recovery copies in the folders it keeps them in now, also under another name of the same file. Copies
+  left in a recovery folder that Preferences no longer names are ordinary files. A file is refused when the system can't tell
   which file was opened, and in a session with automation read roots when it is outside them. The row says why, and the
   files chosen before stay.
 - The file is opened when it is chosen, for reading only. A file that takes its place on disk afterward is not read. A
@@ -1242,7 +1247,8 @@ and wraps to successive rows in a narrow dialog. If a condition hides one member
 row and retains its original partner. Only the active tab's controls and shared controls appear at once.
 Tab changes and conditional hiding preserve values. Preview, Reset and confirmation operate on the entire parameter
 record, including inactive tabs, and automation may set fields on any tab subject to their existing visibility and
-value validation. A hidden parameter still goes to the plug-in with its value.
+value validation. A hidden parameter still goes to the plug-in with its value, except that a hidden `file` parameter
+goes as `[]`.
 
 The presentation keys `tab` and `besideNext` do not change API level 5. Older hosts ignore these parameter keys
 and display the original flat list of parameters using their existing group layout and individual rows.
