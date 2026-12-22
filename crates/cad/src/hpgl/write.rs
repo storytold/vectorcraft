@@ -643,7 +643,10 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        if vectorcraft_effects::raster_effects_draw(n, true, |st| self.brushes.stroke(self.doc, st).is_some_and(|b| b.has_art())) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut |path, st| self.brushes.art_along(self.doc, path, st))
+        {
             self.warn(RASTER_FX);
         }
         match &n.kind {

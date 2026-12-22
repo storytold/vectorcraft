@@ -743,6 +743,16 @@ impl Brush {
         !self.art().is_empty()
     }
 
+    /// What the brush draws of its own art for `stroke`: its pieces along `path` ([`stroke_pieces`]),
+    /// or without a path the art they are made of. `None` for a brush without art of its own
+    /// ([`Self::has_art`]).
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer) -> Option<Vec<Node>> {
+        self.has_art().then(|| match path {
+            Some(path) => stroke_pieces(doc, self, path, stroke),
+            None => self.art().into_iter().cloned().collect(),
+        })
+    }
+
     /// [`Brush::art`], to change (relink the resources it uses).
     pub fn art_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.kind {
@@ -1167,6 +1177,11 @@ impl BrushLookup {
                 Some(Arc::new(brush))
             })
             .clone()
+    }
+
+    /// [`Brush::art_along`] for the stroke's brush; `None` without one.
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer) -> Option<Vec<Node>> {
+        self.stroke(doc, stroke)?.art_along(doc, path, stroke)
     }
 }
 

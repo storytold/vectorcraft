@@ -54,6 +54,7 @@ const STROKE_EXTRAS: &str = "stroke alignment, width profiles, arrowheads and br
 const STROKE_TRIMMED_LOBES: &str = "strokes on tight curves are written as lines, which paint the inner lobes that stroke trimming leaves out (Alter Paths for Appearance keeps them out)";
 const STROKE_TRIMMED_LOBES_FALLBACK: &str = "a stroke whose trimmed outline could not be filled was written as a line";
 const CLIPPING: &str = "clipping masks are not applied: the art they clip is written whole";
+const RASTER_FX: &str = "raster effects (shadows, glows, blurs, feathering) are left out";
 const DISTORTED_IMAGES: &str = "images changed by Perspective Distort or Free Distort are written as the nearest parallelogram";
 const TYPE_ITEMS: &str = "fills and strokes added to whole type objects are left out of text entities (outline the text to keep them)";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
@@ -565,8 +566,13 @@ pub(crate) struct Scene<'a> {
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
-    /// How many objects above 0% opacity were left out off the region.
+    /// How many objects that draw something were left out off the region, counted inside an object
+    /// with a raster effect.
     cropped: usize,
+    /// Whether the current object is inside one with a raster effect, or has one.
+    raster: bool,
+    /// Objects left to look at for `cropped`.
+    look_left: usize,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols and brush art being written inside one another.
@@ -607,6 +613,8 @@ impl<'a> Scene<'a> {
             extents: None,
             points: 0,
             cropped: 0,
+            raster: false,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             opacity: 1.0,
             nest: 0,
             #[cfg(test)]
@@ -656,9 +664,13 @@ impl<'a> Scene<'a> {
     /// Note `w`, once, about something of the document that the drawing leaves out or that reaches
     /// it changed. A note about an option goes to [`Self::note_setting`].
     fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) {
+        if !self.warned(w) {
             self.warnings.push(w.to_string());
         }
+    }
+
+    fn warned(&self, w: &str) -> bool {
+        self.warnings.iter().any(|x| x == w)
     }
 
     /// Note `w`, once, about something left out because an option turns it off.
@@ -702,7 +714,14 @@ impl<'a> Scene<'a> {
         if self.o.crop && !layer {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.o.region) => {
-                    self.cropped += usize::from(!self.left_out(n.opacity));
+                    if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
+                        // Art at 0% opacity counts in the versions that write it.
+                        let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
+                        let draws =
+                            vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut |path, st| self.brush(st)?.art_along(doc, path, st));
+                        self.look_left = left;
+                        self.cropped += usize::from(draws);
+                    }
                     return;
                 }
                 None if !n.is_container() => return,
@@ -720,6 +739,8 @@ impl<'a> Scene<'a> {
         let (points, cropped) = (self.points, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
+        let raster = self.raster;
+        self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
             NodeKind::Layer { children, printable, clip, .. } => {
                 let outer = (self.layer.clone(), self.flags);
@@ -812,6 +833,7 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        self.raster = raster;
         if !left_out {
             self.note_losses(n, self.points > points, self.cropped > cropped);
         }
@@ -872,8 +894,12 @@ impl<'a> Scene<'a> {
         if written && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn("opacity masks are left out");
         }
-        if vectorcraft_effects::raster_effects_draw(n, written || cropped, |st| self.brush(st).is_some_and(|b| b.has_art())) {
-            self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
+        // Asked until the first warning: it can take the art of brushes.
+        let doc = self.doc;
+        if !self.warned(RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(doc, n, written || cropped, &mut |path, st| self.brush(st)?.art_along(doc, path, st))
+        {
+            self.warn(RASTER_FX);
         }
     }
 

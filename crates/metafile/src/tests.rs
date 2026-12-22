@@ -650,43 +650,47 @@ fn the_look_of_art_that_is_left_out_gives_no_warning() {
 }
 
 /// The art of a brush is written under a gradient with only clear stops, so the blur of its stroke
-/// is reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear.
+/// is reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear,
+/// and so is one on a path too short for the brush's first copy.
 #[test]
 fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
     use vectorcraft_color::{GradientKind, GradientStop};
     let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::rgb8(255, 0, 0)) };
     let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
-    for (brush, art) in [(Some("Leaves"), true), (Some("3 pt. Round"), false), (None, false)] {
-        let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), red(), paint.clone(), 1.0);
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let mut n = path(shapes::rectangle(Rect::new(20.0, 20.0, 20.0 + side, 20.0 + side)), red(), paint.clone(), 1.0);
         let stroke = n.appearance.stroke_mut().unwrap();
         stroke.brush = brush.map(Into::into);
         stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
         let d = doc_with(100.0, 100.0, vec![n]);
         for clips in [true, false] {
             let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
-            assert_eq!(fills(&ops).len() > 1, art, "{brush:?}, clips {clips}: {ops:?}");
-            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, clips {clips}: {warnings:?}");
+            assert_eq!(fills(&ops).len() > 1, art, "{brush:?}, side {side}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}, clips {clips}: {warnings:?}");
         }
     }
 }
 
 /// The shadow of a group can reach the artboard from art on both sides of it, so it is reported
-/// though the art is off the page. The shadow of art at 0% opacity isn't.
+/// though the art is off the page. The shadow of art that draws nothing isn't: objects or fills at
+/// 0% opacity, and groups of such objects.
 #[test]
 fn the_shadow_of_art_off_the_page_gives_a_warning() {
-    for opacity in [0.0, 1.0] {
+    for (object, fill, nested) in [(1.0, 1.0, false), (0.0, 1.0, false), (1.0, 0.0, false), (1.0, 1.0, true), (1.0, 0.0, true)] {
+        let what = format!("object {object}, fill {fill}, nested {nested}");
         let square = |x: f64| {
             let mut n = path(shapes::rectangle(Rect::new(x, 20.0, x + 30.0, 80.0)), red(), Paint::None, 0.0);
-            n.opacity = opacity;
-            Arc::new(n)
+            n.opacity = object;
+            n.appearance.fill_mut().unwrap().opacity = fill;
+            Arc::new(if nested { Node::group(NodeId(0), vec![Arc::new(n)]) } else { n })
         };
         let mut group = Node::group(NodeId(0), vec![square(-35.0), square(105.0)]);
         group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
         let d = doc_with(100.0, 100.0, vec![group]);
         for clips in [true, false] {
             let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
-            assert!(fills(&ops).is_empty(), "clips {clips}: {ops:?}");
-            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "opacity {opacity}, clips {clips}: {warnings:?}");
+            assert!(fills(&ops).is_empty(), "{what}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), object * fill > 0.0, "{what}, clips {clips}: {warnings:?}");
         }
     }
 }

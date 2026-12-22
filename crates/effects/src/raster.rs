@@ -3,13 +3,13 @@
 use std::borrow::Cow;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::color::{BlendMode, Color, Paint};
-use vectorcraft_doc::coverage::gradient_has_positive_opacity;
+use vectorcraft_doc::color::{BlendMode, Color};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
-use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind, RasterColorModel, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeKind, RasterColorModel};
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::drawn::BrushArt;
 use crate::merged_params;
 use crate::pixel::{self, PixelFx, PixelSpace};
 use crate::util::{flag, num, text};
@@ -514,13 +514,19 @@ pub fn raster_effects(effects: &[Effect]) -> Vec<RasterFx> {
         .collect()
 }
 
+/// Has `n`, or a fill or stroke of it, a visible raster effect?
+pub fn has_raster_effects(n: &Node) -> bool {
+    let raster = |effects: &[Effect]| effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
+    raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| i.visible() && raster(i.effects()))
+}
+
 /// Do the raster effects of `n`, or of its fills and strokes, draw anything, so that a file without
 /// them shows `n` changed? `drawn` says whether the art of `n` draws. Where the art they apply to
 /// draws nothing, a fill or stroke at 0% opacity included, only a white Rasterize background and an
-/// SVG filter can. `brush_has_art` says whether a stroke draws with a brush that has art of its
-/// own: that art draws under a gradient with only clear stops. It is asked only about strokes with
-/// such a gradient.
-pub fn raster_effects_draw(n: &Node, drawn: bool, mut brush_has_art: impl FnMut(&StrokeLayer) -> bool) -> bool {
+/// SVG filter can. `brush_art` gives the art of a stroke's brush, which draws under a gradient with
+/// only clear stops too, and may place no copy. It is asked only about brushed strokes with raster
+/// effects.
+pub fn raster_effects_draw(doc: &Document, n: &Node, drawn: bool, brush_art: BrushArt<'_>) -> bool {
     let draw = |effects: &[Effect], drawn: bool| {
         if drawn {
             return effects.iter().any(|e| e.visible && crate::is_raster(&e.id));
@@ -533,9 +539,7 @@ pub fn raster_effects_draw(n: &Node, drawn: bool, mut brush_has_art: impl FnMut(
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             return i.opacity() > 0.0 && draw(i.effects(), drawn);
         }
-        let clear = matches!(i.paint(), Paint::Gradient(g) if !g.gradient.stops.is_empty() && !gradient_has_positive_opacity(g))
-            && !matches!(i, AppearanceItem::Stroke(st) if brush_has_art(st));
-        draw(i.effects(), drawn && i.opacity() > 0.0 && crate::paints(i) && !clear)
+        draw(i.effects(), false) || (drawn && draw(i.effects(), true) && crate::drawn::item_draws(doc, n, i, &mut *brush_art))
     };
     draw(&n.appearance.effects, drawn) || n.appearance.items.iter().any(|i| crate::draws_effects(n, i) && item_draws(i))
 }

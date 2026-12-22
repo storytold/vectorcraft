@@ -164,8 +164,13 @@ pub(crate) struct Scene<'a> {
     crop: Option<Option<Rect>>,
     /// How many fills, strokes and images were written: art that adds none draws nothing.
     painted: usize,
-    /// How many objects above 0% opacity were left out off the region.
+    /// How many objects that draw something were left out off the region, counted inside an object
+    /// with a raster effect.
     cropped: usize,
+    /// Whether the current object is inside one with a raster effect, or has one.
+    raster: bool,
+    /// Objects left to look at for `cropped`.
+    look_left: usize,
 }
 
 impl<'a> Scene<'a> {
@@ -188,6 +193,8 @@ impl<'a> Scene<'a> {
             crop: None,
             painted: 0,
             cropped: 0,
+            raster: false,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
         }
     }
 
@@ -239,8 +246,12 @@ impl<'a> Scene<'a> {
         (layers, self.warnings)
     }
 
+    fn warned(&self, w: &str) -> bool {
+        self.warnings.iter().any(|x| x == w)
+    }
+
     fn warn(&mut self, w: &str) {
-        if !self.warnings.iter().any(|x| x == w) {
+        if !self.warned(w) {
             self.warnings.push(w.to_string());
         }
     }
@@ -262,7 +273,13 @@ impl<'a> Scene<'a> {
         if !n.is_layer() && !self.whole_tiles {
             match n.visual_bounds_with(&self.symbols) {
                 Some(b) if !overlaps(b, self.region) => {
-                    self.cropped += usize::from(!self.is_clear(n.opacity));
+                    if self.raster && !self.warned(RASTER_FX) && !self.is_clear(n.opacity) {
+                        let (doc, mut left) = (self.doc, self.look_left);
+                        let draws =
+                            vectorcraft_effects::art_draws(doc, n, false, &mut left, &mut |path, st| self.brush(st)?.art_along(doc, path, st));
+                        self.look_left = left;
+                        self.cropped += usize::from(draws);
+                    }
                     return;
                 }
                 None if !n.is_container() => return,
@@ -276,6 +293,8 @@ impl<'a> Scene<'a> {
         let (painted, cropped) = (self.painted, self.cropped);
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
+        let raster = self.raster;
+        self.raster = raster || vectorcraft_effects::has_raster_effects(n);
         match &n.kind {
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => self.children(children, *clip),
             NodeKind::Path { path, rule, guide, .. } => {
@@ -352,6 +371,7 @@ impl<'a> Scene<'a> {
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        self.raster = raster;
         self.note_losses(n, self.painted > painted, self.cropped > cropped);
     }
 
@@ -409,7 +429,11 @@ impl<'a> Scene<'a> {
         if painted && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        if vectorcraft_effects::raster_effects_draw(n, painted || cropped, |st| self.brush(st).is_some_and(|b| b.has_art())) {
+        // Asked until the first warning: it can take the art of brushes.
+        let doc = self.doc;
+        if !self.warned(RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(doc, n, painted || cropped, &mut |path, st| self.brush(st)?.art_along(doc, path, st))
+        {
             self.warn(RASTER_FX);
         }
     }
