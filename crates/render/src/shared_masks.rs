@@ -34,17 +34,17 @@ pub(crate) struct SharedMasks {
 }
 
 /// The work a mask requires to draw, in masks drawn, its values over its area (`None` when it
-/// cannot be drawn whole), and any image failure counts.
+/// cannot be drawn whole), and any image failures.
 struct KeptMask {
     work: u64,
     values: Option<Vec<u8>>,
     failure: Option<MaskFailure>,
 }
 
-/// The image failure counts from a discarded shared drawing.
-#[derive(Clone, Copy)]
+/// The image failures of a discarded shared drawing.
+#[derive(Clone)]
 struct MaskFailure {
-    decodes: u64,
+    decodes: crate::paint::DecodeFailures,
     patterns: u64,
 }
 
@@ -161,21 +161,19 @@ impl Renderer {
         let Some((area, x, y)) = self.shared_masks.place(id, f, w, h) else { return self.mask_values(f, m, w, h) };
         let part = |values: &[u8]| cropped(values, usize::from(area.w), (x, y), (w, h));
         let (work, own, failure) = if let Some(mask) = self.shared_masks.kept.get(&id) {
-            (mask.work, mask.values.as_deref().map(part), mask.failure)
+            (mask.work, mask.values.as_deref().map(part), mask.failure.clone())
         } else {
             let before = self.masks_drawn;
             let image_left_out = self.image_left_out;
-            let decodes = crate::paint::decode_failures();
+            let decodes = crate::paint::DecodeMark::now();
             let patterns = crate::pattern::images_left_out();
             let band = self.rasterize_band;
             let values = self.mask_values(&Frame { view: area.view, visible: area.visible, ..*f }, m, area.w, area.h);
             let (work, own) = (self.masks_drawn - before, values.as_deref().map(part));
             // A failed shared drawing counts only for parts that use its failure.
             let failure = if values.is_none() && work > 0 {
-                let failure =
-                    MaskFailure { decodes: crate::paint::decode_failures() - decodes, patterns: crate::pattern::images_left_out() - patterns };
+                let failure = MaskFailure { decodes: decodes.take(), patterns: crate::pattern::images_left_out() - patterns };
                 self.image_left_out = image_left_out;
-                crate::paint::restore_decode_failures(decodes);
                 crate::pattern::restore_tile_counts(patterns, crate::pattern::stills_in_draft());
                 if matches!(self.rasterize_band, Some(crate::RasterizeBand::Rejected)) {
                     self.rasterize_band = band;
@@ -184,7 +182,7 @@ impl Renderer {
             } else {
                 None
             };
-            self.shared_masks.keep(id, KeptMask { work, values, failure });
+            self.shared_masks.keep(id, KeptMask { work, values, failure: failure.clone() });
             (work, own, failure)
         };
         // A mask with none in its art is drawn at most once more for each part.
@@ -197,7 +195,7 @@ impl Renderer {
         }
         if let Some(failure) = failure {
             self.image_left_out = self.image_left_out.map(|_| true);
-            crate::paint::add_decode_failures(failure.decodes);
+            failure.decodes.count_again();
             crate::pattern::restore_tile_counts(crate::pattern::images_left_out() + failure.patterns, crate::pattern::stills_in_draft());
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);

@@ -274,8 +274,9 @@ impl Document {
     /// an instance of a symbol without art measures as a default square.
     pub fn empty_artless_objects(&self, layers: &mut [Arc<Node>]) {
         let changed: Vec<Option<Arc<Node>>> = {
-            let (symbols, mut known) = (self.symbol_boxes(), std::collections::HashMap::new());
-            layers.iter().map(|n| with_artless_objects_emptied(&symbols, n, &mut known)).collect()
+            let symbols = self.symbol_boxes();
+            let mut artless = ArtlessObjects::without_copies(&symbols);
+            layers.iter().map(|n| artless.emptied(n, false, None)).collect()
         };
         for (layer, new) in layers.iter_mut().zip(changed) {
             if let Some(new) = new {
@@ -617,7 +618,13 @@ impl<'s, 'a> ArtlessObjects<'s, 'a> {
                 }
             }
         }
-        Self { symbols, known: std::collections::HashMap::new(), painted }
+        Self { painted, ..Self::without_copies(symbols) }
+    }
+
+    /// For art that is measured with the document's own symbols: an instance that paints a clipping
+    /// path keeps showing its symbol.
+    fn without_copies(symbols: &'s crate::SymbolBoxes<'a>) -> Self {
+        Self { symbols, known: std::collections::HashMap::new(), painted: std::collections::HashMap::new() }
     }
 
     /// Adds to `found`, by symbol, a copy for each set of clipping paths that the instances in `n`
