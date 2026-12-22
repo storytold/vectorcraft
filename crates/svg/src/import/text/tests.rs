@@ -11,6 +11,34 @@ fn prepared(body: &str) -> (usize, u64, Vec<String>) {
     (slots.texts.len(), TEXT_PATH_READS.get() - before, warnings)
 }
 
+/// A list of names full of hyphens is read a few times over, not once for each hyphen.
+#[test]
+fn names_full_of_hyphens_are_read_a_few_times() {
+    let name = "a-".repeat(2_000);
+    let list = format!("{name}, {name}b, {name}c");
+    let before = LETTERS_READ.get();
+    assert_eq!(listed_family(&list, None), Some((name, None)));
+    let read = LETTERS_READ.get() - before;
+    assert!((1..=4 * list.len() as u64).contains(&read), "{read} characters read of a list of {}", list.len());
+}
+
+/// The style of a PostScript name follows the family, whose own name can hold hyphens.
+#[test]
+fn a_postscript_name_gives_the_style_after_the_family() {
+    for (postscript, family, style) in [
+        ("SourceSans3-Inline", "Source Sans 3", Some("Inline")),
+        ("Two-Part-Skinny", "Two-Part", Some("Skinny")),
+        ("Two-Part-Skinny-Slant", "two part", Some("Skinny-Slant")),
+        ("Two-Part", "Two-Part", None),
+        ("Two-", "Two", None),
+        ("TwoMore-Skinny", "Two", None),
+        ("-Skinny", "", None),
+        ("Other-Skinny", "Two", None),
+    ] {
+        assert_eq!(postscript_style(postscript, family), style, "{postscript} {family}");
+    }
+}
+
 /// Every `<use>` of a text on a path follows the path the text's own build read.
 #[test]
 fn uses_of_a_text_on_a_path_read_the_path_once() {

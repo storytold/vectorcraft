@@ -2553,7 +2553,8 @@ better (Skinny beside Bulky), `font-family` lists the face's legacy family name 
 family, and an embedded face's rule uses the first of them. The names come from the font version the type asks for.
 A face that neither name tells apart, a face identified only by its PostScript name when CSS matching alone cannot
 identify it, and a style that isn't installed whose name says more than a weight and a slant, get a warning unless
-the fonts are embedded. Import reads these names back to the face's family and style. `variableData: true` (SVG Options ›
+the fonts are embedded. Import reads these names back to the face's family and style. When the face isn't installed, the
+`data-vc-face` attribute that export writes next to the names gives them. `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge
 template ([help](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/merge-data.html)).

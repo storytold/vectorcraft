@@ -96,11 +96,63 @@ fn quoted_family(v: &str) -> Option<(String, &str)> {
     None
 }
 
-/// The family a `font-family` list gives type: its first, installed or not. When that one isn't
-/// installed and the list holds a face's own names before its family, as export writes them
-/// (`Mathlete Skinny, Mathlete-Skinny, Mathlete`), and the family is installed: the family, with
-/// the style its PostScript name gives. `None` when the first is empty.
-fn listed_family(v: &str) -> Option<(String, Option<String>)> {
+/// Attribute our export writes on type whose `font-family` lists a face's own names before its
+/// family: the first of those names, the family and the style, as three CSS strings.
+pub(crate) const FACE: &str = "data-vc-face";
+
+/// What a [`FACE`] attribute says.
+struct ExportedFace {
+    /// The first name of the list it was written for.
+    first: String,
+    family: String,
+    style: String,
+}
+
+/// What [`FACE`] attribute `v` says. `None` when it doesn't start with three strings with text.
+fn exported_face(v: &str) -> Option<ExportedFace> {
+    let (first, rest) = quoted_family(v.trim_start())?;
+    let (family, rest) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let (style, _) = quoted_family(rest.trim_start().strip_prefix(',')?.trim_start())?;
+    let face = ExportedFace { first, family, style };
+    [&face.first, &face.family, &face.style].iter().all(|s| !s.is_empty()).then_some(face)
+}
+
+/// The letters and digits of `name` in lowercase, each with the byte offset it is read at.
+fn letters(name: &str) -> impl Iterator<Item = (usize, char)> {
+    let read = name.char_indices().inspect(|_| {
+        #[cfg(test)]
+        LETTERS_READ.set(LETTERS_READ.get() + 1);
+    });
+    read.filter(|(_, c)| c.is_alphanumeric()).flat_map(|(i, c)| c.to_lowercase().map(move |l| (i, l)))
+}
+
+/// Whether `name` starts with `start`, their letters and digits compared ([`letters`]).
+fn starts_like(name: &str, start: &str) -> bool {
+    let mut name = letters(name);
+    letters(start).all(|(_, c)| name.next().is_some_and(|(_, n)| n == c))
+}
+
+/// The style in PostScript name `postscript`: what follows the first hyphen after a start that
+/// reads as `family`. `None` when it starts otherwise or nothing follows. The name is read once.
+fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
+    let mut own = letters(postscript);
+    let mut last = None;
+    for (_, c) in letters(family) {
+        last = Some(own.next().filter(|(_, n)| *n == c)?.0);
+    }
+    let after = postscript.get(last?..)?;
+    let rest = after.get(after.chars().next()?.len_utf8()..)?;
+    let (between, style) = rest.split_once('-')?;
+    (!style.is_empty() && !between.contains(char::is_alphanumeric)).then_some(style)
+}
+
+/// The family a `font-family` list gives type: its first, installed or not. The list can hold a
+/// face's own names before its family, as export writes them (`Mathlete Skinny, Mathlete-Skinny,
+/// Mathlete`). If `face`, what export says the names are of, was written for this list, the family
+/// and style are its, unless the first name is one of another installed family. Without it, when
+/// the first name isn't installed and the family is, they are the family and the style its
+/// PostScript name gives. `None` when the first is empty.
+fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
     let mut families = Vec::new();
     let mut rest = v;
     for _ in 0..3 {
@@ -120,19 +172,22 @@ fn listed_family(v: &str) -> Option<(String, Option<String>)> {
     }
     let first = families.first().filter(|f| !f.is_empty())?;
     let db = FontDb::global();
-    if !db.has_family(first) {
-        let key = |f: &str| f.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let missing = !db.has_family(first);
+    // Another face of the family can share the first name: it is no sign that this face is installed.
+    if let Some(face) = face
+        && face.first == *first
+        && families.iter().skip(1).any(|f| f.eq_ignore_ascii_case(&face.family))
+        && (missing || db.canonical(first, "").0.eq_ignore_ascii_case(&face.family))
+    {
+        return Some((face.family, Some(face.style)));
+    }
+    if missing {
         for (postscript, family) in families.iter().zip(families.iter().skip(1)) {
             if postscript.contains(char::is_whitespace) {
                 continue;
             }
-            let family_key = key(family);
-            let style = postscript.match_indices('-').find_map(|(i, _)| {
-                let (prefix, style) = (&postscript[..i], &postscript[i + 1..]);
-                (!prefix.is_empty() && !style.is_empty() && key(prefix) == family_key).then_some(style)
-            });
             if let Some(style) =
-                style.filter(|_| key(first).starts_with(&family_key) && key(postscript).starts_with(&key(first)) && db.has_family(family))
+                postscript_style(postscript, family).filter(|_| starts_like(first, family) && starts_like(postscript, first) && db.has_family(family))
             {
                 return Some((family.clone(), Some(style.to_string())));
             }
@@ -861,6 +916,8 @@ struct FollowedPath {
 thread_local! {
     /// How many times [`Ctx::read_text_path`] has read a `<textPath>`'s path on this thread.
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many characters of font names [`letters`] has read on this thread.
+    static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many times [`Ctx::element`] has walked a document's elements on this thread.
     static ID_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// When set, [`Ctx::element`] walks the document for each id instead of using the map, so
@@ -1022,7 +1079,12 @@ impl Ctx {
         let css = &self.css;
         let mut st = CharStyle::default();
         let mut listed_style = None;
-        if let Some((family, style)) = self.prop(n, "font-family").and_then(|f| listed_family(&f)) {
+        // The element that gives the list is the one whose attribute says what it names.
+        let listed = self.lineage(n).find_map(|a| {
+            let families = css.own(a, "font-family").filter(|v| v != "inherit")?;
+            Some((families, a.attribute(FACE).and_then(exported_face)))
+        });
+        if let Some((family, style)) = listed.and_then(|(families, face)| listed_family(&families, face)) {
             (st.font_family, listed_style) = (family, style);
         }
         let size = self.font_size(n);

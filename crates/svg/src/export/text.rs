@@ -5,6 +5,8 @@ use super::{
     xml_escape,
 };
 
+use crate::import::FACE;
+
 /// `chars` (sorted) as a CSS `unicode-range` (`U+41-5A,U+61`).
 fn unicode_range(chars: &BTreeSet<char>) -> String {
     let mut runs: Vec<(u32, u32)> = Vec::new();
@@ -61,6 +63,10 @@ impl Writer<'_> {
         let len = |v: f64| format!("{}{unit}", fmt_num(v, decimals));
         let face = self.face_names(st);
         let mut p = css::font_props(st, &face, &len);
+        // The face's own names don't say which family and style they are of once it isn't installed.
+        if face.families.len() > 1 {
+            p.push((FACE, [face.first(), &st.font_family, &st.font_style].map(css_string).join(", ")));
+        }
         // Character paints resolve in the text's space (`to_user` maps it into user space).
         let (bounds, to_user) = space;
         let saved = std::mem::replace(&mut self.xf, to_user);
@@ -851,7 +857,9 @@ fn direction_props(st: &CharStyle) -> Props {
 fn run_diff(base: &Props, run: Props) -> Props {
     let reset: Props =
         base.iter().filter(|(k, _)| !run.iter().any(|(r, _)| r == k)).filter_map(|(k, _)| initial_value(k).map(|v| (*k, v.to_string()))).collect();
-    run.into_iter().filter(|kv| !base.contains(kv)).chain(reset).collect()
+    // An element that lists families of its own says which face they name, though its base says the same.
+    let families = run.iter().any(|kv| kv.0 == "font-family" && !base.contains(kv));
+    run.into_iter().filter(|kv| !base.contains(kv) || (families && kv.0 == FACE)).chain(reset).collect()
 }
 
 /// The initial value of an inherited property a run may leave unset (decorations can't be undone

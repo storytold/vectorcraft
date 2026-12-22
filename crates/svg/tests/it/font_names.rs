@@ -4,7 +4,7 @@
 
 use craft_geom::Point;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
-use vectorcraft_svg::{CssOptions, ExportOptions, Profile, css_rules, export_full, import};
+use vectorcraft_svg::{CssOptions, ExportOptions, Profile, Styling, css_rules, export_full, import};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{FamilyStyle, family_style, named_copy};
 
@@ -117,6 +117,89 @@ fn quoted_legacy_names_round_trip() {
     let o = export_full(&doc(FAMILY, &styles).0, &ExportOptions::default(), None);
     assert!(o.warnings.is_empty(), "{:?}", o.warnings);
     assert_eq!(read_back(&o.svg), styles.map(|s| (FAMILY.to_string(), s.to_string())), "{}", o.svg);
+}
+
+/// Type whose face isn't installed opens in the family and style it had, whatever the face's own
+/// names look like, with its family installed or not, in each way styles are written. A run the
+/// family's name alone gives, after one with names of its own, keeps its style.
+#[test]
+fn a_missing_face_keeps_the_family_and_style_it_was_exported_with() {
+    let face = |style, legacy, postscript, weight| FamilyStyle { style, legacy: (legacy, "Regular"), postscript, weight, italic: false };
+    install(
+        "Heretest Sans",
+        &[
+            face("Bulky Cut", "Heretest, Bulky's", "HeretestSans-BulkyCut", 400),
+            face("Skinny", "Heretest, Skinny's\\Face", "HeretestSans-Skinny", 400),
+            face("Black", "Heretest Sans Black", "HeretestSans-Black", 900),
+        ],
+    );
+    install("Parttest Sans", &[face("Bulky Cut", "Parttest, Bulky's", "ParttestSans-BulkyCut", 400)]);
+    let styles = ["Skinny", "Bulky Cut", "Black"];
+    let (mut d, ids) = doc("Heretest Sans", &styles[..1]);
+    let NodeKind::Text(t) = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("text") };
+    for style in &styles[1..] {
+        let mut run = t.runs[0].clone();
+        run.style.font_style = (*style).into();
+        t.runs.push(run);
+    }
+    for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+        let svg = export_full(&d, &ExportOptions { styling, ..Default::default() }, None).svg;
+        for start in ["Heretest", "Parttest", "Gonetest"] {
+            // The same file, from a machine with other fonts.
+            let svg = svg.replace("Heretest", start);
+            let mut found = vec![];
+            import(&svg).unwrap().walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())));
+                }
+            });
+            assert_eq!(found, styles.map(|s| (format!("{start} Sans"), s.to_string())), "{svg}");
+        }
+    }
+}
+
+/// What export says of a face's names is read only with the list it was written for, and when the
+/// first of them is only another face's of the family, which shares it.
+#[test]
+fn what_export_says_of_a_face_goes_with_its_list() {
+    let face = |style, legacy, postscript| FamilyStyle { style, legacy, postscript, weight: 400, italic: true };
+    install("Sharetest Sans", &[face("Skinny Slant", ("Sharetest Sans Skinny", "Italic"), "SharetestSans-SkinnySlant")]);
+    install("Sharetest Other", &[face("Slant", ("Sharetest Other", "Italic"), "SharetestOther-Slant")]);
+    for (list, said, family, style) in [
+        (
+            "'Sharetest Sans Skinny', SharetestSans-Skinny, 'Sharetest Sans'",
+            "'Sharetest Sans Skinny', 'Sharetest Sans', 'Skinny'",
+            "Sharetest Sans",
+            "Skinny",
+        ),
+        ("'Sharetest Other', SaidSans-X, 'Said Sans'", "'Sharetest Other', 'Said Sans', 'X'", "Sharetest Other", "Regular"),
+        ("'Said Names', SaidSans-X, 'Said Sans'", "'Said Names', 'Said Sans'", "Said Names", "Regular"),
+    ] {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{list}" data-vc-face="{said}">A</text></svg>"#);
+        assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{list}");
+    }
+    for (list, family, style) in [
+        ("'Edited Names', EditedSans-X, 'Edited Sans'", "Edited Sans", "Skinny Cut"),
+        ("'Another Font', EditedSans-X, 'Edited Sans'", "Another Font", "Regular"),
+        ("'Another Font', serif", "Another Font", "Regular"),
+        ("'Edited Sans', serif", "Edited Sans", "Regular"),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="{list}" data-vc-face="'Edited Names', 'Edited Sans', 'Skinny Cut'">A</text></svg>"#
+        );
+        assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{list}");
+    }
+}
+
+/// A legacy family name that CSS reads as a word of its own is quoted, and leads back to the face.
+#[test]
+fn a_legacy_name_that_is_a_css_word_is_quoted() {
+    const FAMILY: &str = "Keywordtest Sans";
+    let face = |style, legacy, postscript| FamilyStyle { style, legacy: (legacy, "Regular"), postscript, weight: 400, italic: false };
+    install(FAMILY, &[face("Inline", "initial", "KeywordtestSans-Inline"), face("Block", "Keywordtest Sans Block", "KeywordtestSans-Block")]);
+    assert_eq!(css(FAMILY, "Inline"), (format!("'initial', KeywordtestSans-Inline, '{FAMILY}', sans-serif"), None, vec![]));
+    let o = export_full(&doc(FAMILY, &["Inline"]).0, &ExportOptions::default(), None);
+    assert_eq!(read_back(&o.svg), [(FAMILY.to_string(), "Inline".to_string())], "{}", o.svg);
 }
 
 /// A family whose styles CSS words tell apart is written by its own name alone, though each face

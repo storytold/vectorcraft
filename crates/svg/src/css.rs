@@ -166,9 +166,14 @@ fn generic_fallback(family: &str) -> &'static str {
 
 /// A family name in a `font-family` list. Only a plain identifier (no leading digit) can be written
 /// bare; anything else is quoted, with `\`, `'` and line breaks, which would otherwise end the
-/// string early, escaped.
-fn family_css(family: &str) -> String {
-    let bare = family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
+/// string early, escaped. A name that CSS gives a meaning of its own (`initial`) is quoted too: bare,
+/// it would make the list invalid. So is a generic family's (`serif`) unless type asks for that
+/// generic family (`generic`), as a face's own name can read the same.
+fn family_css(family: &str, generic: bool) -> String {
+    const CSS_WIDE: [&str; 7] = ["inherit", "initial", "unset", "revert", "revert-layer", "revert-rule", "default"];
+    let reserved = CSS_WIDE.iter().any(|word| family.eq_ignore_ascii_case(word)) || (!generic && vectorcraft_text::is_generic_family(family));
+    let bare = !reserved
+        && family.chars().next().is_some_and(|c| !c.is_ascii_digit() && c != '-')
         && family.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'));
     if bare { family.to_string() } else { craft_svg::simple_css::quote_css_string(family, '\'') }
 }
@@ -180,7 +185,8 @@ fn family_css(family: &str) -> String {
 /// (`"wght" 650`), and the `wdth` setting is `font-stretch` too ([`font_stretch`]).
 pub(crate) fn font_props(st: &CharStyle, face: &FaceNames, len: &dyn Fn(f64) -> String) -> Props {
     let mut p = Props::new();
-    let families: Vec<String> = face.families.iter().map(|f| family_css(f)).collect();
+    let generic = vectorcraft_text::is_generic_family(&st.font_family);
+    let families: Vec<String> = face.families.iter().map(|f| family_css(f, generic)).collect();
     p.push(("font-family", format!("{}{}", families.join(", "), generic_fallback(&st.font_family))));
     p.push(("font-size", len(st.size * st.v_scale / 100.0)));
     match face.weight {
@@ -924,6 +930,16 @@ mod tests {
         assert!(family("a\"b").starts_with("'a\"b'"));
         assert!(family("a(b").starts_with("'a(b'"));
         assert!(family("Arial").starts_with("Arial,"));
+    }
+
+    /// A word CSS gives a meaning of its own is quoted as a font's name; type that asks for a
+    /// generic family names it bare.
+    #[test]
+    fn font_names_that_are_css_words_are_quoted() {
+        assert_eq!(family_css("serif", false), "'serif'");
+        assert_eq!(family_css("Revert-Layer", false), "'Revert-Layer'");
+        assert_eq!(family("monospace"), "monospace");
+        assert!(family("Initial").starts_with("'Initial',"), "{}", family("Initial"));
     }
 
     #[test]
