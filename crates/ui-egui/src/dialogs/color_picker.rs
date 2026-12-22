@@ -911,7 +911,8 @@ fn finish(
         // through the profiles of the script's document instead.
         (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk, profiles }) => {
             let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
-            let picked = if untouched { *given } else { script_pick(&r.picked, *cmyk, profiles) };
+            let swatch = r.swatch.and_then(|picked| open.view.get(picked.library)?.1.get(picked.index)?.paint.color());
+            let picked = swatch.unwrap_or_else(|| if untouched { *given } else { script_pick(&r.picked, *cmyk, profiles) });
             app.session.script_answer(DialogAnswer::ColorPicker(Some(picked)));
         }
         (_, Target::Script { .. }) => {
