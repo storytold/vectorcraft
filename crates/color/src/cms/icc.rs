@@ -173,6 +173,10 @@ impl IccProfile {
         if self.source.is_empty() { encode(&self.profile) } else { Ok(self.source.clone()) }
     }
 
+    pub(super) fn matches_source_bytes(&self, bytes: &[u8]) -> bool {
+        if self.source.is_empty() { self.bytes().is_ok_and(|encoded| encoded == bytes) } else { self.source == bytes }
+    }
+
     pub(super) fn identity(&self) -> &str {
         self.identity.get_or_init(|| {
             let digest = if self.source.is_empty() { encode(&self.profile).map(Sha256::digest) } else { Ok(Sha256::digest(&self.source)) };
