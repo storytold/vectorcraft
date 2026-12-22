@@ -605,13 +605,17 @@ fn point_type_with_gaps_indents_and_vertical_type_turns_into_block() {
 }
 
 /// Block keeps point type that ends in typed spaces where it was drawn: its frame holds the line
-/// without the spaces, as the room it needs is measured.
+/// without the spaces, as the room it needs is measured. Negative tracking with no spaces after
+/// it keeps the line where it is aligned, too.
 #[test]
 fn point_type_that_ends_in_spaces_turns_into_block_where_it_was() {
-    for justify in ["center", "right"] {
+    for (words, tracking, align) in
+        [("Zorbin    ", 0, "center"), ("Zorbin    ", 0, "right"), ("Zorbin  ", -100, "center"), ("Zorbin", -100, "center"), ("Zorbin", -100, "right")]
+    {
+        let justify = format!("{words:?} {align} at tracking {tracking}");
         let mut s = session();
-        let id = point(&mut s, "Zorbin    ", json!({}));
-        s.execute("text.setStyle", &json!({"ids": [id], "justify": justify})).unwrap();
+        let id = point(&mut s, words, json!({}));
+        s.execute("text.setStyle", &json!({"ids": [id], "justify": align, "tracking": tracking})).unwrap();
         let before = line_start(&text(&s, id), 0);
         s.execute("type.dynamicText", &json!({"on": true})).unwrap();
         let t = text(&s, id);

@@ -855,9 +855,16 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // A horizontal right-to-left list paragraph has its indents mirrored, as the layout sets them.
     let mirror = line.rtl && !t.vertical && para.list.is_some();
     let (left, right) = if mirror { (para.right_indent, start_indent) } else { (start_indent, para.right_indent) };
-    // The spaces typed at the line's end (a negative `trailing`) are left out, as `needed_room`
-    // leaves them out of the room: the frame is placed by the line as it is drawn.
-    let (lo, hi) = (line.x0 - left, line.x1 - line.trailing.max(0.0) + right);
+    // Spaces typed at the line's end, with no tab among them, count in its alignment (a negative
+    // `trailing`). They are left out, as `needed_room` leaves them out of the room: the frame is
+    // placed by the line as it is drawn. Any other line is placed as it is aligned, by its signed
+    // `trailing` (negative tracking after its last character).
+    let plain = t.plain_text();
+    let ending = plain.get(line.start..line.end).unwrap_or_default().trim_end_matches(['\n', '\u{2028}']);
+    let blanks = &ending[ending.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}' | '\u{2002}'..='\u{200B}')).len()..];
+    let typed = !blanks.is_empty() && !blanks.contains('\t') && line.trailing < 0.0;
+    let spaces = if typed { (-line.trailing).max(0.0) } else { 0.0 };
+    let (lo, hi) = (line.x0 - left, line.x1 - if typed { 0.0 } else { line.trailing } + right);
     let top = lay.lines.iter().map(|l| l.baseline - l.ascent).fold(first.baseline - first.ascent, f64::min);
     let bottom = lay.lines.iter().map(|l| l.baseline + l.descent).fold(top, f64::max);
     if ![lo, hi, top, bottom, room].iter().all(|v| v.is_finite()) {
@@ -869,7 +876,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
     // Area type counts those spaces as far as the frame has room, which moves a centred or
     // right-aligned line back by its share of them: the frame moves on by as much.
-    let counted = (-line.trailing).max(0.0).min((room - (hi - lo)).max(0.0));
+    let counted = spaces.min((room - (hi - lo)).max(0.0));
     let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
     let sl = sl - back;
     let frame = |depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
@@ -1003,7 +1010,9 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             t.kind = TextKind::Point;
             // Area type counts the spaces typed at a line's end only as far as its frame has room,
             // point type counts all of them: the origin moves by its share of what the frame left
-            // out, so the first line stays where it was.
+            // out, so the first line stays where it was. Point type has one origin, so a later line
+            // whose frame had room for fewer of its typed spaces than it has still moves by its
+            // share of the rest.
             let ox = match (lay.lines.first(), vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.first()) {
                 (Some(area), Some(point)) if area.trailing < 0.0 || point.trailing < 0.0 => {
                     let left_out = area.trailing - point.trailing;
