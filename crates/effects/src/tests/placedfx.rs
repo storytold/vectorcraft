@@ -118,6 +118,24 @@ fn a_long_move_takes_the_scale_of_the_placement() {
     assert_eq!((back["moveH"].as_f64(), back.get("moveMap")), (Some(6.0e6), None));
 }
 
+/// A move that the file's own map takes past the largest reach is limited in the file, and the
+/// placement scales and turns the limited move.
+#[test]
+fn a_move_limited_in_the_file_takes_the_placement() {
+    let file = json!({"moveH": 1.0e7, "moveV": 400, "moveMap": [200, 0, 0, 1]});
+    let moved = |p: &Value| transform_affine(Rect::ZERO, p, 0).translation();
+    assert_eq!(moved(&file), craft_geom::Vec2::new(1.0e9, 400.0));
+    let half = Affine::scale(0.5);
+    let once = placed(file.clone(), half);
+    assert_eq!(moved(&once), craft_geom::Vec2::new(5.0e8, 200.0));
+    assert_eq!(moved(&placed(once, half)), craft_geom::Vec2::new(2.5e8, 100.0), "placed again");
+    let quarter = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(moved(&placed(file.clone(), quarter)), craft_geom::Vec2::new(-400.0, 1.0e9));
+    // Small enough, the limited move becomes plain values.
+    let small = placed(file, Affine::scale(1.0 / 1024.0));
+    assert_eq!((small["moveH"].as_f64(), small["moveV"].as_f64(), small.get("moveMap")), (Some(976_562.5), Some(0.390625), None));
+}
+
 /// A map for the move that a file brings gives a finite move, or none when it is not a map.
 #[test]
 fn a_move_map_from_a_file_is_limited() {

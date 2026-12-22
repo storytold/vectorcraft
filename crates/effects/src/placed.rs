@@ -285,15 +285,27 @@ fn set_params<const N: usize>(e: &mut Effect, values: [(&str, f64); N]) {
 /// reflects the placed art as it did the art of the file ([`Turn::placed`]), about the point that
 /// its reference point is placed at, and its move takes `moves`. A random move that turns, and one
 /// longer than the effect takes once placed, keep the file's values and take `moves` as their
-/// [`crate::distort::MOVE_MAP`].
+/// [`crate::distort::MOVE_MAP`]. A move that the file's own map takes past the largest reach
+/// follows as the file draws it, except a random one, whose limit then applies once placed.
 fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
     let p = crate::merged_params(&e.id, &e.params);
     let num = |key, default| crate::util::num(&p, key, default);
     let flag = |key| crate::util::flag(&p, key, false);
     let random = flag("random");
-    let offset = crate::distort::move_values(&p);
+    let mut offset = crate::distort::move_values(&p);
+    let mut map = moves;
     // Art placed in a file that is itself placed can have a map already.
-    let map = crate::distort::move_map(&p).map_or(moves, |inner| moves * inner);
+    if let Some(inner) = crate::distort::move_map(&p) {
+        let drawn = crate::distort::mapped_move(inner, offset);
+        if random || drawn.to_point() == inner * offset.to_point() {
+            map = moves * inner;
+        } else {
+            // The file draws the move at the largest reach: the placement takes that move.
+            let long = crate::distort::MAX_REACH / crate::distort::MAX_MOVE;
+            offset = drawn / long;
+            map = moves * Affine::scale(long);
+        }
+    }
     let to = map * offset.to_point();
     let fits = to.x.abs().max(to.y.abs()) <= crate::distort::MAX_MOVE;
     let [xx, xy, yx, yy, _, _] = map.as_coeffs();
