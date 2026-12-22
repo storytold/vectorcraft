@@ -1260,6 +1260,7 @@ impl Session {
 }
 
 /// [`render`]'s `rich_black` for the command `cmd`: `richBlack` of `p`, else the `blackOutput` preference.
+/// The exports note the value they used in the journal, so a replay draws black as the first run did.
 fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
     switch_or(p, "richBlack", s.prefs.black_output == "rich", cmd)
 }
@@ -1267,6 +1268,7 @@ fn rich_black(s: &Session, p: &Value, cmd: &str) -> Result<bool> {
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let settings = s.web_settings(p).map_err(|e| bad(C, e))?;
     let rich = rich_black(s, p, C)?;
+    s.note_journal("richBlack", json!(rich));
     let st = s.doc()?;
     let selected = super::slices::selected_slices(&st.doc, &st.selection);
     let path = str_param(p, "path").filter(|p| !p.trim().is_empty());
@@ -1376,6 +1378,7 @@ fn shown(s: &mut Session, settings: &WebSettings, p: &Value, cmd: &str, count_im
         Some(v) => Some(v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`slice` is a slice number from `slice.list`"))?),
     };
     let rich = rich_black(s, p, cmd)?;
+    s.note_journal("richBlack", json!(rich));
     let st = s.doc()?;
     let doc = &st.doc;
     let (r, warnings) = render_with_warnings(|| render(doc, settings, rich)).map_err(|e| bad(cmd, e))?;

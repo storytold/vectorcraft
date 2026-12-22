@@ -18186,6 +18186,8 @@ Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Bla
 dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
 `document.exportForWeb`, `document.exportForWeb.preview`, `document.exportForWeb.saveColorTable` or
 `webExport.optimizeToFileSize`; it is not one of the settings that `webExport.settings` and the presets keep.
+A recorded `document.exportForWeb` or `document.exportForWeb.saveColorTable` step holds the `richBlack` value the call
+used, so it writes the same black after the preference changes.
 
 With `transparency` on, `transparencyDither` sets how GIF and PNG-8 treat partly transparent pixels: `none` (the
 default) makes the pixels under half opacity transparent and keeps the others; `diffusion`, `pattern` and `noise` make

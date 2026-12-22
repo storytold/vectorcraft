@@ -557,6 +557,31 @@ fn black_output_rich_draws_pure_cmyk_black_as_rgb_black() {
     }
 }
 
+/// `document.exportForWeb` and `document.exportForWeb.saveColorTable` record the `richBlack` they
+/// used, so a replay writes the same file after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_keeps_the_black_output_the_export_used() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    for id in ["document.exportForWeb", "document.exportForWeb.saveColorTable"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, json!({"format": "gif"}));
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, json!({"format": "gif"})), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            // A value the call gives is recorded as given.
+            run(&mut s, id, json!({"format": "gif", "richBlack": rich}));
+            assert_eq!(s.journal.last().unwrap().1["richBlack"], rich, "{id}");
+        }
+    }
+}
+
 #[test]
 fn image_size_region_and_metadata() {
     let mut s = two_colours();
