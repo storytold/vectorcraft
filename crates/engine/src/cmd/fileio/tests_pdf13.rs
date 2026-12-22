@@ -342,6 +342,79 @@ fn a_selected_pdf13_page_keeps_the_flattener_raster_fringe() {
     }
 }
 
+/// A 551 × 551 pt document with `paths` in paint order, filled black without a stroke, the last
+/// one at 50% opacity, or with `faded`, filled with a gradient that fades out.
+fn see_through_over(paths: Vec<craft_geom::PathData>, faded: bool) -> Session {
+    use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 551, "height": 551})).unwrap();
+    s.edit("Add Paths", |doc, _| {
+        let layer = doc.default_layer().unwrap();
+        let last = paths.len() - 1;
+        for (i, path) in paths.into_iter().enumerate() {
+            let clear = GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) };
+            let fading = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), clear]);
+            let fill = if faded && i == last { Paint::Gradient(Box::new(GradientPaint::new(fading))) } else { Paint::solid(Color::BLACK) };
+            let mut n = Node::path(doc.alloc_id(), path, Appearance::basic(fill, Paint::None, 0.0));
+            n.opacity = if i == last && !faded { 0.5 } else { 1.0 };
+            doc.insert(Some(layer), i, n).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// The 1,100 bars across a page and the 1,100 down it have 4,840,000 pairs of edges with
+/// overlapping bounds, more than an arrangement is built from (4,194,304), so the group has no
+/// regions. Its image is opaque and clipped to the bars' outlines.
+#[test]
+fn art_too_complex_to_divide_is_an_opaque_clipped_image_without_a_soft_mask() {
+    use craft_geom::{PathData, shapes};
+
+    let bars = |across: bool| {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            let r = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+            shapes::rectangle(r).subpaths
+        };
+        PathData::new((0..1100).flat_map(bar).collect())
+    };
+    for (format, faded) in [
+        (json!({"compatibility": "1.3"}), false),
+        (json!({"compatibility": "1.3"}), true),
+        (json!({"standard": "pdfX1a"}), false),
+        (json!({"standard": "pdfX1a"}), true),
+    ] {
+        let mut s = see_through_over(vec![bars(true), bars(false)], faded);
+        let mut p = format.clone();
+        p["preserveEditing"] = json!(false);
+        p["flattener"] = json!({"lineArtPpi": 72, "gradientPpi": 72});
+        let (pdf, warnings) = export(&mut s, p);
+        assert_eq!(transparency(&pdf), Vec::<&str>::new(), "{format}, faded {faded}");
+        assert!(String::from_utf8_lossy(&pdf).contains("/Subtype/Image"), "{format}, faded {faded}: the bars are an image");
+        assert_eq!(warnings.iter().any(|w| w == crate::cmd::flatten::GRADIENTS_RASTERIZED), faded, "{format}: {warnings:?}");
+    }
+}
+
+/// A line's fill has no area, so there is nothing to divide into regions and nothing to draw: the
+/// file has no image, and the square away from the line stays.
+#[test]
+fn a_half_opaque_fill_without_an_area_leaves_no_soft_mask() {
+    use craft_geom::{PathData, Point, SubPath, shapes};
+
+    let square = shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0));
+    let line = PathData::single(SubPath::polyline(&[Point::new(200.0, 200.0), Point::new(300.0, 260.0)], false));
+    let mut s = see_through_over(vec![square, line], false);
+    let (pdf, _) = export(&mut s, json!({"compatibility": "1.3", "preserveEditing": false, "flattener": {"lineArtPpi": 72}}));
+    assert_eq!(transparency(&pdf), Vec::<&str>::new());
+    assert!(!String::from_utf8_lossy(&pdf).contains("/Subtype/Image"));
+    let read = vectorcraft_pdf::import(&pdf).unwrap();
+    assert!(render(&read).pixel(30, 30)[..3].iter().max().is_some_and(|v| *v < 60), "the square stays");
+}
+
 #[test]
 fn pdf_1_3_files_flatten_without_alpha_whatever_the_options() {
     let mut s = session();

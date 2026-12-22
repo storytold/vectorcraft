@@ -9,7 +9,7 @@ use super::analysis::{
     OutlineOutput, Scratch, effects_source, finite, flatten_groups, has_effects, live_clip_region, masked, outline_text_in_place,
     outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, reach, shows_transparent_tiles,
 };
-use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
+use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, grown_clip, smooth_region};
 use super::options::FlattenOptions;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
@@ -317,6 +317,7 @@ fn plan_keeping(
             let plain = shown(&plain);
             flatten_group(&plain.iter().collect::<Vec<_>>(), o, cmyk)
         });
+        vectorcraft_doc::cancel::check()?;
         let Some((flat_regions, mut area)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed.
@@ -363,7 +364,10 @@ fn plan_keeping(
                                 continue;
                             }
                             let part_outline = shapes::rectangle(part);
-                            let hit = po::boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, po::BoolOp::Intersect);
+                            // An outline too complex to intersect counts as covering the page's part.
+                            let op = po::BoolOp::Intersect;
+                            let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
+                                .unwrap_or(part_outline);
                             if po::area(&hit, FillRule::NonZero) > 1e-6 {
                                 a.undecoded.push(hit);
                                 break;
@@ -753,7 +757,7 @@ fn groups(
 ) -> Result<Vec<Vec<usize>>> {
     // An image clipped to its regions, opaque over white, reaches a pixel past them; a group's
     // image is no larger than the art it overlaps, so its pixels are no wider than this.
-    let opaque_edge = o.no_transparency.is_some() && o.clip_complex_regions && !o.preserve_alpha;
+    let opaque_edge = o.clips_opaque_images();
     let ppi = o.line_art_ppi.min(o.gradient_ppi).max(1.0);
     let extent = |ids: &mut dyn Iterator<Item = usize>| ids.filter_map(|i| reaches[i].filter(finite)).reduce(|a, b| a.union(b)).unwrap_or_default();
     // Where the widest such pixel is wider than the margins of two reaches, objects that close
@@ -923,7 +927,12 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         Some(limit) => po::regions_within(&b.shapes, limit).map_or((vec![], true), |r| (r, false)),
         None => (po::regions(&b.shapes), false),
     };
-    // An arrangement that failed (degenerate geometry) leaves only rasterizing.
+    // An arrangement that failed (degenerate or too complex geometry) leaves only rasterizing. An
+    // opaque image is then clipped to the art's outlines, and art without an area paints nothing.
+    let silhouette = (regions.is_empty() && o.clips_opaque_images()).then(|| b.silhouette(&elems));
+    if silhouette.as_ref().is_some_and(PathData::is_empty) {
+        return Some((vec![], None));
+    }
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
@@ -972,8 +981,10 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
         }
     }
     let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
-    let paths: Vec<Vec<PathData>> = (0..b.shapes.len()).map(|i| b.gradients(i)).collect();
-    let gradients = if all {
+    let paths: Vec<Vec<PathData>> = if silhouette.is_some() { vec![] } else { (0..b.shapes.len()).map(|i| b.gradients(i)).collect() };
+    let gradients = if silhouette.is_some() {
+        b.gradient_extents()
+    } else if all {
         paths.into_iter().flatten().filter(|p| po::area(p, FillRule::NonZero) > 1e-6).collect()
     } else {
         complex
@@ -993,7 +1004,8 @@ fn flatten_group(plain: &[&Node], o: &FlattenOptions, cmyk: bool) -> Option<(Reg
             .collect()
     };
     let area = raster_rect.map(|rect| {
-        let clip = o.clip_complex_regions.then(|| PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect()));
+        let of_regions = || PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect());
+        let clip = silhouette.or_else(|| o.clip_complex_regions.then(of_regions));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
         Area { rect, ppi, clip: clip.filter(|c| !c.is_empty()), whole: all, gradients, undecoded: vec![], undecoded_anywhere: false }
     });
@@ -1317,7 +1329,7 @@ fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;
     let rect = rect.inflate(px, px);
-    let clip = clip.map(|c| Some(po::offset_path(&c, px, po::Join::Miter, 4.0)).filter(|g| !g.is_empty()).unwrap_or(c));
+    let clip = clip.map(|c| grown_clip(c, px));
     let region = Rect::new(
         rect.x0,
         rect.y0,
