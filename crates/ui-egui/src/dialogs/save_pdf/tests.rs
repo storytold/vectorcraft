@@ -671,8 +671,11 @@ fn a_dialog_opened_with_tagged_writes_a_tagged_pdf() {
         (json!({"path": "/tmp/t.pdf", "tagged": false}), false),
         (json!({"path": "/tmp/t.pdf"}), false),
     ] {
+        let files = written.borrow().len();
         app.run("ui.savePdfDialog", given.clone()).unwrap();
         confirm(&mut app);
+        assert!(!is_open(&app), "{given}: closes after saving");
+        assert_eq!(written.borrow().len(), files + 1, "{given}: writes one file");
         assert_eq!(last_has_tags(&written), tags, "{given}");
     }
     app.run("ui.savePdfDialog", json!({"path": "/tmp/t.pdf", "tagged": true})).unwrap();
