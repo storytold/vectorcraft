@@ -125,7 +125,7 @@ pub fn context_items(app: &VectorcraftApp) -> Vec<Node> {
         if vectorcraft_engine::can_create_outlines(&app.session) {
             v.push(c("Create Outlines", "type.createOutlines"));
         }
-        if enabled(app, "type.retype") {
+        if enabled(app, "type.retypeFonts") {
             v.push(c("Retype", "ui.retype"));
         }
         // The paragraphs of the selected type, or those the Type tool's selection touches.
