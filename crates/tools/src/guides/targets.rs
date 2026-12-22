@@ -2351,9 +2351,9 @@ impl Targets {
     /// Spacing Guides for the resize `to` at the scale `n`: on each page axis (x, y) not already
     /// `lined_up`, the dragged edge goes where it leaves equal gaps. A proportional resize has one
     /// scale for both axes, so the first axis lined up or spaced sets it. Returns the scale, and
-    /// for each axis spaced (`true`: x) the equal gaps.
-    fn space_resize(&self, to: &Resize, mut n: [f64; 2], lined_up: [bool; 2], tol: f64) -> ([f64; 2], Vec<(bool, Vec<[f64; 3]>)>) {
-        let mut spaced: Vec<(bool, Vec<[f64; 3]>)> = vec![];
+    /// the axes spaced.
+    fn space_resize(&self, to: &Resize, mut n: [f64; 2], lined_up: [bool; 2], tol: f64) -> ([f64; 2], Vec<SpacedAxis>) {
+        let mut spaced: Vec<SpacedAxis> = vec![];
         for (page_x, taken) in [(true, lined_up[0]), (false, lined_up[1])] {
             if taken || (to.proportional && (lined_up.contains(&true) || !spaced.is_empty())) {
                 continue;
@@ -2407,6 +2407,9 @@ impl Targets {
         self.spacing_shift(r, page_x, tol, Some(moves_min), Some(&fits))
     }
 }
+
+/// The equal gaps of a page axis that a resize spaced (`true`: x).
+type SpacedAxis = (bool, Vec<[f64; 3]>);
 
 /// A resize of the box `bx` by `handle` about `origin`, whose `edges` line up in its place
 /// ([`Targets::snap_scale_edges`]). A scale is one along the box's own x and y.
