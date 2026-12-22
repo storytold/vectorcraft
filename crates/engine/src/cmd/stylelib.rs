@@ -278,35 +278,41 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<Vec<(String, bool)>> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
-    let existing: Vec<Option<String>> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
-    // Restore the names reused styles already reference before assigning brushes to new styles.
-    for (style, name) in picked.iter().zip(&existing) {
-        let Some(have) = name.as_deref().and_then(|name| d.graphic_style(name)) else { continue };
-        brushes.restore(have);
-        for (pattern, kept) in style.patterns().zip(have.patterns()) {
-            if lib.patterns.iter().any(|p| p.name == pattern)
-                && let Some(tile) = d.pattern(kept)
-            {
-                brushes.restore_tile(&tile.art);
+    let (existing, mut renamed) = loop {
+        let previous = brushes.count();
+        let existing: Vec<_> = picked.iter().map(|g| reusable_plain_style(d, lib, &brushes, g)).collect();
+        // Restore the names reused styles already reference before assigning brushes to new styles.
+        for (style, name) in picked.iter().zip(&existing) {
+            let Some(have) = name.as_deref().and_then(|name| d.graphic_style(name)) else { continue };
+            brushes.restore(have);
+            for (pattern, kept) in style.patterns().zip(have.patterns()) {
+                if lib.patterns.iter().any(|p| p.name == pattern)
+                    && let Some(tile) = d.pattern(kept)
+                {
+                    brushes.restore_tile(&tile.art);
+                }
             }
         }
-    }
-    // Restore brushes in matching tiles and record the tiles for adoption.
-    let mut renamed = HashMap::new();
-    for (style, name) in picked.iter().zip(&existing) {
-        if name.is_some() {
-            continue;
-        }
-        for pattern in style.patterns() {
-            if !renamed.contains_key(pattern)
-                && let Some(def) = lib.patterns.iter().find(|p| p.name == pattern)
-                && let Some(tile) = matching_pattern(d, def, &brushes)
-            {
-                brushes.restore_tile(&tile.art);
-                renamed.insert(pattern.to_string(), tile.name.clone());
+        // Restore brushes in matching tiles and record the tiles for adoption.
+        let mut renamed = HashMap::new();
+        for (style, name) in picked.iter().zip(&existing) {
+            if name.is_some() {
+                continue;
+            }
+            for pattern in style.patterns() {
+                if !renamed.contains_key(pattern)
+                    && let Some(def) = lib.patterns.iter().find(|p| p.name == pattern)
+                    && let Some(tile) = matching_pattern(d, def, &brushes)
+                {
+                    brushes.restore_tile(&tile.art);
+                    renamed.insert(pattern.to_string(), tile.name.clone());
+                }
             }
         }
-    }
+        if brushes.count() == previous {
+            break (existing, renamed);
+        }
+    };
     if existing.iter().all(Option::is_some) && !brushes.has_additions() {
         return Ok(existing.into_iter().flatten().map(|name| (name, false)).collect());
     }

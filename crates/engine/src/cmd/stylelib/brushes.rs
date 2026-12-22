@@ -225,6 +225,10 @@ impl Brushes {
         self.ours.len() > self.had
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.ours.len()
+    }
+
     fn add(&mut self, new: Brush) {
         self.plain.push(Some(new.clone()));
         self.ours.push(new);
