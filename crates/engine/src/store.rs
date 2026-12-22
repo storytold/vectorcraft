@@ -209,6 +209,7 @@ pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
 }
 
 /// [`read_capped`] for a regular file the caller checks again through its open handle.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
     let file = open_regular_for_read(path).map_err(|e| e.to_string())?;
     opened(&file)?;
