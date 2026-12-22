@@ -858,6 +858,33 @@ fn a_composite_font_of_an_installed_name_stays_in_its_own_document() {
     assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_none());
 }
 
+/// The missing fonts of a document are the same while a document in front has a composite font of
+/// the name, and a search for them starts.
+#[test]
+fn a_front_documents_composite_font_does_not_hide_a_missing_style_of_another_document() {
+    const NAME: &str = "CF Clash Missing";
+    let (bytes, _, _) = full_roman_file(NAME);
+    install(NAME);
+    let dir = vectorcraft_testkit::TempDir::new("composite-missing-style");
+    let folder = std::fs::canonicalize(&*dir).unwrap();
+    let mut s = session();
+    let user_content = vec![crate::cmd::findfiles::plain(folder.clone())];
+    s.search_rules = Some(crate::cmd::findfiles::Rules { user_content, ..Default::default() });
+    s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Ab", "font": NAME, "style": "Bold"})).unwrap();
+    let listed = |s: &Session| -> Vec<(String, String)> {
+        crate::cmd::fontfiles::missing_fonts(&s.documents()[0].doc).into_iter().map(|f| (f.family, f.style)).collect()
+    };
+    let bold = [(NAME.to_string(), "Bold".to_string())];
+    assert_eq!(listed(&s), bold);
+    open_bytes(&mut s, &bytes);
+    assert!(vectorcraft_text::FontDb::global().composite_font(NAME).is_some(), "the document in front defines it");
+    assert_eq!(listed(&s), bold, "the first document still lacks the style");
+    let folder = crate::cmd::findfiles::plain(folder);
+    let sought = s.execute("text.findFontFiles", &json!({"folder": folder, "fonts": [{"family": NAME, "style": "Bold"}]})).unwrap();
+    assert_eq!((&sought["fonts"][0]["family"], &sought["fonts"][0]["style"]), (&json!(NAME), &json!("Bold")));
+    assert_eq!(sought["fonts"][0]["status"], "substitute", "the installed font has no Bold");
+}
+
 /// The pages of a PDF that File › Place and `clipboard.importPdf` read, and the SVG that
 /// `clipboard.importSvg` reads, are read in the installed fonts they name, also when the front
 /// document has a composite font of such a name.
