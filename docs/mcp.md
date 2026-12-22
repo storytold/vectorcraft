@@ -22682,10 +22682,12 @@ of the largest circle inside its filled area divided by half the width of its ou
 the other key. Each blend measures its keys within a fixed amount of work, shared equally between its pairs of keys
 that make steps. A key with more anchors takes more of that work, and a key whose circle is not measured within its
 share has a ratio of 1. A step has the fill rule of the nearer key, the front one from halfway on. Under the nonzero
-rule, the contours that key has run in its own directions, so its holes stay open and its solid areas stay filled. A
-contour that only the other key has keeps the direction it has there relative to one contour that both keys have: the
-smallest one around it, else the largest one inside it, else the largest one. Sizes are those of the contours'
-bounding boxes in the key that has the extra contour. When both keys' shared contours run the same way as each other,
+rule, the contours that key has run in its own directions. A contour that only the other key has can still fill a hole
+or open one where it overlaps them. It keeps the direction it has in its own key relative to one contour that both
+keys have: the smallest one that holds all of it (they can share edges, and a contour that cuts into it does not
+count), else the largest one it holds in the same way, else the largest one. Sizes are those of the contours' bounding
+boxes in the key that has the extra contour, and outlines are compared to within about a thousandth of the sum of the
+held contour's width and height. When both keys' shared contours run the same way as each other,
 or all run opposite ways, every choice gives the same result; otherwise a pair compares the contours within a fixed
 amount of work, and the extra contours left after that follow the largest shared one. The ring's color and opacity
 go from the fill's to the stroke's, and a gradient follows the gradient rules below, including the pairs of gradient

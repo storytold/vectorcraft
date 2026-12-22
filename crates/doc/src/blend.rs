@@ -46,11 +46,12 @@
 //!   or replaced; then a path whose anchors the keys sit on (`key_anchors`). Steps follow it by
 //!   arc length; Align to Path turns them to its direction.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::sync::Arc;
 
-use craft_geom::kurbo::{CubicBez, ParamCurve, ParamCurveArclen, ParamCurveDeriv};
+use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, ParamCurveNearest, PathSeg};
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint};
@@ -3001,22 +3002,41 @@ struct OwnStart {
 struct KeyOutline {
     path: BezPath,
     bounds: Rect,
-    /// The middles of up to eight of its segments, spread evenly over them.
-    samples: Vec<Point>,
+    /// A thousandth of the sum of the box's width and height.
+    flatness: f64,
+    /// What [`Self::lines`] returns, once it was asked for.
+    lines: OnceCell<Vec<Line>>,
 }
 
 impl KeyOutline {
     fn of(sp: &SubPath) -> Self {
         let data = PathData::new(vec![sp.clone()]);
         let path = data.to_bezpath();
-        let step = path.segments().count().div_ceil(8).max(1);
-        let samples = path.segments().step_by(step).map(|segment| segment.eval(0.5)).collect();
-        Self { bounds: data.bounds().unwrap_or_default(), path, samples }
+        let bounds = data.bounds().unwrap_or_default();
+        let flatness = (bounds.width() + bounds.height()) * 1e-3;
+        Self { path, bounds, flatness, lines: OnceCell::new() }
     }
 
-    /// Whether this contour's box contains `other`'s, up to rounding, and at least half of
-    /// `other`'s samples are inside this contour (a sample on a shared edge can fall on either
-    /// side), or none when `work` does not cover the comparison.
+    /// The contour as straight lines that stay within its flatness of it, none for a contour
+    /// without a size.
+    fn lines(&self) -> &[Line] {
+        self.lines.get_or_init(|| {
+            let mut flat = BezPath::new();
+            if self.flatness > 0.0 {
+                craft_geom::kurbo::flatten(self.path.iter(), self.flatness, |el| flat.push(el));
+            }
+            let drawn = |segment| match segment {
+                PathSeg::Line(line) if line.p0 != line.p1 => Some(line),
+                _ => None,
+            };
+            flat.segments().filter_map(drawn).collect()
+        })
+    }
+
+    /// Whether all of `other` is inside this contour or on it, up to `other`'s flatness, or none
+    /// when `work` does not cover the comparison. Each line of `other` is cut where this contour
+    /// meets it, so the middle of each piece tells which side the whole piece is on. A piece
+    /// outside has to run along this contour ([`Self::runs_near`]).
     fn holds(&self, other: &Self, work: &mut usize) -> Option<bool> {
         use craft_geom::kurbo::Shape as _;
         *work = work.checked_sub(1)?;
@@ -3024,9 +3044,49 @@ impl KeyOutline {
         if !self.bounds.inflate(rounding, rounding).contains_rect(other.bounds) {
             return Some(false);
         }
-        *work = work.checked_sub(self.path.elements().len().saturating_mul(other.samples.len()))?;
-        let inside = other.samples.iter().filter(|p| self.path.winding(**p) != 0).count();
-        Some(!other.samples.is_empty() && inside * 2 >= other.samples.len())
+        let near = other.flatness + rounding;
+        let elements = self.path.elements().len();
+        *work = work.checked_sub(other.path.elements().len())?;
+        for line in other.lines() {
+            *work = work.checked_sub(elements)?;
+            let mut cuts = vec![0.0, 1.0];
+            cuts.extend(self.path.segments().flat_map(|segment| segment.intersect_line(*line)).map(|hit| hit.line_t));
+            cuts.sort_by(f64::total_cmp);
+            for piece in cuts.windows(2).filter(|piece| piece[1] - piece[0] > 1e-9) {
+                *work = work.checked_sub(elements)?;
+                if self.path.winding(line.eval(piece[0].midpoint(piece[1]))) == 0
+                    && !self.runs_near(line.subsegment(piece[0]..piece[1]), near, work)?
+                {
+                    return Some(false);
+                }
+            }
+        }
+        Some(!other.lines().is_empty())
+    }
+
+    /// Whether all of `piece` is on this contour, within `near` at points at most `near` apart, or
+    /// none when `work` does not cover the check. Points between two that are near one straight
+    /// segment are near it too.
+    fn runs_near(&self, piece: Line, near: f64, work: &mut usize) -> Option<bool> {
+        let elements = self.path.elements().len();
+        // The accuracy is of the place along the segment (0 to 1), not a distance.
+        let close = |segment: &PathSeg, p: Point| segment.nearest(p, 1e-7).distance_sq <= near * near;
+        *work = work.checked_sub(elements)?;
+        if self.path.segments().any(|segment| matches!(segment, PathSeg::Line(_)) && close(&segment, piece.p0) && close(&segment, piece.p1)) {
+            return Some(true);
+        }
+        // Not capped: `work` ends the loop.
+        let steps = (piece.p0.distance(piece.p1) / near).ceil().max(2.0);
+        let mut step = 0.0;
+        while step <= steps {
+            *work = work.checked_sub(elements)?;
+            let p = piece.eval(step / steps);
+            if !self.path.segments().any(|segment| close(&segment, p)) {
+                return Some(false);
+            }
+            step += 1.0;
+        }
+        Some(true)
     }
 }
 
@@ -8819,6 +8879,49 @@ mod tests {
         let areas: Vec<f64> = path.subpaths.iter().map(SubPath::area).collect();
         assert!(areas[0] * areas[1] < 0.0, "the small contour turns: {areas:?}");
         assert!(areas[0] * areas[2] > 0.0, "the extra contour follows the large one: {areas:?}");
+    }
+
+    /// A line that a contour's spike comes near in its middle, and that is far from the contour on
+    /// both sides of the spike, is not on it, but a line along two of its segments is.
+    #[test]
+    fn an_outline_checks_a_whole_line_against_its_edge() {
+        let outline =
+            |points: &[(f64, f64)]| KeyOutline::of(&SubPath::new(points.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true));
+        let square = outline(&[(30.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)]);
+        // A notch from x 40 to 60 whose floor has a spike up to just below the square's top side.
+        let spiked = [(20.0, 20.0), (40.0, 20.0), (40.0, 60.0), (50.0, 30.01), (60.0, 60.0), (60.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0)];
+        assert_eq!(outline(&spiked).holds(&square, &mut 1_000_000), Some(false), "the notch cuts into the square beside the spike");
+        let split_side = [(30.0, 30.0), (45.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)];
+        assert_eq!(outline(&split_side).holds(&square, &mut 1_000_000), Some(true), "the same square with a side in two segments");
+    }
+
+    /// A small matched contour with a notch does not hold a contour that the notch cuts into, but
+    /// holds one that only shares edges with it. The notch misses the middle of each side of the
+    /// contour it cuts into.
+    #[test]
+    fn a_notched_matched_contour_holds_only_a_contour_its_notch_does_not_cut() {
+        let outline = |points: &[(f64, f64)]| SubPath::new(points.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(), true);
+        let large = outline(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        let notched = outline(&[(20.0, 20.0), (52.0, 20.0), (52.0, 60.0), (56.0, 60.0), (56.0, 20.0), (80.0, 20.0), (80.0, 80.0), (20.0, 80.0)]);
+        let cut = outline(&[(30.0, 30.0), (70.0, 30.0), (70.0, 70.0), (30.0, 70.0)]);
+        let sharing = outline(&[(20.0, 30.0), (52.0, 30.0), (52.0, 50.0), (20.0, 50.0)]);
+        let key = |subpaths: Vec<SubPath>, appearance: Appearance| {
+            let mut n = Node::path(NodeId(1), PathData::new(subpaths), appearance);
+            if let NodeKind::Path { rule, .. } = &mut n.kind {
+                *rule = FillRule::NonZero;
+            }
+            n
+        };
+        let mut turned = notched.clone();
+        reverse_closed(&mut turned);
+        let filled = key(vec![large.clone(), notched, cut, sharing], Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let stroked = key(vec![large, turned], Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+        let step = Lerp::new(&filled, &stroked, (None, None)).with_rings(true).at(0.75);
+        let (path, ..) = node_path(&step).expect("the step is a path");
+        let areas: Vec<f64> = path.subpaths.iter().map(SubPath::area).collect();
+        assert!(areas[0] * areas[1] < 0.0, "the notched contour turns: {areas:?}");
+        assert!(areas[0] * areas[2] > 0.0, "the contour the notch cuts into follows the large one: {areas:?}");
+        assert!(areas[0] * areas[3] < 0.0, "the contour sharing edges follows the notched one: {areas:?}");
     }
 
     #[test]
