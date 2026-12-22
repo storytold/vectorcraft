@@ -180,10 +180,8 @@ fn apply_count(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selec
     });
 }
 
-/// Spacing, Orientation, easing, Shift and Fill to Stroke as Rings, as `object.blend.info` reports
-/// them; a change runs `object.blend.options`.
-fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+/// Spacing, Orientation, easing and Shift, as `object.blend.info` reports them.
+fn settings(app: &mut VectorcraftApp, ui: &mut Ui, info: &Value) {
     let target = &edit_target(app, ui.ctx());
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
@@ -256,11 +254,6 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
         info["colorShift"].as_f64(),
         selected,
     );
-    let rings = info["rings"].as_bool().unwrap_or(false);
-    let picked = Checkbox::new(Bind::given(rings)).label(tl!("Fill to Stroke as Rings")).show(ui).events.landed().cloned();
-    if let Some(next) = picked.filter(|next| *next != rings) {
-        change = Some(json!({ "rings": next }));
-    }
     if let Some(p) = change {
         app.run("object.blend.options", p).ok();
     }
@@ -291,7 +284,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     action(app, ui, tl!("Make"), "object.blend.make");
     create_spine(app, ui);
     Divider::horizontal().show(ui);
-    FieldGroup::new(tl!("Blend Options")).enabled(blend || selection_len(app) >= 2).show(ui, |ui, _| settings(app, ui));
+    let info = app.session.execute("object.blend.info", &json!({})).unwrap_or_default();
+    let rings = info["rings"].as_bool().unwrap_or(false);
+    let picked = Checkbox::new(Bind::given(rings)).label(tl!("Fill to Stroke as Rings")).show(ui).events.landed().cloned();
+    if let Some(next) = picked.filter(|next| *next != rings) {
+        app.run("object.blend.options", json!({ "rings": next })).ok();
+    }
+    FieldGroup::new(tl!("Blend Options")).enabled(blend || selection_len(app) >= 2).show(ui, |ui, _| settings(app, ui, &info));
     // The button keeps its own name: the label says what it changes.
     Field::new(tl!("Direction:"))
         .side(SideLabel::new().role(FieldLabelRole::Describes))

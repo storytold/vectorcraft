@@ -1205,12 +1205,13 @@ fn smallest_width(path: &PathData) -> f64 {
     let mut far = 1;
     for (i, &start) in hull.iter().enumerate() {
         let edge = hull[(i + 1) % n] - start;
-        let height = |j: usize| edge.cross(hull[j % n] - start).abs();
+        let unit_edge = edge / edge.hypot();
+        let height = |j: usize| unit_edge.cross(hull[j % n] - start).abs();
         // The farthest corner advances around the hull as the edge turns.
         while far < i + n - 1 && height(far + 1) >= height(far) {
             far += 1;
         }
-        width = width.min(height(far) / edge.hypot());
+        width = width.min(height(far));
     }
     width
 }
