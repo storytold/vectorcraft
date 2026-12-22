@@ -2248,6 +2248,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
             s.suggestion = None;
             s.assign_use_names = false;
+            s.live.restart();
         } else {
             let read = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
             let before = std::mem::replace(&mut s, read);
@@ -2262,7 +2263,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         && s.revision != st.revision
     {
         s.revision = st.revision;
-        s.drop_preview();
+        s.preview = None;
+        s.spacing = None;
+        s.live.drawing_changed();
         s.mapped.clear();
         s.checked_format = None;
         if s.audit.as_ref().is_some_and(|(revision, _)| *revision != st.revision) {
@@ -2297,8 +2300,17 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
         Some(rect) => dialog.first_place(rect.min, egui::Align2::LEFT_TOP).overlay(|overlay| overlay.size(rect.size())),
         None => dialog,
     };
-    let mut contents =
-        window::Contents { s: &mut s, state: &mut app.ui, st, picked: picked.len(), active_board, lang, asked: window::Asked::default() };
+    let manual_preview = app.jobs().runs_inline();
+    let mut contents = window::Contents {
+        s: &mut s,
+        state: &mut app.ui,
+        st,
+        picked: picked.len(),
+        active_board,
+        lang,
+        manual_preview,
+        asked: window::Asked::default(),
+    };
     // The settings scroll inside the dialog, so a control that takes the focus scrolls into view.
     let mut measured_width = width;
     let mut measured_rect = fit_rect;
@@ -2328,7 +2340,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             }
         }
     });
-    let window::Asked { action, collection, coverage, mut jump, add, assign } = contents.asked;
+    let window::Asked { preview, action, collection, coverage, mut jump, add, assign } = contents.asked;
     if measured_width != width {
         s.min_dialog_width = measured_width;
         ctx.request_repaint();
@@ -2398,7 +2410,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     apply_collection_action(app, &ctx, collection, open);
     apply_coverage_action(app, &mut s, &ctx, coverage, open);
     if open {
-        live_preview::update(&mut s, app, &ctx);
+        live_preview::update(&mut s, app, &ctx, preview);
     } else {
         app.ui.font_import_pick = None;
         app.ui.font_import_collection = None;

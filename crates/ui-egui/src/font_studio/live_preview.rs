@@ -1,4 +1,4 @@
-//! The Create Font preview, drawn from the settings shown on a job of its own shortly after they change.
+//! The Create Font preview, drawn on request or shortly after the settings change.
 
 use std::sync::Arc;
 
@@ -36,6 +36,8 @@ struct Running {
 pub(super) struct LivePreview {
     /// The settings shown were drawn, or could not be.
     settled: bool,
+    /// An inline preview requested but not yet started.
+    requested: bool,
     /// When the next job starts, on the clock of egui's input.
     due: Option<f64>,
     /// The job still to report, if any.
@@ -49,8 +51,14 @@ pub(super) struct LivePreview {
 }
 
 impl LivePreview {
-    /// Has the settings drawn again, `DELAY` after the last change.
+    /// Marks the settings for another preview.
     pub(super) fn restart(&mut self) {
+        self.requested = false;
+        self.drawing_changed();
+    }
+
+    /// Invalidates the preview while keeping a request waiting for the drawing.
+    pub(super) fn drawing_changed(&mut self) {
         self.settled = false;
         self.due = None;
         if let Some(running) = &mut self.running {
@@ -106,15 +114,17 @@ impl Studio {
     }
 }
 
-/// Starts a job for the settings `studio` shows once they have not changed for [`DELAY`], one job at a time for each drawing.
-pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context) {
+/// Starts one preview job at a time, on request for inline jobs or after [`DELAY`] for background jobs.
+pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::Context, requested: bool) {
     // Color layers and gradients show in the color settings of the last drawing.
     let colors = Some((vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation()));
     if studio.live.colors != colors {
         studio.live.colors = colors;
         studio.live.restart();
     }
-    if studio.live.settled || studio.live.running.is_some() {
+    let inline = app.jobs().runs_inline();
+    studio.live.requested |= inline && requested;
+    if studio.live.running.is_some() || (inline && !studio.live.requested) || (!inline && studio.live.settled) {
         return;
     }
     let Some(state) = app.session.active().filter(|state| studio.uid == Some(state.uid)) else { return };
@@ -124,14 +134,17 @@ pub(super) fn update(studio: &mut Studio, app: &mut VectorcraftApp, ctx: &egui::
         ctx.request_repaint_after_secs(DELAY as f32);
         return;
     }
-    let now = ctx.input(|input| input.time);
-    let due = *studio.live.due.get_or_insert(now + DELAY);
-    if now < due {
-        ctx.request_repaint_after_secs((due - now) as f32);
-        return;
+    if !inline {
+        let now = ctx.input(|input| input.time);
+        let due = *studio.live.due.get_or_insert(now + DELAY);
+        if now < due {
+            ctx.request_repaint_after_secs((due - now) as f32);
+            return;
+        }
     }
     let (uid, revision, doc) = (state.uid, state.revision, state.doc.clone());
     let ticket = Arc::new(());
+    studio.live.requested = false;
     studio.live.running = Some(Running { ticket: ticket.clone(), revision, stale: false });
     let colors = vectorcraft_color::cms::active();
     let settings = studio.preview_settings();
@@ -193,6 +206,80 @@ mod tests {
         assert!(!panel.shows(PICTURE), "nothing is drawn before the job ends");
         draw(&mut panel);
         assert_eq!(error(&panel), None);
+        assert!(panel.shows(PICTURE));
+        assert!(!panel.shows_role("Preview", craft::ui::contract::Role::BUTTON));
+    }
+
+    /// Inline jobs draw only when Preview is pressed.
+    #[test]
+    fn inline_preview_waits_for_the_button() {
+        let mut panel = studio_with_a_clean_glyph();
+        {
+            let mut app = panel.app();
+            let host = craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared());
+            app.host = std::sync::Arc::new(host.jobs(std::sync::Arc::new(craft::host::InlineJobs)).build());
+        }
+        draw(&mut panel);
+        assert!(!panel.shows(PICTURE));
+        assert!(panel.shows_role("Preview", craft::ui::contract::Role::BUTTON));
+
+        panel.click("Preview");
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(panel.shows(PICTURE));
+
+        panel.set_text("Sample", "AA");
+        draw(&mut panel);
+        assert!(panel.shows(PICTURE));
+        assert!(!panel.shows("Font preview AA"));
+
+        panel.click("Preview");
+        crate::background::wait_lookups(&mut panel.app());
+        panel.frame();
+        assert!(panel.shows("Font preview AA"));
+        assert!(!panel.shows(PICTURE));
+    }
+
+    #[test]
+    fn inline_preview_waits_for_a_pending_tool_edit() {
+        use serde_json::json;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        let mut panel = studio_with_a_clean_glyph();
+        {
+            let mut app = panel.app();
+            let host = craft::host::Host::builder(app.host.app().clone()).i18n(crate::i18n::shared());
+            app.host = std::sync::Arc::new(host.jobs(std::sync::Arc::new(craft::host::InlineJobs)).build());
+            // Keep the merge shapes outside the glyph artboard.
+            let ids: Vec<_> = (0..40)
+                .map(|k| app.run("shape.rectangle", json!({"x": 400 + k * 10, "y": 0, "width": 20, "height": 20})).unwrap()["id"].clone())
+                .collect();
+            app.run("select.set", json!({"ids": ids})).unwrap();
+        }
+        draw(&mut panel);
+        {
+            let mut app = panel.app();
+            let view = app.view_info();
+            app.session.select_tool("shapeBuilder", view).unwrap();
+            app.session.pointer(&PointerEvent::new(PointerKind::Move, 415., 10.), view).unwrap();
+            app.session.tool_poll(view, true).unwrap();
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                app.session.pointer(&PointerEvent::new(kind, 415., 10.), view).unwrap();
+            }
+            assert!(app.session.tool_editing());
+        }
+
+        panel.click("Preview");
+        panel.frame();
+        assert!(panel.app().session.tool_editing());
+        assert!(!panel.app().background.looking_up());
+        assert!(!panel.shows(PICTURE));
+
+        let revision = panel.app().session.active().unwrap().revision;
+        panel.app().session.finish_tool_edit().unwrap();
+        assert!(!panel.app().session.tool_editing());
+        assert_ne!(panel.app().session.active().unwrap().revision, revision);
+        draw(&mut panel);
         assert!(panel.shows(PICTURE));
     }
 
@@ -287,7 +374,7 @@ mod tests {
         assert_ne!(studio.uid, app.session.active().map(|state| state.uid));
         studio.live.colors = Some((vectorcraft_color::cms::working_settings(), vectorcraft_color::cms::profiles_generation()));
         studio.live.due = Some(0.);
-        super::update(&mut studio, &mut app, panel.ctx());
+        super::update(&mut studio, &mut app, panel.ctx(), false);
         assert!(studio.live.running.is_none());
     }
 

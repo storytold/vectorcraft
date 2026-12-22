@@ -216,7 +216,9 @@ filled area after rounding to font units.
 4. Enter optional kerning pairs such as `AV -60, To -30` on the **Kerning** tab.
    Enter sample text to see the compiled outlines and pair adjustments. The
    preview follows each change of the settings and the drawing after a short
-   wait. A drag in progress is drawn when it ends. The preview works with an
+   wait when jobs run on worker threads. A drag in progress is drawn when it ends.
+   When jobs run inline, such as on the web, click **Preview** to draw the sample again.
+   The last picture stays until then. The preview works with an
    empty family name, while **Check** and **Export** need one. When the font
    cannot be built, the preview keeps the last picture and shows the error.
    **Suggest Kerning** estimates adjustments for adjacent glyphs in the first

@@ -90,6 +90,8 @@ pub(super) struct Scrolled {
 /// What the user asked for in a frame. The window does it once its layout ends.
 #[derive(Default)]
 pub(super) struct Asked {
+    /// Whether to draw the preview.
+    pub(super) preview: bool,
     /// The font action to run.
     pub(super) action: Option<&'static str>,
     /// Whether to accept the collection choice.
@@ -118,6 +120,8 @@ pub(super) struct Contents<'a> {
     pub(super) active_board: Option<&'a vectorcraft_doc::Artboard>,
     /// The language of the window.
     pub(super) lang: crate::i18n::Lang,
+    /// Whether preview jobs run inline.
+    pub(super) manual_preview: bool,
     /// The actions requested in this frame.
     pub(super) asked: Asked,
 }
@@ -220,6 +224,9 @@ impl Contents<'_> {
         });
         if self.s.sample != before {
             self.s.settings_changed();
+        }
+        if self.manual_preview && Button::new(self.tr("Preview")).show(ui).clicked() {
+            self.asked.preview = true;
         }
         self.preview(ui);
         self.tabs(ui);
@@ -844,7 +851,7 @@ impl Contents<'_> {
                 s.export_format = Some(*picked);
             }
             if Button::new(tr("Export")).variant(Variant::PRIMARY).show(ui).clicked() {
-                *action = Some(format);
+                *action = Some(s.export_format.unwrap_or(EXPORTS[0]));
             }
         };
         if narrow {
