@@ -268,8 +268,10 @@ fn a_long_clipping_path_far_along_a_page_stays_whole_in_early_files() {
         d.artboards[0].rect = artboard;
         for (version, whole) in [("1.4", 1), ("1.7", 0)] {
             let settings = json!({"compatibility": version, "longPagesInPoints": true, "compression": {"compressText": false}});
-            let outlines = clip_outlines(&pdf_with(&d, settings));
+            let pdf = pdf_with(&d, settings);
+            let outlines = clip_outlines(&pdf);
             assert_eq!(outlines.iter().filter(|l| **l > LONGEST).count(), whole, "{artboard:?}, {version}: {outlines:?}");
+            assert_eq!(draws(&pdf) > 1, whole == 0, "{artboard:?}, {version}: the image is drawn once for each part");
         }
     }
 }
