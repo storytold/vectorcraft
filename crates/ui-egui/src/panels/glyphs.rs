@@ -60,7 +60,7 @@ const RECENTLY_USED: &str = "Recently Used";
 pub(crate) type FoundKey = (u64, u64, NodeId, usize, u32);
 
 /// [`alternates_found`]'s cache slot in [`crate::caches::CanvasCache`].
-pub(crate) type Found = Option<(FoundKey, Option<ContextAlternates>)>;
+pub(crate) type Found = Option<(FoundKey, Option<Arc<ContextAlternates>>)>;
 
 /// What the faces that draw the selected text were read for: document uid and revision, the font
 /// database's generation, the Type tool's range and the selected stories.
@@ -913,7 +913,7 @@ struct FitTarget {
     family: String,
     available: bool,
     /// The alternates of the character in its word, from the face of its text.
-    found: Option<ContextAlternates>,
+    found: Option<Arc<ContextAlternates>>,
 }
 
 impl Fit {
@@ -1296,7 +1296,7 @@ fn unencoded_tip(face: &FontFace, gid: u32) -> String {
 /// The alternates of the character at `byte` of text `id` in its word, and the glyph it is drawn
 /// with ([`vectorcraft_text::alternates_in_context`]). Kept in the canvas cache until the
 /// document, the character or the face changes.
-fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<ContextAlternates> {
+fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: u32) -> Option<Arc<ContextAlternates>> {
     let state = app.session.active()?;
     let key: FoundKey = (state.uid, state.revision, id, byte, face_id);
     if let Some((cached, found)) = &app.canvas.glyphs_found
@@ -1304,10 +1304,14 @@ fn alternates_found(app: &mut VectorcraftApp, id: NodeId, byte: usize, face_id: 
     {
         return found.clone();
     }
-    let found = state.doc.node(id).and_then(|node| match &node.kind {
-        NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
-        _ => None,
-    });
+    let found = state
+        .doc
+        .node(id)
+        .and_then(|node| match &node.kind {
+            NodeKind::Text(text) => vectorcraft_text::alternates_in_context(FontDb::global(), text, byte),
+            _ => None,
+        })
+        .map(Arc::new);
     app.canvas.glyphs_found = Some((key, found.clone()));
     found
 }

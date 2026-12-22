@@ -2791,7 +2791,11 @@ impl DirectSelectionTool {
             return out;
         }
         let snap = if ev.mods.alt { &self.copy_snap } else { &self.anchor_snap };
-        let back = self.last_location.as_ref().filter(|_| !ev.mods.alt && !free).and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
+        let back = self
+            .last_location
+            .as_ref()
+            .filter(|_| cx.smart_guides && !cx.snap_to_grid && cx.snap_to_last_location && !ev.mods.alt && !free)
+            .and_then(|(t, from)| t.snap_back(*from, d, cx.snap_tol()));
         if let (Some(_), Some(ov)) = (grab, back) {
             (d, self.guides) = (Vec2::ZERO, ov);
         } else if !free && let (Some(grab), Some(snap)) = (grab, snap) {
