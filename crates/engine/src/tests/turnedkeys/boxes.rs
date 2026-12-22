@@ -391,6 +391,22 @@ fn tiles_follow_the_snap_of_a_drawn_move() {
     }
 }
 
+/// Mark Size Reference takes the size of the box the canvas draws around the keys of a blend, not
+/// of the keys where they are stored.
+#[test]
+fn a_size_reference_is_the_drawn_size_of_a_blend_s_keys() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let ids = [bar, plain];
+    select(&mut s, &ids);
+    let (drawn, stored) = (s.shown_box(&ids).unwrap().rect, s.transform_box(&ids).unwrap().rect);
+    assert!((drawn.width() - stored.width()).abs() > 1.0, "{drawn:?} and {stored:?}");
+    let marked = s.execute("select.markSizeReference", &json!({})).unwrap();
+    let [width, height] = ["width", "height"].map(|k| marked[k].as_f64().unwrap());
+    assert!((width - drawn.width()).abs() < 1e-6 && (height - drawn.height()).abs() < 1e-6, "{marked}, not {drawn:?}");
+}
+
 /// Reset Bounding Box squares a turned key's box where the canvas draws it, and Rotate Bounding Box
 /// turns it to and by angles on the canvas; a box already there adds no undo step.
 #[test]

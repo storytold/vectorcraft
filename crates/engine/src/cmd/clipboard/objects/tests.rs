@@ -421,10 +421,10 @@ fn type_round_trips_through_craft_objects() {
     assert_eq!(o.plain_text(), "Along");
 }
 
-/// A story threaded through two area frames pastes as two frames, each holding its share of the
-/// story in thread order, and the report says the thread was not kept.
+/// Area frames keep their shared story and its order through the clipboard, even when their
+/// paint order differs from their thread order.
 #[test]
-fn a_threaded_story_is_shared_out_among_its_frames() {
+fn a_threaded_story_round_trips_in_frame_order() {
     let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen";
     let mut payload = Payload::new(Generator { app: "Test".into(), version: "1".into() });
     payload.fonts = vec![Font::new(CharStyle::default().font_family, "Regular")];
@@ -444,12 +444,68 @@ fn a_threaded_story_is_shared_out_among_its_frames() {
     payload.nodes = vec![frame(2, 200.0), frame(1, 0.0)];
     let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, report) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
-    assert!(report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    assert!(!report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    assert_eq!(back.text_threads, vec![vec![back.nodes[1].id, back.nodes[0].id]]);
     let (second, first) = (text_of(&back.nodes[0]), text_of(&back.nodes[1]));
     assert_xf(first.xf, Affine::IDENTITY);
     let (a, b) = (first.plain_text(), second.plain_text());
     assert!(a.starts_with("one") && !b.is_empty(), "{a:?} | {b:?}");
     assert_eq!(a + &b, text);
+    let out = to_objects(&back);
+    let [story] = out.stories.as_slice() else { panic!("the two frames should share a story") };
+    assert_eq!(story.text, text);
+    assert_eq!(story.frames, [out.nodes[1].id, out.nodes[0].id]);
+    let bytes = bundle::encode(&out, &Limits::DEFAULT).unwrap();
+    let (clip, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
+    let mut session = crate::Session::new();
+    session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    session.adopt_copy(clip);
+    session.execute("edit.pasteInPlace", &json!({})).unwrap();
+    let doc = &session.active().unwrap().doc;
+    let [thread] = doc.text_threads.as_slice() else { panic!("the destination should have one thread") };
+    let first = text_of(doc.node(thread[0]).unwrap());
+    let second = text_of(doc.node(thread[1]).unwrap());
+    assert!(first.xf.translation().x < second.xf.translation().x);
+    assert_eq!(first.plain_text() + &second.plain_text(), text);
+}
+
+/// A thread of area type and type on a path, copied from a Display P3 document, stays linked in a
+/// ProPhoto RGB one, and every frame's type takes its converted color.
+#[test]
+fn a_thread_onto_a_path_stays_linked_and_converts_its_colors() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, IccProfile};
+
+    let settings = ColorSettings::default();
+    let numbers = [0.62, 0.35, 0.21];
+    let style = styled(12.0, Color::rgb(numbers[0], numbers[1], numbers[2]));
+    let mut area = TextObject::point(Point::ZERO, "one two three ", style.clone());
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)) };
+    let mut along = TextObject::point(Point::ZERO, "four five six seven", style);
+    along.kind = TextKind::OnPath { path: line((0.0, 100.0), (400.0, 100.0)), start: 0.0, end: None };
+    let clip = Clipboard {
+        nodes: vec![text_node(1, area), text_node(2, along)],
+        text_threads: vec![vec![NodeId(1), NodeId(2)]],
+        source_profiles: Some([cms::DISPLAY_P3.into(), settings.cmyk.clone()]),
+        ..Clipboard::default()
+    };
+    let payload = to_objects(&clip);
+    assert_eq!(payload.stories.len(), 1, "the frames share a story");
+    let destination = Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..settings }).unwrap();
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let (back, report) = super::from_objects_in(bundle::decode(&bytes, &Limits::DEFAULT).unwrap(), &destination);
+    assert!(!report.dropped().contains(&Feature::ThreadedText), "{:?}", report.dropped());
+    assert_eq!(back.text_threads, [vec![back.nodes[0].id, back.nodes[1].id]]);
+    let (first, second) = (text_of(&back.nodes[0]), text_of(&back.nodes[1]));
+    assert!(matches!(second.kind, TextKind::OnPath { .. }), "{:?}", second.kind);
+    assert_eq!(first.plain_text() + &second.plain_text(), "one two three four five six seven");
+
+    let p3 = IccProfile::from_bytes(None, &cms::icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
+    let converted = destination.tagged_to_rgb(&p3, &numbers).unwrap();
+    assert_ne!(converted, numbers);
+    for run in first.runs.iter().chain(&second.runs) {
+        let Paint::Solid { color: Color::Rgb { r, g, b }, .. } = &run.style.fill else { panic!("{:?}", run.style.fill) };
+        assert!([*r, *g, *b].iter().zip(converted).all(|(got, want)| (got - want).abs() < 1e-4), "{:?}", run.style.fill);
+    }
 }
 
 /// An image placed by a transform, with an effect, pastes as its fallback where it was.
