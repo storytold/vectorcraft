@@ -509,6 +509,29 @@ fn a_radial_near_the_limits_of_a_number_keeps_its_aspect() {
     assert!(close(thin.end, Point::new(1.0, 0.0)) && same(thin.aspect, 1e-10), "{thin:?}");
 }
 
+/// An extent across the vector that is past the largest `f64`, while the vector and the aspect are not.
+#[test]
+fn an_extent_past_the_largest_number_keeps_the_placement() {
+    let same = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-9;
+    for (aspect, a, end, want) in [
+        (1e10, Affine::IDENTITY, 1e300, 1e10),
+        (1e10, Affine::scale(1e-10), 1e290, 1e10),
+        (1e300, Affine::scale_non_uniform(1.0, 1e-299), 1e300, 10.0),
+    ] {
+        let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect, focal: None };
+        g.transform(a, GradientKind::Radial);
+        assert!(same(g.end.x, end) && (g.end.y / end).abs() < 1e-9 && same(g.aspect, want), "{aspect} by {a:?}: {g:?}");
+    }
+    // A flat ellipse's axis across the vector is 0 long, however large the scale along it.
+    let mut flat = GradientGeom { start: Point::ZERO, end: Point::new(1e270, 0.0), aspect: 0.0, focal: None };
+    flat.transform(Affine::scale_non_uniform(1e-270, 1e270), GradientKind::Radial);
+    assert!(close(flat.end, Point::new(1.0, 0.0)) && flat.aspect == 0.0, "{flat:?}");
+    // A linear gradient's isolines are mapped the same way, and this scale leaves its vector as it is.
+    let mut g = GradientGeom { start: Point::ZERO, end: Point::new(1e300, 0.0), aspect: 1.0, focal: None };
+    g.transform(Affine::scale_non_uniform(1.0, 1e10), GradientKind::Linear);
+    assert!(same(g.end.x, 1e300) && g.end.y == 0.0, "{g:?}");
+}
+
 /// The other kinds keep a vector whose squared length is past the largest `f64` too.
 #[test]
 fn huge_vectors_keep_their_placement_in_every_kind() {

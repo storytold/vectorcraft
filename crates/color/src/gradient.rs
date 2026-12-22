@@ -1070,9 +1070,42 @@ fn pow2(e: i32) -> f64 {
     2f64.powi(e.clamp(-1022, 1023))
 }
 
+/// `v` · 2^`e`. The power is applied in three parts, so that a result an `f64` holds is not rounded to
+/// 0 or infinity on the way.
+fn times_pow2(v: f64, e: i32) -> f64 {
+    let top = exponent(v);
+    let e = e + top;
+    v / pow2(top) * pow2(e / 3) * pow2(e / 3) * pow2(e - 2 * (e / 3))
+}
+
 /// The size of `v`'s larger coordinate.
 fn vec_size(v: Vec2) -> f64 {
     v.x.abs().max(v.y.abs())
+}
+
+/// `m` · `v` for the matrix with the columns (`m0`, `m1`) and (`m2`, `m3`), as `d` and `e` of
+/// `d` · 2^`e`, with the larger coordinate of `d` about 1. The powers of two of the coefficients and
+/// of the coordinates are added apart from their digits, so that no product is rounded to 0 or
+/// infinity.
+fn mapped(m: [f64; 4], v: Vec2) -> (Vec2, i32) {
+    // A value of 0 counts as smaller than any other.
+    let split = |v: f64, e: i32| if v == 0.0 { (0.0, -4096) } else { (v / pow2(exponent(v)), e + exponent(v)) };
+    let product = |a: f64, b: f64| {
+        let ((a, i), (b, j)) = (split(a, 0), split(b, 0));
+        split(a * b, i + j)
+    };
+    let row = |a: (f64, i32), b: (f64, i32)| {
+        let e = a.1.max(b.1);
+        split(times_pow2(a.0, a.1 - e) + times_pow2(b.0, b.1 - e), e)
+    };
+    let (x, y) = (row(product(m[0], v.x), product(m[2], v.y)), row(product(m[1], v.x), product(m[3], v.y)));
+    let e = x.1.max(y.1);
+    (Vec2::new(times_pow2(x.0, x.1 - e), times_pow2(y.0, y.1 - e)), e)
+}
+
+/// `v` · 2^`e`, as [`times_pow2`] gives each coordinate.
+fn vec_times_pow2(v: Vec2, e: i32) -> Vec2 {
+    Vec2::new(times_pow2(v.x, e), times_pow2(v.y, e))
 }
 
 /// The determinant of the matrix with the columns (`m0`, `m1`) and (`m2`, `m3`), as `d` and `e` of
@@ -1136,29 +1169,28 @@ impl GradientGeom {
         // The focal point is a point like any other.
         self.focal = self.focal.map(|f| a * f);
         let [m0, m1, m2, m3, _, _] = a.as_coeffs();
+        let m = [m0, m1, m2, m3];
         let lin = |v: Vec2| Vec2::new(m0 * v.x + m2 * v.y, m1 * v.x + m3 * v.y);
         let perp = |v: Vec2| Vec2::new(-v.y, v.x);
         let start = a * self.start;
         let u = self.end - self.start;
-        let (det, det_exp) = determinant([m0, m1, m2, m3]);
+        let (det, det_exp) = determinant(m);
         let mirror = det < 0.0;
         // The determinant of the mapped vector and the mapped extent across it, divided by
-        // `len2` · 2^(2 `exp`), a squared length. The determinant is that of `a` times the vector's
-        // squared length times the aspect. The digits of every factor, the aspect's included, are
-        // multiplied first, and the sum of their powers of two is applied to the product in three
-        // parts, so that nothing is rounded to 0 or infinity on the way.
-        let before = self.aspect;
+        // `len2` · 2^(2 `exp`), a squared length, as `d` and `e` of `d` · 2^`e`. The determinant is
+        // that of `a` times the vector's squared length times the aspect. The digits of every
+        // factor, the aspect's included, are multiplied apart from their powers of two, so that
+        // nothing is rounded to 0 or infinity on the way.
+        let (before, size) = (self.aspect / pow2(exponent(self.aspect)), exponent(self.aspect));
         let det_over = |len2: f64, exp: i32| {
-            let (along, size) = (exponent(vec_size(u)), exponent(before));
-            let digits = before / pow2(size) * (det * (u / pow2(along)).hypot2() / len2);
-            let top = exponent(digits);
-            let e = det_exp + 2 * (along - exp) + size + top;
-            digits / pow2(top) * pow2(e / 3) * pow2(e / 3) * pow2(e - 2 * (e / 3))
+            let along = exponent(vec_size(u));
+            (before * (det * (u / pow2(along)).hypot2() / len2), det_exp + 2 * (along - exp) + size)
         };
         // The mapped extent across `lu`, the mapped vector, as a fraction of the length of `lu`.
         let across = |lu: Vec2| {
             let exp = exponent(vec_size(lu));
-            det_over((lu / pow2(exp)).hypot2(), exp)
+            let (digits, e) = det_over((lu / pow2(exp)).hypot2(), exp);
+            times_pow2(digits, e)
         };
         if u.hypot2() < 1e-18 {
             self.start = start;
@@ -1191,10 +1223,13 @@ impl GradientGeom {
         }
         if kind != GradientKind::Radial {
             let far = a * self.end;
-            let nrm = perp(lin(perp(u)));
+            // The mapped extent across the vector can be past the largest `f64` when the end is not.
+            // Only its direction is used.
+            let (across, exp) = mapped(m, perp(u));
+            let n = perp(across);
             self.start = start;
-            self.end = if nrm.hypot2() > 1e-18 {
-                let (reach, n) = (far - start, nrm / pow2(exponent(vec_size(nrm))));
+            self.end = if times_pow2(n.hypot(), exp) > 1e-9 {
+                let reach = far - start;
                 let size = pow2(exponent(vec_size(reach)));
                 start + n * ((reach / size).dot(n) / n.hypot2()) * size
             } else {
@@ -1202,33 +1237,43 @@ impl GradientGeom {
             };
             return;
         }
-        let (lu, lw) = (lin(u), lin(perp(u) * self.aspect));
         // Both axes over the power of two next to their largest coordinate, so that no square below
-        // is past the largest `f64`.
-        let scale = exponent(vec_size(lu).max(vec_size(lw)));
-        let (lu, lw) = (lu / pow2(scale), lw / pow2(scale));
+        // is past the largest `f64`. The aspect's power of two is added to that of the axis across
+        // the vector, which can be past the largest `f64` when the end and the aspect are not.
+        let ((along, lu_exp), (lw, lw_exp)) = (mapped(m, u), mapped(m, perp(u)));
+        // A flat ellipse has no axis across the vector to scale by.
+        let lw_exp = if before == 0.0 { lu_exp } else { lw_exp + size };
+        let scale = lu_exp.max(lw_exp);
+        let (lu, lw) = (vec_times_pow2(along, lu_exp - scale), vec_times_pow2(lw * before, lw_exp - scale));
         // Eigen-decomposition of M·Mᵀ with M = [lu lw]: the mapped ellipse's axes and squared radii.
         let p = lu.x * lu.x + lw.x * lw.x;
         let q = lu.y * lu.y + lw.y * lw.y;
         let r = lu.x * lu.y + lw.x * lw.y;
         let disc = ((p - q).powi(2) + 4.0 * r * r).sqrt();
         let s1 = ((p + q + disc) / 2.0).max(0.0).sqrt();
-        let (axis, len, aspect) = if disc <= 1e-12 * (p + q) {
+        // The new vector's length is `len` · 2^`len_exp`. Its direction is compared with `along`, the
+        // mapped vector before `scale`, which can round `lu` to 0.
+        let (axis, len, len_exp, aspect) = if disc <= 1e-12 * (p + q) {
             // A circle: every direction is an axis, so keep the mapped vector's.
-            (lu / lu.hypot().max(1e-300), s1, ((p + q - disc) / 2.0).max(0.0).sqrt() / s1)
+            (along / along.hypot().max(1e-300), s1, scale, ((p + q - disc) / 2.0).max(0.0).sqrt() / s1)
         } else {
             // The radii multiply to |det M|, so the smaller one over the larger is |det M| / s1².
             // `p + q - disc` rounds a narrow ellipse's smaller radius to 0.
-            let ratio = det_over(s1 * s1, scale).abs();
+            let (ratio, e) = det_over(s1 * s1, scale);
+            let ratio = ratio.abs();
             let th = 0.5 * (2.0 * r).atan2(p - q);
             let e1 = Vec2::new(th.cos(), th.sin());
             let e2 = perp(e1);
-            if e1.dot(lu).abs() >= e2.dot(lu).abs() { (e1, s1, ratio) } else { (e2, ratio * s1, 1.0 / ratio) }
+            if e1.dot(along).abs() >= e2.dot(along).abs() {
+                (e1, s1, scale, times_pow2(ratio, e))
+            } else {
+                (e2, ratio * s1, scale + e, times_pow2(1.0 / ratio, -e))
+            }
         };
-        let axis = if axis.dot(lu) < 0.0 { -axis } else { axis };
+        let axis = if axis.dot(along) < 0.0 { -axis } else { axis };
         self.start = start;
-        self.end = start + axis * len * pow2(scale);
-        self.aspect = if len * pow2(scale) > 1e-12 && aspect.is_finite() { aspect } else { 1.0 };
+        self.end = start + vec_times_pow2(axis * len, len_exp);
+        self.aspect = if times_pow2(len, len_exp) > 1e-12 && aspect.is_finite() { aspect } else { 1.0 };
     }
 
     /// Move the placement from box `from` to box `to`: the start and end keep their position
