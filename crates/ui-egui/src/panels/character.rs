@@ -1873,7 +1873,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         controls(app, ui, rows(app));
         // The Highlight commands' request is a signal the framework resolves once the field exists.
-        if let Some(field) = app.character_focus.take() {
+        if let Some(field) = super::take_request(ui, &mut app.character_focus) {
             focus::request(ui.ctx(), FocusTarget::Doc(field.key()));
         }
     }

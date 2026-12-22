@@ -4834,9 +4834,10 @@ fn editing_text() -> String {
         "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceCMYK XN\n[ 4 0 0 4 10 30 ] 2 1 0 Xh\n[ 4 0 0 4 10 30 ] 0 0 2 1 2 1 8 4 1 0 0 0 4 4 0 0\n\
          %%BeginData: 18\rXI\nff000000000000ff80ff\n%%EndData\nXH\n%AI5_EndRaster\nN"
             .into(),
-        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex.
+        // A 9 × 2 1-bit image mask (ImageMask 1) colorized by the global fill before it, in hex: it
+        // ends with `F`, as Illustrator writes a mask it colorizes (`N` leaves one black).
         "0 0 0 1 (Black global) 0.4 0 Xk\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 4 0 0 4 10 30 ] 9 2 0 Xh\n\
-         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nN"
+         [ 4 0 0 4 10 30 ] 0 0 9 2 9 2 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 8\rXI\n6080ff00\n%%EndData\nXH\n%AI5_EndRaster\nF"
             .into(),
     ]
     .join("\n");
@@ -8846,6 +8847,18 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
         pairs.extend([pair(0, "ENDSEC"), pair(0, "SECTION"), pair(2, "ENTITIES"), pair(0, "INSERT"), pair(2, "B0"), pair(10, "0"), pair(20, "0")]);
         pairs.extend([pair(0, "LINE"), pair(10, "0"), pair(20, "0"), pair(11, "9"), pair(21, "9"), pair(0, "ENDSEC"), pair(0, "EOF")]);
         open_deep("blocks.dxf", dxf_text(&pairs).as_bytes()).expect("opens");
+    });
+}
+
+#[test]
+fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    on_a_small_stack(|| {
+        // A session reads placed documents' files when they are drawn.
+        let _ = vectorcraft_engine::Session::new();
+        let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
+        let mut placed = 0;
+        doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1);
     });
 }
 

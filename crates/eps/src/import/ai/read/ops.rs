@@ -188,6 +188,18 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
+        self.apply_op(w, hidden)?;
+        // Ending a placed file can read the EPS file it includes, whose own placed files are read
+        // the same way: only this small frame is on the stack for each.
+        if std::mem::take(&mut self.place_ended) {
+            self.end_place(hidden)?;
+        }
+        Ok(())
+    }
+
+    /// The operator `w`, but for the placed file it ends ([`Self::op`]).
+    #[inline(never)]
+    fn apply_op(&mut self, w: &str, hidden: bool) -> Result<(), String> {
         if self.blend_record.is_some() {
             self.end_blend();
         }
@@ -303,6 +315,10 @@ impl<'a> Reader<'a> {
             "Mb" | "Mv" | "Md" | "ME" | "MB" | "Mi" => self.multi_mask_op(w)?,
             // A text object's frame or path.
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" if self.in_text_path() => self.text_path(Some(w)),
+            "N" if self.mask_tail => {
+                self.uncolorized_mask();
+                self.paint(w, hidden, false)?
+            }
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -439,7 +455,7 @@ impl<'a> Reader<'a> {
             // newer files: the version 7 form has no `%AI5_BeginPlace` before it. Before the art,
             // the setup's procedures run.
             "`" if self.place.is_some() || !self.frames.is_empty() => self.place_tick(&vals, hidden),
-            "~" if self.place.is_some() => self.end_place(hidden)?,
+            "~" if self.place.is_some() => self.place_ended = true,
             // Type in the legacy format.
             "To" => self.begin_text(&vals, hidden),
             "Tp" => self.begin_text_path(&vals),
@@ -628,6 +644,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.image_tail = false;
+        self.mask_tail = false;
         // An object's tags (`XT`, and a graph's `Go`) and samples of the pen (`Xt`, `XD`) follow it
         // one after another, and an image's tags follow the `XH` that ends its data.
         if matches!(w, "Xy" | "Xd" | "XW" | "BB" | "LB" | "XT" | "XH" | "Go" | "Xt" | "XD") {
@@ -1784,6 +1801,8 @@ pub(crate) struct StyleRead {
     pub appearance: Appearance,
     /// An object other than type is read with it ([`crate::import::ai::style::ArtStyle::simple`]).
     pub simple: bool,
+    /// A path or compound path can read this stack with its paints placed.
+    pub stacked: bool,
     /// An image without an opacity mask is read with it where its live warp draws as its drawn
     /// look ([`crate::import::ai::style::ArtStyle::image_warp`]).
     pub image_warp: bool,
@@ -1855,7 +1874,14 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
             s.brush = Some(brush);
         }
     }
-    Some(StyleRead { appearance, simple: st.simple, image_warp: st.image_warp, pathfinder: st.pathfinder, transparency: st.transparency })
+    Some(StyleRead {
+        appearance,
+        simple: st.simple,
+        stacked: st.stacked,
+        image_warp: st.image_warp,
+        pathfinder: st.pathfinder,
+        transparency: st.transparency,
+    })
 }
 
 /// Is art style `parsed` read on `object` as far as an effect that moves the outline goes: the style

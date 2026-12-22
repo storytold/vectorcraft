@@ -108,6 +108,8 @@ impl Val {
     }
 
     fn num(&self) -> Option<f64> {
+        #[cfg(test)]
+        NUMBERS_READ.set(NUMBERS_READ.get() + 1);
         match self {
             Val::Num(n) if n.is_finite() => Some(*n),
             _ => None,
@@ -138,6 +140,24 @@ impl Val {
 
     fn nums(&self) -> Option<Vec<f64>> {
         self.list().iter().map(Val::num).collect()
+    }
+
+    /// Read the items of [`Val::list`], which is empty for a non-list value. Check for exactly `N`
+    /// items before reading any, and require each item read to be a finite number.
+    fn nums_exact<const N: usize>(&self) -> Option<[f64; N]> {
+        (self.list().len() == N).then(|| self.nums()).flatten()?.try_into().ok()
+    }
+
+    /// Read up to the first `max` items of [`Val::list`], which is empty for a non-list value.
+    /// Each item read must be a finite number. Later items are ignored.
+    fn first_nums(&self, max: usize) -> Option<Vec<f64>> {
+        self.list().iter().take(max).map(Val::num).collect()
+    }
+
+    /// The first `N` items of [`Val::list`], each a finite number: `None` when it has fewer. Later
+    /// items are ignored.
+    fn leading_nums<const N: usize>(&self) -> Option<[f64; N]> {
+        self.first_nums(N)?.try_into().ok()
     }
 
     /// The `name` entry of a dictionary that is a typed node (`/99 /name`).
@@ -662,6 +682,8 @@ struct Style {
     leading: Option<f64>,
     tracking: f64,
     baseline_shift: f64,
+    /// Key 10, Character Rotation in degrees, counter-clockwise as [`CharStyle::rotation`].
+    rotation: f64,
     h_scale: f64,
     v_scale: f64,
     fill: Option<Color>,
@@ -804,6 +826,8 @@ thread_local! {
     pub(super) static TEXTS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many stories [`Texts::story`] was asked for on this thread.
     pub(super) static STORIES_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many values [`Val::num`] was asked to read as a number on this thread.
+    static NUMBERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The text document of an editing copy.
@@ -1033,18 +1057,22 @@ impl Texts {
         // and layout are already where they go on the canvas.
         let matrix: [f64; 6] = match carries.get("2") {
             None => NO_MATRIX,
-            Some(m) => m.nums()?.try_into().ok()?,
+            Some(m) => m.nums_exact()?,
         };
         let segments = || -> Option<Vec<[f64; 8]>> {
-            let n = f.get("1")?.get("0")?.nums()?;
-            let (chunks, rest) = n.as_chunks::<8>();
-            (rest.is_empty() && !chunks.is_empty() && chunks.len() <= MAX_SEGMENTS).then(|| chunks.iter().map(|s| on_canvas(&matrix, s)).collect())
+            let n = f.get("1")?.get("0")?;
+            // Whole segments, no more than the most read: checked before any of their numbers is.
+            let len = n.list().len();
+            if len == 0 || !len.is_multiple_of(8) || len / 8 > MAX_SEGMENTS {
+                return None;
+            }
+            Some(n.nums()?.as_chunks::<8>().0.iter().map(|s| on_canvas(&matrix, s)).collect())
         };
         match frame_kind(carries) {
             POINT_FRAME => Some(FrameKind::Point(matrix)),
             1 => Some(FrameKind::Area(segments()?, AreaFrame::read(carries), matrix)),
             2 => {
-                let range = carries.get("6").and_then(Val::nums).unwrap_or_default();
+                let range = carries.get("6").and_then(|r| r.first_nums(2)).unwrap_or_default();
                 let segments = segments()?;
                 let n = segments.len() as f64;
                 let finite = |v: Option<&f64>| v.copied().filter(|v| v.is_finite());
@@ -1109,10 +1137,11 @@ impl Texts {
         }
         // The first frame's layout, when the file keeps one: where its lines start. Without one, the
         // anchor of point type is its frame's point (key 0, where the layout's anchor is too).
-        let point = indices.first().and_then(|n| self.frames.get(*n)).and_then(|f| f.get("0")).and_then(|f| f.get("0")).and_then(Val::nums);
+        let point =
+            indices.first().and_then(|n| self.frames.get(*n)).and_then(|f| f.get("0")).and_then(|f| f.get("0")).and_then(Val::nums_exact::<2>);
         let (mut anchor, mut lines, mut path_spacing) = (
-            match point.as_deref() {
-                Some([x, y]) if matches!(frames.first(), Some(FrameKind::Point(_))) => (*x, *y),
+            match point {
+                Some([x, y]) if matches!(frames.first(), Some(FrameKind::Point(_))) => (x, y),
                 _ => (0.0, 0.0),
             },
             vec![],
@@ -1126,20 +1155,20 @@ impl Texts {
             {
                 path_spacing = has_glyph_positions(f, options.effect).then(|| self::path_spacing(f, options.effect));
             }
-            if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(Val::nums)
-                && let [x, y, ..] = a.as_slice()
+            if let Some(a) = f.get("0").and_then(|a| a.get("0")).and_then(|a| a.first_nums(2))
+                && let [x, y] = a.as_slice()
             {
                 anchor = (*x, *y);
             }
             let mut found = vec![];
             find_nodes(f, "L", &mut found);
             for l in found {
-                let off = l.get("0").and_then(|o| o.get("0")).and_then(Val::nums).unwrap_or_else(|| vec![0.0, 0.0]);
+                // [`Story::line_starts`] pairs these with the text's lines by index, so a line with a
+                // segment still counts when an offset of either can't be read: that offset is zero.
+                let [ox, oy] = l.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<2>).unwrap_or_default();
                 let Some(seg) = l.get("6").map(Val::list).and_then(|c| c.iter().find(|c| c.is_node("S"))) else { continue };
-                let so = seg.get("0").and_then(|o| o.get("0")).and_then(Val::nums).unwrap_or_else(|| vec![0.0, 0.0]);
-                if let (Some(ox), Some(oy), Some(sx)) = (off.first(), off.get(1), so.first()) {
-                    lines.push((ox + sx, *oy));
-                }
+                let [sx] = seg.get("0").and_then(|o| o.get("0")).and_then(Val::leading_nums::<1>).unwrap_or_default();
+                lines.push((ox + sx, oy));
             }
         }
         let mut paras = vec![];
@@ -1314,6 +1343,8 @@ impl Texts {
             leading: if on("4") { None } else { num("5").filter(|v| *v > 0.0 && *v < 1e5) },
             tracking: num("8").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
             baseline_shift: num("9").filter(|v| v.abs() < 1e5).unwrap_or(0.0),
+            // A turn of a whole number of revolutions more is the same turn.
+            rotation: num("10").filter(|v| v.is_finite()).map_or(0.0, |v| v % 360.0),
             h_scale: num("6").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             v_scale: num("7").filter(|v| *v > 0.0 && *v < 100.0).unwrap_or(1.0),
             fill: if on("56") { Some(pick("53").and_then(paint).unwrap_or(Color::BLACK)) } else { None },
@@ -1354,15 +1385,27 @@ impl Texts {
 }
 
 /// The colour of a paint of the text document: kind 0 grey (`[alpha, level]`, 1 is white), 1 RGB
-/// (`[alpha, r, g, b]`), 2 CMYK (`[alpha, c, m, y, k]`).
+/// (`[alpha, r, g, b]`), 2 CMYK (`[alpha, c, m, y, k]`). Values past those aren't read.
 fn paint(p: &Val) -> Option<Color> {
     let p = p.get("0")?;
-    let v = p.get("1")?.nums()?;
-    let unit = |i: usize| v.get(i).map(|c| c.clamp(0.0, 1.0) as f32);
-    match p.get("0")?.num()? as i64 {
-        0 => Some(Color::gray(1.0 - unit(1)?)),
-        1 => Some(Color::rgb(unit(1)?, unit(2)?, unit(3)?)),
-        2 => Some(Color::cmyk(unit(1)?, unit(2)?, unit(3)?, unit(4)?)),
+    let kind = p.get("0")?.num()? as i64;
+    // Runs that take the same paint from their style each call this, so a long list would
+    // otherwise be read again for each run.
+    let values = |count| p.get("1")?.first_nums(count);
+    let unit = |c: f64| c.clamp(0.0, 1.0) as f32;
+    match kind {
+        0 => {
+            let [_, level]: [f64; 2] = values(2)?.try_into().ok()?;
+            Some(Color::gray(1.0 - unit(level)))
+        }
+        1 => {
+            let [_, r, g, b]: [f64; 4] = values(4)?.try_into().ok()?;
+            Some(Color::rgb(unit(r), unit(g), unit(b)))
+        }
+        2 => {
+            let [_, c, m, y, k]: [f64; 5] = values(5)?.try_into().ok()?;
+            Some(Color::cmyk(unit(c), unit(m), unit(y), unit(k)))
+        }
         _ => None,
     }
 }
@@ -1479,7 +1522,7 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
         // Ribbon's feet are square to the path; Skew's are upright, so its alignment moves every
         // baseline the same way and leaves the distances between them.
         let offset = if matches!(effect, PathEffect::Rainbow | PathEffect::Ribbon3d) {
-            g.get("0").and_then(|o| o.get("0")).and_then(Val::nums).and_then(|o| o.get(1).copied()).filter(|o| o.is_finite()).unwrap_or(0.0)
+            g.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(2)).and_then(|o| o.get(1).copied()).filter(|o| o.is_finite()).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1487,13 +1530,14 @@ fn path_spacing(f: &Val, effect: PathEffect) -> f64 {
         // ends along the line; the lists end with where the line ends.
         let Some(at) = g.get("21") else { continue };
         let list = |k: &str| at.get(k).and_then(Val::nums).unwrap_or_default();
-        let (xs, ys, matrices, ends) = (list("1"), list("2"), list("3"), list("4"));
+        let (xs, ys, ends) = (list("1"), list("2"), list("4"));
         if effect == PathEffect::StairStep {
             let (s, t) = stair_step_fit(&xs, &ys, &ends);
             sum += s;
             turns += t;
             continue;
         }
+        let matrices = list("3");
         let glyphs: Vec<(Point, f64, kurbo::Vec2, kurbo::Vec2)> = xs
             .iter()
             .zip(&ys)
@@ -2069,6 +2113,12 @@ impl Story {
         frame == 0 && matches!(self.frames.first(), Some(FrameKind::Point(_))) && self.is_blank()
     }
 
+    /// A lone insertion point with no characters or only ordinary spaces. A layout frame,
+    /// thread, tab, non-breaking space or second paragraph may carry information of its own.
+    pub(super) fn plain_blank_point(&self, frame: usize) -> bool {
+        self.frames.len() == 1 && self.blank_point(frame) && self.text.strip_suffix('\r').unwrap_or(&self.text).bytes().all(|b| b == b' ')
+    }
+
     /// The first frame's matrix, which carries its layout onto the canvas, else the identity.
     fn matrix(&self) -> [f64; 6] {
         match self.frames.first() {
@@ -2567,6 +2617,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         leading: s.leading.map(|l| l * scale),
         tracking: s.tracking,
         baseline_shift: s.baseline_shift * scale,
+        rotation: s.rotation,
         h_scale: s.h_scale * 100.0,
         v_scale: s.v_scale * 100.0,
         fill: paint(s.fill, &s.fill_paint),
@@ -3331,6 +3382,40 @@ mod tests {
             assert_eq!(stroke(bad), (LineCap::Butt, LineJoin::Miter, 10.0), "{}", String::from_utf8_lossy(bad));
         }
         assert_eq!(stroke(b"/5 1 /6 << /57 false >>"), (LineCap::Butt, LineJoin::Miter, 10.0), "no stroke");
+    }
+
+    /// What `f` gives, and how many times it calls [`Val::num`] ([`NUMBERS_READ`]).
+    fn numbers_read<T>(f: impl FnOnce() -> T) -> (T, u64) {
+        let before = NUMBERS_READ.get();
+        let out = f();
+        (out, NUMBERS_READ.get() - before)
+    }
+
+    /// A paint's color comes from the first values of its list, as many as its kind has. A list that
+    /// goes on past them costs no more numbers read than one of the right length, and what follows
+    /// needn't be numbers.
+    #[test]
+    fn a_paints_values_past_its_color_are_not_read() {
+        let color = |kind: &str, values: &str| numbers_read(|| paint(&read(format!("/0 << /0 {kind} /1 [ {values} ] >>").as_bytes()).unwrap()));
+        assert_eq!(color("0", "1 0.25").0, Some(Color::gray(0.75)));
+        assert_eq!(color("1", "1 0.2 0.4 0.6").0, Some(Color::rgb(0.2, 0.4, 0.6)));
+        for (kind, values) in [("0", "1"), ("1", "1 0.2 0.4"), ("2", "1 0 0.5 0.5")] {
+            assert_eq!(color(kind, values).0, None, "a value short: kind {kind}");
+        }
+        assert_eq!(color("1", "1 0.2 /nil 0.6").0, None, "a value that isn't a number");
+        let (other, read_none) = color("3", "");
+        assert_eq!(other, None);
+        assert_eq!(color("3", "1 0.2 0.4 0.6"), (None, read_none), "another kind's values aren't read");
+        let (nil, read_none) = color("/nil", "");
+        assert_eq!(nil, None);
+        assert_eq!(color("/nil", "1 0.2 0.4 0.6"), (None, read_none), "a nil kind's values aren't read");
+        assert_eq!(color("0", "1 0.25 /nil").0, Some(Color::gray(0.75)), "past a gray's values");
+        assert_eq!(color("1", "1 0.2 0.4 0.6 /nil").0, Some(Color::rgb(0.2, 0.4, 0.6)), "past an RGB color's values");
+        let (cmyk, read_right) = color("2", "1 0 0.5 0.5 0");
+        assert_eq!(cmyk, Some(Color::cmyk(0.0, 0.5, 0.5, 0.0)));
+        let (long, read_long) = color("2", &format!("1 0 0.5 0.5 0 {}", vec!["0.7"; 100_000].join(" ")));
+        assert_eq!(long, cmyk);
+        assert!(read_long <= read_right, "{read_long} numbers read of the long list, {read_right} of the right one");
     }
 
     /// The pattern "Dots", its tile's corner at `at`.
@@ -4213,6 +4298,75 @@ mod tests {
         assert!((span - 0.75).abs() < 1e-3, "{span}");
     }
 
+    /// A frame's matrix and its segments are each checked for their length before any of their numbers
+    /// is read: a matrix of more than 6 numbers, and segments that aren't whole or are more than
+    /// [`MAX_SEGMENTS`], leave the frame out and cost no more numbers read than an empty list. Of a
+    /// range only the start and end are read.
+    #[test]
+    fn a_frames_long_lists_are_not_read_through() {
+        let frame = |doc: String| {
+            let texts = Texts {
+                stories: vec![],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(doc.as_bytes()).unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            numbers_read(|| texts.frame(0))
+        };
+        let nums = |v: &[f64]| v.iter().map(|n| format!("{n}")).collect::<Vec<_>>().join(" ");
+        let long = |n: usize| vec!["0.5"; n].join(" ");
+        let area = |segments: &str, options: &str| frame(format!("/0 << /1 << /0 [ {segments} ] >> /2 << /0 1 {options} >> >>"));
+        let rectangle = nums(&area_segments().concat());
+        // The matrix.
+        let (scaled, _) = area(&rectangle, "/2 [ 2 0 0 2 0 0 ]");
+        let Some(FrameKind::Area(_, _, matrix)) = scaled else { panic!("area type: {scaled:?}") };
+        assert_eq!(matrix, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        let (empty, read_empty) = area(&rectangle, "/2 [ ]");
+        assert_eq!(empty, None);
+        let (short, read_short) = area(&rectangle, "/2 [ 2 0 0 2 0 ]");
+        assert_eq!(short, None);
+        assert_eq!(read_short, read_empty, "numbers read of a short matrix");
+        let (refused, read_long) = area(&rectangle, &format!("/2 [ {} ]", long(100_000)));
+        assert_eq!(refused, None);
+        assert_eq!(read_long, read_empty, "numbers read of a long matrix");
+        // The segments.
+        assert!(area(&rectangle, "").0.is_some());
+        let (none, read_none) = area("", "");
+        assert_eq!(none, None);
+        let (part, read_part) = area("10 20 10 20 210 20 210", "");
+        assert_eq!(part, None);
+        assert_eq!(read_part, read_none, "numbers read of part of a segment");
+        let (at_limit, _) = area(&long(8 * MAX_SEGMENTS), "");
+        let Some(FrameKind::Area(segments, _, _)) = at_limit else { panic!("area type: {at_limit:?}") };
+        assert_eq!(segments.len(), MAX_SEGMENTS);
+        let (refused, read_long) = area(&long(8 * (MAX_SEGMENTS + 1)), "");
+        assert_eq!(refused, None);
+        assert_eq!(read_long, read_none, "numbers read of too many segments");
+        // The range.
+        let open: Vec<[f64; 8]> = circle().into_iter().take(2).collect();
+        let on_path = |range: &str| frame(format!("/0 << /1 << /0 [ {} ] >> /2 << /0 2 /6 [ {range} ] >> >>", nums(&open.concat())));
+        let (ranged, read_two) = on_path("0.5 1.5");
+        let Some(FrameKind::OnPath { start, end, .. }) = ranged else { panic!("on a path: {ranged:?}") };
+        assert_eq!((start, end), (0.5, 1.5));
+        let (ranged, read_long) = on_path(&format!("0.5 1.5 {}", long(100_000)));
+        let Some(FrameKind::OnPath { start, end, .. }) = ranged else { panic!("on a path: {ranged:?}") };
+        assert_eq!((start, end), (0.5, 1.5));
+        assert!(read_long <= read_two, "{read_long} numbers read, {read_two} with a start and an end");
+        // What follows the end needn't be a number; a start that isn't one leaves the range out.
+        for (range, want) in [("0.5 1.5 /nil", (0.5, 1.5)), ("/nil 1.5", (0.0, 2.0))] {
+            let Some(FrameKind::OnPath { start, end, .. }) = on_path(range).0 else { panic!("on a path: {range}") };
+            assert_eq!((start, end), want, "{range}");
+        }
+    }
+
     /// A point-type story of `text` whose lines start at the heights `ys` (the layout's own: where
     /// the paragraph spacing has put them), every paragraph styled `para`.
     fn story(text: &str, ys: &[f64], para: &Para) -> Story {
@@ -4232,6 +4386,7 @@ mod tests {
                     leading: None,
                     tracking: 0.0,
                     baseline_shift: 0.0,
+                    rotation: 0.0,
                     h_scale: 1.0,
                     v_scale: 1.0,
                     fill: Some(Color::BLACK),
@@ -4348,6 +4503,103 @@ mod tests {
         let level = round_layout_with(&advances, 80.0, true, 80.0 / 110.0, "/0 << /0 [ 0 20 ] >>", true);
         let spacing = path_spacing(&level, PathEffect::Ribbon3d);
         assert!((spacing - 10.0).abs() < 1e-6, "{spacing}");
+    }
+
+    /// The points a story's layout keeps (its frame's point, the layout's anchor, a line's offset and
+    /// its segment's, and a glyph run's distance from its path) cost no more numbers read when their
+    /// lists go on past the point. The frame's point is left out then. For each of the others, at
+    /// most the first two items are read.
+    #[test]
+    fn layout_points_are_not_read_past_the_point() {
+        let long = |point: &str| format!("{point} {}", vec!["0.5"; 100_000].join(" "));
+        let story = |point: &str, anchor: &str, line: &str, segment: &str| {
+            let layout = format!(
+                "<< /99 /F /0 << /0 [ {anchor} ] >> /6 [ << /99 /L /0 << /0 [ {line} ] >> /6 [ << /99 /S /0 << /0 [ {segment} ] >> >> ] >> ] >>"
+            );
+            let texts = Texts {
+                stories: vec![read(format!("/0 << /0 (type\r) >> /1 << /0 [ << /0 0 >> ] /2 {layout} >>").as_bytes()).unwrap()],
+                fonts: vec![],
+                defaults: Val::Dict(BTreeMap::new()),
+                para_defaults: Val::Dict(BTreeMap::new()),
+                char_sheets: vec![],
+                para_sheets: vec![],
+                para_style_names: vec![],
+                frames: vec![read(format!("/0 << /0 [ {point} ] /2 << /0 0 >> >>").as_bytes()).unwrap()],
+                paints: HashMap::new(),
+                kinsoku_sets: vec![],
+                mojikumi_sets: vec![],
+                scripts: Scripts::default(),
+            };
+            let (s, count) = numbers_read(|| texts.story(0).unwrap());
+            ((s.anchor, s.lines), count)
+        };
+        // Without a layout anchor, point type's anchor is its frame's point.
+        assert_eq!(story("10 20", "", "5 6", "7 8").0.0, (10.0, 20.0));
+        let (without, read_none) = story("", "", "5 6", "7 8");
+        assert_eq!(without.0, (0.0, 0.0));
+        assert_eq!(story(&long("10 20"), "", "5 6", "7 8"), (without, read_none), "the frame's point");
+        let (plain, read_right) = story("10 20", "30 40", "5 6", "7 8");
+        assert_eq!(plain, ((30.0, 40.0), vec![(12.0, 6.0)]));
+        assert_eq!(story("10 20", "30 40", "5 6", "7").0, plain, "its segment's offset needs one number");
+        for ((got, read_long), what) in [
+            (story("10 20", &long("30 40"), "5 6", "7 8"), "the layout's anchor"),
+            (story("10 20", "30 40", &long("5 6"), "7 8"), "a line's offset"),
+            (story("10 20", "30 40", "5 6", &long("7 8")), "its segment's offset"),
+        ] {
+            assert_eq!(got, plain, "{what}");
+            assert!(read_long <= read_right, "{what}: {read_long} numbers read, {read_right} with points");
+        }
+        for (got, what) in [
+            (story("10 20", "30 40 /nil", "5 6", "7 8").0, "the layout's anchor"),
+            (story("10 20", "30 40", "5 6 /nil", "7 8").0, "a line's offset"),
+            (story("10 20", "30 40", "5 6", "7 /nil").0, "its segment's offset"),
+        ] {
+            assert_eq!(got, plain, "{what}");
+        }
+        // A glyph run's distance from the path, on a circle of radius 100.
+        let advances = [20.0, 30.0, 10.0, 25.0, 20.0];
+        let spacing = |extra: &str| {
+            let layout = round_layout_with(&advances, 100.0, true, 100.0 / 110.0, extra, false);
+            numbers_read(|| path_spacing(&layout, PathEffect::Rainbow))
+        };
+        let (aligned, read_right) = spacing("/0 << /0 [ 3 20 ] >>");
+        assert!((aligned - spacing("").0).abs() > 1e-3, "the distance counts: {aligned}");
+        let (from_long, read_long) = spacing(&format!("/0 << /0 [ {} ] >>", long("3 20")));
+        assert_eq!(from_long, aligned);
+        assert!(read_long <= read_right, "a glyph run's distance: {read_long} numbers read, {read_right} with a point");
+        assert_eq!(spacing("/0 << /0 [ 3 20 /nil ] >>").0, aligned);
+    }
+
+    /// A line with a segment whose offset, or whose segment's offset, can't be read still takes its
+    /// place among the lines, so the next line's characters stay where the file has them.
+    #[test]
+    fn a_line_without_a_readable_offset_keeps_its_place() {
+        // Three lines, the middle one with the offsets `line` and `segment`: each line's text and
+        // where it starts in the layout.
+        let starts = |line: &str, segment: &str| {
+            let node = |line: &str, segment: &str| format!("<< /99 /L /0 << /0 {line} >> /6 [ << /99 /S /0 << /0 {segment} >> >> ] >>");
+            let layout = format!(
+                "<< /99 /F /0 << /0 [ 0 0 ] >> /6 [ {} {} {} ] >>",
+                node("[ 1 10 ]", "[ 0 ]"),
+                node(line, segment),
+                node("[ 3 30 ]", "[ 0 ]")
+            );
+            let texts = Texts {
+                stories: vec![read(format!("/0 << /0 (a\rb\rc\r) >> /1 << /0 [ << /0 0 >> ] /2 {layout} >>").as_bytes()).unwrap()],
+                frames: vec![read(b"/0 << /2 << /0 0 >> >>").unwrap()],
+                ..patterned_texts()
+            };
+            let lines = texts.story(0).unwrap().line_starts((CANVAS_CENTRE, -CANVAS_CENTRE));
+            lines.into_iter().map(|(text, (x, y))| (text, x, -y)).collect::<Vec<_>>()
+        };
+        let expected = |x: f64, y: f64| vec![("a".to_string(), 1.0, 10.0), ("b".to_string(), x, y), ("c".to_string(), 3.0, 30.0)];
+        assert_eq!(starts("[ 2 20 ]", "[ 5 ]"), expected(7.0, 20.0));
+        for unread in ["[ ]", "[ 2 ]", "[ 2 /nil ]", "[ /nil 20 ]", "2"] {
+            assert_eq!(starts(unread, "[ 5 ]"), expected(5.0, 0.0), "the line's offset is {unread}");
+        }
+        for unread in ["[ ]", "[ /nil ]", "5"] {
+            assert_eq!(starts("[ 2 20 ]", unread), expected(2.0, 20.0), "its segment's offset is {unread}");
+        }
     }
 
     /// Skew's feet stay upright, so on a straight path at 30 degrees they are not square to it. The
@@ -4469,6 +4721,18 @@ mod tests {
         // Two glyphs say nothing of how the path turns.
         let two = line_layout(&advances[..2], &[(Point::new(0.0, 0.0), [1.0, 0.0, 0.0, 1.0]), (Point::new(30.0, 5.0), [1.0, 0.0, 0.0, 1.0])], "");
         assert_eq!(path_spacing(&two, PathEffect::StairStep), 0.0);
+    }
+
+    /// Stair Step's spacing comes from the glyphs' origins and ends: their matrices aren't read.
+    #[test]
+    fn stair_step_spacing_skips_glyph_matrices() {
+        let spacing = |matrix: &str| {
+            let layout = format!("/0 << /99 /G /21 << /1 [ 0 10 20 ] /2 [ 0 1 4 ] /4 [ 0 12 24 36 ] {matrix} >> >>");
+            let layout = read(layout.as_bytes()).unwrap();
+            numbers_read(|| path_spacing(&layout, PathEffect::StairStep))
+        };
+        let matrix = format!("/3 [ {} ]", "1 0 0 1 0 0 ".repeat(10_000));
+        assert_eq!(spacing(&matrix), spacing(""));
     }
 
     /// With Ascender (baselines 20 towards the feet), glyphs facing left lie outside the path and

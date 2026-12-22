@@ -1,8 +1,8 @@
 use super::apply::expand_transparent_tile_images;
 use super::options::FlattenOptions;
 use super::{
-    Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects, isolated_doc,
-    try_outline_strokes_with_retry,
+    Affine, Arc, BTreeSet, Color, Document, Effect, EngineError, ImageBlob, Knockout, Node, NodeId, NodeKind, PlacedDocument, Rect, effects,
+    isolated_doc, try_outline_strokes_with_retry,
 };
 
 /// Page checks for failed outlines. The prepared art has its own ancestors inside each root.
@@ -121,11 +121,17 @@ pub(super) struct Scratch {
     depth: usize,
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
+    /// Prepared placed art has live effects under a placement that turns, reflects or unevenly scales
+    /// them: scaling their distances by one factor doesn't draw them as the canvas does.
+    pub(super) effects_follow_axes: bool,
     preserve_strokes: bool,
     /// The art being converted is in the clipping path of a clip group or clipping layer.
     clipping: bool,
     ancestor_opacity: f32,
     parent_knockout: bool,
+    /// The transform from the coordinates of the placed file whose art is being converted to the
+    /// document: the art of its symbols is stored in the file's.
+    placed_xf: Affine,
     /// Private names retain each placed file's definition until actual output regions choose it.
     pub(super) placed_swatches: std::collections::BTreeMap<String, vectorcraft_color::Swatch>,
     /// Keep placed definitions distinct while planning destination regions.
@@ -183,10 +189,12 @@ impl Scratch {
             symbol_nodes_left: vectorcraft_doc::MAX_SYMBOL_NODES,
             depth: 0,
             preparing: false,
+            effects_follow_axes: false,
             preserve_strokes: false,
             clipping: false,
             ancestor_opacity: 1.0,
             parent_knockout: false,
+            placed_xf: Affine::IDENTITY,
             placed_swatches: Default::default(),
             alias_swatches: false,
         };
@@ -293,12 +301,31 @@ impl Scratch {
                 if self.symbol_nodes_left == 0 {
                     return n.clone();
                 }
-                instance_group_as_drawn(&self.doc, n).filter(|art| {
+                // The canvas draws the instance in the placed file's coordinates, then places it: the
+                // strokes, effects, pattern tiles and unlinked masks of the symbol's art go along.
+                let effect_scale = effect_reach(self.placed_xf);
+                let in_file = (self.placed_xf != Affine::IDENTITY).then(|| self.placed_xf.inverse()).filter(|xf| xf.is_finite()).map(|to_file| {
+                    let mut n = n.clone();
+                    place_from_file(&mut n, to_file, 1.0 / effect_scale);
+                    n
+                });
+                let mut made = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n)).filter(|art| {
                     let count = art.count_with_masks() as u64;
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
-                })
+                });
+                if in_file.is_some()
+                    && let Some(group) = &mut made
+                {
+                    if self.preparing && !vectorcraft_doc::node::keeps_gradient_fit(self.placed_xf) && holds_visible_effects(group) {
+                        self.effects_follow_axes = true;
+                    }
+                    place_from_file(group, self.placed_xf, effect_scale);
+                    // The instance's own mask is already placed.
+                    group.extras_mut().mask = n.extras().mask.clone();
+                }
+                made
             }
             NodeKind::PlacedDocument(p) => self.placed_art(n, p, output),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) if !self.preparing => {
@@ -394,9 +421,20 @@ impl Scratch {
         if decorated && !self.preparing {
             return None;
         }
-        // Resource preparation read it.
+        // Resource preparation supplies the cached read.
         let read = vectorcraft_doc::placed_document::read_cached(p)?;
-        let mut g = carry(n, vectorcraft_doc::live::expanded_group(n, None));
+        let placed_xf = p.art_xf(read.frame)?;
+        // Expand at the file's size and origin so the art stays in file coordinates.
+        let copy = Node {
+            kind: NodeKind::PlacedDocument(Box::new(PlacedDocument {
+                width: read.frame.width(),
+                height: read.frame.height(),
+                xf: Affine::translate(read.frame.origin().to_vec2()),
+                ..p.clone()
+            })),
+            ..n.clone()
+        };
+        let mut g = carry(n, vectorcraft_doc::live::expanded_group(&copy, None));
         g.children().filter(|c| !c.is_empty())?;
         // Own paint follows the placement's frame, not the bounds of its source artwork.
         // Prepare it in the parent's resources before borrowing the placed file's brushes.
@@ -458,7 +496,10 @@ impl Scratch {
                     self.placed_swatches.insert(alias.clone(), swatch);
                 }
             }
+            // The placement's own opacity mask names the swatches of the document that holds it.
+            let own_mask = g.extras_mut().mask.take();
             vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
+            g.extras_mut().mask = own_mask;
             if prepare {
                 // The symbols its art places are the document's under this prefix.
                 for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
@@ -480,11 +521,6 @@ impl Scratch {
                 }
             }
         }
-        if let Some(own) = own
-            && let Some(children) = g.children_mut()
-        {
-            children.push(Arc::new(own));
-        }
         // Tile art can contain symbols and brushed strokes too. Classify and expand the art
         // they actually paint, with this file's brushes and composite fonts still in effect.
         if prepare {
@@ -492,6 +528,7 @@ impl Scratch {
             let preserve_strokes = std::mem::replace(&mut self.preserve_strokes, false);
             let ancestor_opacity = std::mem::replace(&mut self.ancestor_opacity, 1.0);
             let parent_knockout = std::mem::take(&mut self.parent_knockout);
+            let placed_xf = std::mem::replace(&mut self.placed_xf, Affine::IDENTITY);
             let outline_error = self.outline_error.take();
             for source in &read.doc.patterns {
                 let name = format!("{prefix}{}", source.name);
@@ -509,23 +546,64 @@ impl Scratch {
             }
             self.outline_error = outline_error;
             self.preserve_strokes = preserve_strokes;
+            self.placed_xf = placed_xf;
             (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
-        // Inspection counts live effects as transparency; coverage removes opacity before rendering.
-        // Baking effects now can freeze translucent source paint into generated art that opaque()
-        // cannot reach.
-        if !self.preparing {
-            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+        g = self.effects_in_file(g, placed_xf);
+        if let Some(own) = own
+            && let Some(children) = g.children_mut()
+        {
+            children.push(Arc::new(own));
         }
         self.refresh_image_alpha();
+        let outer_xf = std::mem::replace(&mut self.placed_xf, placed_xf);
         g = self.plain_in(&g, output);
         if !self.preserve_strokes
             && let Some(expanded) = self.tiles_expanded(&g)
         {
             g = self.plain_in(&expanded, output);
         }
+        self.placed_xf = outer_xf;
         self.brushes = brushes;
         Some(g)
+    }
+
+    /// Place `g`, a placed document's art in file coordinates, by `xf`, baking the effects in the
+    /// art at the file's size as the canvas draws them. Geometry effects there draw symbol
+    /// instances as their art, whose strokes, pattern tiles and unlinked masks are
+    /// stored in those coordinates. The placed document's own effects, on `g`, reshape the art as
+    /// placed.
+    ///
+    /// Inspection counts live effects as transparency. Coverage removes opacity before rendering.
+    /// Baking effects while preparing can freeze translucent source paint into generated art that
+    /// `opaque()` cannot reach, so they stay live there.
+    fn effects_in_file(&mut self, mut g: Node, xf: Affine) -> Node {
+        if self.preparing
+            && !vectorcraft_doc::node::keeps_gradient_fit(xf)
+            && g.children().is_some_and(|ch| ch.iter().any(|c| holds_visible_effects(c)))
+        {
+            self.effects_follow_axes = true;
+        }
+        let bakes = !self.preparing && g.children().is_some_and(|ch| ch.iter().any(|c| effects::needs_bake(c)));
+        // These are the placement's, in the document's coordinates.
+        let own_effects = std::mem::take(&mut g.appearance.effects);
+        let own_mask = g.extras_mut().mask.take();
+        if bakes {
+            g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+        }
+        place_from_file(&mut g, xf, effect_reach(xf));
+        g.appearance.effects = own_effects;
+        g.extras_mut().mask = own_mask;
+        if !self.preparing {
+            let mut own = g.clone();
+            if let Some(children) = own.children_mut() {
+                children.clear();
+            }
+            if effects::needs_bake(&own) {
+                g = effects::bake_art(&mut self.doc, &g).unwrap_or(g);
+            }
+        }
+        g
     }
 
     /// `n` with its pattern fills whose tile art has transparency expanded; `None` when it has
@@ -541,6 +619,41 @@ impl Scratch {
     }
 }
 
+/// The largest absolute row sum of the placement's linear part bounds effect reach along both
+/// document axes. For axis-aligned scales, reflections and quarter turns, it equals the larger axis scale.
+fn effect_reach(xf: Affine) -> f64 {
+    let [a, b, c, d, _, _] = xf.as_coeffs();
+    (a.abs() + c.abs()).max(b.abs() + d.abs())
+}
+
+/// Places the geometry, strokes, pattern tiles and opacity masks of `n` by `xf` and scales its effect
+/// distances by `effect_scale` so the bounds cover the effects along both document axes.
+fn place_from_file(n: &mut Node, xf: Affine, effect_scale: f64) {
+    use vectorcraft_doc::{Scaling, pattern::place_art};
+
+    let scaling = Scaling { strokes: true, patterns: true, ..Default::default() };
+    if effect_scale == 0.0 || !effect_scale.is_finite() || !(1.0 / effect_scale).is_finite() {
+        place_art(n, xf, scaling);
+        return;
+    }
+    let with_effects = Scaling { effects: Some(effects::scale_effect), ..scaling };
+    if vectorcraft_doc::node::keeps_gradient_fit(xf) {
+        place_art(n, xf, with_effects);
+    } else {
+        place_art(n, Affine::scale(effect_scale), with_effects);
+        place_art(n, xf * Affine::scale(1.0 / effect_scale), scaling);
+    }
+}
+
+/// Whether art contains visible object or paint effects, including in opacity masks.
+fn holds_visible_effects(n: &Node) -> bool {
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
+        found |= visible_fx(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible_fx(i.effects()));
+    });
+    found
+}
+
 /// Whether `n`, art of `d`, has pattern fills whose tile art has transparency that `o`
 /// flattens.
 pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
@@ -549,7 +662,7 @@ pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions
     }
     let empty = BTreeSet::new();
     let keys = o.no_transparency.as_ref().unwrap_or(&empty);
-    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n))
+    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n), true)
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
@@ -1676,6 +1789,231 @@ mod tests {
             }
         }
         assert_eq!(sc.prepared_placements.len(), 1);
+    }
+
+    /// The opacity mask on a placed document keeps its links to the swatches of the document that
+    /// holds it, while the placed file's art and its masks follow the file's definitions.
+    #[test]
+    fn a_placed_documents_own_opacity_mask_keeps_its_swatch_links() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_color::{Paint, Swatch};
+        use vectorcraft_doc::{Appearance, OpacityMask, swatches::walk_with_masks};
+
+        fn links(n: &Node) -> Vec<Option<String>> {
+            let mut out = vec![];
+            walk_with_masks(n, &mut |n| {
+                out.extend(n.appearance.items.iter().filter_map(|i| match i.paint() {
+                    Paint::Solid { swatch, .. } => Some(swatch.clone()),
+                    _ => None,
+                }));
+            });
+            out
+        }
+        let red = Color::rgb8(255, 0, 0);
+        let spot = |name: &str, color| Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true };
+        let filled = |d: &mut Document, name: &str| {
+            Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
+                Appearance::basic(Paint::Solid { color: Color::BLACK, swatch: Some(name.into()), tint: 1.0 }, Paint::None, 0.0),
+            )
+        };
+        let dir = Folder::new("flatten-placement-mask-swatches");
+        let path = dir.file("source.vectorcraft");
+        let mut source = Document::new(100.0, 50.0);
+        source.swatches.extend([spot("Shared", red), spot("File only", red)]);
+        let mut art = filled(&mut source, "Shared");
+        let mask = filled(&mut source, "Shared");
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        let mut host = s.doc().unwrap().doc.as_ref().clone();
+        host.swatches.extend([spot("Shared", Color::BLACK), spot("Host only", Color::BLACK)]);
+        // No swatch of the document is named "File only": the mask's link to it stays unresolved.
+        let names = ["Shared", "Host only", "File only"];
+        let members: Vec<_> = names.iter().map(|name| Arc::new(filled(&mut host, name))).collect();
+        let mask = Node::group(host.alloc_id(), members);
+        host.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let mut d = host.with_placed_art().into_owned();
+        d.swatches = host.swatches.clone();
+        let n = d.node(id).unwrap().clone();
+        for alias in [false, true] {
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            sc.alias_swatches = alias;
+            let plain = sc.plain(&n);
+            assert!(plain.is_container(), "the placed document gives its art");
+            let mask = &plain.extras().mask.as_ref().unwrap().art;
+            assert_eq!(links(mask), names.map(|name| Some(name.to_string())), "alias {alias}");
+            let art: Vec<_> = plain.children().into_iter().flatten().flat_map(|c| links(c)).collect();
+            assert_eq!(art, [None, None], "alias {alias}: the file's fill and its mask's fill are unlinked");
+        }
+    }
+
+    /// A symbol instance in a scaled placed document gives the art that the same object outside a
+    /// symbol gives: its stroke, its blur, its pattern tiles and its unlinked opacity mask are
+    /// placed once.
+    #[test]
+    fn symbol_art_in_a_placed_document_takes_the_placement() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, PatternDef, pattern::pattern_paint};
+
+        fn masked(n: &Node) -> Option<&Node> {
+            if n.extras().mask.is_some() { Some(n) } else { n.children()?.iter().find_map(|c| masked(c)) }
+        }
+        let near = |a: [f64; 6], b: [f64; 6]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+        let dir = Folder::new("flatten-placed-symbol-art");
+        for symbol in [false, true] {
+            let mut source = Document::new(100.0, 50.0);
+            let tile = Node::path(
+                source.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)),
+                Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+            );
+            source.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            let mut art = Node::path(
+                source.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)),
+                Appearance::basic(pattern_paint("Tile"), Paint::solid(Color::BLACK), 10.0),
+            );
+            let mask = Node::path(
+                source.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)),
+                Appearance::basic(pattern_paint("Tile"), Paint::None, 0.0),
+            );
+            let mut mask = vectorcraft_doc::OpacityMask::new(mask, true);
+            mask.linked = false;
+            art.extras_mut().mask = Some(Box::new(mask));
+            art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+            if symbol {
+                source.symbols.push(vectorcraft_doc::Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
+                art = instance(&mut source, "Masked");
+            }
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{symbol}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            let id = place(&mut s, &path);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": 160})).unwrap();
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let n = d.node(id).unwrap().clone();
+            let plain = Scratch::new(d, Default::default()).prepared_art(&n, true);
+            assert!(!holds_instance(&plain));
+            let shown = masked(&plain).unwrap();
+            // The 100 by 50 page is centered on (200, 150) at 160%.
+            let placement = [1.6, 0.0, 0.0, 1.6, 120.0, 110.0];
+            let mask = &shown.extras().mask.as_ref().unwrap().art;
+            for (n, bounds) in [(shown, Rect::new(136.0, 126.0, 264.0, 174.0)), (&**mask, Rect::new(120.0, 110.0, 200.0, 190.0))] {
+                let got = n.geometric_bounds().unwrap();
+                let corners = |r: Rect| [r.x0, r.y0, r.x1, r.y1, 0.0, 0.0];
+                assert!(near(corners(got), corners(bounds)), "symbol {symbol}: {got:?}, expected {bounds:?}");
+                let tiles = n.appearance.items.iter().find_map(|i| match i.paint() {
+                    Paint::Pattern { xf, .. } => Some(xf.as_coeffs()),
+                    _ => None,
+                });
+                assert!(near(tiles.unwrap(), placement), "symbol {symbol}: tiles at {tiles:?}");
+            }
+            let width = shown.appearance.stroke().unwrap().width;
+            assert!((width - 16.0).abs() < 1e-6, "symbol {symbol}: stroke {width}");
+            let radius = shown.appearance.effects[0].params["radius"].as_f64().unwrap();
+            assert!((radius - 3.2).abs() < 1e-6, "symbol {symbol}: blur {radius}");
+        }
+    }
+
+    /// Axis-aligned uneven placements scale blur by the larger axis scale and strokes by the geometric mean.
+    #[test]
+    fn uneven_placement_scales_blur_and_strokes() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::Appearance;
+
+        fn blurred(n: &Node) -> Option<&Node> {
+            if matches!(n.kind, NodeKind::Path { .. }) && n.appearance.effects.iter().any(|e| e.id == "blur.gaussian") {
+                Some(n)
+            } else {
+                n.children()?.iter().find_map(|c| blurred(c))
+            }
+        }
+
+        let dir = Folder::new("flatten-uneven-placement");
+        for symbol in [false, true] {
+            let mut source = Document::new(100.0, 50.0);
+            let mut art = Node::path(
+                source.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)),
+                Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0),
+            );
+            art.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+            if symbol {
+                source.symbols.push(vectorcraft_doc::Symbol { name: "Blurred".into(), art: Arc::new(art), dynamic: false });
+                art = instance(&mut source, "Blurred");
+            }
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{symbol}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            let id = place(&mut s, &path);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.scale", &json!({"sx": 200, "sy": 10})).unwrap();
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let n = d.node(id).unwrap().clone();
+            let plain = Scratch::new(d, Default::default()).prepared_art(&n, true);
+            assert!(!holds_instance(&plain));
+            let shown = blurred(&plain).unwrap();
+            let radius = shown.appearance.effects[0].params["radius"].as_f64().unwrap();
+            assert!((radius - 4.0).abs() < 1e-6, "symbol {symbol}: blur {radius}");
+            let width = shown.appearance.stroke().unwrap().width;
+            assert!((width - 10.0 * 0.2_f64.sqrt()).abs() < 1e-6, "symbol {symbol}: stroke {width}");
+            let got = shown.geometric_bounds().unwrap();
+            let bounds = Rect::new(120.0, 148.5, 280.0, 151.5);
+            for (actual, expected) in [got.x0, got.y0, got.x1, got.y1].into_iter().zip([bounds.x0, bounds.y0, bounds.x1, bounds.y1]) {
+                assert!((actual - expected).abs() < 1e-6, "symbol {symbol}: {got:?}, expected {bounds:?}");
+            }
+        }
+    }
+
+    /// A rotated placement reserves enough reach along both axes for directional effects.
+    #[test]
+    fn rotated_placement_covers_drop_shadow() {
+        use crate::tests_links::{Folder, place, session, write};
+        use serde_json::json;
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::Appearance;
+
+        let dir = Folder::new("flatten-rotated-shadow");
+        let mut source = Document::new(200.0, 200.0);
+        let rect = Rect::new(10.0, 10.0, 90.0, 40.0);
+        let mut art =
+            Node::path(source.alloc_id(), craft_geom::shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 40, "y": 40, "blur": 0}), visible: true });
+        source.insert(Some(source.layers[0].id), 0, art).unwrap();
+        let path = dir.file("shadow.vectorcraft");
+        write(&path, &vectorcraft_format::save_file(&source));
+
+        let mut s = session();
+        let id = place(&mut s, &path);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.scale", &json!({"sx": 70, "sy": 70})).unwrap();
+        s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+        let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let n = d.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &n.kind else { panic!("expected placed document") };
+        let xf = p.art_xf(Rect::new(0.0, 0.0, 200.0, 200.0)).unwrap();
+        let shadow = xf.transform_rect_bbox(rect + craft_geom::Vec2::new(40.0, 40.0));
+        let plain = Scratch::new(d, Default::default()).prepared_art(&n, true);
+        let got = painted(&plain).unwrap();
+        assert!(
+            got.x0 <= shadow.x0 + 1e-6 && got.y0 <= shadow.y0 + 1e-6 && got.x1 >= shadow.x1 - 1e-6 && got.y1 >= shadow.y1 - 1e-6,
+            "{got:?} must cover {shadow:?}"
+        );
     }
 
     /// Plain art of type and symbol instances on a perspective plane is the art drawn there.

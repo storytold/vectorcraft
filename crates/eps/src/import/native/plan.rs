@@ -186,6 +186,43 @@ pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
 }
 
+/// Can the original type account for the visible text except for plain empty point
+/// insertions? Never let an empty insertion on its own qualify a file, nor guess about
+/// a missing story, a path or the type of an appearance.
+pub(super) fn only_empty_points_missing(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<Made>]) -> bool {
+    if infos.len() != stories.len() || infos.len() != made.len() {
+        return false;
+    }
+    let (mut words, mut empty) = (false, false);
+    for ((info, story), item) in infos.iter().zip(stories).zip(made) {
+        if info.look.is_some() {
+            return false;
+        }
+        if item.is_some() {
+            words |= info.shown;
+        } else if info.shown && info.art_path.is_none() && story.as_ref().is_some_and(|s| s.plain_blank_point(info.frame)) {
+            empty = true;
+        } else {
+            return false;
+        }
+    }
+    words && empty
+}
+
+/// Reading several objects as one is fine, but a missing sign, a decimal point or
+/// a second copy is not. The usual word check ignores those distinctions.
+pub(super) fn same_page_characters(infos: &[SlotInfo], made: &[Option<Made>], shown: &[Vec<Arc<Node>>]) -> bool {
+    fn characters(n: &Node) -> impl Iterator<Item = char> + '_ {
+        let runs = match &n.kind {
+            NodeKind::Text(t) => t.runs.as_slice(),
+            _ => &[],
+        };
+        runs.iter().flat_map(|r| r.text.chars())
+    }
+    let native = infos.iter().zip(made).filter(|(i, _)| i.shown).filter_map(|(_, m)| m.as_ref()).flat_map(|(n, _)| characters(n));
+    native.eq(shown.iter().flatten().flat_map(|n| characters(n)))
+}
+
 /// Actual flowed glyph regions of visible threaded paths, by their story and frame.
 pub(super) type FlowedPathMatches = Vec<((u32, usize), FlowedRegion)>;
 

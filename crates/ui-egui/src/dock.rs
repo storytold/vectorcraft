@@ -99,6 +99,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "magicWand"
                 | "openType"
                 | "paragraph"
+                | crate::panels::path_length::ID
                 | "pathfinder"
                 | "patternOptions"
                 | crate::panels::properties::QUICK_ACTIONS_ID
