@@ -1465,6 +1465,9 @@ mod tests {
 
     #[test]
     fn grid_picker_preserves_display_rgb_in_working_space() {
+        if !crate::testing::in_own_process("dialogs::document_setup::tests::grid_picker_preserves_display_rgb_in_working_space") {
+            return;
+        }
         let want = [200u8, 60, 40].map(|v| f32::from(v) / 255.0);
         for profile in [cms::SRGB, cms::PROPHOTO_RGB] {
             let settings = cms::ColorSettings { rgb: profile.into(), ..Default::default() };
