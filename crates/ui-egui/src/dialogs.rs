@@ -171,7 +171,7 @@ mod text_export;
 pub mod text_import;
 mod text_range_picker;
 pub(crate) mod three_d;
-mod three_d_classic;
+pub(crate) mod three_d_classic;
 pub(crate) mod three_d_materials;
 pub mod three_point_arc_options;
 mod tiff_bmp_tga;

@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use craft::behavior::{EditEvent, Selection, keyed};
 use craft::host::{FileFilter, PickKind, PickRequest};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
@@ -196,6 +197,22 @@ fn role_label(role: Role) -> &'static str {
     }
 }
 
+/// Sets the base color of the document material `preset` to `color`, keeping its opacity, as one undo step. A material
+/// that uses the artwork's color takes `color` as its own; one that already shows `color` is left as it is.
+pub(super) fn set_base_color(app: &mut VectorcraftApp, preset: &MaterialPreset, color: Srgba) -> Result<(), String> {
+    let mut surface = preset.surface.clone();
+    if let Some([r, g, b, _]) = surface.base_color {
+        let shown = Srgba::from_rgb_array([r, g, b].map(vectorcraft_color::cms::lab::linear_to_srgb));
+        if shown.to_hex() == color.with_alpha(1.0).to_hex() {
+            return Ok(());
+        }
+    }
+    let alpha = surface.base_color.map_or(1.0, |[_, _, _, alpha]| alpha);
+    let [r, g, b] = [color.r, color.g, color.b].map(vectorcraft_color::cms::lab::srgb_to_linear);
+    surface.base_color = Some([r, g, b, alpha]);
+    app.run("material.set", json!({"name": preset.name, "surface": surface})).map(|_| ())
+}
+
 fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
     if let Some(source) = &preset.source {
         Text::new(format!("{} · {} · {}", source.provider, source.asset_id, source.licence)).shade(Shade::Faint).show(ui);
@@ -261,6 +278,13 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
         surface.offset[1] = values.number("offsetV").unwrap_or(f64::from(s.offset[1])) as f32;
         if &surface != s {
             run(app, "material.set", json!({"name": preset.name, "surface": surface}));
+        }
+    }
+    if let Some(request) = out.pick_color {
+        super::finish(app);
+        // The material as this pass's own edits left it.
+        if let Some(opened) = app.session.active().and_then(|st| st.doc.material(&preset.name)).cloned() {
+            crate::dialogs::color_picker::open_for_panel(app, request, super::ColorRow::Material(Box::new(opened)));
         }
     }
     if clicked(&Button::new(tl!("Use Artwork Color")).enabled(s.base_color.is_some()).show(ui)) {
