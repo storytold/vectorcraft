@@ -6986,8 +6986,9 @@ knockout group, which PDF import reads back as one. Where an element knocks out 
 (`knockoutShape: true` with opacity or a mask, or translucent paint), PDF draws the elements below one that has its own
 opacity or opacity mask through one soft mask each of the overlapping elements above them, and needs none under an
 element without them, or whose opacity and mask define its knockout shape. Under a partly transparent element that blends
-with or overprints the art below it, or whose opacity mask has a brushed stroke, the PDF hides too much of that art, and
-the export reports a warning. SVG draws every element of a knockout group of translucent art through one mask of the
+with or overprints the art below it, or whose opacity mask has a brushed stroke or too many objects, the PDF hides too
+much of that art, and the export reports a warning. In a CMYK document the groups inside these masks and inside opacity
+masks blend in RGB, as the masks do on screen, unless the page draws an identical group. SVG draws every element of a knockout group of translucent art through one mask of the
 overlapping elements above it. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that
 has more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
 warning.

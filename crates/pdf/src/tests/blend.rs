@@ -449,10 +449,11 @@ fn a_masked_element_with_a_translucent_knockout_shape_keeps_the_art_below() {
 /// Under an element that blends with or overprints what is below it, the masks hide all that its
 /// knockout shape covers, and the export warns, as it does for a brushed stroke in the element's
 /// opacity mask. Blending that an isolated group keeps to itself does not count, nor does blending
-/// in opacity-mask art.
+/// in opacity-mask art, or overprinting inside an element below full opacity, which is written as an
+/// isolated group.
 #[test]
 fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
-    let (hidden, shown) = (["blend", "member", "fill", "overprint", "brushed mask"], ["plain", "isolated", "mask art"]);
+    let (hidden, shown) = (["blend", "member", "fill", "overprint", "brushed mask"], ["plain", "isolated", "mask art", "translucent overprint"]);
     for (case, dodges) in hidden.map(|c| (c, false)).into_iter().chain(shown.map(|c| (c, true))) {
         let mut d = Document::new(20.0, 20.0);
         let mut over = half_opaque_group(&mut d, [0, 0, 200], 0.5);
@@ -469,7 +470,11 @@ fn elements_under_one_that_mixes_with_them_are_hidden_by_its_whole_shape() {
                 over.isolate = case == "isolated";
             }
             "fill" => fill(&mut over, &|f| f.blend = BlendMode::Multiply),
-            "overprint" => fill(&mut over, &|f| f.overprint = true),
+            "overprint" => {
+                (over.opacity, std::sync::Arc::make_mut(&mut over.children_mut().unwrap()[0]).opacity) = (1.0, 1.0);
+                fill(&mut over, &|f| (f.overprint, f.opacity) = (true, 0.5));
+            }
+            "translucent overprint" => fill(&mut over, &|f| f.overprint = true),
             "mask art" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(multiply, true))),
             "brushed mask" => over.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(brushed_square(), true))),
             _ => {}

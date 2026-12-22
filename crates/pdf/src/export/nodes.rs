@@ -72,7 +72,8 @@ impl KnockoutShape<'_> {
     /// The shape with how opaque the element is inside it. The level is 0 for a piece of a
     /// mesh-warped image, whose shape is not what it paints, and for an element whose own opacity
     /// mask lies over opaque paint, where the shape lets nothing through but along its edges.
-    /// `None` when the opacity mask would draw a brushed stroke (`search`).
+    /// `None` when the opacity mask would draw a brushed stroke or holds more objects than `search`
+    /// may still visit.
     fn shown(self, search: &mut BrushSearch) -> Option<Self> {
         let node = self.node;
         let (opacity, mask) = if node.knockout_outline().is_some() {
@@ -1508,8 +1509,8 @@ pub(crate) const KNOCKOUT_BRUSHES: &str = "knockout groups with brushed strokes 
 
 /// The warning for a knockout group with a partly transparent element whose mask over the elements
 /// below it hides all that its knockout shape covers ([`KnockoutShape::level`]).
-pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes in their opacity masks \
-     hide too much of the elements below them";
+pub(crate) const KNOCKOUT_HIDES: &str = "partly transparent elements of knockout groups that blend, overprint or have brushed strokes or too many objects in \
+     their opacity masks hide too much of the elements below them";
 
 /// For each element of a knockout group (with its box), the indices of the elements above it that
 /// its mask holds: those whose boxes overlap its own, up to the topmost that does not paint as its
@@ -1670,11 +1671,18 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             }
             self.mixes = outside;
         }
-        let brushed = self.members(n, depth);
-        if n.isolate && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) {
-            self.mixes = mixes;
+        if self.members(n, depth) {
+            return true;
         }
-        brushed
+        // What the objects that [`transparency`] draws in an isolated group hold does not mix.
+        if self.mixes && !mixes {
+            self.mixes = if n.opacity < 1.0 {
+                !n.isolate && n.blends_through()
+            } else {
+                !(n.isolate && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }))
+            };
+        }
+        false
     }
 
     /// [`Self::node`] for what `n` holds or places: its members, symbol art, inline graphics and
