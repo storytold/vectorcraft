@@ -1373,6 +1373,7 @@ impl<'a> Reader<'a> {
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
+            self.mixed_inks |= colors.mixed_inks;
         }
         for n in stops.into_iter().flatten() {
             if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
@@ -1701,6 +1702,7 @@ impl<'a> Reader<'a> {
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
             bindings,
             bindings_skipped,
+            mixed_inks: self.mixed_inks,
             warnings,
         })
     }

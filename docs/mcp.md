@@ -3031,7 +3031,9 @@ spot ink to another keeps both inks: each stop links to its own ink. A fill or a
 inks, including at a gradient endpoint, comes in as RGB with a warning. If the blended inks create a visible color change
 between stops that have the same color, the importer keeps that change with RGB stops and reports the mixed inks.
 If the importer cannot represent the ink changes with stops, it keeps the inks of the retained stops and reports a
-warning. CMYK images
+warning. A `.ai` file that opens from its layers has the warnings on mixed inks only when art or type of its page comes in
+with the layers, when a placed PDF or a gradient mesh in the layers loses the inks it mixes, or when a placed file
+shows only its preview, which may lack mixed inks. CMYK images
 (DeviceCMYK, or ICC-based with four components) keep their ink amounts: a CMYK JPEG as it is, any other as a CMYK TIFF
 (masked CMYK images keep their inks, the mask coming in as an opacity mask; ones with 1, 2 or 4 bits per sample open in RGB with a warning). An Indexed image of 1, 2, 4 or 8 bits per sample whose
 palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one

@@ -269,6 +269,11 @@ pub struct Structure {
     pub bindings: Vec<BindingRef>,
     /// How many objects the library binds that aren't in `bindings` ([`VariableRead::bindings_skipped`]).
     pub bindings_skipped: usize,
+    /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
+    /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]), or a placed file that shows only its preview,
+    /// which may lack mixed inks. Only the notes of the file's own page report them.
+    pub mixed_inks: bool,
     pub warnings: Vec<String>,
 }
 
@@ -711,6 +716,8 @@ struct Reader<'a> {
     pen_samples: HashSet<NodeId>,
     /// The gradient mesh being read (`/Mesh X!` … `/End X!`), and whether it started on a `%_` line.
     mesh: Option<(super::mesh::MeshReader, bool)>,
+    /// [`Structure::mixed_inks`].
+    mixed_inks: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
@@ -994,6 +1001,7 @@ impl<'a> Reader<'a> {
             placed_tails: vec![],
             unread_elsewhere: vec![],
             mesh: None,
+            mixed_inks: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

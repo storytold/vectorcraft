@@ -165,9 +165,11 @@ fn layer_tree(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
 /// PDF part's bleed), and the art that lies outside them, which its PDF part doesn't have. Type
 /// set in an unavailable font uses the PDF part's subset ([`crate::PageFonts`]) when PDF import
 /// kept it for editable text and it covers the needed characters. `warnings` are the notes of
-/// reading the PDF part; the notes returned are those, then the layers'
-/// notes, or a note saying why the layers weren't read when the editing data can't be decompressed
-/// or its layers can't be read. The flag returned is `true` when the document is the one read from
+/// reading the PDF part; the notes returned are those (without the ones on its mixed inks,
+/// [`vectorcraft_pdf::is_inks_note`], when no art of the PDF part comes in with the layers and the
+/// layers' own art lost none of the inks it mixes), then the layers' notes, or a note saying why the
+/// layers weren't read when the editing data can't be decompressed or its layers can't be read. The
+/// flag returned is `true` when the document is the one read from
 /// the layers; else the document is `visible`, its pages moved by `place_pages` when the editing
 /// data was decompressed but its layers can't be read, and its swatches, brushes, graphic styles,
 /// symbols and variables those of the editing data's palette ([`use_palette`]), brushes
@@ -305,10 +307,11 @@ pub fn layered_ai_from(
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
+    let mut page_inks = false;
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(structure, &data, Some(visible_page), None, page, outlined, trust, unit, &mut free, &mut text)
+        build_weighing(structure, &data, Some(visible_page), None, page, outlined, trust, unit, &mut free, &mut text, &mut page_inks)
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
@@ -344,6 +347,8 @@ pub fn layered_ai_from(
                 board.rect = crop;
             }
             let mut all = warnings;
+            // The layers keep their inks: the notes on the page's mixed inks are only for its own art.
+            all.retain(|n| page_inks || !vectorcraft_pdf::is_inks_note(n));
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
             cancel::check().map_err(|e| e.to_string())?;
             Ok((done, all, true))
@@ -1040,7 +1045,7 @@ pub fn ai_alone_decoded_with_fonts(
 ) -> Result<(Document, Vec<String>), String> {
     let mut structure = ai::read_in(data, true, names)?;
     structure.page_widths = page_widths;
-    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default())
+    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)
 }
 
 /// [`ai_alone`] for a `.ai` whose PDF part can't be read, its first page `page` (width and height)

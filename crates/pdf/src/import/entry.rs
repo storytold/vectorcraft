@@ -269,6 +269,18 @@ pub fn is_outlines_note(note: &str) -> bool {
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
+/// Warning: a color that mixes several inks can't link to one swatch, so it was imported as RGB.
+pub const MIXED_INKS_NOTE: &str = "colours mixing several inks (DeviceN) were imported as RGB";
+
+/// Warning: a gradient's inks change between its stops in a way that no stop holds.
+pub const STOP_INKS_NOTE: &str = "gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only";
+
+/// Is `note` one of the warnings that colors mixing several inks lost some of them
+/// ([`MIXED_INKS_NOTE`], [`STOP_INKS_NOTE`])?
+pub fn is_inks_note(note: &str) -> bool {
+    note == MIXED_INKS_NOTE || note == STOP_INKS_NOTE
+}
+
 /// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`)?
 pub fn is_glyph_outlines(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_OUTLINES)
@@ -350,10 +362,10 @@ pub fn form_content_of(bytes: &[u8]) -> usize {
 /// The notes on colors that mix several inks, in solid paint or at or between gradient stops.
 fn warn_mixed_inks(b: &mut Builder) {
     if b.colors.mixed {
-        b.warn("colours mixing several inks (DeviceN) were imported as RGB");
+        b.warn(MIXED_INKS_NOTE);
     }
     if b.colors.lost_tints {
-        b.warn("gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only");
+        b.warn(STOP_INKS_NOTE);
     }
 }
 

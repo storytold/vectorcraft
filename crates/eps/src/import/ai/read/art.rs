@@ -261,6 +261,7 @@ impl<'a> Reader<'a> {
         for (key, blob) in read.document.images {
             self.doc.images.entry(key).or_insert(blob);
         }
+        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w));
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
@@ -450,6 +451,7 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
+        self.mixed_inks |= m.mixes_inks();
         let gs = self.gs.clone();
         // One mesh where the patches join up into the grid they say they make; else each patch is
         // a mesh of its own, in a group.
@@ -1172,6 +1174,7 @@ impl<'a> Reader<'a> {
         // An included EPS file shows its preview only when an image variable binds it, which the
         // importer notes then.
         if deferred.is_none() {
+            self.mixed_inks = true;
             self.warn(LINKED_PREVIEWS);
         }
         let id = NodeId(self.doc.peek_next_id());
