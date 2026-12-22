@@ -1417,7 +1417,7 @@ fn aligns_dashes(appearance: &Appearance) -> bool {
 }
 
 /// Show every object in container `n`, at any depth.
-fn show_members(n: &mut Node) {
+pub(super) fn show_members(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         let c = Arc::make_mut(c);
         c.visible = true;

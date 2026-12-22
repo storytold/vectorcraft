@@ -7,8 +7,10 @@ use vectorcraft_color::gradient::GradientKind;
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::live::WARP_NET;
 use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, LayerColor, LineCap, LineJoin, Node, NodeKind, Unit};
+use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
+use crate::import::tests_native::cut_art;
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -1249,6 +1251,75 @@ fn a_pattern_whose_art_starts_with_a_dash_array_is_read() {
     let def = format!("%AI3_BeginPattern: (Dash)\n(Dash) 0 0 8 8 []0 d\n{}f\nE\n%AI3_EndPattern\n", rect_path(0.0, 0.0, 8.0, 8.0));
     let s = read_ok(&format!("{def}{}", layer("")));
     assert_eq!(s.doc.pattern("Dash").map(|p| p.art.len()), Some(1));
+}
+
+/// A definition's tile masks its art (#13838): a black square past the tile's right edge isn't drawn
+/// over the orange square of the next tile, in either form of a definition. The pattern draws as
+/// the one without the black square does, whose art stays as it is, and still does once saved, as a
+/// definition again, and reopened.
+#[test]
+fn a_definitions_art_past_its_tile_is_not_drawn_over_the_next_tile() {
+    let filled = format!("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 200.0, 80.0));
+    let operators = |past: &str| {
+        let pattern = format!(
+            "%AI3_BeginPattern: (Dots)\n(Dots) 0 0 40 40\n%_0 A\n%_0 0 m\n%_40 0 L\n%_40 40 L\n%_0 40 L\n%_n\n\
+             %_0 .5 1 0 k\n%_10 10 m\n%_30 10 L\n%_30 30 L\n%_10 30 L\n%_f\n{past}E\n%AI3_EndPattern\n"
+        );
+        read_ok(&format!("{pattern}{}", layer(&filled))).doc
+    };
+    let version_7 = |past: &str| {
+        let layers = format!("(0 O 0 R 0 .5 1 0 k 0 0 0 1 K) @\n(\r5 5 m\r15 5 L\r15 15 L\r5 15 L\rf\r) &\n{past}");
+        pattern_read7(&pattern7("Dots", &layers), &pattern_layer7("Art", &filled)).doc
+    };
+    let black = "%_0 0 0 1 k\n%_40 0 m\n%_80 0 L\n%_80 40 L\n%_40 40 L\n%_f\n";
+    let black_7 = "(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r20 0 m\r40 0 L\r40 20 L\r20 20 L\rf\r) &\n";
+    let forms = [("operators", operators(""), operators(black), (60, 80)), ("version 7", version_7(""), version_7(black_7), (30, 90))];
+    let opts = crate::ai_editing::AiEditingOptions { title: "Dots".into(), created: Some(0) };
+    for (form, plain, past, (x, y)) in forms {
+        let plain_art = &plain.pattern("Dots").unwrap().art;
+        assert!(plain_art.iter().all(|n| matches!(n.kind, NodeKind::Path { .. })), "{form}: {plain_art:#?}");
+        assert_eq!(cut_art(past.pattern("Dots").unwrap()).len(), plain_art.len() + 1, "{form}");
+        let want = render_artboard(&plain);
+        let orange = want.over_white(x, y);
+        assert!(orange[0] > 200 && orange[2] < 100, "{form}: {orange:?}");
+        assert!(diff(&want, &render_artboard(&past)).max <= 2, "{form}");
+
+        let (private, _) = crate::ai_editing::private_data(&past, &opts).unwrap();
+        let program = crate::ai_editing::export_ai_editing(&past, &opts).unwrap().program;
+        assert!(String::from_utf8_lossy(&program).contains("%AI3_BeginPattern: (Dots)"), "{form}: a definition");
+        let back = crate::ai_alone(&private.data).unwrap().0;
+        cut_art(back.pattern("Dots").unwrap());
+        assert!(diff(&want, &render_artboard(&back)).max <= 2, "{form}, saved and reopened");
+    }
+}
+
+/// Hidden art, including a hidden member of a group, must stay within the tile when shown.
+#[test]
+fn a_definitions_hidden_art_past_its_tile_is_cut_at_the_edge() {
+    let inside = format!("{RED}{}f\n", rect_path(2.0, 2.0, 8.0, 8.0));
+    let outside = format!("1 Xw\n{}f\n0 Xw\n", rect_path(12.0, 2.0, 18.0, 8.0));
+    for grouped in [false, true] {
+        let art = if grouped { format!("u\n{inside}{outside}U\n") } else { format!("{inside}{outside}") };
+        let pattern = format!("%AI3_BeginPattern: (P)\n(P) 0 0 10 10\n0 A\n0 Xw\n{art}E\n%AI3_EndPattern\n");
+        let doc = read_ok(&format!("{pattern}{}", layer(""))).doc;
+        let cut = cut_art(doc.pattern("P").unwrap());
+        let members = if grouped { cut[0].children().unwrap().as_slice() } else { cut };
+        assert_eq!(members.len(), 2);
+        assert!(members[0].visible && !members[1].visible);
+    }
+}
+
+/// The tile cuts the paint of its art's strokes too: a 4-point line down x = 1 of a 20-point tile
+/// paints up to x = 3, and nothing at the right edge of the tile before it.
+#[test]
+fn a_definitions_stroke_past_its_tile_is_cut_at_the_edge() {
+    let pattern =
+        "%AI3_BeginPattern: (Rules)\n(Rules) 0 0 20 20\n0 A\n0 Xw\n0 0 0 1 K\n0 J 0 j 4 w 4 M []0 d\n1 0 m\n1 20 L\nS\nE\n%AI3_EndPattern\n";
+    let filled = format!("(Rules) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 200.0, 80.0));
+    let doc = read_ok(&format!("{pattern}{}", layer(&filled))).doc;
+    let image = render_artboard(&doc);
+    assert!(image.over_white(21, 50)[0] < 100, "the line: {:?}", image.over_white(21, 50));
+    assert_eq!(image.over_white(39, 50), [255; 3], "the line of the next tile");
 }
 
 /// Editing data in the version 7 form: `%AI5_FileFormat 2.0`, the art size around the template
@@ -8917,14 +8988,15 @@ fn assert_blue_square(node: &Node) {
 }
 
 /// An object in a pattern's art with an art style the file defines comes in as itself, as in a
-/// symbol's art, whichever section comes first.
+/// symbol's art, whichever section comes first. Its drop shadow reaches past the tile, which cuts
+/// it.
 #[test]
 fn an_object_in_a_patterns_art_with_a_style_this_reads_comes_in_as_itself() {
     let pattern = format!("%AI3_BeginPattern: (P)\n(P) 0 0 10 10\n0 A\n0 Xw\n{}E\n%AI3_EndPattern\n", styled_square("Blue"));
     for body in [format!("{ART_STYLES}{pattern}{}", layer("")), format!("{pattern}{ART_STYLES}{}", layer(""))] {
         let r = read_ok(&body);
         let def = r.doc.pattern("P").unwrap_or_else(|| panic!("{:?} {:?}", r.unread, r.warnings));
-        let [square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+        let [square] = cut_art(def) else { panic!("{:#?}", def.art) };
         assert_blue_square(square);
         assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
     }
@@ -8937,7 +9009,7 @@ fn an_object_in_a_version_7_patterns_tile_with_a_style_this_reads_comes_in_as_it
     let layers = format!("(0 O 0 R 0 0 0 1 k 0 0 0 1 K) @\n(\r{tile}) &\n");
     let s = pattern_read7(&format!("{ART_STYLES}{}", pattern7("Grid", &layers)), &pattern_layer7("Art", ""));
     let def = s.doc.pattern("Grid").unwrap_or_else(|| panic!("{:?} {:?}", s.unread, s.warnings));
-    let [square] = def.art.as_slice() else { panic!("{:#?}", def.art) };
+    let [square] = cut_art(def) else { panic!("{:#?}", def.art) };
     assert_blue_square(square);
 }
 

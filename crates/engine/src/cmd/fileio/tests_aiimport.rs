@@ -714,7 +714,9 @@ fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading(
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
     let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
-    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    // The file lies partly outside the tile: it is in a group clipped to it, after the clipping path.
+    let [group] = tile.art.as_slice() else { panic!("expected one clipping group in the tile") };
+    let Some([_, node]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
     let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
 
