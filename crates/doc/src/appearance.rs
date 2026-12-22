@@ -730,8 +730,19 @@ impl SharedStack {
     /// The rows `appearances` share (see [`SharedStack`]). One appearance shares all of itself.
     pub fn of(appearances: &[&Appearance]) -> Self {
         let Some((first, rest)) = appearances.split_first() else { return Self::default() };
-        fn shared<T>(first: &[T], rest: Vec<&[T]>, same: impl Fn(&T, &T) -> bool + Copy) -> Vec<Vec<usize>> {
-            let maps: Vec<Vec<Option<usize>>> = rest.iter().map(|o| align(first, o, same)).collect();
+        fn shared<T: PartialEq>(first: &[T], rest: Vec<&[T]>) -> Vec<Vec<usize>> {
+            // Equal stacks already have a full order-preserving match, even with repeated rows.
+            // Keep the same stack-size limit as alignment.
+            let maps: Vec<Vec<Option<usize>>> = rest
+                .iter()
+                .map(|other| {
+                    if first.len() <= MAX_ALIGNED && first == *other {
+                        (0..first.len()).map(Some).collect()
+                    } else {
+                        align(first, other, |a, b| a == b)
+                    }
+                })
+                .collect();
             (0..first.len())
                 .filter_map(|i| {
                     let mut at = vec![i];
@@ -743,8 +754,8 @@ impl SharedStack {
                 .collect()
         }
         Self {
-            items: shared(&first.items, rest.iter().map(|a| a.items.as_slice()).collect(), |a, b| a == b),
-            effects: shared(&first.effects, rest.iter().map(|a| a.effects.as_slice()).collect(), |a, b| a == b),
+            items: shared(&first.items, rest.iter().map(|a| a.items.as_slice()).collect()),
+            effects: shared(&first.effects, rest.iter().map(|a| a.effects.as_slice()).collect()),
         }
     }
 

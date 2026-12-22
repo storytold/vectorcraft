@@ -249,6 +249,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                     ],
                 ),
                 Sep,
+                c("Duplicate Linked", "symbol.duplicateLinked"),
                 c("Group", "object.group"),
                 c("Ungroup", "object.ungroup"),
                 sub(
@@ -771,6 +772,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Snap to Pixel", "view.snapToPixel"),
                         c("Snap to Glyph", "view.snapToGlyph"),
                         Sep,
+                        sub("Presets", super::snapping_presets::menu_items()),
                         c("Pixel Snapping Options…", "view.snapToPixel.options"),
                     ],
                 ),
@@ -835,6 +837,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Links", crate::panels::links::ID),
                 panel("Magic Wand", "magicWand"),
                 panel("Navigator", "navigator"),
+                panel("Path Length", crate::panels::path_length::ID),
                 panel("Pathfinder", "pathfinder"),
                 panel("Pattern Options", "patternOptions"),
                 panel("Properties", "properties"),

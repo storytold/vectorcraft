@@ -102,10 +102,11 @@ impl Renderer {
     /// ([`vectorcraft_doc::NineSliceMap::place`], stained by the instance), and whether it is kept,
     /// when the frame's symbol budget (`used`, see [`vectorcraft_doc::charge_symbol_art`]) has room
     /// for it. The art is kept between frames as [`Self::placed_art`] keeps it, under the same key
-    /// and only with the same map. Kept art is charged by its own object count, the art of its
-    /// opacity masks included ([`Node::count_with_masks`]), and is not placed
-    /// again; other art is charged by [`vectorcraft_doc::NineSliceMap::most_placed`] before it is
-    /// placed.
+    /// and only with the same map; kept art is not placed again. Kept and new art both need room
+    /// for the most objects placing can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), so
+    /// whether an instance fits does not depend on the art kept from earlier frames. Both are
+    /// charged by the placed art's own object count, the art of its opacity masks included
+    /// ([`Node::count_with_masks`]).
     pub(super) fn sliced_art(
         &mut self,
         doc: &vectorcraft_doc::Document,
@@ -127,12 +128,17 @@ impl Renderer {
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
             && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
-            && e.slice.as_ref() == Some(map)
+            && let Some((slice, most)) = e.slice
+            && slice == *map
         {
             match e.placed.clone() {
                 Some(placed) => {
-                    let count = placed.count_with_masks() as u64;
-                    return vectorcraft_doc::charge_symbol_art(used, count, || ((placed, true), count));
+                    let placed = vectorcraft_doc::charge_symbol_art(used, most, || {
+                        let count = placed.count_with_masks() as u64;
+                        ((placed, true), count)
+                    })?;
+                    self.note_symbols_admitted(most);
+                    return Some(placed);
                 }
                 None => keeps = false,
             }
@@ -144,14 +150,16 @@ impl Renderer {
             let count = placed.count_with_masks() as u64;
             (placed, count)
         })?;
-        let kept = keeps && self.keep_placed(key, art, &placed, Some(*map));
+        self.note_symbols_admitted(most);
+        let kept = keeps && self.keep_placed(key, art, &placed, Some((*map, most)));
         Some((placed, kept))
     }
 
-    /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice map `slice`, when it
-    /// has one), unless `art` depends on the document ([`depends_on_document`]): then the entry
-    /// records that it is placed again in every frame. Whether `placed` is kept.
-    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<vectorcraft_doc::NineSliceMap>) -> bool {
+    /// Keep `placed`, symbol art `art` as placed under `key` (through the 9-slice map in `slice`,
+    /// see [`PlacedEntry::slice`], when it has one), unless `art` depends on the document
+    /// ([`depends_on_document`]): then the entry records that it is placed again in every frame.
+    /// Whether `placed` is kept.
+    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<(vectorcraft_doc::NineSliceMap, u64)>) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
         let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);

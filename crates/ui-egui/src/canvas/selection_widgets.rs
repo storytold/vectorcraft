@@ -210,7 +210,7 @@ impl Layout {
                 let line = HitShape::polyline_within(ends.to_vec(), false, mirror::REACH);
                 self.item(Widget::Mirror, HitShape::excluding(line, boxes.to_vec()), tool_cursor(vectorcraft_tools::Cursor::Move), 0);
                 for (end, doc_end) in ends.iter().zip(axis.ends) {
-                    if let Some(c) = mirror::cursor(cx, doc_end) {
+                    if let Some(c) = axis.cursor_at(cx, doc_end) {
                         self.item(Widget::Mirror, HitShape::circle(*end, mirror::END_REACH), tool_cursor(c), 1);
                     }
                 }
@@ -495,7 +495,7 @@ impl Drag {
             Drag::Mirror(d) => d.drag(cx, p, mods),
             Drag::Grid(d) => d.drag(p),
             Drag::Radial(d) => d.drag(p),
-            Drag::Repeater(d) => d.drag(p),
+            Drag::Repeater(d) => d.drag(p, mods),
             Drag::Trace(d) => d.drag(cx, p),
             Drag::Nine(d) => d.drag(cx, p),
         }
@@ -563,11 +563,13 @@ pub(super) fn plan(app: &mut VectorcraftApp, held: &mut Option<Held>, widget: Wi
             })
             .unwrap_or_default(),
         // Released away from where the press last held the pointer, the drag goes there first: the release keeps
-        // what a drag to that point shows.
+        // what a drag to that point shows. A Repeater's handle also takes the release's Shift where the pointer
+        // did not move; its drag gives no action when the options stay the same.
         Gesture::Release(p) => held
             .take()
             .map(|mut h| {
-                let mut out = if h.at == p { vec![] } else { h.drag.drag(cx, p, mods) };
+                let shown = h.at == p && !matches!(h.drag, Drag::Repeater(_));
+                let mut out = if shown { vec![] } else { h.drag.drag(cx, p, mods) };
                 out.extend(h.drag.finish());
                 out
             })
