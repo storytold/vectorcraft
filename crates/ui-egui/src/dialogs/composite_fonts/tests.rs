@@ -801,6 +801,51 @@ fn a_canceled_part_percentage_restores_the_part() {
     }
 }
 
+/// Changing units is display-only; editing in Q converts back into the canonical percentage.
+#[test]
+fn composite_part_units_convert_edits_and_keep_full_percent_values() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut panel = Panel::new(app(), crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    open(&mut panel.app()).unwrap();
+    new_font(&mut panel.app());
+    let undo = steps(&panel.app());
+    dialog(&mut panel.app(), |d| d.edit_part(row(CharClass::Kanji), PartEdit::Size(87.65)));
+    panel.frame();
+    panel.frame();
+    let shown = |p: &Panel| p.numeric_role("Size", Role::SPIN_BUTTON).and_then(|n| n.value).expect("a numeric size");
+    let draft = |p: &Panel| dialog(&mut p.app(), |d| d.font().unwrap().parts.clone());
+    let before = draft(&panel);
+    assert_eq!(dialog(&mut panel.app(), |d| d.units), CompositeUnits::Percent);
+    assert!((shown(&panel) - 87.65).abs() < 1e-6);
+
+    panel.click_role("Units", Role::COMBO_BOX);
+    panel.click("Q");
+    panel.frame();
+    assert_eq!(dialog(&mut panel.app(), |d| d.units), CompositeUnits::Q);
+    assert_eq!(draft(&panel), before, "switching units changes no canonical part values");
+    assert!((shown(&panel) - 11.3945).abs() < 1e-6);
+
+    panel.click_role("Size", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("10");
+    panel.key(Key::Tab, Modifiers::NONE);
+    panel.frame();
+    let edited = draft(&panel);
+    assert!((edited.kanji.size - 10.0 / 13.0 * 100.0).abs() < 1e-9);
+    assert!((shown(&panel) - 10.0).abs() < 1e-6);
+
+    panel.click_role("Units", Role::COMBO_BOX);
+    panel.click("%");
+    panel.frame();
+    assert_eq!(draft(&panel), edited, "returning to percent retains the full converted value");
+    assert!((shown(&panel) - edited.kanji.size).abs() < 1e-6);
+    assert_eq!(steps(&panel.app()), undo, "the draft has not edited the document");
+}
+
 #[test]
 fn composite_fonts_approval_does_not_replace_definitions_restored_by_revert() {
     let mut app = app();

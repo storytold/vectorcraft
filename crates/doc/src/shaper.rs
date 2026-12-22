@@ -4,6 +4,7 @@
 use crate::Appearance;
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const SOURCES: &str = "Shaper Sources";
 pub const FILL_PREFIX: &str = "Shaper Fill ";
@@ -13,6 +14,31 @@ pub const STROKE_PREFIX: &str = "Shaper Stroke ";
 pub struct ShaperSpec {
     pub faces: Vec<FaceEdit>,
     pub edges: Vec<EdgeEdit>,
+}
+
+impl ShaperSpec {
+    /// The appearances the edits give faces and strokes, including those no visible piece shows.
+    pub fn looks(&self) -> impl Iterator<Item = &Appearance> {
+        self.faces.iter().filter_map(|f| f.paint.as_ref()).chain(self.edges.iter().filter_map(|e| e.paint.as_ref()))
+    }
+
+    /// The appearances edges can show, now or when a hidden one reappears. An edge shows its last
+    /// edit, so a look that a later edit of the same edge replaces or erases is left out.
+    pub fn edge_looks(&self) -> Vec<&Appearance> {
+        let mut later = HashSet::new();
+        self.edges
+            .iter()
+            .rev()
+            .filter(|e| later.insert((e.source, &e.sides, e.anchor.x.to_bits(), e.anchor.y.to_bits())))
+            .filter(|e| !e.erase)
+            .filter_map(|e| e.paint.as_ref())
+            .collect()
+    }
+
+    /// [`Self::looks`] for editing.
+    pub fn looks_mut(&mut self) -> impl Iterator<Item = &mut Appearance> {
+        self.faces.iter_mut().filter_map(|f| f.paint.as_mut()).chain(self.edges.iter_mut().filter_map(|e| e.paint.as_mut()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
